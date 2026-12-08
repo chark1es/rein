@@ -57,7 +57,7 @@ A neighboring agent product could copy a feature, but not the operating model: t
 - Threads with live stream, tool calls, diffs, file changes, attachments, and an xterm.js terminal; queued and steered follow-ups, forks, rewinds and a harness switch between turns.
 - Thread sections as in T3 Code (ADR-056): **Pinned**, **Active**, **Working** (a turn running or queued, or background work holding it), **Snoozed** and **Settled**. A thread that needs the person, or finished since they last looked (Unread), carries the blue dot. Threads auto-settle after 7 idle days (1–90 days or never, per machine), or when their pull request merges or closes. Pin, settle, snooze and their Undo are always available. The rules are in `docs/ux.md` §3.
 - Thinking orbs show agent state; blobatars give each machine, harness, harness instance and subagent a deterministic identity.
-- Cross-harness subagent tree, including children spawned on another harness or machine.
+- Cross-harness subagent tree, including children spawned on another harness on the same machine (subagents on another machine are not supported yet).
 - Shared MCP servers and skills across harnesses and machines, with per-harness/per-machine toggles, conflict detection, and host-local secrets.
 - CLIProxyAPI setup with a per-harness override toggle and custom model definitions/aliases.
 - Usage/limits/stats dashboards: tokens, cost, TPS, TTFT, runtime, active vs idle time, reset countdowns.

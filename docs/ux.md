@@ -592,4 +592,5 @@ These need a product call; nothing in the code decides them yet.
 1. **Failover defaults.** Failover is opt-in; decide whether a host owner can define an ordered fallback list and whether automatic failover is ever on by default.
 2. **Phone terminal policy.** Decide whether a host policy can make phone terminals read-only by default.
 3. **Pricing source.** Cost is estimated from the built-in price table ([metering.md](metering.md)); decide whether rein should read prices from the provider instead.
-4. **Settled visibility.** Settled pages its tail (Show more). If it becomes very large, decide whether the daemon pages it, as T3's server does.
+4. **Phone file-edit scope.** Phones can edit files (with a key bar); decide whether writes need a separate per-device Files scope and whether "Open on desktop" should be the default for large edits.
+5. **Settled visibility.** Settled pages its tail (Show more). If it becomes very large, decide whether the daemon pages it, as T3's server does.

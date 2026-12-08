@@ -8,7 +8,7 @@
 
 import { execFileSync } from "node:child_process";
 import { existsSync, readFileSync, statSync } from "node:fs";
-import { dirname, join, relative, resolve } from "node:path";
+import { dirname, join, relative, resolve, sep } from "node:path";
 
 const root = execFileSync("git", ["rev-parse", "--show-toplevel"], { encoding: "utf8" }).trim();
 const files = execFileSync("git", ["ls-files", "-z", "--", "*.md"], { cwd: root, encoding: "utf8" })
@@ -70,10 +70,18 @@ for (const file of files) {
       const target = match[1];
       if (/^[a-z][a-z0-9+.-]*:/i.test(target)) continue;
       const [rawPath, rawAnchor] = target.split("#", 2);
-      const linkPath = decodeURIComponent(rawPath);
-      const resolved = linkPath ? resolve(dirname(path), linkPath) : path;
       const where = `${file}:${index + 1}`;
-      if (!resolved.startsWith(root)) {
+      let linkPath;
+      let anchor;
+      try {
+        linkPath = decodeURIComponent(rawPath);
+        anchor = rawAnchor ? decodeURIComponent(rawAnchor).toLowerCase() : "";
+      } catch {
+        problems.push(`${where}: ${target} has a malformed %-escape`);
+        continue;
+      }
+      const resolved = linkPath ? resolve(dirname(path), linkPath) : path;
+      if (resolved !== root && !resolved.startsWith(root + sep)) {
         problems.push(`${where}: ${target} points outside the repository`);
         continue;
       }
@@ -81,8 +89,7 @@ for (const file of files) {
         problems.push(`${where}: ${target} does not exist`);
         continue;
       }
-      if (rawAnchor && resolved.endsWith(".md") && statSync(resolved).isFile()) {
-        const anchor = decodeURIComponent(rawAnchor).toLowerCase();
+      if (anchor && resolved.endsWith(".md") && statSync(resolved).isFile()) {
         if (!anchors(resolved).has(anchor)) {
           problems.push(
             `${where}: ${target} has no heading #${anchor} in ${relative(root, resolved)}`,

@@ -4113,7 +4113,7 @@ protocol, with the desktop, mobile and browser clients as pure views over it. v1
   static web serving, CORS and per-IP rate limits.
 - **OIDC login**: authorization code + S256 PKCE via `openidconnect` with a stored nonce,
   device authorization grant for daemons, `userinfo` fallback for thin ID tokens, refresh and
-  revocation, and the OrbitID quirks documented in `docs/research.md` §9.
+  revocation, and the OrbitID quirks documented in `docs/research.md` §9 (now §7 of `docs/research/orbitid.md`).
 - **Sessions and devices**: h4rn-signed EdDSA access tokens plus rotating refresh tokens
   bound to the device's Ed25519 key through DPoP-style proofs with a per-request nonce; refresh
   rotation is single-flight per family with a 30-second idempotent successor window and
