@@ -1,4 +1,7 @@
 // @vitest-environment jsdom
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
+
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
 import type { ToolCall } from "@/gen";
@@ -133,6 +136,22 @@ describe("what a turn shows", () => {
       "e1",
       "m2",
     ]);
+  });
+
+  it("says in every language that Hide successful keeps denied calls too", () => {
+    // The hint must match the filter above: failed and denied calls stay.
+    const hints: Record<string, string> = {
+      en: "denied",
+      es: "deniega",
+      ja: "拒否",
+      "zh-CN": "拒绝",
+    };
+    for (const [locale, word] of Object.entries(hints)) {
+      const strings = JSON.parse(
+        readFileSync(resolve(__dirname, `i18n/locales/${locale}/thread.json`), "utf8"),
+      ) as { toolCallModes?: { hideSuccessfulHint?: string } };
+      expect(strings.toolCallModes?.hideSuccessfulHint, locale).toContain(word);
+    }
   });
 
   it("drops every call in Hide all", () => {

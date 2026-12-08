@@ -456,7 +456,7 @@
     "all": "Mostrar todo",
     "allHint": "Todas las llamadas a herramientas, plegadas en una línea por serie. Abre una serie para verlas.",
     "hideSuccessful": "Ocultar las correctas",
-    "hideSuccessfulHint": "Una llamada se muestra mientras se ejecuta y solo se queda si falla.",
+    "hideSuccessfulHint": "Una llamada se muestra mientras se ejecuta y solo se queda si falla o se deniega.",
     "hideAll": "Ocultar todo",
     "hideAllHint": "Solo se muestra lo que dice el agente. La línea en vivo sigue indicando la herramienta en marcha.",
     "zen": "Zen",

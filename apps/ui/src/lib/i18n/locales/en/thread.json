@@ -440,7 +440,7 @@
     "all": "Show all",
     "allHint": "Every tool call, folded under one line per run. Open a run to see its calls.",
     "hideSuccessful": "Hide successful",
-    "hideSuccessfulHint": "A call shows while it runs and stays only if it fails.",
+    "hideSuccessfulHint": "A call shows while it runs and stays only if it fails or is denied.",
     "hideAll": "Hide all",
     "hideAllHint": "Only what the agent says is shown. The live line still names the tool that is running.",
     "zen": "Zen",
