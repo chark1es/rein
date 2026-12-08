@@ -1,0 +1,44 @@
+/*
+ * The phone pass (DESIGN.md "Phone"): one button and field scale, lines that
+ * fit a 360 px screen, and one place for row actions. Every rule here sits
+ * inside the phone media query (the same breakpoint as useIsPhone()), so the
+ * desktop layout never reads this file. phone.test.ts pins that.
+ */
+
+@media (max-width: 639px) {
+  /* Inbox line 2 (DESIGN.md: project, harness and status word). The status
+     word and the harness logo keep their size; the branch takes only the room
+     that is left and hides its contents when that is too little to read, so
+     the project and host never give way to it. */
+  .q-ph .q-row-l2 > .q-row-status {
+    flex-shrink: 0;
+    max-width: 60%;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .q-ph .q-row-l2 > .q-row-meta {
+    flex: 0 1 auto;
+    min-width: 0;
+  }
+  .q-ph .q-row-l2 > .q-row-branch {
+    flex: 1 1 0;
+    min-width: 0;
+    container-type: inline-size;
+  }
+  .q-ph .q-row-l2 > .q-row-branch + .q-row-status {
+    margin-left: 0;
+  }
+  @container (max-width: 56px) {
+    .q-row-branch > * {
+      display: none;
+    }
+  }
+  /* The row's hidden tools sit at the trailing edge; their 44 px hit area
+     stays inside the row instead of widening the page by a few pixels. */
+  .q-ph .q-row-tools .q-ibtn:last-child::after {
+    left: auto;
+    right: -4px;
+    translate: 0 -50%;
+  }
+}
