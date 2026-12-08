@@ -19,4 +19,12 @@ device_name?: string,
  * The platform the app reports now (`windows`, `android`, ...), taken
  * with the name. Older clients and daemons send none.
  */
-platform?: string, };
+platform?: string, 
+/**
+ * The machine a desktop app's own local daemon says it is signed in as
+ * (its hello's `daemon_machine_id`), so a computer that signed in
+ * before ADR-100 is grouped with its app without signing in again.
+ * rein-connect records it only for a `desktop` device and only for a
+ * machine of the same account; it grants nothing.
+ */
+host_machine_id?: string, };
