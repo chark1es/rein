@@ -874,8 +874,68 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::{
-        MAX_SHARE_TEXT, MAX_SHARE_TITLE, PendingPushLink, PushStatusValue, validate_share,
+        MAX_GLANCE_SNAPSHOT, MAX_SHARE_TEXT, MAX_SHARE_TITLE, PendingPushLink, PushStatusValue,
+        encode_glance, validate_share,
     };
+
+    /// What `buildGlance` (apps/ui/src/features/notifications/glance.ts) sends.
+    fn glance(rows: usize) -> serde_json::Value {
+        let row = serde_json::json!({
+            "id": "th_1",
+            "title": "Fix the login test",
+            "detail": "api · Needs approval",
+            "state": "approval",
+            "url": "rein://thread/th_1",
+        });
+        serde_json::json!({
+            "v": 1,
+            "at": 1_765_195_200_000_u64,
+            "needsYou": 1,
+            "working": 0,
+            "headline": "1 needs you",
+            "rows": vec![row; rows],
+            "words": { "empty": "Nothing running", "stale": "Not updated lately", "title": "rein" },
+        })
+    }
+
+    #[test]
+    fn a_glance_snapshot_from_the_ui_is_passed_on_as_json_text() {
+        let snapshot = glance(4);
+        let text = encode_glance(&snapshot).expect("a UI snapshot is accepted");
+        let back: serde_json::Value = serde_json::from_str(&text).expect("valid JSON");
+        assert_eq!(back, snapshot);
+    }
+
+    #[test]
+    fn a_glance_snapshot_must_be_a_version_1_object() {
+        assert!(encode_glance(&serde_json::json!([1])).is_err());
+        assert!(encode_glance(&serde_json::json!("v1")).is_err());
+        let mut snapshot = glance(1);
+        snapshot["v"] = serde_json::json!(2);
+        assert!(encode_glance(&snapshot).is_err());
+        // 1.0 is not the integer the extension decodes.
+        snapshot["v"] = serde_json::json!(1.0);
+        assert!(encode_glance(&snapshot).is_err());
+        snapshot["v"] = serde_json::json!("1");
+        assert!(encode_glance(&snapshot).is_err());
+        snapshot.as_object_mut().expect("object").remove("v");
+        assert!(encode_glance(&snapshot).is_err());
+    }
+
+    #[test]
+    fn a_glance_snapshot_is_bounded() {
+        let mut snapshot = glance(1);
+        let room = MAX_GLANCE_SNAPSHOT - encode_glance(&snapshot).expect("small").len();
+        snapshot["headline"] = serde_json::json!(format!("1 needs you{}", "x".repeat(room)));
+        assert_eq!(
+            encode_glance(&snapshot)
+                .expect("exactly at the bound")
+                .len(),
+            MAX_GLANCE_SNAPSHOT
+        );
+        snapshot["headline"] = serde_json::json!(format!("1 needs you{}", "x".repeat(room + 1)));
+        assert!(encode_glance(&snapshot).is_err());
+    }
 
     #[test]
     fn a_share_needs_words_and_drops_a_blank_title() {
