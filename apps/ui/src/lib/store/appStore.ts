@@ -39,6 +39,7 @@ import type { ReinClient } from "@/lib/client/client";
 import { neverDispatched, outcomeUnknown } from "@/lib/client/client";
 import { createClientFromEnv, readBootConfig } from "@/lib/client/config";
 import { clientSource, toProtoError } from "@/lib/client/errors";
+import { setFrameFront } from "@/lib/client/frames";
 import { pinnedDaemonKey } from "@/lib/client/secure";
 import type { ConnectionSnapshot, CursorSeed, EventEnvelope, ReadyInfo } from "@/lib/client/types";
 import { drafts, moveLocalThreadDraft } from "@/lib/drafts";
@@ -1267,6 +1268,10 @@ export function takePendingIdePath(): string | null {
 
 let client: ReinClient | null = null;
 let started = false;
+// Feature frames (usage, models, schedules, limits...) feed stores that show
+// the computer in front; one kept in the background is read when it comes
+// to the front instead (ADR-115).
+setFrameFront((source) => source === client);
 let windowHooked = false;
 const clientListeners = new Set<(client: ReinClient) => void>();
 

@@ -14,140 +14,86 @@ import type {
  * Ephemeral server frames do not belong to the journal, so they bypass the
  * app store's ordered event queue. Feature stores subscribe here instead of
  * importing each other, which keeps `appStore` free of feature knowledge.
+ *
+ * Every frame names the client it arrived on. Each connected computer has
+ * its own client (ADR-115), and the feature stores here show the computer in
+ * front only: a frame from a computer kept in the background is dropped
+ * before any listener sees it. That computer's stores read again when it
+ * comes to the front. The source is a required argument of every `emit`, so
+ * a new kind of frame cannot leak another computer's data by forgetting it.
  */
-type UsageListener = (event: UsageStreamEvent) => void;
-type ProxyListener = (event: ProxyEvent) => void;
-type ScheduleListener = (event: ScheduleEvent) => void;
 
-const usageListeners = new Set<UsageListener>();
-const proxyListeners = new Set<ProxyListener>();
-const scheduleListeners = new Set<ScheduleListener>();
+/** The client a frame arrived on. */
+export type FrameSource = object;
 
-export function onUsageFrame(listener: UsageListener): () => void {
-  usageListeners.add(listener);
-  return () => {
-    usageListeners.delete(listener);
-  };
-}
-
-export function emitUsageFrame(event: UsageStreamEvent): void {
-  for (const listener of usageListeners) listener(event);
-}
+let frontTest: ((source: FrameSource) => boolean) | null = null;
 
 /**
- * `source` is the client that received the frame, so a store can ignore a
- * frame from a client that a machine switch has since replaced.
+ * Names the test for the computer in front. The app store sets it once; with
+ * none set (a client used on its own, as in tests) every frame is delivered.
  */
-type AccountLimitsListener = (report: AccountLimitsReport, source?: unknown) => void;
+export function setFrameFront(test: ((source: FrameSource) => boolean) | null): void {
+  frontTest = test;
+}
 
-const accountLimitsListeners = new Set<AccountLimitsListener>();
+/** Whether a frame from `source` reaches the feature stores. */
+export function isFrontSource(source: FrameSource): boolean {
+  return frontTest === null || frontTest(source);
+}
+
+type FrameListener<T> = (value: T, source: FrameSource) => void;
+
+function frameChannel<T>() {
+  const listeners = new Set<FrameListener<T>>();
+  return {
+    on(listener: FrameListener<T>): () => void {
+      listeners.add(listener);
+      return () => {
+        listeners.delete(listener);
+      };
+    },
+    emit(source: FrameSource, value: T): void {
+      if (!isFrontSource(source)) return;
+      for (const listener of [...listeners]) listener(value, source);
+    },
+  };
+}
+
+const usage = frameChannel<UsageStreamEvent>();
+const accountLimits = frameChannel<AccountLimitsReport>();
+const proxy = frameChannel<ProxyEvent>();
+const harness = frameChannel<HarnessUpdateEvent>();
+const harnessSetup = frameChannel<HarnessSetupEvent>();
+const schedule = frameChannel<ScheduleEvent>();
+const importRun = frameChannel<ImportEvent>();
+const projectClone = frameChannel<ProjectCloneEvent>();
+const harnessModels = frameChannel<HarnessModelCatalog>();
+
+export const onUsageFrame = usage.on;
+export const emitUsageFrame = usage.emit;
 
 /** A new read of every account, pushed after each background or manual read. */
-export function onAccountLimitsFrame(listener: AccountLimitsListener): () => void {
-  accountLimitsListeners.add(listener);
-  return () => {
-    accountLimitsListeners.delete(listener);
-  };
-}
+export const onAccountLimitsFrame = accountLimits.on;
+export const emitAccountLimitsFrame = accountLimits.emit;
 
-export function emitAccountLimitsFrame(report: AccountLimitsReport, source?: unknown): void {
-  for (const listener of accountLimitsListeners) listener(report, source);
-}
+export const onProxyFrame = proxy.on;
+export const emitProxyFrame = proxy.emit;
 
-export function onProxyFrame(listener: ProxyListener): () => void {
-  proxyListeners.add(listener);
-  return () => {
-    proxyListeners.delete(listener);
-  };
-}
-
-export function emitProxyFrame(event: ProxyEvent): void {
-  for (const listener of proxyListeners) listener(event);
-}
-
-type HarnessListener = (event: HarnessUpdateEvent) => void;
-
-const harnessListeners = new Set<HarnessListener>();
-
-export function onHarnessFrame(listener: HarnessListener): () => void {
-  harnessListeners.add(listener);
-  return () => {
-    harnessListeners.delete(listener);
-  };
-}
-
-export function emitHarnessFrame(event: HarnessUpdateEvent): void {
-  for (const listener of harnessListeners) listener(event);
-}
-
-type HarnessSetupListener = (event: HarnessSetupEvent) => void;
-
-const harnessSetupListeners = new Set<HarnessSetupListener>();
+export const onHarnessFrame = harness.on;
+export const emitHarnessFrame = harness.emit;
 
 /** Harness install and sign-in progress (ADR-116). */
-export function onHarnessSetupFrame(listener: HarnessSetupListener): () => void {
-  harnessSetupListeners.add(listener);
-  return () => {
-    harnessSetupListeners.delete(listener);
-  };
-}
+export const onHarnessSetupFrame = harnessSetup.on;
+export const emitHarnessSetupFrame = harnessSetup.emit;
 
-export function emitHarnessSetupFrame(event: HarnessSetupEvent): void {
-  for (const listener of harnessSetupListeners) listener(event);
-}
+export const onScheduleFrame = schedule.on;
+export const emitScheduleFrame = schedule.emit;
 
-export function onScheduleFrame(listener: ScheduleListener): () => void {
-  scheduleListeners.add(listener);
-  return () => {
-    scheduleListeners.delete(listener);
-  };
-}
+export const onImportFrame = importRun.on;
+export const emitImportFrame = importRun.emit;
 
-export function emitScheduleFrame(event: ScheduleEvent): void {
-  for (const listener of scheduleListeners) listener(event);
-}
+export const onProjectCloneFrame = projectClone.on;
+export const emitProjectCloneFrame = projectClone.emit;
 
-type ImportListener = (event: ImportEvent) => void;
-
-const importListeners = new Set<ImportListener>();
-
-export function onImportFrame(listener: ImportListener): () => void {
-  importListeners.add(listener);
-  return () => {
-    importListeners.delete(listener);
-  };
-}
-
-export function emitImportFrame(event: ImportEvent): void {
-  for (const listener of importListeners) listener(event);
-}
-
-type ProjectCloneListener = (event: ProjectCloneEvent) => void;
-
-const projectCloneListeners = new Set<ProjectCloneListener>();
-
-export function onProjectCloneFrame(listener: ProjectCloneListener): () => void {
-  projectCloneListeners.add(listener);
-  return () => {
-    projectCloneListeners.delete(listener);
-  };
-}
-
-export function emitProjectCloneFrame(event: ProjectCloneEvent): void {
-  for (const listener of projectCloneListeners) listener(event);
-}
-
-type HarnessModelsListener = (catalog: HarnessModelCatalog) => void;
-
-const harnessModelsListeners = new Set<HarnessModelsListener>();
-
-export function onHarnessModelsFrame(listener: HarnessModelsListener): () => void {
-  harnessModelsListeners.add(listener);
-  return () => {
-    harnessModelsListeners.delete(listener);
-  };
-}
-
-export function emitHarnessModelsFrame(catalog: HarnessModelCatalog): void {
-  for (const listener of harnessModelsListeners) listener(catalog);
-}
+export const onHarnessModelsFrame = harnessModels.on;
+export const emitHarnessModelsFrame = harnessModels.emit;

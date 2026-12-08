@@ -1724,32 +1724,34 @@ export class ReinClient {
 
     // Usage ticks and proxy changes are ephemeral by design: they have no
     // sequence number, so they never advance `lastSeq` or enter the replay.
+    // Each of these frames names this client as its source, so a computer
+    // kept in the background never feeds the front's stores (ADR-115).
     if (frame.kind === "usage_event") {
-      emitUsageFrame(frame.event);
+      emitUsageFrame(this, frame.event);
       return;
     }
 
     if (frame.kind === "proxy_event") {
-      emitProxyFrame(frame.event);
+      emitProxyFrame(this, frame.event);
       return;
     }
 
     if (frame.kind === "account_limits_changed") {
-      emitAccountLimitsFrame(frame.report, this);
+      emitAccountLimitsFrame(this, frame.report);
       return;
     }
 
     // Harness update output is a live stream of the running command; a
     // reconnecting view re-reads the versions instead of replaying it.
     if (frame.kind === "harness_event") {
-      emitHarnessFrame(frame.event);
+      emitHarnessFrame(this, frame.event);
       return;
     }
 
     // A harness install or sign-in moved on (ADR-116); a reconnecting view
     // re-reads the setup state instead of replaying these.
     if (frame.kind === "harness_setup_event") {
-      emitHarnessSetupFrame(frame.event);
+      emitHarnessSetupFrame(this, frame.event);
       return;
     }
 
@@ -1762,28 +1764,28 @@ export class ReinClient {
     // A harness's model list changed. A reconnecting view re-reads every
     // list instead of replaying these.
     if (frame.kind === "harness_models_event") {
-      emitHarnessModelsFrame(frame.catalog);
+      emitHarnessModelsFrame(this, frame.catalog);
       return;
     }
 
     // A scheduled task changed after a run, an edit or a rotation. A
     // reconnecting view re-reads the list instead of replaying this.
     if (frame.kind === "schedule_event") {
-      emitScheduleFrame(frame.event);
+      emitScheduleFrame(this, frame.event);
       return;
     }
 
     // An import run's progress; a reconnecting client asks the daemon for the
     // current run instead of replaying this.
     if (frame.kind === "import_event") {
-      emitImportFrame(frame.event);
+      emitImportFrame(this, frame.event);
       return;
     }
 
     // A background clone's progress; a reconnecting client lists the clones
     // instead of replaying this.
     if (frame.kind === "project_clone_event") {
-      emitProjectCloneFrame(frame.event);
+      emitProjectCloneFrame(this, frame.event);
       return;
     }
 

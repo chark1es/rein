@@ -3,7 +3,7 @@ import { useSyncExternalStore } from "react";
 import type { HarnessKind, HarnessModel, HarnessModelCatalog, ProtoError } from "@/gen";
 import { toProtoError } from "@/lib/client/errors";
 import { onHarnessModelsFrame } from "@/lib/client/frames";
-import { store as appStore, getClient } from "@/lib/store/appStore";
+import { store as appStore, getClient, onClientChange } from "@/lib/store/appStore";
 
 /**
  * Model lists for every harness (and every configured ACP agent) on the
@@ -236,6 +236,7 @@ export function refreshModels(harness?: HarnessKind, agentId?: string | null): P
 
 let unsubscribeFrames: (() => void) | null = null;
 let unsubscribeApp: (() => void) | null = null;
+let unsubscribeClient: (() => void) | null = null;
 
 /**
  * Starts following the daemon's model lists for the life of the app.
@@ -258,6 +259,12 @@ export function startModelWatch(): void {
     wasOnline = online;
   };
   unsubscribeApp = appStore.subscribe(check);
+  // Another computer came to the front already online (ADR-115): its lists
+  // are another daemon's, read afresh as after a new connection.
+  unsubscribeClient = onClientChange(() => {
+    epoch += 1;
+    if (appStore.getState().connection.status === "online") void loadModels();
+  });
   check();
 }
 
@@ -265,8 +272,10 @@ export function startModelWatch(): void {
 export function resetModelStoreForTests(overrides: Partial<ModelState> = {}): void {
   unsubscribeFrames?.();
   unsubscribeApp?.();
+  unsubscribeClient?.();
   unsubscribeFrames = null;
   unsubscribeApp = null;
+  unsubscribeClient = null;
   if (stuckTimer !== null) clearTimeout(stuckTimer);
   stuckTimer = null;
   epoch = 0;

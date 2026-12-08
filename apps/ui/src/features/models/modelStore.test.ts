@@ -3,13 +3,26 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { HarnessModelCatalog } from "@/gen";
 import { emitHarnessModelsFrame } from "@/lib/client/frames";
 
+/** The client the frames arrive on; no front is set here, so all are delivered. */
+const SOURCE = {};
+
 const { request, app } = vi.hoisted(() => {
   const listeners = new Set<() => void>();
+  const clientListeners = new Set<() => void>();
   let status = "connecting";
   return {
     request: vi.fn(),
     app: {
       listeners,
+      clientListeners,
+      /** Another computer comes to the front, as `focusMachine` does. */
+      changeClient() {
+        for (const listener of clientListeners) listener();
+      },
+      onClientChange(listener: () => void) {
+        clientListeners.add(listener);
+        return () => clientListeners.delete(listener);
+      },
       setStatus(next: string) {
         status = next;
         for (const listener of listeners) listener();
@@ -25,6 +38,7 @@ const { request, app } = vi.hoisted(() => {
 
 vi.mock("@/lib/store/appStore", () => ({
   getClient: () => ({ request }),
+  onClientChange: (listener: () => void) => app.onClientChange(listener),
   store: app,
 }));
 
@@ -87,11 +101,30 @@ describe("harness model store", () => {
     expect(request).toHaveBeenCalledTimes(2);
   });
 
+  it("reads again when another computer comes to the front already online", async () => {
+    request.mockResolvedValue({ type: "harness_models", catalogs: [catalog()] });
+    app.setStatus("online");
+    startModelWatch();
+    await vi.waitFor(() => expect(getModelState().loaded).toBe(true));
+    request.mockResolvedValue({
+      type: "harness_models",
+      catalogs: [catalog({ harness: "codex", revision: 1 })],
+    });
+    // ADR-115: the front changes with no offline step in between.
+    app.changeClient();
+    expect(request).toHaveBeenCalledTimes(2);
+    // The other computer's lists replace the last one's, whatever their
+    // revisions.
+    await vi.waitFor(() => expect(getModelState().catalogs.codex).toBeDefined());
+    expect(getModelState().catalogs.claude_code).toBeUndefined();
+  });
+
   it("follows catalogue events from the daemon", () => {
     startModelWatch();
-    emitHarnessModelsFrame(catalog({ harness: "codex", status: "detecting", models: [] }));
+    emitHarnessModelsFrame(SOURCE, catalog({ harness: "codex", status: "detecting", models: [] }));
     expect(getModelState().catalogs.codex?.status).toBe("detecting");
     emitHarnessModelsFrame(
+      SOURCE,
       catalog({
         harness: "codex",
         models: [
@@ -148,8 +181,11 @@ describe("harness model store", () => {
     let answer: (value: unknown) => void = () => {};
     request.mockReturnValue(new Promise((resolve) => (answer = resolve)));
     const pending = refreshModels("claude_code");
-    emitHarnessModelsFrame(catalog({ models: [], status: "error", error: "x", revision: 12 }));
-    emitHarnessModelsFrame(catalog({ revision: 13 }));
+    emitHarnessModelsFrame(
+      SOURCE,
+      catalog({ models: [], status: "error", error: "x", revision: 12 }),
+    );
+    emitHarnessModelsFrame(SOURCE, catalog({ revision: 13 }));
     answer({
       type: "harness_models",
       catalogs: [catalog({ refreshing: true, revision: 11 })],
@@ -161,9 +197,9 @@ describe("harness model store", () => {
     expect(modelsFor("claude_code")).toHaveLength(2);
 
     // An older event is ignored as well; an equal or newer one applies.
-    emitHarnessModelsFrame(catalog({ models: [], revision: 12 }));
+    emitHarnessModelsFrame(SOURCE, catalog({ models: [], revision: 12 }));
     expect(modelsFor("claude_code")).toHaveLength(2);
-    emitHarnessModelsFrame(catalog({ models: [], revision: 14 }));
+    emitHarnessModelsFrame(SOURCE, catalog({ models: [], revision: 14 }));
     expect(modelsFor("claude_code")).toHaveLength(0);
   });
 
@@ -182,7 +218,7 @@ describe("harness model store", () => {
     request.mockReturnValue(new Promise((resolve) => (answer = resolve)));
     app.setStatus("online");
     // Its events and its reply both count in the new connection.
-    emitHarnessModelsFrame(catalog({ harness: "opencode", revision: 5 }));
+    emitHarnessModelsFrame(SOURCE, catalog({ harness: "opencode", revision: 5 }));
     answer({
       type: "harness_models",
       catalogs: [
@@ -211,9 +247,9 @@ describe("harness model store", () => {
     expect(modelsFor("opencode")).toHaveLength(2);
 
     // Within the connection the higher revision still wins.
-    emitHarnessModelsFrame(catalog({ models: [], revision: 2 }));
+    emitHarnessModelsFrame(SOURCE, catalog({ models: [], revision: 2 }));
     expect(modelsFor("claude_code").map((model) => model.id)).toEqual(["other-host"]);
-    emitHarnessModelsFrame(catalog({ models: [], revision: 6 }));
+    emitHarnessModelsFrame(SOURCE, catalog({ models: [], revision: 6 }));
     expect(modelsFor("claude_code")).toEqual([]);
   });
 
@@ -271,8 +307,11 @@ describe("harness model store", () => {
     vi.useFakeTimers();
     try {
       startModelWatch();
-      emitHarnessModelsFrame(catalog({ status: "detecting", models: [], refreshing: true }));
-      emitHarnessModelsFrame(catalog({ revision: 11 }));
+      emitHarnessModelsFrame(
+        SOURCE,
+        catalog({ status: "detecting", models: [], refreshing: true }),
+      );
+      emitHarnessModelsFrame(SOURCE, catalog({ revision: 11 }));
       await vi.advanceTimersByTimeAsync(STUCK_REREAD_MS * 2);
       expect(request).not.toHaveBeenCalled();
     } finally {
@@ -294,7 +333,7 @@ describe("harness model store", () => {
     expect(modelsFor("acp", "agent-a")).toEqual([]);
     expect(modelsFor("acp", "agent-b").map((model) => model.id)).toEqual(["default", "model-a"]);
     // An agent's event never lands on another agent's list.
-    emitHarnessModelsFrame(catalog({ harness: "acp", agent_id: "agent-a", revision: 11 }));
+    emitHarnessModelsFrame(SOURCE, catalog({ harness: "acp", agent_id: "agent-a", revision: 11 }));
     expect(modelsFor("acp", "agent-a")).toHaveLength(2);
     expect(getModelState().catalogs["acp:agent-b"]?.revision).toBe(10);
   });

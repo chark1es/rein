@@ -20,6 +20,13 @@ import {
 } from "./client";
 import { diagnoseConnection } from "./connectionStatus";
 import { clientSource, errorWords, ReinRequestError } from "./errors";
+import {
+  onAccountLimitsFrame,
+  onHarnessModelsFrame,
+  onScheduleFrame,
+  onUsageFrame,
+  setFrameFront,
+} from "./frames";
 import type { EventEnvelope, ReadyInfo, Transport, TransportHandlers } from "./types";
 import { isProtocolToken } from "./ws";
 
@@ -642,6 +649,45 @@ describe("ReinClient", () => {
         steer: false,
       }),
     ).rejects.toMatchObject({ proto: { code: "unsupported" } });
+  });
+
+  it("names itself as the source of every feature frame, so a background one is dropped", async () => {
+    const transport = new FakeTransport();
+    const { client } = harness(() => transport);
+    const seen: string[] = [];
+    const stops = [
+      onUsageFrame((event) => seen.push(`usage:${event.type}`)),
+      onHarnessModelsFrame(() => seen.push("models")),
+      onScheduleFrame(() => seen.push("schedule")),
+      onAccountLimitsFrame(() => seen.push("limits")),
+    ];
+    const send = () => {
+      transport.frame({
+        kind: "usage_event",
+        event: { type: "schedule_changed", schedule: null },
+      } as ServerFrame);
+      transport.frame({ kind: "harness_models_event", catalog: {} } as ServerFrame);
+      transport.frame({
+        kind: "schedule_event",
+        event: { kind: "removed", task_id: "task_1" },
+      } as ServerFrame);
+      transport.frame({ kind: "account_limits_changed", report: {} } as ServerFrame);
+    };
+    client.start();
+    await settle();
+    try {
+      // Another client is in front: this one is kept in the background.
+      setFrameFront((source) => source !== client);
+      send();
+      expect(seen).toEqual([]);
+      setFrameFront((source) => source === client);
+      send();
+      expect(seen).toEqual(["usage:schedule_changed", "models", "schedule", "limits"]);
+    } finally {
+      setFrameFront(null);
+      for (const stop of stops) stop();
+      client.stop();
+    }
   });
 
   it("drops duplicate and out-of-order events by sequence", async () => {

@@ -534,6 +534,75 @@ describe("every computer at once (ADR-115)", () => {
     mcp.setMcpRequesterForTests(null);
   });
 
+  it("keeps a background computer's feature frames out of the front's stores", async () => {
+    const frames = await import("@/lib/client/frames");
+    const models = await import("@/features/models/modelStore");
+    const schedules = await import("@/features/schedules/store");
+    const usage = await import("@/features/usage/usageStore");
+    models.startModelWatch();
+    usage.startUsageWatch();
+    const stopSchedules = frames.onScheduleFrame(schedules.applyScheduleEvent);
+    const local = clientNamed("local");
+    const laptop = clientNamed("laptop");
+    const catalog = {
+      harness: "claude_code",
+      status: "ready",
+      models: [
+        { id: "laptop-only", display_name: null, description: null, is_default: true, efforts: [] },
+      ],
+      source: { kind: "harness" },
+      fetched_at: "2026-01-01T00:00:00.000Z",
+      error: null,
+      refreshing: false,
+      revision: 999,
+    } as never;
+    const task = { task_id: "task_laptop", name: "Laptop task" } as never;
+    const limit = {
+      harness: "claude_code",
+      thread_id: "t_1",
+      observed_at: "2026-01-01T00:00:00.000Z",
+    } as never;
+    const modelsBefore = models.getModelState();
+    const schedulesBefore = schedules.getSchedulesState();
+    const usageBefore = usage.getUsageState();
+    const listsBefore = local.requests.filter((body) => body.type === "list_threads").length;
+    const laptopListsBefore = laptop.requests.filter((body) => body.type === "list_threads").length;
+
+    frames.emitHarnessModelsFrame(laptop, catalog);
+    frames.emitScheduleFrame(laptop, { kind: "upserted", task });
+    frames.emitUsageFrame(laptop, { type: "schedule_changed", schedule: null });
+    frames.emitUsageFrame(laptop, { type: "limit_status", status: limit });
+    frames.emitUsageFrame(laptop, {
+      type: "usage_tick",
+      thread_id: "t_1",
+      run_id: "r_1",
+      usage: { input_tokens: 1, output_tokens: 1 },
+      tps: 1,
+      elapsed_ms: 1,
+      tool_ms: 0,
+      at: "2026-01-01T00:00:00.000Z",
+    } as never);
+    await settle();
+
+    expect(models.getModelState()).toBe(modelsBefore);
+    expect(schedules.getSchedulesState()).toBe(schedulesBefore);
+    expect(usage.getUsageState()).toBe(usageBefore);
+    expect(local.requests.filter((body) => body.type === "list_threads")).toHaveLength(listsBefore);
+    expect(laptop.requests.filter((body) => body.type === "list_threads")).toHaveLength(
+      laptopListsBefore,
+    );
+
+    // The same frames from the computer in front land.
+    frames.emitScheduleFrame(local, { kind: "upserted", task });
+    expect(schedules.getSchedulesState().tasks).toHaveLength(1);
+    frames.emitUsageFrame(local, { type: "schedule_changed", schedule: null });
+    await settle();
+    expect(local.requests.filter((body) => body.type === "list_threads").length).toBe(
+      listsBefore + 1,
+    );
+    stopSchedules();
+  });
+
   it("splits merged ids back into computer and thread", () => {
     expect(splitThreadId("t_9")).toEqual({ machine: null, threadId: "t_9" });
     expect(splitThreadId(scopedThreadId(LAPTOP, "t_9"))).toEqual({
