@@ -19,7 +19,7 @@
 import type { HarnessKind, HostId, ThreadSection, ThreadSummary } from "@/gen";
 import { hostEnabled } from "@/lib/host-switch";
 import type { Route } from "@/lib/router";
-import type { AppState, DropOverlay, ThreadFilterState } from "@/lib/store/appStore";
+import type { AppState, DropOverlay, ThreadFilterState, UiState } from "@/lib/store/appStore";
 import { withPlacement } from "@/lib/threadDrop";
 import { parseSearchQuery, threadMatches } from "@/lib/threadSearch";
 
@@ -287,7 +287,16 @@ export type InboxLayout = { workingSection: boolean; groupByProject: boolean };
  * and filter. Project folders turn the Working section off and sort Active by
  * the last send, as T3's grouped mode does.
  */
-export function inboxForState(state: AppState, now: number, layout: InboxLayout): InboxPartition {
+/**
+ * The parts of the app state the inbox is built from. A component reads these
+ * fields one by one (`useInboxInput`), never the whole state, so a streamed
+ * token, which changes only a thread's log, does not rebuild the list (ADR-114).
+ */
+export type InboxInput = Pick<AppState, "threads" | "dropOverlay" | "hosts"> & {
+  ui: Pick<UiState, "query" | "filter">;
+};
+
+export function inboxForState(state: InboxInput, now: number, layout: InboxLayout): InboxPartition {
   const visible = Object.values(state.threads)
     .map(withDrop(state.dropOverlay))
     .filter(

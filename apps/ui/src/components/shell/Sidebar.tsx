@@ -68,6 +68,7 @@ import { forgetMachine, pickMachine, useRemote } from "@/features/remote/remoteS
 import { loadSkills, useSkills } from "@/features/skills/store";
 import { useThreadSettings } from "@/features/threads/settings";
 import { SidebarUpdatePill } from "@/features/updates/SidebarUpdatePill";
+import { useInboxInput } from "@/hooks/use-inbox-input";
 import { useInboxNow, useNow } from "@/hooks/use-now";
 import { errorWords } from "@/lib/client/errors";
 import { harnessLabel, machineSeed } from "@/lib/entities";
@@ -637,7 +638,7 @@ function ThreadsSidebar() {
   const { problem: connectionProblem } = useConnectionProblem({ effects: false });
   // A phone with no computer is not offline (ADR-083).
   const noComputer = useApp((state) => state.noComputer);
-  const state = useApp((s) => s);
+  const inboxInput = useInboxInput();
   const settings = useThreadSettings();
   // Advances the moment a snooze wakes, so the thread leaves Snoozed on time.
   const now = useInboxNow(Object.values(threads));
@@ -647,11 +648,11 @@ function ThreadsSidebar() {
   const grouped = settings.groupByProject;
   const parts = useMemo(
     () =>
-      inboxForState(state, now, {
+      inboxForState(inboxInput, now, {
         workingSection: settings.workingSection,
         groupByProject: grouped,
       }),
-    [state, now, settings.workingSection, grouped],
+    [inboxInput, now, settings.workingSection, grouped],
   );
   const projects = useProjects((value) => value.projects);
   const prefs = useProjects((value) => value.prefs);

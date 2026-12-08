@@ -71,5 +71,9 @@
     "useTyped": "使用“{{model}}”",
     "noMatch": "没有匹配的模型。",
     "current": "（当前）"
+  },
+  "paneLoadFailed": {
+    "title": "此页面未能加载",
+    "body": "无法获取它的代码。可能你处于离线状态，或者此窗口打开后 rein 已更新。重试会再次加载它，必要时会重新载入 rein。"
   }
 }

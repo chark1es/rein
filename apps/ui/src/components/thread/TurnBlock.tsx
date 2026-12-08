@@ -10,7 +10,7 @@ import {
   PauseIcon,
   PencilLineIcon,
 } from "lucide-react";
-import type { ReactNode } from "react";
+import { memo, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
 
 import { AgentGlyph } from "@/components/agent/AgentGlyph";
@@ -51,7 +51,7 @@ function AssistantMessage({ item, streaming }: { item: MessageItem; streaming: b
   // `data-find-item` lets find in thread highlight inside it (ADR-110).
   return (
     <div className="q-msg" data-cite-source="" data-find-item={item.itemId}>
-      <Markdown text={text} interceptHtmlLinks />
+      <Markdown text={text} interceptHtmlLinks streaming={streaming} />
       {streaming ? null : (
         <div className="q-msg-foot">
           <MessageCopyButton text={item.text} />
@@ -308,7 +308,7 @@ function Item({ item, threadId, turnId }: { item: TurnItem; threadId: string; tu
   }
 }
 
-export function TurnBlock({
+function TurnBlockView({
   turn,
   turns,
   threadId,
@@ -511,3 +511,29 @@ export function TurnBlock({
     </div>
   );
 }
+
+type TurnBlockProps = Parameters<typeof TurnBlockView>[0];
+
+/**
+ * Props are equal for a row when nothing it draws can differ. `turns` is read
+ * only to tell whether the row can be forked from, so a new `turns` array
+ * (every streamed token makes one) redraws a row only when that answer
+ * changes (ADR-114).
+ */
+function sameTurnBlock(previous: TurnBlockProps, next: TurnBlockProps): boolean {
+  for (const key of Object.keys(next) as Array<keyof TurnBlockProps>) {
+    if (key === "turns") continue;
+    if (!Object.is(previous[key], next[key])) return false;
+  }
+  if (Object.keys(previous).length !== Object.keys(next).length) return false;
+  return (
+    previous.turns === next.turns ||
+    forkableTurn(previous.turn, previous.turns) === forkableTurn(next.turn, next.turns)
+  );
+}
+
+/**
+ * One row of the stream. Memoised: the fold keeps a turn's identity until an
+ * event touches it, so a streamed token redraws its own turn and no other.
+ */
+export const TurnBlock = memo(TurnBlockView, sameTurnBlock);

@@ -1,5 +1,5 @@
 import { CheckIcon, CopyIcon } from "lucide-react";
-import { useEffect, useMemo, useState } from "react";
+import { createContext, memo, useContext, useEffect, useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
 import ReactMarkdown, { type Components, type Options } from "react-markdown";
 import rehypeRaw from "rehype-raw";
@@ -7,6 +7,8 @@ import rehypeSanitize, { defaultSchema } from "rehype-sanitize";
 import remarkGfm from "remark-gfm";
 
 import { previewLinkOpens, previewPathFromLink } from "@/features/preview/htmlPreview";
+import { cachedHighlight, rememberHighlight } from "@/lib/highlightCache";
+import { splitMarkdownBlocks } from "@/lib/markdownBlocks";
 import { openPreview, resolvedTheme, useApp } from "@/lib/store/appStore";
 import { cn } from "@/lib/utils";
 
@@ -15,10 +17,22 @@ function languageOf(className: string | undefined): string | null {
   return match?.[1] ?? null;
 }
 
+/**
+ * True inside the block of a reply that is still being written. Its code is
+ * not highlighted until it stops changing: Shiki on every token is the
+ * costliest part of a streaming reply, and the colours would flicker anyway.
+ */
+const StreamingBlock = createContext(false);
+
 function CodeBlock({ code, language }: { code: string; language: string | null }) {
   const theme = useApp((state) => state.ui.theme);
-  const resolved = resolvedTheme(theme);
-  const [html, setHtml] = useState<string | null>(null);
+  const shikiTheme =
+    resolvedTheme(theme) === "dark" ? "github-dark-default" : "github-light-default";
+  const streaming = useContext(StreamingBlock);
+  // A block seen before paints highlighted at once instead of plain first.
+  const [html, setHtml] = useState<string | null>(() =>
+    language ? cachedHighlight(code, language, shikiTheme) : null,
+  );
   const { t } = useTranslation(["thread", "common"]);
   const [copied, setCopied] = useState(false);
 
@@ -27,14 +41,21 @@ function CodeBlock({ code, language }: { code: string; language: string | null }
       setHtml(null);
       return;
     }
+    const cached = cachedHighlight(code, language, shikiTheme);
+    if (cached !== null) {
+      setHtml(cached);
+      return;
+    }
+    if (streaming) {
+      setHtml(null);
+      return;
+    }
     let cancelled = false;
     void (async () => {
       try {
         const { codeToHtml } = await import("shiki");
-        const output = await codeToHtml(code, {
-          lang: language,
-          theme: resolved === "dark" ? "github-dark-default" : "github-light-default",
-        });
+        const output = await codeToHtml(code, { lang: language, theme: shikiTheme });
+        rememberHighlight(code, language, shikiTheme, output);
         if (!cancelled) setHtml(output);
       } catch {
         if (!cancelled) setHtml(null);
@@ -43,7 +64,7 @@ function CodeBlock({ code, language }: { code: string; language: string | null }
     return () => {
       cancelled = true;
     };
-  }, [code, language, resolved]);
+  }, [code, language, shikiTheme, streaming]);
 
   const copy = () => {
     void navigator.clipboard?.writeText(code).then(() => {
@@ -193,12 +214,36 @@ function forgeComponents(base: Components): Components {
   };
 }
 
+const REMARK_PLUGINS: NonNullable<Options["remarkPlugins"]> = [remarkGfm];
+
+/** One block of a message; a finished block is parsed once and kept. */
+const MarkdownBlock = memo(function MarkdownBlock({
+  text,
+  components,
+  rehypePlugins,
+}: {
+  text: string;
+  components: Components;
+  rehypePlugins: Options["rehypePlugins"];
+}) {
+  return (
+    <ReactMarkdown
+      remarkPlugins={REMARK_PLUGINS}
+      rehypePlugins={rehypePlugins}
+      components={components}
+    >
+      {text}
+    </ReactMarkdown>
+  );
+});
+
 /** Markdown for one message. Highlighting loads only when code appears. */
 export function Markdown({
   text,
   className,
   interceptHtmlLinks = false,
   forgeHtml = false,
+  streaming = false,
 }: {
   text: string;
   className?: string;
@@ -210,21 +255,30 @@ export function Markdown({
    * Agent output keeps raw HTML as text.
    */
   forgeHtml?: boolean;
+  /** The text is still arriving: its last block's code is left plain. */
+  streaming?: boolean;
 }) {
-  const memo = useMemo(() => text, [text]);
   const components = useMemo(() => {
     const base = markdownComponents(interceptHtmlLinks);
     return forgeHtml ? forgeComponents(base) : base;
   }, [interceptHtmlLinks, forgeHtml]);
+  const rehypePlugins = forgeHtml ? FORGE_REHYPE : undefined;
+  // Cut into blocks that render alone, so a growing reply parses only its
+  // open tail (ADR-114). Forge HTML may run across blank lines: kept whole.
+  const blocks = useMemo(() => (forgeHtml ? null : splitMarkdownBlocks(text)), [text, forgeHtml]);
+  const parts = blocks ?? [text];
   return (
     <div className={cn("stream-prose", forgeHtml && "md-forge", className)}>
-      <ReactMarkdown
-        remarkPlugins={[remarkGfm]}
-        rehypePlugins={forgeHtml ? FORGE_REHYPE : undefined}
-        components={components}
-      >
-        {memo}
-      </ReactMarkdown>
+      {parts.map((part, index) => (
+        <StreamingBlock.Provider
+          // Blocks only grow at the end, so a position names the same block.
+          // biome-ignore lint/suspicious/noArrayIndexKey: see above
+          key={index}
+          value={streaming && index === parts.length - 1}
+        >
+          <MarkdownBlock text={part} components={components} rehypePlugins={rehypePlugins} />
+        </StreamingBlock.Provider>
+      ))}
     </div>
   );
 }

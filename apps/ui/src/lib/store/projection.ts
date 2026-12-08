@@ -236,24 +236,6 @@ export function createThreadLog(): ThreadLog {
   };
 }
 
-function cloneLog(log: ThreadLog): ThreadLog {
-  return {
-    turns: log.turns.map((turn) => ({ ...turn, items: [...turn.items] })),
-    nextSeq: log.nextSeq,
-    loaded: log.loaded,
-    loading: log.loading,
-    approvals: { ...log.approvals },
-    pending: [...log.pending],
-    guestRequests: [...log.guestRequests],
-    cutTurns: [...log.cutTurns],
-    ...(log.cached ? { cached: true } : {}),
-    ...(log.truncated ? { truncated: true } : {}),
-    ...(log.saved ? { saved: true } : {}),
-    ...(log.held ? { held: log.held } : {}),
-    ...(log.heldOverflow ? { heldOverflow: true } : {}),
-  };
-}
-
 /**
  * Whether a turn is one an agent really ran.
  *
@@ -275,12 +257,65 @@ export function latestRealTurn(turns: readonly StreamTurn[] | undefined): Stream
   return null;
 }
 
-function latestRunningTurn(log: ThreadLog): StreamTurn | null {
-  for (let index = log.turns.length - 1; index >= 0; index -= 1) {
-    const turn = log.turns[index];
-    if (turn && turn.status === "running") return turn;
+/**
+ * A log being folded, copied on first write (ADR-114).
+ *
+ * The fold never changes what it was given. The log object and its `turns`
+ * array are copied once, the first time an event changes anything; a turn is
+ * copied once, the first time an event touches it; item objects are replaced,
+ * never edited. Everything an event did not touch keeps its identity, so a
+ * row whose turn did not change can skip rendering, and a replay folds a
+ * batch of pages into one draft instead of copying every turn per event.
+ */
+type Draft = {
+  log: ThreadLog;
+  /** `log` is this draft's own copy, with its own `turns` array. */
+  writable: boolean;
+  /** Turns this draft copied or created, which it may change in place. */
+  owned: Set<StreamTurn>;
+};
+
+function startDraft(source: ThreadLog): Draft {
+  return { log: source, writable: false, owned: new Set() };
+}
+
+function writable(draft: Draft): ThreadLog {
+  if (!draft.writable) {
+    draft.log = { ...draft.log, turns: [...draft.log.turns] };
+    draft.writable = true;
   }
-  return null;
+  return draft.log;
+}
+
+/** The turn at `index`, copied into the draft if it is not already its own. */
+function ownTurnAt(draft: Draft, index: number): StreamTurn {
+  const log = writable(draft);
+  const turn = log.turns[index] as StreamTurn;
+  if (draft.owned.has(turn)) return turn;
+  const copy: StreamTurn = { ...turn, items: [...turn.items] };
+  log.turns[index] = copy;
+  draft.owned.add(copy);
+  return copy;
+}
+
+function addTurn(draft: Draft, turn: StreamTurn): void {
+  writable(draft).turns.push(turn);
+  draft.owned.add(turn);
+}
+
+/** Newest first: almost every event lands on one of the last rows. */
+function turnIndex(log: ThreadLog, turnId: TurnId): number {
+  for (let index = log.turns.length - 1; index >= 0; index -= 1) {
+    if (log.turns[index]?.id === turnId) return index;
+  }
+  return -1;
+}
+
+function latestRunningTurnIndex(log: ThreadLog): number {
+  for (let index = log.turns.length - 1; index >= 0; index -= 1) {
+    if (log.turns[index]?.status === "running") return index;
+  }
+  return -1;
 }
 
 /** A row that shows a person's prompt, not the daemon turn behind it. */
@@ -295,21 +330,17 @@ function isCue(turn: StreamTurn): boolean {
  * followed. When that turn is already settled, the last cue would otherwise
  * take the row and show the person's prompt as an agent-styled block.
  */
-function lastDaemonTurn(log: ThreadLog): StreamTurn | null {
+function lastDaemonTurnIndex(log: ThreadLog): number {
   for (let index = log.turns.length - 1; index >= 0; index -= 1) {
     const turn = log.turns[index];
-    if (turn && !isCue(turn)) return turn;
+    if (turn && !isCue(turn)) return index;
   }
-  return null;
+  return -1;
 }
 
-function findTurn(log: ThreadLog, turnId: TurnId): StreamTurn | null {
-  return log.turns.find((turn) => turn.id === turnId) ?? null;
-}
-
-function ensureTurn(log: ThreadLog, turnId: TurnId, startedAt: string): StreamTurn {
-  const existing = findTurn(log, turnId);
-  if (existing) return existing;
+function ensureTurn(draft: Draft, turnId: TurnId, startedAt: string): StreamTurn {
+  const index = turnIndex(draft.log, turnId);
+  if (index >= 0) return ownTurnAt(draft, index);
   const turn: StreamTurn = {
     id: turnId,
     startedAt,
@@ -318,7 +349,7 @@ function ensureTurn(log: ThreadLog, turnId: TurnId, startedAt: string): StreamTu
     usage: null,
     changes: null,
   };
-  log.turns.push(turn);
+  addTurn(draft, turn);
   return turn;
 }
 
@@ -326,6 +357,11 @@ function messageExists(log: ThreadLog, itemId: string): boolean {
   return log.turns.some((turn) =>
     turn.items.some((item) => item.kind === "message" && item.itemId === itemId),
   );
+}
+
+/** Whether a copied (imported) cue names this daemon turn. */
+function hasImportedCue(log: ThreadLog, turnId: TurnId): boolean {
+  return log.turns.some((candidate) => candidate.forkTurnId === turnId && candidate.imported);
 }
 
 function upsertTool(turn: StreamTurn, toolCall: ToolCall): void {
@@ -358,33 +394,70 @@ function upsertDelegated(turn: StreamTurn, item: DelegatedItem): void {
   }
 }
 
+function messageIndex(turn: StreamTurn, itemId: string): number {
+  return turn.items.findIndex((item) => item.kind === "message" && item.itemId === itemId);
+}
+
 /**
  * Fold one protocol event into a thread log.
  *
  * Every thread-scoped event names its thread and turn, so no ownership is
- * inferred from "the last event we saw".
+ * inferred from "the last event we saw". The result shares every turn the
+ * event did not touch with `source`, and is `source` itself when the event
+ * changed nothing.
  */
 export function foldEvent(
   source: ThreadLog,
   event: Event,
   options: { at?: string } = {},
 ): ThreadLog {
-  if (event.type === "thread_upserted") return source;
+  const draft = startDraft(source);
+  foldInto(draft, event, options.at ?? new Date().toISOString());
+  return draft.log;
+}
 
-  const log = cloneLog(source);
-  const at = options.at ?? new Date().toISOString();
+/**
+ * Folds events in sequence order onto a log, skipping any at or below its
+ * cursor and moving the cursor to the last one folded.
+ *
+ * One draft serves the whole batch, so each turn is copied at most once
+ * however many events touch it: a replay of N events costs O(N), not
+ * O(N × turns) (ADR-114).
+ */
+export function foldEvents(
+  source: ThreadLog,
+  entries: Iterable<{ seq: number; event: Event }>,
+): ThreadLog {
+  const draft = startDraft(source);
+  for (const { seq, event } of entries) {
+    if (seq <= draft.log.nextSeq) continue;
+    foldInto(draft, event, new Date().toISOString());
+    writable(draft).nextSeq = seq;
+  }
+  return draft.log;
+}
+
+function foldInto(draft: Draft, event: Event, at: string): void {
+  if (event.type === "thread_upserted") return;
 
   // A turn an edit removed is gone for good, and a new turn never reuses an id.
   // A late event from one of them (a steer written after its turn settled) must
   // not fold it back into the transcript behind the cut.
-  if ("turn_id" in event && event.turn_id !== undefined && log.cutTurns.includes(event.turn_id)) {
-    return log;
+  if (
+    "turn_id" in event &&
+    event.turn_id !== undefined &&
+    draft.log.cutTurns.includes(event.turn_id)
+  ) {
+    return;
   }
 
   switch (event.type) {
     case "turn_started": {
-      let existing = findTurn(log, event.turn_id);
-      if (!existing) {
+      const index = turnIndex(draft.log, event.turn_id);
+      let existing: StreamTurn;
+      if (index >= 0) {
+        existing = ownTurnAt(draft, index);
+      } else {
         existing = {
           id: event.turn_id,
           startedAt: event.started_at,
@@ -394,7 +467,7 @@ export function foldEvent(
           changes: null,
           ...(event.harness ? { harness: event.harness } : {}),
         };
-        log.turns.push(existing);
+        addTurn(draft, existing);
       }
       existing.status = "running";
       if (!existing.startedAt) existing.startedAt = event.started_at;
@@ -402,12 +475,8 @@ export function foldEvent(
       // A copied turn's cue already says it came from a finished conversation.
       // Mark the daemon row too, so a prompt-only copy (whose own row stays
       // empty) never shows a "Finished" receipt it did not earn.
-      if (
-        log.turns.some((candidate) => candidate.forkTurnId === event.turn_id && candidate.imported)
-      ) {
-        existing.imported = true;
-      }
-      return log;
+      if (hasImportedCue(draft.log, event.turn_id)) existing.imported = true;
+      return;
     }
 
     case "harness_switched": {
@@ -415,21 +484,22 @@ export function foldEvent(
       // when its own `TurnStarted` predates the field. Backfilling from the
       // divider is what keeps an older turn labelled with the provider that
       // really ran it instead of the thread's current one.
-      for (const turn of log.turns) {
-        if (!turn.divider && !turn.harness) turn.harness = event.from;
+      for (let index = 0; index < draft.log.turns.length; index += 1) {
+        const turn = draft.log.turns[index] as StreamTurn;
+        if (!turn.divider && !turn.harness) ownTurnAt(draft, index).harness = event.from;
       }
       const id = `switch:${event.from}:${event.to}:${at}`;
+      // A switch always happens between turns. A new row keeps it in
+      // chronological place and keeps both neighbouring turns intact; the
+      // same event folded twice is not shown twice.
+      if (turnIndex(draft.log, id) >= 0) return;
       const item: HarnessSwitchItem = {
         kind: "harness_switch",
         itemId: id,
         from: event.from,
         to: event.to,
       };
-      // A switch always happens between turns. A new row keeps it in
-      // chronological place and keeps both neighbouring turns intact; the
-      // same event folded twice is not shown twice.
-      if (log.turns.some((turn) => turn.id === id)) return log;
-      log.turns.push({
+      addTurn(draft, {
         id,
         startedAt: at,
         status: "completed",
@@ -438,7 +508,7 @@ export function foldEvent(
         changes: null,
         divider: true,
       });
-      return log;
+      return;
     }
 
     case "thread_moved": {
@@ -464,13 +534,11 @@ export function foldEvent(
     }
 
     case "message_delta": {
-      const turn = ensureTurn(log, event.turn_id, at);
-      const existing = turn.items.find(
-        (item): item is MessageItem => item.kind === "message" && item.itemId === event.item_id,
-      );
+      const turn = ensureTurn(draft, event.turn_id, at);
+      const index = messageIndex(turn, event.item_id);
+      const existing = index >= 0 ? (turn.items[index] as MessageItem) : null;
       if (existing) {
-        existing.text += event.text;
-        existing.streaming = true;
+        turn.items[index] = { ...existing, text: existing.text + event.text, streaming: true };
       } else {
         turn.items.push({
           kind: "message",
@@ -482,7 +550,7 @@ export function foldEvent(
         });
       }
       turn.status = "running";
-      return log;
+      return;
     }
 
     case "item_completed": {
@@ -495,18 +563,21 @@ export function foldEvent(
       const imported = event.at != null;
       if (item.kind === "message") {
         if (item.role === "user") {
-          if (messageExists(log, item.item_id)) return log;
+          if (messageExists(draft.log, item.item_id)) return;
           // A row sent with a client message id carries the item id the
           // daemon journals it under (ADR-093). A keyed item replaces only the
           // row with its id: never a different reply with the same words, or
           // one still waiting. Equal text matches only an item a daemon named
           // itself, and only a row actually sent to such a daemon.
+          const pending = draft.log.pending;
           const pendingIndex = item.item_id.startsWith("item_client_")
-            ? log.pending.findIndex((message) => message.id === item.item_id)
-            : log.pending.findIndex(
+            ? pending.findIndex((message) => message.id === item.item_id)
+            : pending.findIndex(
                 (message) => message.legacy === true && message.text.trim() === item.text.trim(),
               );
-          if (pendingIndex >= 0) log.pending.splice(pendingIndex, 1);
+          if (pendingIndex >= 0) {
+            writable(draft).pending = pending.filter((_, index) => index !== pendingIndex);
+          }
           const cue: StreamTurn = {
             id: `cue:user:${item.item_id}`,
             startedAt: itemAt,
@@ -535,31 +606,29 @@ export function foldEvent(
           // from: leaving `forkTurnId` unset is what refuses it. The same rule
           // as the daemon's replay, where such a prompt is never attached to a
           // later turn that already has one.
-          const owner = log.turns.find((candidate) => candidate.id === turn_id);
+          const ownerIndex = turnIndex(draft.log, turn_id);
+          const owner = ownerIndex >= 0 ? draft.log.turns[ownerIndex] : undefined;
           const queuedBehindAnOpenTurn =
             owner !== undefined &&
             owner.status === "running" &&
-            log.turns.some(
+            draft.log.turns.some(
               (candidate) => candidate.id.startsWith("cue:") && candidate.forkTurnId === turn_id,
             );
           if (!queuedBehindAnOpenTurn) cue.forkTurnId = turn_id;
           if (imported) cue.imported = true;
-          log.turns.push(cue);
-          return log;
+          addTurn(draft, cue);
+          return;
         }
 
-        const turn = ensureTurn(log, turn_id, itemAt);
+        const turn = ensureTurn(draft, turn_id, itemAt);
         if (imported) {
           turn.imported = true;
           turn.status = "completed";
         }
-        const existing = turn.items.find(
-          (candidate): candidate is MessageItem =>
-            candidate.kind === "message" && candidate.itemId === item.item_id,
-        );
+        const index = messageIndex(turn, item.item_id);
+        const existing = index >= 0 ? (turn.items[index] as MessageItem) : null;
         if (existing) {
-          existing.text = item.text;
-          existing.streaming = false;
+          turn.items[index] = { ...existing, text: item.text, streaming: false };
         } else {
           turn.items.push({
             kind: "message",
@@ -570,10 +639,10 @@ export function foldEvent(
             streaming: false,
           });
         }
-        return log;
+        return;
       }
 
-      const turn = ensureTurn(log, turn_id, itemAt);
+      const turn = ensureTurn(draft, turn_id, itemAt);
       if (imported) {
         turn.imported = true;
         turn.status = "completed";
@@ -594,21 +663,22 @@ export function foldEvent(
           agentState: item.agent_state,
         });
       }
-      return log;
+      return;
     }
 
     case "subagent_spawned":
     case "subagent_updated":
     case "subagent_finished": {
       const subagent = event.subagent;
-      for (const turn of log.turns) {
-        const index = turn.items.findIndex(
+      for (let turnAt = 0; turnAt < draft.log.turns.length; turnAt += 1) {
+        const found = (draft.log.turns[turnAt] as StreamTurn).items.findIndex(
           (item) => item.kind === "delegated" && item.subagentId === subagent.subagent_id,
         );
-        if (index < 0) continue;
-        const current = turn.items[index];
+        if (found < 0) continue;
+        const turn = ownTurnAt(draft, turnAt);
+        const current = turn.items[found];
         if (current?.kind !== "delegated") continue;
-        turn.items[index] = {
+        turn.items[found] = {
           ...current,
           threadId: subagent.child_thread_id,
           task: subagent.task,
@@ -619,19 +689,19 @@ export function foldEvent(
           agentState: subagent.agent_state,
         };
       }
-      return log;
+      return;
     }
 
     case "tool_call": {
-      const turn = ensureTurn(log, event.turn_id, event.tool_call.started_at);
+      const turn = ensureTurn(draft, event.turn_id, event.tool_call.started_at);
       upsertTool(turn, event.tool_call);
-      return log;
+      return;
     }
 
     case "plan": {
       // ACP sends the whole plan on every update, so the newest list replaces
       // the previous one instead of appending another block per step.
-      const turn = ensureTurn(log, event.turn_id, at);
+      const turn = ensureTurn(draft, event.turn_id, at);
       const item: PlanItem = {
         kind: "plan",
         itemId: `plan:${event.turn_id}`,
@@ -644,11 +714,11 @@ export function foldEvent(
         turn.items.push(item);
       }
       turn.status = "running";
-      return log;
+      return;
     }
 
     case "approval_requested": {
-      const turn = ensureTurn(log, event.turn_id, at);
+      const turn = ensureTurn(draft, event.turn_id, at);
       const id = `approval:${event.approval_id}`;
       if (!turn.items.some((item) => item.kind === "approval" && item.itemId === id)) {
         turn.items.push({
@@ -660,16 +730,20 @@ export function foldEvent(
           options: event.options,
         });
       }
-      log.approvals[event.approval_id] = log.approvals[event.approval_id] ?? { status: "pending" };
-      return log;
+      if (!draft.log.approvals[event.approval_id]) {
+        const log = writable(draft);
+        log.approvals = { ...log.approvals, [event.approval_id]: { status: "pending" } };
+      }
+      return;
     }
 
     case "approval_resolved": {
-      log.approvals[event.approval_id] = {
-        ...log.approvals[event.approval_id],
-        status: "resolved",
+      const log = writable(draft);
+      log.approvals = {
+        ...log.approvals,
+        [event.approval_id]: { ...log.approvals[event.approval_id], status: "resolved" },
       };
-      return log;
+      return;
     }
 
     case "guest_requested": {
@@ -677,49 +751,51 @@ export function foldEvent(
       // it, so it waits in its own list and renders as a card above the
       // composer.
       const request = event.request;
-      if (!log.guestRequests.some((entry) => entry.request_id === request.request_id)) {
-        log.guestRequests.push(request);
+      if (!draft.log.guestRequests.some((entry) => entry.request_id === request.request_id)) {
+        const log = writable(draft);
+        log.guestRequests = [...log.guestRequests, request];
       }
-      return log;
+      return;
     }
 
     case "guest_request_resolved": {
+      const log = writable(draft);
       log.guestRequests = log.guestRequests.filter(
         (entry) => entry.request_id !== event.request_id,
       );
-      return log;
+      return;
     }
 
     case "thread_rewound": {
       // The edited message's cue and every later turn leave the active thread.
       // The prompt itself comes back only to the device that asked, in the
       // request's answer, so a replay never reopens a composer.
-      const index = log.turns.findIndex((turn) =>
+      const index = draft.log.turns.findIndex((turn) =>
         turn.items.some((item) => item.kind === "message" && item.itemId === event.before_item_id),
       );
       if (index >= 0) {
-        for (const turn of log.turns.slice(index)) log.cutTurns.push(turn.id);
+        const log = writable(draft);
+        log.cutTurns = [...log.cutTurns, ...log.turns.slice(index).map((turn) => turn.id)];
         log.turns = log.turns.slice(0, index);
       }
-      return log;
+      return;
     }
 
     case "turn_completed": {
-      const turn = ensureTurn(log, event.turn_id, at);
+      const turn = ensureTurn(draft, event.turn_id, at);
       turn.status = event.status;
       turn.usage = event.usage;
       if (event.changes) turn.changes = event.changes;
       // The daemon row of a copied prompt-only turn is created here (there are
       // no items to create it earlier); its cue says it is copied history.
-      if (
-        log.turns.some((candidate) => candidate.forkTurnId === event.turn_id && candidate.imported)
-      ) {
-        turn.imported = true;
+      if (hasImportedCue(draft.log, event.turn_id)) turn.imported = true;
+      for (let index = 0; index < turn.items.length; index += 1) {
+        const item = turn.items[index];
+        if (item?.kind === "message" && item.streaming) {
+          turn.items[index] = { ...item, streaming: false };
+        }
       }
-      for (const item of turn.items) {
-        if (item.kind === "message") item.streaming = false;
-      }
-      return log;
+      return;
     }
 
     case "usage_limit_hit": {
@@ -727,24 +803,27 @@ export function foldEvent(
       // copied limit row has no running turn to join; it belongs to the turn
       // it followed, exactly as the live stream attaches it to the newest one.
       // A prompt cue is never that turn.
-      const turn = latestRunningTurn(log) ?? lastDaemonTurn(log);
-      if (!turn) return log;
-      if (!turn.items.some((item) => item.kind === "limit")) {
-        turn.items.push({
-          kind: "limit",
-          itemId: `limit:${turn.id}`,
-          resetAt: event.reset_at,
-          autoResume: event.auto_resume,
-        });
+      const index = pickTurnForNotice(draft.log);
+      if (index < 0) return;
+      if ((draft.log.turns[index] as StreamTurn).items.some((item) => item.kind === "limit")) {
+        return;
       }
-      return log;
+      const turn = ownTurnAt(draft, index);
+      turn.items.push({
+        kind: "limit",
+        itemId: `limit:${turn.id}`,
+        resetAt: event.reset_at,
+        autoResume: event.auto_resume,
+      });
+      return;
     }
 
     case "error": {
       // Same as a limit row: a copied error belongs to the turn it followed,
       // which the replay has already settled. A prompt cue is never that turn.
-      const turn = latestRunningTurn(log) ?? lastDaemonTurn(log);
-      if (!turn) return log;
+      const index = pickTurnForNotice(draft.log);
+      if (index < 0) return;
+      const turn = ownTurnAt(draft, index);
       turn.items.push({
         kind: "error",
         itemId: `error:${turn.id}:${turn.items.length}`,
@@ -752,12 +831,18 @@ export function foldEvent(
         hint: event.hint,
         retryable: event.retryable,
       });
-      return log;
+      return;
     }
 
     default:
-      return source;
+      return;
   }
+}
+
+/** The running turn, else the newest daemon turn: where a limit or error row goes. */
+function pickTurnForNotice(log: ThreadLog): number {
+  const running = latestRunningTurnIndex(log);
+  return running >= 0 ? running : lastDaemonTurnIndex(log);
 }
 
 /** Turn-level usage totals for the composer/status bar. */

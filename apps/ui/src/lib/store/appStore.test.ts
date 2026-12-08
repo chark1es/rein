@@ -68,6 +68,7 @@ import {
   OUTBOX_MAX_PER_THREAD,
   OUTBOX_RETRY_PAUSE_MS,
   onConnectionReady,
+  openedThreadsForTests,
   openNewThread,
   openThread,
   pinThread,
@@ -377,6 +378,31 @@ describe("createThread draft handoff", () => {
 
     expect(readThreadDraft("handoff_host", tempId)).toBe("");
     expect(readThreadDraft("handoff_host", realId)).toBe("typed while starting");
+  });
+
+  it("keeps a started thread in the opened order under its real id (ADR-114)", async () => {
+    const realId = "thread_opened_after_create";
+    fake.response.current = {
+      type: "thread_created",
+      thread_id: realId,
+      summary: threadSummary({ threadId: realId, host: "handoff_host" }),
+    };
+
+    const created = createThread({
+      host: "handoff_host",
+      harness: "claude_code",
+      workspacePath: "~/code",
+      model: "claude-sonnet-4-5",
+      prompt: "start this",
+    });
+    const tempId = getState().pendingCreates[0]?.tempId ?? "";
+    expect(openedThreadsForTests()).toContain(tempId);
+    expect(await created).toBe(true);
+
+    // The newest thread is the most recently opened, not an unknown log the
+    // next trim drops first.
+    expect(openedThreadsForTests()).not.toContain(tempId);
+    expect(openedThreadsForTests().at(-1)).toBe(realId);
   });
 
   it("titles an empty prompt's temporary thread with a noun, not the button's verb", async () => {
