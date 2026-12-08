@@ -521,12 +521,61 @@ async fn claude_sign_in(
 
 /// Reads the next JSON line from the app-server, `None` once it closed.
 async fn next_value(lines: &mut Lines<BufReader<ChildStdout>>) -> Option<Value> {
+    read_value(lines).await.ok()
+}
+
+/// Reads the next JSON line from the app-server; an error says whether its
+/// output closed or could not be read.
+async fn read_value(lines: &mut Lines<BufReader<ChildStdout>>) -> std::io::Result<Value> {
     loop {
-        let line = lines.next_line().await.ok()??;
+        let Some(line) = lines.next_line().await? else {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "it exited before answering",
+            ));
+        };
         if let Ok(value) = serde_json::from_str::<Value>(line.trim()) {
-            return Some(value);
+            return Ok(value);
         }
     }
+}
+
+/// The step at which a Codex app-server failed to start.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CodexStart {
+    /// Starting the process.
+    Spawn,
+    /// Sending `initialize`.
+    Initialize,
+    /// Reading the answer to `initialize`.
+    Handshake,
+    /// Sending `initialized`.
+    Initialized,
+}
+
+impl CodexStart {
+    fn describe(self) -> &'static str {
+        match self {
+            Self::Spawn => "starting `codex app-server`",
+            Self::Initialize => "sending initialize",
+            Self::Handshake => "waiting for its answer to initialize",
+            Self::Initialized => "sending initialized",
+        }
+    }
+}
+
+/// "Codex could not be started", with the step, the error and the tail of
+/// Codex's stderr, so a failure says why. Also logged.
+fn codex_not_started(stage: CodexStart, error: &dyn std::fmt::Display, stderr: &str) -> String {
+    let mut message = format!(
+        "Codex could not be started ({}: {error}).",
+        stage.describe()
+    );
+    if let Some(detail) = stderr_summary(stderr) {
+        message.push_str(&format!(" Codex said: {detail}"));
+    }
+    tracing::warn!(stage = stage.describe(), %error, "Codex app-server did not start");
+    message
 }
 
 /// Codex's words when ChatGPT refuses device-code sign-in for an account.
@@ -580,32 +629,53 @@ async fn codex_sign_in(
     same_machine: bool,
     updates: mpsc::UnboundedSender<SignInUpdate>,
 ) -> Result<(), String> {
-    let not_started = || "Codex could not be started.".to_owned();
     let stopped = || "Codex stopped before sign-in finished. Start sign-in again.".to_owned();
-    let mut child =
-        ProbeChild::spawn(program, &["app-server"], &[], &[]).map_err(|_| not_started())?;
-    let mut lines = child.take_stdout().ok_or_else(not_started)?;
-    child
-        .write_line(&json!({
-            "method": "initialize",
-            "id": 0,
-            "params": {"clientInfo": {"name": "rein", "version": env!("CARGO_PKG_VERSION")}},
-        }))
-        .await
-        .map_err(|_| not_started())?;
+    let mut child = ProbeChild::spawn(program, &["app-server"], &[], &[])
+        .map_err(|error| codex_not_started(CodexStart::Spawn, &error, ""))?;
+    let Some(mut lines) = child.take_stdout() else {
+        return Err(codex_not_started(
+            CodexStart::Spawn,
+            &"its output was not piped",
+            "",
+        ));
+    };
+    let initialize = json!({
+        "method": "initialize",
+        "id": 0,
+        "params": {"clientInfo": {"name": "rein", "version": env!("CARGO_PKG_VERSION")}},
+    });
+    if let Err(error) = child.write_line(&initialize).await {
+        let stderr = child.stderr().await;
+        return Err(codex_not_started(CodexStart::Initialize, &error, &stderr));
+    }
     loop {
-        let value = next_value(&mut lines).await.ok_or_else(not_started)?;
+        let value = match read_value(&mut lines).await {
+            Ok(value) => value,
+            Err(error) => {
+                let stderr = child.stderr().await;
+                return Err(codex_not_started(CodexStart::Handshake, &error, &stderr));
+            }
+        };
         if value.get("id").and_then(Value::as_u64) == Some(0) {
-            if value.get("error").is_some() {
-                return Err(not_started());
+            if let Some(error) = value.get("error") {
+                let said = error
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .unwrap_or("an error");
+                let stderr = child.stderr().await;
+                return Err(codex_not_started(
+                    CodexStart::Handshake,
+                    &format!("it answered {}", stderr_summary(said).unwrap_or_default()),
+                    &stderr,
+                ));
             }
             break;
         }
     }
-    child
-        .write_line(&json!({"method": "initialized"}))
-        .await
-        .map_err(|_| not_started())?;
+    if let Err(error) = child.write_line(&json!({"method": "initialized"})).await {
+        let stderr = child.stderr().await;
+        return Err(codex_not_started(CodexStart::Initialized, &error, &stderr));
+    }
     let kind = if same_machine {
         "chatgpt"
     } else {
@@ -679,6 +749,16 @@ async fn codex_sign_in(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Writes an executable stand-in CLI called `name` into `dir`.
+    #[cfg(unix)]
+    fn fake_cli(dir: &tempfile::TempDir, name: &str, script: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let cli = dir.path().join(name);
+        std::fs::write(&cli, script).expect("write");
+        std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        cli
+    }
 
     #[test]
     fn every_built_in_harness_has_an_installer_on_both_platforms() {
@@ -927,7 +1007,9 @@ mod tests {
             Duration::from_millis(500),
             sign_in(HarnessKind::ClaudeCode, &cli, false, updates, received),
         );
-        assert!(run.await.is_err(), "the sign-in should still be running");
+        if let Ok(ended) = run.await {
+            panic!("the sign-in should still be running, but it ended: {ended:?}");
+        }
         let pid: i32 = std::fs::read_to_string(&marker)
             .expect("the CLI wrote its child's pid")
             .trim()
@@ -1017,13 +1099,46 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
+    async fn a_codex_that_fails_to_start_says_where_and_why() {
+        let dir = tempfile::tempdir().expect("dir");
+        let missing = dir.path().join("codex");
+        let (updates, _seen) = mpsc::unbounded_channel();
+        let (_codes, received) = mpsc::unbounded_channel();
+        let error = sign_in(HarnessKind::Codex, &missing, true, updates, received)
+            .await
+            .expect_err("nothing to start");
+        assert!(error.contains("starting `codex app-server`"), "{error}");
+        assert!(error.contains("No such file"), "{error}");
+
+        // One that starts, reads `initialize`, complains and exits without
+        // answering.
+        let cli = fake_cli(
+            &dir,
+            "codex-exits",
+            "#!/bin/sh\nread line\necho 'config is broken' >&2\nexit 3\n",
+        );
+        let (updates, _seen) = mpsc::unbounded_channel();
+        let (_codes, received) = mpsc::unbounded_channel();
+        let error = sign_in(HarnessKind::Codex, &cli, true, updates, received)
+            .await
+            .expect_err("it exited");
+        assert!(
+            error.contains("waiting for its answer to initialize"),
+            "{error}"
+        );
+        assert!(error.contains("exited before answering"), "{error}");
+        assert!(error.contains("config is broken"), "{error}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
     async fn codex_sign_in_finishes_on_a_completion_that_names_no_login() {
         let dir = tempfile::tempdir().expect("dir");
-        let cli = dir.path().join("codex");
         // Like the stand-in below, but `account/login/completed` carries no
         // `loginId`, which Codex's schema allows.
-        std::fs::write(
-            &cli,
+        let cli = fake_cli(
+            &dir,
+            "codex",
             "#!/bin/sh\nwhile read line; do\n\
              case \"$line\" in\n\
              *'\"id\":0'*) echo '{\"id\":0,\"result\":{}}';;\n\
@@ -1031,10 +1146,7 @@ mod tests {
              echo '{\"method\":\"account/login/completed\",\"params\":{\"success\":true}}';;\n\
              *'account/read'*) echo '{\"id\":2,\"result\":{\"account\":{\"type\":\"chatgpt\"}}}';;\n\
              esac\ndone\n",
-        )
-        .expect("write");
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        );
         let (updates, _seen) = mpsc::unbounded_channel();
         let (_codes, received) = mpsc::unbounded_channel();
         tokio::time::timeout(
@@ -1050,10 +1162,10 @@ mod tests {
     #[tokio::test]
     async fn codex_sign_in_shows_the_device_code_and_confirms_the_account() {
         let dir = tempfile::tempdir().expect("dir");
-        let cli = dir.path().join("codex");
         // A stand-in `codex app-server` that answers by request id.
-        std::fs::write(
-            &cli,
+        let cli = fake_cli(
+            &dir,
+            "codex",
             "#!/bin/sh\nwhile read line; do\n\
              case \"$line\" in\n\
              *'\"id\":0'*) echo '{\"id\":0,\"result\":{}}';;\n\
@@ -1061,15 +1173,16 @@ mod tests {
              echo '{\"method\":\"account/login/completed\",\"params\":{\"loginId\":\"L\",\"success\":true}}';;\n\
              *'account/read'*) echo '{\"id\":2,\"result\":{\"account\":{\"type\":\"chatgpt\"}}}';;\n\
              esac\ndone\n",
-        )
-        .expect("write");
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        );
         let (updates, mut seen) = mpsc::unbounded_channel();
         let (_codes, received) = mpsc::unbounded_channel();
-        sign_in(HarnessKind::Codex, &cli, false, updates, received)
-            .await
-            .expect("signed in");
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            sign_in(HarnessKind::Codex, &cli, false, updates, received),
+        )
+        .await
+        .expect("the sign-in finished rather than waiting for ever")
+        .expect("signed in");
         let Some(SignInUpdate::Prompt(prompt)) = seen.recv().await else {
             panic!("a prompt first");
         };

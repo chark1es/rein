@@ -136,9 +136,48 @@ pub(crate) fn spawn_tree(
     }
     #[cfg(not(windows))]
     {
-        let child = command.spawn()?;
+        let child = spawn_retrying(|| command.spawn())?;
         let pid = child.id();
         Ok((child, TreeGuard { pid }))
+    }
+}
+
+/// How often [`spawn_retrying`] tries again, and its first pause (doubled
+/// each time: 10 + 20 + 40 + 80 ms at most, on a failing start only).
+#[cfg(not(windows))]
+const SPAWN_RETRIES: u32 = 4;
+#[cfg(not(windows))]
+const SPAWN_RETRY_PAUSE: Duration = Duration::from_millis(10);
+
+/// Runs `spawn`, trying again a few times when it fails for a moment.
+///
+/// Two start errors pass on their own. `ETXTBSY`: the program file is still
+/// open for writing somewhere, which happens just after a CLI was written
+/// (an installer or self-update, or a test's stand-in) when another thread
+/// of this process forked in between and its child has not reached `exec`
+/// yet. `EAGAIN`: `fork` hit a process limit on a busy machine. Either one
+/// used to end a sign-in with "could not be started".
+#[cfg(not(windows))]
+fn spawn_retrying<T>(mut spawn: impl FnMut() -> std::io::Result<T>) -> std::io::Result<T> {
+    let mut pause = SPAWN_RETRY_PAUSE;
+    let mut attempt = 0;
+    loop {
+        match spawn() {
+            Err(error)
+                if attempt < SPAWN_RETRIES
+                    && matches!(
+                        error.kind(),
+                        std::io::ErrorKind::ExecutableFileBusy | std::io::ErrorKind::WouldBlock
+                    ) =>
+            {
+                attempt += 1;
+                tracing::debug!(%error, attempt, "starting a CLI failed for a moment; trying again");
+                // A short, bounded pause on a start that is failing anyway.
+                std::thread::sleep(pause);
+                pause *= 2;
+            }
+            result => return result,
+        }
     }
 }
 
@@ -1386,6 +1425,60 @@ fn text(value: &Value, key: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A CLI still open for writing (a forked child of another thread holds
+    /// the writer's descriptor until it reaches `exec`) cannot be started
+    /// for a moment; the start waits that out instead of failing.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_cli_that_is_briefly_busy_still_starts() {
+        use std::io::Write;
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().expect("dir");
+        let cli = dir.path().join("cli");
+        let mut writer = std::fs::File::create(&cli).expect("create");
+        writer.write_all(b"#!/bin/sh\nexit 0\n").expect("write");
+        std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        // While the writer is open, exec gives "Text file busy".
+        let busy = std::process::Command::new(&cli)
+            .status()
+            .expect_err("busy while open for writing");
+        assert_eq!(busy.kind(), std::io::ErrorKind::ExecutableFileBusy);
+        let closer = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(15));
+            drop(writer);
+        });
+        let (mut child, _tree) =
+            spawn_tree(std::process::Command::new(&cli)).expect("started once the writer closed");
+        assert!(child.wait().await.expect("exit").success());
+        closer.join().expect("closer");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_start_that_keeps_failing_gives_up_with_its_error() {
+        let mut tries = 0;
+        let result: std::io::Result<()> = spawn_retrying(|| {
+            tries += 1;
+            Err(std::io::Error::from(std::io::ErrorKind::WouldBlock))
+        });
+        assert_eq!(
+            result.expect_err("gave up").kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+        assert_eq!(tries, SPAWN_RETRIES + 1);
+        let mut tries = 0;
+        let result: std::io::Result<()> = spawn_retrying(|| {
+            tries += 1;
+            Err(std::io::Error::from(std::io::ErrorKind::NotFound))
+        });
+        assert_eq!(
+            result.expect_err("not found").kind(),
+            std::io::ErrorKind::NotFound
+        );
+        assert_eq!(tries, 1, "a missing CLI is not tried again");
+    }
 
     /// A `.cmd` shim in a folder with a space in its name, as npm puts one
     /// under `C:\Users\First Last\AppData\Roaming\npm`, that echoes its
