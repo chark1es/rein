@@ -353,6 +353,10 @@
       "message": "This daemon has no memory.",
       "hint": "Update rein on that machine to use cross-harness memory."
     },
+    "threadSearchUnsupported": {
+      "message": "This daemon can't search messages.",
+      "hint": "Update rein on that machine to search message text and linked pull requests."
+    },
     "unsupportedVersion": {
       "message": "This app and the daemon don't share a protocol version.",
       "hint": "Update rein on both sides, then reconnect."

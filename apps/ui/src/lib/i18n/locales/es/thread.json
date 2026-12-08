@@ -249,7 +249,9 @@
     "subagents": "Subagentes",
     "needsYou": "te necesita",
     "close": "Cerrar panel",
-    "resize": "Cambiar el tamaño del panel"
+    "resize": "Cambiar el tamaño del panel",
+    "maximize": "Maximizar el panel",
+    "restore": "Restaurar el panel"
   },
   "changes": {
     "compare": "Comparar",
@@ -452,5 +454,19 @@
     "wakeup": "despierta a las {{time}}",
     "more": "{{what}} +{{count, number}}",
     "title": "Esperando: {{what}}"
+  },
+  "message": {
+    "copy": "Copiar mensaje",
+    "copied": "Copiado",
+    "quote": "Citar en el editor"
+  },
+  "find": {
+    "label": "Buscar en el hilo",
+    "placeholder": "Buscar en el hilo",
+    "count": "{{current}} de {{total}}",
+    "none": "Sin coincidencias",
+    "previous": "Coincidencia anterior",
+    "next": "Coincidencia siguiente",
+    "close": "Cerrar búsqueda"
   }
 }

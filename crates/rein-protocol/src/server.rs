@@ -294,6 +294,13 @@ pub enum ResponseBody {
         #[serde(default)]
         #[ts(as = "Option<bool>", optional)]
         connect_sign_in: bool,
+        /// Whether the daemon answers `SearchThreads` (ADR-110).
+        ///
+        /// Omitted (`false`) by a daemon that predates it; a client then
+        /// searches only the thread fields it already holds.
+        #[serde(default)]
+        #[ts(as = "Option<bool>", optional)]
+        thread_search: bool,
     },
     /// Answer to `PrepareHostUpdate`, `CommitHostUpdate` and
     /// `CancelHostUpdate`: accepted, or why not.
@@ -310,6 +317,18 @@ pub enum ResponseBody {
     Threads {
         /// Matching threads.
         threads: Vec<ThreadSummary>,
+    },
+    /// Answer to `SearchThreads`: matching threads, pull requests first, then
+    /// newest messages first.
+    ThreadSearch {
+        /// One entry per thread: its pull request, or else its newest matching
+        /// message.
+        hits: Vec<crate::ThreadSearchHit>,
+        /// Older messages remain unsearched: ask again with this as
+        /// `before_seq`. Absent when the whole journal was searched.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional, type = "number")]
+        next_before_seq: Option<u64>,
     },
     /// One thread, its summary, and any events after the requested sequence.
     Thread {
@@ -1896,9 +1915,12 @@ mod tests {
                 client_message_ids,
                 self_update,
                 connect_sign_in,
+                thread_search,
                 ..
             } => {
                 assert_eq!(daemon_machine_id, None);
+                // ... and cannot search message text (ADR-110).
+                assert!(!thread_search);
                 // ... and cannot sign this computer in for the desktop.
                 assert!(!connect_sign_in);
                 // ... and cannot be updated from another rein.

@@ -69,18 +69,28 @@
     "terminal": {
       "toggle": "Toggle terminal",
       "focusControls": "Focus terminal controls"
-    }
+    },
+    "thread.find": "Find in thread",
+    "nav.back": "Back",
+    "nav.forward": "Forward",
+    "focus.next": "Focus next area",
+    "focus.previous": "Focus previous area",
+    "panel.maximize": "Maximize right panel"
   },
   "palette": {
     "title": "Command palette",
     "description": "Search threads, run a command, or move around rein.",
     "placeholder": "Search threads, hosts, files, or commands",
     "empty": "No commands match that. Try a thread title, a host name, or a command.",
+    "searchOlder": "Search older messages",
+    "searchedNewest": "Only the newest messages were searched",
     "groups": {
       "thisThread": "This thread",
       "threads": "Threads",
       "goTo": "Navigate",
-      "view": "View"
+      "view": "View",
+      "recentSearches": "Recent searches",
+      "inMessages": "In messages"
     },
     "items": {
       "switchHarness": "Switch harness…",
