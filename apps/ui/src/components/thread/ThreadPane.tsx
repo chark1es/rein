@@ -7,6 +7,7 @@ import { Collapsible, CollapsiblePanel, CollapsibleTrigger } from "@/components/
 import { Skeleton } from "@/components/ui/skeleton";
 import { toastClearance } from "@/components/ui/sonner";
 import { TerminalPanel } from "@/features/terminal/TerminalPanel";
+import { RestartContinueBar } from "@/features/threads/RestartContinueBar";
 import { AutoResumeCards } from "@/features/usage/AutoResumeCard";
 import { UsageFooter } from "@/features/usage/UsageFooter";
 import { useIsPhone } from "@/hooks/use-media-query";
@@ -414,6 +415,7 @@ export function ThreadPane({ threadId }: { threadId: string }) {
             {isPhone ? (
               <>
                 <AutoResumeCards threadId={threadId} compact />
+                <RestartContinueBar summary={summary} />
                 {firstApproval ? (
                   <PhoneApprovalSummary
                     thread={summary}
@@ -429,6 +431,7 @@ export function ThreadPane({ threadId }: { threadId: string }) {
             ) : (
               <>
                 <AutoResumeCards threadId={threadId} />
+                <RestartContinueBar summary={summary} />
                 <GuestRequestCard threadId={threadId} />
                 <ApprovalCard threadId={threadId} />
                 <Composer summary={summary} />

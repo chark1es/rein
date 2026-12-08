@@ -416,5 +416,11 @@
     "wakeup": "{{time}} 唤醒",
     "more": "{{what}} +{{count, number}}",
     "title": "正在等待：{{what}}"
+  },
+  "restart": {
+    "cutShort": "这一轮运行时 rein 重启了。",
+    "noResume": "该智能体无法恢复它的对话，所以“继续”会把到目前为止的线程发给它。",
+    "continue": "继续",
+    "continuing": "正在继续…"
   }
 }

@@ -15,7 +15,13 @@ import type { ProtoError, ThreadLifecycleSettings } from "@/gen";
 import { errorWords, toProtoError } from "@/lib/client/errors";
 import { i18n } from "@/lib/i18n";
 import { DEFAULT_SNOOZE_PRESETS, type SnoozePresetSetting } from "@/lib/snooze";
-import { getClient, pushToast, threadLifecycleSupported, useApp } from "@/lib/store/appStore";
+import {
+  getClient,
+  noteContinueAfterRestart,
+  pushToast,
+  threadLifecycleSupported,
+  useApp,
+} from "@/lib/store/appStore";
 
 /** T3's bounds for the inactivity window. */
 export const AUTO_SETTLE_MIN_DAYS = 1;
@@ -148,6 +154,7 @@ export async function saveLifecycleSettings(
     });
     if (response.type === "thread_lifecycle_settings") {
       update({ saving: false, settings: response.settings });
+      noteContinueAfterRestart(response.settings.continue_after_restart);
       return true;
     }
     update({ saving: false, settings: current });

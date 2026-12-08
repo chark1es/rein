@@ -5018,6 +5018,21 @@ dl.q-tool-io-in {
   outline-offset: 1px;
 }
 
+/* A turn a restart cut short (ADR-117): the same strip, on a neutral
+   surface, since nothing failed and Continue picks it up. */
+.q-restart-bar {
+  background: var(--fill);
+}
+.q-restart-ic {
+  flex: none;
+  color: var(--fg-3);
+}
+.q-restart-note {
+  display: block;
+  margin-top: 2px;
+  color: var(--fg-3);
+}
+
 /* Library */
 .q-mrow {
   display: flex;

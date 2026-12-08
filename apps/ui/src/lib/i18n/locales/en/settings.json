@@ -264,6 +264,12 @@
       "reset": "Reset to defaults",
       "updateDaemon": "Update rein on this machine to choose the snooze options. Until then menus offer in 1 hour, in 3 hours, this evening, tomorrow and next week.",
       "failed": "The snooze options did not change"
+    },
+    "restarts": {
+      "title": "Restarts",
+      "continue": "Continue threads after restarts",
+      "continueHint": "After an update, a crash or a reboot, a turn rein cut short continues on its own when its agent can resume the conversation. The others wait for you to press Continue.",
+      "updateDaemon": "Update rein on this computer to continue threads after restarts."
     }
   },
   "schedules": {
@@ -1494,6 +1500,8 @@
     "confirmMachine_one": "{{name}} ({{count, number}} running)",
     "confirmMachine_other": "{{name}} ({{count, number}} running)",
     "confirmMachineUnknown": "{{name}}",
-    "confirmAction": "Update and restart"
+    "confirmAction": "Update and restart",
+    "confirmTitleContinue": "Update and restart?",
+    "confirmBodyContinue": "Updating restarts rein on {{machines}}. Running turns pause and continue when it’s back."
   }
 }

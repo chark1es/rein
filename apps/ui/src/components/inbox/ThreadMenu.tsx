@@ -15,6 +15,7 @@ import { useMemo } from "react";
 import { useTranslation } from "react-i18next";
 
 import {
+  MenuCheckboxItem,
   MenuGroup,
   MenuGroupLabel,
   MenuItem,
@@ -41,7 +42,9 @@ import {
   moveThread,
   pinThread,
   requestUnpin,
+  restartContinueSupported,
   setThreadAutoSettle,
+  setThreadContinueAfterRestart,
   settleThread,
   snoozeThread,
   threadArrangeSupported,
@@ -74,6 +77,8 @@ export function ThreadMenuItems({
   const now = useNow();
   const lifecycle = useApp((state) => threadLifecycleSupported(state));
   const arrange = useApp((state) => threadArrangeSupported(state));
+  // A subagent's child is never continued on its own: its parent decides.
+  const restarts = useApp((state) => restartContinueSupported(state)) && !thread.parent_thread_id;
   const model = threadMenuModel(thread, { now, lifecycle });
   const configured = useSnoozePresets();
   const presets = useMemo(() => resolveSnoozePresets(new Date(now), configured), [now, configured]);
@@ -223,6 +228,15 @@ export function ThreadMenuItems({
             <MenuSubTrigger icon={<TimerIcon />}>{t("menu.autoSettle")}</MenuSubTrigger>
             <MenuSubContent className="min-w-48">{autoSettleItems}</MenuSubContent>
           </MenuSub>
+        ) : null}
+        {restarts ? (
+          <MenuCheckboxItem
+            value="continue-after-restart"
+            checked={thread.continue_after_restart !== false}
+            onCheckedChange={(checked) => void setThreadContinueAfterRestart(id, checked)}
+          >
+            {t("menu.continueAfterRestart")}
+          </MenuCheckboxItem>
         ) : null}
       </MenuGroup>
       {/* A phone has no room beside the menu for a submenu, so the choices
