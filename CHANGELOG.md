@@ -27,7 +27,8 @@ All notable changes to rein are recorded here. The format follows
   computer, not just the desktop.
 - **Know when a new device signs in.** Your phone gets an alert and the apps show a notice with
   **Remove**. **Require approval for new devices** (Settings → Account & relay) makes a new device
-  wait, showing a code, until you approve it from one you already use.
+  wait, showing a code, until you approve it from one you already use. While it waits it sees
+  nothing of your account but its own code.
 - **Regenerate a thread's title.** **Regenerate title** in the thread menu or the palette asks the
   title model again; the title shimmers in the sidebar while it writes, and a rename you make
   meanwhile wins ([docs/thread-extras.md](docs/thread-extras.md), ADR-112).
