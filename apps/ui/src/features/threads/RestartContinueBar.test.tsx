@@ -24,7 +24,7 @@ vi.mock("@/lib/store/appStore", () => ({
 
 import { RestartContinueBar } from "./RestartContinueBar";
 
-function thread(patch: Partial<ThreadSummary> = {}): ThreadSummary {
+function thread(patch: Record<string, unknown> = {}): ThreadSummary {
   return {
     thread_id: "th_cut",
     restart_interrupted: {
@@ -35,7 +35,8 @@ function thread(patch: Partial<ThreadSummary> = {}): ThreadSummary {
     continue_after_restart: true,
     active_turn_id: undefined,
     ...patch,
-  } as ThreadSummary;
+    // Only the fields the strip reads; the rest of a summary is irrelevant.
+  } as unknown as ThreadSummary;
 }
 
 beforeEach(() => {
