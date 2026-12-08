@@ -175,7 +175,9 @@ function AskSideForm({ thread }: { thread: ThreadSummary }) {
                 }
               }}
             />
-            {nothingFinished ? <p className="q-field-note m-0">{t("sideChat.noFinishedTurn")}</p> : null}
+            {nothingFinished ? (
+              <p className="q-field-note m-0">{t("sideChat.noFinishedTurn")}</p>
+            ) : null}
           </DialogBody>
           <DialogFooter>
             <Button type="button" variant="secondary" onClick={closeSideChatAsk}>

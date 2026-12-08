@@ -459,9 +459,7 @@ describe("ReinClient", () => {
     for (const request of requests) {
       const error = await older.client.request(request).catch((caught: unknown) => caught);
       expect(error).toBeInstanceOf(ReinRequestError);
-      expect(clientSource((error as ReinRequestError).proto)?.kind).toBe(
-        "threadExtrasUnsupported",
-      );
+      expect(clientSource((error as ReinRequestError).proto)?.kind).toBe("threadExtrasUnsupported");
     }
     expect(older.client.threadExtras).toBe(false);
     const sent = (older.transports[0]?.sent ?? []).map((frame) => frame.body.type);
