@@ -694,6 +694,45 @@ async fn a_large_queue_stays_out_of_the_summary_and_comes_in_pages() {
     daemon.stop().await;
 }
 
+/// Every page of a thread's replay over the paired transport: its events, how
+/// many pages and frame bytes it took, and the cursor it ended on.
+async fn replay(
+    client: &mut SecureClient,
+    thread_id: &rein_protocol::ThreadId,
+    skip_summaries: bool,
+) -> (Vec<rein_protocol::SeqEvent>, usize, usize, u64) {
+    let mut since = 0;
+    let mut events = Vec::new();
+    let (mut pages, mut bytes) = (0, 0);
+    loop {
+        let (frames, result) = client
+            .request_frames(ClientRequest::GetThread {
+                thread_id: thread_id.clone(),
+                since_seq: since,
+                skip_summaries,
+            })
+            .await;
+        pages += 1;
+        bytes += frames.iter().map(String::len).sum::<usize>();
+        match result {
+            Ok(ResponseBody::Thread {
+                events: page,
+                next_seq,
+                more,
+                ..
+            }) => {
+                assert!(next_seq >= since, "the cursor never goes back");
+                events.extend(page);
+                since = next_seq;
+                if !more {
+                    return (events, pages, bytes, since);
+                }
+            }
+            other => panic!("unexpected GetThread answer: {other:?}"),
+        }
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_large_prompt_fits_the_paired_frames_and_is_replayed_whole() {
     // The paired transport refuses a frame over 512 KiB. A long prompt must
@@ -774,6 +813,7 @@ async fn a_large_prompt_fits_the_paired_frames_and_is_replayed_whole() {
                 .request_frames(ClientRequest::GetThread {
                     thread_id: thread_id.clone(),
                     since_seq: since,
+                    skip_summaries: false,
                 })
                 .await;
             match result {
@@ -820,6 +860,7 @@ async fn a_large_prompt_fits_the_paired_frames_and_is_replayed_whole() {
             .request_frames(ClientRequest::GetThread {
                 thread_id: thread_id.clone(),
                 since_seq: since,
+                skip_summaries: false,
             })
             .await;
         for frame in &frames {
@@ -871,6 +912,37 @@ async fn a_large_prompt_fits_the_paired_frames_and_is_replayed_whole() {
             "every accepted prompt is replayed whole"
         );
     }
+
+    // The same replay without whole summaries (ADR-101): the same transcript,
+    // no `thread_upserted`, in no more pages and fewer bytes.
+    let (full, full_pages, full_bytes, full_end) = replay(&mut client, &thread_id, false).await;
+    let (lean, lean_pages, lean_bytes, lean_end) = replay(&mut client, &thread_id, true).await;
+    assert!(
+        full.iter()
+            .any(|entry| matches!(entry.event, Event::ThreadUpserted(_))),
+        "the ordinary replay carries summaries"
+    );
+    assert!(
+        !lean
+            .iter()
+            .any(|entry| matches!(entry.event, Event::ThreadUpserted(_))),
+        "the lean replay leaves every summary out"
+    );
+    let transcript: Vec<_> = full
+        .iter()
+        .filter(|entry| !matches!(entry.event, Event::ThreadUpserted(_)))
+        .cloned()
+        .collect();
+    assert_eq!(lean, transcript, "the same transcript, in order");
+    assert_eq!(lean_end, full_end, "the cursor ends at the same place");
+    assert!(
+        lean_pages <= full_pages,
+        "{lean_pages} vs {full_pages} pages"
+    );
+    assert!(
+        lean_bytes < full_bytes,
+        "{lean_bytes} vs {full_bytes} bytes"
+    );
     client.close().await;
     daemon.stop().await;
 }
@@ -981,6 +1053,7 @@ async fn legacy_rows_replay_whole_and_in_order_over_the_paired_transport() {
             .request_frames(ClientRequest::GetThread {
                 thread_id: thread_id.clone(),
                 since_seq: since,
+                skip_summaries: false,
             })
             .await;
         for frame in &frames {

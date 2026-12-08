@@ -89,7 +89,19 @@ thread_id: ThreadId,
 /**
  * Last sequence number the client has already applied.
  */
-since_seq: number, } | { "type": "create_thread", 
+since_seq: number, 
+/**
+ * Leave `thread_upserted` events out of the replay.
+ *
+ * Each one is a whole [`crate::ThreadSummary`], written on every
+ * change to the thread, and the answer already carries the current
+ * summary. A client that folds only the transcript asks for this to
+ * cut most of the bytes a long thread sends (ADR-101). `next_seq`
+ * still moves past the events left out. A daemon that predates the
+ * field ignores it and sends them, so a client must still accept
+ * them.
+ */
+skip_summaries?: boolean, } | { "type": "create_thread", 
 /**
  * Host that runs the harness.
  */

@@ -910,6 +910,7 @@ async fn reconnecting_with_since_seq_replays_without_gaps() {
         .request(ClientRequest::GetThread {
             thread_id: thread_id.clone(),
             since_seq: 0,
+            skip_summaries: false,
         })
         .await
         .expect("get thread");
@@ -946,6 +947,7 @@ async fn reconnecting_with_since_seq_replays_without_gaps() {
         .request(ClientRequest::GetThread {
             thread_id: thread_id.clone(),
             since_seq: last_seq,
+            skip_summaries: false,
         })
         .await
         .expect("get thread tail");
@@ -1009,6 +1011,7 @@ async fn a_large_plain_replay_arrives_in_one_response() {
         .request(ClientRequest::GetThread {
             thread_id: thread_id.clone(),
             since_seq: 0,
+            skip_summaries: false,
         })
         .await
         .expect("get thread");
@@ -1261,6 +1264,7 @@ async fn fork_thread_returns_the_new_thread_with_its_lineage() {
         .request(ClientRequest::GetThread {
             thread_id: thread_id.clone(),
             since_seq: 0,
+            skip_summaries: false,
         })
         .await
         .expect("read the source")
@@ -1307,6 +1311,7 @@ async fn fork_thread_returns_the_new_thread_with_its_lineage() {
         .request(ClientRequest::GetThread {
             thread_id: thread_id.clone(),
             since_seq: 0,
+            skip_summaries: false,
         })
         .await
         .expect("read the source again");
@@ -1552,6 +1557,7 @@ async fn get_thread_reports_not_found_and_binary_frames_are_rejected() {
         .request(ClientRequest::GetThread {
             thread_id: ThreadId::new("th_missing"),
             since_seq: 0,
+            skip_summaries: false,
         })
         .await
         .expect_err("missing thread");
@@ -2008,6 +2014,7 @@ async fn restored_threads_replay_after_a_daemon_restart() {
         .request(ClientRequest::GetThread {
             thread_id,
             since_seq: 0,
+            skip_summaries: false,
         })
         .await
         .expect("replay after restart");
@@ -3842,6 +3849,7 @@ async fn thread_summary(client: &mut Client, thread_id: &ThreadId) -> rein_proto
         .request(ClientRequest::GetThread {
             thread_id: thread_id.clone(),
             since_seq: 0,
+            skip_summaries: false,
         })
         .await
         .expect("get thread")
@@ -4228,6 +4236,7 @@ async fn send_message_acknowledges_before_a_slow_harness_write() {
         .request(ClientRequest::GetThread {
             thread_id: thread_id.clone(),
             since_seq: 0,
+            skip_summaries: false,
         })
         .await
         .expect("get thread");
@@ -4533,6 +4542,7 @@ async fn a_slow_proxy_does_not_freeze_the_thread_it_resumes() {
         observer.request(ClientRequest::GetThread {
             thread_id: thread_id.clone(),
             since_seq: 0,
+            skip_summaries: false,
         }),
     )
     .await
@@ -7653,6 +7663,7 @@ async fn user_items_named(client: &mut Client, thread_id: &ThreadId, item_id: &s
         .request(ClientRequest::GetThread {
             thread_id: thread_id.clone(),
             since_seq: 0,
+            skip_summaries: false,
         })
         .await
         .expect("get thread");
