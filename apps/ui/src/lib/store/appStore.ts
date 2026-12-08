@@ -631,11 +631,19 @@ const warmOnly: ThreadId[] = [];
 
 /** The person opened `threadId`: it is no longer only read ahead. */
 function markOpened(threadId: ThreadId): void {
-  const index = warmOnly.indexOf(threadId);
-  if (index >= 0) warmOnly.splice(index, 1);
+  forgetWarm(threadId);
   const opened = openedOrder.indexOf(threadId);
   if (opened >= 0) openedOrder.splice(opened, 1);
   openedOrder.push(threadId);
+}
+
+/**
+ * `threadId` leaves the read-ahead set without being opened: its log was
+ * dropped, so it joins neither set.
+ */
+function forgetWarm(threadId: ThreadId): void {
+  const index = warmOnly.indexOf(threadId);
+  if (index >= 0) warmOnly.splice(index, 1);
 }
 
 /**
@@ -650,16 +658,45 @@ export const OPEN_LOGS_MAX = 16;
 const openedOrder: ThreadId[] = [];
 
 /**
- * Drops the least recently opened logs past {@link OPEN_LOGS_MAX}. The thread
- * on screen or selected, a log still loading and one with messages not yet
- * confirmed are kept; read-ahead logs have their own cap.
+ * Whether a thread's log must stay in memory whatever its age: it is on
+ * screen or selected, still loading, or holds something the person has to
+ * act on or is waiting for. That is a message not yet confirmed, an approval
+ * or question not yet answered (or whose answer is still on its way or
+ * failed), a guest message to let in, an edit queued or under way, or a
+ * thread the daemon says needs them. Dropping one of those would lose state
+ * the saved copy and a later read cannot give back (an answer in flight, an
+ * error to retry) or hide a card the person must see the moment they return.
+ */
+function logPinned(state: AppState, threadId: ThreadId, log: ThreadLog): boolean {
+  const route = state.ui.route;
+  if (route.kind === "thread" && route.threadId === threadId) return true;
+  if (threadId === state.ui.selectedThreadId) return true;
+  if (log.loading || log.pending.length > 0 || log.guestRequests.length > 0) return true;
+  if (Object.values(log.approvals).some((approval) => approval.status !== "resolved")) return true;
+  if (state.ui.queuedEdit?.threadId === threadId) return true;
+  if (state.pendingActions[threadId] !== undefined) return true;
+  const summary = state.threads[threadId];
+  return (
+    summary !== undefined &&
+    (summary.needs_attention ||
+      summary.agent_state === "awaiting_approval" ||
+      summary.pending_guest_requests > 0)
+  );
+}
+
+/**
+ * Drops the least recently opened logs past {@link OPEN_LOGS_MAX}, never one
+ * {@link logPinned} keeps; read-ahead logs have their own cap. The opened
+ * order only ever names threads with a log, so it stays as bounded as the
+ * logs are.
  */
 function trimOpened(): void {
   const state = getState();
+  for (let index = openedOrder.length - 1; index >= 0; index -= 1) {
+    if (!state.logs[openedOrder[index] as ThreadId]) openedOrder.splice(index, 1);
+  }
   const kept = Object.keys(state.logs).filter((threadId) => !warmOnly.includes(threadId));
   if (kept.length <= OPEN_LOGS_MAX) return;
-  const route = state.ui.route;
-  const shown = route.kind === "thread" ? route.threadId : null;
   // A log this app never marked opened (read for another reason) goes first.
   const order = [...kept.filter((threadId) => !openedOrder.includes(threadId)), ...openedOrder];
   const logs = { ...state.logs };
@@ -667,8 +704,7 @@ function trimOpened(): void {
   for (const threadId of order) {
     if (count <= OPEN_LOGS_MAX) break;
     const log = logs[threadId];
-    if (!log || threadId === shown || threadId === state.ui.selectedThreadId) continue;
-    if (log.loading || log.pending.length > 0) continue;
+    if (!log || logPinned(state, threadId, log)) continue;
     delete logs[threadId];
     const index = openedOrder.indexOf(threadId);
     if (index >= 0) openedOrder.splice(index, 1);
@@ -683,8 +719,9 @@ export function openedThreadsForTests(): readonly ThreadId[] {
 }
 
 /**
- * Drops the oldest read-ahead logs past the cap. A read still under way or
- * the thread on screen is left for a later trim; a dropped thread is read
+ * Drops the oldest read-ahead logs past the cap. The thread on screen counts
+ * as opened; one {@link logPinned} keeps (a read still under way, an
+ * unanswered approval) is left for a later trim. A dropped thread is read
  * again if it is opened.
  */
 function trimWarm(): void {
@@ -699,9 +736,10 @@ function trimWarm(): void {
       markOpened(threadId);
       continue;
     }
-    if (logs[threadId]?.loading) continue;
+    const log = logs[threadId];
+    if (log && logPinned(state, threadId, log)) continue;
     delete logs[threadId];
-    markOpened(threadId);
+    forgetWarm(threadId);
     dropped = true;
   }
   if (dropped) setState({ ...state, logs });

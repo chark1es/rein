@@ -976,6 +976,98 @@ describe("reading ahead (ADR-101, round 1)", () => {
     expect(Object.keys(app.getState().logs)).toHaveLength(app.OPEN_LOGS_MAX);
   });
 
+  it("never counts a thread dropped from the read-ahead set as opened", async () => {
+    const ids = listMany(10);
+    const app = await boot(new ThreadCache(memoryBackend()));
+    connect(ready());
+    await flush();
+
+    for (const id of ids) {
+      app.prefetchThread(id);
+      await flush();
+    }
+    // The four oldest were dropped unopened: they join neither set, so the
+    // opened order (walked by every trim) only grows with real opens.
+    expect([...app.warmThreadsForTests()]).toEqual(ids.slice(-app.WARM_PREFETCH_MAX));
+    expect([...app.openedThreadsForTests()]).toEqual([]);
+  });
+
+  it("keeps the opened order to threads that still have a log", async () => {
+    const ids = listMany(3);
+    const app = await boot(new ThreadCache(memoryBackend()));
+    connect(ready());
+    await flush();
+    for (const id of ids) {
+      app.openThread(id);
+      await flush();
+    }
+    // A log removed outside the trim (a forgotten thread) leaves the order at
+    // the next open.
+    const { w0: _gone, ...rest } = app.getState().logs;
+    app.store.setState({ ...app.getState(), logs: rest });
+    app.openThread("w2");
+    expect([...app.openedThreadsForTests()]).toEqual(["w1", "w2"]);
+  });
+
+  it("never drops an opened thread that needs the person, however old", async () => {
+    const ids = listMany(20);
+    const needsYou = { ...summary("w2"), needs_attention: true } as ThreadSummary;
+    fake.answers.set("list_threads", () => ({
+      type: "threads",
+      threads: [summary("t1", "Live one"), ...ids.map((id) => (id === "w2" ? needsYou : summary(id)))],
+    }));
+    fake.answers.set("get_thread", (body) => {
+      const threadId = String(body.thread_id);
+      const events: Array<{ seq: number; event: Event }> = [
+        { seq: 41, event: started(threadId, "u2") },
+      ];
+      // w0 waits on an approval, w1 on an answer to a question.
+      if (threadId === "w0" || threadId === "w1") {
+        events.push({
+          seq: 42,
+          event: {
+            type: "approval_requested",
+            thread_id: threadId,
+            turn_id: "u2",
+            approval_id: `appr_${threadId}`,
+            subagent_id: null,
+            kind: threadId === "w0" ? "command" : "question",
+            prompt: "Go on?",
+            options: [{ id: "yes", label: "Yes" }],
+          } as Event,
+        });
+      }
+      const answer = page(threadId, events, events.length + 40);
+      return threadId === "w2" ? { ...answer, summary: needsYou } : answer;
+    });
+    const app = await boot(new ThreadCache(memoryBackend()));
+    connect(ready());
+    await flush();
+
+    for (const id of ids) {
+      app.openThread(id);
+      await flush();
+      // An edit of w3's prompt waits for its turn to finish.
+      if (id === "w3") app.setUi({ queuedEdit: { threadId: "w3", messageId: "m1" } });
+    }
+    const logs = Object.keys(app.getState().logs);
+    for (const kept of ["w0", "w1", "w2", "w3"]) expect(logs).toContain(kept);
+    // The cap is met by dropping the oldest threads that need nothing.
+    expect(logs).toHaveLength(app.OPEN_LOGS_MAX);
+    expect(logs).not.toContain("w4");
+
+    // Once the approval is answered, w0 is an ordinary old thread again.
+    const w0 = app.getState().logs.w0;
+    if (!w0) throw new Error("w0 should be kept");
+    app.store.setState({
+      ...app.getState(),
+      logs: { ...app.getState().logs, w0: { ...w0, approvals: { appr_w0: { status: "resolved" } } } },
+    });
+    app.openThread("t1");
+    await flush();
+    expect(Object.keys(app.getState().logs)).not.toContain("w0");
+  });
+
   it("does not write a thread read ahead to the saved copy until it is opened", async () => {
     vi.useFakeTimers();
     listMany(2);
