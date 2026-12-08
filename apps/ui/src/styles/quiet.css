@@ -271,6 +271,20 @@ body {
 .q-btn > [data-slot="kbd-group"] {
   margin-left: 2px;
 }
+/* One button scale on a phone (DESIGN.md "Phone"): every content button is
+   34 px with 14 px text and an 8 px radius, and a screen's one main action
+   is the 44 px .lg below. Inline text actions keep their compact size. This
+   sits right after the base rules, so a later rule for a deliberately
+   compact control (a banner's action, a split button) still wins. The 44 px
+   hit area comes from ::after above. */
+@media (max-width: 639px) {
+  .q-btn:where(:not(.q-inline-start, .q-inline-end)) {
+    height: 34px;
+    border-radius: 8px;
+    font-size: 14px;
+    padding: 0 12px;
+  }
+}
 /* Settings → Shortcuts: a binding you can click to re-record. */
 .q-keybind {
   display: inline-flex;
@@ -6806,13 +6820,6 @@ dl.q-tool-io-in {
   height: 16px;
 }
 
-.q-ph .q-btn.sm:where(:not(.q-inline-start, .q-inline-end)) {
-  height: 34px;
-  border-radius: 8px;
-  font-size: 14px;
-  padding: 0 12px;
-}
-
 /* Pairing flow (static shell) */
 .q-pair-body {
   max-width: 560px;
@@ -10614,12 +10621,21 @@ button.q-upd-notes {
   color: var(--fg-2);
   padding-inline-start: 12px;
 }
-/* On a phone the row's Update is a full 44 px target, not just its hit area. */
-@media (pointer: coarse), (max-width: 639px) {
+/* On a touch screen wider than a phone the row's Update is a full 44 px
+   target. On a phone it is the 34 px content button, in the row's action
+   line (its hit area still reaches 44 px). */
+@media (pointer: coarse) and (min-width: 640px) {
   .q-btn.q-host-ver-btn {
     min-height: 44px;
     padding: 0 14px;
     font-size: 13px;
+  }
+}
+@media (max-width: 639px) {
+  .q-btn.q-host-ver-btn {
+    height: 34px;
+    padding: 0 12px;
+    font-size: 14px;
   }
 }
 
