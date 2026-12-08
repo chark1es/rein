@@ -93,6 +93,10 @@ const mock = vi.hoisted(() => {
     restoreAttachments,
     discarded,
     prepare,
+    /** What the daemon answers a request other than a file listing. */
+    request: vi.fn(async (_request: { type: string }): Promise<unknown> => {
+      throw new Error("Tests inject a workspace file lister.");
+    }),
     attachments: (threadId: string) => ({
       attachments: restoredAttachments,
       tasks: restoredAttachments.map((attachment, index) => ({
@@ -148,9 +152,7 @@ vi.mock("@/lib/store/appStore", () => ({
   setPanelTab: mock.setPanelTab,
   openNewThread: mock.openNewThread,
   consumeComposerRestore: mock.consumeComposerRestore,
-  getClient: () => {
-    throw new Error("Tests inject a workspace file lister.");
-  },
+  getClient: () => ({ request: mock.request }),
 }));
 
 vi.mock("@/features/attachments/use-attachments", () => ({
@@ -169,6 +171,7 @@ vi.mock("@/hooks/use-media-query", () => ({
   useIsPhone: () => mock.state.ui.phone,
 }));
 
+import { resetMenuSourceCaches } from "@/features/composer/menuSources";
 import {
   clearWorkspaceFilesCache,
   type WorkspaceFileLister,
@@ -176,8 +179,10 @@ import {
 } from "@/features/composer/workspaceFiles";
 import type { FileEntry, FsListing } from "@/gen";
 import { setFollowUpBehavior, setMultilineEnter } from "@/lib/chatSettings";
+import { resetReferenceMemory } from "@/lib/composerReferences";
 import { draftStorageKey, flushDrafts, readThreadDraft, writeThreadDraft } from "@/lib/drafts";
 import { setLocalePreference } from "@/lib/i18n";
+import { resetStashMemory } from "@/lib/promptStash";
 import { Composer } from "./Composer";
 
 const HOST = "host_ui";
@@ -408,6 +413,14 @@ beforeEach(() => {
   mock.toggleView.mockReset();
   mock.setPanelTab.mockReset();
   mock.openNewThread.mockReset();
+  mock.request.mockReset();
+  mock.request.mockImplementation(async () => {
+    throw new Error("Tests inject a workspace file lister.");
+  });
+  mock.state.threads = {};
+  resetMenuSourceCaches();
+  resetReferenceMemory();
+  resetStashMemory();
   clearWorkspaceFilesCache();
   stubWorkspaceFiles();
 });
@@ -2342,5 +2355,132 @@ describe("follow-up behaviour and queued messages", () => {
 
     expect(input.value).toBe("");
     expect(readThreadDraft(HOST, THREAD)).toBe("");
+  });
+});
+
+describe("Composer harness commands, references and stash (ADR-111)", () => {
+  it("lists the harness's own commands and skills under / and inserts the chosen one", async () => {
+    mock.request.mockImplementation(async (request) => {
+      expect(request).toMatchObject({
+        type: "list_harness_commands",
+        harness: "claude_code",
+        thread_id: THREAD,
+      });
+      return {
+        type: "harness_commands",
+        commands: [
+          {
+            name: "compact",
+            kind: "command",
+            invocation: "/compact",
+            description: "Free up context",
+            argument_hint: "<instructions>",
+          },
+          {
+            name: "release-notes",
+            kind: "skill",
+            invocation: "/release-notes",
+            description: "Write release notes",
+            argument_hint: null,
+          },
+        ],
+      };
+    });
+    renderComposer();
+    const input = textarea();
+    typeInto(input, "/");
+    await waitFor(() => expect(option(/\/compact/)).not.toBeNull());
+    expect(option(/\/release-notes/)).not.toBeNull();
+    // rein's own actions stay, under their own heading.
+    expect(option(/Open the terminal/)).not.toBeNull();
+    expect(screen.getByText("Claude Code commands")).toBeTruthy();
+    expect(screen.getByText("Skills")).toBeTruthy();
+
+    // The closest match leads, whichever group it is in.
+    typeInto(input, "/comp");
+    await waitFor(() =>
+      expect(screen.getAllByRole("option")[0]?.textContent).toContain("/compact"),
+    );
+    fireEvent.keyDown(input, { key: "Enter" });
+    runAnimationFrames();
+    expect(input.value).toBe("/compact ");
+    expect(mock.sendMessage).not.toHaveBeenCalled();
+  });
+
+  it("shows no harness commands when the daemon reports none", async () => {
+    mock.request.mockResolvedValue({ type: "harness_commands", commands: [] });
+    renderComposer();
+    typeInto(textarea(), "/");
+    await waitFor(() => expect(option(/Open the terminal/)).not.toBeNull());
+    expect(screen.queryByText("Skills")).toBeNull();
+    expect(screen.queryAllByRole("option").every((row) => !row.textContent?.startsWith("/"))).toBe(
+      true,
+    );
+  });
+
+  it("turns a pasted thread link into a chip that the send carries as text", async () => {
+    mock.state.threads = {
+      thr_other: {
+        ...summary,
+        thread_id: "thr_other",
+        title: "Billing retries",
+        workspace_path: "/code/billing",
+        harness: "codex",
+      },
+    };
+    mock.sendMessage.mockResolvedValue("sent");
+    renderComposer();
+    const input = textarea();
+    fireEvent.paste(input, {
+      clipboardData: {
+        files: [],
+        getData: () => "http://localhost:5173/t/thr_other",
+      },
+    });
+    const chips = await screen.findByRole("list", { name: /Referenced threads/ });
+    expect(within(chips).getAllByText("Billing retries").length).toBeGreaterThan(0);
+    // Its card says what the agent will be told about it.
+    expect(within(chips).getByRole("tooltip", { hidden: true }).textContent).toContain(
+      "billing · Codex",
+    );
+    expect(input.value).toBe("");
+
+    typeInto(input, "Pick up where this left off");
+    fireEvent.keyDown(input, { key: "Enter" });
+    await waitFor(() => expect(mock.sendMessage).toHaveBeenCalledTimes(1));
+    const sent = mock.sendMessage.mock.calls[0]?.[1] ?? "";
+    expect(sent).toBe(
+      "Pick up where this left off\n\n" +
+        "Referenced thread “Billing retries” (rein thread thr_other, Codex in /code/billing).",
+    );
+    // The chip went with it.
+    await waitFor(() =>
+      expect(screen.queryByRole("list", { name: /Referenced threads/ })).toBeNull(),
+    );
+  });
+
+  it("removes a chip with its button", async () => {
+    mock.state.threads = { thr_other: { ...summary, thread_id: "thr_other", title: "Other" } };
+    renderComposer();
+    fireEvent.paste(textarea(), {
+      clipboardData: { files: [], getData: () => "https://relay.example/app/t/thr_other" },
+    });
+    fireEvent.click(await screen.findByRole("button", { name: "Remove Other" }));
+    expect(screen.queryByRole("list", { name: /Referenced threads/ })).toBeNull();
+  });
+
+  it("stashes the draft with Cmd/Ctrl+S and brings it back into an empty composer", async () => {
+    renderComposer();
+    const input = textarea();
+    typeInto(input, "half a thought");
+    fireEvent.keyDown(input, { key: "s", code: "KeyS", ctrlKey: true });
+    expect(input.value).toBe("");
+    expect(readThreadDraft(HOST, THREAD)).toBe("");
+    const restore = screen.getByRole("button", { name: "Bring back the stashed prompt" });
+    expect(restore).toBeTruthy();
+
+    fireEvent.keyDown(input, { key: "s", code: "KeyS", ctrlKey: true });
+    expect(input.value).toBe("half a thought");
+    expect(screen.queryByRole("button", { name: "Bring back the stashed prompt" })).toBeNull();
   });
 });

@@ -15,6 +15,7 @@ import type { ForgePrSummary, HarnessCommand, Project, ThreadSummary } from "@/g
 import type { ComposerCommand } from "@/lib/composerCommands";
 import {
   type ComposerTrigger,
+  commandScore,
   fileReference,
   rankCommands,
   rankEntities,
@@ -177,7 +178,7 @@ function commandRows(
   sources: ComposerRowSources,
   labels: ComposerRowLabels,
 ): ComposerRow[] {
-  const rows: ComposerRow[] = rankCommands(sources.actions, query).map((command) => ({
+  const actionRows: ComposerRow[] = rankCommands(sources.actions, query).map((command) => ({
     row: {
       kind: "command",
       id: command.id,
@@ -195,9 +196,21 @@ function commandRows(
     ...(command.description ? { hint: command.description } : {}),
   }));
   const ranked = rankCommands(searchable, query);
+  const groups: Array<{ rows: ComposerRow[]; best: number }> = [
+    {
+      rows: actionRows,
+      best: Math.max(
+        ...sources.actions.map((action) => commandScore(action, query) ?? Number.NEGATIVE_INFINITY),
+      ),
+    },
+  ];
   for (const kind of ["command", "skill"] as const) {
-    for (const { command } of ranked) {
+    const rows: ComposerRow[] = [];
+    let best = Number.NEGATIVE_INFINITY;
+    for (const item of ranked) {
+      const { command } = item;
       if (command.kind !== kind) continue;
+      best = Math.max(best, commandScore(item, query) ?? Number.NEGATIVE_INFINITY);
       rows.push({
         row: entityRow(
           kind === "command" ? "slash" : "skill",
@@ -212,8 +225,13 @@ function commandRows(
         pick: { type: "insert", text: command.invocation },
       });
     }
+    groups.push({ rows, best });
   }
-  return withHeadings(rows);
+  // With a query, the group holding the best match comes first, so the
+  // highlighted row is the one most like what was typed; with none, rein's
+  // actions, then commands, then skills. The sort is stable.
+  if (query.trim().length > 0) groups.sort((left, right) => right.best - left.best);
+  return withHeadings(groups.flatMap((group) => group.rows));
 }
 
 function pullRows(query: string, sources: ComposerRowSources): ComposerRow[] {

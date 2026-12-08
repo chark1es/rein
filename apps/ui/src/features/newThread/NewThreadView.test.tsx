@@ -10,6 +10,7 @@ const mock = vi.hoisted(() => {
     hosts: Record<string, HostSummary>;
     localHostId: string | null;
     threads: Record<string, unknown>;
+    logs: Record<string, unknown>;
     ui: {
       newThreadOpen: boolean;
       newThreadChooserOpen?: boolean;
@@ -22,6 +23,7 @@ const mock = vi.hoisted(() => {
     hosts: {},
     localHostId: null,
     threads: {},
+    logs: {},
     ui: { newThreadOpen: true, newThreadPreset: null, route: { kind: "thread" } },
   };
   const harness: {
@@ -59,6 +61,7 @@ const mock = vi.hoisted(() => {
     remove: () => undefined,
     retry: () => undefined,
     clear: () => undefined,
+    restore: (_attachments: unknown[]) => undefined,
     /** What Start captures and confirms; null when the check found a file gone. */
     prepareSubmit: async (): Promise<Submission | null> => submissionOf(attachments.attachments),
   };
@@ -74,6 +77,7 @@ const mock = vi.hoisted(() => {
     startError: { code: "conflict", message: "refused", hint: null } as Record<string, unknown>,
     closeNewThread: vi.fn(),
     openNewThread: vi.fn(),
+    pushToast: vi.fn(),
     request: vi.fn(async (_body: unknown): Promise<unknown> => undefined),
     /** Whether the daemon takes start ids (`thread_lifecycle` 5). */
     startIds: true,
@@ -99,6 +103,8 @@ vi.mock("@/features/projects/store", async (importOriginal) => ({
 
 vi.mock("@/lib/store/appStore", () => ({
   getClient: () => ({ request: mock.request }),
+  getState: () => mock.state,
+  pushToast: mock.pushToast,
   useApp: (selector: (state: unknown) => unknown) => selector(mock.state),
   startThread: async (input: Record<string, unknown>) => {
     const startId = typeof input.startId === "string" ? input.startId : null;
@@ -157,6 +163,8 @@ vi.mock("@/features/attachments/use-attachments", () => ({
 import { newThreadTrayKey } from "@/features/attachments/persistence";
 import { applyCatalog, resetModelStoreForTests } from "@/features/models/modelStore";
 import { setDefaultPermissionMode } from "@/features/threads/settings";
+import { setMultilineEnter } from "@/lib/chatSettings";
+import { requestComposerPicker } from "@/lib/composerPickers";
 import {
   DEFAULT_NEW_THREAD_WORKSPACE,
   flushDrafts,
@@ -362,6 +370,9 @@ describe("NewThreadView drafts", () => {
     mock.state.hosts = {};
     mock.state.localHostId = null;
     mock.state.threads = {};
+    mock.state.logs = {};
+    mock.pushToast.mockReset();
+    setMultilineEnter(false);
     mock.state.ui.newThreadOpen = true;
     mock.state.ui.newThreadChooserOpen = false;
     mock.state.ui.route = { kind: "thread" };
@@ -2314,5 +2325,133 @@ describe("NewThreadView drafts", () => {
     await waitFor(() => expect(textarea().disabled).toBe(false));
     fireEvent.keyDown(window, { key: "Escape" });
     expect(mock.closeNewThread).toHaveBeenCalled();
+  });
+
+  describe("the same composer as a thread (ADR-111)", () => {
+    const ready = async () => {
+      mock.state.hosts = { host_a: host("host_a", "atlas") };
+      mock.state.localHostId = "host_a";
+      render(<NewThreadView />);
+      await waitFor(() => expect(textarea().disabled).toBe(false));
+    };
+
+    it("starts on Enter when Enter sends, and keeps Shift+Enter a newline", async () => {
+      mock.createThread.mockResolvedValue(true);
+      await ready();
+      fireEvent.change(textarea(), { target: { value: "build it" } });
+      fireEvent.keyDown(textarea(), { key: "Enter", shiftKey: true });
+      expect(mock.createThread).not.toHaveBeenCalled();
+      fireEvent.keyDown(textarea(), { key: "Enter" });
+      await waitFor(() => expect(mock.createThread).toHaveBeenCalledTimes(1));
+      expect(mock.createThread.mock.calls[0]?.[0]).toMatchObject({ prompt: "build it" });
+    });
+
+    it("starts only on Cmd/Ctrl+Enter when Enter makes a new line", async () => {
+      setMultilineEnter(true);
+      mock.createThread.mockResolvedValue(true);
+      await ready();
+      fireEvent.change(textarea(), { target: { value: "build it" } });
+      fireEvent.keyDown(textarea(), { key: "Enter" });
+      await act(async () => undefined);
+      expect(mock.createThread).not.toHaveBeenCalled();
+      fireEvent.keyDown(textarea(), { key: "Enter", ctrlKey: true });
+      await waitFor(() => expect(mock.createThread).toHaveBeenCalledTimes(1));
+    });
+
+    it("recalls the folder's earlier prompts with ArrowUp", async () => {
+      mock.state.threads = {
+        t1: {
+          thread_id: "t1",
+          host: "host_a",
+          workspace_path: DEFAULT_NEW_THREAD_WORKSPACE,
+          last_activity: "2026-12-01T00:00:00Z",
+        },
+      };
+      mock.state.logs = {
+        t1: {
+          turns: [{ items: [{ kind: "message", role: "user", text: "run the tests" }] }],
+          pending: [],
+        },
+      };
+      await ready();
+      fireEvent.keyDown(textarea(), { key: "ArrowUp" });
+      expect(textarea().value).toBe("run the tests");
+    });
+
+    it("starts in the background with Cmd/Ctrl+Alt+Enter and clears the draft for the next task", async () => {
+      let finish: (ok: boolean) => void = () => undefined;
+      mock.createThread.mockImplementation(
+        () =>
+          new Promise<boolean>((resolve) => {
+            finish = resolve;
+          }),
+      );
+      await ready();
+      fireEvent.change(textarea(), { target: { value: "first task" } });
+      fireEvent.keyDown(textarea(), { key: "Enter", code: "Enter", ctrlKey: true, altKey: true });
+      await waitFor(() => expect(mock.createThread).toHaveBeenCalledTimes(1));
+      expect(mock.createThread.mock.calls[0]?.[0]).toMatchObject({
+        prompt: "first task",
+        background: true,
+        fromDraft: true,
+      });
+      // The draft is free at once: empty, Start not busy, still open.
+      expect(textarea().value).toBe("");
+      expect(screen.queryByRole("button", { name: "Starting…" })).toBeNull();
+      expect(mock.closeNewThread).not.toHaveBeenCalled();
+      // A background start is not saved with the slot, which stays free.
+      expect(readPendingDraftStart("host_a", DEFAULT_NEW_THREAD_WORKSPACE)).toBeNull();
+
+      fireEvent.change(textarea(), { target: { value: "second task" } });
+      await act(async () => finish(true));
+      expect(textarea().value).toBe("second task");
+      expect(mock.pushToast).toHaveBeenCalledWith(
+        expect.objectContaining({ variant: "info", title: expect.stringContaining("first task") }),
+      );
+    });
+
+    it("puts a refused background start back into an empty draft", async () => {
+      mock.createThread.mockResolvedValue(false);
+      await ready();
+      fireEvent.change(textarea(), { target: { value: "first task" } });
+      fireEvent.keyDown(textarea(), { key: "Enter", code: "Enter", ctrlKey: true, altKey: true });
+      await waitFor(() => expect(mock.createThread).toHaveBeenCalledTimes(1));
+      await waitFor(() => expect(textarea().value).toBe("first task"));
+      expect(mock.pushToast).not.toHaveBeenCalled();
+    });
+
+    it("stashes the draft with Cmd/Ctrl+S and brings it back", async () => {
+      await ready();
+      fireEvent.change(textarea(), { target: { value: "later" } });
+      fireEvent.keyDown(textarea(), { key: "s", code: "KeyS", ctrlKey: true });
+      expect(textarea().value).toBe("");
+      expect(screen.getByRole("button", { name: "Bring back the stashed prompt" })).toBeTruthy();
+      fireEvent.keyDown(textarea(), { key: "s", code: "KeyS", ctrlKey: true });
+      expect(textarea().value).toBe("later");
+    });
+
+    it("toggles Local and New worktree with the workspace mode chord on a git project", async () => {
+      mock.projects = [{ host: "host_a", path: DEFAULT_NEW_THREAD_WORKSPACE, git: true }];
+      await ready();
+      const where = screen.getByRole("radiogroup", { name: /Where/ });
+      const checked = () =>
+        within(where)
+          .getAllByRole("radio")
+          .find((radio) => radio.getAttribute("aria-checked") === "true")?.textContent;
+      expect(checked()).toBe("Local");
+      // What the shortcut dispatcher sends for Cmd/Ctrl+Shift+X.
+      let handled = false;
+      act(() => {
+        handled = requestComposerPicker("workspaceMode");
+      });
+      expect(handled).toBe(true);
+      expect(checked()).toBe("New worktree");
+    });
+
+    it("leaves the chord alone where there is nothing to switch", async () => {
+      await ready();
+      expect(requestComposerPicker("workspaceMode")).toBe(false);
+      expect(requestComposerPicker("branch")).toBe(false);
+    });
   });
 });

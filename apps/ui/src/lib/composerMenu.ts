@@ -404,6 +404,24 @@ export type CommandSearchItem = {
   hint?: string;
 };
 
+/**
+ * How well a command matches a query: its label counts most, then its
+ * keywords and hint. `null` when nothing matches.
+ */
+export function commandScore(item: CommandSearchItem, query: string): number | null {
+  const needle = query.trim();
+  if (needle.length === 0) return 0;
+  const labelScore = fuzzyScore(needle, item.label);
+  const keywordsScore = item.keywords ? fuzzyScore(needle, item.keywords) : null;
+  const hintScore = item.hint ? fuzzyScore(needle, item.hint) : null;
+  const best = Math.max(
+    labelScore === null ? Number.NEGATIVE_INFINITY : labelScore + 40,
+    keywordsScore ?? Number.NEGATIVE_INFINITY,
+    hintScore ?? Number.NEGATIVE_INFINITY,
+  );
+  return best === Number.NEGATIVE_INFINITY ? null : best;
+}
+
 /** Rank commands by label, then keywords and hint. */
 export function rankCommands<T extends CommandSearchItem>(
   commands: readonly T[],
@@ -413,15 +431,8 @@ export function rankCommands<T extends CommandSearchItem>(
   if (needle.length === 0) return [...commands];
   const scored: Array<{ item: T; score: number }> = [];
   for (const item of commands) {
-    const labelScore = fuzzyScore(needle, item.label);
-    const keywordsScore = item.keywords ? fuzzyScore(needle, item.keywords) : null;
-    const hintScore = item.hint ? fuzzyScore(needle, item.hint) : null;
-    const best = Math.max(
-      labelScore === null ? Number.NEGATIVE_INFINITY : labelScore + 40,
-      keywordsScore ?? Number.NEGATIVE_INFINITY,
-      hintScore ?? Number.NEGATIVE_INFINITY,
-    );
-    if (best !== Number.NEGATIVE_INFINITY) scored.push({ item, score: best });
+    const score = commandScore(item, needle);
+    if (score !== null) scored.push({ item, score });
   }
   scored.sort((left, right) => right.score - left.score);
   return scored.map((entry) => entry.item);
