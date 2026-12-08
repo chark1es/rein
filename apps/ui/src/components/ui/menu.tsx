@@ -27,7 +27,7 @@ import {
   chordText,
   useKeybindingsVersion,
 } from "@/lib/keybindings";
-import { skipReducedSheetMotion } from "@/lib/sheet-motion";
+import { sheetSurfaceRef } from "@/lib/sheet-motion";
 import { cn } from "@/lib/utils";
 
 type WithClassName<P> = Omit<P, "className" | "children" | "disabled"> & {
@@ -90,7 +90,7 @@ function MenuContent({
 }: WithClassName<React.ComponentProps<typeof MenuContentPrimitive>>) {
   return (
     <MenuContentPrimitive
-      ref={skipReducedSheetMotion}
+      ref={sheetSurfaceRef}
       sideOffset={sideOffset}
       collisionPadding={collisionPadding}
       className={cn(popupSurface, sheetSurface, className)}
@@ -106,7 +106,7 @@ function MenuSubContent({
 }: WithClassName<React.ComponentProps<typeof MenuSubContentPrimitive>>) {
   return (
     <MenuSubContentPrimitive
-      ref={skipReducedSheetMotion}
+      ref={sheetSurfaceRef}
       collisionPadding={collisionPadding}
       className={cn(popupSurface, sheetSurface, className)}
       {...props}

@@ -1,5 +1,5 @@
 import { ArrowDownToLineIcon, CircleAlertIcon } from "lucide-react";
-import { useEffect } from "react";
+import { type CSSProperties, useEffect } from "react";
 import { useTranslation } from "react-i18next";
 
 import { ConfirmDialog } from "@/components/common/ConfirmDialog";
@@ -74,7 +74,11 @@ function PillBody({
           <span className="q-upd-bar" aria-hidden>
             <span
               className="q-upd-fill"
-              style={{ width: `${Math.min(100, Math.max(0, pill.percent))}%` }}
+              style={
+                {
+                  "--upd-fill": `${Math.min(100, Math.max(0, pill.percent))}%`,
+                } as CSSProperties
+              }
             />
           </span>
         )}

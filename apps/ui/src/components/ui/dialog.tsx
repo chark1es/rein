@@ -14,7 +14,8 @@ import * as React from "react";
 import { useTranslation } from "react-i18next";
 
 import { useIsPhone } from "@/hooks/use-media-query";
-import { skipReducedSheetMotion } from "@/lib/sheet-motion";
+import { useOpenAfterMount } from "@/hooks/use-open-after-mount";
+import { sheetSurfaceRef } from "@/lib/sheet-motion";
 import { cn } from "@/lib/utils";
 
 const DialogSheetContext = React.createContext(false);
@@ -27,13 +28,17 @@ function useDialogSheet(): boolean {
 
 type DialogProps = DialogPrimitiveProps;
 
-/** A modal task. On the phone layout it presents as a bottom sheet. */
-function Dialog({ presentation, ...props }: DialogProps) {
+/**
+ * A modal task. On the phone layout it presents as a bottom sheet. One that
+ * is rendered already open still animates in (`useOpenAfterMount`).
+ */
+function Dialog({ presentation, open, defaultOpen, onOpenChange, ...props }: DialogProps) {
   const phone = useIsPhone();
   const sheet = presentation === "sheet" || (presentation !== "dialog" && phone);
+  const openProps = useOpenAfterMount({ open, defaultOpen, onOpenChange });
   return (
     <DialogSheetContext value={sheet}>
-      <DialogPrimitive presentation={sheet ? "sheet" : "dialog"} {...props} />
+      <DialogPrimitive presentation={sheet ? "sheet" : "dialog"} {...props} {...openProps} />
     </DialogSheetContext>
   );
 }
@@ -109,7 +114,7 @@ function DialogContent({
       if (typeof ref === "function") ref(node);
       else if (ref) ref.current = node;
       // React 19 calls a ref's returned cleanup instead of calling it with null.
-      const stop = skipReducedSheetMotion(node);
+      const stop = sheetSurfaceRef(node);
       return () => {
         content.current = null;
         if (typeof ref === "function") ref(null);

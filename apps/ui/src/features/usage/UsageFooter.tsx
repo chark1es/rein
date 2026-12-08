@@ -1,3 +1,4 @@
+import type { CSSProperties } from "react";
 import { useTranslation } from "react-i18next";
 
 import { Tip } from "@/components/ui/tooltip";
@@ -132,7 +133,7 @@ function ContextMeter({ context }: { context: ContextFill }) {
         <span className="lbl">{t("footer.context")}</span>
         {context.percent !== null ? (
           <span className="q-ctxbar" aria-hidden>
-            <i style={{ width: `${context.percent}%` }} />
+            <i style={{ "--ctx-fill": `${context.percent}%` } as CSSProperties} />
           </span>
         ) : null}
         <span>{value}</span>

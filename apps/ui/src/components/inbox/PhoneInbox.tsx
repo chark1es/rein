@@ -38,12 +38,48 @@ import { openNewThread, toggleProject, useApp } from "@/lib/store/appStore";
 import { cn } from "@/lib/utils";
 
 /**
- * One quiet line under the title while the connection is not up (ADR-092).
- * A first connect reads "Connecting to {name}", as T3's header does; once
- * something has failed for a second it names what is wrong, offers the one
- * action that helps, and a Details disclosure with the steps and facts.
+ * The connection while it is coming up and nothing is wrong yet (ADR-092):
+ * "Connecting to {name}", as T3's header does, and when saved threads are on
+ * screen, when they were saved (ADR-094). It sits in the nav bar's middle,
+ * whose height is fixed, so the list does not jump up when it goes away a
+ * moment later.
  */
-function HomeStatus() {
+function HomeConnecting() {
+  const { t } = useTranslation(["sidebar", "shell"]);
+  const { t: shell } = useTranslation("shell");
+  const status = useApp((state) => state.connection.status);
+  const { problem, name } = useConnectionProblem();
+  const savedAt = useSavedAt();
+  if (status === "online" || problem) return null;
+  // The first handshake, or a blip still inside its grace second.
+  const connecting =
+    status === "connecting"
+      ? name
+        ? t("homeStatus.connecting", { name })
+        : t("homeStatus.connectingUnnamed")
+      : null;
+  if (connecting === null && savedAt === null) return null;
+  return (
+    <span className="q-nav-status" role="status">
+      {connecting !== null ? <span className="q-home-status-head">{connecting}</span> : null}
+      {connecting !== null && savedAt !== null ? <LineBreak /> : null}
+      {savedAt !== null ? (
+        <span className="q-home-status-sub">
+          {connecting !== null
+            ? savedThreadsPart(savedAt, shell)
+            : savedThreadsLine(savedAt, shell)}
+        </span>
+      ) : null}
+    </span>
+  );
+}
+
+/**
+ * What is wrong once something has failed for a second (ADR-092), under the
+ * title: the problem in words, the one action that helps, and a Details
+ * disclosure with the steps and facts.
+ */
+function HomeProblem() {
   const { t } = useTranslation(["sidebar", "shell"]);
   const { t: shell } = useTranslation("shell");
   const status = useApp((state) => state.connection.status);
@@ -52,35 +88,7 @@ function HomeStatus() {
   const savedAt = useSavedAt();
   const [open, setOpen] = useState(false);
   const detailsId = useId();
-  if (status === "online") return null;
-  if (!problem) {
-    // The first handshake, or a blip still inside its grace second. Saved
-    // threads on screen say when they were saved (ADR-094).
-    const connecting =
-      status === "connecting"
-        ? name
-          ? t("homeStatus.connecting", { name })
-          : t("homeStatus.connectingUnnamed")
-        : null;
-    if (connecting === null && savedAt === null) return null;
-    return (
-      <div className="q-ph-sub q-home-conn">
-        <p className="q-home-status">
-          <span className="q-home-status-text" role="status">
-            {connecting !== null ? <span className="q-home-status-head">{connecting}</span> : null}
-            {connecting !== null && savedAt !== null ? <LineBreak /> : null}
-            {savedAt !== null ? (
-              <span className="q-home-status-sub">
-                {connecting !== null
-                  ? savedThreadsPart(savedAt, shell)
-                  : savedThreadsLine(savedAt, shell)}
-              </span>
-            ) : null}
-          </span>
-        </p>
-      </div>
-    );
-  }
+  if (status === "online" || !problem) return null;
   const secondary = connectionSecondary(problem, lastSyncAt, shell, savedAt);
   const action = problemAction(problem);
   const label = actionLabel(action, shell);
@@ -206,8 +214,9 @@ export function PhoneInbox() {
             </button>
           )
         }
+        status={noComputer ? null : <HomeConnecting />}
       >
-        {noComputer ? null : <HomeStatus />}
+        {noComputer ? null : <HomeProblem />}
       </PhoneLargeTitle>
       <div className="q-ph-body">
         {noComputer ? (

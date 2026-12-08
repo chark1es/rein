@@ -1,0 +1,131 @@
+// @vitest-environment jsdom
+
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
+import { afterEach, describe, expect, it, vi } from "vitest";
+
+import { applyTheme, THEME_COLOR } from "@/lib/store/appStore";
+
+// The real file index.html loads before the first paint.
+const SOURCE = readFileSync(resolve(__dirname, "../../../public/theme-boot.js"), "utf8");
+
+function systemDark(dark: boolean) {
+  vi.stubGlobal(
+    "matchMedia",
+    vi.fn((query: string) => ({
+      matches: dark && query === "(prefers-color-scheme: dark)",
+      media: query,
+      addEventListener: () => undefined,
+      removeEventListener: () => undefined,
+    })),
+  );
+}
+
+/** Runs the boot script as index.html does, served from `src`. */
+function boot(src = "http://localhost/theme-boot.js", search = "") {
+  window.history.replaceState(null, "", `/${search}`);
+  Object.defineProperty(document, "currentScript", {
+    configurable: true,
+    value: { src },
+  });
+  new Function(SOURCE)();
+}
+
+function root() {
+  const el = document.documentElement;
+  return {
+    dark: el.classList.contains("dark"),
+    light: el.classList.contains("light"),
+    theme: el.dataset.theme,
+  };
+}
+
+afterEach(() => {
+  document.documentElement.className = "";
+  delete document.documentElement.dataset.theme;
+  document.head.innerHTML = "";
+  window.localStorage.clear();
+  vi.unstubAllGlobals();
+});
+
+describe("theme-boot.js", () => {
+  it("puts a saved dark theme on the page when the system is light", () => {
+    systemDark(false);
+    window.localStorage.setItem("rein.theme", "dark");
+    boot();
+    expect(root()).toEqual({ dark: true, light: false, theme: "dark" });
+  });
+
+  it("puts a saved light theme on the page when the system is dark", () => {
+    systemDark(true);
+    window.localStorage.setItem("rein.theme", "light");
+    boot();
+    expect(root()).toEqual({ dark: false, light: true, theme: "light" });
+  });
+
+  it("follows the system when nothing is saved", () => {
+    systemDark(true);
+    boot();
+    expect(root().theme).toBe("dark");
+  });
+
+  it("reads the key of a build served under a sub-path", () => {
+    systemDark(false);
+    window.localStorage.setItem("rein.theme", "light");
+    window.localStorage.setItem("/app/rein.theme", "dark");
+    boot("http://localhost/app/theme-boot.js");
+    expect(root().theme).toBe("dark");
+  });
+
+  it("lets ?theme= win over the saved theme, as the app does", () => {
+    systemDark(false);
+    window.localStorage.setItem("rein.theme", "light");
+    boot(undefined, "?theme=dark");
+    expect(root().theme).toBe("dark");
+  });
+
+  it("ignores a saved value it does not know", () => {
+    systemDark(false);
+    window.localStorage.setItem("rein.theme", "sepia");
+    boot();
+    expect(root().theme).toBe("light");
+  });
+
+  it("colours the theme-color meta like the page", () => {
+    systemDark(false);
+    window.localStorage.setItem("rein.theme", "dark");
+    document.head.innerHTML = '<meta name="theme-color" content="#fdfdfe">';
+    boot();
+    expect(document.querySelector('meta[name="theme-color"]')?.getAttribute("content")).toBe(
+      THEME_COLOR.dark,
+    );
+  });
+
+  it("sets what applyTheme sets, so the app takes over without a change", () => {
+    systemDark(false);
+    window.localStorage.setItem("rein.theme", "dark");
+    document.head.innerHTML = '<meta name="theme-color" content="#fdfdfe">';
+    boot();
+    const booted = { ...root(), className: document.documentElement.className };
+    const meta = document.querySelector('meta[name="theme-color"]')?.getAttribute("content");
+    document.documentElement.className = "";
+    applyTheme("dark");
+    expect({ ...root(), className: document.documentElement.className }).toEqual(booted);
+    expect(document.querySelector('meta[name="theme-color"]')?.getAttribute("content")).toBe(meta);
+  });
+});
+
+describe("applyTheme", () => {
+  it("colours every theme-color meta, including the hosted light/dark pair", () => {
+    systemDark(true);
+    document.head.innerHTML = [
+      '<meta name="theme-color" media="(prefers-color-scheme: light)" content="#fdfdfe">',
+      '<meta name="theme-color" media="(prefers-color-scheme: dark)" content="#131416">',
+    ].join("");
+    applyTheme("light");
+    const colours = [...document.querySelectorAll('meta[name="theme-color"]')].map((meta) =>
+      meta.getAttribute("content"),
+    );
+    expect(colours).toEqual([THEME_COLOR.light, THEME_COLOR.light]);
+  });
+});
