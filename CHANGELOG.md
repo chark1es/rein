@@ -5,6 +5,17 @@ All notable changes to rein are recorded here. The format follows
 
 ## Unreleased
 
+### Changed
+
+- **The docs are current and have an index.** [docs/README.md](docs/README.md) lists every guide by
+  what it is for. Point-in-time material whose work has shipped is gone: the UI review rounds, the
+  UI audit and its screenshots (about 29 MB), the rejected editorial prototype, and the 2026-11-12
+  research snapshots no code or doc relied on. `PRODUCT.md`, `DESIGN.md`, the root README and
+  `docs/ux.md` no longer describe the old Working / Done / Settled tabs, single-key shortcuts or
+  routes that are gone; `docs/ux.md` is a third of its old length, and its HTML preview,
+  notification and composer sections moved to their own pages. CI now fails on a Markdown link to a
+  missing file or heading (`scripts/check-doc-links.mjs`).
+
 ### Fixed
 
 - **The phone's Settings tab opens Settings.** On a phone the Settings and Hosts tabs both opened
