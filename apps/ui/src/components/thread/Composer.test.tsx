@@ -2459,6 +2459,49 @@ describe("Composer harness commands, references and stash (ADR-111)", () => {
     );
   });
 
+  it("drops an unconfirmed send's chips once its recovered row appears", async () => {
+    mock.state.threads = {
+      thr_other: { ...summary, thread_id: "thr_other", title: "Billing retries" },
+    };
+    mock.sendMessage.mockResolvedValue("unclear");
+    const view = renderComposer();
+    const input = textarea();
+    fireEvent.paste(input, {
+      clipboardData: { files: [], getData: () => "http://localhost:5173/t/thr_other" },
+    });
+    await screen.findByRole("list", { name: /Referenced threads/ });
+    typeInto(input, "maybe delivered");
+    fireEvent.keyDown(input, { key: "Enter" });
+    await waitFor(() => expect(mock.sendMessage).toHaveBeenCalledTimes(1));
+    const sent = mock.sendMessage.mock.calls[0]?.[1] ?? "";
+    // Until the row appears the box (text and chip) is the only copy.
+    expect(screen.getByRole("list", { name: /Referenced threads/ })).toBeTruthy();
+
+    mock.state.queues = {
+      [THREAD]: {
+        queued: [
+          {
+            message_id: "qm_recovered",
+            text: sent,
+            attachments: [],
+            queued_at: "2026-01-01T00:00:00.000Z",
+            steerable: false,
+            delivery_unknown: true,
+          },
+        ],
+        total: 1,
+        revision: 1,
+      },
+    };
+    view.rerender(
+      <WorkspaceFilesContext.Provider value={fileLister}>
+        <Composer summary={summary} />
+      </WorkspaceFilesContext.Provider>,
+    );
+    await waitFor(() => expect(input.value).toBe(""));
+    expect(screen.queryByRole("list", { name: /Referenced threads/ })).toBeNull();
+  });
+
   it("removes a chip with its button", async () => {
     mock.state.threads = { thr_other: { ...summary, thread_id: "thr_other", title: "Other" } };
     renderComposer();

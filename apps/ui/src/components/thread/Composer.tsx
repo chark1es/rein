@@ -57,6 +57,16 @@ import { composerMessage } from "./composerMessage";
 import { ThreadControls } from "./ThreadControls";
 import { useComposerEditor } from "./useComposerEditor";
 
+/** Takes the chips a send carried out of a draft; one added meanwhile stays. */
+function removeSentReferences(key: string, sent: readonly ComposerReference[]): void {
+  if (sent.length === 0) return;
+  const sentKeys = new Set(sent.map(referenceKey));
+  writeReferences(
+    key,
+    readReferences(key).filter((reference) => !sentKeys.has(referenceKey(reference))),
+  );
+}
+
 export function Composer({ summary }: { summary: ThreadSummary }) {
   const { t } = useTranslation(["composer", "common"]);
   const focusNonce = useApp((state) => state.ui.focusComposerNonce);
@@ -130,6 +140,8 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
     /** What the box held, to tell the person's newer typing apart. */
     boxText: string;
     revision: DraftRevision | null;
+    /** The chips that went with it, which the row now holds too. */
+    references: readonly ComposerReference[];
   } | null>(null);
 
   const terminalOpen = useApp((state) => state.ui.layout.terminalOpen);
@@ -289,6 +301,12 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
     );
     if (!row) return;
     unclearSend.current = null;
+    // The row carries the sent chips as text, so they leave like a confirmed
+    // send's; a chip added since stays.
+    removeSentReferences(
+      referencesKey("thread", pending.host, pending.threadId),
+      pending.references,
+    );
     // Newer typing is the person's own text: the row only replaces the copy
     // that was sent. The daemon's row and the remembered copy are trimmed, so
     // a draft that differs only in surrounding whitespace is the same send.
@@ -425,6 +443,7 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
         text: value.trim(),
         boxText: typed.trim(),
         revision: submitted,
+        references: sentReferences,
       };
       return;
     }
@@ -441,14 +460,7 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
     // added while the send waited stay.
     discardSent(submission.keys);
     // The chips that went with it leave too; one added meanwhile stays.
-    if (sentReferences.length > 0) {
-      const sentKeys = new Set(sentReferences.map(referenceKey));
-      const refsKey = referencesKey("thread", submittedHost, submittedThread);
-      writeReferences(
-        refsKey,
-        readReferences(refsKey).filter((reference) => !sentKeys.has(referenceKey(reference))),
-      );
-    }
+    removeSentReferences(referencesKey("thread", submittedHost, submittedThread), sentReferences);
     // The pane may have switched threads while the send waited. The new
     // thread's box belongs to that thread, so leave its text and files alone.
     const stillShowing =
