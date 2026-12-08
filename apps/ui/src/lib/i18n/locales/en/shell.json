@@ -160,6 +160,12 @@
     "confirmBodyContinue_one": "{{count, number}} thread is running. It pauses while rein restarts. On {{version}} it continues on its own, or waits for you to press Continue if it can’t.",
     "confirmBodyContinue_other": "{{count, number}} threads are running. They pause while rein restarts. On {{version}}, most continue on their own; the rest wait for you to press Continue."
   },
+  "ota": {
+    "ready": "An update is ready",
+    "readyBody": "It's used the next time rein opens.",
+    "restart": "Restart",
+    "applyFailed": "Couldn't restart into the update."
+  },
   "errors": {
     "notConnected": {
       "message": "The daemon is not connected.",

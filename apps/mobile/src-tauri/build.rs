@@ -11,6 +11,16 @@ use std::path::{Path, PathBuf};
 
 fn main() {
     link_ios_native();
+    // Over-the-air interface updates (ADR-120) read these with `option_env!`;
+    // without this a rebuild could keep a stale fingerprint or key.
+    for name in [
+        "REIN_OTA_RUNTIME",
+        "REIN_OTA_EMBEDDED_ID",
+        "REIN_OTA_BASE_URL",
+        "REIN_UPDATER_PUBKEY",
+    ] {
+        println!("cargo:rerun-if-env-changed={name}");
+    }
     tauri_build::build()
 }
 

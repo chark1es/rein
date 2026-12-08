@@ -9,6 +9,7 @@ import { watchDirectPairLinks } from "@/features/remote/addComputer";
 import { startComputerSignIn } from "@/features/remote/computerSignIn";
 import { initializeRemote } from "@/features/remote/remoteStore";
 import { initializeSubagents } from "@/features/subagents/subagentStore";
+import { startPhoneOta } from "@/features/updates/phoneOtaStore";
 import { startUsageWatch } from "@/features/usage/usageStore";
 import { useKeyboardShortcuts } from "@/hooks/use-keyboard-shortcuts";
 import { reportLaunchLinkFailures } from "@/lib/platform/mobile";
@@ -34,6 +35,9 @@ export function App() {
     // The toaster (a child) is listening by now: say why a link that opened
     // the app could not be used.
     reportLaunchLinkFailures();
+    // The shell has rendered: on the phone this confirms a downloaded
+    // interface, which is rolled back if a start never gets here (ADR-120).
+    void startPhoneOta();
   }, []);
 
   // A direct pairing link opened while the app runs.
