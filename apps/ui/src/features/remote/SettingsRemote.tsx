@@ -21,6 +21,7 @@ import { LoadingAnnouncement, Skeleton } from "@/components/ui/skeleton";
 import { Switch } from "@/components/ui/switch";
 import {
   HostUpdateConfirm,
+  HostVersionAction,
   HostVersionCell,
   UpdateAllButton,
   useFleet,
@@ -34,6 +35,7 @@ import type {
   PairingConfirmation,
   PairScope,
 } from "@/gen";
+import { useIsPhone } from "@/hooks/use-media-query";
 import { useNow } from "@/hooks/use-now";
 import { harnessLabel, machineSeed } from "@/lib/entities";
 import { rememberNeighbours } from "@/lib/focus";
@@ -179,6 +181,9 @@ export function MachineRows({
   now: number;
 }) {
   const { t } = useTranslation(["settings", "common"]);
+  // A phone card keeps every action on the row's action line, so Update
+  // leaves the Version stat and joins Connect there.
+  const isPhone = useIsPhone();
   const [confirming, setConfirming] = useState<{
     machineId: string;
     hostId: string;
@@ -290,12 +295,19 @@ export function MachineRows({
                   )}
                 </td>
                 <td data-label={t("hostUpdate.version")}>
-                  {facts && on ? <HostVersionCell machine={facts} target={target} /> : "—"}
+                  {facts && on ? (
+                    <HostVersionCell machine={facts} target={target} withAction={!isPhone} />
+                  ) : (
+                    "—"
+                  )}
                 </td>
                 <td data-label={t("hosts.table.latency")} className="r q-num q-muted">
                   {ownConnection && online && on ? latencyText(ownConnection.latencyMs) : "—"}
                 </td>
                 <td className="r">
+                  {isPhone && facts && on ? (
+                    <HostVersionAction machine={facts} target={target} />
+                  ) : null}
                   {!on ? null : thisComputer ? (
                     <span className="q-muted">{t("hosts.thisComputer")}</span>
                   ) : removedHere ? (

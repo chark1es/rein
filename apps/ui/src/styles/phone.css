@@ -137,3 +137,69 @@
     order: -1;
   }
 }
+
+@media (max-width: 639px) {
+  /* A table becomes a list of cards on a phone. Every stat takes a third of
+     the card, so a column sits at the same x in every row of one list, and
+     the row's actions (Update, Connect, Revoke, the enable switch) leave the
+     stats for one trailing line, right-aligned, after a line break. */
+  .q-ph .q-tbl tr {
+    align-items: flex-start;
+    gap: 6px 12px;
+  }
+  .q-ph .q-tbl td[data-label] {
+    flex: 0 0 calc((100% - 24px) / 3);
+    text-align: start;
+    overflow-wrap: anywhere;
+  }
+  /* A stat stays in its column even when it ends the row. */
+  .q-ph .q-tbl tr > td[data-label]:not(:first-child) {
+    margin-left: 0;
+  }
+  /* A stat wraps inside its third instead of running into the next one. */
+  .q-ph .q-tbl td[data-label] .q-health {
+    white-space: normal;
+  }
+  .q-ph .q-tbl td[data-label] .q-health > .q-dot {
+    align-self: auto;
+    flex: none;
+    translate: 0 -1px;
+  }
+  .q-ph .q-tbl td:not(:first-child, [data-label]) {
+    order: 2;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: flex-end;
+    gap: 8px;
+    margin-left: 0;
+  }
+  .q-ph .q-tbl td:not(:first-child, [data-label]):empty {
+    display: none;
+  }
+  /* The first action pushes the line to the trailing edge; the actions
+     after it follow it, so the line reads as one group. */
+  .q-ph .q-tbl :is(td[data-label], td:first-child) + td:not([data-label]),
+  .q-ph .q-tbl td:not(:first-child, [data-label]):empty + td:not([data-label]) {
+    margin-left: auto;
+  }
+  .q-ph .q-tbl td:not(:first-child, [data-label]):not(:empty) + td:not(:first-child, [data-label]) {
+    margin-left: 0;
+  }
+  .q-ph .q-tbl tr:has(> td:not(:first-child, [data-label]):not(:empty))::before {
+    content: "";
+    order: 1;
+    flex: 0 0 100%;
+    height: 0;
+    margin-top: 2px;
+  }
+}
+
+@media (max-width: 639px) {
+  /* A machine under "Other machines" starts on the section's content edge
+     like every other row; on a phone the stacked label already reads as
+     part of the field above. */
+  .q-field.q-field-sub > .lab > .t {
+    padding-inline-start: 0;
+  }
+}
