@@ -16,6 +16,7 @@ import { toProtoError } from "@/lib/client/errors";
 import { i18n } from "@/lib/i18n";
 import { joinSentences } from "@/lib/i18n/sentences";
 import {
+  getClient,
   getState,
   sliceFor,
   threadTarget,
@@ -36,12 +37,15 @@ import { pushToast } from "@/lib/toast";
  * since a reconnect may reach a different daemon.
  */
 export function useThreadExtras(threadId?: ThreadId): boolean {
-  useApp((state) => {
-    const { key } = threadTarget(threadId ?? "", state);
-    return `${state.focus}|${sliceFor(key, state)?.connection.status}`;
-  });
+  useApp((state) =>
+    threadId === undefined
+      ? state.connection.status
+      : `${state.focus}|${sliceFor(threadTarget(threadId, state).key, state)?.connection.status}`,
+  );
   try {
-    return threadTarget(threadId ?? "").client?.threadExtras ?? false;
+    // A thread named by a row may be on a computer that is not in front.
+    const client = threadId === undefined ? getClient() : threadTarget(threadId).client;
+    return client?.threadExtras ?? false;
   } catch {
     return false;
   }
