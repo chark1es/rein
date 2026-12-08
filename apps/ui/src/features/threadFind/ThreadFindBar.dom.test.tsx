@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
-import { afterEach, beforeAll, describe, expect, it } from "vitest";
+import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import type { ToolCall } from "@/gen";
 import type { StreamTurn } from "@/lib/store/projection";
 import { installPopupStubs } from "@/test/popups";
@@ -99,6 +99,30 @@ describe("ThreadFindBar", () => {
     fireEvent.keyDown(field, { key: "Enter" });
     expect(screen.getByText("1 of 3")).toBeTruthy();
     root.remove();
+  });
+
+  it("selects the current match where the webview has no highlight API", async () => {
+    // jsdom, like older WebKitGTK, has no CSS.highlights.
+    expect((globalThis.CSS as unknown as { highlights?: unknown })?.highlights).toBeUndefined();
+    const root = document.createElement("div");
+    root.innerHTML =
+      '<div class="q-stream"><div data-find-item="m2">the needle is here</div></div>';
+    document.body.append(root);
+    render(<ThreadFindBar threadId="th" turns={turns} root={root} />);
+    act(() => openThreadFind("th", "needle"));
+
+    await vi.waitFor(() => expect(window.getSelection()?.toString()).toBe("needle"));
+    const selection = window.getSelection();
+    expect(
+      root.querySelector('[data-find-item="m2"]')?.contains(selection?.anchorNode ?? null),
+    ).toBe(true);
+
+    // Typing again puts the caret back in the field.
+    const field = screen.getByRole("textbox", { name: "Find in thread" }) as HTMLInputElement;
+    fireEvent.keyDown(field, { key: "n" });
+    expect(field.selectionStart).toBe(field.value.length);
+    root.remove();
+    window.getSelection()?.removeAllRanges();
   });
 
   it("says when nothing matches and closes on Escape", () => {

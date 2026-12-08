@@ -27,6 +27,14 @@ function highlights(): { registry: HighlightRegistry; make: (ranges: Range[]) =>
   return { registry: css.highlights, make: (ranges) => new Ctor(...ranges) };
 }
 
+/** Makes `range` the document's selection. */
+function selectRange(range: Range): void {
+  const selection = window.getSelection();
+  if (!selection) return;
+  selection.removeAllRanges();
+  selection.addRange(range);
+}
+
 function clearHighlights(): void {
   const api = highlights();
   api?.registry.delete(ALL);
@@ -55,6 +63,8 @@ export function ThreadFindBar({
   const input = useRef<HTMLInputElement | null>(null);
   const returnFocus = useRef<HTMLElement | null>(null);
   const [index, setIndex] = useState(-1);
+  /** The current match is shown as the page selection (no highlight API). */
+  const selectedMatch = useRef(false);
   const matches = useMemo(
     () => (open ? findMatches(turns, find.query) : []),
     [open, turns, find.query],
@@ -109,11 +119,18 @@ export function ThreadFindBar({
         api.registry.set(ALL, api.make(all));
         if (currentRange) api.registry.set(CURRENT, api.make([currentRange]));
         else api.registry.delete(CURRENT);
+      } else if (scrollToCurrent && currentRange) {
+        // Webviews without the CSS Custom Highlight API (older WebKitGTK)
+        // still see where the match is: it becomes the page's selection, as
+        // a browser's own find shows it. Only on a move, so scrolling past
+        // other matches never takes the selection.
+        selectRange(currentRange);
+        selectedMatch.current = true;
       }
       if (!scrollToCurrent || !current) return;
       const box = container.getBoundingClientRect();
       const target =
-        currentRange?.getBoundingClientRect() ??
+        currentRange?.getBoundingClientRect?.() ??
         container
           .querySelector<HTMLElement>(`[data-find-item="${CSS.escape(current.key)}"]`)
           ?.getBoundingClientRect();
@@ -191,6 +208,12 @@ export function ThreadFindBar({
         onChange={(event) => setThreadFindQuery(event.target.value)}
         onKeyDown={(event) => {
           if (event.nativeEvent.isComposing) return;
+          if (selectedMatch.current && event.key !== "Enter") {
+            // The match took the page selection; typing goes back to the field.
+            selectedMatch.current = false;
+            const field = event.currentTarget;
+            field.setSelectionRange(field.value.length, field.value.length);
+          }
           if (event.key === "Enter") {
             event.preventDefault();
             step(event.shiftKey ? -1 : 1);
