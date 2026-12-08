@@ -146,6 +146,7 @@ const mock = vi.hoisted(() => {
 vi.mock("@/lib/store/appStore", () => ({
   useApp: (selector: (state: unknown) => unknown) => selector(mock.state),
   getState: () => mock.state,
+  onClientChange: () => () => undefined,
   sendMessage: mock.sendMessage,
   editQueuedMessage: mock.editQueuedMessage,
   setUi: () => undefined,

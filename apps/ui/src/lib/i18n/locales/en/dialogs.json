@@ -127,7 +127,8 @@
       "addProjectHint": "Open a folder or clone a repository",
       "current": "Current",
       "onHost": "{{path}} on {{host}}",
-      "choose": "Choose"
+      "choose": "Choose",
+      "computer": "Computer"
     },
     "hero": {
       "chat": "What should we work on?",

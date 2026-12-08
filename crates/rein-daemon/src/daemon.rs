@@ -1322,6 +1322,7 @@ impl Daemon {
             Arc::clone(&devices),
         );
         self.alerts.start().await;
+        let uptime = Arc::new(crate::uptime::UptimeTracker::open(&config.data_dir));
         let state = AppState {
             manager: Arc::clone(&self.manager),
             subagents: Arc::clone(&self.subagents),
@@ -1369,6 +1370,7 @@ impl Daemon {
             ),
             schedules: Arc::clone(&self.schedules),
             memory: Arc::clone(&self.memory),
+            uptime: Arc::clone(&uptime),
         };
 
         // The network listener serves a restricted router: liveness and the
@@ -1399,6 +1401,9 @@ impl Daemon {
         }
 
         let mut remote_tasks = Vec::new();
+        // Marks every five minutes this daemon runs, so a client can tell a
+        // machine that is usually on from one that is often offline (ADR-115).
+        remote_tasks.push(tokio::spawn(Arc::clone(&uptime).run()));
         // Guest links expire after 24 hours. Sweeping keeps their waiting
         // files from outliving them even when nobody opens the page again.
         remote_tasks.push(tokio::spawn({

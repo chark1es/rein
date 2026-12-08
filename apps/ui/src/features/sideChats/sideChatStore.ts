@@ -5,15 +5,25 @@
 import { useSyncExternalStore } from "react";
 
 import {
+  focusMachine,
   getState,
   openThread,
   panelCanOpen,
   panelPlacement,
   setPanelTab,
+  summaryOf,
+  useApp,
 } from "@/lib/store/appStore";
+import { scopedThreadId, splitThreadId, stableThreadId } from "@/lib/store/machines";
 import { activeThread } from "@/lib/thread-selection";
 import { shownSideChat } from "./sideChats";
 
+/**
+ * The choice per thread, keyed by host and thread (ADR-115): thread ids are
+ * unique per computer only, so a choice is kept under the id that names the
+ * thread's computer too. Callers pass the id they hold (a plain one names the
+ * computer in front) and get side chat ids back in the same, plain form.
+ */
 let selected: Readonly<Record<string, string | null>> = {};
 const listeners = new Set<() => void>();
 
@@ -21,22 +31,28 @@ function notify(): void {
   for (const listener of listeners) listener();
 }
 
+function keyOf(parentId: string, focus = getState().focus): string {
+  return stableThreadId(parentId, focus);
+}
+
 export function selectSideChat(parentId: string, sideChatId: string | null): void {
-  selected = { ...selected, [parentId]: sideChatId };
+  const own = sideChatId === null ? null : splitThreadId(sideChatId).threadId;
+  selected = { ...selected, [keyOf(parentId)]: own };
   notify();
 }
 
 export function selectedSideChat(parentId: string): string | null | undefined {
-  return selected[parentId];
+  return selected[keyOf(parentId)];
 }
 
 export function useSelectedSideChat(parentId: string): string | null | undefined {
+  const focus = useApp((state) => state.focus);
   return useSyncExternalStore(
     (listener) => {
       listeners.add(listener);
       return () => listeners.delete(listener);
     },
-    () => selected[parentId],
+    () => selected[keyOf(parentId, focus)],
     () => undefined,
   );
 }
@@ -62,13 +78,22 @@ function viewportWidth(): number {
  * would show the open thread's side chats and the new one would be nowhere.
  */
 export function showSideChat(parentId: string, sideChatId: string | null): void {
-  selectSideChat(parentId, sideChatId);
-  if (sideChatId && (onPhone() || !panelCanOpen(getState(), viewportWidth()))) {
-    openThread(sideChatId);
+  // A thread on another computer brings that computer to the front first
+  // (ADR-115), as opening it does; from then on both ids are its own.
+  const { machine } = splitThreadId(parentId);
+  if (machine !== null && !focusMachine(machine)) return;
+  const parent = splitThreadId(parentId).threadId;
+  const side = sideChatId === null ? null : splitThreadId(sideChatId).threadId;
+  const route = getState().ui.route;
+  const parentOpen = route.kind === "thread" && route.threadId === parent && machine === null;
+  selectSideChat(parent, side);
+  if (side && (onPhone() || !panelCanOpen(getState(), viewportWidth()))) {
+    openThread(side);
     return;
   }
-  const route = getState().ui.route;
-  if (route.kind !== "thread" || route.threadId !== parentId) openThread(parentId);
+  // After a computer came to the front, the route still names the thread
+  // that was open on the one before: the parent is opened on its own.
+  if (!parentOpen) openThread(parent);
   setPanelTab("side-chat");
 }
 
@@ -78,8 +103,12 @@ export function showSideChat(parentId: string, sideChatId: string | null): void 
  * no room), since it has no row of its own (ADR-112).
  */
 export function openThreadOrSideChat(threadId: string): void {
-  const parentId = getState().threads[threadId]?.side_chat_of;
-  if (parentId) showSideChat(parentId, threadId);
+  // The notifier names threads on every computer by scoped ids (ADR-115);
+  // the summary's own `side_chat_of` is the id on that same computer.
+  const parentId = summaryOf(threadId)?.side_chat_of;
+  const { machine } = splitThreadId(threadId);
+  if (parentId)
+    showSideChat(machine === null ? parentId : scopedThreadId(machine, parentId), threadId);
   else openThread(threadId);
 }
 
@@ -104,10 +133,13 @@ export function visibleSideChat(): string | null {
     viewportWidth: viewportWidth(),
   });
   if (placement === null) return null;
-  return (
-    shownSideChat(state.threads, route.threadId, selectedSideChat(route.threadId))?.thread_id ??
-    null
-  );
+  const shown = shownSideChat(
+    state.threads,
+    route.threadId,
+    selectedSideChat(route.threadId),
+  )?.thread_id;
+  // Named as the notifier names threads: with the computer it is on.
+  return shown ? stableThreadId(shown, state.focus) : null;
 }
 
 let asking: string | null = null;

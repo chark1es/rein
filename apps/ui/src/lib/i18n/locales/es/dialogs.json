@@ -129,7 +129,8 @@
       "addProjectHint": "Abrir una carpeta o clonar un repositorio",
       "current": "Actual",
       "onHost": "{{path}} en {{host}}",
-      "choose": "Elegir"
+      "choose": "Elegir",
+      "computer": "Equipo"
     },
     "hero": {
       "chat": "¿En qué trabajamos?",

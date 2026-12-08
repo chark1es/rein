@@ -98,7 +98,7 @@ export function ThreadMenuItems({
   const shortcut = (command: CommandId) => (shortcuts ? command : undefined);
   const id = thread.thread_id;
   const inline = useIsPhone();
-  const extras = useThreadExtras();
+  const extras = useThreadExtras(id);
   const { workingSection, groupByProject } = useThreadSettings();
   const layout = { workingSection, groupByProject };
   // Move up and Move down, where the thread's section keeps an order (T3).

@@ -16,38 +16,73 @@ import { Textarea } from "@/components/ui/textarea";
 import { loadProjects, useProjects } from "@/features/projects/store";
 import { closeSideChatAsk, showSideChat, useSideChatAsk } from "@/features/sideChats/sideChatStore";
 import { sideChatStart } from "@/features/sideChats/sideChats";
-import type { ThreadSummary } from "@/gen";
+import type { Project, ResponseBody, ThreadSummary } from "@/gen";
 import { sameFolder } from "@/lib/paths";
-import { useApp } from "@/lib/store/appStore";
+import { sliceFor, summaryOf, threadTarget, useApp } from "@/lib/store/appStore";
 import { closeMoveThread, moveThreadToProject, startSideChat, useMovingThread } from "./extras";
 
-/** Mounted once by the shell: Move to project and Ask a side question (ADR-112). */
+/**
+ * Mounted once by the shell: Move to project and Ask a side question (ADR-112).
+ * Both are opened with a merged-list id, which may name a thread on a
+ * computer that is not in front (ADR-115); each form keeps that id for its
+ * request and reads the thread on its own computer.
+ */
 export function ThreadExtrasDialogs() {
   const moving = useMovingThread();
   const asking = useSideChatAsk();
-  const movingThread = useApp((state) => (moving ? state.threads[moving] : undefined));
-  const askingThread = useApp((state) => (asking ? state.threads[asking] : undefined));
+  const movingThread = useApp((state) => (moving ? summaryOf(moving, state) : undefined));
+  const askingThread = useApp((state) => (asking ? summaryOf(asking, state) : undefined));
   return (
     <>
-      {movingThread ? <MoveThreadForm key={movingThread.thread_id} thread={movingThread} /> : null}
-      {askingThread ? <AskSideForm key={askingThread.thread_id} thread={askingThread} /> : null}
+      {moving && movingThread ? (
+        <MoveThreadForm key={moving} id={moving} thread={movingThread} />
+      ) : null}
+      {asking && askingThread ? <AskSideForm key={asking} id={asking} /> : null}
     </>
   );
+}
+
+/**
+ * The projects on the computer `id` is on: the shared list for the computer
+ * in front, else that computer's own, read through its own connection.
+ */
+function useThreadProjects(id: string): Project[] {
+  const front = useProjects((state) => state.projects);
+  const onFront = useApp((state) => threadTarget(id, state).key === state.focus);
+  const [other, setOther] = useState<Project[]>([]);
+  useEffect(() => {
+    if (onFront) {
+      void loadProjects();
+      return;
+    }
+    const { key, client } = threadTarget(id);
+    const host = sliceFor(key)?.localHostId;
+    if (!client || !host) return;
+    let live = true;
+    // The request map types this answer loosely, as the projects store does.
+    client
+      .request({ type: "list_projects", host } as never)
+      .then((answer) => {
+        const response = answer as unknown as ResponseBody;
+        if (live && response.type === "projects") setOther(response.projects);
+      })
+      .catch(() => undefined);
+    return () => {
+      live = false;
+    };
+  }, [id, onFront]);
+  return onFront ? front : other;
 }
 
 /**
  * **Move to project…**: the conversation moves to another project on the same
  * computer and its next turn runs there. Files stay where they are.
  */
-function MoveThreadForm({ thread }: { thread: ThreadSummary }) {
+function MoveThreadForm({ id, thread }: { id: string; thread: ThreadSummary }) {
   const { t } = useTranslation(["sidebar", "common"]);
-  const projects = useProjects((state) => state.projects);
+  const projects = useThreadProjects(id);
   const [target, setTarget] = useState<string>("");
   const [busy, setBusy] = useState(false);
-
-  useEffect(() => {
-    void loadProjects();
-  }, []);
 
   const choices = projects.filter(
     (project) => project.host === thread.host && !sameFolder(project.path, thread.workspace_path),
@@ -64,7 +99,7 @@ function MoveThreadForm({ thread }: { thread: ThreadSummary }) {
   const submit = async () => {
     if (!target || busy) return;
     setBusy(true);
-    const moved = await moveThreadToProject(thread.thread_id, target, { undoTo });
+    const moved = await moveThreadToProject(id, target, { undoTo });
     setBusy(false);
     if (moved) closeMoveThread();
   };
@@ -124,9 +159,12 @@ function MoveThreadForm({ thread }: { thread: ThreadSummary }) {
 }
 
 /** **Ask a side question**: starts a side chat on the thread's latest finished turn. */
-function AskSideForm({ thread }: { thread: ThreadSummary }) {
+function AskSideForm({ id }: { id: string }) {
   const { t } = useTranslation(["thread", "common"]);
-  const turns = useApp((state) => state.logs[thread.thread_id]?.turns);
+  const turns = useApp((state) => {
+    const { key, threadId } = threadTarget(id, state);
+    return sliceFor(key, state)?.logs[threadId]?.turns;
+  });
   // Before the transcript loads, the daemon picks the latest finished turn.
   const start = sideChatStart(turns);
   const nothingFinished = start === "none";
@@ -136,11 +174,11 @@ function AskSideForm({ thread }: { thread: ThreadSummary }) {
   const submit = async () => {
     if (nothingFinished || busy || !question.trim()) return;
     setBusy(true);
-    const id = await startSideChat(thread.thread_id, start, question);
+    const sideChat = await startSideChat(id, start, question);
     setBusy(false);
-    if (id) {
+    if (sideChat) {
       closeSideChatAsk();
-      showSideChat(thread.thread_id, id);
+      showSideChat(id, sideChat);
     }
   };
 

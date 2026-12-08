@@ -56,7 +56,8 @@
     "dot": {
       "online": "オンライン",
       "unreachable": "到達不能",
-      "offline": "オフライン"
+      "offline": "オフライン",
+      "asleep": "スリープ中"
     },
     "path": {
       "tailscale": "Tailscale",
@@ -75,7 +76,6 @@
       "unreachableMobile": "<b>{{name}}</b> に到達できません。使うのをやめるには切断してください。",
       "none": "ホストはまだありません。マシンで <code>{{command}}</code> を実行してください。"
     },
-    "disconnect": "{{name}} から切断",
     "signIn": "rein-connect にサインイン…",
     "pair": "デバイスをペアリング…",
     "manage": "ホストを管理",
@@ -92,7 +92,8 @@
     },
     "errors": {
       "noNoiseKey": "{{name}} はまだ接続用の鍵を公開していません。そのマシンで {{command}} をもう一度実行してください。"
-    }
+    },
+    "removeHere": "このデバイスから {{name}} を削除"
   },
   "snoozed": {
     "wakesIn": "{{age}}後に再表示",
@@ -171,6 +172,7 @@
     "settleTitle": "{{title}} を整理",
     "unsettleTitle": "{{title}} の整理を解除",
     "wakeTitle": "{{title}} のスヌーズを解除",
+    "onMachine": "{{name}} 上",
     "pr": {
       "label": "{{repo}} のプルリクエスト #{{number}}",
       "state": {
@@ -300,6 +302,9 @@
     "reconnectingUnnamed": "コンピューターに再接続中",
     "unreachable": "{{name}} に接続できません",
     "unreachableUnnamed": "コンピューターに接続できません"
+  },
+  "machines": {
+    "thisComputer": "このコンピューター"
   },
   "extras": {
     "regenerateFailed": "新しいタイトルを作成できませんでした",

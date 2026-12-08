@@ -15,9 +15,23 @@ vi.mock("@/features/usage/UsagePage", () => {
   throw new Error("Failed to fetch dynamically imported module");
 });
 vi.mock("@/features/ide/IdePane", () => new Promise(() => undefined));
+// Settings' code never arrives; the thread extras dialogs' is on its way.
+vi.mock("@/components/pages/SettingsPage", () => {
+  throw new Error("Failed to fetch dynamically imported module");
+});
+vi.mock("@/features/threads/ThreadExtrasDialogs", () => new Promise(() => undefined));
 
 import "@/lib/i18n";
-import { lazyPane, PaneLoadBoundary, pageReload, UsagePage } from "./lazyPanes";
+import { closeSideChatAsk, openSideChatAsk } from "@/features/sideChats/sideChatStore";
+import { openMoveThread } from "@/features/threads/extras";
+import {
+  lazyPane,
+  PaneLoadBoundary,
+  pageReload,
+  SettingsPage,
+  ThreadExtrasDialogs,
+  UsagePage,
+} from "./lazyPanes";
 
 afterEach(() => {
   cleanup();
@@ -43,6 +57,31 @@ describe("a screen loaded on first use", () => {
     const busy = main.querySelector('[aria-busy="true"]');
     expect(busy?.classList.contains("q-skel-wait")).toBe(true);
     expect(busy?.querySelectorAll('[data-slot="skeleton"]').length).toBeGreaterThan(3);
+  });
+});
+
+describe("screens moved out of the startup bundle", () => {
+  it("keeps Settings in its place, with Retry, when its code does not arrive", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => undefined);
+    render(<SettingsPage section="hosts" />);
+    const alert = await screen.findByRole("alert");
+    expect(alert.textContent).toContain("This screen didn't load");
+    expect(screen.getByRole("main", { name: "Settings" })).toBeTruthy();
+  });
+
+  it("loads the thread extras only when one is asked for, titled while it arrives", () => {
+    render(<ThreadExtrasDialogs />);
+    expect(screen.queryByRole("dialog")).toBeNull();
+    act(() => openMoveThread("t_1"));
+    const dialog = screen.getByRole("dialog");
+    expect(dialog.textContent).toContain("Move to project");
+    expect(dialog.querySelector('[aria-busy="true"]')).toBeTruthy();
+    // Closing it closes the request, as the loaded form would.
+    fireEvent.keyDown(dialog, { key: "Escape" });
+    expect(screen.queryByRole("dialog")).toBeNull();
+    act(() => openSideChatAsk("t_1"));
+    expect(screen.getByRole("dialog").textContent).toContain("Ask a side question");
+    act(() => closeSideChatAsk());
   });
 });
 

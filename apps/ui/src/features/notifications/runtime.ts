@@ -11,9 +11,21 @@
 import { getRemoteState, type RemoteState, remoteStore } from "@/features/remote/remoteStore";
 import { currentConnectClient } from "@/features/remote/session";
 import { openThreadOrSideChat, visibleSideChat } from "@/features/sideChats/sideChatStore";
-import type { ConnectDevice, MachineSummary, ThreadId, TurnId } from "@/gen";
+import type { ConnectDevice, Event, MachineSummary, ThreadId, TurnId } from "@/gen";
 import type { ConnectionStatus, EventEnvelope } from "@/lib/client/types";
-import { type AppState, getState, onAppEvent, refreshHosts, store } from "@/lib/store/appStore";
+import {
+  type AppState,
+  getState,
+  onAnyMachineEvent,
+  refreshHosts,
+  store,
+} from "@/lib/store/appStore";
+import {
+  everyThreadScoped,
+  type MachineKey,
+  scopedThreadId,
+  stableThreadId,
+} from "@/lib/store/machines";
 
 import {
   type NotificationChannel,
@@ -713,11 +725,34 @@ export function connectedMachineId(
   return state.daemonMachineId;
 }
 
+/**
+ * An event with its thread named the way the notifier names it: scoped with
+ * the computer it came from (ADR-115).
+ */
+export function scopeEnvelope(envelope: EventEnvelope, key: MachineKey): EventEnvelope {
+  const event = envelope.event;
+  if (!("thread_id" in event) || typeof event.thread_id !== "string") return envelope;
+  const scoped: Record<string, unknown> = {
+    ...event,
+    thread_id: scopedThreadId(key, event.thread_id),
+  };
+  if ("parent_thread_id" in event && typeof event.parent_thread_id === "string") {
+    scoped.parent_thread_id = scopedThreadId(key, event.parent_thread_id);
+  }
+  if ("side_chat_of" in event && typeof event.side_chat_of === "string") {
+    scoped.side_chat_of = scopedThreadId(key, event.side_chat_of);
+  }
+  return { ...envelope, event: scoped as Event };
+}
+
 function focusSnapshot(): FocusSnapshot {
   const state = getState();
   return {
     windowFocused: typeof document === "undefined" ? true : document.hasFocus(),
-    openThreadId: state.ui.route.kind === "thread" ? state.ui.route.threadId : null,
+    openThreadId:
+      state.ui.route.kind === "thread"
+        ? stableThreadId(state.ui.route.threadId, state.focus)
+        : null,
     openSideChatId: visibleSideChat(),
     connection: state.connection.status,
   };
@@ -736,14 +771,22 @@ export function startNotifications(): void {
   const channel = notificationChannel();
   if (!channel) return;
 
+  // Every connected computer's threads, under ids that stay the same
+  // whichever computer is in front (ADR-115): a thread that needs you on
+  // another computer is announced, and its notification opens it there.
   const runtime = new NotificationRuntime({
     channel,
-    state: () => getState(),
+    state: () => {
+      const state = getState();
+      return { ...state, threads: everyThreadScoped(state) };
+    },
     remote: () => getRemoteState(),
-    onEvent: onAppEvent,
+    onEvent: (listener) =>
+      onAnyMachineEvent((envelope, key) => listener(scopeEnvelope(envelope, key))),
     onStateChange: (listener) => store.subscribe(listener),
     onRemoteChange: (listener) => remoteStore.subscribe(listener),
-    onManualPlacement,
+    onManualPlacement: (listener) =>
+      onManualPlacement((threadId) => listener(stableThreadId(threadId, getState().focus))),
     openThread: openThreadOrSideChat,
     refreshHosts,
     connectClient: currentConnectClient,

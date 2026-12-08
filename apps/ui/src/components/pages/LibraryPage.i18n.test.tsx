@@ -17,6 +17,7 @@ vi.mock("@/lib/store/appStore", () => ({
   useApp: (selector: (state: unknown) => unknown) => selector(mock.app),
   getState: () => mock.app,
   getClient: () => ({ onEvent: () => () => undefined, onReady: () => () => undefined }),
+  onClientChange: () => () => undefined,
   pushToast: vi.fn(),
   setLibrarySelected: vi.fn(),
 }));

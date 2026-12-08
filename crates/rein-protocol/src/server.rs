@@ -329,6 +329,16 @@ pub enum ResponseBody {
         #[serde(default)]
         #[ts(as = "Option<bool>", optional)]
         thread_search: bool,
+        /// Whether this machine is usually on (ADR-115): `true` when the
+        /// daemon ran 22 hours a day on two of the last three days, `false`
+        /// when it missed that on two of them (a laptop that sleeps), and
+        /// omitted until two whole days are measured or by an older daemon.
+        ///
+        /// A client connected to several computers does not wait on, or warn
+        /// about, one that is often offline while another is up.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        always_on: Option<bool>,
         /// Whether the daemon understands `WatchThreads` and sends
         /// `watermark` frames (ADR-114). An older daemon omits it (`false`)
         /// and sends every thread's events, as a client that never asks gets.
@@ -1985,9 +1995,12 @@ mod tests {
                 self_update,
                 connect_sign_in,
                 thread_search,
+                always_on,
                 ..
             } => {
                 assert_eq!(daemon_machine_id, None);
+                // ... and keeps no uptime record: whether it is usually on is unknown.
+                assert_eq!(always_on, None);
                 // ... and cannot search message text (ADR-110).
                 assert!(!thread_search);
                 // ... and cannot sign this computer in for the desktop.

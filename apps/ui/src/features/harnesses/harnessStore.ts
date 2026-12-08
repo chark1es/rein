@@ -11,7 +11,7 @@ import type {
 } from "@/gen";
 import { toProtoError } from "@/lib/client/errors";
 import { onHarnessFrame } from "@/lib/client/frames";
-import { getClient } from "@/lib/store/appStore";
+import { getClient, onClientChange } from "@/lib/store/appStore";
 
 /** Output kept per harness; an update prints a handful of lines, not thousands. */
 const MAX_OUTPUT_LINES = 200;
@@ -108,6 +108,11 @@ export function applyHarnessEvent(event: HarnessUpdateEvent): void {
 export function ensureHarnessEvents(): void {
   if (unsubscribeFrames) return;
   unsubscribeFrames = onHarnessFrame(applyHarnessEvent);
+  // Another computer came to the front (ADR-115): the versions shown are
+  // the last one's, so once read they are read again from it.
+  onClientChange(() => {
+    if (state.loaded) void loadHarnessVersions();
+  });
 }
 
 /** Reloads the versions; resolves whether the list was refreshed. */

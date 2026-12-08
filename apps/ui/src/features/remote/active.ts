@@ -83,7 +83,61 @@ export function writeActiveRemote(active: ActiveRemote): void {
   } catch {
     // A locked-down webview still connects for this page load.
   }
+  known.set(active.machineId, active);
   announce(active);
+  announceDescriptor(active);
+}
+
+// ---------------------------------------------------------------------------
+// Every computer this device connects to (ADR-115)
+//
+// The machine in use is one record; the others the app keeps connected beside
+// it each have a descriptor here, written from Connect's machine list. A
+// transport is built for one machine and reads its descriptor by id on every
+// dial, so bringing another computer to the front never sends one machine's
+// relay mint or addresses to another's socket.
+// ---------------------------------------------------------------------------
+
+const known = new Map<string, ActiveRemote>();
+const descriptorListeners = new Set<(descriptor: ActiveRemote) => void>();
+
+function announceDescriptor(descriptor: ActiveRemote): void {
+  for (const listener of [...descriptorListeners]) listener(descriptor);
+}
+
+/** Saves what this page load knows about dialing `descriptor.machineId`. */
+export function rememberRemote(descriptor: ActiveRemote): void {
+  const previous = known.get(descriptor.machineId);
+  if (previous && JSON.stringify(previous) === JSON.stringify(descriptor)) return;
+  known.set(descriptor.machineId, descriptor);
+  announceDescriptor(descriptor);
+}
+
+/**
+ * How to dial `machineId`: the machine in use when it is that one, else the
+ * last descriptor remembered for it, else null.
+ */
+export function remoteDescriptor(machineId: string): ActiveRemote | null {
+  const active = readActiveRemote();
+  if (active?.machineId === machineId) return active;
+  return known.get(machineId) ?? null;
+}
+
+/** Hears every change to one machine's descriptor. Returns the unsubscribe. */
+export function onRemoteDescriptorChange(
+  machineId: string,
+  listener: (descriptor: ActiveRemote) => void,
+): () => void {
+  const wrapped = (descriptor: ActiveRemote) => {
+    if (descriptor.machineId === machineId) listener(descriptor);
+  };
+  descriptorListeners.add(wrapped);
+  return () => descriptorListeners.delete(wrapped);
+}
+
+/** Forgets every remembered descriptor (sign-out, tests). */
+export function forgetRemoteDescriptors(): void {
+  known.clear();
 }
 
 export function clearActiveRemote(): void {

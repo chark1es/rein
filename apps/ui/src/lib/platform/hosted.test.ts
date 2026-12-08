@@ -15,6 +15,7 @@ const NOTHING: BootConfig = {
   relay: null,
   connectUrl: null,
   remote: false,
+  localSecure: false,
 };
 
 function browserTab(origin = "https://relay.example") {

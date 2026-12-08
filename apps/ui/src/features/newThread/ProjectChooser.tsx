@@ -2,7 +2,7 @@ import { createCommandController } from "@ui-sdk/react/command";
 import { FolderGit2Icon, FolderIcon, FolderPlusIcon, MessageSquareDashedIcon } from "lucide-react";
 import { type KeyboardEvent, useEffect, useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
-
+import { CompactPicker } from "@/components/thread/CompactPicker";
 import {
   Command,
   CommandDialog,
@@ -14,8 +14,16 @@ import {
 } from "@/components/ui/command";
 import { ESC, Kbd, KbdGroup } from "@/components/ui/kbd";
 import { shortPath, useProjects } from "@/features/projects/store";
+import { machineName } from "@/hooks/use-inbox-input";
 import { hostEnabled } from "@/lib/host-switch";
-import { closeNewThreadChooser, openAddProject, openNewThread, useApp } from "@/lib/store/appStore";
+import {
+  chooseNewThreadMachine,
+  closeNewThreadChooser,
+  connectedMachines,
+  openAddProject,
+  openNewThread,
+  useApp,
+} from "@/lib/store/appStore";
 import { defaultThreadHostId } from "@/lib/thread-hosts";
 import { type ChooserRow, chooserProjects, chooserRows } from "./chooser";
 import { beginAddThenThread, clearPendingAdd, pendingAdd } from "./continueAfterAdd";
@@ -197,6 +205,7 @@ export function ProjectChooser() {
         </CommandList>
       </Command>
       <CommandFooter>
+        <ComputerChoice />
         <span className="inline-flex items-center gap-1.5">
           <KbdGroup>
             <Kbd>↑</Kbd>
@@ -212,5 +221,39 @@ export function ProjectChooser() {
         </span>
       </CommandFooter>
     </CommandDialog>
+  );
+}
+
+/**
+ * Which computer the new thread starts on, while more than one is connected
+ * (ADR-115). Its projects are the ones listed above; choosing another lists
+ * that computer's.
+ */
+function ComputerChoice() {
+  const { t } = useTranslation("dialogs");
+  const focus = useApp((state) => state.focus);
+  const machines = useApp((state) => state.machines);
+  const keys = useApp((state) => connectedMachines(state).join("\u0000"));
+  const connected = keys === "" ? [] : keys.split("\u0000");
+  if (connected.length < 2 || focus === null) return null;
+  const options = connected
+    .map((key) => ({ value: key, label: machineName(key, machines[key]?.name) }))
+    .sort((left, right) => left.label.localeCompare(right.label));
+  return (
+    <span className="me-auto inline-flex items-center">
+      <CompactPicker
+        kind="computer"
+        label={t("newThread.chooser.computer")}
+        placeholder={t("newThread.chooser.computer")}
+        value={focus}
+        groups={[{ key: "computers", label: t("newThread.chooser.computer"), options }]}
+        side="top"
+        align="start"
+        triggerClassName="q-model"
+        onChange={(value) => {
+          if (value !== "") chooseNewThreadMachine(value);
+        }}
+      />
+    </span>
   );
 }

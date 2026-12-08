@@ -893,9 +893,11 @@ export function SchedulesSettings() {
   const [historyFor, setHistoryFor] = useState<ScheduleTaskId | null>(null);
   const [removing, setRemoving] = useState<ScheduleTask | null>(null);
 
+  const focus = useApp((state) => state.focus);
+  // biome-ignore lint/correctness/useExhaustiveDependencies: another computer coming to the front (ADR-115) stays online, and its own tasks are read then too.
   useEffect(() => {
     if (online) void loadSchedules();
-  }, [online]);
+  }, [online, focus]);
   useEffect(() => onScheduleFrame(applyScheduleEvent), []);
 
   const historyTask = historyFor

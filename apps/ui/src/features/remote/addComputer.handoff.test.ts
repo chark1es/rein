@@ -14,7 +14,7 @@ vi.mock("@/gen/transport-wasm/rein_transport_wasm", async () =>
 );
 
 const remote = vi.hoisted(() => ({
-  forgetMachine: vi.fn(),
+  restartOnOwnWayIn: vi.fn(),
   pairMachine: vi.fn(async () => false),
   pairByCode: vi.fn(async () => false),
 }));
@@ -72,7 +72,7 @@ beforeEach(() => {
   window.history.replaceState({}, "", "/");
   navigate(ADD_COMPUTER_ROUTE);
   commits.urls = [];
-  remote.forgetMachine.mockClear();
+  remote.restartOnOwnWayIn.mockClear();
 });
 
 afterEach(() => {
@@ -96,7 +96,7 @@ describe("a direct LAN/Tailscale pairing from Add a computer", () => {
     expect(peekSecret("rein.secure.pairing-uri")).toBe(DIRECT);
     // The machine in use gives way and the client is rebuilt on the pairing;
     // no page reload, so the launch link is never read again.
-    expect(remote.forgetMachine).toHaveBeenCalledOnce();
+    expect(remote.restartOnOwnWayIn).toHaveBeenCalledOnce();
     expect(window.location.pathname).toBe("/");
     expect(getState().ui.route).toEqual({ kind: "inbox" });
   });
@@ -111,7 +111,7 @@ describe("a direct LAN/Tailscale pairing from Add a computer", () => {
 
     // The rein-connect machine in use, the pinned daemon, and the screen.
     expect(window.localStorage.getItem("rein.remote.active")).toBe(ACTIVE_REMOTE);
-    expect(remote.forgetMachine).not.toHaveBeenCalled();
+    expect(remote.restartOnOwnWayIn).not.toHaveBeenCalled();
     expect(peekSecret("rein.secure.pairing-uri")).toBeNull();
     expect(peekSecret("rein.secure.pin")).toBe(PIN);
     expect(window.location.pathname).toBe("/add");
@@ -129,7 +129,7 @@ describe("a direct LAN/Tailscale pairing from Add a computer", () => {
     );
 
     expect(window.localStorage.getItem("rein.remote.active")).toBe(ACTIVE_REMOTE);
-    expect(remote.forgetMachine).not.toHaveBeenCalled();
+    expect(remote.restartOnOwnWayIn).not.toHaveBeenCalled();
     expect(peekSecret("rein.secure.pairing-uri")).toBeNull();
     expect(peekSecret("rein.secure.pin")).toBe(PIN);
     expect(window.location.pathname).toBe("/add");
@@ -147,7 +147,7 @@ describe("a direct LAN/Tailscale pairing from Add a computer", () => {
 
       window.dispatchEvent(new CustomEvent("rein-direct-pair", { detail: DIRECT }));
       await vi.waitFor(() => expect(peekSecret("rein.secure.pairing-uri")).toBe(DIRECT));
-      expect(remote.forgetMachine).toHaveBeenCalledOnce();
+      expect(remote.restartOnOwnWayIn).toHaveBeenCalledOnce();
     } finally {
       stop();
     }
@@ -166,7 +166,7 @@ describe("the debug build's daemon URL form", () => {
     const config = readBootConfig();
     expect(config.secure).toBe(false);
     expect(config.token).toBe("tok");
-    expect(remote.forgetMachine).toHaveBeenCalledOnce();
+    expect(remote.restartOnOwnWayIn).toHaveBeenCalledOnce();
     // Home, whether the commit reloads (from `/`) or not.
     expect(commits.urls).toEqual(["/?daemon=ws%3A%2F%2F10.0.2.2%3A47800%2Fws"]);
     expect(getState().ui.route).toEqual({ kind: "inbox" });
@@ -186,7 +186,7 @@ describe("demo mode (ADR-069)", () => {
       "Not available in demo mode.",
     );
     expect(peekSecret("rein.secure.pairing-uri")).toBeNull();
-    expect(remote.forgetMachine).not.toHaveBeenCalled();
+    expect(remote.restartOnOwnWayIn).not.toHaveBeenCalled();
     expect(window.location.pathname).toBe("/add");
   });
 
@@ -197,7 +197,7 @@ describe("demo mode (ADR-069)", () => {
     ).rejects.toThrow("Not available in demo mode.");
     expect(peekSecret("rein.secure.pin")).toBe(PIN);
     expect(peekSecret("rein.token")).toBeNull();
-    expect(remote.forgetMachine).not.toHaveBeenCalled();
+    expect(remote.restartOnOwnWayIn).not.toHaveBeenCalled();
     expect(commits.urls).toEqual([]);
   });
 });

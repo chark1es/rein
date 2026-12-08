@@ -31,7 +31,7 @@ import type {
   ProviderInfo,
 } from "@/gen";
 import { CREDENTIALS_CHANGED_EVENT } from "@/lib/client/client";
-import { MOCK_ALLOWED, readBootConfig } from "@/lib/client/config";
+import { createMachineClient, MOCK_ALLOWED, readBootConfig } from "@/lib/client/config";
 import { onRelayPresence, type RelayPresence } from "@/lib/client/relayPresence";
 import { forgetMachineSessions, rotateDeviceIdentity } from "@/lib/client/secure";
 import {
@@ -62,10 +62,13 @@ import {
 import { listenOnShell } from "@/lib/platform/tauri";
 import { AUTH_CALLBACK_ROUTE, isAuthCallbackPath, safeReturnTo, withBase } from "@/lib/router";
 import {
+  focusMachine,
   getState as getAppState,
+  keepMachine,
   navigate,
   onConnectionReady,
   pushToast,
+  releaseMachine,
   restartConnection,
 } from "@/lib/store/appStore";
 import {
@@ -73,12 +76,15 @@ import {
   forgetSavedTarget,
   forgetSavedThreads,
 } from "@/lib/store/cache/instance";
+import { LOCAL_MACHINE, machineKeyFor } from "@/lib/store/machines";
 import {
   type ActiveRemote,
   clearActiveRemote,
+  forgetRemoteDescriptors,
   onActiveRemoteChange,
   pathsFor,
   readActiveRemote,
+  rememberRemote,
   writeActiveRemote,
 } from "./active";
 import {
@@ -105,6 +111,7 @@ import { browserDeviceName, deviceLabel } from "./deviceName";
 import { mockOffer, offerFromCreate, type PairingOffer } from "./pairingOffer";
 import { DEFAULT_PAIR_SCOPES, isPairScope, orderedScopes } from "./pairingScopes";
 import { type RemoteError, RemoteFailure, remoteErrorText, toRemoteError } from "./remoteError";
+import { addMachineBack, clearRemovedMachines, removeMachineHere } from "./removedMachines";
 import { CREDENTIALS_SECRET } from "./secretStore";
 import {
   currentConnectClient,
@@ -1890,6 +1897,10 @@ function endLocalSession(): void {
   forgetMachineSessions(knownMachineIds());
   resetConnectSession();
   clearActiveRemote();
+  // Every computer of the account goes with it (ADR-115); removals were this
+  // account's choice on this device.
+  forgetRemoteDescriptors();
+  clearRemovedMachines();
   resetSwitchGate();
   remoteStore.setState({
     ...createInitialState(),
@@ -2217,6 +2228,9 @@ export async function pickMachine(
       return "unpaired";
     }
     if (link === "unknown") return "unconfirmed";
+    // Picked again after it was removed here: it comes back (ADR-115).
+    addMachineBack(machineId);
+    focusMachine(machineKeyFor(machineId));
     patch({ activeMachineId: machineId });
     return "connected";
   }
@@ -2275,9 +2289,18 @@ export async function pickMachine(
       }
       return linked ? "pairAgain" : "unpaired";
     }
-    writeActiveRemote(active);
+    // Picked again after it was removed here: it comes back (ADR-115).
+    addMachineBack(machineId);
+    rememberRemote(active);
+    // Already connected in the background: it comes to the front as it is,
+    // with no new handshake. Otherwise it is connected now and brought there.
+    const key = machineKeyFor(machineId);
+    keepMachine(key, { name: machine.name }, () => createMachineClient(machineId));
+    if (!focusMachine(key)) {
+      writeActiveRemote(active);
+      restartConnection();
+    }
     patch({ active, activeMachineId: machineId, busy: null, error: null });
-    restartConnection();
     return "connected";
   } catch (error) {
     patch({ busy: null, error: describe(error) });
@@ -2307,11 +2330,50 @@ export async function activateMachine(machineId: string): Promise<boolean> {
   return (await pickMachine(machineId)) === "connected";
 }
 
-/** Stops using the remote machine and returns to whatever local session exists. */
+/**
+ * Removes the computer in front from this device (ADR-115): it is no longer
+ * connected here, its saved threads go (ADR-094), and another connected
+ * computer comes to the front. It stays on the account and on every other
+ * device; Settings → Hosts offers to add it back.
+ */
 export function forgetMachine(): void {
-  // A computer the person leaves takes its saved threads with it (ADR-094).
   const machineId = readActiveRemote()?.machineId;
-  if (machineId) void forgetSavedTarget(`machine:${machineId}`);
+  if (!machineId) {
+    clearActiveRemote();
+    patch({ active: null, activeMachineId: null });
+    restartConnection();
+    return;
+  }
+  removeMachine(machineId);
+}
+
+/**
+ * Removes one computer from this device (ADR-115), whether it is in front or
+ * in the background. Its saved threads go with it (ADR-094).
+ */
+export function removeMachine(machineId: string): void {
+  removeMachineHere(machineId);
+  void forgetSavedTarget(`machine:${machineId}`);
+  releaseMachine(machineKeyFor(machineId));
+  if (readActiveRemote()?.machineId === machineId) clearActiveRemote();
+  const state = remoteStore.getState();
+  if (state.activeMachineId === machineId) patch({ active: null, activeMachineId: null });
+}
+
+/**
+ * Starts again on this device's own way in, which just changed (a direct
+ * pairing or a daemon URL was set up): it comes to the front on a fresh
+ * connection. The account's computers stay connected (ADR-115).
+ */
+export function restartOnOwnWayIn(): void {
+  clearActiveRemote();
+  patch({ active: null, activeMachineId: null });
+  restartConnection();
+}
+
+/** Brings this device's own daemon to the front (the desktop's "Use this computer"). */
+export function bringThisComputerToFront(): void {
+  if (focusMachine(LOCAL_MACHINE)) return;
   clearActiveRemote();
   patch({ active: null, activeMachineId: null });
   restartConnection();

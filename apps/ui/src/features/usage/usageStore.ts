@@ -292,6 +292,8 @@ function forgetAccountLimits(): void {
     pricesError: null,
     pricesUnsupported: false,
     hiddenPending: {},
+    // Live ticks are keyed by the thread ids of the machine left behind.
+    live: {},
   });
   hiddenOwner.clear();
   hiddenApplied = hiddenSeq;

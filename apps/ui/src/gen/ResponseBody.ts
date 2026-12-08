@@ -300,6 +300,16 @@ continue_after_restart?: boolean,
  */
 thread_search?: boolean, 
 /**
+ * Whether this machine is usually on (ADR-115): `true` when the
+ * daemon ran 22 hours a day on two of the last three days, `false`
+ * when it missed that on two of them (a laptop that sleeps), and
+ * omitted until two whole days are measured or by an older daemon.
+ *
+ * A client connected to several computers does not wait on, or warn
+ * about, one that is often offline while another is up.
+ */
+always_on?: boolean, 
+/**
  * Whether the daemon understands `WatchThreads` and sends
  * `watermark` frames (ADR-114). An older daemon omits it (`false`)
  * and sends every thread's events, as a client that never asks gets.

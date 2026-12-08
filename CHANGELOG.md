@@ -7,6 +7,20 @@ All notable changes to rein are recorded here. The format follows
 
 ### Added
 
+- **Every computer at once.** rein now connects to all your computers together: the desktop keeps
+  its own daemon and every enabled computer on your account, and the phone and web app connect to
+  every computer on the account by themselves, so nobody has to pick one. Their threads share one
+  inbox, each row naming its computer, and a thread on another computer opens with no switch and
+  no reload. Each computer shows its own state in the hosts menu and Settings → Hosts; a laptop
+  that is usually asleep reads **asleep** instead of offline and never holds the app up. Remove a
+  computer on just this device, and add it back, under Settings → Hosts. New threads start on the
+  computer you last used while it is online. Replies, approvals, queued messages and the thread
+  menu's extras always go to the thread's own computer, even after you open a thread on another.
+  Computers in the background cost a sixth of the idle traffic of the one in front, stream the
+  live text of only the threads you have open on them (none, usually), and never
+  change the model lists, scheduled tasks or usage shown for the one in front. Settings and two
+  rarely used dialogs now load when first opened, so the app starts with less code. See
+  [docs/computers.md](docs/computers.md) (ADR-115).
 - **A Welcome page that gets a new computer ready.** The first time the desktop app starts on a
   computer with no threads, it opens a page that installs Claude Code, Codex, OpenCode or
   Antigravity with each vendor's own installer (the exact command is shown, its output streams,

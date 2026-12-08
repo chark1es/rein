@@ -2229,21 +2229,22 @@ describe("a completed handshake", () => {
     fake.active.current = null;
   });
 
-  it("names the machine the client was built for, only while it is still in use", () => {
+  it("names the machine the client was built for, whatever is saved later", () => {
     fake.response.current = { type: "threads", threads: [] };
     const heard: unknown[] = [];
     const stop = onConnectionReady((ready) => heard.push(ready));
     fake.active.current = { machineId: "m-atlas" };
     restartConnection();
     fake.ready.current?.(READY);
-    // Another machine was saved, but this client was built for atlas.
+    // Another machine was saved, but this client was built for atlas, and
+    // its transport only ever dials atlas (ADR-115): its handshake is atlas's.
     fake.active.current = { machineId: "m-borealis" };
     fake.ready.current?.(READY);
     stop();
 
     expect(heard).toEqual([
       { machineId: "m-atlas", daemonMachineId: "m-atlas" },
-      { machineId: null, daemonMachineId: "m-atlas" },
+      { machineId: "m-atlas", daemonMachineId: "m-atlas" },
     ]);
   });
 });

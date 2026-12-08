@@ -15,7 +15,7 @@ import type {
 } from "@/gen";
 import { toProtoError } from "@/lib/client/errors";
 import { onProxyFrame } from "@/lib/client/frames";
-import { getClient, useApp } from "@/lib/store/appStore";
+import { getClient, onClientChange, useApp } from "@/lib/store/appStore";
 
 export type ProxyState = {
   profiles: ProxyProfile[];
@@ -523,6 +523,12 @@ let watching = false;
 export function startProxyWatch(): void {
   if (watching) return;
   watching = true;
+  // Profiles belong to one daemon: another computer coming to the front
+  // (ADR-115) or a new connection has its own, read afresh by the screens
+  // that show them once `loaded` is false.
+  onClientChange(() => {
+    if (state.loaded || state.loading || state.profiles.length > 0) setState(initialState);
+  });
   onProxyFrame((event) => {
     if (event.type === "profiles_changed") {
       setState({ ...state, profiles: event.profiles });

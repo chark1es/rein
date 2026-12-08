@@ -97,6 +97,7 @@ import type {
 } from "@/gen";
 import { sameIds, trimModelId } from "@/lib/model-id";
 import { decodeBinaryFrame, encodeBinaryFrame, BinaryKind as TerminalBinaryKind } from "./binary";
+import type { MockComputer } from "./mockComputer";
 import { MockForge } from "./mockForge";
 import { MockMemory } from "./mockMemory";
 import type { Transport, TransportHandlers } from "./types";
@@ -2253,9 +2254,20 @@ class MockDaemon {
     private readonly handlers: TransportHandlers,
     scenario: string,
     private readonly attempt = 0,
+    private readonly computer?: MockComputer,
   ) {
     this.hosts = buildHosts(scenario);
     this.threads = buildThreads(scenario);
+    if (computer) {
+      // One computer of the dev account: its own host and the WSL hosts
+      // named after it, and only their threads.
+      const own = (hostId: string) =>
+        hostId === computer.host || hostId.startsWith(`${computer.host}-`);
+      this.hosts = this.hosts.filter((host) => own(host.host_id));
+      for (const [id, entry] of this.threads) {
+        if (!own(entry.summary.host)) this.threads.delete(id);
+      }
+    }
     this.mcpServers = buildMcpServers();
     this.skillInventory = buildSkillInventory();
     this.skillConflicts = buildSkillConflicts();
@@ -2521,8 +2533,8 @@ class MockDaemon {
           protocol_version: 1,
           server_version: "2.3.0-mock",
           device_id: "mock-device",
-          daemon_machine_id: null,
-          local_host: "atlas",
+          daemon_machine_id: this.computer?.machineId ?? null,
+          local_host: this.computer?.host ?? "atlas",
           hosts: this.hosts,
           daemon_timezone: "Europe/Berlin",
           thread_lifecycle: 4,
@@ -6806,7 +6818,11 @@ function mockHarnessVersions(): HarnessVersionInfo[] {
   ];
 }
 
-export function createMockTransport(scenario: string, attempt = 0): Transport {
+export function createMockTransport(
+  scenario: string,
+  attempt = 0,
+  computer?: MockComputer,
+): Transport {
   let daemon: MockDaemon | null = null;
   let openTimer: ReturnType<typeof setTimeout> | null = null;
   let closeTimer: ReturnType<typeof setTimeout> | null = null;
@@ -6817,7 +6833,7 @@ export function createMockTransport(scenario: string, attempt = 0): Transport {
     connect(handlers) {
       // The loading scenario opens the handshake so cached hosts can paint, but
       // it never answers list_threads, which keeps the skeleton screens up.
-      daemon = new MockDaemon(handlers, scenario, attempt);
+      daemon = new MockDaemon(handlers, scenario, attempt, computer);
       openTimer = setTimeout(() => {
         openTimer = null;
         if (closed) return;

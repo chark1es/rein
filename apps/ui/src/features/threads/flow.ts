@@ -23,15 +23,19 @@ import {
   openThread,
   settleThread,
   settleThreads,
+  summaryOf,
   toggleSettle,
 } from "@/lib/store/appStore";
+import { mergedRows } from "@/lib/store/machines";
 
 type State = ReturnType<typeof getState>;
 
 /** The rows the sidebar renders, in its order (closed sections, folders and the Settled tail cut). */
 export function renderedThreadOrder(state: State, now: number = Date.now()): ThreadSummary[] {
   const settings = getThreadSettings();
-  const parts = inboxForState(state, now, {
+  // The list shows every connected computer's threads (ADR-115).
+  const merged = mergedRows(state);
+  const parts = inboxForState({ ...state, ...merged }, now, {
     workingSection: settings.workingSection,
     groupByProject: settings.groupByProject,
   });
@@ -43,7 +47,7 @@ export function renderedThreadOrder(state: State, now: number = Date.now()): Thr
     ? folderRows(
         sidebarProjects({
           visible: parts.active,
-          all: Object.values(state.threads),
+          all: Object.values(merged.threads),
           projects: projects.projects,
           prefs: projects.prefs,
         }),
@@ -117,7 +121,8 @@ export function planForward(
   return () => {
     const latest = getState();
     const at = Date.now();
-    const next = candidates.find((id) => stillOpen(latest.threads[id], at));
+    // A candidate on another computer is looked up there (ADR-115).
+    const next = candidates.find((id) => stillOpen(summaryOf(id, latest), at));
     if (next) {
       openThread(next);
       return;
@@ -184,7 +189,7 @@ export async function settleManyAndAdvance(threadIds: readonly string[]): Promis
 
 /** T3's Settle shortcut: settles (and moves on) or un-settles the thread. */
 export function toggleSettleAndAdvance(threadId: string): void {
-  const summary = getState().threads[threadId];
+  const summary = summaryOf(threadId);
   if (!summary) return;
   if (isSettled(summary)) toggleSettle(threadId);
   else void settleAndAdvance(threadId);

@@ -20,6 +20,13 @@ import {
 } from "./client";
 import { diagnoseConnection } from "./connectionStatus";
 import { clientSource, errorWords, ReinRequestError } from "./errors";
+import {
+  onAccountLimitsFrame,
+  onHarnessModelsFrame,
+  onScheduleFrame,
+  onUsageFrame,
+  setFrameFront,
+} from "./frames";
 import type { EventEnvelope, ReadyInfo, Transport, TransportHandlers } from "./types";
 import { isProtocolToken } from "./ws";
 
@@ -642,6 +649,45 @@ describe("ReinClient", () => {
         steer: false,
       }),
     ).rejects.toMatchObject({ proto: { code: "unsupported" } });
+  });
+
+  it("names itself as the source of every feature frame, so a background one is dropped", async () => {
+    const transport = new FakeTransport();
+    const { client } = harness(() => transport);
+    const seen: string[] = [];
+    const stops = [
+      onUsageFrame((event) => seen.push(`usage:${event.type}`)),
+      onHarnessModelsFrame(() => seen.push("models")),
+      onScheduleFrame(() => seen.push("schedule")),
+      onAccountLimitsFrame(() => seen.push("limits")),
+    ];
+    const send = () => {
+      transport.frame({
+        kind: "usage_event",
+        event: { type: "schedule_changed", schedule: null },
+      } as ServerFrame);
+      transport.frame({ kind: "harness_models_event", catalog: {} } as ServerFrame);
+      transport.frame({
+        kind: "schedule_event",
+        event: { kind: "removed", task_id: "task_1" },
+      } as ServerFrame);
+      transport.frame({ kind: "account_limits_changed", report: {} } as ServerFrame);
+    };
+    client.start();
+    await settle();
+    try {
+      // Another client is in front: this one is kept in the background.
+      setFrameFront((source) => source !== client);
+      send();
+      expect(seen).toEqual([]);
+      setFrameFront((source) => source === client);
+      send();
+      expect(seen).toEqual(["usage:schedule_changed", "models", "schedule", "limits"]);
+    } finally {
+      setFrameFront(null);
+      for (const stop of stops) stop();
+      client.stop();
+    }
   });
 
   it("drops duplicate and out-of-order events by sequence", async () => {
@@ -2908,6 +2954,71 @@ describe("a failed latency measurement (council r3)", () => {
       await vi.advanceTimersByTimeAsync(5_000);
       expect(await failing).toBeNull();
       expect(client.getSnapshot().latencyMs).toBeNull();
+      client.stop();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
+
+describe("a connection kept in the background (ADR-115)", () => {
+  /** Frames sent over `window` ms of a quiet, healthy link after the handshake. */
+  async function idleFrames(background: boolean, window: number): Promise<number> {
+    const { client, transports } = harness(() => new FakeTransport(), {
+      reconnect: { baseMs: 4_000, jitter: 0, maxAttempts: 4 },
+    });
+    client.setBackground(background);
+    client.start();
+    await vi.advanceTimersByTimeAsync(1);
+    const first = transports[0];
+    const before = first?.sent.length ?? 0;
+    await vi.advanceTimersByTimeAsync(window);
+    const sent = (first?.sent.length ?? 0) - before;
+    expect(first?.closed).toBe(false);
+    client.stop();
+    return sent;
+  }
+
+  it("costs a sixth of the idle traffic of the computer in front", async () => {
+    vi.useFakeTimers();
+    try {
+      const hour = 60 * 60_000;
+      const front = await idleFrames(false, hour);
+      const kept = await idleFrames(true, hour);
+      // The front probes a quiet link every 10 s; a computer in the
+      // background every 60 s and never refreshes its latency. Three
+      // computers kept behind the front cost half of one more front.
+      expect(front).toBe(360);
+      expect(kept).toBe(60);
+      expect(3 * kept).toBeLessThanOrEqual(front / 2);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("asks once when brought to the front after a long quiet, and keeps its session", async () => {
+    vi.useFakeTimers();
+    try {
+      const { client, transports } = harness(() => new FakeTransport(), {
+        reconnect: { baseMs: 4_000, jitter: 0, maxAttempts: 4 },
+      });
+      client.setBackground(true);
+      client.start();
+      await vi.advanceTimersByTimeAsync(1);
+      const first = transports[0];
+      // Quiet for longer than the front would call dead, shorter than a
+      // background probe.
+      await vi.advanceTimersByTimeAsync(40_000);
+      const before = first?.sent.filter((frame) => frame.body.type === "list_hosts").length ?? 0;
+      client.setBackground(false);
+      await vi.advanceTimersByTimeAsync(1);
+      const after = first?.sent.filter((frame) => frame.body.type === "list_hosts").length ?? 0;
+      expect(after - before).toBe(1);
+      await vi.advanceTimersByTimeAsync(5_000);
+      // Answered: the same socket, no new handshake.
+      expect(first?.closed).toBe(false);
+      expect(transports.length).toBe(1);
+      expect(client.isBackground()).toBe(false);
       client.stop();
     } finally {
       vi.useRealTimers();

@@ -13,6 +13,7 @@ const { request } = vi.hoisted(() => ({ request: vi.fn() }));
 
 vi.mock("@/lib/store/appStore", () => ({
   getClient: () => ({ request }),
+  onClientChange: () => () => undefined,
   useApp: () => undefined,
 }));
 

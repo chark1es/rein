@@ -29,7 +29,7 @@ import type {
 import { toProtoError } from "@/lib/client/errors";
 import { i18n } from "@/lib/i18n";
 import { joinSentences } from "@/lib/i18n/sentences";
-import { getClient, getState, pushToast } from "@/lib/store/appStore";
+import { getClient, getState, onClientChange, pushToast } from "@/lib/store/appStore";
 
 export type McpState = {
   servers: McpServerView[];
@@ -495,16 +495,25 @@ export async function testMcpTool(
   }
 }
 
+/**
+ * Bumped whenever another computer comes to the front (ADR-115): approvals
+ * read, or restored, for the computer before it say nothing about this one.
+ */
+let hubGeneration = 0;
+
 /** Re-reads the shared calls waiting for this machine's decision. */
 export async function loadMcpApprovals(): Promise<void> {
+  const generation = hubGeneration;
   try {
     const response = await send({ type: "pending_approvals" });
+    if (generation !== hubGeneration) return;
     if (response.type !== "mcp_approvals") {
       // i18n-ignore-next-line: a reply of the wrong type is a bug, not a state
       throw new Error(`The daemon answered \`${response.type}\`, not the pending approvals.`);
     }
     set({ approvals: sortApprovals(response.approvals) });
   } catch (error) {
+    if (generation !== hubGeneration) return;
     // The inbox must not block on a nicety; the event stream will repair it.
     const proto = toProtoError(error);
     pushToast({
@@ -526,6 +535,7 @@ export async function respondMcpApproval(
   decision: "approve" | "deny" | "cancel",
 ): Promise<boolean> {
   const before = state.approvals;
+  const generation = hubGeneration;
   set({
     approvals: state.approvals.filter((approval) => approval.approval_id !== approvalId),
   });
@@ -534,7 +544,9 @@ export async function respondMcpApproval(
     return true;
   } catch (error) {
     const proto = toProtoError(error);
-    set({ approvals: before });
+    // Restored only while the same computer is in front: its cards are not
+    // another computer's to show.
+    if (generation === hubGeneration) set({ approvals: before });
     pushToast({
       title: i18n.t("shell:mcp.answerFailed"),
       description: joinSentences([proto.message, i18n.t("shell:mcp.callBlocked"), proto.hint]),
@@ -550,17 +562,32 @@ export async function respondMcpApproval(
 
 let unsubscribe: (() => void) | null = null;
 let unsubscribeReady: (() => void) | null = null;
+let unsubscribeClient: (() => void) | null = null;
 
 /** Subscribes to hub events once; call from the surface's first mount. */
 export function ensureMcpEvents(): void {
   if (unsubscribe) return;
-  const client = getClient();
-  unsubscribe = client.onEvent(({ event }) => applyMcpEvent(event));
-  // Approvals are transient. Re-read them after every handshake so a reconnect
-  // never loses a call that is still waiting; before the first handshake the
-  // ready callback does the read.
-  unsubscribeReady = client.onReady(() => {
-    void loadMcpApprovals();
+  const attach = (client: ReturnType<typeof getClient>) => {
+    unsubscribe?.();
+    unsubscribeReady?.();
+    unsubscribe = client.onEvent(({ event }) => applyMcpEvent(event));
+    // Approvals are transient. Re-read them after every handshake so a
+    // reconnect never loses a call that is still waiting; before the first
+    // handshake the ready callback does the read.
+    unsubscribeReady = client.onReady(() => {
+      void loadMcpApprovals();
+    });
+  };
+  attach(getClient());
+  // The hub is the computer in front's (ADR-115): another computer coming to
+  // the front brings its own servers and approvals, read on its handshake.
+  // The previous computer's approvals (and the needs-you count they make) go
+  // at once, so an answer can never reach the wrong daemon; a computer that
+  // has not answered yet shows none until its handshake reads them.
+  unsubscribeClient = onClientChange((client) => {
+    hubGeneration += 1;
+    set({ approvals: [] });
+    attach(client);
   });
   if (getState().connection.status === "online") void loadMcpApprovals();
 }
@@ -570,6 +597,8 @@ export function stopMcpEvents(): void {
   unsubscribe = null;
   unsubscribeReady?.();
   unsubscribeReady = null;
+  unsubscribeClient?.();
+  unsubscribeClient = null;
 }
 
 /** Applies one event; exported so tests do not need a socket. */

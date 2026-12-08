@@ -534,7 +534,6 @@
     "offline": "离线",
     "disabled": "已停用",
     "connecting": "正在连接…",
-    "disconnect": "断开连接",
     "connect": "连接",
     "switch": {
       "label": "{{name}} 启用状态",
@@ -612,7 +611,12 @@
         "timeout": "这台电脑没有完成登录。",
         "noProvider": "此 rein-connect 没有电脑可用的登录方式。"
       }
-    }
+    },
+    "removedHere": "已在此设备上移除",
+    "addBack": "重新添加",
+    "removeHere": "从此设备移除",
+    "thisComputer": "这台电脑",
+    "asleep": "休眠中"
   },
   "network": {
     "title": "这台电脑",

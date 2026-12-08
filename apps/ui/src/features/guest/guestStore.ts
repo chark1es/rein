@@ -11,7 +11,8 @@ import { useSyncExternalStore } from "react";
 import type { GuestLink, GuestSharing, ProtoError, ThreadId } from "@/gen";
 import { errorWords, toProtoError } from "@/lib/client/errors";
 import { i18n } from "@/lib/i18n";
-import { getClient, pushToast } from "@/lib/store/appStore";
+import { getClient, getState, openThread, pushToast } from "@/lib/store/appStore";
+import { splitThreadId } from "@/lib/store/machines";
 
 export type GuestState = {
   /** Whether Settings → Labs → Guest links is on; `null` until loaded. */
@@ -151,6 +152,14 @@ export async function loadGuestSharing(threadId: ThreadId): Promise<void> {
 
 /** Opens the share dialog for one thread and reads its current link. */
 export function openGuestShare(threadId: ThreadId): void {
+  // A link is shared by the thread's own computer, through the computer in
+  // front's connection (ADR-115): a row of another computer opens there first.
+  const { machine, threadId: own } = splitThreadId(threadId);
+  if (machine !== null && machine !== getState().focus) {
+    openThread(threadId);
+    if (getState().focus !== machine) return;
+  }
+  threadId = own;
   update({ dialogThreadId: threadId, error: null });
   void loadGuestSettings();
   void loadGuestSharing(threadId);

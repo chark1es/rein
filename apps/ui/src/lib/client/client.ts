@@ -638,6 +638,15 @@ const IDLE_PROBE_MS = 10_000;
 /** No frame at all for this long and the socket is treated as dead. */
 const LIVENESS_DEAD_MS = 15_000;
 /**
+ * The same two checks for a connection kept in the background (ADR-115): a
+ * computer whose threads are listed but not open. Its daemon still sends every
+ * thread change, so a quiet link is rare; probing it six times less often keeps
+ * N computers from costing N times the idle traffic. Brought to the front, it
+ * probes at once if it has been quiet longer than the foreground allows.
+ */
+export const BACKGROUND_IDLE_PROBE_MS = 60_000;
+const BACKGROUND_DEAD_MS = 75_000;
+/**
  * How often the shown latency is refreshed on a busy link, when the
  * transport does not report its own round trip (`rtt_ms`). An idle link
  * gets it from the liveness probe anyway.
@@ -844,6 +853,8 @@ export class ReinClient {
   private lastExpiryAt: number | null = null;
   /** The latency refresh, running while liveness does. */
   private latencyTimer: ReturnType<typeof setInterval> | null = null;
+  /** Kept in the background (ADR-115): slower liveness, no latency refresh. */
+  private background = false;
   /** When the shown latency was last measured (ms). */
   private latencyAt = 0;
   /** The transport reports its own round trip, so no request is spent on it. */
@@ -1118,6 +1129,18 @@ export class ReinClient {
   onReady(listener: (info: ReadyInfo) => void): () => void {
     this.readyListeners.add(listener);
     return () => this.readyListeners.delete(listener);
+  }
+
+  /**
+   * Tells every ready listener about a handshake that already happened
+   * (ADR-115): a connection kept in the background comes to the front
+   * already connected, and what binds to the front's client (memory, usage,
+   * workspace watches) reads its daemon then, as after a handshake. It is
+   * no reconnect: nothing was missed on this connection.
+   */
+  replayReady(info: ReadyInfo): void {
+    const replay: ReadyInfo = { ...info, reconnected: false, snapshotRequired: false };
+    for (const listener of [...this.readyListeners]) listener(replay);
   }
 
   /**
@@ -1526,6 +1549,8 @@ export class ReinClient {
         // A daemon older than ADR-056 omits it and speaks the three tabs.
         threadLifecycle: hello.thread_lifecycle ?? 1,
         continueAfterRestart: hello.continue_after_restart ?? null,
+        // Unknown until the daemon measured two days, and from an older one.
+        alwaysOn: hello.always_on ?? null,
         serverVersion: hello.server_version,
         selfUpdate: hello.self_update ?? null,
         deviceId: hello.device_id,
@@ -1740,32 +1765,34 @@ export class ReinClient {
 
     // Usage ticks and proxy changes are ephemeral by design: they have no
     // sequence number, so they never advance `lastSeq` or enter the replay.
+    // Each of these frames names this client as its source, so a computer
+    // kept in the background never feeds the front's stores (ADR-115).
     if (frame.kind === "usage_event") {
-      emitUsageFrame(frame.event);
+      emitUsageFrame(this, frame.event);
       return;
     }
 
     if (frame.kind === "proxy_event") {
-      emitProxyFrame(frame.event);
+      emitProxyFrame(this, frame.event);
       return;
     }
 
     if (frame.kind === "account_limits_changed") {
-      emitAccountLimitsFrame(frame.report, this);
+      emitAccountLimitsFrame(this, frame.report);
       return;
     }
 
     // Harness update output is a live stream of the running command; a
     // reconnecting view re-reads the versions instead of replaying it.
     if (frame.kind === "harness_event") {
-      emitHarnessFrame(frame.event);
+      emitHarnessFrame(this, frame.event);
       return;
     }
 
     // A harness install or sign-in moved on (ADR-116); a reconnecting view
     // re-reads the setup state instead of replaying these.
     if (frame.kind === "harness_setup_event") {
-      emitHarnessSetupFrame(frame.event);
+      emitHarnessSetupFrame(this, frame.event);
       return;
     }
 
@@ -1778,28 +1805,28 @@ export class ReinClient {
     // A harness's model list changed. A reconnecting view re-reads every
     // list instead of replaying these.
     if (frame.kind === "harness_models_event") {
-      emitHarnessModelsFrame(frame.catalog);
+      emitHarnessModelsFrame(this, frame.catalog);
       return;
     }
 
     // A scheduled task changed after a run, an edit or a rotation. A
     // reconnecting view re-reads the list instead of replaying this.
     if (frame.kind === "schedule_event") {
-      emitScheduleFrame(frame.event);
+      emitScheduleFrame(this, frame.event);
       return;
     }
 
     // An import run's progress; a reconnecting client asks the daemon for the
     // current run instead of replaying this.
     if (frame.kind === "import_event") {
-      emitImportFrame(frame.event);
+      emitImportFrame(this, frame.event);
       return;
     }
 
     // A background clone's progress; a reconnecting client lists the clones
     // instead of replaying this.
     if (frame.kind === "project_clone_event") {
-      emitProjectCloneFrame(frame.event);
+      emitProjectCloneFrame(this, frame.event);
       return;
     }
 
@@ -2193,16 +2220,14 @@ export class ReinClient {
     // liveness has nothing to do until it reports online again, which
     // restarts it, or closes.
     if (this.transportDegraded) return;
-    if (!this.latencyTimer) {
+    if (!this.latencyTimer && !this.background) {
       this.latencyTimer = setInterval(() => this.refreshLatency(), LATENCY_REFRESH_MS);
     }
     const idle = Date.now() - this.lastInboundAt;
+    const probeAfter = this.idleProbeMs();
+    const deadAfter = this.deadMs();
     const delay =
-      idle < IDLE_PROBE_MS
-        ? IDLE_PROBE_MS - idle
-        : idle < LIVENESS_DEAD_MS
-          ? LIVENESS_DEAD_MS - idle
-          : 1_000;
+      idle < probeAfter ? probeAfter - idle : idle < deadAfter ? deadAfter - idle : 1_000;
     this.livenessDueAt = Date.now() + delay;
     this.livenessTimer = setTimeout(() => this.checkLiveness(), delay);
   }
@@ -2220,23 +2245,67 @@ export class ReinClient {
     const slept = this.livenessDueAt !== null && now - this.livenessDueAt > SLEEP_GAP_MS;
     this.livenessDueAt = null;
     const idle = now - this.lastInboundAt;
+    const deadAfter = this.deadMs();
     // While the transport says it is degraded it is re-dialing its paths
     // within its resume grace (ADR-091); tearing it down would throw that
     // session away, so liveness waits for it to recover or close.
     if (!this.probing && !this.transportDegraded) {
       if (slept) {
         this.probeLink(WAKE_PROBE_MS, true);
-      } else if (idle >= LIVENESS_DEAD_MS) {
+      } else if (idle >= deadAfter) {
         if (!this.transport?.redialNow) {
           this.dropDeadLink();
           return;
         }
         this.probeLink(WAKE_PROBE_MS, true);
-      } else if (idle >= IDLE_PROBE_MS) {
-        this.probeLink(LIVENESS_DEAD_MS - idle);
+      } else if (idle >= this.idleProbeMs()) {
+        this.probeLink(deadAfter - idle);
       }
     }
     this.scheduleLiveness();
+  }
+
+  private idleProbeMs(): number {
+    return this.background ? BACKGROUND_IDLE_PROBE_MS : IDLE_PROBE_MS;
+  }
+
+  private deadMs(): number {
+    return this.background ? BACKGROUND_DEAD_MS : LIVENESS_DEAD_MS;
+  }
+
+  /**
+   * Keeps this connection in the background, or brings it to the front
+   * (ADR-115). In the background it probes a quiet link every minute instead
+   * of every 10 s and does not refresh the shown latency. Coming to the
+   * front, a link quiet for longer than the foreground allows is probed at
+   * once, so the computer just opened is known to answer.
+   */
+  setBackground(background: boolean): void {
+    if (this.background === background) return;
+    this.background = background;
+    if (background && this.latencyTimer) {
+      clearInterval(this.latencyTimer);
+      this.latencyTimer = null;
+    }
+    // A background link may have been quiet for longer than the foreground
+    // would call dead. It is asked once, plainly, rather than judged on a
+    // silence the background allowed.
+    if (
+      !background &&
+      this.socketOpen &&
+      this.handshaken &&
+      !this.probing &&
+      !this.transportDegraded &&
+      Date.now() - this.lastInboundAt >= IDLE_PROBE_MS
+    ) {
+      this.probeLink(LIVENESS_DEAD_MS);
+    }
+    if (this.livenessTimer) this.scheduleLiveness();
+  }
+
+  /** Whether this connection is kept in the background (ADR-115). */
+  isBackground(): boolean {
+    return this.background;
   }
 
   /**

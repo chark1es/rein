@@ -12,9 +12,13 @@ import { IssuesPage } from "@/components/pages/IssuesPage";
 import { LibraryPage } from "@/components/pages/LibraryPage";
 import { PairingPage } from "@/components/pages/PairingPage";
 import { PullRequestsPage } from "@/components/pages/PullRequestsPage";
-import { SettingsPage } from "@/components/pages/SettingsPage";
 import { RightPanel } from "@/components/panel/RightPanel";
-import { IdePane, UsagePage } from "@/components/shell/lazyPanes";
+import {
+  IdePane,
+  SettingsPage,
+  ThreadExtrasDialogs,
+  UsagePage,
+} from "@/components/shell/lazyPanes";
 import { OfflineBanner } from "@/components/shell/OfflineBanner";
 import { PhoneNav } from "@/components/shell/PhoneNav";
 import { ShellSplit } from "@/components/shell/ShellSplit";
@@ -39,7 +43,6 @@ import { loadProjects } from "@/features/projects/store";
 import { AddComputerPage } from "@/features/remote/AddComputerPage";
 import { ApproveComputerPage } from "@/features/remote/ApproveComputerPage";
 import { NewDeviceNotice, useOwnWait, WaitingForApproval } from "@/features/remote/DeviceApprovals";
-import { ThreadExtrasDialogs } from "@/features/threads/ThreadExtrasDialogs";
 import { AppUpdateRestartDialog } from "@/features/updates/SidebarUpdatePill";
 import { useFirstRunWelcome } from "@/features/welcome/useFirstRunWelcome";
 import { WelcomePage } from "@/features/welcome/WelcomePage";

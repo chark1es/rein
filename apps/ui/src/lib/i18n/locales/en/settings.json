@@ -543,7 +543,6 @@
     "offline": "Offline",
     "disabled": "Disabled",
     "connecting": "Connecting…",
-    "disconnect": "Disconnect",
     "connect": "Connect",
     "switch": {
       "label": "{{name}} enabled",
@@ -621,7 +620,12 @@
         "timeout": "This computer didn’t finish signing in.",
         "noProvider": "This rein-connect has no sign-in a computer can use."
       }
-    }
+    },
+    "removedHere": "Removed on this device",
+    "addBack": "Add back",
+    "removeHere": "Remove from this device",
+    "thisComputer": "This computer",
+    "asleep": "Asleep"
   },
   "network": {
     "title": "This computer",

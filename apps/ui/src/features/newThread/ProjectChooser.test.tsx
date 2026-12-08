@@ -22,6 +22,8 @@ const mock = vi.hoisted(() => ({
 }));
 
 vi.mock("@/lib/store/appStore", () => ({
+  connectedMachines: () => [],
+  chooseNewThreadMachine: () => true,
   useApp: (selector: (state: unknown) => unknown) => selector(mock.state),
   openNewThread: mock.openNewThread,
   openAddProject: mock.openAddProject,

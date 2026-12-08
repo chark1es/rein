@@ -4,7 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const calls = vi.hoisted(() => ({
   setSecret: vi.fn(async () => {}),
-  forgetMachine: vi.fn(),
+  restartOnOwnWayIn: vi.fn(),
   forgetSavedTarget: vi.fn(async () => {}),
   endpoint: "192.168.1.24:47800",
 }));
@@ -31,7 +31,7 @@ vi.mock("@/lib/platform/secrets", async (importOriginal) => ({
 }));
 vi.mock("./remoteStore", async (importOriginal) => ({
   ...(await importOriginal<typeof import("./remoteStore")>()),
-  forgetMachine: calls.forgetMachine,
+  restartOnOwnWayIn: calls.restartOnOwnWayIn,
 }));
 vi.mock("@/lib/store/cache/instance", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/store/cache/instance")>()),
@@ -55,7 +55,7 @@ function servedFrom(origin: string) {
 beforeEach(() => {
   calls.endpoint = "192.168.1.24:47800";
   calls.setSecret.mockClear();
-  calls.forgetMachine.mockClear();
+  calls.restartOnOwnWayIn.mockClear();
   calls.forgetSavedTarget.mockClear();
 });
 
@@ -85,7 +85,7 @@ describe("a direct pairing link in the hosted web app (ADR-098)", () => {
     }
     expect(calls.forgetSavedTarget).not.toHaveBeenCalled();
     expect(calls.setSecret).not.toHaveBeenCalled();
-    expect(calls.forgetMachine).not.toHaveBeenCalled();
+    expect(calls.restartOnOwnWayIn).not.toHaveBeenCalled();
     expect(i18n.t("pairing:add.errors.directLinkInsecure")).not.toContain("reind pair");
   });
 
@@ -101,6 +101,6 @@ describe("a direct pairing link in the hosted web app (ADR-098)", () => {
     servedFrom("https://relay.example");
     await adoptDirectPairing(DIRECT);
     expect(calls.setSecret).toHaveBeenCalledTimes(1);
-    expect(calls.forgetMachine).toHaveBeenCalledTimes(1);
+    expect(calls.restartOnOwnWayIn).toHaveBeenCalledTimes(1);
   });
 });

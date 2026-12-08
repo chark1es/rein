@@ -35,6 +35,7 @@ import {
   setUi,
   snoozeThread,
   steerOldestQueued,
+  summaryOf,
   togglePanel,
   togglePanelMaximized,
   togglePin,
@@ -54,11 +55,16 @@ function isTypingTarget(target: EventTarget | null): boolean {
 
 type State = ReturnType<typeof getState>;
 
-/** The thread a thread command acts on: the open one, else the selected row. */
+/**
+ * The thread a thread command acts on: the open one, else the selected row.
+ * A selected row may be another computer's (ADR-115): its summary comes back
+ * under the row's own merged id, which every action routes to that computer.
+ */
 function targetThread(state: State) {
   const route = state.ui.route;
   const id = route.kind === "thread" ? route.threadId : state.ui.selectedThreadId;
-  return id ? state.threads[id] : undefined;
+  const summary = id ? summaryOf(id, state) : undefined;
+  return summary && id ? { ...summary, thread_id: id } : undefined;
 }
 
 function openThreadRoute(state: State): string | null {

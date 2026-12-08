@@ -125,7 +125,8 @@
       "addProjectHint": "打开文件夹或克隆仓库",
       "current": "当前",
       "onHost": "{{host}} 上的 {{path}}",
-      "choose": "选择"
+      "choose": "选择",
+      "computer": "电脑"
     },
     "hero": {
       "chat": "我们要做什么？",

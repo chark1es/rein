@@ -11,7 +11,16 @@ import {
 } from "react";
 import { useTranslation } from "react-i18next";
 
+import {
+  Dialog,
+  DialogBody,
+  DialogContent,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog";
 import { LoadingState, Skeleton, SkeletonText } from "@/components/ui/skeleton";
+import { closeSideChatAsk, useSideChatAsk } from "@/features/sideChats/sideChatStore";
+import { closeMoveThread, useMovingThread } from "@/features/threads/extras";
 import { cn } from "@/lib/utils";
 
 /*
@@ -25,6 +34,10 @@ import { cn } from "@/lib/utils";
  * build dropped, and an offline one gets nothing. `staleChunks.ts` reloads the
  * page once for the first case; whatever is left lands here, on the one
  * screen that failed, with Retry, instead of unmounting the app.
+ *
+ * Rarely opened screens without a large library load the same way, to keep
+ * the startup bundle in its budget: Settings (every page, Hosts & devices
+ * included) and the Move to project and side question dialogs.
  */
 
 /** A screen's code could not be fetched. */
@@ -75,6 +88,12 @@ const usage = lazyPane(() =>
 );
 const terminal = lazyPane(() =>
   import("@/features/terminal/TerminalPanel").then((module) => module?.TerminalPanel),
+);
+const settings = lazyPane<{ section?: string | undefined }>(() =>
+  import("@/components/pages/SettingsPage").then((module) => module?.SettingsPage),
+);
+const threadExtras = lazyPane(() =>
+  import("@/features/threads/ThreadExtrasDialogs").then((module) => module?.ThreadExtrasDialogs),
 );
 
 /** Reloads the page; replaced in tests. */
@@ -193,6 +212,19 @@ function EditorArriving() {
   );
 }
 
+/** A settings page arriving: its title and a few rows. */
+function FormArriving() {
+  const { t } = useTranslation("common");
+  return (
+    <LoadingState label={t("loading")} className="q-form" bodyClassName="flex flex-col gap-4">
+      <Skeleton width={160} height={16} />
+      {["a", "b", "c"].map((key) => (
+        <Skeleton key={key} shape="block" width="100%" height={52} />
+      ))}
+    </LoadingState>
+  );
+}
+
 /** The terminal arriving: a few lines of output. */
 function TerminalArriving() {
   const { t } = useTranslation("common");
@@ -292,5 +324,94 @@ export function TerminalPanel(props: ComponentProps<typeof terminal.current>) {
         </Suspense>
       )}
     </PaneLoadBoundary>
+  );
+}
+
+/** Settings, any section; its code loads when Settings first opens. */
+export function SettingsPage(props: { section?: string | undefined }) {
+  const { t } = useTranslation("settings");
+  const frame = (body: ReactNode) => (
+    <main className="q-main" aria-label={t("page.label")}>
+      {body}
+    </main>
+  );
+  return (
+    <PaneLoadBoundary
+      retry={settings.retry}
+      failed={(retry, retrying) => frame(<LoadFailed retry={retry} retrying={retrying} />)}
+    >
+      {(attempt) => (
+        <Suspense
+          key={attempt}
+          fallback={frame(
+            <div className="q-page">
+              <FormArriving />
+            </div>,
+          )}
+        >
+          <settings.current {...props} />
+        </Suspense>
+      )}
+    </PaneLoadBoundary>
+  );
+}
+
+/**
+ * Move to project and Ask a side question (ADR-112). Nothing mounts until
+ * one is asked for; while the code arrives, or when it did not, the dialog
+ * already shows its title, so the person sees their click land.
+ */
+export function ThreadExtrasDialogs() {
+  const moving = useMovingThread();
+  const asking = useSideChatAsk();
+  if (!moving && !asking) return null;
+  const frame = (body: ReactNode) => (
+    <ExtrasDialogFrame moving={moving !== null}>{body}</ExtrasDialogFrame>
+  );
+  return (
+    <PaneLoadBoundary
+      retry={threadExtras.retry}
+      failed={(retry, retrying) => frame(<LoadFailed retry={retry} retrying={retrying} />)}
+    >
+      {(attempt) => (
+        <Suspense key={attempt} fallback={frame(<DialogArriving />)}>
+          <threadExtras.current />
+        </Suspense>
+      )}
+    </PaneLoadBoundary>
+  );
+}
+
+function ExtrasDialogFrame({ moving, children }: { moving: boolean; children: ReactNode }) {
+  const { t } = useTranslation(["sidebar", "thread"]);
+  return (
+    <Dialog
+      open
+      onOpenChange={(next) => {
+        if (next) return;
+        closeMoveThread();
+        closeSideChatAsk();
+      }}
+    >
+      <DialogContent size="sm">
+        <DialogHeader>
+          <DialogTitle>
+            {moving ? t("sidebar:extras.moveTitle") : t("thread:sideChat.askTitle")}
+          </DialogTitle>
+        </DialogHeader>
+        <DialogBody className="gap-3">{children}</DialogBody>
+      </DialogContent>
+    </Dialog>
+  );
+}
+
+/** A dialog's form arriving: a field and a line of help. */
+function DialogArriving() {
+  const { t } = useTranslation("common");
+  return (
+    <LoadingState label={t("loading")} bodyClassName="flex flex-col gap-3">
+      <Skeleton shape="block" width="100%" height={36} />
+      <Skeleton width="60%" height={10} />
+    </LoadingState>
   );
 }

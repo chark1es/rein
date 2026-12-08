@@ -4700,7 +4700,9 @@ first for pushes (it publishes to the main project when git would push to the fo
 
 ## ADR-083: The phone opens on home; Add a computer follows T3 Code, rein-connect first
 
-**Status:** Accepted; amended by ADR-097 (a computer of the account needs no code). Supersedes the phone's first-run **Connect this phone** overlay
+**Status:** Accepted; amended by ADR-097 (a computer of the account needs no code); partly superseded
+by ADR-115 (every enabled computer on the account is connected at once, and the phone picks one by
+itself, so nothing here about one computer in use or nothing being picked holds). Supersedes the phone's first-run **Connect this phone** overlay
 (`renderConnect` in `apps/ui/src/lib/platform/mobile.ts`) and the parts of ADR-069 that reached
 the relay field through it.
 
@@ -4732,8 +4734,8 @@ the first screen can simply be home.
   and the system back gesture leaves it. Its order is T3's, with the managed relay first:
   1. **rein-connect.** Signed out: a sign-in that reuses `signIn` and `signInWithDeviceCode`, with
      a **Server** row that still changes the relay, so `demo.example.com` starts the demo from a
-     fresh install. Signed in: the account's computers with their status. **Nothing is picked for
-     the person, not even the only computer** (the owner's decision; T3 does the same): a tap
+     fresh install. Signed in: the account's computers with their status. *(Superseded by ADR-115:
+     every enabled computer is connected by itself and one comes to the front without a tap.)* A tap
      calls `pickMachine` (what `activateMachine` wraps), and a claimed QR or typed code goes on
      to the existing code check (`/pairing`, ADR-030). The computer in use reads **In use** in
      green only while the client is connected.
@@ -7547,7 +7549,8 @@ the subscribe had just replayed every change since the list was read (ADR-094).
   phone looking at an idle thread would keep its cursor far behind and turn every resume into a
   long replay or a `snapshot_required` reload.
 - The client's set is the keys of `state.logs`: the open thread, recently opened ones and
-  read-ahead ones. It therefore follows the bounded-logs rule above: a log dropped by the
+  read-ahead ones. With every computer connected at once (ADR-115) each computer's connection
+  follows the logs held for that computer, by its own ids. It therefore follows the bounded-logs rule above: a log dropped by the
   16-log cap or the read-ahead trim leaves the set, and a pinned one (`logPinned`) stays. It is synced on every store change, so `loadThread` (which adds the log before
   its first `get_thread`) names the thread first, and the daemon handles a connection's requests
   in order. A thread this device starts is shown from an optimistic log that moves to the real id
@@ -7660,6 +7663,184 @@ Rejected: interrupting each harness over its protocol before stopping it (the pu
 the turn and promote the queue while the daemon shuts down; SIGTERM already lets each CLI save its
 conversation); sending the original prompt again (it repeats work the turn already did); a lifecycle
 event for the opt-out (an older daemon could not read the log back).
+
+## ADR-115: Every computer on the account at once
+
+**Status:** Accepted. Supersedes the parts of ADR-083 that keep one computer in use and pick none
+for the person.
+
+**The problem.** The app talked to one computer at a time. `features/remote/active.ts` kept a
+single `ActiveRemote`, and picking another computer rebuilt the client (`restartConnection`): the
+thread on screen was dropped, and the handshake, the thread list and the thread's log were read
+again. The desktop dropped its own daemon to show a remote one. With two or more computers the
+person switched back and forth, could not see that a thread on the other one needed them, and lost
+live state on each switch. On the phone nothing was picked, "not even the only computer"; ADR-083
+said T3 Code does the same, which stopped being true on 2026-12-06 (T3 now saves every
+environment on the account, connects to each by itself and shows their threads in one sidebar).
+
+**One connection per computer.** The app store keeps one `ReinClient` per computer
+(`lib/store/appStore.ts`, "Every computer at once"). One is **in front**: its threads, logs, hosts
+and connection fill the store's usual fields, so every screen that shows one thread reads them as
+before. Every other connected computer keeps its own client and its own copy of those fields
+(`AppState.elsewhere`, a `MachineSlice`), which its own events keep current; each client is wired
+once and its handlers look up, when they run, whether its computer is in front. A computer is
+keyed `local` (this device's own way in: the desktop's daemon, a direct pairing, a daemon URL) or
+`machine:<id>` (a computer on the account). Each remote transport is built for one machine and
+reads that machine's descriptor on every dial (`remoteDescriptor`), so the relay mint and the
+addresses of one computer can never reach another's socket.
+
+**Bringing one to the front is a swap** (`focusMachine`). The computer leaving keeps its client,
+moves its fields into `elsewhere` and goes to the background; the one coming in moves its copy to
+the top. No handshake is redone and nothing is read again: its list is already there, and a log
+kept for it opens as it was. Only a log that was still loading is marked to catch up. Opening a
+thread of another computer is this swap and then the usual open, which reads that thread's log on
+its own connection if it has none yet. The saved-thread bookkeeping (ADR-094) starts again for the
+computer coming in from what its connection already said, so its saves land under its own identity.
+The thread ids, selection, queued edit, preview and unpin question of the computer leaving are
+cleared, since ids are unique per daemon, not across them.
+
+**Which computers.** `features/remote/machineSync.ts` keeps the set to these rules, whenever the
+account, a switch, a removal or the desktop's own daemon changes:
+
+- The desktop keeps its own daemon and every enabled computer on the account; the phone and the
+  web app every enabled computer on the account, and a direct pairing when there is one.
+- A computer whose main host is switched off for the account (ADR-057) is left out, and so is one
+  **removed on this device** (`features/remote/removedMachines.ts`): it stays on the account and on
+  every other device, and Settings → Hosts offers **Add back**. Removing the computer in front
+  (the old **Disconnect**) removes it here and brings another one to the front. Sign-out forgets
+  the list.
+- Only computers this device may open a session to: rein-connect links them, and the account
+  vouches for the key (ADR-097) or this device compared its code (`verified.ts`). The others stay
+  in Settings → Hosts with the way in, as before. A computer the person picked stays until the
+  account says it went; it is never dropped because an allowlist has not been read yet.
+- The desktop's own daemon is on the account too; it is connected directly, never a second time
+  through the relay. Its machine id comes from its hello and is remembered on this device, and on
+  a first start the account's computers wait up to 4 s for it.
+- With nothing in front (a phone that never picked one), the computer used last comes to the
+  front, else one that answers, else the first. Nobody has to pick the only computer any more.
+
+**One inbox.** The sidebar and the phone's inbox list every connected computer's threads in one
+list (`mergedRows`). The computer in front's rows keep their own ids; another computer's rows are
+named `thread@@machine` (and its hosts `host@@machine`), so two computers can never share a row, a
+selection or a pending action. With more than one computer connected, line two of each row leads
+with the computer's face and name; the host follows only when it is another one (a WSL
+distribution). Every row action (open, settle, pin, snooze, wake, visit, the menu's lifecycle
+items) goes to the row's computer by its own id, on its own connection, while the computer in
+front stays (`runThreadAction`, `summaryOf`). Settle-and-next and the keyboard flow walk the
+merged list. Arranging by drag writes order keys on one daemon, so it is off while another
+computer's rows are in the list; the row menus still place threads there. The notifier, the tab
+title and the phone's badge read every computer's threads under ids that stay the same whichever
+computer is in front (`everyThreadScoped`, `onAnyMachineEvent`), so a thread that needs the person
+on another computer is announced and its notification opens it there. Scroll places (ADR-114) are
+kept per computer and host.
+
+**Anything tied to a thread goes to, and is written on, that thread's own computer.** The computer
+in front can change at any moment (a send-and-next does it at once), so nothing that names a
+thread may reach a daemon through `getClient()` or write the store's top-level fields on its own.
+`threadTarget(id)` resolves a merged-list id to its computer, the daemon's own id and that
+computer's client; `patchMachine(key, …)` writes a computer's fields wherever they are now (at the
+top while it is in front, in `elsewhere` otherwise). The outbox (ADR-093) records each reply's
+computer, sends through that computer's client, waits on that computer's connection, checks that
+client's hello, and marks the row on that computer's log; a held reply's stored copy names its
+computer too (a copy from before reads as the computer in front at the start, and the hello check
+keeps it from any other daemon), and a reply restored for a computer that connects later shows on
+its log once it is kept. In-flight marks (`pendingActions`), approval cards, queue rows, rewind
+plans, forks and thread starts follow the same rule, as do the thread extras of ADR-112: Regenerate
+title, Move to project (the picker lists that computer's own projects), Turn into project and side
+chats, whose `side_chat_of` is scoped in the merged list like `parent_thread_id`. A side chat a
+notification names opens on its own computer. The MCP hub's approvals (and the needs-you count they
+make) are the computer in front's: they go the moment another comes to the front, so an answer
+never reaches the wrong daemon. The phone's Live Update reconcile reads every connected computer's
+list. Keyboard thread commands act on a selected row of any computer, and a guest link is shared
+after its thread's computer comes to the front.
+
+**Feature frames are the front's.** Every connection is a full `ReinClient` with the same frame
+handling, so usage ticks, limit observations, proxy, harness, harness-setup, model-list,
+schedule, import, clone and account-limit frames would reach the global feature stores from
+every computer: another computer's model list replacing the one a new thread starts with, its
+scheduled tasks in this one's list, a cleared resume schedule re-reading the front's whole thread
+list on every frame. Each `emit*Frame` (`lib/client/frames.ts`) takes the receiving client as a
+required argument, and frames from any client but the one in front are dropped before a listener
+sees them; a new kind of frame gets the rule by being declared there. The stores read again when
+a computer comes to the front, already online (`onClientChange` and `replayReady`): model lists,
+proxy profiles, harness versions, Settings → Scheduled tasks, the Welcome page (it follows the
+front's host), Usage (it forgets the last computer's report, limits and live ticks). One loss
+is accepted for now: a background computer's resume schedule is not applied live to its rows.
+
+**Status per computer.** The sidebar's hosts menu and Settings → Hosts show each computer's own
+state from its own connection: path, round trip, online, and **asleep** for one that is often
+offline (below). The footer reads offline only when no computer answers. With two or more
+computers listed, the menu drops its one connection line under the rows: each row already says its
+own path, and the line read as the last row's detail. Picking a computer in the
+menu brings it to the front.
+
+**Often offline (T3's rule, `apps/server/src/cloud/alwaysOn.ts`).** The daemon marks every
+five-minute slot it runs in (`crates/rein-daemon/src/uptime.rs`, `uptime.json` in its data
+directory, three days kept) and says in its hello whether it is usually on: `always_on` is true
+after two of the last three days with 22 of 24 hours answered, false after two days that missed
+it, and omitted until two whole days are measured. The client remembers the answer per computer.
+A computer that is often offline and not answering while another computer is up reads as
+**asleep**, quietly, never as a problem; the sidebar's offline notice is not shown for it. At
+start, if the computer in front is one of those and another computer answers first, the one that
+answers comes to the front, unless the person is reading one of the sleeping computer's threads.
+Nothing waits on it either way: every computer connects in the background.
+
+**New threads.** A new thread starts on the computer the last one started on while it is online,
+else on this device's own daemon, else on one that is online (`defaultNewThreadMachine`). From an open thread it starts beside it, on that
+thread's computer, so nothing on screen goes away. The new-thread chooser has a **Computer** picker
+while more than one is connected; choosing one brings it to the front and lists its projects.
+
+**Idle cost.** N connections must not cost N times the idle traffic. A client in the background
+probes a quiet link every 60 s instead of every 10 s and never refreshes its shown latency
+(`ReinClient.setBackground`); brought to the front after a quiet longer than the front allows, it
+asks once, plainly, rather than calling the link dead. Measured over a quiet hour
+(`client.test.ts`, again after ADR-114's wire was merged in): 360 frames sent for the computer in
+front, 60 for each one in the background, so three computers in the background cost half of a
+second front; the thread watch adds none while nothing is opened or closed (`watch_threads` goes
+out only when a set changes, and a subscribe carries it). What a computer sends back is bounded the
+same way: one in the back that nobody has a thread open on follows no thread, so another thread's
+turn reaches this device as its turn start and end, its summaries and watermarks, never its
+tokens. In the daemon's budget test (`a_connection_that_follows_other_threads_gets_no_transcript_detail`)
+a turn reached such a connection as 7 events (a start, 5 summaries, an end), 1 watermark and 0
+bytes of transcript detail (the test harness's turn is short); a long stream adds at most 4
+watermarks a second. Tokens an older daemon still sends for a thread nobody here has open change
+no state and draw nothing (`appStore.machines.test.ts`). The startup bundle grows by the registry's code only. To keep
+room in the 900 KB budget, Settings and the Move to project / side question dialogs load when
+first opened (`lazyPanes.tsx`, as ADR-114's screens do): startup went from 899.7 KB to
+850.6 KB gzip, and is 851.3 KB with ADR-114's wire merged in.
+
+**Where it meets the per-thread subscriptions (ADR-114's wire).** Each computer's connection
+follows its own threads, and nothing else. Its set is the daemon's own ids of the logs held for
+that computer: the store's `logs` while it is in front, its copy's (`elsewhere[key].logs`)
+otherwise (`followedThreadIdsOf`). A merged-list id (`thread@@machine`) names nothing on a daemon
+and is never sent. Each client's `followThreads` reads that set when its subscribe goes out, so a
+reconnect of any computer, in front or not, is replayed only its own open threads' detail. The
+last set sent is kept per client (`watchedKeys`), and every store change checks every connected
+computer's set (`syncThreadWatch`) and sends `watch_threads` to the ones whose set changed. Logs
+move with their computer when another comes to the front, so a swap changes no set by itself;
+what is opened, read ahead or dropped afterwards changes only that computer's set. A computer in
+the back that nobody has a thread open on follows none: it streams summaries, turn starts and ends,
+approvals and alerts, and a watermark (at most one per 250 ms) in place of the tokens. A thread
+this device started whose log is adopted while its computer is in the back is read whole once
+that computer is in front, on its own connection (ADR-114's fresh read).
+
+The warm resume of ADR-114 is per computer too. The front keeps its marks (`listedHostKey`,
+`listedBootId`); each computer in the back keeps its own (`BackgroundMachine.listed`,
+`listedBoot`, and the host key of its last hello). A background reconnect with a replayed gap to
+the same daemon run keeps its list; a restarted daemon (a new boot id) or a skipped gap reads it
+again. A background reconnect never reads, keeps or drops the front's list, and its marks travel
+with it when it comes to the front (`adoptKeptSession`).
+
+**Seams for the next steps.** Pinning and renaming computers (`reind name`) extend `MachineInfo`
+and the order of `connectedMachines`; continuing a thread on another computer needs two connected
+computers, which this provides (`clientFor`); port forwarding and load warnings read a background
+computer's client the same way.
+
+Rejected: one app store per computer with every screen taught which store to read (every thread
+screen, feature store and test would change for no gain the swap does not give); keeping one
+client and multiplexing computers over it (each computer has its own Noise session and path);
+putting every computer's threads in `threads` under scoped ids (every lookup by a daemon's own id,
+from events, routes and requests, would need translating).
 
 ## ADR-118: Phone niceties: quote on touch, share a reply, a gesture image viewer, and the iPhone's widget and Live Activity
 

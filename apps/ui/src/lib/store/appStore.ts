@@ -1,7 +1,12 @@
 import { useSyncExternalStore } from "react";
 import { isDemoMode } from "@/features/demo/demoMode";
 import { isPlacementMove, noteManualPlacement } from "@/features/notifications/placement";
-import { readActiveRemote } from "@/features/remote/active";
+import {
+  clearActiveRemote,
+  readActiveRemote,
+  remoteDescriptor,
+  writeActiveRemote,
+} from "@/features/remote/active";
 import { leftAloneList } from "@/features/rewind/left-alone";
 import { getThreadSettings } from "@/features/threads/settings";
 import type {
@@ -34,8 +39,15 @@ import type { ReinClient } from "@/lib/client/client";
 import { neverDispatched, outcomeUnknown } from "@/lib/client/client";
 import { createClientFromEnv, readBootConfig } from "@/lib/client/config";
 import { clientSource, toProtoError } from "@/lib/client/errors";
+import { setFrameFront } from "@/lib/client/frames";
 import { pinnedDaemonKey } from "@/lib/client/secure";
-import type { ConnectionSnapshot, CursorSeed, EventEnvelope, ReadyInfo } from "@/lib/client/types";
+import type {
+  ConnectionSnapshot,
+  ConnectionStatus,
+  CursorSeed,
+  EventEnvelope,
+  ReadyInfo,
+} from "@/lib/client/types";
 import { drafts, moveLocalThreadDraft } from "@/lib/drafts";
 import { type HostSwitches, onHostSwitchNews, withConnectSwitches } from "@/lib/host-switch";
 import { i18n } from "@/lib/i18n";
@@ -80,6 +92,19 @@ import {
 } from "./cache/instance";
 import { hostKeyFor, type SavedLog, type ThreadCache } from "./cache/threadCache";
 import { type HeldStatus, readAllHeldReplies, removeHeldReply, saveHeldReply } from "./heldReplies";
+import {
+  defaultNewThreadMachine,
+  LOCAL_MACHINE,
+  type MachineInfo,
+  type MachineKey,
+  machineIdOf,
+  machineKeyFor,
+  readAlwaysOn,
+  scopedThreadId,
+  splitThreadId,
+  writeAlwaysOn,
+  writeLastNewThreadMachine,
+} from "./machines";
 import {
   createThreadLog,
   foldEvent,
@@ -334,8 +359,65 @@ export type AppState = {
    * saved threads"; `lastSyncAt` holds when they were saved.
    */
   savedData: SavedDataState | null;
+  /**
+   * The computer whose threads fill the fields above (ADR-115): `local` for
+   * this device's own way in, `machine:<id>` for one on the account, `null`
+   * when there is none (a phone with no computer).
+   */
+  focus: MachineKey | null;
+  /**
+   * Every other connected computer's copy of the fields above, kept current
+   * by its own connection. Bringing one to the front swaps it in.
+   */
+  elsewhere: Record<MachineKey, MachineSlice>;
+  /** What is shown about each connected computer, the one in front included. */
+  machines: Record<MachineKey, MachineInfo>;
   ui: UiState;
 };
+
+/**
+ * The fields that belong to one connection (ADR-115). The computer in front
+ * keeps them at the top of the state; every other one keeps its own copy in
+ * `elsewhere`.
+ */
+export const SLICE_KEYS = [
+  "connection",
+  "hosts",
+  "daemonHosts",
+  "threads",
+  "threadSeqs",
+  "queues",
+  "logs",
+  "threadErrors",
+  "loadingThreads",
+  "threadsError",
+  "lastSyncAt",
+  "serverVersion",
+  "selfUpdate",
+  "localHostId",
+  "daemonTimezone",
+  "threadLifecycle",
+  "continueAfterRestart",
+  "daemonMachineId",
+  "pendingCreates",
+  "pendingActions",
+  "dropOverlay",
+  "savedData",
+] as const satisfies ReadonlyArray<keyof AppState>;
+
+export type MachineSlice = Pick<AppState, (typeof SLICE_KEYS)[number]>;
+
+/** The connection fields of `state`, as one computer's copy. */
+export function sliceOf(state: AppState): MachineSlice {
+  const slice = {} as Record<string, unknown>;
+  for (const key of SLICE_KEYS) slice[key] = state[key];
+  return slice as MachineSlice;
+}
+
+/** A computer that has sent nothing yet. */
+export function emptySlice(): MachineSlice {
+  return sliceOf({ ...createInitialState(), loadingThreads: true });
+}
 
 /** Where the saved list on screen came from. */
 export type SavedDataState = {
@@ -401,6 +483,9 @@ function createInitialState(): AppState {
     pendingActions: {},
     dropOverlay: null,
     savedData: null,
+    focus: null,
+    elsewhere: {},
+    machines: {},
     ui: {
       route,
       query: "",
@@ -582,8 +667,13 @@ export function navigate(
 }
 
 export function openThread(threadId: ThreadId): void {
-  navigate({ kind: "thread", threadId });
-  visitThread(threadId);
+  // A row of another computer brings that computer to the front first
+  // (ADR-115): its list and connection are already here, so the thread opens
+  // with nothing dropped and nothing read again but its own log.
+  const { machine, threadId: own } = splitThreadId(threadId);
+  if (machine !== null && !focusMachine(machine)) return;
+  navigate({ kind: "thread", threadId: own });
+  visitThread(own);
 }
 
 /**
@@ -593,6 +683,14 @@ export function openThread(threadId: ThreadId): void {
  */
 export function visitThread(threadId: ThreadId): void {
   if (!threadLifecycleSupported()) return;
+  const { machine, threadId: own } = splitThreadId(threadId);
+  if (machine !== null && machine !== getState().focus) {
+    void clientFor(machine)
+      ?.request({ type: "visit_thread", thread_id: own })
+      .catch(() => undefined);
+    return;
+  }
+  threadId = own;
   // Opening a thread visits it, and so does the open thread while it still
   // reads unread (the daemon's answer has not cleared it yet): one visit in
   // flight per thread is enough.
@@ -614,6 +712,10 @@ const visitsInFlight = new Set<ThreadId>();
  * failing is left alone, and a saved copy is looked up once (ADR-101).
  */
 export function prefetchThread(threadId: ThreadId): void {
+  // Another computer's thread is read when it is opened, on its own connection.
+  const { machine, threadId: own } = splitThreadId(threadId);
+  if (machine !== null && machine !== getState().focus) return;
+  threadId = own;
   const state = getState();
   if (!state.threads[threadId]) return;
   const route = state.ui.route;
@@ -648,14 +750,21 @@ function markOpened(threadId: ThreadId): void {
 /**
  * A thread started here took its real id: it keeps the place its temporary
  * id had in the opened order, so the newest thread is not the first dropped.
+ * The order is that of the start's computer (`key`): the front's own, or the
+ * one kept with a computer in the back (ADR-115), which takes it with it
+ * when it comes to the front again.
  */
-function renameOpened(tempId: ThreadId, threadId: ThreadId): void {
-  forgetWarm(tempId);
-  const index = openedOrder.indexOf(tempId);
+function renameOpened(tempId: ThreadId, threadId: ThreadId, key: MachineKey | null = null): void {
+  const entry = key === null ? undefined : background.get(key);
+  const opened = entry ? entry.opened : openedOrder;
+  const warm = entry ? entry.warm : warmOnly;
+  const read = warm.indexOf(tempId);
+  if (read >= 0) warm.splice(read, 1);
+  const index = opened.indexOf(tempId);
   if (index < 0) return;
-  const existing = openedOrder.indexOf(threadId);
-  if (existing >= 0) openedOrder.splice(existing, 1);
-  openedOrder[openedOrder.indexOf(tempId)] = threadId;
+  const existing = opened.indexOf(threadId);
+  if (existing >= 0) opened.splice(existing, 1);
+  opened[opened.indexOf(tempId)] = threadId;
 }
 
 /**
@@ -840,6 +949,19 @@ function sameNewThreadTarget(a: NewThreadTarget | null, b: NewThreadTarget | nul
  */
 export function openNewThread(preset?: NewThreadTarget): void {
   if (!preset) {
+    // A new thread starts on the computer the last one started on while it
+    // is online, else on this device's own daemon, else on one that is
+    // online (ADR-115). From an open thread it starts
+    // beside it, on that thread's computer, so nothing on screen goes away.
+    const state = getState();
+    if (state.ui.route.kind !== "thread") {
+      const preferred = defaultNewThreadMachine(
+        connectedMachines(state),
+        state.focus,
+        (key) => sliceFor(key, state)?.connection.status === "online",
+      );
+      if (preferred !== null && preferred !== state.focus) focusMachine(preferred);
+    }
     setUi({ newThreadChooserOpen: true, paletteOpen: false });
     return;
   }
@@ -1159,6 +1281,10 @@ export function takePendingIdePath(): string | null {
 
 let client: ReinClient | null = null;
 let started = false;
+// Feature frames (usage, models, schedules, limits...) feed stores that show
+// the computer in front; one kept in the background is read when it comes
+// to the front instead (ADR-115).
+setFrameFront((source) => source === client);
 let windowHooked = false;
 const clientListeners = new Set<(client: ReinClient) => void>();
 
@@ -1177,6 +1303,7 @@ export function onClientChange(listener: (client: ReinClient) => void): () => vo
 export function getClient(): ReinClient {
   if (!client) {
     client = createClientFromEnv();
+    clientKeys.set(client, envMachineKey() ?? LOCAL_MACHINE);
     for (const listener of [...clientListeners]) listener(client);
   }
   return client;
@@ -1194,6 +1321,12 @@ export function restartConnection(): void {
   // What the old connection showed is saved before it goes, so switching
   // back opens on it.
   void saveToCache();
+  // The computer the configuration now names may be kept in the background
+  // already (ADR-115). A restart means its way in changed (a new pairing, a
+  // new key, a sign-in), so that connection goes and a fresh one replaces it.
+  const nextKey = envMachineKey();
+  if (nextKey !== null) dropBackground(nextKey);
+  frontReady = null;
   const before = cacheTargetKey;
   resetCacheSession();
   // Another identity (or none that can be trusted yet) takes over: nothing
@@ -1236,7 +1369,8 @@ function startOrPark(app: ReinClient): void {
   app.start();
 }
 
-const eventQueue: EventEnvelope[] = [];
+/** Events with the client they came on, so each lands on its own computer. */
+const eventQueue: Array<{ envelope: EventEnvelope; app: ReinClient | null }> = [];
 const appEventListeners = new Set<(event: EventEnvelope) => void>();
 let flushScheduled = false;
 
@@ -1272,68 +1406,65 @@ export function flushEvents(): void {
   const batch = eventQueue.splice(0, eventQueue.length);
   const before = getState();
   let next = before;
-  for (const envelope of batch) {
-    next = applyEvent(next, envelope);
+  for (const { envelope, app } of batch) {
+    // An event belongs to the computer whose connection sent it, whichever
+    // one is in front by the time it is applied (ADR-115).
+    if (app === null || app === client) {
+      next = applyEvent(next, envelope);
+      continue;
+    }
+    const key = clientKeys.get(app);
+    const slice = key === undefined ? undefined : next.elsewhere[key];
+    if (key === undefined || !slice || background.get(key)?.client !== app) continue;
+    const composed = { ...next, ...slice };
+    const mark = adoptedStarts.length;
+    let applied: AppState;
+    foldingFor = key;
+    try {
+      applied = applyEvent(composed, envelope);
+    } finally {
+      foldingFor = null;
+      // A start adopted on a computer in the back is read on that computer,
+      // once it is in front, never on the front's by the same id: even when
+      // the fold threw after adopting it, so the next flush can't read it
+      // from the front.
+      for (const threadId of adoptedStarts.splice(mark)) rereadInFront(key, threadId);
+    }
+    if (applied === composed) continue;
+    next = { ...next, elsewhere: { ...next.elsewhere, [key]: sliceOf(applied) } };
   }
+  if (next === before) return;
   setState(next);
   for (const threadId of adoptedStarts.splice(0)) void loadThread(threadId, 0, { fresh: true });
   if (routePath(before.ui.route) !== routePath(next.ui.route)) replaceRoute(next.ui.route);
   // The summary only counts the queue; it never carries the rows, because a
   // full queue can be larger than a paired transport's frame.
-  for (const envelope of batch) {
-    if (envelope.event.type === "thread_upserted") syncQueueWithSummary(envelope.event);
+  for (const { envelope, app } of batch) {
+    if ((app === null || app === client) && envelope.event.type === "thread_upserted") {
+      syncQueueWithSummary(envelope.event);
+    }
   }
 }
 
 /** New threads this client started whose logs a flush moved to their real id. */
 const adoptedStarts: ThreadId[] = [];
 
-/** The thread set last sent with `watch_threads`; `null` before one on this connection. */
-let watchedKey: string | null = null;
-
-/** The threads whose transcripts this client follows: the logs it holds. */
-function followedThreadIds(): string[] {
-  return Object.keys(getState().logs).sort();
-}
-
 /**
- * Tells the daemon which threads' transcripts this client follows: exactly
- * the threads whose logs it holds (ADR-114). A reconnect's subscribe already
- * carries the set (`followThreads`), so the replay of the gap is filtered
- * too; this sends only later changes. Every other thread's
- * `message_delta`, `tool_call`, `item_completed` and `plan` stay on the
- * computer; their summaries, turn starts and ends, approvals and alerts
- * still arrive. It runs on every store change, so the set is sent before the
- * `get_thread` of a log that was just added (`loadThread` adds it first), and
- * the daemon applies requests in order. An older daemon is never asked and
- * keeps sending everything.
+ * The computer in the back whose event {@link applyEvent} is folding into
+ * its own copy, or null for the front's. What the fold does beyond the state
+ * (renaming a start in the opened order, asking whether its connection
+ * follows only its threads) is that computer's, not the front's (ADR-115).
  */
-function syncThreadWatch(): void {
-  const app = client;
-  if (!app?.threadWatch) return;
-  const state = getState();
-  if (state.connection.status !== "online") return;
-  const threadIds = followedThreadIds();
-  const key = threadIds.join("\u0000");
-  if (key === watchedKey) return;
-  watchedKey = key;
-  void app.request({ type: "watch_threads", thread_ids: threadIds }).catch(() => {
-    // Not applied: the next change sends the set again. Until then the
-    // daemon follows the set it had, or every thread on a new connection.
-    if (watchedKey === key) watchedKey = null;
-  });
-}
+let foldingFor: MachineKey | null = null;
 
-store.subscribe(syncThreadWatch);
-
-function enqueueEvent(envelope: EventEnvelope): void {
-  eventQueue.push(envelope);
+function enqueueEvent(envelope: EventEnvelope, app: ReinClient | null = null): void {
+  eventQueue.push({ envelope, app });
   scheduleFlush();
 }
 
 /** Queues a live event as the client's listener does; for tests. */
 export function enqueueEventForTests(envelope: EventEnvelope): void {
-  eventQueue.push(envelope);
+  eventQueue.push({ envelope, app: null });
 }
 
 /**
@@ -1384,102 +1515,19 @@ function activeMachineId(): string | null {
 export function startConnection(): void {
   if (started) return;
   started = true;
-  // Replies a previous run held come back as rows before the first connect
-  // (ADR-093), so the outbox sends them once the computer is reachable.
-  restoreHeldReplies();
   const app = getClient();
-  // The machine this client dials. The transport reads the active machine on
-  // each attempt, so a handshake counts for it only while it is still active.
-  const target = activeMachineId();
-  // Every subscribe names the threads this device follows, so a reconnect
-  // after sleep is not replayed another thread's tokens (ADR-114).
-  app.followThreads(followedThreadIds);
-
-  app.onStatus((connection) => {
-    setState({ ...getState(), connection });
-    // The daemon refused this device (a revoked pairing or token): what was
-    // saved from it is forgotten, and no longer shown.
-    const code = connection.error?.code;
-    if (connection.status === "offline" && (code === "unauthorized" || code === "forbidden")) {
-      forgetRefusedHost(app);
-    }
+  const focus = needsComputer(readBootConfig()) ? null : (clientKeys.get(app) ?? LOCAL_MACHINE);
+  const state = getState();
+  setState({
+    ...state,
+    focus,
+    machines: focus === null ? state.machines : withMachineInfo(state.machines, focus),
   });
-
-  app.onEvent((envelope) => {
-    enqueueEvent(envelope);
-    // A planned native rewind can still be refused when the next session
-    // starts. The daemon journals that moment; say it once, live, and let a
-    // replay fold the event without repeating the news.
-    noticeRewindFallback(envelope);
-    for (const listener of appEventListeners) listener(envelope);
-  });
-
-  app.onReady((info) => {
-    // The connection follows the set its subscribe named, or every thread
-    // until it is told otherwise.
-    watchedKey = info.followedThreads ? info.followedThreads.join("\u0000") : null;
-    // The list on screen is this daemon's own, read since it last started,
-    // and the subscribe replayed every event since it was read, every summary
-    // change included: a warm resume keeps it instead of reading up to 1,000
-    // summaries again (ADR-114). A cold start, a skipped gap, another
-    // computer or a restarted daemon (whose restore re-read fields such as a
-    // branch without journaling them) reads it.
-    const keepList =
-      info.resumedFrom !== null &&
-      !info.snapshotRequired &&
-      getState().savedData === null &&
-      listedHostKey !== null &&
-      listedHostKey === liveHostKey &&
-      hostKeyFor(info.journalId ?? null, info.daemonMachineId) === liveHostKey &&
-      info.daemonBootId !== null &&
-      listedBootId === info.daemonBootId;
-    adoptLiveHost(info);
-    const state = getState();
-    setState({
-      ...state,
-      ...hostsFrom(state, info.hosts, info.daemonMachineId),
-      serverVersion: info.serverVersion,
-      selfUpdate: info.selfUpdate,
-      localHostId: info.localHostId,
-      daemonTimezone: info.daemonTimezone || null,
-      threadLifecycle: info.threadLifecycle,
-      continueAfterRestart: info.continueAfterRestart ?? null,
-      daemonMachineId: info.daemonMachineId,
-      connection: { ...state.connection, error: null },
-    });
-    if (app === client) {
-      const reached = target !== null && activeMachineId() === target ? target : null;
-      for (const listener of [...readyListeners]) {
-        listener({ machineId: reached, daemonMachineId: info.daemonMachineId });
-      }
-    }
-    // Queue rows are keyed by the daemon's revision counter, which starts over
-    // with a new daemon: a reconnect refetches them from scratch.
-    setState({ ...getState(), queues: {} });
-    // An Undo offered before the connection dropped was planned from the old
-    // list; the list is re-seeded now, so it is withdrawn rather than replayed
-    // over whatever the daemon says the threads look like.
-    resetThreadUndo();
-    syncThreadWatch();
-    void (keepList ? keepThreadList() : loadThreads()).then(() => {
-      const current = getState();
-      for (const [threadId, log] of Object.entries(current.logs)) {
-        // The daemon skipped the gap: no log on screen can follow on from its
-        // own cursor, so each is rebuilt whole (ADR-094).
-        if (info.snapshotRequired && log.loaded) void loadThread(threadId, 0, { fresh: true });
-        // A log that is not live catches up from a confirmed cursor, or whole.
-        else if (log.cached) void catchUpLog(threadId, log);
-        // A live log asks for the gap since its last event on this journal.
-        else if (info.reconnected && log.loaded) void loadThread(threadId, log.nextSeq);
-      }
-      if (current.ui.route.kind === "thread") {
-        const threadId = current.ui.route.threadId;
-        const log = current.logs[threadId];
-        if (!log && mayHaveSavedLog(threadId)) ensureThread(threadId);
-        else if (!log?.loaded) void loadThread(threadId, log?.nextSeq ?? 0);
-      }
-    });
-  });
+  // Replies a previous run held come back as rows before the first connect
+  // (ADR-093), so the outbox sends them once their computer is reachable.
+  // The computer in front is known first, so each lands on its own.
+  restoreHeldReplies();
+  wireClient(app);
 
   if (typeof window !== "undefined" && !windowHooked) {
     windowHooked = true;
@@ -1516,6 +1564,880 @@ export function startConnection(): void {
   cacheTargetKey = needsComputer(readBootConfig()) ? null : cacheTarget();
   app.seedCursor(showSavedThreads(app, cacheTargetKey));
   startOrPark(app);
+}
+
+// ---------------------------------------------------------------------------
+// Every computer at once (ADR-115)
+//
+// One client per computer. The one in front is `client`, and its threads,
+// logs and hosts are the store's usual fields; the rest are kept here with
+// their own copy of those fields in `elsewhere`. Every client is wired once;
+// its handlers look up where its computer is at the moment they run.
+// ---------------------------------------------------------------------------
+
+/** Each client's computer. */
+const clientKeys = new WeakMap<ReinClient, MachineKey>();
+const anyEventListeners = new Set<(envelope: EventEnvelope, key: MachineKey) => void>();
+
+/**
+ * Hears every connected computer's raw events with the computer they came
+ * from (ADR-115), for watchers of the whole inbox such as the notifier.
+ * `onAppEvent` stays the computer in front's alone.
+ */
+export function onAnyMachineEvent(
+  listener: (envelope: EventEnvelope, key: MachineKey) => void,
+): () => void {
+  anyEventListeners.add(listener);
+  return () => anyEventListeners.delete(listener);
+}
+const wiredClients = new WeakSet<ReinClient>();
+
+type BackgroundMachine = {
+  client: ReinClient;
+  /** Its last hello, once it answered. */
+  ready: ReadyInfo | null;
+  /** Its own list is the one held for it (read on this daemon run). */
+  listed: boolean;
+  /**
+   * The boot id of the daemon run its list was read from (ADR-114): a warm
+   * reconnect keeps the list only while the daemon is that same run.
+   */
+  listedBoot: string | null;
+  /** Threads opened, and read ahead, while it was in front. */
+  opened: ThreadId[];
+  warm: ThreadId[];
+  /**
+   * New threads whose log was adopted while it was in the back: it followed
+   * none of them by its real id yet, so each is read whole once it is in
+   * front (ADR-114).
+   */
+  reread: ThreadId[];
+};
+
+/** The computers kept connected behind the one in front. */
+const background = new Map<MachineKey, BackgroundMachine>();
+/** The hello of the client in front, kept for when it moves to the back. */
+let frontReady: ReadyInfo | null = null;
+
+// ---------------------------------------------------------------------------
+// Which threads each computer streams (ADR-114, per computer by ADR-115)
+// ---------------------------------------------------------------------------
+
+/**
+ * The thread set last sent to each connection with `watch_threads`, or named
+ * by its last subscribe. Absent before either, or after a send failed: the
+ * daemon then follows the set it had, or every thread on a new connection.
+ */
+const watchedKeys = new WeakMap<ReinClient, string>();
+
+/**
+ * The threads whose transcripts `app`'s computer follows: exactly the logs
+ * held for that computer (the store's own while it is in front, its copy in
+ * `elsewhere` otherwise), by the daemon's own ids. A merged-list id scoped to
+ * another computer (`thread@@machine`) names nothing on this daemon and is
+ * never sent. A computer whose threads nobody has open follows none, and
+ * streams summaries and the kinds always sent (ADR-115's idle cost).
+ */
+function followedThreadIdsOf(app: ReinClient, state: AppState = getState()): string[] {
+  let logs: Record<ThreadId, ThreadLog> | undefined;
+  if (app === client) {
+    logs = state.logs;
+  } else {
+    const key = clientKeys.get(app);
+    if (key !== undefined && background.get(key)?.client === app) logs = state.elsewhere[key]?.logs;
+  }
+  if (!logs) return [];
+  return Object.keys(logs)
+    .filter((id) => splitThreadId(id).machine === null)
+    .sort();
+}
+
+/** Sends one connection its set when it changed and the connection is up. */
+function syncWatchOf(app: ReinClient, status: ConnectionStatus | undefined, state: AppState): void {
+  if (!app.threadWatch || status !== "online") return;
+  const threadIds = followedThreadIdsOf(app, state);
+  const key = threadIds.join("\u0000");
+  if (watchedKeys.get(app) === key) return;
+  watchedKeys.set(app, key);
+  void app.request({ type: "watch_threads", thread_ids: threadIds }).catch(() => {
+    // Not applied: the next change sends the set again.
+    if (watchedKeys.get(app) === key) watchedKeys.delete(app);
+  });
+}
+
+/**
+ * Tells each connected computer which of its threads' transcripts this
+ * device follows (ADR-114): the computer in front and every one in the back,
+ * each its own set. A reconnect's subscribe already carries the set
+ * (`followThreads`), so the replay of the gap is filtered too; this sends
+ * only later changes. Every other thread's `message_delta`, `tool_call`,
+ * `item_completed` and `plan` stay on its computer; summaries, turn starts
+ * and ends, approvals and alerts still arrive. It runs on every store change,
+ * so a set is sent before the `get_thread` of a log just added (`loadThread`
+ * adds it first), and a daemon applies requests in order. Logs move with
+ * their computer when another comes to the front, and both sets are checked
+ * again then. An older daemon is never asked and keeps sending everything.
+ */
+function syncThreadWatch(): void {
+  const state = getState();
+  if (client) syncWatchOf(client, state.connection.status, state);
+  for (const [key, entry] of background) {
+    syncWatchOf(entry.client, state.elsewhere[key]?.connection.status, state);
+  }
+}
+
+store.subscribe(syncThreadWatch);
+
+/** A new thread to read whole once its computer, now in the back, is in front. */
+function rereadInFront(key: MachineKey, threadId: ThreadId): void {
+  const entry = background.get(key);
+  if (entry?.client.threadWatch && !entry.reread.includes(threadId)) entry.reread.push(threadId);
+}
+
+/** The computer the configuration names: the machine in use, or this device's own way in. */
+function envMachineKey(): MachineKey | null {
+  const machine = activeMachineId();
+  if (machine) return machineKeyFor(machine);
+  return needsComputer(readBootConfig()) ? null : LOCAL_MACHINE;
+}
+
+function withMachineInfo(
+  machines: Record<MachineKey, MachineInfo>,
+  key: MachineKey,
+  patch: Partial<MachineInfo> = {},
+): Record<MachineKey, MachineInfo> {
+  const known = machines[key];
+  const machineId = machineIdOf(key);
+  const next: MachineInfo = {
+    key,
+    name: patch.name || known?.name || "",
+    kind: machineId === null ? "local" : "account",
+    machineId,
+    alwaysOn:
+      patch.alwaysOn !== undefined
+        ? patch.alwaysOn
+        : (known?.alwaysOn ?? readAlwaysOn()[key] ?? null),
+  };
+  if (
+    known &&
+    known.name === next.name &&
+    known.alwaysOn === next.alwaysOn &&
+    known.kind === next.kind
+  ) {
+    return machines;
+  }
+  return { ...machines, [key]: next };
+}
+
+function wireClient(app: ReinClient): void {
+  if (wiredClients.has(app)) return;
+  wiredClients.add(app);
+
+  // Every subscribe on this connection names the threads its own computer
+  // follows, read at that moment, so a reconnect after sleep is not replayed
+  // another thread's tokens (ADR-114), wherever the computer is by then.
+  app.followThreads(() => followedThreadIdsOf(app));
+
+  app.onStatus((connection) => {
+    if (app !== client) {
+      patchBackground(app, () => ({ connection }));
+      const key = clientKeys.get(app);
+      if (connection.status === "online" && key !== undefined) leaveSleepingFront(key);
+      return;
+    }
+    if (connection.status === "online") frontSettled = true;
+    setState({ ...getState(), connection });
+    // The daemon refused this device (a revoked pairing or token): what was
+    // saved from it is forgotten, and no longer shown.
+    const code = connection.error?.code;
+    if (connection.status === "offline" && (code === "unauthorized" || code === "forbidden")) {
+      forgetRefusedHost(app);
+    }
+  });
+
+  app.onEvent((envelope) => {
+    enqueueEvent(envelope, app);
+    const key = clientKeys.get(app);
+    if (key !== undefined) for (const listener of [...anyEventListeners]) listener(envelope, key);
+    if (app !== client) return;
+    // A planned native rewind can still be refused when the next session
+    // starts. The daemon journals that moment; say it once, live, and let a
+    // replay fold the event without repeating the news.
+    noticeRewindFallback(envelope);
+    for (const listener of appEventListeners) listener(envelope);
+  });
+
+  app.onReady((info) => {
+    // A replay for the features bound to the front (`focusMachine`): this
+    // connection already answered, and its list is already here.
+    if (replayingReady) return;
+    // The connection follows the set its subscribe named, or every thread
+    // until it is told otherwise.
+    if (info.followedThreads) watchedKeys.set(app, info.followedThreads.join("\u0000"));
+    else watchedKeys.delete(app);
+    noteMachineHello(app, info);
+    if (app !== client) {
+      backgroundReady(app, info);
+      return;
+    }
+    // The list on screen is this daemon's own, read since it last started,
+    // and the subscribe replayed every event since it was read, every summary
+    // change included: a warm resume keeps it instead of reading up to 1,000
+    // summaries again (ADR-114). A cold start, a skipped gap, another
+    // computer or a restarted daemon (whose restore re-read fields such as a
+    // branch without journaling them) reads it. These marks are the front's
+    // own; a computer in the back keeps its own (`backgroundReady`).
+    const keepList =
+      info.resumedFrom !== null &&
+      !info.snapshotRequired &&
+      getState().savedData === null &&
+      listedHostKey !== null &&
+      listedHostKey === liveHostKey &&
+      hostKeyFor(info.journalId ?? null, info.daemonMachineId) === liveHostKey &&
+      info.daemonBootId !== null &&
+      listedBootId === info.daemonBootId;
+    frontReady = info;
+    adoptLiveHost(info);
+    const state = getState();
+    setState({
+      ...state,
+      ...readyFields(state, info),
+      connection: { ...state.connection, error: null },
+    });
+    const reached = machineIdOf(clientKeys.get(app) ?? null);
+    for (const listener of [...readyListeners]) {
+      listener({ machineId: reached, daemonMachineId: info.daemonMachineId });
+    }
+    // Queue rows are keyed by the daemon's revision counter, which starts over
+    // with a new daemon: a reconnect refetches them from scratch.
+    setState({ ...getState(), queues: {} });
+    // An Undo offered before the connection dropped was planned from the old
+    // list; the list is re-seeded now, so it is withdrawn rather than replayed
+    // over whatever the daemon says the threads look like.
+    resetThreadUndo();
+    syncThreadWatch();
+    void (keepList ? keepThreadList() : loadThreads()).then(() => {
+      // Another computer came to the front meanwhile: this one's logs are
+      // caught up when it is back.
+      if (app !== client) return;
+      const current = getState();
+      for (const [threadId, log] of Object.entries(current.logs)) {
+        // The daemon skipped the gap: no log on screen can follow on from its
+        // own cursor, so each is rebuilt whole (ADR-094).
+        if (info.snapshotRequired && log.loaded) void loadThread(threadId, 0, { fresh: true });
+        // A log that is not live catches up from a confirmed cursor, or whole.
+        else if (log.cached) void catchUpLog(threadId, log);
+        // A live log asks for the gap since its last event on this journal.
+        else if (info.reconnected && log.loaded) void loadThread(threadId, log.nextSeq);
+      }
+      if (current.ui.route.kind === "thread") {
+        const threadId = current.ui.route.threadId;
+        const log = current.logs[threadId];
+        if (!log && mayHaveSavedLog(threadId)) ensureThread(threadId);
+        else if (!log?.loaded) void loadThread(threadId, log?.nextSeq ?? 0);
+      }
+    });
+  });
+}
+
+/** What a hello says about the daemon, as connection fields. */
+function readyFields(
+  state: Pick<AppState, "hostSwitches">,
+  info: ReadyInfo,
+): Partial<MachineSlice> {
+  return {
+    ...hostsFrom(state, info.hosts, info.daemonMachineId),
+    serverVersion: info.serverVersion,
+    selfUpdate: info.selfUpdate,
+    localHostId: info.localHostId,
+    daemonTimezone: info.daemonTimezone || null,
+    threadLifecycle: info.threadLifecycle,
+    continueAfterRestart: info.continueAfterRestart ?? null,
+    daemonMachineId: info.daemonMachineId,
+  };
+}
+
+/**
+ * Remembers what a hello says about its computer: whether it is usually on
+ * (kept on this device for when it cannot be reached) and, for this device's
+ * own daemon, its name.
+ */
+function noteMachineHello(app: ReinClient, info: ReadyInfo): void {
+  const key = clientKeys.get(app);
+  if (key === undefined) return;
+  const alwaysOn = info.alwaysOn ?? null;
+  if (alwaysOn !== null) writeAlwaysOn(key, alwaysOn);
+  const state = getState();
+  const local = key === LOCAL_MACHINE;
+  const ownHost = local
+    ? info.hosts.find((host) => host.host_id === info.localHostId)?.name
+    : undefined;
+  const machines = withMachineInfo(state.machines, key, {
+    ...(alwaysOn !== null ? { alwaysOn } : {}),
+    ...(ownHost ? { name: ownHost } : {}),
+  });
+  if (machines !== state.machines) setState({ ...state, machines });
+}
+
+/**
+ * Whether the start is over: the computer in front answered once, or the
+ * person moved to another one. Until then a computer that is often offline
+ * does not hold the app (T3's rule, ADR-115).
+ */
+let frontSettled = false;
+
+/**
+ * At start, the computer in front may be one that is often offline (a laptop
+ * that sleeps) and is not answering. The first other computer that does comes
+ * to the front instead, so the app opens on threads that are live, unless the
+ * person is reading one of the sleeping computer's threads.
+ */
+function leaveSleepingFront(answered: MachineKey): void {
+  if (frontSettled) return;
+  const state = getState();
+  const front = state.focus;
+  if (front === null || front === answered) return;
+  if (state.connection.status === "online") {
+    frontSettled = true;
+    return;
+  }
+  if (state.machines[front]?.alwaysOn !== false) return;
+  if (state.ui.route.kind === "thread" || state.ui.newThreadOpen) return;
+  frontSettled = true;
+  focusMachine(answered);
+}
+
+/** Changes one background computer's copy of the connection fields. */
+function patchBackground(
+  app: ReinClient,
+  patch: (slice: MachineSlice) => Partial<MachineSlice> | null,
+): void {
+  const key = clientKeys.get(app);
+  if (key === undefined || background.get(key)?.client !== app) return;
+  const state = getState();
+  const slice = state.elsewhere[key];
+  if (!slice) return;
+  const changes = patch(slice);
+  if (!changes) return;
+  setState({ ...state, elsewhere: { ...state.elsewhere, [key]: { ...slice, ...changes } } });
+}
+
+/** A computer in the background answered: its hosts, then its own list. */
+function backgroundReady(app: ReinClient, info: ReadyInfo): void {
+  const key = clientKeys.get(app);
+  const entry = key === undefined ? undefined : background.get(key);
+  if (key === undefined || !entry || entry.client !== app) return;
+  const state = getState();
+  // A warm resume keeps the list held for this computer, as the front does
+  // (ADR-114), by this computer's own marks: the list was read from this
+  // same daemon run, and the subscribe replayed every summary change since.
+  // The front's list and marks are not this computer's, and are left alone.
+  const previous = entry.ready;
+  const hostKey = hostKeyFor(info.journalId ?? null, info.daemonMachineId);
+  const keepList =
+    info.resumedFrom !== null &&
+    !info.snapshotRequired &&
+    entry.listed &&
+    state.elsewhere[key]?.savedData === null &&
+    previous !== null &&
+    hostKey !== null &&
+    hostKeyFor(previous.journalId ?? null, previous.daemonMachineId) === hostKey &&
+    info.daemonBootId !== null &&
+    entry.listedBoot === info.daemonBootId;
+  entry.ready = info;
+  if (!keepList) {
+    entry.listed = false;
+    entry.listedBoot = null;
+  }
+  patchBackground(app, (slice) => ({
+    ...readyFields(state, info),
+    connection: { ...slice.connection, error: null },
+    queues: {},
+    // A log kept from when it was in front may stop short of what the
+    // daemon skipped or replayed: it catches up when it is in front again.
+    logs: Object.fromEntries(
+      Object.entries(slice.logs).map(([threadId, log]) => [
+        threadId,
+        info.snapshotRequired || info.reconnected ? { ...log, cached: log.loaded } : log,
+      ]),
+    ),
+    ...(keepList ? { loadingThreads: false, threadsError: null, lastSyncAt: Date.now() } : {}),
+  }));
+  syncThreadWatch();
+  if (!keepList) void listBackground(key, app);
+}
+
+/** Reads a background computer's thread list into its copy. */
+async function listBackground(key: MachineKey, app: ReinClient): Promise<void> {
+  const forBoot = background.get(key)?.ready?.daemonBootId ?? null;
+  try {
+    const response = await app.request({
+      type: "list_threads",
+      filter: {
+        tabs: [],
+        host: null,
+        harness: null,
+        search: null,
+        include_snoozed: true,
+        include_children: false,
+        // As the front's own list: side chats are listed under their thread.
+        include_side_chats: true,
+      },
+    });
+    if (response.type !== "threads") return;
+    const entry = background.get(key);
+    if (!entry || entry.client !== app) return;
+    const threads: Record<ThreadId, ThreadSummary> = {};
+    for (const thread of response.threads) threads[thread.thread_id] = thread;
+    patchBackground(app, () => ({
+      threads,
+      loadingThreads: false,
+      threadsError: null,
+      lastSyncAt: Date.now(),
+      savedData: null,
+    }));
+    entry.listed = true;
+    // Read from the daemon run now live; otherwise the next resume reads it again.
+    entry.listedBoot = forBoot !== null && forBoot === entry.ready?.daemonBootId ? forBoot : null;
+    void saveBackgroundList(key, entry);
+  } catch (error) {
+    patchBackground(app, () => ({ loadingThreads: false, threadsError: toProtoError(error) }));
+  }
+}
+
+/**
+ * Saves a background computer's list, so the next start shows it at once
+ * (ADR-094). Its logs are saved by the usual path while it is in front.
+ */
+async function saveBackgroundList(key: MachineKey, entry: BackgroundMachine): Promise<void> {
+  const cache = savedThreads();
+  const info = entry.ready;
+  const slice = getState().elsewhere[key];
+  if (!cache || !info || !slice) return;
+  const hostKey = hostKeyFor(info.journalId ?? null, info.daemonMachineId);
+  if (hostKey === null) return;
+  const epoch = savedThreadsEpoch();
+  const cursor = entry.client.cursor();
+  try {
+    await cache.saveHost(
+      cacheTargetFor(key),
+      {
+        hostKey,
+        journalId: cursor.journalId,
+        machineId: info.daemonMachineId ?? machineIdOf(key),
+        cursor: cursor.seq,
+        threads: Object.values(slice.threads),
+        threadSeqs: slice.threadSeqs,
+        hosts: slice.daemonHosts,
+        localHostId: slice.localHostId,
+      },
+      () => epoch === savedThreadsEpoch(),
+    );
+  } catch {
+    // A full or refused store keeps what it had.
+  }
+}
+
+/** A background computer's saved list, shown while it connects; its cursor seeds the subscribe. */
+async function showSavedBackground(key: MachineKey, app: ReinClient): Promise<CursorSeed | null> {
+  const cache = savedThreads();
+  const target = cacheTargetFor(key);
+  if (!cache || target === null) return null;
+  let saved: Awaited<ReturnType<ThreadCache["loadTarget"]>>;
+  try {
+    saved = await cache.loadTarget(target);
+  } catch {
+    return null;
+  }
+  if (!saved || background.get(key)?.client !== app) return null;
+  const found = saved;
+  const state = getState();
+  patchBackground(app, (slice) => {
+    // Its own list already arrived.
+    if (slice.lastSyncAt !== null && slice.savedData === null) return null;
+    const threads: Record<ThreadId, ThreadSummary> = {};
+    for (const summary of found.threads) threads[summary.thread_id] = summary;
+    return {
+      ...hostsFrom(state, found.hosts, found.machineId),
+      threads,
+      threadSeqs: found.threadSeqs,
+      localHostId: slice.localHostId ?? found.localHostId,
+      loadingThreads: false,
+      threadsError: null,
+      lastSyncAt: found.savedAt,
+      savedData: { savedAt: found.savedAt, hostKey: found.hostKey },
+    };
+  });
+  return found.journalId ? { journalId: found.journalId, seq: found.cursor } : null;
+}
+
+/** Where a computer's threads are saved on this device (ADR-094). */
+function cacheTargetFor(key: MachineKey): string | null {
+  if (isDemoMode()) return null;
+  const config = readBootConfig();
+  if (config.mock) return null;
+  const machine = machineIdOf(key);
+  if (machine) return `machine:${machine}`;
+  if (config.pairing) return null;
+  if (config.localSecure) {
+    const pin = pinnedDaemonKey();
+    return pin ? `paired:${pin}` : null;
+  }
+  return null;
+}
+
+/**
+ * Keeps a computer connected (ADR-115). The computer in front, or one already
+ * kept, is left as it is (its name and answer are updated); any other gets a
+ * client of its own, built by `make`, which connects in the background and
+ * shows its saved list until its own arrives.
+ */
+export function keepMachine(key: MachineKey, info: { name: string }, make: () => ReinClient): void {
+  const state = getState();
+  const machines = withMachineInfo(state.machines, key, { name: info.name });
+  if (machines !== state.machines) setState({ ...getState(), machines });
+  if (!started || state.focus === key || background.has(key)) return;
+  const app = make();
+  clientKeys.set(app, key);
+  wireClient(app);
+  app.setBackground(true);
+  background.set(key, {
+    client: app,
+    ready: null,
+    listed: false,
+    listedBoot: null,
+    opened: [],
+    warm: [],
+    reread: [],
+  });
+  const current = getState();
+  // Replies held for it since the start show on its own log (ADR-093).
+  const slice = emptySlice();
+  const seeded = { ...slice, logs: withHeldRows(key, slice.logs) };
+  setState({ ...current, elsewhere: { ...current.elsewhere, [key]: seeded } });
+  app.seedCursor(showSavedBackground(key, app));
+  app.start();
+}
+
+/** Stops a background computer's connection and forgets its copy. */
+function dropBackground(key: MachineKey): void {
+  const entry = background.get(key);
+  if (!entry) return;
+  background.delete(key);
+  try {
+    entry.client.stop();
+  } catch {
+    // A client that never started has nothing to stop.
+  }
+  const state = getState();
+  if (!(key in state.elsewhere)) return;
+  const { [key]: _gone, ...elsewhere } = state.elsewhere;
+  setState({ ...state, elsewhere });
+}
+
+/**
+ * Stops keeping a computer connected (ADR-115): it was switched off, removed
+ * on this device, or left the account. A computer in the background just
+ * goes. The one in front first hands the front to another connected computer
+ * (this device's own daemon first, then one that is online); with none left,
+ * the app goes back to what its configuration names, as a sign-out does.
+ */
+export function releaseMachine(key: MachineKey): void {
+  const state = getState();
+  if (state.focus !== key) {
+    dropBackground(key);
+    const { [key]: _gone, ...machines } = getState().machines;
+    if (key in getState().machines) setState({ ...getState(), machines });
+    return;
+  }
+  const next =
+    (background.has(LOCAL_MACHINE) ? LOCAL_MACHINE : null) ??
+    [...background.keys()].find(
+      (candidate) => getState().elsewhere[candidate]?.connection.status === "online",
+    ) ??
+    [...background.keys()][0] ??
+    null;
+  if (next !== null && focusMachine(next)) {
+    dropBackground(key);
+    const { [key]: _gone, ...machines } = getState().machines;
+    setState({ ...getState(), machines });
+    leaveThreadOf(key);
+    return;
+  }
+  // Nothing else is connected: the configuration decides, as before.
+  clearActiveRemote();
+  const { [key]: _gone, ...machines } = getState().machines;
+  setState({ ...getState(), machines });
+  restartConnection();
+}
+
+/** The thread on screen belonged to a computer that went: home instead. */
+function leaveThreadOf(_key: MachineKey): void {
+  const route = getState().ui.route;
+  if (route.kind === "thread" && !getState().threads[route.threadId]) {
+    navigate({ kind: "inbox" }, { replace: true });
+  }
+}
+
+/** Every connected computer, the one in front first. */
+export function connectedMachines(state: AppState = getState()): MachineKey[] {
+  const keys = state.focus === null ? [] : [state.focus];
+  for (const key of Object.keys(state.elsewhere)) if (!keys.includes(key)) keys.push(key);
+  return keys;
+}
+
+/** The client of a connected computer, or null when it is not connected. */
+export function clientFor(key: MachineKey | null): ReinClient | null {
+  if (key === null || key === getState().focus) return client;
+  return background.get(key)?.client ?? null;
+}
+
+/**
+ * One computer's connection fields as they stand now: the store's own when it
+ * is in front (or nothing is), its copy in `elsewhere` otherwise, and
+ * `undefined` when it is not connected.
+ */
+export function sliceFor(
+  key: MachineKey | null,
+  state: AppState = getState(),
+): MachineSlice | undefined {
+  return key === null || key === state.focus ? state : state.elsewhere[key];
+}
+
+/**
+ * Changes one computer's connection fields wherever they are now (ADR-115):
+ * the store's own while it is in front, its copy in `elsewhere` otherwise.
+ * Anything tied to a thread is written on that thread's own computer, so a
+ * computer coming to the front in between never takes it, and never loses
+ * it. Nothing happens when the computer is not connected.
+ */
+export function patchMachine(
+  key: MachineKey | null,
+  patch: (slice: MachineSlice) => Partial<MachineSlice> | null,
+): void {
+  const state = getState();
+  if (key === null || key === state.focus) {
+    const changes = patch(state);
+    if (changes) setState({ ...state, ...changes });
+    return;
+  }
+  const slice = state.elsewhere[key];
+  if (!slice) return;
+  const changes = patch(slice);
+  if (!changes) return;
+  setState({ ...state, elsewhere: { ...state.elsewhere, [key]: { ...slice, ...changes } } });
+}
+
+/**
+ * Where a merged-list id lives (ADR-115): its computer (the one in front for
+ * a plain id; `null` only while none is), the daemon's own id for it there,
+ * and that computer's client (`null` when it is no longer connected).
+ * Every request about a thread goes through this, never `getClient()`.
+ */
+export function threadTarget(
+  id: string,
+  state: AppState = getState(),
+): { key: MachineKey | null; threadId: ThreadId; client: ReinClient | null } {
+  const { machine, threadId } = splitThreadId(id);
+  if (machine === null || machine === state.focus) {
+    return { key: state.focus, threadId, client: getClient() };
+  }
+  return { key: machine, threadId, client: background.get(machine)?.client ?? null };
+}
+
+/** Writes a summary a reply carried on its own computer's list. */
+export function upsertThreadOn(key: MachineKey | null, summary: ThreadSummary): void {
+  patchMachine(key, (slice) => ({
+    threads: { ...slice.threads, [summary.thread_id]: summary },
+  }));
+}
+
+/**
+ * A log that was still loading when its computer left the front stops
+ * waiting for an answer that is dropped (its view generation is gone): it
+ * reads again from its own cursor once it is back in front.
+ */
+function settleLoadingLogs(slice: MachineSlice): MachineSlice {
+  let changed = false;
+  const logs: Record<ThreadId, ThreadLog> = {};
+  for (const [threadId, log] of Object.entries(slice.logs)) {
+    if (log.loading) {
+      const { held: _held, heldOverflow: _overflow, ...rest } = log;
+      logs[threadId] = { ...rest, loading: false, cached: rest.loaded };
+      changed = true;
+    } else {
+      logs[threadId] = log;
+    }
+  }
+  return changed ? { ...slice, logs } : slice;
+}
+
+/**
+ * Brings a connected computer to the front (ADR-115): its threads, logs and
+ * hosts become the store's fields, and the one that was in front keeps its
+ * connection and its copy in the background. No handshake is redone and
+ * nothing is read again: its list and any log kept for it are on screen at
+ * once. False when `key` is not connected.
+ *
+ * The caller decides what to show: opening one of its threads navigates
+ * after this returns.
+ */
+export function focusMachine(key: MachineKey): boolean {
+  if (getState().focus === key) return true;
+  const entry = background.get(key);
+  if (!entry) return false;
+  // Events already in hand land where they belong before anything moves.
+  flushEvents();
+  void saveToCache();
+  const state = getState();
+  const previous = client;
+  const previousKey = state.focus;
+  const elsewhere = { ...state.elsewhere };
+  const incoming = elsewhere[key] ?? emptySlice();
+  delete elsewhere[key];
+  background.delete(key);
+  if (previous && previousKey !== null) {
+    elsewhere[previousKey] = settleLoadingLogs(sliceOf(state));
+    background.set(previousKey, {
+      client: previous,
+      ready: frontReady,
+      listed: listedHostKey !== null && listedHostKey === liveHostKey,
+      listedBoot: listedBootId,
+      opened: [...openedOrder],
+      warm: [...warmOnly],
+      reread: [],
+    });
+    previous.setBackground(true);
+  }
+  // The saved-copy bookkeeping is the front's alone; it starts again for the
+  // computer coming in, from what its own connection already knows.
+  resetCacheSession();
+  viewGeneration += 1;
+  openedOrder.splice(0, openedOrder.length, ...entry.opened);
+  warmOnly.splice(0, warmOnly.length, ...entry.warm);
+  visitsInFlight.clear();
+  client = entry.client;
+  frontReady = entry.ready;
+  entry.client.setBackground(false);
+  // A thread id held for the computer that left names nothing here (ids are
+  // per daemon): the selection, a queued edit, a preview and an unpin
+  // question go with it. Opening a thread selects it again.
+  setState({
+    ...state,
+    ...incoming,
+    elsewhere,
+    focus: key,
+    noComputer: false,
+    ui: {
+      ...state.ui,
+      selectedThreadId: null,
+      unpinConfirm: null,
+      queuedEdit: null,
+      preview: null,
+      previewExpanded: false,
+    },
+  });
+  frontSettled ||= incoming.connection.status === "online";
+  adoptKeptSession(key, entry);
+  writeFrontRecord(key);
+  for (const listener of [...clientListeners]) listener(entry.client);
+  // What binds to the front's client waits for a handshake; this one
+  // already had its own, so it is told again.
+  if (entry.ready) {
+    replayingReady = true;
+    try {
+      entry.client.replayReady(entry.ready);
+    } finally {
+      replayingReady = false;
+    }
+  }
+  // New threads adopted while it was in the back are read whole now.
+  for (const threadId of entry.reread.splice(0)) {
+    if (getState().logs[threadId]) void loadThread(threadId, 0, { fresh: true });
+  }
+  return true;
+}
+
+/** True while `focusMachine` replays a kept connection's hello. */
+let replayingReady = false;
+
+/** The saved-copy bookkeeping for a computer that was kept in the background. */
+function adoptKeptSession(key: MachineKey, entry: BackgroundMachine): void {
+  cacheTargetKey = cacheTargetFor(key);
+  const saved = getState().savedData?.hostKey ?? null;
+  const info = entry.ready;
+  if (!info) {
+    viewHostKey = saved;
+    lastLiveHostKey = saved;
+    liveBootId = null;
+    listedBootId = null;
+    return;
+  }
+  const hostKey = hostKeyFor(info.journalId ?? null, info.daemonMachineId);
+  liveHostKey = hostKey;
+  // The boot marks of its own list come with it (ADR-114).
+  liveBootId = info.daemonBootId;
+  listedBootId = entry.listed ? entry.listedBoot : null;
+  lastLiveHostKey = hostKey;
+  liveTarget = cacheTargetKey;
+  noteLiveIdentity(hostKey === null ? null : { target: liveTarget, hostKey });
+  liveMachineId = info.daemonMachineId ?? machineIdOf(key);
+  liveEpoch = savedThreadsEpoch();
+  listedHostKey = entry.listed ? hostKey : null;
+  viewHostKey = entry.listed ? hostKey : saved;
+}
+
+/**
+ * Records which computer is in front, so the next start opens on it: the
+ * machine in use for one on the account, none for this device's own daemon.
+ */
+function writeFrontRecord(key: MachineKey): void {
+  const machine = machineIdOf(key);
+  if (machine === null) {
+    if (readActiveRemote() !== null) clearActiveRemote();
+    return;
+  }
+  const descriptor = remoteDescriptor(machine);
+  if (descriptor && readActiveRemote()?.machineId !== machine) writeActiveRemote(descriptor);
+}
+
+/**
+ * The summary behind a merged-list id: the computer in front's own thread
+ * for a plain id, another computer's for a scoped one (ADR-115).
+ */
+export function summaryOf(id: string, state: AppState = getState()): ThreadSummary | undefined {
+  const { machine, threadId } = splitThreadId(id);
+  if (machine === null || machine === state.focus) return state.threads[threadId];
+  return state.elsewhere[machine]?.threads[threadId];
+}
+
+/** Every connected computer's threads, by their own ids. */
+export function everyThread(state: AppState): ThreadSummary[] {
+  const all = Object.values(state.threads);
+  for (const slice of Object.values(state.elsewhere)) all.push(...Object.values(slice.threads));
+  return all;
+}
+
+/**
+ * Starts the next new thread on `key` (ADR-115): it comes to the front, and
+ * is remembered as the computer new threads start on. A thread open on
+ * another computer gives way to the list, since it is not this one's.
+ */
+export function chooseNewThreadMachine(key: MachineKey): boolean {
+  if (key !== getState().focus) {
+    const route = getState().ui.route;
+    if (!focusMachine(key)) return false;
+    if (route.kind === "thread") navigate({ kind: "inbox" }, { keepNewThread: true });
+  }
+  writeLastNewThreadMachine(key);
+  return true;
+}
+
+/** Test hook: every background computer goes, and the bookkeeping starts over. */
+export function resetMachinesForTests(): void {
+  for (const key of [...background.keys()]) dropBackground(key);
+  frontReady = null;
+  frontSettled = false;
 }
 
 // ---------------------------------------------------------------------------
@@ -1611,22 +2533,11 @@ function resetCacheSession(): void {
  * it until its `hello` names its journal. Demo and mock sessions save nothing.
  */
 export function cacheTarget(): string | null {
-  if (isDemoMode()) return null;
-  const config = readBootConfig();
-  if (config.mock) return null;
-  if (config.remote) {
-    const machine = activeMachineId();
-    return machine ? `machine:${machine}` : null;
-  }
   // A pairing link being used (`?pair=`, or one stored for the next start)
   // may name another daemon than the pin: nothing is trusted until its
-  // handshake writes the new pin.
-  if (config.pairing) return null;
-  if (config.secure) {
-    const key = pinnedDaemonKey();
-    return key ? `paired:${key}` : null;
-  }
-  return null;
+  // handshake writes the new pin (`cacheTargetFor`).
+  const key = envMachineKey();
+  return key === null ? null : cacheTargetFor(key);
 }
 
 /**
@@ -2347,12 +3258,15 @@ export function applyEvent(state: AppState, envelope: EventEnvelope): AppState {
         // A connection that follows only its threads' transcripts did not
         // name this one until now, so detail written before the next watch
         // update may be missing: it is read once more, whole (ADR-114).
-        if (optimisticLog && client?.threadWatch) adoptedStarts.push(summary.thread_id);
+        // The event's own connection decides: a newer computer in the back
+        // can sit behind an older one in front, or the other way round.
+        const source = foldingFor === null ? client : background.get(foldingFor)?.client;
+        if (optimisticLog && source?.threadWatch) adoptedStarts.push(summary.thread_id);
         pendingCreates = pendingCreates.filter((pending) => pending.tempId !== consumed.tempId);
         // Text typed while the thread was still optimistic belongs to the
         // real id now; the temp id is never written to storage.
         moveLocalThreadDraft(summary.host, consumed.tempId, summary.thread_id);
-        renameOpened(consumed.tempId, summary.thread_id);
+        renameOpened(consumed.tempId, summary.thread_id, foldingFor);
         if (ui.route.kind === "thread" && ui.route.threadId === consumed.tempId) {
           ui = {
             ...ui,
@@ -2494,7 +3408,7 @@ export type ThreadActionKind =
 
 /** The host a thread runs on, or the words for "the host" when it is gone. */
 function threadHost(threadId: ThreadId): string {
-  return getState().threads[threadId]?.host ?? i18n.t("shell:threadActions.theHost");
+  return summaryOf(threadId)?.host ?? i18n.t("shell:threadActions.theHost");
 }
 
 async function runThreadAction(
@@ -2528,13 +3442,16 @@ async function runThreadAction(
     (body.type === "set_thread_tab" && isPlacementMove(body.tab)) ||
     body.type === "settle_thread" ||
     body.type === "unsettle_thread";
-  const state = getState();
-  setState({
-    ...state,
-    pendingActions: { ...state.pendingActions, [threadId]: label },
-  });
+  // A row of another computer is acted on through that computer's own
+  // connection, by its own id (ADR-115); the computer in front stays. What
+  // is in flight is marked on that computer too, under its own id, and
+  // cleared there whichever computer is in front by then.
+  const { key, threadId: own, client: app } = threadTarget(threadId);
+  if (!app) return false;
+  const request = { ...body, thread_id: own };
+  setPendingAction(key, own, label);
   try {
-    await getClient().request(body);
+    await app.request(request);
     // Moving a thread into Done or Settled is the person's placement, not the
     // daemon finishing a turn: tell the notifier so it cannot pin a remembered
     // live completion on the Done update that follows. A pin toggle only moves
@@ -2551,12 +3468,19 @@ async function runThreadAction(
     });
     return false;
   } finally {
-    const current = getState();
-    setState({
-      ...current,
-      pendingActions: { ...current.pendingActions, [threadId]: undefined },
-    });
+    setPendingAction(key, own, undefined);
   }
+}
+
+/** Marks (or clears) what is in flight on a thread, on its own computer. */
+function setPendingAction(
+  key: MachineKey | null,
+  threadId: ThreadId,
+  label: ThreadActionKind | undefined,
+): void {
+  patchMachine(key, (slice) => ({
+    pendingActions: { ...slice.pendingActions, [threadId]: label },
+  }));
 }
 
 // The Undo notice is one toast with an Undo button, replaced as actions add up.
@@ -2653,8 +3577,10 @@ async function sendPin(
   }
   const key =
     orderKey ??
+    // The merged list orders every computer's pins by key (ADR-115), so the
+    // top is above all of them.
     topOfRunOrderKey(
-      Object.values(getState().threads)
+      everyThread(getState())
         .filter((thread) => thread.pinned)
         .map((thread) => thread.pin_order_key),
     ) ??
@@ -2752,7 +3678,7 @@ export async function unpinThread(
   threadId: ThreadId,
   placement?: ActivePlacement,
 ): Promise<boolean> {
-  const plan = planThreadUndo("unpin", undoState(getState().threads[threadId]));
+  const plan = planThreadUndo("unpin", undoState(summaryOf(threadId)));
   const claim = beginUndoClaim("pin", threadId);
   const ok = threadLifecycleSupported()
     ? await runThreadAction(threadId, "unpin", {
@@ -2786,7 +3712,7 @@ export function requestUnpin(threadId: ThreadId): void {
 
 /** Pins an unpinned thread; unpins a pinned one (asking first when set to). */
 export function togglePin(threadId: ThreadId): void {
-  const summary = getState().threads[threadId];
+  const summary = summaryOf(threadId);
   if (!summary) return;
   if (summary.pinned) requestUnpin(threadId);
   else void pinThread(threadId);
@@ -2819,7 +3745,7 @@ export async function settleThreads(threadIds: readonly ThreadId[]): Promise<Set
 
 /** Settles one thread; on success, the Undo entry that puts it back. */
 async function sendSettle(threadId: ThreadId): Promise<{ ok: boolean; undo: UndoEntry | null }> {
-  const plan = planThreadUndo("settle", undoState(getState().threads[threadId]));
+  const plan = planThreadUndo("settle", undoState(summaryOf(threadId)));
   // An older unpin or snooze Undo would re-pin or re-snooze, which un-settles.
   invalidateUndo("pin", threadId);
   invalidateUndo("snooze", threadId);
@@ -2846,7 +3772,7 @@ export async function unsettleThread(threadId: ThreadId): Promise<boolean> {
 
 /** Settles an unsettled thread; un-settles a settled one (T3's Settle shortcut). */
 export function toggleSettle(threadId: ThreadId): void {
-  const summary = getState().threads[threadId];
+  const summary = summaryOf(threadId);
   if (!summary) return;
   if (isSettled(summary)) void unsettleThread(threadId);
   else void settleThread(threadId);
@@ -3202,15 +4128,16 @@ export async function switchThreadHarness(
   model: string,
   agentId: string | null = null,
 ): Promise<SwitchHarnessResult> {
-  const state = getState();
-  setState({
-    ...state,
-    pendingActions: { ...state.pendingActions, [threadId]: "switchHarness" },
-  });
+  const { key, threadId: own, client: app } = threadTarget(threadId);
+  setPendingAction(key, own, "switchHarness");
   try {
-    const response = await getClient().request({
+    if (!app) {
+      const message = i18n.t("shell:threadActions.switchHarness", { host: threadHost(threadId) });
+      return { ok: false, message, hint: null };
+    }
+    const response = await app.request({
       type: "switch_thread_harness",
-      thread_id: threadId,
+      thread_id: own,
       harness,
       agent_id: agentId,
       model,
@@ -3228,11 +4155,7 @@ export async function switchThreadHarness(
     });
     return { ok: false, message: proto.message, hint: proto.hint ?? null };
   } finally {
-    const current = getState();
-    setState({
-      ...current,
-      pendingActions: { ...current.pendingActions, [threadId]: undefined },
-    });
+    setPendingAction(key, own, undefined);
   }
 }
 
@@ -3266,49 +4189,36 @@ export async function respondApproval(
   decision: ApprovalDecision,
   optionId?: string | null,
 ): Promise<void> {
-  const state = getState();
-  const log = state.logs[threadId];
-  if (!log) return;
-  setState({
-    ...state,
-    logs: {
-      ...state.logs,
-      [threadId]: {
-        ...log,
-        approvals: {
-          ...log.approvals,
-          [approvalId]: { status: "sending" },
+  // The answer goes to the thread's own computer and its card is marked
+  // there (ADR-115), whichever computer is in front when the answer lands.
+  const { key, threadId: own, client: app } = threadTarget(threadId);
+  const markApproval = (status: "sending" | "error") =>
+    patchMachine(key, (slice) => {
+      const log = slice.logs[own];
+      if (!log) return null;
+      return {
+        logs: {
+          ...slice.logs,
+          [own]: { ...log, approvals: { ...log.approvals, [approvalId]: { status } } },
         },
-      },
-    },
-  });
+      };
+    });
+  if (!app || !sliceFor(key)?.logs[own]) return;
+  markApproval("sending");
 
   try {
     // The daemon broadcasts `approval_resolved` once the harness accepted the
     // answer, so every client (including this one) resolves from the stream.
-    await getClient().request({
+    await app.request({
       type: "respond_approval",
-      thread_id: threadId,
+      thread_id: own,
       approval_id: approvalId,
       decision,
       option_id: optionId ?? null,
     });
   } catch (error) {
     const proto = toProtoError(error);
-    const current = getState();
-    const currentLog = current.logs[threadId];
-    if (currentLog) {
-      setState({
-        ...current,
-        logs: {
-          ...current.logs,
-          [threadId]: {
-            ...currentLog,
-            approvals: { ...currentLog.approvals, [approvalId]: { status: "error" } },
-          },
-        },
-      });
-    }
+    markApproval("error");
     pushToast({
       variant: "error",
       title: i18n.t(
@@ -3335,9 +4245,11 @@ let composerRestoreToken = 0;
  * Throws when the plan cannot be read; the dialog shows the reason.
  */
 export async function planRewind(threadId: ThreadId, beforeItemId: string): Promise<RewindPlan> {
-  const response = await getClient().request({
+  const { threadId: own, client: app } = threadTarget(threadId);
+  if (!app) throw new Error(i18n.t("shell:errors.notConnected.message"));
+  const response = await app.request({
     type: "rewind_plan",
-    thread_id: threadId,
+    thread_id: own,
     before_item_id: beforeItemId,
   });
   if (response.type !== "rewind_plan") {
@@ -3362,15 +4274,13 @@ export async function rewindThread(
   beforeItemId: string,
   restoreFiles: boolean,
 ): Promise<RewoundPrompt | null> {
-  const state = getState();
-  setState({
-    ...state,
-    pendingActions: { ...state.pendingActions, [threadId]: "rewind" },
-  });
+  const { key, threadId: own, client: app } = threadTarget(threadId);
+  setPendingAction(key, own, "rewind");
   try {
-    const response = await getClient().request({
+    if (!app) return null;
+    const response = await app.request({
       type: "rewind_thread",
-      thread_id: threadId,
+      thread_id: own,
       before_item_id: beforeItemId,
       restore_files: restoreFiles,
     });
@@ -3414,11 +4324,7 @@ export async function rewindThread(
     });
     return null;
   } finally {
-    const current = getState();
-    setState({
-      ...current,
-      pendingActions: { ...current.pendingActions, [threadId]: undefined },
-    });
+    setPendingAction(key, own, undefined);
   }
 }
 
@@ -3575,6 +4481,14 @@ export const OUTBOX_RETRY_PAUSE_MS = 1_500;
 
 /** One message the outbox owns until the daemon answers it (ADR-093). */
 type OutboxEntry = {
+  /**
+   * The computer the thread is on (ADR-115): the message is sent through its
+   * own connection and its row lives on its own log, whichever computer is in
+   * front. `null` only for a reply kept from before computers were told
+   * apart with none in front to adopt it: the computer in front.
+   */
+  machine: MachineKey | null;
+  /** The thread's id on that computer. */
   threadId: ThreadId;
   /** The optimistic row's id. */
   localId: string;
@@ -3648,8 +4562,18 @@ function mayResend(entry: OutboxEntry, deduplicates: boolean): boolean {
 
 /** Messages waiting for an answer, oldest first, across threads. */
 const outbox: OutboxEntry[] = [];
-/** Threads whose outbox is being worked through now. */
-const pumping = new Set<ThreadId>();
+/** Threads whose outbox is being worked through now (`pumpKey`). */
+const pumping = new Set<string>();
+
+/** One thread on one computer, as the outbox tells them apart. */
+function pumpKey(machine: MachineKey | null, threadId: ThreadId): string {
+  return `${machine ?? ""}\u0000${threadId}`;
+}
+
+/** Whether an entry belongs to this thread on this computer. */
+function sameThread(entry: OutboxEntry, machine: MachineKey | null, threadId: ThreadId): boolean {
+  return entry.machine === machine && entry.threadId === threadId;
+}
 /** Bumped by a reset, so a pump from before it stops. */
 let outboxGeneration = 0;
 /** Messages kept as Not sent (or May have been delivered), by row id. */
@@ -3684,6 +4608,7 @@ function persistHeld(
     at: entry.at,
     since: entry.since,
     daemonMachineId: entry.daemonMachineId,
+    ...(entry.machine !== null ? { machine: entry.machine } : {}),
     maybeSent: entry.maybeSent || inFlight !== undefined,
     maybeSentUnkeyed: entry.maybeSentUnkeyed || (inFlight !== undefined && !inFlight.deduplicates),
     status,
@@ -3703,33 +4628,43 @@ function release(entry: OutboxEntry): void {
   entry.held = false;
 }
 
-function connectionOnline(): boolean {
-  return getState().connection.status === "online";
+/** Whether a computer's own connection is up; a computer not connected is not. */
+function connectionOnline(machine: MachineKey | null): boolean {
+  return sliceFor(machine)?.connection.status === "online";
 }
 
-/** Changes one optimistic row, or removes it with `null`. */
+/** The client the outbox sends through for a computer, or null when it is gone. */
+function outboxClient(machine: MachineKey | null): ReinClient | null {
+  return machine === null || machine === getState().focus ? getClient() : clientFor(machine);
+}
+
+/**
+ * Changes one optimistic row, or removes it with `null`, on the log of the
+ * thread's own computer (ADR-115).
+ */
 function patchPending(
+  machine: MachineKey | null,
   threadId: ThreadId,
   localId: string,
   patch: Partial<PendingMessage> | null,
 ): void {
-  const current = getState();
-  const log = current.logs[threadId];
-  if (!log?.pending.some((message) => message.id === localId)) return;
-  setState({
-    ...current,
-    logs: {
-      ...current.logs,
-      [threadId]: {
-        ...log,
-        pending:
-          patch === null
-            ? log.pending.filter((message) => message.id !== localId)
-            : log.pending.map((message) =>
-                message.id === localId ? { ...message, ...patch } : message,
-              ),
+  patchMachine(machine, (slice) => {
+    const log = slice.logs[threadId];
+    if (!log?.pending.some((message) => message.id === localId)) return null;
+    return {
+      logs: {
+        ...slice.logs,
+        [threadId]: {
+          ...log,
+          pending:
+            patch === null
+              ? log.pending.filter((message) => message.id !== localId)
+              : log.pending.map((message) =>
+                  message.id === localId ? { ...message, ...patch } : message,
+                ),
+        },
       },
-    },
+    };
   });
 }
 
@@ -3748,17 +4683,22 @@ function report(entry: OutboxEntry, result: SendResult): boolean {
   return true;
 }
 
-function hostLabel(threadId: ThreadId): string | undefined {
-  return getState().threads[threadId]?.host;
+function hostLabel(machine: MachineKey | null, threadId: ThreadId): string | undefined {
+  return sliceFor(machine)?.threads[threadId]?.host;
 }
 
-function waitingIn(threadId: ThreadId): number {
-  return outbox.filter((entry) => entry.threadId === threadId).length;
+function waitingIn(machine: MachineKey | null, threadId: ThreadId): number {
+  return outbox.filter((entry) => sameThread(entry, machine, threadId)).length;
 }
 
 /** Sends one outbox message once and sorts the answer. */
 async function attemptSend(entry: OutboxEntry): Promise<SendAttempt> {
-  const app = getClient();
+  // Through the thread's own computer: its connection went between the check
+  // and the send, so nothing left and the message waits for it again.
+  const app = outboxClient(entry.machine);
+  if (!app) {
+    return { kind: "unknown", proto: toProtoError(new Error("offline")), neverSent: true };
+  }
   try {
     const response = await app.request({
       type: "send_message",
@@ -3801,7 +4741,7 @@ function keepUnsent(entry: OutboxEntry, reason: UnsentReason): void {
   persistHeld(entry, reason);
   const { report: _waiting, ...kept } = entry;
   unsent.set(entry.localId, { ...kept, reason });
-  patchPending(entry.threadId, entry.localId, {
+  patchPending(entry.machine, entry.threadId, entry.localId, {
     sending: false,
     waiting: false,
     unsent: true,
@@ -3809,9 +4749,9 @@ function keepUnsent(entry: OutboxEntry, reason: UnsentReason): void {
   });
 }
 
-/** Resolves when the connection is online, or after `ms`. */
-function untilOnline(ms: number): Promise<void> {
-  if (connectionOnline() || ms <= 0) return Promise.resolve();
+/** Resolves when the computer's connection is online, or after `ms`. */
+function untilOnline(machine: MachineKey | null, ms: number): Promise<void> {
+  if (connectionOnline(machine) || ms <= 0) return Promise.resolve();
   return new Promise((resolve) => {
     const finish = () => {
       clearTimeout(timer);
@@ -3820,7 +4760,7 @@ function untilOnline(ms: number): Promise<void> {
     };
     const timer = setTimeout(finish, ms);
     const unsubscribe = store.subscribe(() => {
-      if (connectionOnline()) finish();
+      if (connectionOnline(machine)) finish();
     });
   });
 }
@@ -3830,8 +4770,13 @@ function pause(ms: number): Promise<void> {
 }
 
 /** The refusal toast, worded for whether the composer still has the draft. */
-function refusalToast(threadId: ThreadId, proto: ProtoError, draftInComposer: boolean): void {
-  const host = hostLabel(threadId);
+function refusalToast(
+  machine: MachineKey | null,
+  threadId: ThreadId,
+  proto: ProtoError,
+  draftInComposer: boolean,
+): void {
+  const host = hostLabel(machine, threadId);
   pushToast({
     variant: "error",
     title: host
@@ -3860,20 +4805,21 @@ function refusalToast(threadId: ThreadId, proto: ProtoError, draftInComposer: bo
  * [`OUTBOX_GIVE_UP_MS`], ends a message as a Not sent row that keeps the
  * text.
  */
-async function pumpOutbox(threadId: ThreadId): Promise<void> {
-  if (pumping.has(threadId)) return;
-  pumping.add(threadId);
+async function pumpOutbox(machine: MachineKey | null, threadId: ThreadId): Promise<void> {
+  const pump = pumpKey(machine, threadId);
+  if (pumping.has(pump)) return;
+  pumping.add(pump);
   const generation = outboxGeneration;
   try {
     for (;;) {
       if (generation !== outboxGeneration) return;
-      const entry = outbox.find((candidate) => candidate.threadId === threadId);
+      const entry = outbox.find((candidate) => sameThread(candidate, machine, threadId));
       if (!entry) return;
       const left = entry.since + OUTBOX_GIVE_UP_MS - Date.now();
       if (left <= 0) {
         // The host stayed out of reach. The message is kept, never dropped.
-        const uncertain = !mayResend(entry, getClient().clientMessageIds);
-        const host = hostLabel(threadId);
+        const uncertain = !mayResend(entry, outboxClient(machine)?.clientMessageIds ?? false);
+        const host = hostLabel(machine, threadId);
         if (!report(entry, "queued")) {
           pushToast({
             variant: "error",
@@ -3886,31 +4832,33 @@ async function pumpOutbox(threadId: ThreadId): Promise<void> {
         keepUnsent(entry, uncertain ? "uncertain" : "gaveUp");
         continue;
       }
-      if (!connectionOnline()) {
+      if (!connectionOnline(machine)) {
         // Nothing can be sent now; answer the composer so it clears, and
         // show the row as waiting rather than failed.
         report(entry, "queued");
-        patchPending(threadId, entry.localId, { waiting: true });
-        await untilOnline(left);
+        patchPending(machine, threadId, entry.localId, { waiting: true });
+        await untilOnline(machine, left);
         continue;
       }
-      // The connection is online, so the flag below is this socket's hello.
-      const deduplicates = getClient().clientMessageIds;
+      // The computer's connection is online, so the flag below is its
+      // socket's hello.
+      const deduplicates = outboxClient(machine)?.clientMessageIds ?? false;
       if (!mayResend(entry, deduplicates)) {
         report(entry, "queued");
         keepUnsent(entry, "uncertain");
         continue;
       }
-      const reached = getState().daemonMachineId;
+      // The daemon that computer's own connection reached, from its hello.
+      const reached = sliceFor(machine)?.daemonMachineId ?? null;
       if (entry.daemonMachineId && reached && reached !== entry.daemonMachineId) {
-        // The app now talks to another computer, which has no such thread.
+        // That way in now reaches another daemon, which has no such thread.
         report(entry, "queued");
         keepUnsent(entry, entry.maybeSent ? "uncertain" : "gaveUp");
         continue;
       }
       // A daemon that names its own item ids leaves equal text as the only
       // way to match the transcript row to this one.
-      patchPending(threadId, entry.localId, { waiting: false, legacy: !deduplicates });
+      patchPending(machine, threadId, entry.localId, { waiting: false, legacy: !deduplicates });
       persistHeld(entry, "waiting", { deduplicates });
       const attempt = await attemptSend(entry);
       switch (attempt.kind) {
@@ -3920,7 +4868,7 @@ async function pumpOutbox(threadId: ThreadId): Promise<void> {
             // The agent has the words but the transcript row was not saved.
             // The send succeeded, so the row stays sent and nothing invites a
             // resend.
-            const host = hostLabel(threadId);
+            const host = hostLabel(machine, threadId);
             pushToast({
               variant: "info",
               title: i18n.t("composer:toasts.unrecorded.title"),
@@ -3932,6 +4880,7 @@ async function pumpOutbox(threadId: ThreadId): Promise<void> {
           // A queued message has no transcript item yet: the durable queue row
           // from `thread_upserted` replaces the optimistic one.
           patchPending(
+            machine,
             threadId,
             entry.localId,
             attempt.queuedId ? null : { sending: false, waiting: false },
@@ -3945,7 +4894,7 @@ async function pumpOutbox(threadId: ThreadId): Promise<void> {
           // turn may already hold it. The row stays sent so the transcript
           // never invites a resend automatically.
           dequeue(entry);
-          patchPending(threadId, entry.localId, { sending: false, waiting: false });
+          patchPending(machine, threadId, entry.localId, { sending: false, waiting: false });
           release(entry);
           const composer = report(entry, "unclear");
           pushToast({
@@ -3961,13 +4910,13 @@ async function pumpOutbox(threadId: ThreadId): Promise<void> {
           if (report(entry, "failed")) {
             // The composer still has the draft, so the row goes.
             dequeue(entry);
-            patchPending(threadId, entry.localId, null);
-            refusalToast(threadId, attempt.proto, true);
+            patchPending(machine, threadId, entry.localId, null);
+            refusalToast(machine, threadId, attempt.proto, true);
           } else {
             // The composer cleared when the message was queued, so the row
             // is the copy on screen: it stays, marked Not sent.
             keepUnsent(entry, "refused");
-            refusalToast(threadId, attempt.proto, false);
+            refusalToast(machine, threadId, attempt.proto, false);
           }
           break;
         }
@@ -3982,13 +4931,13 @@ async function pumpOutbox(threadId: ThreadId): Promise<void> {
           }
           report(entry, "queued");
           persistHeld(entry, "waiting");
-          if (connectionOnline()) await pause(OUTBOX_RETRY_PAUSE_MS);
+          if (connectionOnline(machine)) await pause(OUTBOX_RETRY_PAUSE_MS);
           break;
         }
       }
     }
   } finally {
-    if (generation === outboxGeneration) pumping.delete(threadId);
+    if (generation === outboxGeneration) pumping.delete(pump);
   }
 }
 
@@ -3996,12 +4945,16 @@ async function pumpOutbox(threadId: ThreadId): Promise<void> {
 function enqueueSend(entry: OutboxEntry): void {
   persistHeld(entry, "waiting");
   outbox.push(entry);
-  void pumpOutbox(entry.threadId);
+  void pumpOutbox(entry.machine, entry.threadId);
 }
 
 /** Says the outbox is full; the message itself stays where it is. */
-function outboxFullToast(threadId: ThreadId, draftInComposer: boolean): void {
-  const host = hostLabel(threadId);
+function outboxFullToast(
+  machine: MachineKey | null,
+  threadId: ThreadId,
+  draftInComposer: boolean,
+): void {
+  const host = hostLabel(machine, threadId);
   pushToast({
     variant: "error",
     title: host
@@ -4031,30 +4984,37 @@ export async function sendMessage(
 ): Promise<SendResult> {
   const body = text.trim();
   if (!body && attachments.length === 0) return "failed";
-  const state = getState();
-  const log = state.logs[threadId] ?? createThreadLog();
-  const waitingAhead = waitingIn(threadId);
+  // The thread's own computer (ADR-115): the message is sent through it and
+  // its row is kept on its log, even after another computer comes to the
+  // front (a send-and-next does that at once).
+  const { key: machine, threadId: own } = threadTarget(threadId);
+  threadId = own;
+  const slice = sliceFor(machine);
+  if (!slice) return "failed";
+  const waitingAhead = waitingIn(machine, threadId);
   if (waitingAhead >= OUTBOX_MAX_PER_THREAD) {
     // The outbox is bounded; the composer keeps this draft.
-    outboxFullToast(threadId, true);
+    outboxFullToast(machine, threadId, true);
     return "failed";
   }
   const clientMessageId = newStartId();
   const localId = clientItemId(clientMessageId);
   const at = new Date().toISOString();
-  const online = connectionOnline();
-  setState({
-    ...state,
-    logs: {
-      ...state.logs,
-      [threadId]: {
-        ...log,
-        pending: [
-          ...log.pending,
-          { id: localId, text: body, attachments, at, sending: true, waiting: !online },
-        ],
+  const online = connectionOnline(machine);
+  patchMachine(machine, (current) => {
+    const log = current.logs[threadId] ?? createThreadLog();
+    return {
+      logs: {
+        ...current.logs,
+        [threadId]: {
+          ...log,
+          pending: [
+            ...log.pending,
+            { id: localId, text: body, attachments, at, sending: true, waiting: !online },
+          ],
+        },
       },
-    },
+    };
   });
 
   // A steer names the turn the client saw, so a turn that ended in the
@@ -4062,9 +5022,10 @@ export async function sendMessage(
   const observedTurn = options.steer
     ? options.observedTurnId !== undefined
       ? options.observedTurnId
-      : getState().threads[threadId]?.active_turn_id
+      : slice.threads[threadId]?.active_turn_id
     : undefined;
   const entry: OutboxEntry = {
+    machine,
     threadId,
     localId,
     clientMessageId,
@@ -4073,10 +5034,10 @@ export async function sendMessage(
     steer: options.steer ?? false,
     observedTurn,
     since: Date.now(),
-    daemonMachineId: getState().daemonMachineId,
+    daemonMachineId: slice.daemonMachineId,
     maybeSent: false,
     maybeSentUnkeyed: false,
-    host: state.threads[threadId]?.host ?? "",
+    host: slice.threads[threadId]?.host ?? "",
     at,
     held: false,
   };
@@ -4103,9 +5064,11 @@ export async function sendMessage(
  */
 export function retryUnsentMessage(threadId: ThreadId, localId: string): boolean {
   const kept = unsent.get(localId);
-  if (!kept || kept.threadId !== threadId) return false;
-  if (waitingIn(threadId) >= OUTBOX_MAX_PER_THREAD) {
-    outboxFullToast(threadId, false);
+  if (!kept || !sameThreadId(kept, threadId)) return false;
+  const machine = kept.machine;
+  threadId = kept.threadId;
+  if (waitingIn(machine, threadId) >= OUTBOX_MAX_PER_THREAD) {
+    outboxFullToast(machine, threadId, false);
     return false;
   }
   unsent.delete(localId);
@@ -4115,12 +5078,12 @@ export function retryUnsentMessage(threadId: ThreadId, localId: string): boolean
   if (fresh) release(entry);
   const clientMessageId = fresh ? newStartId() : entry.clientMessageId;
   const nextLocalId = fresh ? clientItemId(clientMessageId) : localId;
-  patchPending(threadId, localId, {
+  patchPending(machine, threadId, localId, {
     id: nextLocalId,
     sending: true,
     unsent: false,
     uncertain: false,
-    waiting: !connectionOnline(),
+    waiting: !connectionOnline(machine),
   });
   enqueueSend({
     ...entry,
@@ -4132,7 +5095,7 @@ export function retryUnsentMessage(threadId: ThreadId, localId: string): boolean
     steer: false,
     observedTurn: undefined,
     since: Date.now(),
-    daemonMachineId: getState().daemonMachineId ?? entry.daemonMachineId,
+    daemonMachineId: sliceFor(machine)?.daemonMachineId ?? entry.daemonMachineId,
     held: true,
   });
   return true;
@@ -4141,10 +5104,61 @@ export function retryUnsentMessage(threadId: ThreadId, localId: string): boolean
 /** Removes a Not sent message the person no longer wants (ADR-093). */
 export function discardUnsentMessage(threadId: ThreadId, localId: string): void {
   const kept = unsent.get(localId);
-  if (kept && kept.threadId !== threadId) return;
+  if (kept && !sameThreadId(kept, threadId)) return;
   unsent.delete(localId);
   if (kept) release(kept);
-  patchPending(threadId, localId, null);
+  const { key, threadId: own } = threadTarget(threadId);
+  patchPending(kept ? kept.machine : key, kept ? kept.threadId : own, localId, null);
+}
+
+/**
+ * Whether an outbox entry is the thread a merged-list id names: the same id
+ * on the same computer (a plain id names the computer in front's thread).
+ */
+function sameThreadId(entry: OutboxEntry, id: string): boolean {
+  const { key, threadId } = threadTarget(id);
+  if (entry.threadId !== threadId) return false;
+  return entry.machine === null || entry.machine === key;
+}
+
+/** The row an outbox entry shows: waiting to be sent, or kept as Not sent. */
+function heldRow(entry: OutboxEntry, reason: UnsentReason | null): PendingMessage {
+  return {
+    id: entry.localId,
+    text: entry.text,
+    attachments: entry.attachments,
+    at: entry.at,
+    sending: reason === null,
+    waiting: reason === null,
+    ...(reason === null ? {} : { unsent: true, uncertain: reason === "uncertain" }),
+  };
+}
+
+/**
+ * `logs` with a row for each held reply of `machine` it does not show yet:
+ * restored replies of a computer that connects after the start are shown
+ * on its own log once it is kept (ADR-115).
+ */
+function withHeldRows(
+  machine: MachineKey | null,
+  logs: Record<ThreadId, ThreadLog>,
+): Record<ThreadId, ThreadLog> {
+  const held: Array<{ entry: OutboxEntry; reason: UnsentReason | null }> = [];
+  for (const entry of outbox) if (entry.machine === machine) held.push({ entry, reason: null });
+  for (const entry of unsent.values()) {
+    if (entry.machine === machine) held.push({ entry, reason: entry.reason });
+  }
+  if (held.length === 0) return logs;
+  // Oldest first, in the order the replies were written.
+  held.sort((a, b) => a.entry.since - b.entry.since);
+  let next = logs;
+  for (const { entry, reason } of held) {
+    const log = next[entry.threadId] ?? createThreadLog();
+    if (log.pending.some((message) => message.id === entry.localId)) continue;
+    if (next === logs) next = { ...logs };
+    next[entry.threadId] = { ...log, pending: [...log.pending, heldRow(entry, reason)] };
+  }
+  return next;
 }
 
 let heldRestored = false;
@@ -4165,17 +5179,31 @@ export function restoreHeldReplies(): void {
   // on its own once the computer is reachable.
   const now = Date.now();
   const state = getState();
-  const logs = { ...state.logs };
-  const waitingThreads = new Set<ThreadId>();
+  // A reply kept before computers were told apart was written for the one
+  // in front then, which the start brings to the front again; the hello
+  // check in the pump keeps it from reaching any other daemon.
+  const legacy = state.focus;
+  const shown = new Set<string>();
+  for (const message of Object.values(state.logs)) {
+    for (const row of message.pending) shown.add(row.id);
+  }
+  const waitingThreads = new Map<string, { machine: MachineKey | null; threadId: ThreadId }>();
+  const machines = new Set<MachineKey | null>();
   for (const { host, threadId, replies } of restored) {
-    const log = logs[threadId] ?? createThreadLog();
-    const rows: PendingMessage[] = [];
     // Oldest first, so replies are sent again in the order they were written.
     const ordered = [...replies].sort((a, b) => a.since - b.since);
     for (const reply of ordered) {
+      const machine = reply.machine ?? legacy;
       const localId = clientItemId(reply.clientMessageId);
-      if (log.pending.some((message) => message.id === localId)) continue;
+      if (
+        shown.has(localId) ||
+        outbox.some((entry) => entry.localId === localId) ||
+        unsent.has(localId)
+      ) {
+        continue;
+      }
       const entry: OutboxEntry = {
+        machine,
         threadId,
         localId,
         clientMessageId: reply.clientMessageId,
@@ -4192,27 +5220,25 @@ export function restoreHeldReplies(): void {
         at: reply.at,
         held: true,
       };
-      const waiting = reply.status === "waiting";
-      rows.push({
-        id: localId,
-        text: reply.text,
-        attachments: reply.attachments,
-        at: reply.at,
-        sending: waiting,
-        waiting,
-        ...(waiting ? {} : { unsent: true, uncertain: reply.status === "uncertain" }),
-      });
-      if (waiting) {
+      machines.add(machine);
+      if (reply.status === "waiting") {
         outbox.push(entry);
-        waitingThreads.add(threadId);
+        waitingThreads.set(pumpKey(machine, threadId), { machine, threadId });
       } else {
         unsent.set(localId, { ...entry, reason: reply.status as UnsentReason });
       }
     }
-    logs[threadId] = { ...log, pending: [...log.pending, ...rows] };
   }
-  setState({ ...state, logs });
-  for (const threadId of waitingThreads) void pumpOutbox(threadId);
+  // Each reply's row goes on its own computer's log: the one in front at
+  // once, a connected one in the background on its copy, and one that is
+  // not connected yet when it is kept (`keepMachine`).
+  for (const machine of machines) {
+    patchMachine(machine, (slice) => {
+      const logs = withHeldRows(machine, slice.logs);
+      return logs === slice.logs ? null : { logs };
+    });
+  }
+  for (const { machine, threadId } of waitingThreads.values()) void pumpOutbox(machine, threadId);
 }
 
 /** Empties the outbox; for tests. */
@@ -4239,10 +5265,13 @@ async function runQueueAction(
   action: QueueAction,
   verb: "edit" | "remove" | "move" | "send" | "steer",
 ): Promise<boolean> {
+  // The thread's own computer (ADR-115): asked there, and its rows kept there.
+  const { key, threadId: own, client: app } = threadTarget(threadId);
   try {
-    const response = await getClient().request({
+    if (!app) throw new Error(i18n.t("shell:errors.notConnected.message"));
+    const response = await app.request({
       type: "queue_message",
-      thread_id: threadId,
+      thread_id: own,
       message_id: messageId,
       action,
     });
@@ -4250,18 +5279,19 @@ async function runQueueAction(
       // A no-op (a move at the end of the queue) changed nothing and carries no
       // event; replacing newer rows with it would only lose state.
       if (response.seq === 0) return true;
-      const state = getState();
-      const latest = state.threadSeqs[threadId] ?? 0;
-      const held = state.queues[threadId]?.revision ?? 0;
+      const slice = sliceFor(key);
+      if (!slice) return true;
+      const latest = slice.threadSeqs[own] ?? 0;
+      const held = slice.queues[own]?.revision ?? 0;
       if (response.seq < latest || response.revision < held) return true;
       if (response.queued.length < response.total) {
         // More messages wait than one reply can carry: it is the first page,
         // not the queue. Fetch every page rather than replacing the cached
         // rows with a short list.
-        void loadThreadQueue(threadId);
+        void loadThreadQueue(idOn(key, own));
         return true;
       }
-      applyQueue(threadId, response.queued, response.total, response.revision);
+      applyQueue(key, own, response.queued, response.total, response.revision);
     }
     return true;
   } catch (error) {
@@ -4291,19 +5321,26 @@ async function runQueueAction(
  * own revision, is dropped: the queue it describes has already moved on.
  */
 function applyQueue(
+  key: MachineKey | null,
   threadId: ThreadId,
   queued: QueuedMessage[],
   total: number,
   revision: number,
 ): void {
-  const state = getState();
-  const held = state.queues[threadId];
-  if (held && revision < held.revision) return;
-  if (revision < (state.threads[threadId]?.queue_revision ?? 0)) return;
-  setState({
-    ...state,
-    queues: { ...state.queues, [threadId]: { queued, total, revision } },
+  patchMachine(key, (slice) => {
+    const held = slice.queues[threadId];
+    if (held && revision < held.revision) return null;
+    if (revision < (slice.threads[threadId]?.queue_revision ?? 0)) return null;
+    return { queues: { ...slice.queues, [threadId]: { queued, total, revision } } };
   });
+}
+
+/**
+ * A thread on `key` named so that it keeps naming it whichever computer is
+ * in front later: scoped with its computer (ADR-115).
+ */
+function idOn(key: MachineKey | null, threadId: ThreadId): ThreadId {
+  return key === null ? threadId : scopedThreadId(key, threadId);
 }
 
 /**
@@ -4315,6 +5352,9 @@ function applyQueue(
  * existed, so the read restarts from the first page.
  */
 export async function loadThreadQueue(threadId: ThreadId): Promise<void> {
+  const { key, threadId: own, client: app } = threadTarget(threadId);
+  if (!app) return;
+  threadId = own;
   let offset = 0;
   let rows: QueuedMessage[] = [];
   let revision: number | null = null;
@@ -4322,7 +5362,7 @@ export async function loadThreadQueue(threadId: ThreadId): Promise<void> {
   for (;;) {
     let page: { queued: QueuedMessage[]; total: number; next_offset: number; revision: number };
     try {
-      const response = await getClient().request({
+      const response = await app.request({
         type: "get_thread_queue",
         thread_id: threadId,
         offset,
@@ -4348,7 +5388,7 @@ export async function loadThreadQueue(threadId: ThreadId): Promise<void> {
     revision = page.revision;
     rows = rows.concat(page.queued);
     if (page.next_offset <= offset || page.next_offset >= page.total) {
-      applyQueue(threadId, rows, page.total, page.revision);
+      applyQueue(key, threadId, rows, page.total, page.revision);
       return;
     }
     offset = page.next_offset;
@@ -4516,10 +5556,39 @@ export type StartThreadResult = { ok: true } | { ok: false; error: ProtoError };
  * so every step tolerates a missing temp entry.
  */
 function reconcileCreatedThread(
+  key: MachineKey | null,
   tempId: ThreadId,
   threadId: ThreadId,
   created: ThreadSummary,
 ): void {
+  // The start's computer left the front meanwhile (ADR-115): its row is
+  // replaced on its own copy; the screen is the front's and stays as it is.
+  if (key !== null && key !== getState().focus) {
+    let adopted = false;
+    patchMachine(key, (slice) => {
+      const known = slice.threads[threadId] !== undefined;
+      adopted = !known;
+      const threads = omitKey(slice.threads, tempId);
+      threads[threadId] = slice.threads[threadId] ?? created;
+      const logs = omitKey(slice.logs, tempId);
+      const tempLog = slice.logs[tempId];
+      if (!known) {
+        logs[threadId] = tempLog
+          ? { ...tempLog, loaded: true, loading: false }
+          : { ...createThreadLog(), loaded: true };
+      }
+      return {
+        threads,
+        logs,
+        pendingCreates: slice.pendingCreates.filter((pending) => pending.tempId !== tempId),
+      };
+    });
+    // As in front below: its computer followed none of it by this id yet.
+    if (adopted) rereadInFront(key, threadId);
+    moveLocalThreadDraft(created.host, tempId, threadId);
+    renameOpened(tempId, threadId, key);
+    return;
+  }
   const state = getState();
   const tempLog = state.logs[tempId];
   // A start sent again (after a reload, a reopen or a reconnect) can name a
@@ -4606,9 +5675,14 @@ export function startRunning(startId: string): boolean {
  * `thread_upserted` has replaced the row, or `false` when the start can be
  * asked again (the connection is up; after a disconnect, after a short pause).
  */
-function untilStartCanResend(tempId: ThreadId, immediate: boolean): Promise<boolean> {
-  const settled = () => !getState().pendingCreates.some((pending) => pending.tempId === tempId);
-  const online = () => getState().connection.status === "online";
+function untilStartCanResend(
+  key: MachineKey | null,
+  tempId: ThreadId,
+  immediate: boolean,
+): Promise<boolean> {
+  const settled = () =>
+    !(sliceFor(key)?.pendingCreates ?? []).some((pending) => pending.tempId === tempId);
+  const online = () => sliceFor(key)?.connection.status === "online";
   if (settled()) return Promise.resolve(true);
   if (immediate && online()) return Promise.resolve(false);
   return new Promise((resolve) => {
@@ -4641,8 +5715,9 @@ function untilStartCanResend(tempId: ThreadId, immediate: boolean): Promise<bool
  * row `tempId` (see [`applyEvent`]), which is how a start whose reply never
  * reached this client still ends on a daemon without start ids.
  */
-function untilCreateReconciled(tempId: ThreadId): Promise<void> {
-  const settled = () => !getState().pendingCreates.some((pending) => pending.tempId === tempId);
+function untilCreateReconciled(key: MachineKey | null, tempId: ThreadId): Promise<void> {
+  const settled = () =>
+    !(sliceFor(key)?.pendingCreates ?? []).some((pending) => pending.tempId === tempId);
   if (settled()) return Promise.resolve();
   return new Promise((resolve) => {
     const unsubscribe = store.subscribe(() => {
@@ -4689,6 +5764,11 @@ async function runStart(
   startId: string | undefined,
 ): Promise<StartThreadResult> {
   const state = getState();
+  // A start belongs to the computer in front when it is made (ADR-115): it
+  // is asked, asked again and settled there even if another comes to the
+  // front meanwhile.
+  const key = state.focus;
+  const app = getClient();
   const keep = { keepNewThread: input.fromDraft === true };
   // The draft this start came from; another one opened meanwhile stays open.
   const draftTarget = input.fromDraft ? state.ui.newThreadPreset : null;
@@ -4782,7 +5862,7 @@ async function runStart(
 
   for (;;) {
     try {
-      const response = await getClient().request(
+      const response = await app.request(
         {
           type: "create_thread",
           host: input.host,
@@ -4803,8 +5883,10 @@ async function runStart(
         input.worktree ? { timeoutMs: WORKTREE_START_TIMEOUT_MS } : {},
       );
       if (response.type === "thread_created") {
-        reconcileCreatedThread(tempId, response.thread_id, response.summary);
+        reconcileCreatedThread(key, tempId, response.thread_id, response.summary);
       }
+      // The next new thread starts on this computer too (ADR-115).
+      if (key !== null) writeLastNewThreadMachine(key);
       return done();
     } catch (error) {
       const proto = toProtoError(error);
@@ -4813,43 +5895,44 @@ async function runStart(
         // The daemon may have the start, or may finish it later: ask again
         // with the same id rather than guess. It joins or answers it.
         stillStarting(timedOut);
-        if (await untilStartCanResend(tempId, timedOut)) return done();
+        if (await untilStartCanResend(key, tempId, timedOut)) return done();
         continue;
       }
       if (timedOut) {
         stillStarting(true);
-        await untilCreateReconciled(tempId);
+        await untilCreateReconciled(key, tempId);
         return done();
       }
-      return failStart(input, tempId, proto, keep);
+      return failStart(key, input, tempId, proto, keep);
     }
   }
 }
 
 /** Removes a start that failed and says so, keeping the draft's text. */
 function failStart(
+  key: MachineKey | null,
   input: CreateThreadInput,
   tempId: ThreadId,
   proto: ProtoError,
   keep: { keepNewThread: boolean },
 ): StartThreadResult {
-  const current = getState();
-  setState({
-    ...current,
-    threads: omitKey(current.threads, tempId),
-    logs: omitKey(current.logs, tempId),
-    pendingCreates: current.pendingCreates.filter((pending) => pending.tempId !== tempId),
-  });
+  // Removed from the start's own computer, wherever it is now (ADR-115).
+  const onFront = key === null || key === getState().focus;
+  patchMachine(key, (slice) => ({
+    threads: omitKey(slice.threads, tempId),
+    logs: omitKey(slice.logs, tempId),
+    pendingCreates: slice.pendingCreates.filter((pending) => pending.tempId !== tempId),
+  }));
   // The optimistic thread never existed, so nothing will ever ask for its
   // draft again. Drop the memory-only text typed into it rather than leaving
   // it under a temporary id that another session could reuse.
   drafts.clearThreadDraft(input.host, tempId);
-  if (!input.background) navigate({ kind: "inbox" }, keep);
+  if (!input.background && onFront) navigate({ kind: "inbox" }, keep);
   if (!(input.fromDraft && !input.background && proto.code === "origin_unavailable")) {
     pushToast({
       variant: "error",
       title: i18n.t("shell:start.failed", {
-        host: getState().hosts[input.host]?.name ?? input.host,
+        host: sliceFor(key)?.hosts[input.host]?.name ?? input.host,
       }),
       description: joinSentences([proto.message, i18n.t("shell:start.nothingRunning")]),
     });
@@ -4866,19 +5949,18 @@ function failStart(
  * running or queued — names its recovery in the toast.
  */
 export async function forkThread(threadId: ThreadId, turnId: string): Promise<boolean> {
+  // A fork is made on the thread's own computer and opens there (ADR-115).
+  const { key, threadId: own, client: app } = threadTarget(threadId);
   try {
-    const response = await getClient().request({
+    if (!app) throw new Error(i18n.t("shell:errors.notConnected.message"));
+    const response = await app.request({
       type: "fork_thread",
-      thread_id: threadId,
+      thread_id: own,
       turn_id: turnId,
     });
     if (response.type !== "thread_forked") return false;
-    const state = getState();
-    setState({
-      ...state,
-      threads: { ...state.threads, [response.thread_id]: response.summary },
-    });
-    openThread(response.thread_id);
+    upsertThreadOn(key, response.summary);
+    openThread(idOn(key, response.thread_id));
     return true;
   } catch (error) {
     const proto = toProtoError(error);

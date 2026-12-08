@@ -11,6 +11,7 @@ import type { ThreadSummary } from "@/gen";
 import { isSnoozed, isUnread } from "@/lib/inbox";
 import { tauriInternals } from "@/lib/platform/tauri";
 import { useApp } from "@/lib/store/appStore";
+import { everyThreadScoped } from "@/lib/store/machines";
 
 export const TAB_TITLE = "rein";
 
@@ -35,7 +36,8 @@ export function tabTitle(count: number): string {
 
 /** Keeps `document.title` in step with the unread count, in a browser tab. */
 export function useUnreadTabTitle(): void {
-  const count = useApp((state) => unreadCount(Object.values(state.threads), Date.now()));
+  // Every connected computer's threads (ADR-115).
+  const count = useApp((state) => unreadCount(Object.values(everyThreadScoped(state)), Date.now()));
   useEffect(() => {
     if (typeof document === "undefined" || tauriInternals()) return;
     document.title = tabTitle(count);

@@ -10,6 +10,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 const restarts = vi.hoisted(() => ({ count: 0 }));
 
 vi.mock("@/lib/store/appStore", () => ({
+  keepMachine: () => undefined,
+  focusMachine: () => false,
+  releaseMachine: () => undefined,
   pushToast: vi.fn(),
   restartConnection: () => {
     restarts.count += 1;

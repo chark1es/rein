@@ -12,6 +12,7 @@ import { type PointerEvent as ReactPointerEvent, useCallback, useEffect, useRef 
 import { useTranslation } from "react-i18next";
 
 import { AgentGlyph } from "@/components/agent/AgentGlyph";
+import { EntityAvatar } from "@/components/agent/EntityAvatar";
 import { RowHarnesses, RowPullRequest } from "@/components/inbox/RowExtras";
 import { ThreadMenuItems } from "@/components/inbox/ThreadMenu";
 import { snoozeWakeLabel } from "@/components/shell/snoozeWake";
@@ -19,8 +20,9 @@ import { Menu, MenuContent, MenuContextTrigger, MenuTrigger } from "@/components
 import { Tip } from "@/components/ui/tooltip";
 import { settleAndAdvance } from "@/features/threads/flow";
 import type { HostSummary, ThreadSection, ThreadSummary } from "@/gen";
+import type { RowMachine } from "@/hooks/use-inbox-input";
 import { glyphForThread } from "@/lib/agent";
-import { harnessLabel } from "@/lib/entities";
+import { harnessLabel, machineSeed } from "@/lib/entities";
 import { moveRowFocus } from "@/lib/focusAreas";
 import { absoluteTime, tokensPerSecond } from "@/lib/format";
 import { formatAge, formatNumber } from "@/lib/i18n";
@@ -75,6 +77,11 @@ type ThreadRowProps = {
   context?: string | null;
   /** Show the host on line two (threads span more than one host). */
   showHost?: boolean;
+  /**
+   * The computer the thread runs on, while more than one is connected
+   * (ADR-115): it leads line two with its face and name.
+   */
+  machine?: RowMachine | null;
   onOpen: () => void;
   onFocus?: () => void;
   /**
@@ -199,6 +206,7 @@ export function ThreadRow({
   now,
   context = null,
   showHost = false,
+  machine = null,
   onOpen,
   onFocus,
   onIntent,
@@ -220,8 +228,14 @@ export function ThreadRow({
   const model = threadMenuModel(thread, { now, lifecycle });
   // The harness shows as its logo at the end of line 2, so its name no longer
   // crowds out the project and branch.
+  // The computer names itself already; its host is said only when it is
+  // another one (a WSL distribution).
   const layout = useThreadRowLayout();
-  const meta = [layout.project ? context : null, showHost ? (host?.name ?? thread.host) : null]
+  const hostName = showHost ? (host?.name ?? thread.host) : null;
+  const meta = [
+    layout.project ? context : null,
+    hostName && hostName.toLowerCase() !== machine?.name.toLowerCase() ? hostName : null,
+  ]
     .filter(Boolean)
     .join(" · ");
 
@@ -325,6 +339,17 @@ export function ThreadRow({
               <span className="q-row-time q-num">{formatAge(thread.last_activity, now)}</span>
             </span>
             <span className="q-row-l2">
+              {machine ? (
+                <span className="q-row-machine" title={t("row.onMachine", { name: machine.name })}>
+                  <EntityAvatar
+                    seed={machineSeed(machine.seed)}
+                    kind="machine"
+                    label={machine.name}
+                    size={12}
+                  />
+                  <span className="q-row-machine-name">{machine.name}</span>
+                </span>
+              ) : null}
               {meta ? <span className="q-row-meta">{meta}</span> : null}
               {layout.branch && thread.branch ? (
                 <span className="q-row-branch" title={thread.branch}>

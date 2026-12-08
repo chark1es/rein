@@ -88,6 +88,7 @@ pub mod thread_starts;
 pub mod thread_waits;
 pub mod threads;
 pub mod update;
+pub mod uptime;
 pub mod worktrees;
 
 pub use cli::{Cli, Command};

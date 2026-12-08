@@ -34,6 +34,12 @@ export type HeldReply = {
   /** When it first waited; the give-up clock runs from here. */
   since: number;
   daemonMachineId: string | null;
+  /**
+   * The computer the thread is on (ADR-115), as the app keys it. Missing on a
+   * reply kept before the app connected to several computers at once: it is
+   * read as the computer in front at the start.
+   */
+  machine?: string;
   maybeSent: boolean;
   maybeSentUnkeyed: boolean;
   status: HeldStatus;
@@ -100,6 +106,7 @@ function isHeldReply(value: unknown): value is HeldReply {
     typeof reply.since === "number" &&
     typeof reply.maybeSent === "boolean" &&
     typeof reply.maybeSentUnkeyed === "boolean" &&
+    (reply.machine === undefined || typeof reply.machine === "string") &&
     (reply.status === "waiting" ||
       reply.status === "gaveUp" ||
       reply.status === "refused" ||

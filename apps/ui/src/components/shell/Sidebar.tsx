@@ -64,7 +64,21 @@ import {
 import { loadProjects, sidebarProjects, useProjects } from "@/features/projects/store";
 import { accountDeviceCount } from "@/features/remote/deviceGroups";
 import { UseThisMachineButton } from "@/features/remote/LocalMachineAction";
-import { forgetMachine, pickMachine, useRemote } from "@/features/remote/remoteStore";
+import {
+  anotherOnline,
+  connectionOf,
+  keyForMachine,
+  presenceOf,
+  useAnyMachineOnline,
+  useFrontAsleep,
+  useMachineStateSignature,
+} from "@/features/remote/machineStatus";
+import {
+  bringThisComputerToFront,
+  forgetMachine,
+  pickMachine,
+  useRemote,
+} from "@/features/remote/remoteStore";
 import { loadSkills, useSkills } from "@/features/skills/store";
 import { useThreadSettings } from "@/features/threads/settings";
 import { SidebarUpdatePill } from "@/features/updates/SidebarUpdatePill";
@@ -80,6 +94,7 @@ import type { CommandId } from "@/lib/keybindings";
 import { hasLocalDaemon } from "@/lib/platform/phoneStart";
 import { SETTINGS_SECTIONS, type SettingsGroup, settingsPath } from "@/lib/settings";
 import {
+  getState,
   loadThreads,
   navigate,
   openAddProject,
@@ -89,6 +104,7 @@ import {
   toggleSidebar,
   useApp,
 } from "@/lib/store/appStore";
+import { LOCAL_MACHINE, type MachineKey } from "@/lib/store/machines";
 import { cn } from "@/lib/utils";
 import { hostStatus } from "./hostStatus";
 import { sidebarSpeaksFor, useConnectionProblem } from "./useConnectionProblem";
@@ -167,7 +183,12 @@ type HostRow = {
   path: PathKind | null;
   /** Connect machine id, when this row can be switched to. */
   machineId: string | null;
+  /** The key it is connected under, when it is connected here (ADR-115). */
+  key: MachineKey | null;
+  /** In front: its threads and hosts are the ones the app shows. */
   active: boolean;
+  /** Often offline and not answering while another computer is up (T3's rule). */
+  asleep: boolean;
 };
 
 function pathKind(transport: string): PathKind {
@@ -185,45 +206,60 @@ function useHostRows(): HostRow[] {
   const hosts = useApp((state) => state.hosts);
   const connection = useApp((state) => state.connection);
   const machines = useRemote((state) => state.machines);
-  const activeMachineId = useRemote((state) => state.activeMachineId);
   const signedIn = useRemote((state) => state.user !== null);
+  // Every connected computer's own state (ADR-115), by signature so a thread
+  // event elsewhere does not redraw the footer.
+  const signature = useMachineStateSignature();
   return useMemo(() => {
+    void signature;
+    const app = getState();
     if (signedIn && machines.length > 0) {
       // A connect machine is addressable per host: a Windows box and each of
-      // its WSL distros are separate rows. While a machine is active the live
-      // transport decides presence and RTT; otherwise connect's presence does.
-      const localByName = new Map(
-        Object.values(hosts).map((host) => [host.name.toLowerCase(), host]),
-      );
+      // its WSL distros are separate rows. A computer connected here reports
+      // its own presence and RTT; any other, connect's presence.
       const rows: HostRow[] = [];
       for (const machine of machines) {
         // A switched-off host leaves the menu and the online count; a machine
         // whose main host is off cannot be connected to, so none of its rows
         // can be chosen (ADR-057). Settings → Hosts still lists them.
         if (!machineEnabled(machine)) continue;
-        const active = machine.id === activeMachineId;
+        const key = keyForMachine(app, machine.id);
+        const own = connectionOf(app, key);
+        const presence = presenceOf(app, key);
+        const ownHosts = key === app.focus ? app.hosts : (app.elsewhere[key]?.hosts ?? {});
+        const byName = new Map(
+          Object.values(ownHosts).map((host) => [host.name.toLowerCase(), host]),
+        );
+        const active = key === app.focus;
+        const machineOnline = own ? own.status === "online" : machine.online;
+        const asleep =
+          presence === "asleep" ||
+          (own === null &&
+            !machine.online &&
+            app.machines[key]?.alwaysOn === false &&
+            anotherOnline(app, null));
         const machineHosts =
           machine.hosts.length > 0
             ? machine.hosts.filter(hostEnabled)
             : [{ id: machine.id, name: machine.name, kind: "host" as const, distro: null }];
         for (const host of machineHosts) {
-          const local = localByName.get(host.name.toLowerCase());
-          const online = active ? connection.status === "online" : machine.online;
-          const latency = active
-            ? (local?.latency_ms ?? connection.latencyMs)
-            : (local?.latency_ms ?? null);
-          const path = online ? (active ? connection.transport : (local?.path ?? null)) : null;
+          const daemonHost = byName.get(host.name.toLowerCase());
+          const online = machineOnline;
+          const latency = daemonHost?.latency_ms ?? own?.latencyMs ?? null;
+          const path = online ? (own ? own.transport : (daemonHost?.path ?? null)) : null;
           rows.push({
             id: host.id,
             name: host.name,
             online,
             lastSeen: online ? null : (machine.last_seen ?? null),
             sub: host.kind === "wsl",
-            harnesses: (local?.harnesses ?? []).map(harnessLabel),
+            harnesses: (daemonHost?.harnesses ?? []).map(harnessLabel),
             latencyMs: online && latency !== null && latency !== undefined ? latency : null,
             path: path ? pathKind(path) : null,
             machineId: machine.id,
+            key: own ? key : null,
             active,
+            asleep,
           });
         }
       }
@@ -256,7 +292,9 @@ function useHostRows(): HostRow[] {
             : pathKind(connection.transport)
           : null,
         machineId: null,
+        key: null,
         active: rows.length === 0 && host.online && connection.status === "online",
+        asleep: false,
       });
     };
     for (const host of roots) {
@@ -269,7 +307,7 @@ function useHostRows(): HostRow[] {
       if (!rows.some((row) => row.id === child.host_id)) push(child, true);
     }
     return rows;
-  }, [hosts, machines, activeMachineId, signedIn, connection]);
+  }, [hosts, machines, signedIn, connection, signature]);
 }
 
 function HostsMenuContent({
@@ -289,6 +327,8 @@ function HostsMenuContent({
   // No local daemon to fall back on: the phone and the hosted web app.
   const mobile = !hasLocalDaemon();
   const online = rows.filter((row) => row.online).length;
+  // Computers listed as their own rows (ADR-115), not their WSL hosts.
+  const computers = rows.filter((row) => row.key !== null && !row.sub).length;
   const active = rows.find((row) => row.active) ?? rows.find((row) => row.online);
   // The daemon answers but this host does not: that is an unreachable host,
   // shown in `danger` with its last-seen time (DESIGN §States).
@@ -345,7 +385,15 @@ function HostsMenuContent({
           </MenuNote>
         ) : (
           rows.map((row) => {
-            const state = row.online ? "online" : reachableLink ? "unreachable" : "offline";
+            // A computer that is often offline reads as asleep while another
+            // is up, never as a problem (ADR-115, T3's rule).
+            const state = row.online
+              ? "online"
+              : row.asleep
+                ? "asleep"
+                : reachableLink && row.machineId === null
+                  ? "unreachable"
+                  : "offline";
             return (
               <MenuItem
                 key={row.id}
@@ -356,7 +404,9 @@ function HostsMenuContent({
                 disabled={row.machineId !== null && busy !== null}
                 icon={
                   <EntityAvatar
-                    seed={machineSeed(row.id)}
+                    // A machine wears the same face here as on its thread rows
+                    // and in Settings → Hosts; a WSL host its own.
+                    seed={machineSeed(row.machineId !== null && !row.sub ? row.machineId : row.id)}
                     kind="machine"
                     label={row.name}
                     size={14}
@@ -395,6 +445,12 @@ function HostsMenuContent({
                   </>
                 }
                 onSelect={(event) => {
+                  if (row.key === LOCAL_MACHINE) {
+                    // This device's own daemon, connected directly.
+                    bringThisComputerToFront();
+                    onClose();
+                    return;
+                  }
                   if (row.machineId) {
                     event.preventDefault();
                     void pickMachine(row.machineId).then((outcome) => {
@@ -411,11 +467,13 @@ function HostsMenuContent({
             );
           })
         )}
-        <MenuNote className="q-hp-conn">{connectionLine}</MenuNote>
+        {/* With two or more computers each row says its own path, and one
+            line under the list would read as the last row's detail. */}
+        {computers < 2 ? <MenuNote className="q-hp-conn">{connectionLine}</MenuNote> : null}
       </MenuGroup>
       {stored ? (
         <MenuItem icon={<WifiOffIcon />} onSelect={() => forgetMachine()}>
-          {t("hosts.disconnect", { name: stored.machineName })}
+          {t("hosts.removeHere", { name: stored.machineName })}
         </MenuItem>
       ) : null}
       <MenuSeparator />
@@ -611,7 +669,8 @@ function OfflineNotice({
 }
 
 function useNeedsYouCount(): number {
-  const threads = useApp((state) => state.threads);
+  // Every connected computer's threads (ADR-115).
+  const threads = useInboxInput().threads;
   const approvals = useMcp((state) => state.approvals);
   const now = useInboxNow(Object.values(threads));
   return useMemo(
@@ -639,11 +698,17 @@ function ThreadsSidebar() {
   // A phone with no computer is not offline (ADR-083).
   const noComputer = useApp((state) => state.noComputer);
   const inboxInput = useInboxInput();
+  // Every connected computer's hosts, for the rows (ADR-115).
+  const rowHosts = inboxInput.hosts;
   const settings = useThreadSettings();
   // Advances the moment a snooze wakes, so the thread leaves Snoozed on time.
   const now = useInboxNow(Object.values(threads));
   const rows = useHostRows();
   const stored = useRemote((state) => state.active);
+  // A computer that is often offline is not warned about while another one
+  // is up, and the app is offline only when no computer answers (ADR-115).
+  const frontAsleep = useFrontAsleep();
+  const anyOnline = useAnyMachineOnline();
 
   const grouped = settings.groupByProject;
   const parts = useMemo(
@@ -735,7 +800,10 @@ function ThreadsSidebar() {
         </button>
       </div>
 
-      {!error && !noComputer && sidebarSpeaksFor(connectionProblem, connection.status) ? (
+      {!error &&
+      !noComputer &&
+      !frontAsleep &&
+      sidebarSpeaksFor(connectionProblem, connection.status) ? (
         <OfflineNotice
           connection={connection}
           remoteName={stored?.machineName ?? null}
@@ -794,7 +862,7 @@ function ThreadsSidebar() {
           <ThreadSections
             variant="side"
             parts={parts}
-            hosts={hosts}
+            hosts={rowHosts}
             selectedId={selectedId}
             revealId={revealId}
             now={now}
@@ -811,7 +879,7 @@ function ThreadsSidebar() {
                       order={groupKeys}
                       dragging={dragging}
                       onDragging={setDragging}
-                      hosts={hosts}
+                      hosts={rowHosts}
                       selectedId={selectedId}
                       revealId={revealId}
                       closed={layout.closedProjects[group.key] === true}
@@ -831,7 +899,7 @@ function ThreadsSidebar() {
       <SidebarFooter
         destination={destination}
         loading={loading}
-        offline={connection.status === "offline"}
+        offline={connection.status === "offline" && !anyOnline}
         rows={rows}
         connection={connection}
       />

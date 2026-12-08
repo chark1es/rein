@@ -1,0 +1,1149 @@
+// @vitest-environment jsdom
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import type { HostSummary, ThreadSummary } from "@/gen";
+import type { EventEnvelope, ReadyInfo } from "@/lib/client/types";
+
+type Handlers = {
+  status: Array<(snapshot: unknown) => void>;
+  event: Array<(envelope: EventEnvelope) => void>;
+  ready: Array<(info: ReadyInfo) => void>;
+};
+
+type Body = { type: string; [key: string]: unknown };
+type FakeClient = {
+  name: string;
+  handlers: Handlers;
+  requests: Body[];
+  background: boolean;
+  started: number;
+  stopped: number;
+  [key: string]: unknown;
+};
+
+const fake = vi.hoisted(() => {
+  type Answer = (body: Body) => unknown;
+  const made: FakeClient[] = [];
+  function makeClient(name: string, answer: Answer): FakeClient {
+    const handlers: Handlers = { status: [], event: [], ready: [] };
+    const requests: Body[] = [];
+    const client = {
+      name,
+      handlers,
+      requests,
+      background: false,
+      started: 0,
+      stopped: 0,
+      request: vi.fn(async (body: Body) => {
+        requests.push(body);
+        return answer(body);
+      }),
+      onStatus: (listener: (snapshot: unknown) => void) => {
+        handlers.status.push(listener);
+        return () => undefined;
+      },
+      onEvent: (listener: (envelope: EventEnvelope) => void) => {
+        handlers.event.push(listener);
+        return () => undefined;
+      },
+      onReady: (listener: (info: ReadyInfo) => void) => {
+        handlers.ready.push(listener);
+        return () => undefined;
+      },
+      start() {
+        client.started += 1;
+      },
+      stop() {
+        client.stopped += 1;
+      },
+      seedCursor: () => undefined,
+      cursor: () => ({ journalId: null, seq: 0 }),
+      replayReady(info: ReadyInfo) {
+        for (const listener of handlers.ready) listener(info);
+      },
+      setBackground(on: boolean) {
+        client.background = on;
+      },
+      isBackground: () => client.background,
+      clientMessageIds: true,
+      threadWatch: true,
+      follow: null as (() => readonly string[]) | null,
+      followThreads(provider: () => readonly string[]) {
+        client.follow = provider;
+      },
+    };
+    made.push(client);
+    return client;
+  }
+  const lists: Record<string, unknown[]> = {};
+  const answerFor =
+    (name: string): Answer =>
+    (body) => {
+      if (body.type === "list_threads") return { type: "threads", threads: lists[name] ?? [] };
+      if (body.type === "get_thread") {
+        const summary = (lists[name] ?? []).find(
+          (row) => (row as { thread_id: string }).thread_id === body.thread_id,
+        );
+        if (summary) return { type: "thread", summary, events: [], next_seq: 0, more: false };
+      }
+      return { type: "ok" };
+    };
+  return { made, makeClient, lists, answerFor };
+});
+
+vi.mock("@/lib/client/config", () => ({
+  createClientFromEnv: () => fake.makeClient("local", fake.answerFor("local")),
+  readBootConfig: () => ({
+    remote: false,
+    secure: false,
+    localSecure: false,
+    mock: false,
+    pairing: null,
+    token: "t",
+  }),
+}));
+
+vi.mock("@/lib/platform/phoneStart", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/platform/phoneStart")>()),
+  needsComputer: () => false,
+}));
+
+import type { ReinClient } from "@/lib/client/client";
+import { inboxForState } from "@/lib/inbox";
+import {
+  defaultNewThreadMachine,
+  LOCAL_MACHINE,
+  mergedRows,
+  mergeMachineRows,
+  scopedThreadId,
+  splitThreadId,
+} from "./machines";
+
+type Store = typeof import("./appStore");
+let store: Store;
+
+function host(hostId: string, name = hostId): HostSummary {
+  return {
+    host_id: hostId,
+    name,
+    platform: "linux",
+    online: true,
+    last_seen: "2026-01-01T00:00:00.000Z",
+    harnesses: ["claude_code"],
+    latency_ms: null,
+    path: null,
+    enabled: true,
+  };
+}
+
+function thread(threadId: string, hostId: string, title = threadId): ThreadSummary {
+  return {
+    thread_id: threadId,
+    parent_thread_id: null,
+    host: hostId,
+    harness: "claude_code",
+    title,
+    workspace_path: "~/code",
+    model: "claude-sonnet-4-5",
+    runtime_mode: "approval_required",
+    reasoning_efforts: [],
+    reasoning_efforts_reported: false,
+    models: [],
+    fast: false,
+    tab: "working",
+    placed_by_user: false,
+    pinned: false,
+    snoozed_until: null,
+    last_activity: "2026-01-01T00:00:00.000Z",
+    agent_state: "idle",
+    usage: {
+      input_tokens: 0,
+      output_tokens: 0,
+      cached_input_tokens: 0,
+      cost_micros: 0,
+      duration_ms: 0,
+    },
+    unread: false,
+    needs_attention: false,
+    pending_guest_requests: 0,
+    queued_count: 0,
+    section: "active",
+    order_key: "m",
+    pin_order_key: null,
+    settled_at: null,
+    unsettled_at: null,
+    auto_settle: true,
+  } as unknown as ThreadSummary;
+}
+
+function ready(
+  hostId: string,
+  machineId: string | null,
+  alwaysOn: boolean | null = null,
+): ReadyInfo {
+  return {
+    reconnected: false,
+    hosts: [host(hostId)],
+    localHostId: hostId,
+    daemonTimezone: "",
+    threadLifecycle: 3,
+    serverVersion: "test",
+    selfUpdate: null,
+    deviceId: "device_test",
+    daemonMachineId: machineId,
+    journalId: null,
+    snapshotRequired: false,
+    resumedFrom: null,
+    alwaysOn,
+    followedThreads: null,
+    daemonBootId: null,
+  };
+}
+
+function online() {
+  return {
+    status: "online",
+    attempt: 0,
+    transport: "direct",
+    lastConnectedAt: 1,
+    lastEventAt: null,
+    latencyMs: null,
+    error: null,
+  };
+}
+
+function clientNamed(name: string) {
+  const found = fake.made.find((client) => client.name === name);
+  if (!found) throw new Error(`no client ${name}`);
+  return found;
+}
+
+async function settle(): Promise<void> {
+  for (let index = 0; index < 5; index += 1) await Promise.resolve();
+  store.flushEvents();
+}
+
+const LAPTOP = "machine:m_laptop";
+
+describe("every computer at once (ADR-115)", () => {
+  beforeEach(async () => {
+    window.localStorage.clear();
+    window.history.replaceState(null, "", "/");
+    fake.made.length = 0;
+    vi.resetModules();
+    store = await import("./appStore");
+    const { keepMachine, startConnection } = store;
+    fake.lists.local = [thread("t_1", "host_desk", "On the desktop")];
+    // The laptop's journal happens to use the same id: ids are per daemon.
+    fake.lists.laptop = [thread("t_1", "host_laptop", "On the laptop")];
+    startConnection();
+    const local = clientNamed("local");
+    for (const listener of local.handlers.status) listener(online());
+    for (const listener of local.handlers.ready) listener(ready("host_desk", "m_desk"));
+    await settle();
+    keepMachine(
+      LAPTOP,
+      { name: "Laptop" },
+      () => fake.makeClient("laptop", fake.answerFor("laptop")) as unknown as ReinClient,
+    );
+    const laptop = clientNamed("laptop");
+    for (const listener of laptop.handlers.status) listener(online());
+    for (const listener of laptop.handlers.ready) listener(ready("host_laptop", "m_laptop", false));
+    await settle();
+  });
+
+  it("keeps another computer connected in the background with its own list", () => {
+    const laptop = clientNamed("laptop");
+    expect(laptop.started).toBe(1);
+    expect(laptop.background).toBe(true);
+    const state = store.getState();
+    expect(state.focus).toBe("local");
+    expect(state.threads.t_1?.title).toBe("On the desktop");
+    expect(state.elsewhere[LAPTOP]?.threads.t_1?.title).toBe("On the laptop");
+    // Its hello said it is often offline; the device remembers that.
+    expect(state.machines[LAPTOP]).toMatchObject({ name: "Laptop", alwaysOn: false });
+  });
+
+  it("lists both computers' threads once each, even with the same id", () => {
+    const state = store.getState();
+    const others = Object.entries(state.elsewhere).map(([key, slice]) => ({
+      key,
+      threads: slice.threads,
+      hosts: slice.hosts,
+    }));
+    const merged = mergeMachineRows({ threads: state.threads, hosts: state.hosts }, others);
+    const parts = inboxForState({ ...merged, dropOverlay: null, ui: state.ui }, Date.now(), {
+      workingSection: false,
+      groupByProject: false,
+    });
+    const titles = Object.values(parts)
+      .flat()
+      .map((row) => row.title)
+      .sort();
+    expect(titles).toEqual(["On the desktop", "On the laptop"]);
+    const scoped = scopedThreadId(LAPTOP, "t_1");
+    expect(merged.threads[scoped]?.host).toBe(`host_laptop@@${LAPTOP}`);
+    expect(merged.hosts[`host_laptop@@${LAPTOP}`]?.name).toBe("host_laptop");
+    expect(store.summaryOf(scoped)?.title).toBe("On the laptop");
+    expect(store.everyThread(state)).toHaveLength(2);
+  });
+
+  it("applies a background computer's events to its own copy only", async () => {
+    const laptop = clientNamed("laptop");
+    const renamed = { ...thread("t_1", "host_laptop", "Laptop, renamed") };
+    for (const listener of laptop.handlers.event)
+      listener({ seq: 9, event: { type: "thread_upserted", ...renamed } } as EventEnvelope);
+    await settle();
+    expect(store.getState().threads.t_1?.title).toBe("On the desktop");
+    expect(store.getState().elsewhere[LAPTOP]?.threads.t_1?.title).toBe("Laptop, renamed");
+  });
+
+  it("draws nothing for a background computer's streamed tokens", async () => {
+    const laptop = clientNamed("laptop");
+    let updates = 0;
+    const stop = store.store.subscribe(() => {
+      updates += 1;
+    });
+    // 200 tokens of a thread nobody here has open: no list row changes.
+    for (let index = 0; index < 200; index += 1) {
+      for (const listener of laptop.handlers.event)
+        listener({
+          seq: 100 + index,
+          event: {
+            type: "message_delta",
+            thread_id: "t_1",
+            turn_id: "turn_1",
+            item_id: "item_1",
+            text: "x",
+          },
+        } as unknown as EventEnvelope);
+    }
+    await settle();
+    stop();
+    expect(updates).toBe(0);
+  });
+
+  it("opens another computer's thread with no new handshake or list", async () => {
+    const laptop = clientNamed("laptop");
+    const local = clientNamed("local");
+    const made = fake.made.length;
+    const listsBefore = laptop.requests.filter((body) => body.type === "list_threads").length;
+
+    store.openThread(scopedThreadId(LAPTOP, "t_1"));
+    await settle();
+
+    const state = store.getState();
+    expect(state.focus).toBe(LAPTOP);
+    expect(state.ui.route).toEqual({ kind: "thread", threadId: "t_1" });
+    expect(state.threads.t_1?.title).toBe("On the laptop");
+    expect(state.elsewhere.local?.threads.t_1?.title).toBe("On the desktop");
+    // The same clients: nothing was rebuilt or re-dialed, and the list was not read again.
+    expect(fake.made.length).toBe(made);
+    expect(laptop.started).toBe(1);
+    expect(laptop.requests.filter((body) => body.type === "list_threads").length).toBe(listsBefore);
+    expect(laptop.background).toBe(false);
+    expect(local.background).toBe(true);
+    // Its hello was replayed for the features bound to the front, and the
+    // store did not read its list again for it.
+    expect(laptop.requests.filter((body) => body.type === "list_threads").length).toBe(listsBefore);
+    // The thread's own log is read on its own computer, by its own id.
+    expect(
+      laptop.requests.some((body) => body.type === "get_thread" && body.thread_id === "t_1"),
+    ).toBe(true);
+    expect(local.requests.some((body) => body.type === "get_thread")).toBe(false);
+  });
+
+  it("sends another computer's events to its copy after it left the front", async () => {
+    const local = clientNamed("local");
+    store.focusMachine(LAPTOP);
+    const renamed = thread("t_1", "host_desk", "Desktop, renamed");
+    for (const listener of local.handlers.event)
+      listener({ seq: 3, event: { type: "thread_upserted", ...renamed } } as EventEnvelope);
+    await settle();
+    expect(store.getState().threads.t_1?.title).toBe("On the laptop");
+    expect(store.getState().elsewhere.local?.threads.t_1?.title).toBe("Desktop, renamed");
+    // And back: the desktop's list, as its events left it.
+    store.focusMachine("local");
+    expect(store.getState().threads.t_1?.title).toBe("Desktop, renamed");
+  });
+
+  it("acts on another computer's row through that computer, by its own id", async () => {
+    const laptop = clientNamed("laptop");
+    const local = clientNamed("local");
+    await store.settleThread(scopedThreadId(LAPTOP, "t_1"));
+    expect(laptop.requests).toContainEqual({ type: "settle_thread", thread_id: "t_1" });
+    expect(local.requests.some((body) => body.type === "settle_thread")).toBe(false);
+    expect(store.getState().focus).toBe("local");
+
+    store.visitThread(scopedThreadId(LAPTOP, "t_1"));
+    expect(laptop.requests).toContainEqual({ type: "visit_thread", thread_id: "t_1" });
+  });
+
+  it("hands the front to this device's own daemon when the computer in front goes", () => {
+    store.focusMachine(LAPTOP);
+    const laptop = clientNamed("laptop");
+    store.releaseMachine(LAPTOP);
+    expect(store.getState().focus).toBe("local");
+    expect(laptop.stopped).toBe(1);
+    expect(store.getState().elsewhere[LAPTOP]).toBeUndefined();
+    expect(store.getState().machines[LAPTOP]).toBeUndefined();
+  });
+
+  it("sends a reply queued on a computer through it after another comes to the front", async () => {
+    const laptop = clientNamed("laptop");
+    const local = clientNamed("local");
+    store.focusMachine(LAPTOP);
+    for (const listener of laptop.handlers.status) listener({ ...online(), status: "offline" });
+    expect(await store.sendMessage("t_1", "from the laptop")).toBe("queued");
+    // Send and next: the desktop is in front before the laptop answers.
+    store.focusMachine("local");
+    for (const listener of laptop.handlers.status) listener(online());
+    await settle();
+    await settle();
+
+    expect(laptop.requests).toContainEqual(
+      expect.objectContaining({ type: "send_message", thread_id: "t_1", text: "from the laptop" }),
+    );
+    expect(local.requests.some((body) => body.type === "send_message")).toBe(false);
+    // Its row is the laptop's, marked sent there; the desktop's thread of the
+    // same id shows nothing of it.
+    expect(store.getState().elsewhere[LAPTOP]?.logs.t_1?.pending).toEqual([
+      expect.objectContaining({ text: "from the laptop", sending: false, waiting: false }),
+    ]);
+    expect(store.getState().logs.t_1?.pending ?? []).toEqual([]);
+  });
+
+  it("never reports a reply as Not sent because another computer is in front", async () => {
+    const laptop = clientNamed("laptop");
+    store.focusMachine(LAPTOP);
+    for (const listener of laptop.handlers.status) listener({ ...online(), status: "offline" });
+    expect(await store.sendMessage("t_1", "still waiting")).toBe("queued");
+    store.focusMachine("local");
+    await settle();
+    // The laptop is still out of reach: the reply waits on its row there.
+    expect(store.getState().elsewhere[LAPTOP]?.logs.t_1?.pending).toEqual([
+      expect.objectContaining({ text: "still waiting", waiting: true }),
+    ]);
+    expect(store.getState().elsewhere[LAPTOP]?.logs.t_1?.pending[0]?.unsent).toBeFalsy();
+    await settle();
+    // Nothing was sent to the desktop's daemon under the laptop's id, and the
+    // reply was not given up on: once the laptop answers, it goes there.
+    expect(clientNamed("local").requests.some((body) => body.type === "send_message")).toBe(false);
+    for (const listener of laptop.handlers.status) listener(online());
+    await settle();
+    await settle();
+    expect(laptop.requests).toContainEqual(
+      expect.objectContaining({ type: "send_message", text: "still waiting" }),
+    );
+  });
+
+  it("marks and clears an action on the computer it was sent to", async () => {
+    const laptop = clientNamed("laptop");
+    let answer: (value: unknown) => void = () => undefined;
+    laptop.request = vi.fn((body: Body) => {
+      laptop.requests.push(body);
+      return new Promise((resolve) => {
+        answer = resolve;
+      });
+    });
+    const settling = store.settleThread(scopedThreadId(LAPTOP, "t_1"));
+    expect(store.getState().elsewhere[LAPTOP]?.pendingActions.t_1).toBe("settle");
+    expect(Object.values(store.getState().pendingActions).filter(Boolean)).toEqual([]);
+    // The laptop comes to the front while its answer is on the way.
+    store.focusMachine(LAPTOP);
+    expect(store.getState().pendingActions.t_1).toBe("settle");
+    answer({ type: "ok" });
+    await settling;
+    const state = store.getState();
+    expect(state.pendingActions.t_1).toBeUndefined();
+    expect(Object.values(state.elsewhere.local?.pendingActions ?? {}).filter(Boolean)).toEqual([]);
+  });
+
+  it("asks for thread extras on the thread's own computer", async () => {
+    const extras = await import("@/features/threads/extras");
+    const laptop = clientNamed("laptop");
+    const local = clientNamed("local");
+    const side = { ...thread("t_side", "host_laptop", "A side question"), side_chat_of: "t_1" };
+    laptop.request = vi.fn(async (body: Body) => {
+      laptop.requests.push(body);
+      if (body.type === "start_side_chat") {
+        return { type: "thread_forked", thread_id: "t_side", summary: side };
+      }
+      if (body.type === "regenerate_thread_title") {
+        return {
+          type: "thread_renamed",
+          summary: thread("t_1", "host_laptop", "A better title"),
+        };
+      }
+      return { type: "ok" };
+    });
+
+    await extras.regenerateTitle(scopedThreadId(LAPTOP, "t_1"));
+    expect(laptop.requests).toContainEqual({ type: "regenerate_thread_title", thread_id: "t_1" });
+    expect(store.getState().elsewhere[LAPTOP]?.threads.t_1?.title).toBe("A better title");
+    expect(store.getState().threads.t_1?.title).toBe("On the desktop");
+
+    const id = await extras.startSideChat(scopedThreadId(LAPTOP, "t_1"), null, "why?");
+    expect(id).toBe(scopedThreadId(LAPTOP, "t_side"));
+    expect(laptop.requests).toContainEqual(
+      expect.objectContaining({ type: "start_side_chat", thread_id: "t_1" }),
+    );
+    expect(local.requests.some((body) => body.type.includes("side_chat"))).toBe(false);
+    expect(store.getState().elsewhere[LAPTOP]?.threads.t_side).toBeDefined();
+    expect(store.getState().threads.t_side).toBeUndefined();
+    // In the merged list the side chat names its own thread, on its own computer.
+    const merged = mergedRows(store.getState());
+    expect(merged.threads[scopedThreadId(LAPTOP, "t_side")]?.side_chat_of).toBe(
+      scopedThreadId(LAPTOP, "t_1"),
+    );
+  });
+
+  it("opens a side chat named by a notification on its own computer", async () => {
+    const sideChats = await import("@/features/sideChats/sideChatStore");
+    const side = { ...thread("t_side", "host_laptop"), side_chat_of: "t_1" };
+    const laptop = clientNamed("laptop");
+    for (const listener of laptop.handlers.event)
+      listener({ seq: 20, event: { type: "thread_upserted", ...side } } as EventEnvelope);
+    await settle();
+
+    sideChats.openThreadOrSideChat(scopedThreadId(LAPTOP, "t_side"));
+    const state = store.getState();
+    expect(state.focus).toBe(LAPTOP);
+    expect(state.ui.route.kind).toBe("thread");
+    expect(["t_1", "t_side"]).toContain(
+      state.ui.route.kind === "thread" ? state.ui.route.threadId : null,
+    );
+    expect(sideChats.selectedSideChat("t_1")).toBe("t_side");
+    // The desktop's thread of the same id keeps no choice of the laptop's.
+    store.focusMachine("local");
+    expect(sideChats.selectedSideChat("t_1")).toBeUndefined();
+  });
+
+  it("drops the MCP approvals of the computer that left the front", async () => {
+    const mcp = await import("@/features/mcp/store");
+    mcp.setMcpRequesterForTests(() => new Promise(() => undefined));
+    mcp.ensureMcpEvents();
+    mcp.applyMcpEvent({
+      type: "mcp_share_approval_requested",
+      approval: {
+        approval_id: "ap_1",
+        machine: "host_desk",
+        server: "playwright",
+        tool: "browse",
+        arguments_preview: "{}",
+        requested_at: "2026-01-01T00:00:00.000Z",
+        expires_at: "2099-01-01T00:00:00.000Z",
+      },
+    } as never);
+    expect(mcp.getMcpState().approvals).toHaveLength(1);
+    // A computer that has not answered yet: no hello to replay, nothing read.
+    store.keepMachine(
+      "machine:m_box",
+      { name: "Box" },
+      () => fake.makeClient("box", fake.answerFor("box")) as unknown as ReinClient,
+    );
+    store.focusMachine("machine:m_box");
+    expect(mcp.getMcpState().approvals).toEqual([]);
+    mcp.stopMcpEvents();
+    mcp.setMcpRequesterForTests(null);
+  });
+
+  it("keeps a background computer's feature frames out of the front's stores", async () => {
+    const frames = await import("@/lib/client/frames");
+    const models = await import("@/features/models/modelStore");
+    const schedules = await import("@/features/schedules/store");
+    const usage = await import("@/features/usage/usageStore");
+    models.startModelWatch();
+    usage.startUsageWatch();
+    const stopSchedules = frames.onScheduleFrame(schedules.applyScheduleEvent);
+    const local = clientNamed("local");
+    const laptop = clientNamed("laptop");
+    const catalog = {
+      harness: "claude_code",
+      status: "ready",
+      models: [
+        { id: "laptop-only", display_name: null, description: null, is_default: true, efforts: [] },
+      ],
+      source: { kind: "harness" },
+      fetched_at: "2026-01-01T00:00:00.000Z",
+      error: null,
+      refreshing: false,
+      revision: 999,
+    } as never;
+    const task = { task_id: "task_laptop", name: "Laptop task" } as never;
+    const limit = {
+      harness: "claude_code",
+      thread_id: "t_1",
+      observed_at: "2026-01-01T00:00:00.000Z",
+    } as never;
+    const modelsBefore = models.getModelState();
+    const schedulesBefore = schedules.getSchedulesState();
+    const usageBefore = usage.getUsageState();
+    const listsBefore = local.requests.filter((body) => body.type === "list_threads").length;
+    const laptopListsBefore = laptop.requests.filter((body) => body.type === "list_threads").length;
+
+    frames.emitHarnessModelsFrame(laptop, catalog);
+    frames.emitScheduleFrame(laptop, { kind: "upserted", task });
+    frames.emitUsageFrame(laptop, { type: "schedule_changed", schedule: null });
+    frames.emitUsageFrame(laptop, { type: "limit_status", status: limit });
+    frames.emitUsageFrame(laptop, {
+      type: "usage_tick",
+      thread_id: "t_1",
+      run_id: "r_1",
+      usage: { input_tokens: 1, output_tokens: 1 },
+      tps: 1,
+      elapsed_ms: 1,
+      tool_ms: 0,
+      at: "2026-01-01T00:00:00.000Z",
+    } as never);
+    await settle();
+
+    expect(models.getModelState()).toBe(modelsBefore);
+    expect(schedules.getSchedulesState()).toBe(schedulesBefore);
+    expect(usage.getUsageState()).toBe(usageBefore);
+    expect(local.requests.filter((body) => body.type === "list_threads")).toHaveLength(listsBefore);
+    expect(laptop.requests.filter((body) => body.type === "list_threads")).toHaveLength(
+      laptopListsBefore,
+    );
+
+    // The same frames from the computer in front land.
+    frames.emitScheduleFrame(local, { kind: "upserted", task });
+    expect(schedules.getSchedulesState().tasks).toHaveLength(1);
+    frames.emitUsageFrame(local, { type: "schedule_changed", schedule: null });
+    await settle();
+    expect(local.requests.filter((body) => body.type === "list_threads").length).toBe(
+      listsBefore + 1,
+    );
+    stopSchedules();
+  });
+
+  it("splits merged ids back into computer and thread", () => {
+    expect(splitThreadId("t_9")).toEqual({ machine: null, threadId: "t_9" });
+    expect(splitThreadId(scopedThreadId(LAPTOP, "t_9"))).toEqual({
+      machine: LAPTOP,
+      threadId: "t_9",
+    });
+  });
+});
+
+describe("each computer streams only its own open threads (ADR-114, ADR-115)", () => {
+  const BOX = "machine:m_box";
+
+  /** Every set a client sent with `watch_threads`, in order. */
+  function watches(name: string): string[][] {
+    return clientNamed(name)
+      .requests.filter((body) => body.type === "watch_threads")
+      .map((body) => body.thread_ids as string[]);
+  }
+
+  function lastWatch(name: string): string[] | undefined {
+    return watches(name).at(-1);
+  }
+
+  /** What the next subscribe on this client would name. */
+  function subscribeSet(name: string): readonly string[] {
+    const follow = clientNamed(name).follow as (() => readonly string[]) | null;
+    if (!follow) throw new Error(`${name} names no follow set`);
+    return follow();
+  }
+
+  function listCount(name: string): number {
+    return clientNamed(name).requests.filter((body) => body.type === "list_threads").length;
+  }
+
+  /** A handshake, whose subscribe named the set the client follows then, as the real one does. */
+  function connect(name: string, info: ReadInfoPatch, hostId: string, machineId: string | null) {
+    const app = clientNamed(name);
+    for (const listener of app.handlers.status) listener(online());
+    const followedThreads = [...subscribeSet(name)].sort();
+    for (const listener of app.handlers.ready)
+      listener({ ...ready(hostId, machineId), followedThreads, ...info });
+  }
+
+  type ReadInfoPatch = Partial<ReadyInfo>;
+
+  beforeEach(async () => {
+    window.localStorage.clear();
+    window.history.replaceState(null, "", "/");
+    fake.made.length = 0;
+    vi.resetModules();
+    store = await import("./appStore");
+    fake.lists.local = [thread("t_1", "host_desk", "On the desktop")];
+    fake.lists.laptop = [
+      thread("t_1", "host_laptop", "Laptop one"),
+      thread("t_2", "host_laptop", "Laptop two"),
+    ];
+    fake.lists.box = [thread("t_5", "host_box", "On the box")];
+    store.startConnection();
+    connect("local", { journalId: "j_desk", daemonBootId: "boot_desk" }, "host_desk", "m_desk");
+    await settle();
+    store.keepMachine(
+      LAPTOP,
+      { name: "Laptop" },
+      () => fake.makeClient("laptop", fake.answerFor("laptop")) as unknown as ReinClient,
+    );
+    connect(
+      "laptop",
+      { journalId: "j_laptop", daemonBootId: "boot_l1" },
+      "host_laptop",
+      "m_laptop",
+    );
+    store.keepMachine(
+      BOX,
+      { name: "Box" },
+      () => fake.makeClient("box", fake.answerFor("box")) as unknown as ReinClient,
+    );
+    connect("box", { journalId: "j_box", daemonBootId: "boot_box" }, "host_box", "m_box");
+    await settle();
+  });
+
+  it("has each computer follow only the threads open for it", async () => {
+    store.openThread("t_1");
+    await settle();
+    expect(lastWatch("local")).toEqual(["t_1"]);
+
+    // The laptop's own t_2, opened from the merged list: it comes to the
+    // front, and the desktop keeps following the log it still holds.
+    store.openThread(scopedThreadId(LAPTOP, "t_2"));
+    await settle();
+    expect(store.getState().focus).toBe(LAPTOP);
+    expect(lastWatch("laptop")).toEqual(["t_2"]);
+    expect(lastWatch("local")).toEqual(["t_1"]);
+    // The same id on the other computer is never named to the wrong one.
+    expect(watches("local").flat()).not.toContain("t_2");
+    expect(watches("laptop").flat()).not.toContain("t_1");
+    // And a reconnect's subscribe names each computer's own set.
+    expect(subscribeSet("local")).toEqual(["t_1"]);
+    expect(subscribeSet("laptop")).toEqual(["t_2"]);
+    expect(subscribeSet("box")).toEqual([]);
+  });
+
+  it("checks both computers' sets again when the front changes", async () => {
+    store.openThread("t_1");
+    await settle();
+    store.focusMachine(LAPTOP);
+    await settle();
+    // The desktop's held log went to the back with it: still followed there.
+    expect(store.getState().elsewhere.local?.logs.t_1).toBeDefined();
+    expect(subscribeSet("local")).toEqual(["t_1"]);
+    expect(subscribeSet("laptop")).toEqual([]);
+
+    // The desktop's copy changes while it is in the back: only it is told.
+    const laptopSent = watches("laptop").length;
+    store.patchMachine("local", () => ({ logs: {} }));
+    await settle();
+    expect(lastWatch("local")).toEqual([]);
+    expect(watches("laptop")).toHaveLength(laptopSent);
+
+    // Opening on the laptop, now in front, tells the laptop alone.
+    store.openThread("t_1");
+    await settle();
+    expect(lastWatch("laptop")).toEqual(["t_1"]);
+    expect(lastWatch("local")).toEqual([]);
+
+    // And back: each keeps its own set, sent to its own daemon.
+    store.focusMachine("local");
+    store.ensureThread("t_1");
+    await settle();
+    expect(lastWatch("local")).toEqual(["t_1"]);
+    expect(lastWatch("laptop")).toEqual(["t_1"]);
+  });
+
+  it("follows nothing on a computer in the back whose threads nobody has open", async () => {
+    // Its subscribe named the empty set: summaries and the kinds always sent
+    // are all it streams, and opening threads elsewhere never changes that.
+    expect(subscribeSet("box")).toEqual([]);
+    store.openThread("t_1");
+    store.openThread(scopedThreadId(LAPTOP, "t_2"));
+    await settle();
+    expect(watches("box").flat()).toEqual([]);
+    expect(subscribeSet("box")).toEqual([]);
+  });
+
+  it("tells a computer that followed every thread to follow none", async () => {
+    // A hello that named no set (the connection followed every thread).
+    const box = clientNamed("box");
+    for (const listener of box.handlers.ready)
+      listener({ ...ready("host_box", "m_box"), journalId: "j_box", followedThreads: null });
+    await settle();
+    expect(lastWatch("box")).toEqual([]);
+  });
+
+  it("sends a daemon its own ids, never a merged-list id", async () => {
+    store.openThread(scopedThreadId(LAPTOP, "t_2"));
+    await settle();
+    // A scoped id held by mistake names nothing on this daemon.
+    const state = store.getState();
+    const log = state.logs.t_2;
+    if (!log) throw new Error("no log for t_2");
+    store.store.setState({
+      ...state,
+      logs: { ...state.logs, [scopedThreadId(BOX, "t_5")]: log },
+    });
+    await settle();
+    for (const name of ["local", "laptop", "box"]) {
+      for (const set of watches(name)) for (const id of set) expect(id).not.toContain("@@");
+      for (const id of subscribeSet(name)) expect(id).not.toContain("@@");
+    }
+    expect(lastWatch("laptop")).toEqual(["t_2"]);
+  });
+
+  it("keeps a background computer's list across its own restart only for the same run", async () => {
+    expect(listCount("laptop")).toBe(1);
+    const frontLists = listCount("local");
+
+    // A quick reconnect to the same daemon run: its list is kept.
+    connect(
+      "laptop",
+      { reconnected: true, resumedFrom: 40, journalId: "j_laptop", daemonBootId: "boot_l1" },
+      "host_laptop",
+      "m_laptop",
+    );
+    await settle();
+    expect(listCount("laptop")).toBe(1);
+    expect(store.getState().elsewhere[LAPTOP]?.threads.t_2?.title).toBe("Laptop two");
+
+    // The laptop's daemon restarted: its list is read again.
+    connect(
+      "laptop",
+      { reconnected: true, resumedFrom: 41, journalId: "j_laptop", daemonBootId: "boot_l2" },
+      "host_laptop",
+      "m_laptop",
+    );
+    await settle();
+    expect(listCount("laptop")).toBe(2);
+    // That list is the new run's own, so the next resume keeps it.
+    connect(
+      "laptop",
+      { reconnected: true, resumedFrom: 42, journalId: "j_laptop", daemonBootId: "boot_l2" },
+      "host_laptop",
+      "m_laptop",
+    );
+    await settle();
+    expect(listCount("laptop")).toBe(2);
+
+    // None of that touched the desktop's list, or its own warm resume.
+    expect(listCount("local")).toBe(frontLists);
+    connect(
+      "local",
+      { reconnected: true, resumedFrom: 9, journalId: "j_desk", daemonBootId: "boot_desk" },
+      "host_desk",
+      "m_desk",
+    );
+    await settle();
+    expect(listCount("local")).toBe(frontLists);
+
+    // Brought to the front, the laptop keeps its marks: a resume to the
+    // same run keeps its list there too.
+    store.focusMachine(LAPTOP);
+    connect(
+      "laptop",
+      { reconnected: true, resumedFrom: 43, journalId: "j_laptop", daemonBootId: "boot_l2" },
+      "host_laptop",
+      "m_laptop",
+    );
+    await settle();
+    expect(listCount("laptop")).toBe(2);
+  });
+
+  describe("a thread started here whose computer then went to the back", () => {
+    /** `get_thread` requests for `threadId` a client sent. */
+    function reads(name: string, threadId: string): number {
+      return clientNamed(name).requests.filter(
+        (body) => body.type === "get_thread" && body.thread_id === threadId,
+      ).length;
+    }
+
+    /**
+     * Starts a thread on the desktop whose `create_thread` stays unanswered
+     * until `answer` is called, then brings the laptop to the front.
+     */
+    async function startThenLeave() {
+      store.store.setState({ ...store.getState(), threadLifecycle: 5 });
+      const summary = thread("t_new", "host_desk", "Fix the build");
+      fake.lists.local = [...(fake.lists.local ?? []), summary];
+      const local = clientNamed("local");
+      const answerLocal = fake.answerFor("local");
+      let reply: (body: unknown) => void = () => undefined;
+      (local.request as ReturnType<typeof vi.fn>).mockImplementation(async (body: Body) => {
+        local.requests.push(body);
+        if (body.type === "create_thread") return new Promise((resolve) => (reply = resolve));
+        return answerLocal(body);
+      });
+      const started = store.startThread({
+        host: "host_desk" as never,
+        harness: "claude_code",
+        workspacePath: "~/code",
+        model: "claude-sonnet-4-5",
+        prompt: "Fix the build",
+      });
+      await settle();
+      const tempId = Object.keys(store.getState().threads).find((id) =>
+        id.startsWith("local-thread-"),
+      );
+      if (!tempId) throw new Error("no optimistic row");
+      expect(store.openedThreadsForTests()).toContain(tempId);
+      const create = local.requests.find((body) => body.type === "create_thread");
+      const startId = create?.start_id as string | undefined;
+      if (!startId) throw new Error("the start carried no start id");
+      store.focusMachine(LAPTOP);
+      await settle();
+      const upsert = () => {
+        for (const listener of local.handlers.event)
+          listener({
+            seq: 50,
+            event: { type: "thread_upserted", ...summary, start_id: startId },
+          } as EventEnvelope);
+      };
+      const answer = async () => {
+        reply({ type: "thread_created", thread_id: "t_new", summary });
+        await started;
+        await settle();
+      };
+      return { tempId, upsert, answer };
+    }
+
+    it("reads a start its summary adopted in the back on its own computer, once in front", async () => {
+      const { upsert, answer } = await startThenLeave();
+      upsert();
+      await settle();
+      expect(store.getState().elsewhere.local?.logs.t_new).toBeDefined();
+      // The laptop's `t_new`, if any, is another thread: it is never read.
+      expect(reads("laptop", "t_new")).toBe(0);
+      expect(reads("local", "t_new")).toBe(0);
+
+      store.focusMachine("local");
+      await settle();
+      expect(reads("local", "t_new")).toBe(1);
+      expect(reads("laptop", "t_new")).toBe(0);
+      await answer();
+    });
+
+    it("never reads a start from the front when adopting it in the back threw", async () => {
+      const { upsert, answer } = await startThenLeave();
+      const { onThreadDraftMoved } = await import("@/lib/drafts");
+      // Moving the start's draft to its real id fails mid-adoption (a tray
+      // that can't persist), so the fold throws after the start was adopted.
+      const stop = onThreadDraftMoved(() => {
+        throw new Error("storage refused");
+      });
+      upsert();
+      expect(() => store.flushEvents()).toThrow("storage refused");
+      stop();
+      // The next flush, of an event from the computer in front, must not
+      // read the start there: the laptop's `t_new` is another thread.
+      const laptop = clientNamed("laptop");
+      for (const listener of laptop.handlers.event)
+        listener({
+          seq: 60,
+          event: {
+            type: "thread_upserted",
+            ...thread("t_2", "host_laptop", "Another on the laptop"),
+          },
+        } as EventEnvelope);
+      store.flushEvents();
+      await settle();
+      expect(reads("laptop", "t_new")).toBe(0);
+
+      store.focusMachine("local");
+      await settle();
+      expect(reads("laptop", "t_new")).toBe(0);
+      await answer();
+    });
+
+    it("reads a start its reply adopted in the back on its own computer, once in front", async () => {
+      const { answer } = await startThenLeave();
+      await answer();
+      expect(store.getState().elsewhere.local?.logs.t_new).toBeDefined();
+      expect(reads("laptop", "t_new")).toBe(0);
+      expect(reads("local", "t_new")).toBe(0);
+
+      store.focusMachine("local");
+      await settle();
+      expect(reads("local", "t_new")).toBe(1);
+      expect(reads("laptop", "t_new")).toBe(0);
+    });
+
+    it("asks the start's own connection, not the one in front, whether to read it again", async () => {
+      // An older daemon in front follows every thread; the desktop in the
+      // back follows only its own, so its adopted start must be read again.
+      const { upsert, answer } = await startThenLeave();
+      clientNamed("laptop").threadWatch = false;
+      upsert();
+      await settle();
+      expect(reads("laptop", "t_new")).toBe(0);
+      store.focusMachine("local");
+      await settle();
+      expect(reads("local", "t_new")).toBe(1);
+      await answer();
+    });
+
+    it.each(["summary", "reply"] as const)(
+      "keeps the start's place in its own computer's opened order (adopted by its %s)",
+      async (adopt) => {
+        const { tempId, upsert, answer } = await startThenLeave();
+        if (adopt === "summary") upsert();
+        else await answer();
+        await settle();
+        // The laptop's opened order is its own; nothing of the desktop's lands in it.
+        expect(store.openedThreadsForTests()).not.toContain("t_new");
+        expect(store.openedThreadsForTests()).not.toContain(tempId);
+
+        store.focusMachine("local");
+        await settle();
+        // The new thread kept its place under its real id, so the cap does
+        // not drop it first as a log the person never opened.
+        expect(store.openedThreadsForTests()).toContain("t_new");
+        expect(store.openedThreadsForTests()).not.toContain(tempId);
+        if (adopt === "summary") await answer();
+      },
+    );
+  });
+});
+
+describe("a computer that is often offline, at start (T3's rule)", () => {
+  beforeEach(async () => {
+    window.localStorage.clear();
+    window.history.replaceState(null, "", "/");
+    // The desktop's daemon said before that it is often offline.
+    window.localStorage.setItem("rein.machines.always-on", JSON.stringify({ local: false }));
+    fake.made.length = 0;
+    fake.lists.laptop = [thread("t_9", "host_laptop", "On the laptop")];
+    vi.resetModules();
+    store = await import("./appStore");
+    store.startConnection();
+    store.keepMachine(
+      LAPTOP,
+      { name: "Laptop" },
+      () => fake.makeClient("laptop", fake.answerFor("laptop")) as unknown as ReinClient,
+    );
+  });
+
+  it("does not hold the app: the first computer that answers comes to the front", async () => {
+    const laptop = clientNamed("laptop");
+    for (const listener of laptop.handlers.status) listener(online());
+    for (const listener of laptop.handlers.ready) listener(ready("host_laptop", "m_laptop"));
+    await settle();
+    expect(store.getState().focus).toBe(LAPTOP);
+    expect(store.getState().threads.t_9?.title).toBe("On the laptop");
+  });
+
+  it("stays while the person reads one of its threads", async () => {
+    store.navigate({ kind: "thread", threadId: "t_1" });
+    const laptop = clientNamed("laptop");
+    for (const listener of laptop.handlers.status) listener(online());
+    await settle();
+    expect(store.getState().focus).toBe("local");
+  });
+});
+
+describe("replies held across a restart (ADR-093, ADR-115)", () => {
+  function holdReply(hostId: string, threadId: string, reply: Record<string, unknown>) {
+    window.localStorage.setItem(
+      `rein.heldReplies.v1.${hostId}.${threadId}`,
+      JSON.stringify([
+        {
+          attachments: [],
+          at: "2026-01-01T00:00:00.000Z",
+          since: Date.now(),
+          maybeSent: false,
+          maybeSentUnkeyed: false,
+          status: "waiting",
+          ...reply,
+        },
+      ]),
+    );
+  }
+
+  async function boot(): Promise<void> {
+    fake.made.length = 0;
+    fake.lists.local = [thread("t_1", "host_desk", "On the desktop")];
+    fake.lists.laptop = [thread("t_1", "host_laptop", "On the laptop")];
+    vi.resetModules();
+    store = await import("./appStore");
+    store.startConnection();
+    const local = clientNamed("local");
+    for (const listener of local.handlers.status) listener(online());
+    for (const listener of local.handlers.ready) listener(ready("host_desk", "m_desk"));
+    await settle();
+  }
+
+  beforeEach(() => {
+    window.localStorage.clear();
+    window.history.replaceState(null, "", "/");
+  });
+
+  it("brings a background computer's reply back on its own row and sends it there", async () => {
+    holdReply("host_laptop", "t_1", {
+      clientMessageId: "c_laptop",
+      text: "kept for the laptop",
+      daemonMachineId: "m_laptop",
+      machine: LAPTOP,
+    });
+    await boot();
+    const local = clientNamed("local");
+    expect(store.getState().logs.t_1?.pending ?? []).toEqual([]);
+    store.keepMachine(
+      LAPTOP,
+      { name: "Laptop" },
+      () => fake.makeClient("laptop", fake.answerFor("laptop")) as unknown as ReinClient,
+    );
+    expect(store.getState().elsewhere[LAPTOP]?.logs.t_1?.pending).toEqual([
+      expect.objectContaining({ text: "kept for the laptop", waiting: true }),
+    ]);
+    const laptop = clientNamed("laptop");
+    for (const listener of laptop.handlers.status) listener(online());
+    for (const listener of laptop.handlers.ready) listener(ready("host_laptop", "m_laptop"));
+    await settle();
+    await settle();
+    expect(laptop.requests).toContainEqual(
+      expect.objectContaining({ type: "send_message", client_message_id: "c_laptop" }),
+    );
+    expect(local.requests.some((body) => body.type === "send_message")).toBe(false);
+  });
+
+  it("reads a reply kept before computers were told apart as the one in front's", async () => {
+    holdReply("host_desk", "t_1", {
+      clientMessageId: "c_old",
+      text: "from an older version",
+      daemonMachineId: "m_desk",
+    });
+    await boot();
+    await settle();
+    const local = clientNamed("local");
+    expect(local.requests).toContainEqual(
+      expect.objectContaining({ type: "send_message", client_message_id: "c_old" }),
+    );
+    expect(store.getState().logs.t_1?.pending).toEqual([
+      expect.objectContaining({ text: "from an older version" }),
+    ]);
+    const stored = window.localStorage.getItem("rein.heldReplies.v1.host_desk.t_1");
+    expect(stored).toBeNull();
+  });
+});
+
+describe("the computer a new thread starts on", () => {
+  const on =
+    (...keys: string[]) =>
+    (key: string) =>
+      keys.includes(key);
+
+  it("prefers the last one used only while it is online", () => {
+    expect(
+      defaultNewThreadMachine(
+        [LOCAL_MACHINE, LAPTOP],
+        LOCAL_MACHINE,
+        on(LOCAL_MACHINE, LAPTOP),
+        LAPTOP,
+      ),
+    ).toBe(LAPTOP);
+    expect(
+      defaultNewThreadMachine([LOCAL_MACHINE, LAPTOP], LAPTOP, on(LOCAL_MACHINE), LAPTOP),
+    ).toBe(LOCAL_MACHINE);
+  });
+
+  it("falls back on one that is online when this device has no daemon", () => {
+    const box = "machine:m_box";
+    expect(defaultNewThreadMachine([LAPTOP, box], LAPTOP, on(box), LAPTOP)).toBe(box);
+    expect(defaultNewThreadMachine([LAPTOP, box], LAPTOP, on(), null)).toBe(LAPTOP);
+  });
+});

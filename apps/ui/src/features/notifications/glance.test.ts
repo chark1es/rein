@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { ThreadSummary } from "@/gen";
 import { threadSummary } from "@/test/threadSummary";
-import { buildGlance, GLANCE_ROWS } from "./glance";
+import { buildGlance, GLANCE_ROWS, glanceThreads } from "./glance";
 
 const now = Date.parse("2026-12-08T12:00:00Z");
 
@@ -121,5 +121,39 @@ describe("the glance snapshot", () => {
       stale: "<settings:glance.stale>",
       title: "<settings:glance.title>",
     });
+  });
+});
+
+describe("the threads the glance reads (ADR-115)", () => {
+  const thread = (id: string, title: string) => threadSummary({ thread_id: id, title });
+
+  it("waits until some computer has sent its list", () => {
+    expect(glanceThreads({ threads: {}, lastSyncAt: null })).toBeNull();
+    expect(
+      glanceThreads({
+        threads: {},
+        lastSyncAt: null,
+        elsewhere: { "machine:m_laptop": { threads: {}, lastSyncAt: 5 } },
+      }),
+    ).toEqual({});
+  });
+
+  it("reads every connected computer's threads, each under its own computer", () => {
+    const threads = glanceThreads({
+      focus: "local",
+      threads: { t_1: thread("t_1", "On the desktop") },
+      lastSyncAt: 1,
+      elsewhere: {
+        "machine:m_laptop": { threads: { t_1: thread("t_1", "On the laptop") }, lastSyncAt: 2 },
+      },
+    });
+    expect(Object.keys(threads ?? {}).sort()).toEqual(["t_1@@local", "t_1@@machine:m_laptop"]);
+    const rows = buildGlance(threads ?? {}, Date.now()).rows;
+    expect(rows.map((row) => row.url)).not.toContain("rein://thread/t_1");
+  });
+
+  it("keeps a single computer's ids as they were", () => {
+    const own = { t_1: thread("t_1", "Only one") };
+    expect(glanceThreads({ focus: "local", threads: own, lastSyncAt: 1, elsewhere: {} })).toBe(own);
   });
 });

@@ -56,7 +56,8 @@
     "dot": {
       "online": "在线",
       "unreachable": "无法连接",
-      "offline": "离线"
+      "offline": "离线",
+      "asleep": "休眠中"
     },
     "path": {
       "tailscale": "Tailscale",
@@ -75,7 +76,6 @@
       "unreachableMobile": "无法连接 <b>{{name}}</b>。断开连接以停止使用它。",
       "none": "还没有主机。在一台机器上运行 <code>{{command}}</code>。"
     },
-    "disconnect": "断开与 {{name}} 的连接",
     "signIn": "登录 rein-connect…",
     "pair": "配对设备…",
     "manage": "管理主机",
@@ -92,7 +92,8 @@
     },
     "errors": {
       "noNoiseKey": "{{name}} 尚未发布其连接密钥。请在该机器上重新运行 {{command}}。"
-    }
+    },
+    "removeHere": "从此设备移除 {{name}}"
   },
   "snoozed": {
     "wakesIn": "{{age}}后提醒",
@@ -171,6 +172,7 @@
     "settleTitle": "了结 {{title}}",
     "unsettleTitle": "取消了结 {{title}}",
     "wakeTitle": "取消 {{title}} 的稍后提醒",
+    "onMachine": "在 {{name}} 上",
     "pr": {
       "label": "{{repo}} 中的拉取请求 #{{number}}",
       "state": {
@@ -300,6 +302,9 @@
     "reconnectingUnnamed": "正在重新连接你的电脑",
     "unreachable": "无法访问 {{name}}",
     "unreachableUnnamed": "无法访问你的电脑"
+  },
+  "machines": {
+    "thisComputer": "这台电脑"
   },
   "extras": {
     "regenerateFailed": "无法生成新标题",
