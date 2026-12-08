@@ -109,6 +109,9 @@ function scopedSummary(machine: MachineKey, summary: ThreadSummary): ThreadSumma
     parent_thread_id:
       summary.parent_thread_id === null ? null : scopedThreadId(machine, summary.parent_thread_id),
   };
+  // A side chat names its thread on the same computer (ADR-112): scoped too,
+  // so the merged list files it under its own thread and no other.
+  if (summary.side_chat_of != null) copy.side_chat_of = scopedThreadId(machine, summary.side_chat_of);
   copies.set(summary, copy);
   return copy;
 }
@@ -355,15 +358,17 @@ export function writeLastNewThreadMachine(key: MachineKey): void {
 
 /**
  * The computer a new thread starts on: the one the last thread was started
- * on while it is still connected, else this device's own daemon, else the
- * one in front.
+ * on while it is online, else this device's own daemon, else one that is
+ * online (the one in front first), else the one in front.
  */
 export function defaultNewThreadMachine(
   connected: readonly MachineKey[],
   front: MachineKey | null,
+  online: (key: MachineKey) => boolean,
   last: MachineKey | null = readLastNewThreadMachine(),
 ): MachineKey | null {
-  if (last !== null && connected.includes(last)) return last;
+  if (last !== null && connected.includes(last) && online(last)) return last;
   if (connected.includes(LOCAL_MACHINE)) return LOCAL_MACHINE;
-  return front ?? connected[0] ?? null;
+  if (front !== null && online(front)) return front;
+  return connected.find(online) ?? front ?? connected[0] ?? null;
 }

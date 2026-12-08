@@ -120,6 +120,48 @@ describe("stale Live Updates are cleared", () => {
     expect(cancellations(invoke).at(-1)).toEqual(["th_one", "th_two"]);
   });
 
+  it("from every connected computer's list, not only the one in front (ADR-115)", async () => {
+    const { store, startDevicePush } = await freshApp();
+    startDevicePush();
+    receiveThreadList(store, { th_front: thread("working") });
+    /** The laptop's own list, kept current in the background by its own connection. */
+    const laptopList = (tab: ThreadTab, lastSyncAt: number) => {
+      const state = store.getState();
+      store.setState({
+        ...state,
+        elsewhere: {
+          "machine:m_laptop": {
+            ...state,
+            lastSyncAt,
+            threads: { th_laptop: thread(tab) } as unknown as typeof state.threads,
+          } as never,
+        },
+      });
+    };
+    laptopList("working", 5);
+    // A turn on the laptop, in the background, ends.
+    laptopList("done", 6);
+    expect(cancellations(invoke).at(-1)).toEqual(["th_laptop"]);
+  });
+
+  it("never for an id still working on another computer", async () => {
+    const { store, startDevicePush } = await freshApp();
+    startDevicePush();
+    receiveThreadList(store, { th_same: thread("working") });
+    const state = store.getState();
+    store.setState({
+      ...state,
+      elsewhere: {
+        "machine:m_laptop": {
+          ...state,
+          lastSyncAt: 9,
+          threads: { th_same: thread("done") } as unknown as typeof state.threads,
+        } as never,
+      },
+    });
+    expect(cancellations(invoke).flat()).not.toContain("th_same");
+  });
+
   it("never for a thread this machine does not list", async () => {
     const { store, startDevicePush } = await freshApp();
     startDevicePush();

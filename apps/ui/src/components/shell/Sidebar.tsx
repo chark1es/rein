@@ -327,6 +327,8 @@ function HostsMenuContent({
   // No local daemon to fall back on: the phone and the hosted web app.
   const mobile = !hasLocalDaemon();
   const online = rows.filter((row) => row.online).length;
+  // Computers listed as their own rows (ADR-115), not their WSL hosts.
+  const computers = rows.filter((row) => row.key !== null && !row.sub).length;
   const active = rows.find((row) => row.active) ?? rows.find((row) => row.online);
   // The daemon answers but this host does not: that is an unreachable host,
   // shown in `danger` with its last-seen time (DESIGN §States).
@@ -465,7 +467,9 @@ function HostsMenuContent({
             );
           })
         )}
-        <MenuNote className="q-hp-conn">{connectionLine}</MenuNote>
+        {/* With two or more computers each row says its own path, and one
+            line under the list would read as the last row's detail. */}
+        {computers < 2 ? <MenuNote className="q-hp-conn">{connectionLine}</MenuNote> : null}
       </MenuGroup>
       {stored ? (
         <MenuItem icon={<WifiOffIcon />} onSelect={() => forgetMachine()}>

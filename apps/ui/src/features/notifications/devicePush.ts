@@ -463,24 +463,49 @@ export function startDevicePush(): void {
   // app was closed) leaves its entry behind, so every thread list the daemon
   // sends, the first one included, tells the phone which of its turns have
   // ended and it cancels those. Entries for threads the list does not name
-  // stay: they may belong to another machine.
-  let lastThreads: unknown = null;
-  let lastSync: number | null = null;
+  // stay: they may belong to another machine. Every connected computer's list
+  // counts (ADR-115), not only the one in front: a turn that ended on a
+  // computer in the background leaves its entry behind just the same.
+  let lastLists: ReadonlyArray<{ threads: unknown; lastSyncAt: number }> = [];
   let lastReconciled: string | null = null;
   const syncTurns = (): void => {
     if (deviceAlertsPlatform() !== "android") return;
-    const { threads, lastSyncAt, connection } = store.getState();
-    // Only a thread change matters; the store also notifies for route, theme
-    // and every other UI state.
-    if (threads === lastThreads && lastSyncAt === lastSync) return;
-    // Before the first list arrives, or while the daemon is out of reach, the
+    const state = store.getState();
+    // Before a computer's first list arrives, or while it is out of reach, its
     // snapshot says nothing about which turns run: a stale list could name a
     // thread as stopped that has started a new turn since.
-    if (lastSyncAt === null || connection.status !== "online") return;
-    lastThreads = threads;
-    lastSync = lastSyncAt;
-    const stopped = stoppedThreads(threads);
-    const key = `${lastSyncAt}\n${stopped.join("\n")}`;
+    const ready = [state, ...Object.values(state.elsewhere)].flatMap((slice) =>
+      slice.lastSyncAt !== null && slice.connection.status === "online"
+        ? [{ threads: slice.threads, lastSyncAt: slice.lastSyncAt }]
+        : [],
+    );
+    if (ready.length === 0) return;
+    // Only a list change matters; the store also notifies for route, theme
+    // and every other UI state.
+    if (
+      ready.length === lastLists.length &&
+      ready.every(
+        (list, index) =>
+          list.threads === lastLists[index]?.threads &&
+          list.lastSyncAt === lastLists[index]?.lastSyncAt,
+      )
+    ) {
+      return;
+    }
+    lastLists = ready;
+    // The phone's entries are keyed by the daemon's own ids, which are unique
+    // per computer only: an id still working on any computer is kept.
+    const working = new Set(
+      ready.flatMap((list) =>
+        Object.entries(list.threads)
+          .filter(([, thread]) => isWorking(thread))
+          .map(([threadId]) => threadId),
+      ),
+    );
+    const stopped = [...new Set(ready.flatMap((list) => stoppedThreads(list.threads)))]
+      .filter((threadId) => !working.has(threadId))
+      .sort();
+    const key = `${ready.map((list) => list.lastSyncAt).join(",")}\n${stopped.join("\n")}`;
     if (key === lastReconciled) return;
     lastReconciled = key;
     void nativeCancelStoppedLiveThreads(stopped);

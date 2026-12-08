@@ -934,12 +934,17 @@ function sameNewThreadTarget(a: NewThreadTarget | null, b: NewThreadTarget | nul
  */
 export function openNewThread(preset?: NewThreadTarget): void {
   if (!preset) {
-    // A new thread starts on the computer the last one started on, else on
-    // this device's own daemon (ADR-115). From an open thread it starts
+    // A new thread starts on the computer the last one started on while it
+    // is online, else on this device's own daemon, else on one that is
+    // online (ADR-115). From an open thread it starts
     // beside it, on that thread's computer, so nothing on screen goes away.
     const state = getState();
     if (state.ui.route.kind !== "thread") {
-      const preferred = defaultNewThreadMachine(connectedMachines(state), state.focus);
+      const preferred = defaultNewThreadMachine(
+        connectedMachines(state),
+        state.focus,
+        (key) => sliceFor(key, state)?.connection.status === "online",
+      );
       if (preferred !== null && preferred !== state.focus) focusMachine(preferred);
     }
     setUi({ newThreadChooserOpen: true, paletteOpen: false });

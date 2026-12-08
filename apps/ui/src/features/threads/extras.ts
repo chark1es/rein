@@ -3,6 +3,10 @@
  * project and side chats. Each is one daemon request; the row that changes
  * arrives as an ordinary `thread_upserted`, and the reply only carries a
  * refusal or the new thread for the person who asked.
+ *
+ * A thread may be on a computer that is not in front (ADR-115): each request
+ * goes through that computer's own connection, by its own id there, and a
+ * summary the reply carries is written on that computer's list.
  */
 import { useSyncExternalStore } from "react";
 
@@ -11,20 +15,44 @@ import type { ThreadId, ThreadSummary } from "@/gen";
 import { toProtoError } from "@/lib/client/errors";
 import { i18n } from "@/lib/i18n";
 import { joinSentences } from "@/lib/i18n/sentences";
-import { getClient, getState, store, useApp } from "@/lib/store/appStore";
+import {
+  getState,
+  sliceFor,
+  threadTarget,
+  upsertThreadOn,
+  useApp,
+} from "@/lib/store/appStore";
+import {
+  type MachineKey,
+  scopedThreadId,
+  splitThreadId,
+  stableThreadId,
+} from "@/lib/store/machines";
 import { pushToast } from "@/lib/toast";
 
 /**
- * Whether the daemon answers the thread extras. Re-read when the connection
- * changes, since a reconnect may reach a different daemon.
+ * Whether the daemon answers the thread extras: the daemon of `threadId`'s
+ * own computer, or the one in front. Re-read when that connection changes,
+ * since a reconnect may reach a different daemon.
  */
-export function useThreadExtras(): boolean {
-  useApp((state) => state.connection.status);
+export function useThreadExtras(threadId?: ThreadId): boolean {
+  useApp((state) => {
+    const { key } = threadTarget(threadId ?? "", state);
+    return `${state.focus}|${sliceFor(key, state)?.connection.status}`;
+  });
   try {
-    return getClient().threadExtras;
+    return threadTarget(threadId ?? "").client?.threadExtras ?? false;
   } catch {
     return false;
   }
+}
+
+/** A reply's new thread, named the way the caller named the thread it came from. */
+function sameForm(id: string, key: MachineKey | null, threadId: ThreadId): ThreadId {
+  // A plain id names the computer in front; a scoped one names its computer.
+  return splitThreadId(id).machine !== null && key !== null
+    ? scopedThreadId(key, threadId)
+    : threadId;
 }
 
 function folderName(path: string): string {
@@ -40,9 +68,15 @@ function failed(title: string, error: unknown): void {
   });
 }
 
-function upsert(summary: ThreadSummary): void {
-  const state = getState();
-  store.setState({ ...state, threads: { ...state.threads, [summary.thread_id]: summary } });
+function upsert(key: MachineKey | null, summary: ThreadSummary): void {
+  upsertThreadOn(key, summary);
+}
+
+/** The thread's computer and client, or a refusal saying its computer is gone. */
+function target(threadId: ThreadId) {
+  const found = threadTarget(threadId);
+  if (!found.client) throw new Error("not connected");
+  return { ...found, client: found.client };
 }
 
 /**
@@ -51,11 +85,12 @@ function upsert(summary: ThreadSummary): void {
  */
 export async function regenerateTitle(threadId: ThreadId): Promise<boolean> {
   try {
-    const response = await getClient().request({
+    const { key, threadId: own, client } = target(threadId);
+    const response = await client.request({
       type: "regenerate_thread_title",
-      thread_id: threadId,
+      thread_id: own,
     });
-    if (response.type === "thread_renamed") upsert(response.summary);
+    if (response.type === "thread_renamed") upsert(key, response.summary);
     return true;
   } catch (error) {
     failed(i18n.t("sidebar:extras.regenerateFailed"), error);
@@ -74,12 +109,16 @@ export async function moveThreadToProject(
   options: { undoTo?: string | null } = {},
 ): Promise<boolean> {
   try {
-    const response = await getClient().request({
+    const { key, threadId: own, client } = target(threadId);
+    // The Undo names the thread on its own computer, whichever is in front
+    // by the time it is pressed.
+    const stable = stableThreadId(threadId, getState().focus);
+    const response = await client.request({
       type: "move_thread_to_project",
-      thread_id: threadId,
+      thread_id: own,
       project_path: projectPath,
     });
-    if (response.type === "thread_moved") upsert(response.summary);
+    if (response.type === "thread_moved") upsert(key, response.summary);
     const undoTo = options.undoTo ?? null;
     pushToast({
       variant: "success",
@@ -89,7 +128,7 @@ export async function moveThreadToProject(
         ? {
             action: {
               label: i18n.t("sidebar:extras.undo"),
-              onClick: () => void moveThreadToProject(threadId, undoTo),
+              onClick: () => void moveThreadToProject(stable, undoTo),
             },
           }
         : {}),
@@ -115,14 +154,16 @@ export function canTurnIntoProject(
 /** Registers a chat's folder as a project; the thread becomes one of its threads. */
 export async function turnChatIntoProject(threadId: ThreadId): Promise<boolean> {
   try {
-    const response = await getClient().request({
+    const { key, threadId: own, client } = target(threadId);
+    const response = await client.request({
       type: "turn_chat_into_project",
-      thread_id: threadId,
+      thread_id: own,
     });
-    if (response.type === "thread_moved") upsert(response.summary);
+    if (response.type === "thread_moved") upsert(key, response.summary);
     // The daemon registered the folder as a project; list it at once instead
-    // of waiting for the next time the projects are read.
-    await loadProjects();
+    // of waiting for the next time the projects are read. The project list is
+    // the computer in front's; another computer's is read when it is.
+    if (key === getState().focus) await loadProjects();
     pushToast({ variant: "success", title: i18n.t("sidebar:extras.turnedIntoProject") });
     return true;
   } catch (error) {
@@ -144,15 +185,16 @@ export async function startSideChat(
   const trimmed = question.trim();
   if (!trimmed) return null;
   try {
-    const response = await getClient().request({
+    const { key, threadId: own, client } = target(threadId);
+    const response = await client.request({
       type: "start_side_chat",
-      thread_id: threadId,
+      thread_id: own,
       ...(turnId ? { turn_id: turnId } : {}),
       question: trimmed,
     });
     if (response.type !== "thread_forked") return null;
-    upsert(response.summary);
-    return response.thread_id;
+    upsert(key, response.summary);
+    return sameForm(threadId, key, response.thread_id);
   } catch (error) {
     failed(i18n.t("sidebar:extras.sideChatFailed"), error);
     return null;
