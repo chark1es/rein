@@ -37,6 +37,12 @@
 //! (`APPIMAGE`) and its executable sits at the same place inside its own mount
 //! (`APPDIR`). Both are read from `/proc/<pid>/environ`, which the kernel only
 //! shows to the process's owner.
+//!
+//! The bundled binary also counts under the names `reind update` gives it
+//! while it moves it aside in the same folder (`reind.old.exe`,
+//! `reind.failed.exe`, `reind.previous.exe`; no extension on Unix): Windows
+//! renames a running executable instead of replacing it, so a daemon that
+//! was running then reports the moved-aside name as its image (ADR-099).
 
 use std::path::{Path, PathBuf};
 
@@ -95,6 +101,49 @@ impl Identity {
     pub fn binary(&self) -> &Path {
         &self.binary
     }
+
+    /// Every image path this install's daemon can run from: the bundled
+    /// binary, then its moved-aside names.
+    pub fn images(&self) -> Vec<PathBuf> {
+        let mut images = vec![self.binary.clone()];
+        images.extend(moved_aside_paths(&self.binary));
+        images
+    }
+
+    /// Whether `image`, as the system reports a process's executable, is one
+    /// of [`Identity::images`], compared with `key`.
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
+    fn is_image(&self, image: &Path, key: impl Fn(&Path) -> String) -> bool {
+        let image = key(image);
+        self.images().iter().any(|candidate| key(candidate) == image)
+    }
+}
+
+/// The tags `reind update` puts into the name of a binary it moves aside
+/// (`crates/rein-daemon/src/update.rs`: `OLD_TAG`, `FAILED_TAG`,
+/// `PREVIOUS_TAG`).
+const MOVED_ASIDE_TAGS: [&str; 3] = ["old", "failed", "previous"];
+
+/// The paths `binary` takes when `reind update` moves it aside: the tag goes
+/// before the extension (`reind.old.exe`), or last without one
+/// (`reind.old`). Mirrors the daemon's `sidecar_path`.
+pub fn moved_aside_paths(binary: &Path) -> Vec<PathBuf> {
+    let Some(name) = binary.file_name().and_then(|name| name.to_str()) else {
+        return Vec::new();
+    };
+    let (stem, extension) = match name.rsplit_once('.') {
+        Some((stem, extension)) if !stem.is_empty() => (stem, Some(extension)),
+        _ => (name, None),
+    };
+    MOVED_ASIDE_TAGS
+        .iter()
+        .map(|tag| {
+            binary.with_file_name(match extension {
+                Some(extension) => format!("{stem}.{tag}.{extension}"),
+                None => format!("{stem}.{tag}"),
+            })
+        })
+        .collect()
 }
 
 /// The AppImage identity of `binary`, when the shell runs from an AppImage
@@ -229,7 +278,9 @@ impl Identity {
         let Ok(exe) = std::fs::read_link(dir.join("exe")) else {
             return false;
         };
-        if without_deleted_marker(&exe) == self.binary {
+        if self.is_image(&without_deleted_marker(&exe), |path| {
+            path.to_string_lossy().into_owned()
+        }) {
             return true;
         }
         let Some(appimage) = &self.appimage else {
@@ -289,7 +340,8 @@ impl Identity {
         if length <= 0 {
             return false;
         }
-        canonical(&bytes_path(&buffer[..length as usize])) == self.binary
+        let image = canonical(&bytes_path(&buffer[..length as usize]));
+        self.images().contains(&image)
     }
 }
 
@@ -498,11 +550,12 @@ mod windows {
     impl Identity {
         /// Pids of live processes in this logon session running the daemon.
         pub fn find(&self) -> Result<Vec<u32>, String> {
-            let name = self
-                .binary
-                .file_name()
+            let names: Vec<String> = self
+                .images()
+                .iter()
+                .filter_map(|image| image.file_name())
                 .map(|name| name.to_string_lossy().to_lowercase())
-                .unwrap_or_default();
+                .collect();
             // SAFETY: plain Win32 call; the handle is checked and closed.
             let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
             if snapshot == INVALID_HANDLE_VALUE {
@@ -530,7 +583,7 @@ mod windows {
                     .unwrap_or(entry.szExeFile.len());
                 let exe = String::from_utf16_lossy(&entry.szExeFile[..length]).to_lowercase();
                 let pid = entry.th32ProcessID;
-                if exe == name && pid != own && self.matches(pid) {
+                if names.contains(&exe) && pid != own && self.matches(pid) {
                     found.push(pid);
                 }
                 // SAFETY: as above.
@@ -554,7 +607,7 @@ mod windows {
             }
             handle
                 .image_path()
-                .is_some_and(|path| path_key(&path) == path_key(&self.binary))
+                .is_some_and(|path| self.is_image(&path, path_key))
         }
     }
 
@@ -593,6 +646,58 @@ pub fn binary_lock(_binary: &Path) -> BinaryLock {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_binary_moved_aside_by_an_update_still_counts() {
+        assert_eq!(
+            moved_aside_paths(Path::new(r"C:\rein\reind.exe")),
+            vec![
+                PathBuf::from(r"C:\rein\reind.old.exe"),
+                PathBuf::from(r"C:\rein\reind.failed.exe"),
+                PathBuf::from(r"C:\rein\reind.previous.exe"),
+            ]
+        );
+        assert_eq!(
+            moved_aside_paths(Path::new("/opt/rein/reind")),
+            vec![
+                PathBuf::from("/opt/rein/reind.old"),
+                PathBuf::from("/opt/rein/reind.failed"),
+                PathBuf::from("/opt/rein/reind.previous"),
+            ]
+        );
+        let identity = Identity {
+            binary: PathBuf::from("/opt/rein/reind"),
+            appimage: None,
+        };
+        let text = |path: &Path| path.to_string_lossy().into_owned();
+        for image in [
+            "/opt/rein/reind",
+            "/opt/rein/reind.old",
+            "/opt/rein/reind.failed",
+            "/opt/rein/reind.previous",
+        ] {
+            assert!(identity.is_image(Path::new(image), text), "{image}");
+        }
+        for image in [
+            "/opt/rein/reind.new",
+            "/opt/other/reind.old",
+            "/usr/local/bin/reind",
+            "/opt/rein/reind.old.old",
+        ] {
+            assert!(!identity.is_image(Path::new(image), text), "{image}");
+        }
+        // Windows compares case-insensitively, as `path_key` does.
+        let windows = Identity {
+            binary: PathBuf::from(r"C:\Users\me\AppData\Local\rein\reind.exe"),
+            appimage: None,
+        };
+        let key = |path: &Path| windows_path_key(&path.to_string_lossy());
+        assert!(windows.is_image(
+            Path::new(r"\\?\C:\Users\me\AppData\Local\rein\REIND.OLD.EXE"),
+            key
+        ));
+        assert!(!windows.is_image(Path::new(r"C:\Program Files\rein\reind.exe"), key));
+    }
 
     #[test]
     fn a_replaced_binary_still_counts() {

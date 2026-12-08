@@ -15,9 +15,13 @@
 //! Windows `git` is a launcher that starts the real `git.exe`, and killing the
 //! launcher alone left the real one running forever.
 
+use std::collections::BTreeMap;
 use std::fs::File;
 use std::io;
 use std::process::{Child, Command};
+#[cfg(windows)]
+use std::sync::Arc;
+use std::sync::Mutex;
 
 /// Takes this process's standard input and leaves an empty one in its place.
 ///
@@ -33,54 +37,188 @@ pub unsafe fn take_stdin() -> io::Result<File> {
     unsafe { imp::take_stdin() }
 }
 
+/// The trees still running, so a daemon that stops ends them (ADR-099).
+///
+/// A tree leads its own process group or job, so the desktop app's stop
+/// (a signal to the daemon's group, or ending its job) no longer reaches a
+/// git that is still waiting; the daemon ends them itself on the way out.
+pub(crate) struct Registry {
+    inner: Mutex<RegistryInner>,
+}
+
+struct RegistryInner {
+    /// Set by [`Registry::close`]; no tree starts after it.
+    closed: bool,
+    next: u64,
+    live: BTreeMap<u64, Killer>,
+}
+
+/// Ends one registered tree from any thread.
+#[derive(Clone)]
+struct Killer {
+    #[cfg(unix)]
+    group: libc::pid_t,
+    #[cfg(windows)]
+    job: Option<Arc<imp::Job>>,
+}
+
+impl Killer {
+    fn kill(&self) {
+        #[cfg(unix)]
+        // SAFETY: killpg takes an integer group id: the tree's own group,
+        // registered while its leader is not yet reaped.
+        unsafe {
+            libc::killpg(self.group, libc::SIGKILL)
+        };
+        #[cfg(windows)]
+        if let Some(job) = &self.job {
+            job.terminate();
+        }
+    }
+}
+
+impl Registry {
+    pub(crate) const fn new() -> Self {
+        Self {
+            inner: Mutex::new(RegistryInner {
+                closed: false,
+                next: 0,
+                live: BTreeMap::new(),
+            }),
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, RegistryInner> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Ends every tree still running and refuses new ones from now on.
+    pub(crate) fn close(&self) -> usize {
+        let killers: Vec<Killer> = {
+            let mut inner = self.lock();
+            inner.closed = true;
+            std::mem::take(&mut inner.live).into_values().collect()
+        };
+        for killer in &killers {
+            killer.kill();
+        }
+        killers.len()
+    }
+
+    fn is_closed(&self) -> bool {
+        self.lock().closed
+    }
+
+    /// Registers a tree; `None` when the registry closed meanwhile.
+    fn register(&self, killer: Killer) -> Option<u64> {
+        let mut inner = self.lock();
+        if inner.closed {
+            return None;
+        }
+        inner.next += 1;
+        let id = inner.next;
+        inner.live.insert(id, killer);
+        Some(id)
+    }
+
+    fn remove(&self, id: u64) {
+        self.lock().live.remove(&id);
+    }
+}
+
+/// Every tree this daemon runs.
+static RUNNING: Registry = Registry::new();
+
+/// Ends every child tree still running and starts no more: the last step of
+/// the daemon's shutdown. Returns how many it ended.
+pub fn end_running_trees() -> usize {
+    RUNNING.close()
+}
+
 /// A child process and, where the platform has one, the group or job that
 /// holds every process it starts.
 pub(crate) struct ChildTree {
     child: Child,
+    registry: &'static Registry,
+    id: Option<u64>,
     #[cfg(windows)]
-    job: Option<imp::Job>,
+    job: Option<Arc<imp::Job>>,
 }
 
 impl ChildTree {
     /// Spawns `command` with `spawn` as the leader of its own process group
     /// (Unix) or inside its own job object (Windows), so [`Self::kill`]
-    /// reaches every process it starts.
+    /// reaches every process it starts. It is registered until dropped, so
+    /// the daemon's shutdown ends it too; once that began, it is refused.
     ///
     /// On Windows this sets `command`'s creation flags: the child starts
     /// suspended and windowless, joins the job, then runs. Nothing can start
     /// a process outside the job in between.
     pub(crate) fn spawn(
         command: &mut Command,
-        spawn: impl FnOnce(&mut Command) -> io::Result<Child>,
+        spawn: impl FnMut(&mut Command) -> io::Result<Child>,
     ) -> io::Result<Self> {
+        Self::spawn_in(&RUNNING, command, spawn)
+    }
+
+    fn spawn_in(
+        registry: &'static Registry,
+        command: &mut Command,
+        #[cfg_attr(not(windows), allow(unused_mut))] mut spawn: impl FnMut(
+            &mut Command,
+        ) -> io::Result<Child>,
+    ) -> io::Result<Self> {
+        let stopping = || io::Error::other("the daemon is stopping");
+        if registry.is_closed() {
+            return Err(stopping());
+        }
         #[cfg(unix)]
-        {
+        let mut tree = {
             use std::os::unix::process::CommandExt;
             command.process_group(0);
-            Ok(Self {
+            Self {
                 child: spawn(command)?,
-            })
-        }
+                registry,
+                id: None,
+            }
+        };
         #[cfg(windows)]
-        {
-            imp::spawn_in_job(command, spawn)
-                .map(|(child, job)| Self {
-                    child,
-                    job: Some(job),
-                })
-                .or_else(|error| match error {
-                    imp::JobSpawn::Spawn(error) => Err(error),
-                    // No job: the child still runs, and a kill reaches it
-                    // alone, as before.
-                    imp::JobSpawn::NoJob(child) => Ok(Self { child, job: None }),
-                })
-        }
+        let mut tree = {
+            let (child, job) = imp::spawn_in_job(command, &mut spawn)?;
+            Self {
+                child,
+                registry,
+                id: None,
+                job: job.map(Arc::new),
+            }
+        };
         #[cfg(not(any(unix, windows)))]
-        {
-            Ok(Self {
-                child: spawn(command)?,
-            })
+        let mut tree = Self {
+            child: spawn(command)?,
+            registry,
+            id: None,
+        };
+        let killer = Killer {
+            #[cfg(unix)]
+            group: libc::pid_t::try_from(tree.child.id()).unwrap_or(0),
+            #[cfg(windows)]
+            job: tree.job.clone(),
+        };
+        #[cfg(unix)]
+        if killer.group <= 0 {
+            // Never `killpg(0)`, which would signal the daemon's own group.
+            return Ok(tree);
         }
+        match registry.register(killer) {
+            Some(id) => tree.id = Some(id),
+            None => {
+                tree.kill();
+                return Err(stopping());
+            }
+        }
+        Ok(tree)
     }
 
     /// The child itself.
@@ -91,7 +229,9 @@ impl ChildTree {
     /// Ends the child and every process it started, then reaps the child.
     pub(crate) fn kill(&mut self) {
         #[cfg(unix)]
-        if let Ok(pid) = libc::pid_t::try_from(self.child.id()) {
+        if let Ok(pid) = libc::pid_t::try_from(self.child.id())
+            && pid > 0
+        {
             // SAFETY: killpg takes an integer group id. The group is the
             // child's own (`process_group(0)`), and the child is not reaped
             // yet, so the id cannot name another group.
@@ -103,6 +243,14 @@ impl ChildTree {
         }
         let _ = self.child.kill();
         let _ = self.child.wait();
+    }
+}
+
+impl Drop for ChildTree {
+    fn drop(&mut self) {
+        if let Some(id) = self.id.take() {
+            self.registry.remove(id);
+        }
     }
 }
 
@@ -218,37 +366,48 @@ mod imp {
         }
     }
 
-    /// Why a spawn has no job.
-    pub(super) enum JobSpawn {
-        /// The process did not start.
-        Spawn(io::Error),
-        /// It runs, outside any job of its own.
-        NoJob(Child),
-    }
+    /// How many times a resume that found no thread is tried.
+    const RESUME_ATTEMPTS: u32 = 3;
 
+    /// Spawns `command` suspended, puts it into a new job, then resumes it.
+    ///
+    /// Standard Rust cannot create a process straight into a job
+    /// (`PROC_THREAD_ATTRIBUTE_JOB_LIST` needs `raw_attribute`, which is not
+    /// stable), hence the suspended start. The job is `None` when it could
+    /// not be made or joined: the child then runs alone and a kill reaches it
+    /// alone, as before. A child that cannot be resumed never ran; it is
+    /// ended and spawned again without a job, so the call still works.
     pub(super) fn spawn_in_job(
         command: &mut Command,
-        spawn: impl FnOnce(&mut Command) -> io::Result<Child>,
-    ) -> Result<(Child, Job), JobSpawn> {
+        spawn: &mut impl FnMut(&mut Command) -> io::Result<Child>,
+    ) -> io::Result<(Child, Option<Job>)> {
         command.creation_flags(CREATE_SUSPENDED | CREATE_NO_WINDOW);
-        let mut child = spawn(command).map_err(JobSpawn::Spawn)?;
+        let mut child = spawn(command)?;
         // SAFETY: Win32 calls on handles owned by `child` and the new job.
-        unsafe {
+        let joined = unsafe {
             let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
             let job = (!job.is_null()).then(|| Job(job));
-            let joined = job.filter(|job| {
-                AssignProcessToJobObject(job.0, child.as_raw_handle() as HANDLE) != 0
-            });
-            if let Err(error) = resume(child.id()) {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(JobSpawn::Spawn(error));
+            job.filter(|job| AssignProcessToJobObject(job.0, child.as_raw_handle() as HANDLE) != 0)
+        };
+        let mut resumed = resume(child.id());
+        for attempt in 1..RESUME_ATTEMPTS {
+            if resumed.is_ok() {
+                break;
             }
-            match joined {
-                Some(job) => Ok((child, job)),
-                None => Err(JobSpawn::NoJob(child)),
-            }
+            std::thread::sleep(std::time::Duration::from_millis(10 * u64::from(attempt)));
+            resumed = resume(child.id());
         }
+        if let Err(error) = resumed {
+            tracing::warn!(%error, "could not start a child in its own job; running it without one");
+            if let Some(job) = &joined {
+                job.terminate();
+            }
+            let _ = child.kill();
+            let _ = child.wait();
+            command.creation_flags(CREATE_NO_WINDOW);
+            return Ok((spawn(command)?, None));
+        }
+        Ok((child, joined))
     }
 
     /// Resumes the one thread of a process created suspended.
@@ -449,6 +608,82 @@ mod tests {
         assert!(output.contains("inherited eof"), "{output}");
         assert!(output.contains("tree eof"), "{output}");
         assert!(output.contains("control {\"type\":\"hello\"}"), "{output}");
+    }
+
+    #[test]
+    fn closing_the_registry_ends_running_trees_and_refuses_new_ones() {
+        static REGISTRY: Registry = Registry::new();
+        let dir = tempfile::tempdir().expect("dir");
+        let marker = dir.path().join("grandchild.pid");
+        let script = format!(
+            "sleep 30 & echo $! > '{}'; wait",
+            marker.to_str().expect("utf-8 path")
+        );
+        let mut tree = ChildTree::spawn_in(
+            &REGISTRY,
+            Command::new("sh")
+                .args(["-c", &script])
+                .stdin(Stdio::null()),
+            Command::spawn,
+        )
+        .expect("spawn");
+        let grandchild = wait_for_pid(&marker);
+        assert_eq!(REGISTRY.close(), 1, "the running tree was ended");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while tree.child().try_wait().expect("try_wait").is_none() {
+            assert!(Instant::now() < deadline, "the child survived the close");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        wait_gone(grandchild);
+        let refused = ChildTree::spawn_in(
+            &REGISTRY,
+            Command::new("true").stdin(Stdio::null()),
+            Command::spawn,
+        );
+        assert!(refused.is_err(), "no tree starts after the close");
+        drop(tree);
+        assert!(REGISTRY.lock().live.is_empty());
+    }
+
+    #[test]
+    fn a_finished_tree_leaves_the_registry() {
+        static REGISTRY: Registry = Registry::new();
+        let mut tree = ChildTree::spawn_in(
+            &REGISTRY,
+            Command::new("true").stdin(Stdio::null()),
+            Command::spawn,
+        )
+        .expect("spawn");
+        assert_eq!(REGISTRY.lock().live.len(), 1);
+        tree.child().wait().expect("wait");
+        drop(tree);
+        assert!(REGISTRY.lock().live.is_empty());
+        assert_eq!(REGISTRY.close(), 0);
+    }
+
+    /// The pid a test script wrote to `marker`.
+    fn wait_for_pid(marker: &std::path::Path) -> libc::pid_t {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            if let Some(pid) = std::fs::read_to_string(marker)
+                .ok()
+                .and_then(|text| text.trim().parse::<libc::pid_t>().ok())
+            {
+                return pid;
+            }
+            assert!(Instant::now() < deadline, "the grandchild never started");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// Waits until `pid` no longer exists.
+    fn wait_gone(pid: libc::pid_t) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        // SAFETY: signal 0 only checks that the pid exists.
+        while unsafe { libc::kill(pid, 0) } == 0 {
+            assert!(Instant::now() < deadline, "the grandchild survived");
+            std::thread::sleep(Duration::from_millis(20));
+        }
     }
 
     #[test]
