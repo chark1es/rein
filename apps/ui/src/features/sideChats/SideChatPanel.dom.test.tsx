@@ -4,7 +4,7 @@ import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { ThreadSummary } from "@/gen";
-import { getState, store } from "@/lib/store/appStore";
+import { getState, store, visitThread } from "@/lib/store/appStore";
 import { createThreadLog, type StreamTurn, type TurnItem } from "@/lib/store/projection";
 
 const extras = vi.hoisted(() => ({
@@ -20,6 +20,7 @@ vi.mock("@/features/threads/extras", async (importOriginal) => ({
 vi.mock("@/lib/store/appStore", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/store/appStore")>()),
   ensureThread: vi.fn(),
+  visitThread: vi.fn(),
 }));
 
 import { sendAsSideChat } from "./composerSideChat";
@@ -110,6 +111,7 @@ function seed(threads: ThreadSummary[], logs: Record<string, StreamTurn[]>) {
 
 beforeEach(() => {
   extras.startSideChat.mockClear();
+  vi.mocked(visitThread).mockClear();
   extras.useThreadExtras.mockReturnValue(true);
 });
 
@@ -149,6 +151,22 @@ describe("the Side chat tab", () => {
     const restore = getState().ui.composerRestore;
     expect(restore?.threadId).toBe("parent");
     expect(restore?.prompt).toBe("> The lint step fails.\n\n");
+  });
+
+  it("records an answer that lands while it shows as seen", () => {
+    const parent = summary();
+    const side = summary({
+      thread_id: "side_1",
+      title: "why is CI red?",
+      side_chat_of: "parent",
+      forked_from: { thread_id: "parent", turn_id: "t1" },
+      section: "active",
+      unread: true,
+    });
+    seed([parent, side], { parent: parentTurns, side_1: parentTurns });
+    selectSideChat("parent", "side_1");
+    render(<SideChatPanel thread={parent} />);
+    expect(visitThread).toHaveBeenCalledWith("side_1");
   });
 
   it("asks a new side question from the parent's latest finished turn", async () => {

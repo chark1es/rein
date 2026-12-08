@@ -368,6 +368,17 @@ describe("finished-turn notifications", () => {
     ).toBeNull();
   });
 
+  it("stays quiet for a side chat, whose answer shows in its parent's panel", () => {
+    expect(
+      finishedDraft(wasIn(), summary(THREAD, { tab: "done", side_chat_of: OTHER }), {
+        settings: settings(),
+        focus: focus(),
+        lastTurn: lastTurn("completed"),
+        liveCompletion: true,
+      }),
+    ).toBeNull();
+  });
+
   it("keeps a mid-turn error that is not a failed turn quiet", () => {
     expect(
       finished(

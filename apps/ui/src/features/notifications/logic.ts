@@ -268,8 +268,10 @@ export function finishedDraft(
   },
 ): NotificationDraft | null {
   // A child thread finishes with its subagent, and the parent's mirrored
-  // approval already covers the moment a person is needed.
-  if (next.parent_thread_id) return null;
+  // approval already covers the moment a person is needed. A side chat's
+  // answer shows in its parent's panel and has no row of its own, so it is
+  // never news either.
+  if (next.parent_thread_id || next.side_chat_of) return null;
   const transition = finishedTransition(previous, next);
   if (!transition) return null;
   // Only a done transition can be the placement itself. A failure raises its

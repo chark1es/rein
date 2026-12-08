@@ -16,7 +16,8 @@ import { citeIntoComposer } from "@/features/composer/cite";
 import { startSideChat, useThreadExtras } from "@/features/threads/extras";
 import type { ThreadSummary } from "@/gen";
 import { glyphForThread, isTurnRunning } from "@/lib/agent";
-import { ensureThread, openThread, sendMessage, useApp } from "@/lib/store/appStore";
+import { isUnread } from "@/lib/inbox";
+import { ensureThread, openThread, sendMessage, useApp, visitThread } from "@/lib/store/appStore";
 import type { StreamTurn } from "@/lib/store/projection";
 import { visibleTurnItems } from "@/lib/toolCallMode";
 import { selectSideChat, useSelectedSideChat } from "./sideChatStore";
@@ -167,6 +168,13 @@ function SideChatView({ parent, side }: { parent: ThreadSummary; side: ThreadSum
   useEffect(() => {
     ensureThread(side.thread_id);
   }, [side.thread_id]);
+
+  // A side chat on screen is seen, like an open thread: an answer that lands
+  // while the panel shows it is recorded as visited, not left unread.
+  const unread = isUnread(side);
+  useEffect(() => {
+    if (unread) visitThread(side.thread_id);
+  }, [side.thread_id, unread]);
 
   // A new turn scrolls into view; the count is the trigger, not a value read.
   const turnCount = own.length;
