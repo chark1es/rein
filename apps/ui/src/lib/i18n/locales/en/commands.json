@@ -68,7 +68,13 @@
     "terminal": {
       "toggle": "Toggle terminal",
       "focusControls": "Focus terminal controls"
-    }
+    },
+    "thread.find": "Find in thread",
+    "nav.back": "Back",
+    "nav.forward": "Forward",
+    "focus.next": "Focus next area",
+    "focus.previous": "Focus previous area",
+    "panel.maximize": "Maximize right panel"
   },
   "palette": {
     "title": "Command palette",
@@ -79,7 +85,9 @@
       "thisThread": "This thread",
       "threads": "Threads",
       "goTo": "Navigate",
-      "view": "View"
+      "view": "View",
+      "recentSearches": "Recent searches",
+      "inMessages": "In messages"
     },
     "items": {
       "switchHarness": "Switch harness…",

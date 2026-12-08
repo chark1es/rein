@@ -11564,6 +11564,33 @@ impl ThreadManager {
         paths
     }
 
+    /// Searches message text and linked pull requests of the top-level
+    /// threads this daemon lists (ADR-110), in bounded pages.
+    pub async fn search_threads(
+        &self,
+        query: &str,
+        before_seq: Option<u64>,
+        limit: Option<u32>,
+    ) -> Result<crate::thread_search::SearchPage, crate::journal::JournalError> {
+        let visible: std::collections::HashSet<ThreadId> = self
+            .list_threads(&ThreadFilter {
+                include_snoozed: true,
+                ..ThreadFilter::default()
+            })
+            .await
+            .into_iter()
+            .map(|summary| summary.thread_id)
+            .collect();
+        crate::thread_search::search(
+            self.inner.journal.as_ref(),
+            &visible,
+            query,
+            before_seq,
+            limit,
+        )
+        .await
+    }
+
     /// Lists thread projections with the protocol filter applied.
     pub async fn list_threads(&self, filter: &ThreadFilter) -> Vec<ThreadSummary> {
         let handles: Vec<ThreadHandle> = {

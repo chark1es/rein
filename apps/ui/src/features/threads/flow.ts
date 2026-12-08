@@ -1,0 +1,180 @@
+/**
+ * Working through threads like an inbox you clear (ADR-110), after T3 Code's
+ * "Send and go to next" and settle-then-next (`planForwardNavigation`).
+ *
+ * The next thread is planned from the list as the person sees it at the
+ * moment they act, before the action moves anything: the rows after the open
+ * thread, skipping settled and snoozed ones. When the action lands the plan is
+ * checked again, since another device may have settled or snoozed a
+ * candidate meanwhile. With nothing after it, the person gets a new draft in
+ * the same project, so the inbox never strands them on a thread they are done
+ * with.
+ */
+import { folderRows, getProjectsState, sidebarProjects } from "@/features/projects/store";
+import { getThreadSettings } from "@/features/threads/settings";
+import { getSettledTailCount } from "@/features/threads/settledTail";
+import type { ThreadSummary } from "@/gen";
+import { inboxForState, isSettled, isSnoozed, routeThreadId, visibleInboxOrder } from "@/lib/inbox";
+import {
+  getState,
+  type NewThreadTarget,
+  navigate,
+  openNewThread,
+  openThread,
+  settleThread,
+  settleThreads,
+  toggleSettle,
+} from "@/lib/store/appStore";
+
+type State = ReturnType<typeof getState>;
+
+/** The rows the sidebar renders, in its order (closed sections, folders and the Settled tail cut). */
+export function renderedThreadOrder(state: State, now: number = Date.now()): ThreadSummary[] {
+  const settings = getThreadSettings();
+  const parts = inboxForState(state, now, {
+    workingSection: settings.workingSection,
+    groupByProject: settings.groupByProject,
+  });
+  const projects = getProjectsState();
+  // Only the thread on screen is revealed in a closed section or folder, as
+  // the list renders it; the remembered selection alone reveals nothing.
+  const revealId = routeThreadId(state.ui.route, state.ui.selectedThreadId);
+  const folders = settings.groupByProject
+    ? folderRows(
+        sidebarProjects({
+          visible: parts.active,
+          all: Object.values(state.threads),
+          projects: projects.projects,
+          prefs: projects.prefs,
+        }),
+        state.ui.layout.closedProjects,
+        revealId,
+      )
+    : undefined;
+  return visibleInboxOrder(parts, {
+    open: settings.openSections,
+    selectedId: revealId,
+    settledCount: getSettledTailCount(),
+    folders,
+  });
+}
+
+/** Whether a thread can be moved to: it is still listed, and neither settled nor snoozed. */
+function stillOpen(thread: ThreadSummary | undefined, now: number): thread is ThreadSummary {
+  return thread !== undefined && !isSettled(thread) && !isSnoozed(thread, now);
+}
+
+/**
+ * The threads to try after `threadId`, in list order: the rows after it, then
+ * (with `wrap`) the rows before it, never settled or snoozed ones nor those in
+ * `skip`. Empty when the thread is not in the list.
+ */
+export function forwardCandidates(
+  order: readonly ThreadSummary[],
+  threadId: string,
+  options: { wrap: boolean; now: number; skip?: ReadonlySet<string> },
+): string[] {
+  const index = order.findIndex((thread) => thread.thread_id === threadId);
+  if (index < 0) return [];
+  const after = order.slice(index + 1);
+  const before = options.wrap ? order.slice(0, index) : [];
+  return [...after, ...before]
+    .filter(
+      (thread) =>
+        thread.thread_id !== threadId &&
+        !options.skip?.has(thread.thread_id) &&
+        stillOpen(thread, options.now),
+    )
+    .map((thread) => thread.thread_id);
+}
+
+/** Where a new draft after `thread` opens: the same project, or a chat on the same host. */
+export function newDraftTarget(thread: ThreadSummary): NewThreadTarget {
+  return thread.chat
+    ? { host: thread.host, chat: true }
+    : { host: thread.host, workspace: thread.project_path ?? thread.workspace_path };
+}
+
+/** A planned move: run it once the action that prompted it has landed. */
+export type ForwardPlan = () => void;
+
+/**
+ * Snapshots where to go after `threadId`, while it is still in its place.
+ * `wrap` continues from the top of the list (settling); send-and-next stops
+ * at the end and opens a new draft instead, as T3 does.
+ */
+export function planForward(
+  threadId: string,
+  options: { wrap: boolean; skip?: ReadonlySet<string> },
+  state: State = getState(),
+): ForwardPlan {
+  const now = Date.now();
+  const candidates = forwardCandidates(renderedThreadOrder(state, now), threadId, {
+    ...options,
+    now,
+  });
+  const source = state.threads[threadId];
+  return () => {
+    const latest = getState();
+    const at = Date.now();
+    const next = candidates.find((id) => stillOpen(latest.threads[id], at));
+    if (next) {
+      openThread(next);
+      return;
+    }
+    if (source) {
+      navigate({ kind: "inbox" });
+      openNewThread(newDraftTarget(source));
+    }
+  };
+}
+
+/** Whether `threadId` is the thread open on screen. */
+export function isOpenThread(threadId: string, state: State = getState()): boolean {
+  return state.ui.route.kind === "thread" && state.ui.route.threadId === threadId;
+}
+
+/**
+ * Phone screens push a thread over the inbox, so finishing one returns there
+ * rather than opening the next; only wider layouts advance.
+ */
+function advancesHere(): boolean {
+  try {
+    return !window.matchMedia("(max-width: 639px)").matches;
+  } catch {
+    return true;
+  }
+}
+
+/**
+ * Settles a thread; when it is the one on screen, moves on to the next thread
+ * once the settle lands (T3's settle-then-next). A failed settle stays put.
+ */
+export async function settleAndAdvance(threadId: string): Promise<boolean> {
+  const plan = isOpenThread(threadId) && advancesHere() ? planForward(threadId, { wrap: true }) : null;
+  const ok = await settleThread(threadId);
+  // The person may have opened something else while the settle was on its way.
+  if (ok && plan && isOpenThread(threadId)) plan();
+  return ok;
+}
+
+/** Settles several threads; if the open one is among them, moves past all of them. */
+export async function settleManyAndAdvance(threadIds: readonly string[]): Promise<void> {
+  const state = getState();
+  const openId = state.ui.route.kind === "thread" ? state.ui.route.threadId : null;
+  const plan =
+    openId && threadIds.includes(openId) && advancesHere()
+      ? planForward(openId, { wrap: true, skip: new Set(threadIds) }, state)
+      : null;
+  await settleThreads(threadIds);
+  const after = openId ? getState().threads[openId] : undefined;
+  if (plan && openId && after && isSettled(after) && isOpenThread(openId)) plan();
+}
+
+/** T3's Settle shortcut: settles (and moves on) or un-settles the thread. */
+export function toggleSettleAndAdvance(threadId: string): void {
+  const summary = getState().threads[threadId];
+  if (!summary) return;
+  if (isSettled(summary)) toggleSettle(threadId);
+  else void settleAndAdvance(threadId);
+}

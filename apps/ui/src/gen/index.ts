@@ -407,6 +407,8 @@ export type * from "./ThreadIssue";
 export type * from "./ThreadLifecycleSettings";
 export type * from "./ThreadOrderKey";
 export type * from "./ThreadPullRequest";
+export type * from "./ThreadSearchHit";
+export type * from "./ThreadSearchHitKind";
 export type * from "./ThreadSection";
 export type * from "./ThreadSummary";
 export type * from "./ThreadTab";

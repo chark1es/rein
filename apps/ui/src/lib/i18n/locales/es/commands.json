@@ -68,7 +68,13 @@
     "terminal": {
       "toggle": "Alternar terminal",
       "focusControls": "Enfocar los controles de la terminal"
-    }
+    },
+    "thread.find": "Buscar en el hilo",
+    "nav.back": "Atrás",
+    "nav.forward": "Adelante",
+    "focus.next": "Enfocar el área siguiente",
+    "focus.previous": "Enfocar el área anterior",
+    "panel.maximize": "Maximizar el panel derecho"
   },
   "palette": {
     "title": "Paleta de comandos",
@@ -79,7 +85,9 @@
       "thisThread": "Este hilo",
       "threads": "Hilos",
       "goTo": "Navegación",
-      "view": "Vista"
+      "view": "Vista",
+      "recentSearches": "Búsquedas recientes",
+      "inMessages": "En los mensajes"
     },
     "items": {
       "switchHarness": "Cambiar de harness…",

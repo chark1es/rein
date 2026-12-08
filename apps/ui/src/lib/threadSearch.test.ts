@@ -73,7 +73,7 @@ describe("searchThreads", () => {
       thread({
         thread_id: `t${index}`,
         title: index === 29 ? "Old deploy notes" : `Thread ${index}`,
-        branch: index === 3 ? "deploy-fix" : undefined,
+        ...(index === 3 ? { branch: "deploy-fix" } : {}),
         last_activity: new Date(Date.UTC(2026, 0, 1, 0, index)).toISOString(),
       }),
     );

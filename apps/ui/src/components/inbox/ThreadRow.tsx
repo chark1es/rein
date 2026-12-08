@@ -16,6 +16,7 @@ import { ThreadMenuItems } from "@/components/inbox/ThreadMenu";
 import { snoozeWakeLabel } from "@/components/shell/snoozeWake";
 import { Menu, MenuContent, MenuContextTrigger, MenuTrigger } from "@/components/ui/menu";
 import { Tip } from "@/components/ui/tooltip";
+import { settleAndAdvance } from "@/features/threads/flow";
 import type { HostSummary, ThreadSection, ThreadSummary } from "@/gen";
 import { glyphForThread } from "@/lib/agent";
 import { harnessLabel } from "@/lib/entities";
@@ -23,9 +24,9 @@ import { absoluteTime, tokensPerSecond } from "@/lib/format";
 import { formatAge, formatNumber } from "@/lib/i18n";
 import type enSidebar from "@/lib/i18n/locales/en/sidebar.json";
 import { isSettled, isSnoozed, isUnread } from "@/lib/inbox";
+import { moveRowFocus } from "@/lib/focusAreas";
 import type { CommandId } from "@/lib/keybindings";
 import {
-  settleThread,
   threadLifecycleSupported,
   unsettleThread,
   useApp,
@@ -202,7 +203,7 @@ export function ThreadRow({
               title: t("row.settleTitle", { title: thread.title }),
               icon: CircleCheckIcon,
               command: "thread.settle" as const,
-              run: () => void settleThread(thread.thread_id),
+              run: () => void settleAndAdvance(thread.thread_id),
             };
   const RowActionIcon = rowAction?.icon;
   const lifted = drag?.lifted ?? false;
@@ -239,7 +240,11 @@ export function ThreadRow({
             if (event.key === "Enter" || event.key === " ") {
               event.preventDefault();
               onOpen();
+              return;
             }
+            // Up and Down move between rows without opening them (ADR-110).
+            if (event.metaKey || event.ctrlKey || event.altKey || event.shiftKey) return;
+            if (moveRowFocus(event.currentTarget, event.key)) event.preventDefault();
           }}
         >
           <span className="q-row-st">

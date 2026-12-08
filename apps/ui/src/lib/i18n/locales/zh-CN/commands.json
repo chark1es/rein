@@ -68,7 +68,13 @@
     "terminal": {
       "toggle": "切换终端",
       "focusControls": "聚焦终端控件"
-    }
+    },
+    "thread.find": "在线程中查找",
+    "nav.back": "后退",
+    "nav.forward": "前进",
+    "focus.next": "聚焦下一个区域",
+    "focus.previous": "聚焦上一个区域",
+    "panel.maximize": "最大化右侧面板"
   },
   "palette": {
     "title": "命令面板",
@@ -79,7 +85,9 @@
       "thisThread": "当前对话",
       "threads": "对话",
       "goTo": "导航",
-      "view": "视图"
+      "view": "视图",
+      "recentSearches": "最近的搜索",
+      "inMessages": "消息中"
     },
     "items": {
       "switchHarness": "切换 harness…",

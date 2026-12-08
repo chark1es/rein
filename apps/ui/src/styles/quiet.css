@@ -1777,6 +1777,65 @@
     margin: -11px -11px -11px auto;
   }
 }
+/* Copy on every message (ADR-110): quiet until the message is hovered,
+   always there where nothing hovers. */
+.q-msg-act {
+  width: 22px;
+  height: 22px;
+  display: inline-grid;
+  place-items: center;
+  border-radius: 6px;
+  color: var(--fg-3);
+  opacity: 0;
+  transition:
+    opacity var(--duration-micro),
+    background var(--duration-micro),
+    color var(--duration-micro);
+}
+.q-msg:hover .q-msg-act,
+.q-you-msg:hover .q-msg-act,
+.q-msg-act:focus-visible,
+.q-msg-act[data-copied] {
+  opacity: 1;
+}
+.q-msg-act:hover {
+  background: var(--hover);
+  color: var(--fg);
+}
+@media (hover: none) {
+  .q-msg-act {
+    opacity: 1;
+  }
+}
+.q-msg-foot {
+  display: flex;
+  height: 22px;
+  margin: -2px 0 6px -4px;
+}
+/* "Quote in composer", under a selection in a reply or plan. */
+.q-cite {
+  position: fixed;
+  z-index: 40;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 28px;
+  padding: 0 10px;
+  border: 1px solid var(--line);
+  border-radius: 7px;
+  background: var(--bg-raised);
+  box-shadow: var(--shadow-popup);
+  color: var(--fg);
+  font-size: 12.5px;
+  white-space: nowrap;
+}
+.q-cite:hover {
+  background: var(--hover);
+}
+.q-cite:focus-visible {
+  outline: 2px solid var(--ring);
+  outline-offset: 1px;
+}
 .q-ag-head b {
   color: var(--fg-2);
   font-weight: 500;

@@ -40,11 +40,23 @@ import { localizeThreadError } from "@/lib/threadErrors";
 import { stoppedNotice } from "@/lib/turn";
 import { cn } from "@/lib/utils";
 import { Markdown } from "./Markdown";
+import { MessageCopyButton } from "./MessageActions";
 import { ToolCard, ToolGroup } from "./ToolCard";
 
 function AssistantMessage({ item, streaming }: { item: MessageItem; streaming: boolean }) {
   const text = useSmoothText(item.text, streaming);
-  return <Markdown text={text} interceptHtmlLinks />;
+  // `data-cite-source` lets a selection here be quoted into the composer;
+  // `data-find-item` lets find in thread highlight inside it (ADR-110).
+  return (
+    <div className="q-msg" data-cite-source="" data-find-item={item.itemId}>
+      <Markdown text={text} interceptHtmlLinks />
+      {streaming ? null : (
+        <div className="q-msg-foot">
+          <MessageCopyButton text={item.text} />
+        </div>
+      )}
+    </div>
+  );
 }
 
 function TurnMenu({
@@ -87,12 +99,17 @@ function UserMessage({
   const { t } = useTranslation("thread");
   return (
     <div className="q-turn q-you-msg">
-      {item.text ? <div className="q-bubble">{item.text}</div> : null}
+      {item.text ? (
+        <div className="q-bubble" data-find-item={item.itemId}>
+          {item.text}
+        </div>
+      ) : null}
       <MessageAttachments attachments={item.attachments} align="end" />
       <div className="q-you-meta">
         {/* First, so the hover-only menu takes its room on the free side and
             the row's right edge stays on the bubble's whether or not it shows. */}
         {fork ? <TurnMenu {...fork} /> : null}
+        {item.text ? <MessageCopyButton text={item.text} /> : null}
         <span>{absoluteTime(at)}</span>
         {onEdit ? (
           <button
@@ -192,7 +209,7 @@ function ErrorItemView({
 function PlanItemView({ item }: { item: PlanItem }) {
   const { t } = useTranslation("thread");
   return (
-    <div className="q-plan">
+    <div className="q-plan" data-cite-source="" data-find-item={item.itemId}>
       <ul aria-label={t("turn.plan")}>
         {item.entries.map((step: PlanStep, index) => {
           const status =

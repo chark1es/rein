@@ -60,6 +60,8 @@ const USAGE_HIDDEN_MODEL_REQUESTS: ReadonlySet<ClientRequest["type"]> = new Set(
 
 /** Requests only a daemon that reports `hello.memory` understands (ADR-085). */
 const MEMORY_REQUESTS: ReadonlySet<ClientRequest["type"]> = new Set(["memory"]);
+/** Requests only a daemon that reports `hello.thread_search` understands (ADR-110). */
+const THREAD_SEARCH_REQUESTS: ReadonlySet<ClientRequest["type"]> = new Set(["search_threads"]);
 /** Requests only a daemon that reports `hello.usage_model_merges` understands. */
 const USAGE_MODEL_MERGE_REQUESTS: ReadonlySet<ClientRequest["type"]> = new Set([
   "set_usage_model_merges",
@@ -85,6 +87,8 @@ type ResponseOfRest<T extends ClientRequest["type"]> = T extends "hello" | "list
           ? Extract<ResponseBody, { type: "hosts" }>
           : T extends "list_threads"
             ? Extract<ResponseBody, { type: "threads" }>
+            : T extends "search_threads"
+              ? Extract<ResponseBody, { type: "thread_search" }>
             : T extends "get_thread"
               ? Extract<ResponseBody, { type: "thread" }>
               : T extends "create_thread"
@@ -850,6 +854,8 @@ export class ReinClient {
   private memorySupported = false;
   /** Whether the daemon merges usage models (`hello.usage_model_merges`). */
   private usageModelMergesSupported = false;
+  /** Whether the daemon searches message text (`hello.thread_search`, ADR-110). */
+  private threadSearchSupported = false;
   /**
    * Whether the daemon deduplicates a resent message by its client message id
    * (`hello.client_message_ids`, ADR-093). Kept from the last hello while the
@@ -1085,6 +1091,9 @@ export class ReinClient {
     if (MEMORY_REQUESTS.has(body.type) && !this.memorySupported) {
       throw new ReinRequestError(clientProto("unsupported", "memoryUnsupported"));
     }
+    if (THREAD_SEARCH_REQUESTS.has(body.type) && !this.threadSearchSupported) {
+      throw new ReinRequestError(clientProto("unsupported", "threadSearchUnsupported"));
+    }
     if (USAGE_MODEL_MERGE_REQUESTS.has(body.type) && !this.usageModelMergesSupported) {
       throw new ReinRequestError(clientProto("unsupported", "usageModelMergesUnsupported"));
     }
@@ -1302,6 +1311,7 @@ export class ReinClient {
       this.usageHiddenModelsSupported = hello.usage_hidden_models ?? false;
       this.memorySupported = hello.memory ?? false;
       this.usageModelMergesSupported = hello.usage_model_merges ?? false;
+      this.threadSearchSupported = hello.thread_search ?? false;
       this.clientMessageIdsSupported = hello.client_message_ids ?? false;
       this.connectSignInSupported = hello.connect_sign_in ?? false;
 

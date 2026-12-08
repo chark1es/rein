@@ -68,7 +68,13 @@
     "terminal": {
       "toggle": "ターミナルを切り替え",
       "focusControls": "ターミナルの操作にフォーカス"
-    }
+    },
+    "thread.find": "スレッド内を検索",
+    "nav.back": "戻る",
+    "nav.forward": "進む",
+    "focus.next": "次の領域にフォーカス",
+    "focus.previous": "前の領域にフォーカス",
+    "panel.maximize": "右パネルを最大化"
   },
   "palette": {
     "title": "コマンドパレット",
@@ -79,7 +85,9 @@
       "thisThread": "このスレッド",
       "threads": "スレッド",
       "goTo": "ナビゲーション",
-      "view": "表示"
+      "view": "表示",
+      "recentSearches": "最近の検索",
+      "inMessages": "メッセージ内"
     },
     "items": {
       "switchHarness": "harness を切り替え…",

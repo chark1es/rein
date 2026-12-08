@@ -1,15 +1,15 @@
 import { useEffect } from "react";
 import { openGuestShare } from "@/features/guest/guestStore";
-import { folderRows, getProjectsState, sidebarProjects } from "@/features/projects/store";
 import { focusTerminalControls } from "@/features/terminal/focus-controls";
+import { openThreadFind } from "@/features/threadFind/store";
 import { openCustomSnooze } from "@/features/threads/customSnooze";
 import {
   currentSnoozePresets,
   useLifecycleSettingsLoader,
 } from "@/features/threads/lifecycleSettings";
-import { getThreadSettings } from "@/features/threads/settings";
-import { getSettledTailCount } from "@/features/threads/settledTail";
-import { inboxForState, isSettled, isSnoozed, routeThreadId, visibleInboxOrder } from "@/lib/inbox";
+import { renderedThreadOrder, toggleSettleAndAdvance } from "@/features/threads/flow";
+import { cycleFocus } from "@/lib/focusAreas";
+import { isSettled, isSnoozed } from "@/lib/inbox";
 import {
   type CommandId,
   chordFromEvent,
@@ -35,8 +35,8 @@ import {
   snoozeThread,
   steerOldestQueued,
   togglePanel,
+  togglePanelMaximized,
   togglePin,
-  toggleSettle,
   toggleSidebar,
   toggleTerminal,
   toggleTheme,
@@ -65,36 +65,7 @@ function openThreadRoute(state: State): string | null {
   return route.kind === "thread" ? route.threadId : null;
 }
 
-/** The rows the sidebar renders, in its order (closed sections, folders and the Settled tail cut). */
-export function renderedThreadOrder(state: State, now: number = Date.now()) {
-  const settings = getThreadSettings();
-  const parts = inboxForState(state, now, {
-    workingSection: settings.workingSection,
-    groupByProject: settings.groupByProject,
-  });
-  const projects = getProjectsState();
-  // Only the thread on screen is revealed in a closed section or folder, as
-  // the list renders it; the remembered selection alone reveals nothing.
-  const revealId = routeThreadId(state.ui.route, state.ui.selectedThreadId);
-  const folders = settings.groupByProject
-    ? folderRows(
-        sidebarProjects({
-          visible: parts.active,
-          all: Object.values(state.threads),
-          projects: projects.projects,
-          prefs: projects.prefs,
-        }),
-        state.ui.layout.closedProjects,
-        revealId,
-      )
-    : undefined;
-  return visibleInboxOrder(parts, {
-    open: settings.openSections,
-    selectedId: revealId,
-    settledCount: getSettledTailCount(),
-    folders,
-  });
-}
+export { renderedThreadOrder };
 
 function stepThread(state: State, direction: 1 | -1): boolean {
   const visible = renderedThreadOrder(state);
@@ -192,7 +163,8 @@ export function runCommand(id: CommandId, state: State = getState()): boolean {
     case "thread.settle":
       // T3's Settle shortcut: settles an unsettled thread, un-settles a settled one.
       if (!thread) return false;
-      toggleSettle(thread.thread_id);
+      // Settling the open thread moves on to the next one (ADR-110).
+      toggleSettleAndAdvance(thread.thread_id);
       return true;
     case "thread.snooze":
       if (!thread) return false;
@@ -261,6 +233,25 @@ export function runCommand(id: CommandId, state: State = getState()): boolean {
       if (!thread) return false;
       requestFilesFocus();
       return true;
+    case "panel.maximize":
+      if (!inThreadView || !thread) return false;
+      togglePanelMaximized();
+      return true;
+    case "thread.find":
+      // The IDE's editor keeps its own find; this is the conversation's.
+      if (!openId || state.ui.layout.view === "ide") return false;
+      if (state.ui.paletteOpen || state.ui.shortcutsOpen) return false;
+      openThreadFind(openId);
+      return true;
+    case "nav.back":
+      window.history.back();
+      return true;
+    case "nav.forward":
+      window.history.forward();
+      return true;
+    case "focus.next":
+    case "focus.previous":
+      return cycleFocus(id === "focus.next" ? 1 : -1);
   }
 }
 
