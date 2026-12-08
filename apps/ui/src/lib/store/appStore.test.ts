@@ -37,6 +37,7 @@ vi.mock("@/features/remote/active", async (importOriginal) => ({
 }));
 
 import { onManualPlacement } from "@/features/notifications/placement";
+import { sideChatsOf } from "@/features/sideChats/sideChats";
 import { setConfirmUnpin } from "@/features/threads/settings";
 import { clientProto, protoError, ReinRequestError } from "@/lib/client/errors";
 import type { EventEnvelope } from "@/lib/client/types";
@@ -187,6 +188,29 @@ describe("loadThreads", () => {
     expect(request?.type).toBe("list_threads");
     expect(request?.filter.include_children).toBe(false);
     expect(Object.keys(getState().threads)).toEqual(["load_thread"]);
+  });
+
+  it("keeps side chats after a reload so their panel and links still find them", async () => {
+    seedHosts(["load_host_side"]);
+    const parent = threadSummary({ threadId: "side_parent", host: "load_host_side" });
+    const side = {
+      ...threadSummary({ threadId: "side_child", host: "load_host_side" }),
+      side_chat_of: "side_parent",
+    };
+    fake.response.current = { type: "threads", threads: [parent, side] };
+
+    await loadThreads();
+
+    const request = fake.request.mock.calls[0]?.[0] as
+      | { filter: { include_children: boolean; include_side_chats: boolean } }
+      | undefined;
+    expect(request?.filter.include_side_chats).toBe(true);
+    expect(request?.filter.include_children).toBe(false);
+    expect(sideChatsOf(getState().threads, "side_parent").map((t) => t.thread_id)).toEqual([
+      "side_child",
+    ]);
+    // A link straight to the side chat resolves to it, not "Thread not found".
+    expect(getState().threads.side_child?.side_chat_of).toBe("side_parent");
   });
 
   it("never deletes drafts while loading the thread list", async () => {

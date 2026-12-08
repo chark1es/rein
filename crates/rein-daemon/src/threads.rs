@@ -11634,7 +11634,8 @@ impl ThreadManager {
                 continue;
             }
             if !filter.include_children
-                && (summary.parent_thread_id.is_some() || summary.side_chat_of.is_some())
+                && (summary.parent_thread_id.is_some()
+                    || (summary.side_chat_of.is_some() && !filter.include_side_chats))
             {
                 continue;
             }

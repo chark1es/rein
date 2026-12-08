@@ -103,14 +103,17 @@ pub(super) async fn handle(
             let forked = conn
                 .state
                 .manager
-                .start_side_chat(&thread_id, &turn_id, &question)
+                .start_side_chat(&thread_id, turn_id.as_ref(), &question)
                 .await
                 .map_err(ManagerError::into_proto)?;
             conn.audit(
                 "thread.side_chat",
                 Some("thread"),
                 Some(forked.thread_id.as_ref()),
-                json!({ "parent": thread_id.as_str(), "turn": turn_id.as_str() }),
+                json!({
+                    "parent": thread_id.as_str(),
+                    "turn": forked.summary.forked_from.as_ref().map(|origin| origin.turn_id.as_str()),
+                }),
             );
             Ok(ResponseBody::ThreadForked {
                 thread_id: forked.thread_id,

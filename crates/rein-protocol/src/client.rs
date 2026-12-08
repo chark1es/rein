@@ -2171,8 +2171,12 @@ pub enum ClientRequest {
     StartSideChat {
         /// The parent thread.
         thread_id: ThreadId,
-        /// The parent's latest finished turn; the side chat sees through it.
-        turn_id: crate::ids::TurnId,
+        /// The turn the side chat sees through. Omitted, the daemon picks the
+        /// parent's latest finished turn, so a client that has not loaded the
+        /// transcript can still ask.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        turn_id: Option<crate::ids::TurnId>,
         /// The question, sent as the side chat's first message.
         question: String,
     },

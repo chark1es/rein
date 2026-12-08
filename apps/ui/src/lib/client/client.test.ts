@@ -167,6 +167,7 @@ const EMPTY_FILTER: ThreadFilter = {
   search: null,
   include_snoozed: true,
   include_children: false,
+  include_side_chats: false,
 };
 
 function approvalEvent(approvalId: string): Event {

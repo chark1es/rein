@@ -1976,9 +1976,11 @@ thread_id: ThreadId, } | { "type": "start_side_chat",
  */
 thread_id: ThreadId, 
 /**
- * The parent's latest finished turn; the side chat sees through it.
+ * The turn the side chat sees through. Omitted, the daemon picks the
+ * parent's latest finished turn, so a client that has not loaded the
+ * transcript can still ask.
  */
-turn_id: TurnId, 
+turn_id?: TurnId, 
 /**
  * The question, sent as the side chat's first message.
  */

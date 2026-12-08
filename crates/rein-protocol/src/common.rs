@@ -1323,6 +1323,13 @@ pub struct ThreadFilter {
     /// explicitly.
     #[serde(default)]
     pub include_children: bool,
+    /// Include side chats (ADR-112) even when `include_children` is off.
+    ///
+    /// A client keeps side chats beside the top-level list so it can show
+    /// them under their thread and open one by its link after a reload; its
+    /// own partition keeps them out of the rows. Subagents stay hidden.
+    #[serde(default)]
+    pub include_side_chats: bool,
 }
 
 /// Percent (0-100) of a context `window` that `used` tokens fill, rounded

@@ -1637,6 +1637,10 @@ export async function loadThreads(): Promise<void> {
         search: null,
         include_snoozed: true,
         include_children: false,
+        // Side chats stay in the store so their panel and a link to one still
+        // work after a reload; the sidebar's partition leaves them out of the
+        // rows (ADR-112). An older daemon ignores the field and has none.
+        include_side_chats: true,
       },
     });
     if (response.type !== "threads") return;

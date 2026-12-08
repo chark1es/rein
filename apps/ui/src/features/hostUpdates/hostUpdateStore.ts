@@ -380,6 +380,7 @@ async function runningTurns(session: HostSession): Promise<number | null> {
           search: null,
           include_snoozed: true,
           include_children: true,
+          include_side_chats: true,
         },
       },
       { timeoutMs: COUNT_TIMEOUT_MS },

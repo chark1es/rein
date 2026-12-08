@@ -307,15 +307,16 @@ impl ThreadManager {
         Ok(record.meta.workspace_path.clone())
     }
 
-    /// Asks a side question: forks `thread_id` at `turn_id` into a side chat
-    /// nested under it and sends `question` there.
+    /// Asks a side question: forks `thread_id` at `turn_id` (by default its
+    /// latest finished turn, as T3 does) into a side chat nested under it and
+    /// sends `question` there.
     ///
     /// The parent is only read and may keep working. A side chat of a side
     /// chat is refused: ask in the thread itself.
     pub async fn start_side_chat(
         &self,
         thread_id: &ThreadId,
-        turn_id: &TurnId,
+        turn_id: Option<&TurnId>,
         question: &str,
     ) -> Result<ForkedThread, ManagerError> {
         let question = question.trim();
@@ -339,8 +340,12 @@ impl ThreadManager {
                 });
             }
         }
+        let turn_id = match turn_id {
+            Some(turn_id) => turn_id.clone(),
+            None => self.inner.latest_finished_turn(thread_id).await?,
+        };
         let forked = self
-            .fork_thread_as(thread_id, turn_id, Some(side_chat_title(question)))
+            .fork_thread_as(thread_id, &turn_id, Some(side_chat_title(question)))
             .await?;
         self.send_message(&forked.thread_id, question.to_owned(), Vec::new())
             .await?;
@@ -390,6 +395,30 @@ impl ThreadManager {
 }
 
 impl Inner {
+    /// The newest turn of `thread_id` a fork can copy: one the journal saw
+    /// finish, never the turn that is running now.
+    async fn latest_finished_turn(&self, thread_id: &ThreadId) -> Result<TurnId, ManagerError> {
+        let active = {
+            let handle = self.handle(thread_id).await?;
+            let record = handle.lock().await;
+            record.active.as_ref().map(|active| active.turn_id.clone())
+        };
+        let turns = self
+            .journal
+            .read_journaled_turns(thread_id)
+            .await
+            .map_err(|error| ManagerError::Internal(error.to_string()))?;
+        turns
+            .iter()
+            .rev()
+            .find(|turn| turn.forkable() && active.as_ref() != Some(&turn.turn_id))
+            .map(|turn| turn.turn_id.clone())
+            .ok_or_else(|| ManagerError::Refused {
+                message: "This thread has no finished turn to ask about yet.".into(),
+                hint: Some("Wait for the first reply, then ask your side question.".into()),
+            })
+    }
+
     /// Every open thread nested under `thread_id`: its side chats and
     /// subagents, and theirs, in no particular order.
     async fn thread_family(&self, thread_id: &ThreadId) -> Vec<(ThreadId, ThreadHandle)> {

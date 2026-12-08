@@ -281,7 +281,7 @@ async fn side_chats_move_with_their_thread_and_a_busy_one_refuses() {
     let target_path = target.path().display().to_string();
     let mut events = manager.subscribe();
     let side = manager
-        .start_side_chat(&created.thread_id, &created.turn_id, "why?")
+        .start_side_chat(&created.thread_id, Some(&created.turn_id), "why?")
         .await
         .expect("side chat");
 
@@ -351,7 +351,7 @@ async fn a_side_chat_is_nested_under_its_thread_and_asks_its_question() {
     let created = finished_thread(&manager, &host, workspace.path(), "first").await;
 
     let side = manager
-        .start_side_chat(&created.thread_id, &created.turn_id, "  why is CI red?  ")
+        .start_side_chat(&created.thread_id, Some(&created.turn_id), "  why is CI red?  ")
         .await
         .expect("side chat");
     assert_eq!(side.summary.side_chat_of.as_ref(), Some(&created.thread_id));
@@ -369,6 +369,18 @@ async fn a_side_chat_is_nested_under_its_thread_and_asks_its_question() {
         listed
             .iter()
             .any(|thread| thread.thread_id == created.thread_id)
+    );
+    let with_side_chats = manager
+        .list_threads(&ThreadFilter {
+            include_side_chats: true,
+            ..ThreadFilter::default()
+        })
+        .await;
+    assert!(
+        with_side_chats
+            .iter()
+            .any(|thread| thread.thread_id == side.thread_id),
+        "a client's list keeps side chats, so a reload still finds them"
     );
     let with_children = manager
         .list_threads(&ThreadFilter {
@@ -409,18 +421,54 @@ async fn a_side_chat_is_nested_under_its_thread_and_asks_its_question() {
     );
 
     let nested = manager
-        .start_side_chat(&side.thread_id, &created.turn_id, "deeper?")
+        .start_side_chat(&side.thread_id, Some(&created.turn_id), "deeper?")
         .await
         .expect_err("no side chats of side chats");
     assert!(matches!(nested, ManagerError::Refused { .. }), "{nested:?}");
     let empty = manager
-        .start_side_chat(&created.thread_id, &created.turn_id, "   ")
+        .start_side_chat(&created.thread_id, Some(&created.turn_id), "   ")
         .await
         .expect_err("a question is needed");
     assert!(
         matches!(empty, ManagerError::InvalidRequest(_)),
         "{empty:?}"
     );
+    manager.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_side_chat_without_a_turn_starts_from_the_latest_finished_one() {
+    let workspace = tempfile::tempdir().expect("workspace");
+    let host = HostId::new("host_extras");
+    let manager = open_test_manager(FakeHarness::new(), host.clone()).await;
+    let mut events = manager.subscribe();
+    let created = manager
+        .create_thread(new_thread(host.clone(), workspace.path(), "first"))
+        .await
+        .expect("create");
+
+    // The first turn is still running: nothing has finished to ask about.
+    let early = manager
+        .start_side_chat(&created.thread_id, None, "too soon?")
+        .await
+        .expect_err("no finished turn yet");
+    assert!(matches!(early, ManagerError::Refused { .. }), "{early:?}");
+    assert_eq!(next_turn_status(&mut events).await, TurnStatus::Completed);
+
+    // A client that never loaded the transcript names no turn.
+    let side = manager
+        .start_side_chat(&created.thread_id, None, "what changed?")
+        .await
+        .expect("the daemon picks the turn");
+    assert_eq!(
+        side.summary
+            .forked_from
+            .as_ref()
+            .map(|origin| origin.turn_id.clone()),
+        Some(created.turn_id.clone()),
+        "it starts from the latest finished turn"
+    );
+    assert_eq!(side.summary.side_chat_of.as_ref(), Some(&created.thread_id));
     manager.shutdown().await;
 }
 
