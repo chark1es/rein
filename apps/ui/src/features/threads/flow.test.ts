@@ -37,10 +37,15 @@ vi.mock("@/lib/store/appStore", async (importOriginal) => {
   };
 });
 
-import { reloadThreadSettings, setWorkingSection } from "@/features/threads/settings";
+import {
+  reloadThreadSettings,
+  setGroupByProject,
+  setWorkingSection,
+} from "@/features/threads/settings";
 import { resetSettledTail } from "@/features/threads/settledTail";
 import { runCommand } from "@/hooks/use-keyboard-shortcuts";
-import { getState, store } from "@/lib/store/appStore";
+import { projectKey } from "@/lib/grouping";
+import { getState, store, toggleProject } from "@/lib/store/appStore";
 import {
   forwardCandidates,
   newDraftTarget,
@@ -179,6 +184,49 @@ describe("planForward", () => {
     expect(order()).not.toContain("w1");
     planForward("a3", { wrap: true })();
     expect(routeId()).toBe("a1");
+  });
+
+  describe("grouped by project", () => {
+    // b1 is newer than a2, so the flat list reads a1, b1, a2, a3; folders
+    // keep each project's threads together.
+    const web = () =>
+      row("b1", { workspace_path: "/work/web", created_at: "2026-01-01T10:08:30.000Z" });
+
+    it("walks the folders in the order the list shows them", () => {
+      seed([web()], "a1");
+      expect(order()).toEqual(["a1", "b1", "a2", "a3"]);
+      setGroupByProject(true);
+      // The api folder holds the newest thread, so it comes first.
+      expect(order()).toEqual(["a1", "a2", "a3", "b1"]);
+      planForward("a1", { wrap: false })();
+      expect(routeId()).toBe("a2");
+    });
+
+    it("crosses into the next folder after a folder's last thread", () => {
+      seed([web()], "a3");
+      setGroupByProject(true);
+      planForward("a3", { wrap: false })();
+      expect(routeId()).toBe("b1");
+    });
+
+    it("skips a closed folder's threads", () => {
+      seed([web()], "a1");
+      setGroupByProject(true);
+      const key = projectKey(web());
+      if (!getState().ui.layout.closedProjects[key]) toggleProject(key);
+      try {
+        expect(order()).not.toContain("b1");
+        planForward("a3", { wrap: true })();
+        expect(routeId()).toBe("a1");
+        seed([web()], "a3");
+        planForward("a3", { wrap: false })();
+        // Nothing open after it: a new draft in the same project.
+        expect(routeId()).toBe("inbox");
+        expect(getState().ui.newThreadPreset).toEqual({ host: "host_a", workspace: "/work/api" });
+      } finally {
+        if (getState().ui.layout.closedProjects[key]) toggleProject(key);
+      }
+    });
   });
 
   it("starts a chat after the last chat", () => {
