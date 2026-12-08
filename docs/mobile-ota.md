@@ -114,6 +114,9 @@ previous and pending bundles and the blocked ids. It is replaced atomically.
   **blocked for good** and the phone goes back to the previous confirmed
   bundle, or to the built-in one. About says "An update didn't start, so the
   previous interface is back."
+- If the active bundle's folder is missing (an interrupted move, a restore, app
+  files cleared), the phone goes back the same way but does not block it, so
+  the same update can be downloaded again.
 - A store update changes the fingerprint: everything downloaded for the old
   one is dropped.
 - A built-in interface at least as new as a downloaded one wins.

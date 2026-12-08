@@ -11,7 +11,8 @@
 //! - a launch that finds the active bundle still unconfirmed means the last
 //!   launch crashed or hung before that point: the bundle is blocked for good
 //!   and the phone goes back to the previous confirmed bundle, or to the one
-//!   built into the app;
+//!   built into the app. A bundle whose folder is gone is only rolled back,
+//!   never blocked: a lost folder says nothing about whether it works;
 //! - a new store build has a new fingerprint, so everything from the old one
 //!   is dropped; and a built-in bundle newer than a downloaded one wins.
 //!
@@ -190,8 +191,12 @@ pub fn plan_launch(
     let mut rolled_back = None;
 
     // 1. The last launch of `active` never confirmed: it crashed or hung.
+    //    Only a bundle still on disk is evidence of that; a lost folder is
+    //    handled in step 3, which rolls back without blocking, so the same
+    //    id can be downloaded again.
     if let Some(active) = state.active.clone()
         && !state.active_confirmed
+        && exists(&active.id)
     {
         state.block(&active.id);
         state.last_error = Some(format!(
@@ -383,9 +388,21 @@ mod tests {
         state.active = Some(bundle("300-b"));
         state.active_confirmed = true;
         let only_a = |id: &str| id == "200-a";
+        let launch = plan_launch(Some(state.clone()), FP, &embedded(), &only_a);
+        assert_eq!(launch.source, Source::Ota(bundle("200-a")));
+        assert!(launch.state.active_confirmed);
+        assert!(launch.state.blocked.is_empty());
+
+        // A lost folder says nothing about whether the bundle works, even
+        // before it was confirmed: roll back, but never block, so the same
+        // id can be downloaded again.
+        state.active_confirmed = false;
         let launch = plan_launch(Some(state), FP, &embedded(), &only_a);
         assert_eq!(launch.source, Source::Ota(bundle("200-a")));
         assert!(launch.state.active_confirmed);
+        assert!(launch.state.blocked.is_empty(), "{:?}", launch.state.blocked);
+        assert_eq!(launch.rolled_back, None);
+        assert_eq!(launch.state.newest(&embedded()).id, "200-a");
     }
 
     #[test]

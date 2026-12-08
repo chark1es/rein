@@ -7284,7 +7284,8 @@ so expo-updates and EAS Update do not apply, and Tauri's updater plugin is deskt
 - **Apply and roll back like expo-updates.** A download is staged as `pending` and promoted on the
   next cold start. A promoted bundle is confirmed once the app shell renders (`ota_mark_healthy`
   from `App`'s first effect). A start that finds it unconfirmed blocks it for good and goes back to
-  the previous confirmed bundle or the built-in one. A new fingerprint drops everything; a
+  the previous confirmed bundle or the built-in one; a bundle whose folder is gone is only rolled
+  back, never blocked. A new fingerprint drops everything; a
   built-in bundle at least as new wins; only active, previous and pending stay on disk. State is
   one JSON file replaced atomically.
 - **Restart to update reloads the page.** `ota_apply_now` promotes the staged bundle, switches the
