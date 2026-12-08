@@ -6071,12 +6071,22 @@ async fn approval_codes_reach_only_the_apps_that_can_approve() {
         let devices = me["devices"].as_array().expect("devices").clone();
         assert_eq!(devices.len(), 1, "{me}");
         assert_eq!(devices[0]["id"], waiting.device.id.to_string(), "{me}");
-        assert!(!me.to_string().contains(&other.device.id.to_string()), "{me}");
-        assert!(!me.to_string().contains(&desktop.device.id.to_string()), "{me}");
+        assert!(
+            !me.to_string().contains(&other.device.id.to_string()),
+            "{me}"
+        );
+        assert!(
+            !me.to_string().contains(&desktop.device.id.to_string()),
+            "{me}"
+        );
     }
 
     // A computer cannot approve, so it is told no codes.
-    let (status, me) = send(&state, request(Method::GET, "/v1/me", Some(&computer), None)).await;
+    let (status, me) = send(
+        &state,
+        request(Method::GET, "/v1/me", Some(&computer), None),
+    )
+    .await;
     assert_eq!(status, StatusCode::OK, "{me}");
     assert!(me.get("waiting").is_none(), "{me}");
 }
