@@ -920,6 +920,45 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
+    async fn on_this_computer_claude_gets_the_link_it_wanted_to_open_and_no_code() {
+        let dir = tempfile::tempdir().expect("dir");
+        let cli = dir.path().join("claude");
+        let go = dir.path().join("go");
+        // The stand-in "opens the browser" through $BROWSER, prints the code
+        // page link too, and finishes once the test says the callback came.
+        std::fs::write(
+            &cli,
+            format!(
+                "#!/bin/sh\nif [ \"$2\" = status ]; then echo '{{\"loggedIn\":true}}'; exit 0; fi\n\
+                 \"$BROWSER\" 'https://claude.ai/oauth/authorize?redirect_uri=http://localhost:5555/callback'\n\
+                 echo 'https://claude.ai/oauth/authorize?code=true'\n\
+                 while [ ! -f '{go}' ]; do sleep 0.05; done\n",
+                go = go.display()
+            ),
+        )
+        .expect("write");
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        let (updates, mut seen) = mpsc::unbounded_channel();
+        let (_codes, received) = mpsc::unbounded_channel();
+        let run = tokio::spawn({
+            let cli = cli.clone();
+            async move { sign_in(HarnessKind::ClaudeCode, &cli, true, updates, received).await }
+        });
+        let prompt = loop {
+            match seen.recv().await.expect("an update") {
+                SignInUpdate::Prompt(prompt) => break prompt,
+                SignInUpdate::Output(_) => {}
+            }
+        };
+        assert!(prompt.url.contains("localhost"), "{}", prompt.url);
+        assert!(!prompt.accepts_code);
+        std::fs::write(&go, "").expect("go");
+        run.await.expect("joined").expect("signed in");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
     async fn codex_sign_in_shows_the_device_code_and_confirms_the_account() {
         let dir = tempfile::tempdir().expect("dir");
         let cli = dir.path().join("codex");
