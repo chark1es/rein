@@ -6,6 +6,8 @@ const { loadProjects } = vi.hoisted(() => ({ loadProjects: vi.fn(async () => {})
 vi.mock("@/lib/store/appStore", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/store/appStore")>()),
   getClient: () => ({ request }),
+  // The computer in front, whose client is the one above (ADR-115).
+  threadTarget: (threadId: string) => ({ key: null, threadId, client: { request } }),
 }));
 
 vi.mock("@/features/projects/store", () => ({ loadProjects }));

@@ -75,7 +75,7 @@ function upsert(key: MachineKey | null, summary: ThreadSummary): void {
 /** The thread's computer and client, or a refusal saying its computer is gone. */
 function target(threadId: ThreadId) {
   const found = threadTarget(threadId);
-  if (!found.client) throw new Error("not connected");
+  if (!found.client) throw new Error(i18n.t("shell:errors.notConnected.message"));
   return { ...found, client: found.client };
 }
 

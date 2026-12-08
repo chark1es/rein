@@ -93,6 +93,7 @@ import {
   machineIdOf,
   machineKeyFor,
   readAlwaysOn,
+  scopedThreadId,
   splitThreadId,
   writeAlwaysOn,
   writeLastNewThreadMachine,
@@ -3949,49 +3950,36 @@ export async function respondApproval(
   decision: ApprovalDecision,
   optionId?: string | null,
 ): Promise<void> {
-  const state = getState();
-  const log = state.logs[threadId];
-  if (!log) return;
-  setState({
-    ...state,
-    logs: {
-      ...state.logs,
-      [threadId]: {
-        ...log,
-        approvals: {
-          ...log.approvals,
-          [approvalId]: { status: "sending" },
+  // The answer goes to the thread's own computer and its card is marked
+  // there (ADR-115), whichever computer is in front when the answer lands.
+  const { key, threadId: own, client: app } = threadTarget(threadId);
+  const markApproval = (status: "sending" | "error") =>
+    patchMachine(key, (slice) => {
+      const log = slice.logs[own];
+      if (!log) return null;
+      return {
+        logs: {
+          ...slice.logs,
+          [own]: { ...log, approvals: { ...log.approvals, [approvalId]: { status } } },
         },
-      },
-    },
-  });
+      };
+    });
+  if (!app || !sliceFor(key)?.logs[own]) return;
+  markApproval("sending");
 
   try {
     // The daemon broadcasts `approval_resolved` once the harness accepted the
     // answer, so every client (including this one) resolves from the stream.
-    await getClient().request({
+    await app.request({
       type: "respond_approval",
-      thread_id: threadId,
+      thread_id: own,
       approval_id: approvalId,
       decision,
       option_id: optionId ?? null,
     });
   } catch (error) {
     const proto = toProtoError(error);
-    const current = getState();
-    const currentLog = current.logs[threadId];
-    if (currentLog) {
-      setState({
-        ...current,
-        logs: {
-          ...current.logs,
-          [threadId]: {
-            ...currentLog,
-            approvals: { ...currentLog.approvals, [approvalId]: { status: "error" } },
-          },
-        },
-      });
-    }
+    markApproval("error");
     pushToast({
       variant: "error",
       title: i18n.t(
@@ -4018,9 +4006,11 @@ let composerRestoreToken = 0;
  * Throws when the plan cannot be read; the dialog shows the reason.
  */
 export async function planRewind(threadId: ThreadId, beforeItemId: string): Promise<RewindPlan> {
-  const response = await getClient().request({
+  const { threadId: own, client: app } = threadTarget(threadId);
+  if (!app) throw new Error(i18n.t("shell:errors.notConnected.message"));
+  const response = await app.request({
     type: "rewind_plan",
-    thread_id: threadId,
+    thread_id: own,
     before_item_id: beforeItemId,
   });
   if (response.type !== "rewind_plan") {
@@ -5036,10 +5026,13 @@ async function runQueueAction(
   action: QueueAction,
   verb: "edit" | "remove" | "move" | "send" | "steer",
 ): Promise<boolean> {
+  // The thread's own computer (ADR-115): asked there, and its rows kept there.
+  const { key, threadId: own, client: app } = threadTarget(threadId);
   try {
-    const response = await getClient().request({
+    if (!app) throw new Error(i18n.t("shell:errors.notConnected.message"));
+    const response = await app.request({
       type: "queue_message",
-      thread_id: threadId,
+      thread_id: own,
       message_id: messageId,
       action,
     });
@@ -5047,18 +5040,19 @@ async function runQueueAction(
       // A no-op (a move at the end of the queue) changed nothing and carries no
       // event; replacing newer rows with it would only lose state.
       if (response.seq === 0) return true;
-      const state = getState();
-      const latest = state.threadSeqs[threadId] ?? 0;
-      const held = state.queues[threadId]?.revision ?? 0;
+      const slice = sliceFor(key);
+      if (!slice) return true;
+      const latest = slice.threadSeqs[own] ?? 0;
+      const held = slice.queues[own]?.revision ?? 0;
       if (response.seq < latest || response.revision < held) return true;
       if (response.queued.length < response.total) {
         // More messages wait than one reply can carry: it is the first page,
         // not the queue. Fetch every page rather than replacing the cached
         // rows with a short list.
-        void loadThreadQueue(threadId);
+        void loadThreadQueue(idOn(key, own));
         return true;
       }
-      applyQueue(threadId, response.queued, response.total, response.revision);
+      applyQueue(key, own, response.queued, response.total, response.revision);
     }
     return true;
   } catch (error) {
@@ -5088,19 +5082,26 @@ async function runQueueAction(
  * own revision, is dropped: the queue it describes has already moved on.
  */
 function applyQueue(
+  key: MachineKey | null,
   threadId: ThreadId,
   queued: QueuedMessage[],
   total: number,
   revision: number,
 ): void {
-  const state = getState();
-  const held = state.queues[threadId];
-  if (held && revision < held.revision) return;
-  if (revision < (state.threads[threadId]?.queue_revision ?? 0)) return;
-  setState({
-    ...state,
-    queues: { ...state.queues, [threadId]: { queued, total, revision } },
+  patchMachine(key, (slice) => {
+    const held = slice.queues[threadId];
+    if (held && revision < held.revision) return null;
+    if (revision < (slice.threads[threadId]?.queue_revision ?? 0)) return null;
+    return { queues: { ...slice.queues, [threadId]: { queued, total, revision } } };
   });
+}
+
+/**
+ * A thread on `key` named so that it keeps naming it whichever computer is
+ * in front later: scoped with its computer (ADR-115).
+ */
+function idOn(key: MachineKey | null, threadId: ThreadId): ThreadId {
+  return key === null ? threadId : scopedThreadId(key, threadId);
 }
 
 /**
@@ -5112,6 +5113,9 @@ function applyQueue(
  * existed, so the read restarts from the first page.
  */
 export async function loadThreadQueue(threadId: ThreadId): Promise<void> {
+  const { key, threadId: own, client: app } = threadTarget(threadId);
+  if (!app) return;
+  threadId = own;
   let offset = 0;
   let rows: QueuedMessage[] = [];
   let revision: number | null = null;
@@ -5119,7 +5123,7 @@ export async function loadThreadQueue(threadId: ThreadId): Promise<void> {
   for (;;) {
     let page: { queued: QueuedMessage[]; total: number; next_offset: number; revision: number };
     try {
-      const response = await getClient().request({
+      const response = await app.request({
         type: "get_thread_queue",
         thread_id: threadId,
         offset,
@@ -5145,7 +5149,7 @@ export async function loadThreadQueue(threadId: ThreadId): Promise<void> {
     revision = page.revision;
     rows = rows.concat(page.queued);
     if (page.next_offset <= offset || page.next_offset >= page.total) {
-      applyQueue(threadId, rows, page.total, page.revision);
+      applyQueue(key, threadId, rows, page.total, page.revision);
       return;
     }
     offset = page.next_offset;
@@ -5313,10 +5317,34 @@ export type StartThreadResult = { ok: true } | { ok: false; error: ProtoError };
  * so every step tolerates a missing temp entry.
  */
 function reconcileCreatedThread(
+  key: MachineKey | null,
   tempId: ThreadId,
   threadId: ThreadId,
   created: ThreadSummary,
 ): void {
+  // The start's computer left the front meanwhile (ADR-115): its row is
+  // replaced on its own copy; the screen is the front's and stays as it is.
+  if (key !== null && key !== getState().focus) {
+    patchMachine(key, (slice) => {
+      const known = slice.threads[threadId] !== undefined;
+      const threads = omitKey(slice.threads, tempId);
+      threads[threadId] = slice.threads[threadId] ?? created;
+      const logs = omitKey(slice.logs, tempId);
+      const tempLog = slice.logs[tempId];
+      if (!known) {
+        logs[threadId] = tempLog
+          ? { ...tempLog, loaded: true, loading: false }
+          : { ...createThreadLog(), loaded: true };
+      }
+      return {
+        threads,
+        logs,
+        pendingCreates: slice.pendingCreates.filter((pending) => pending.tempId !== tempId),
+      };
+    });
+    moveLocalThreadDraft(created.host, tempId, threadId);
+    return;
+  }
   const state = getState();
   const tempLog = state.logs[tempId];
   // A start sent again (after a reload, a reopen or a reconnect) can name a
@@ -5398,9 +5426,14 @@ export function startRunning(startId: string): boolean {
  * `thread_upserted` has replaced the row, or `false` when the start can be
  * asked again (the connection is up; after a disconnect, after a short pause).
  */
-function untilStartCanResend(tempId: ThreadId, immediate: boolean): Promise<boolean> {
-  const settled = () => !getState().pendingCreates.some((pending) => pending.tempId === tempId);
-  const online = () => getState().connection.status === "online";
+function untilStartCanResend(
+  key: MachineKey | null,
+  tempId: ThreadId,
+  immediate: boolean,
+): Promise<boolean> {
+  const settled = () =>
+    !(sliceFor(key)?.pendingCreates ?? []).some((pending) => pending.tempId === tempId);
+  const online = () => sliceFor(key)?.connection.status === "online";
   if (settled()) return Promise.resolve(true);
   if (immediate && online()) return Promise.resolve(false);
   return new Promise((resolve) => {
@@ -5433,8 +5466,9 @@ function untilStartCanResend(tempId: ThreadId, immediate: boolean): Promise<bool
  * row `tempId` (see [`applyEvent`]), which is how a start whose reply never
  * reached this client still ends on a daemon without start ids.
  */
-function untilCreateReconciled(tempId: ThreadId): Promise<void> {
-  const settled = () => !getState().pendingCreates.some((pending) => pending.tempId === tempId);
+function untilCreateReconciled(key: MachineKey | null, tempId: ThreadId): Promise<void> {
+  const settled = () =>
+    !(sliceFor(key)?.pendingCreates ?? []).some((pending) => pending.tempId === tempId);
   if (settled()) return Promise.resolve();
   return new Promise((resolve) => {
     const unsubscribe = store.subscribe(() => {
@@ -5481,6 +5515,11 @@ async function runStart(
   startId: string | undefined,
 ): Promise<StartThreadResult> {
   const state = getState();
+  // A start belongs to the computer in front when it is made (ADR-115): it
+  // is asked, asked again and settled there even if another comes to the
+  // front meanwhile.
+  const key = state.focus;
+  const app = getClient();
   const keep = { keepNewThread: input.fromDraft === true };
   // The draft this start came from; another one opened meanwhile stays open.
   const draftTarget = input.fromDraft ? state.ui.newThreadPreset : null;
@@ -5574,7 +5613,7 @@ async function runStart(
 
   for (;;) {
     try {
-      const response = await getClient().request(
+      const response = await app.request(
         {
           type: "create_thread",
           host: input.host,
@@ -5595,11 +5634,10 @@ async function runStart(
         input.worktree ? { timeoutMs: WORKTREE_START_TIMEOUT_MS } : {},
       );
       if (response.type === "thread_created") {
-        reconcileCreatedThread(tempId, response.thread_id, response.summary);
+        reconcileCreatedThread(key, tempId, response.thread_id, response.summary);
       }
       // The next new thread starts on this computer too (ADR-115).
-      const front = getState().focus;
-      if (front !== null) writeLastNewThreadMachine(front);
+      if (key !== null) writeLastNewThreadMachine(key);
       return done();
     } catch (error) {
       const proto = toProtoError(error);
@@ -5608,43 +5646,44 @@ async function runStart(
         // The daemon may have the start, or may finish it later: ask again
         // with the same id rather than guess. It joins or answers it.
         stillStarting(timedOut);
-        if (await untilStartCanResend(tempId, timedOut)) return done();
+        if (await untilStartCanResend(key, tempId, timedOut)) return done();
         continue;
       }
       if (timedOut) {
         stillStarting(true);
-        await untilCreateReconciled(tempId);
+        await untilCreateReconciled(key, tempId);
         return done();
       }
-      return failStart(input, tempId, proto, keep);
+      return failStart(key, input, tempId, proto, keep);
     }
   }
 }
 
 /** Removes a start that failed and says so, keeping the draft's text. */
 function failStart(
+  key: MachineKey | null,
   input: CreateThreadInput,
   tempId: ThreadId,
   proto: ProtoError,
   keep: { keepNewThread: boolean },
 ): StartThreadResult {
-  const current = getState();
-  setState({
-    ...current,
-    threads: omitKey(current.threads, tempId),
-    logs: omitKey(current.logs, tempId),
-    pendingCreates: current.pendingCreates.filter((pending) => pending.tempId !== tempId),
-  });
+  // Removed from the start's own computer, wherever it is now (ADR-115).
+  const onFront = key === null || key === getState().focus;
+  patchMachine(key, (slice) => ({
+    threads: omitKey(slice.threads, tempId),
+    logs: omitKey(slice.logs, tempId),
+    pendingCreates: slice.pendingCreates.filter((pending) => pending.tempId !== tempId),
+  }));
   // The optimistic thread never existed, so nothing will ever ask for its
   // draft again. Drop the memory-only text typed into it rather than leaving
   // it under a temporary id that another session could reuse.
   drafts.clearThreadDraft(input.host, tempId);
-  if (!input.background) navigate({ kind: "inbox" }, keep);
+  if (!input.background && onFront) navigate({ kind: "inbox" }, keep);
   if (!(input.fromDraft && !input.background && proto.code === "origin_unavailable")) {
     pushToast({
       variant: "error",
       title: i18n.t("shell:start.failed", {
-        host: getState().hosts[input.host]?.name ?? input.host,
+        host: sliceFor(key)?.hosts[input.host]?.name ?? input.host,
       }),
       description: joinSentences([proto.message, i18n.t("shell:start.nothingRunning")]),
     });
@@ -5661,19 +5700,18 @@ function failStart(
  * running or queued — names its recovery in the toast.
  */
 export async function forkThread(threadId: ThreadId, turnId: string): Promise<boolean> {
+  // A fork is made on the thread's own computer and opens there (ADR-115).
+  const { key, threadId: own, client: app } = threadTarget(threadId);
   try {
-    const response = await getClient().request({
+    if (!app) throw new Error(i18n.t("shell:errors.notConnected.message"));
+    const response = await app.request({
       type: "fork_thread",
-      thread_id: threadId,
+      thread_id: own,
       turn_id: turnId,
     });
     if (response.type !== "thread_forked") return false;
-    const state = getState();
-    setState({
-      ...state,
-      threads: { ...state.threads, [response.thread_id]: response.summary },
-    });
-    openThread(response.thread_id);
+    upsertThreadOn(key, response.summary);
+    openThread(idOn(key, response.thread_id));
     return true;
   } catch (error) {
     const proto = toProtoError(error);
