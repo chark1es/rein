@@ -9720,17 +9720,23 @@ button.q-upd-notes {
     gap: 0;
     padding-top: 0;
   }
-  /* Fields and remove on one line, the preview under the fields it describes. */
+  /* The fields take the whole first line, so the unit reads in full ("hours",
+     not "h…"); the preview and the remove button share the second. */
   .q-snooze-opt {
-    grid-template-columns: 8.5rem minmax(0, 1fr) auto;
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1.5fr);
     row-gap: 6px;
     padding: 12px 0;
     border-bottom: 1px solid var(--line);
   }
   .q-snooze-opt-preview {
     grid-row: 2;
-    grid-column: 2 / -1;
+    grid-column: 1;
     text-align: start;
+  }
+  .q-snooze-opt > .q-ibtn {
+    grid-row: 2;
+    grid-column: 2;
+    justify-self: end;
   }
   .q-snooze-opt .q-input {
     height: 44px;
