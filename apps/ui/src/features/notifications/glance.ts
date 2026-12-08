@@ -22,6 +22,7 @@ import { isSettled, isSnoozed, isWorking, needsAttention } from "@/lib/inbox";
 import { deviceAlertsPlatform } from "@/lib/platform/push";
 import { tauriInternals } from "@/lib/platform/tauri";
 import { store } from "@/lib/store/appStore";
+import { everyThreadScoped, type MachineKey } from "@/lib/store/machines";
 
 /** Rows the widget and the Live Activity can show; the large widget's limit. */
 export const GLANCE_ROWS = 4;
@@ -114,6 +115,31 @@ export function buildGlance(
   };
 }
 
+/** What `glanceThreads` reads: the store's fields for every connected computer. */
+type GlanceSource = {
+  focus?: MachineKey | null;
+  threads: Record<string, ThreadSummary>;
+  lastSyncAt: number | null;
+  elsewhere?: Record<
+    MachineKey,
+    { threads: Record<string, ThreadSummary>; lastSyncAt: number | null }
+  >;
+};
+
+/**
+ * The threads the widget shows: every connected computer's (ADR-115), so a
+ * thread that needs the person on a computer in the background is on the
+ * Home Screen too. With more than one computer their ids are scoped, so the
+ * row's link opens the thread on its own computer and two computers' equal
+ * ids never merge. `null` until some computer has sent its list: an empty
+ * snapshot then would say nothing runs when something may.
+ */
+export function glanceThreads(state: GlanceSource): Record<string, ThreadSummary> | null {
+  const others = Object.values(state.elsewhere ?? {});
+  if (state.lastSyncAt === null && others.every((slice) => slice.lastSyncAt === null)) return null;
+  return others.length === 0 ? state.threads : everyThreadScoped(state);
+}
+
 /** What the iOS shell can show. Every field is false off iOS or in an older shell. */
 export type GlanceSupport = {
   /** The widget extension is in this build and the App Group is reachable. */
@@ -186,10 +212,8 @@ export function startGlance(): void {
     let lastSent = "";
     const send = (force: boolean) => {
       timer = null;
-      const { threads, lastSyncAt } = store.getState();
-      // Before the first list, the store knows nothing yet: an empty
-      // snapshot would tell the widget nothing is running when it may be.
-      if (lastSyncAt === null) return;
+      const threads = glanceThreads(store.getState());
+      if (threads === null) return;
       const snapshot = buildGlance(threads, Date.now());
       const liveActivity = glanceLiveActivityEnabled();
       // The time alone changing is not news; the rows, words or switch are.
@@ -205,7 +229,7 @@ export function startGlance(): void {
       });
     };
     const schedule = () => {
-      const { threads } = store.getState();
+      const threads = glanceThreads(store.getState());
       if (threads === lastThreads) return;
       lastThreads = threads;
       if (timer === null) timer = setTimeout(() => send(false), SYNC_DELAY_MS);
