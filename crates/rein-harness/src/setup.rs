@@ -565,6 +565,16 @@ pub fn parse_codex_login_start(result: &Value) -> Option<(String, Option<String>
     }
 }
 
+/// Whether an `account/login/completed` notification ends the login
+/// `login_id`. Its `loginId` is optional in Codex's schema; this app-server
+/// started exactly one login, so a completion that names none is that one.
+fn completion_is_ours(params: &Value, login_id: &str) -> bool {
+    match params.get("loginId") {
+        None | Some(Value::Null) => true,
+        Some(id) => id.as_str() == Some(login_id),
+    }
+}
+
 async fn codex_sign_in(
     program: &Path,
     same_machine: bool,
@@ -628,8 +638,7 @@ async fn codex_sign_in(
         user_code,
         accepts_code: false,
     }));
-    let is_ours =
-        |params: &Value| params.get("loginId").and_then(Value::as_str) == Some(login_id.as_str());
+    let is_ours = |params: &Value| completion_is_ours(params, &login_id);
     let completed = match completions.into_iter().find(|params| is_ours(params)) {
         Some(params) => params,
         None => loop {
@@ -790,6 +799,23 @@ mod tests {
         assert_eq!(parse_codex_login_start(&elsewhere), None);
         let no_code = json!({"type": "chatgptDeviceCode", "loginId": "l4", "verificationUrl": "https://auth.openai.com/codex/device", "userCode": ""});
         assert_eq!(parse_codex_login_start(&no_code), None);
+    }
+
+    #[test]
+    fn a_codex_completion_without_a_login_id_is_ours() {
+        assert!(completion_is_ours(
+            &json!({"loginId": "L", "success": true}),
+            "L"
+        ));
+        assert!(completion_is_ours(&json!({"success": true}), "L"));
+        assert!(completion_is_ours(
+            &json!({"loginId": null, "success": true}),
+            "L"
+        ));
+        assert!(!completion_is_ours(
+            &json!({"loginId": "other", "success": true}),
+            "L"
+        ));
     }
 
     #[test]
@@ -987,6 +1013,37 @@ mod tests {
         assert!(!prompt.accepts_code);
         std::fs::write(&go, "").expect("go");
         run.await.expect("joined").expect("signed in");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn codex_sign_in_finishes_on_a_completion_that_names_no_login() {
+        let dir = tempfile::tempdir().expect("dir");
+        let cli = dir.path().join("codex");
+        // Like the stand-in below, but `account/login/completed` carries no
+        // `loginId`, which Codex's schema allows.
+        std::fs::write(
+            &cli,
+            "#!/bin/sh\nwhile read line; do\n\
+             case \"$line\" in\n\
+             *'\"id\":0'*) echo '{\"id\":0,\"result\":{}}';;\n\
+             *'account/login/start'*) echo '{\"id\":1,\"result\":{\"type\":\"chatgpt\",\"loginId\":\"L\",\"authUrl\":\"https://auth.openai.com/oauth/authorize\"}}'; \
+             echo '{\"method\":\"account/login/completed\",\"params\":{\"success\":true}}';;\n\
+             *'account/read'*) echo '{\"id\":2,\"result\":{\"account\":{\"type\":\"chatgpt\"}}}';;\n\
+             esac\ndone\n",
+        )
+        .expect("write");
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        let (updates, _seen) = mpsc::unbounded_channel();
+        let (_codes, received) = mpsc::unbounded_channel();
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            sign_in(HarnessKind::Codex, &cli, true, updates, received),
+        )
+        .await
+        .expect("the sign-in finished rather than waiting for ever")
+        .expect("signed in");
     }
 
     #[cfg(unix)]

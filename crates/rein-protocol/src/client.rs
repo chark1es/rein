@@ -2857,6 +2857,35 @@ mod tests {
         let thread = || ThreadId::new("th_1");
         let cases: Vec<(ClientRequest, crate::connect::PairScope)> = vec![
             (ClientRequest::ListHosts, View),
+            // Reading what each agent needs is a view; installing software
+            // and signing an agent in to an account are the owner's (ADR-116).
+            (ClientRequest::GetHarnessSetup, View),
+            (
+                ClientRequest::InstallHarness {
+                    harness: HarnessKind::Codex,
+                },
+                Admin,
+            ),
+            (
+                ClientRequest::SignInHarness {
+                    harness: HarnessKind::Codex,
+                    same_machine: false,
+                },
+                Admin,
+            ),
+            (
+                ClientRequest::SubmitHarnessSignInCode {
+                    harness: HarnessKind::ClaudeCode,
+                    code: "code".into(),
+                },
+                Admin,
+            ),
+            (
+                ClientRequest::CancelHarnessSetup {
+                    harness: HarnessKind::Codex,
+                },
+                Admin,
+            ),
             // A fork writes a new thread, so a viewer may not ask for one.
             (
                 ClientRequest::ForkThread {
