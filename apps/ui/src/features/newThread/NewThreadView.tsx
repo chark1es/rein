@@ -1555,7 +1555,7 @@ export function NewThreadView() {
 
             <fieldset
               ref={rootRef}
-              data-composer-drop=""
+              {...editor.dropTargetProps}
               aria-label={t("newThread.composer")}
               className="q-composer"
               style={{ margin: 0, minWidth: 0, position: "relative" }}

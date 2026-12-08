@@ -424,7 +424,7 @@ export function useThreadDrag(input: {
       event.preventDefault();
       update(current);
       // Held over a composer, the drop makes a reference chip there (ADR-111).
-      holdOver(composerDropTarget(event.clientX, event.clientY));
+      holdOver(composerDropTarget(event.clientX, event.clientY, current.key));
     };
     current.exit = startDragSession({
       pointerId: current.pointerId,
@@ -433,7 +433,9 @@ export function useThreadDrag(input: {
       onRelease: (event) => {
         // Released on a composer: the thread becomes a reference chip there,
         // and the list stays as it was.
-        const composer = current.started ? composerDropTarget(event.clientX, event.clientY) : null;
+        const composer = current.started
+          ? composerDropTarget(event.clientX, event.clientY, current.key)
+          : null;
         if (composer) {
           window.dispatchEvent(
             new CustomEvent<ReferenceThreadDetail>(REFERENCE_THREAD_EVENT, {

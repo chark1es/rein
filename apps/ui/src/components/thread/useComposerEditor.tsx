@@ -709,10 +709,22 @@ export function useComposerEditor(options: ComposerEditorOptions) {
       />
     ) : null;
 
+  /**
+   * Spread on the composer's root: it marks the composer as a place a dragged
+   * sidebar thread can land. Offline (no chips) it is not one, and its own
+   * thread is never offered to itself, so the drop outline only shows where
+   * the drop is taken.
+   */
+  const dropTargetProps = {
+    "data-composer-drop": options.menusEnabled ? "" : undefined,
+    "data-composer-thread": currentThreadId ?? undefined,
+  };
+
   return {
     menu,
     rows,
     textareaProps,
+    dropTargetProps,
     desktopMenu,
     phoneMenu,
     chips,

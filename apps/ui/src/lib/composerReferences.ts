@@ -160,10 +160,16 @@ export function threadIdFromLink(text: string, known: (id: string) => boolean): 
 export const REFERENCE_THREAD_EVENT = "rein:reference-thread";
 export type ReferenceThreadDetail = { threadId: string; target: Element | null };
 
-/** The composer under a point, when one takes dropped threads. */
-export function composerDropTarget(x: number, y: number): HTMLElement | null {
+/**
+ * The composer under a point, when it takes this dropped thread: one that
+ * can add chips (it marks itself `data-composer-drop` only then) and is not
+ * the thread's own composer.
+ */
+export function composerDropTarget(x: number, y: number, threadId: string): HTMLElement | null {
   if (typeof document === "undefined" || !document.elementFromPoint) return null;
-  return document.elementFromPoint(x, y)?.closest<HTMLElement>("[data-composer-drop]") ?? null;
+  const target = document.elementFromPoint(x, y)?.closest<HTMLElement>("[data-composer-drop]");
+  if (!target || target.dataset.composerThread === threadId) return null;
+  return target;
 }
 
 // ---------------------------------------------------------------------------

@@ -787,7 +787,7 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
     return (
       <fieldset
         ref={rootRef}
-        data-composer-drop=""
+        {...editor.dropTargetProps}
         aria-label={t("label")}
         className="q-ph-composer"
         style={{ margin: 0, minWidth: 0, position: "relative" }}
@@ -829,7 +829,7 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
     <>
       <fieldset
         ref={rootRef}
-        data-composer-drop=""
+        {...editor.dropTargetProps}
         aria-label={t("label")}
         className="q-composer"
         style={{ margin: 0, minWidth: 0, position: "relative" }}
