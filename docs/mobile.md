@@ -23,8 +23,9 @@ iOS needs the notification plugin and its platform permission flow, which is a l
 The phone opens on its thread list every time, the way T3 Code's app does (ADR-083). There is no
 setup screen in front of it:
 
-- A phone with a rein-connect computer in use, a direct LAN/Tailscale pairing or a stored daemon
-  pairing goes straight to home. The transport reconnects on its own, and one quiet line under the
+- A phone signed in to rein-connect with a computer it may use, a direct LAN/Tailscale pairing or
+  a stored daemon pairing goes straight to home, connected to all of them at once
+  ([computers.md](computers.md), ADR-115). The transport reconnects on its own, and one quiet line under the
   title says what it is doing: "Connecting to atlas" during the first connect, then, once
   something has failed for a second, what is wrong ("atlas is offline · since 14:02", "Can't reach
   rein-connect", "Sign in again to reach atlas", "This device is offline · showing saved threads")
@@ -38,7 +39,7 @@ setup screen in front of it:
 
 Home shows the threads this phone saved from that computer at once, before the connection is up
 and with no network at all, marked as saved (`AppState.savedData`) until the computer answers.
-Saved threads are bound to the computer's identity: the rein-connect machine in use, or a direct
+Saved threads are bound to each computer's identity: its rein-connect machine, or a direct
 pairing's pinned key, and then the daemon's journal id from its `hello`; a computer reached only by
 address shows its saved threads only once it answers with its journal id. Opening a saved thread shows its saved copy (tool
 calls without their arguments or output, a built-in file tool with its path or pattern; credentials redacted), then reloads it whole from the computer, which
@@ -188,9 +189,9 @@ ways in, in this order, as T3 Code's Add environment screen does. Tailscale is n
 choice: a computer is reached over its LAN or tailnet address whenever it can be.
 
 1. **rein-connect.** Sign in (the provider opens in the system browser and returns through
-   `rein://callback`, as on the desktop app), then tap the computer this phone should use. The
-   account's computers are listed with their status, and none is picked for you, even when there
-   is only one. A computer signed in to rein-connect is reached directly or over Tailscale when it
+   `rein://callback`, as on the desktop app). The phone connects to every enabled computer on the
+   account by itself and lists their threads in one inbox (ADR-115); the account's computers are
+   listed here with their status, and tapping one brings it to the front. A computer signed in to rein-connect is reached directly or over Tailscale when it
    can be and through the relay otherwise (`direct < tailscale < relay`, see `transport.md`). The
    **Server** row changes the relay before sign-in. Every computer signed in to the same account
    is ready to use: the phone needs no QR code, typed code or code comparison for it (ADR-097),
@@ -202,7 +203,7 @@ choice: a computer is reached over its LAN or tailnet address whenever it can be
    `reind pair` on that computer, then scan its QR code or type its code (steps 2 and 3), compare
    the code, and approve the phone on the computer. If rein-connect cannot say whether this phone is paired with a computer, nothing is
    saved: the screen reads **Couldn't check {name}** and offers the same pairing steps and
-   **Retry**. The computer in use reads **In use** in green only while it is connected. If you
+   **Retry**. The computer in front reads **In use** in green only while it is connected. If you
    opened a pairing link before signing in, it is kept, and after sign-in this section offers
    **Continue**; a sign-in that fails meanwhile still says why.
 2. **Scan a QR code.** Accepts the QR a computer shows under Settings → Hosts → **Pair through

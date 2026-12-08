@@ -7,6 +7,15 @@ All notable changes to rein are recorded here. The format follows
 
 ### Added
 
+- **Every computer at once.** rein now connects to all your computers together: the desktop keeps
+  its own daemon and every enabled computer on your account, and the phone and web app connect to
+  every computer on the account by themselves, so nobody has to pick one. Their threads share one
+  inbox, each row naming its computer, and a thread on another computer opens with no switch and
+  no reload. Each computer shows its own state in the hosts menu and Settings → Hosts; a laptop
+  that is usually asleep reads **asleep** instead of offline and never holds the app up. Remove a
+  computer on just this device, and add it back, under Settings → Hosts. New threads start on the
+  computer you last used. Computers in the background cost a sixth of the idle traffic of the one
+  in front. See [docs/computers.md](docs/computers.md) (ADR-115).
 - **Running threads survive updates, crashes and reboots.** A turn rein cut short by a restart now
   continues on its own once rein is back, in the same conversation, where the agent can resume it
   (Claude Code, Codex, OpenCode, Antigravity, and ACP agents that can load a session). The others,

@@ -22,6 +22,8 @@ in the [root README](../README.md).
 
 ## Using rein
 
+- [computers.md](computers.md): every computer on your account connected at once, one inbox,
+  each computer's state, asleep laptops, and removing a computer on this device.
 - [composer.md](composer.md): the reply box: drafts, model and permission controls, `@` files,
   `/` commands, the queue and the offline outbox.
 - [worktrees.md](worktrees.md): start a thread in its own git checkout, from origin or a local
