@@ -181,7 +181,12 @@ import {
 } from "@/features/composer/workspaceFiles";
 import type { FileEntry, FsListing } from "@/gen";
 import { setFollowUpBehavior, setMultilineEnter } from "@/lib/chatSettings";
-import { resetReferenceMemory } from "@/lib/composerReferences";
+import {
+  readReferences,
+  referencesKey,
+  resetReferenceMemory,
+  writeReferences,
+} from "@/lib/composerReferences";
 import { draftStorageKey, flushDrafts, readThreadDraft, writeThreadDraft } from "@/lib/drafts";
 import { setLocalePreference } from "@/lib/i18n";
 import { resetStashMemory } from "@/lib/promptStash";
@@ -2482,6 +2487,38 @@ describe("Composer harness commands, references and stash (ADR-111)", () => {
     await waitFor(() =>
       expect(screen.queryByRole("list", { name: /Referenced threads/ })).toBeNull(),
     );
+  });
+
+  it("sends the chips there when the file check ends, not the ones the press rendered", async () => {
+    mock.sendMessage.mockResolvedValue("sent");
+    const key = referencesKey("thread", HOST, THREAD);
+    const chip = (threadId: string, title: string) => ({
+      kind: "thread" as const,
+      threadId,
+      host: HOST,
+      title,
+    });
+    writeReferences(key, [chip("thr_gone", "Removed meanwhile")]);
+    let release: () => void = () => undefined;
+    mock.prepare.hold = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    renderComposer();
+    const input = textarea();
+    typeInto(input, "Look at these");
+    fireEvent.keyDown(input, { key: "Enter" });
+    await waitFor(() => expect(mock.prepare.calls).toHaveLength(1));
+
+    // During the check one chip is removed and another is added.
+    act(() => writeReferences(key, [chip("thr_new", "Added meanwhile")]));
+    await act(async () => release());
+
+    await waitFor(() => expect(mock.sendMessage).toHaveBeenCalledTimes(1));
+    const sent = mock.sendMessage.mock.calls[0]?.[1] ?? "";
+    expect(sent).toContain("Added meanwhile");
+    expect(sent).not.toContain("Removed meanwhile");
+    // What went is what leaves: nothing is left looking unsent or sent wrongly.
+    await waitFor(() => expect(readReferences(key)).toEqual([]));
   });
 
   it("leaves the start-in-background chord alone in a thread", async () => {

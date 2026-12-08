@@ -166,6 +166,12 @@ import { setDefaultPermissionMode } from "@/features/threads/settings";
 import { setMultilineEnter } from "@/lib/chatSettings";
 import { requestComposerPicker } from "@/lib/composerPickers";
 import {
+  readReferences,
+  referencesKey,
+  resetReferenceMemory,
+  writeReferences,
+} from "@/lib/composerReferences";
+import {
   DEFAULT_NEW_THREAD_WORKSPACE,
   flushDrafts,
   readNewThreadDraft,
@@ -2490,6 +2496,41 @@ describe("NewThreadView drafts", () => {
       fireEvent.change(textarea(), { target: { value: "" } });
       fireEvent.keyDown(textarea(), { key: "s", code: "KeyS", ctrlKey: true });
       expect(textarea().value).toBe("first task");
+    });
+
+    it("starts with the chips there when the file check ends, not the ones the press rendered", async () => {
+      resetReferenceMemory();
+      mock.createThread.mockResolvedValue(true);
+      const key = referencesKey("new-thread", "host_a", DEFAULT_NEW_THREAD_WORKSPACE);
+      const chip = (threadId: string, title: string) => ({
+        kind: "thread" as const,
+        threadId,
+        host: "host_a",
+        title,
+      });
+      writeReferences(key, [chip("thr_gone", "Removed meanwhile")]);
+      let answer: () => void = () => undefined;
+      const prepareSubmit = vi.fn(async () => {
+        await new Promise<void>((resolve) => {
+          answer = resolve;
+        });
+        return mock.submissionOf([]);
+      });
+      mock.attachments.prepareSubmit = prepareSubmit;
+      await ready();
+      fireEvent.change(textarea(), { target: { value: "look at these" } });
+      fireEvent.keyDown(textarea(), { key: "Enter" });
+      await waitFor(() => expect(prepareSubmit).toHaveBeenCalledTimes(1));
+
+      // During the check one chip is removed and another is added.
+      act(() => writeReferences(key, [chip("thr_new", "Added meanwhile")]));
+      await act(async () => answer());
+
+      await waitFor(() => expect(mock.createThread).toHaveBeenCalledTimes(1));
+      const prompt = String(mock.createThread.mock.calls[0]?.[0]?.prompt ?? "");
+      expect(prompt).toContain("Added meanwhile");
+      expect(prompt).not.toContain("Removed meanwhile");
+      await waitFor(() => expect(readReferences(key)).toEqual([]));
     });
 
     it("attaches files dropped on the draft", async () => {

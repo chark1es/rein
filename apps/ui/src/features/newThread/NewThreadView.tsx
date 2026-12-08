@@ -915,9 +915,7 @@ export function NewThreadView() {
     const submission: PendingDraftStart["submission"] = recalled
       ? { ...draft, text: typed, keepDraft: true }
       : draft;
-    const sentReferences = references;
-    if (!typed.trim() && attachments.attachments.length === 0 && sentReferences.length === 0)
-      return;
+    if (!typed.trim() && attachments.attachments.length === 0 && references.length === 0) return;
     // The press's snapshot: the slot (`draft`, above) and the tray's chips,
     // confirmed with the daemon (awaited: a draft left idle past the recheck
     // window has not rendered since) and narrowed to the chips still there.
@@ -931,6 +929,10 @@ export function NewThreadView() {
       preparing.current = false;
     }
     if (sent === null) return;
+    // The slot's chips as they are now, not as the press rendered them: one
+    // added during the check goes with this start (and leaves the draft with
+    // it), one removed during it stays out. No chip looks sent without being sent.
+    const sentReferences = readReferences(draftReferencesKey(draft));
     if (!typed.trim() && sent.attachments.length === 0 && sentReferences.length === 0) return;
     const origin = options.fromOrigin ?? fromOrigin;
     const input: PendingDraftStart["input"] = {

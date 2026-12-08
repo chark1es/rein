@@ -394,10 +394,10 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
     editor.closeMenu(false);
     // Send exactly what is on screen, and remember the revision it was loaded
     // or written under. A newer draft written elsewhere while this send waits
-    // must not be cleared. Chips go along as plain lines after the text.
+    // must not be cleared. Chips go along as plain lines after the text, read
+    // once the file check is done (below).
     const typed = text;
-    const sentReferences = references;
-    const value = composerMessage(typed, sentReferences);
+    const refsKey = referencesKey("thread", summary.host, summary.thread_id);
     const submitted = revision.current;
     const submittedHost = summary.host;
     const submittedThread = summary.thread_id;
@@ -433,6 +433,11 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
     // idle past the recheck window has not rendered since) and narrowed to
     // the chips still there: one removed during the check is not sent.
     const submission = await prepareSubmit();
+    // The chips as they are now, not as the press rendered them: one added
+    // during the check goes with this send (and leaves the box with it), one
+    // removed during it stays out. No chip looks sent without being sent.
+    const sentReferences = readReferences(refsKey);
+    const value = composerMessage(typed, sentReferences);
     if (submission === null || (!value.trim() && submission.attachments.length === 0)) {
       setSending(false);
       return;
@@ -472,7 +477,7 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
     // added while the send waited stay.
     discardSent(submission.keys);
     // The chips that went with it leave too; one added meanwhile stays.
-    removeSentReferences(referencesKey("thread", submittedHost, submittedThread), sentReferences);
+    removeSentReferences(refsKey, sentReferences);
     // The pane may have switched threads while the send waited. The new
     // thread's box belongs to that thread, so leave its text and files alone.
     const stillShowing =
