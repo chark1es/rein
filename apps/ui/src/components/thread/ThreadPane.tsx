@@ -7,8 +7,8 @@ import { Collapsible, CollapsiblePanel, CollapsibleTrigger } from "@/components/
 import { Skeleton } from "@/components/ui/skeleton";
 import { toastClearance } from "@/components/ui/sonner";
 import { TerminalPanel } from "@/features/terminal/TerminalPanel";
-import { RestartContinueBar } from "@/features/threads/RestartContinueBar";
 import { ThreadFindBar } from "@/features/threadFind/ThreadFindBar";
+import { RestartContinueBar } from "@/features/threads/RestartContinueBar";
 import { AutoResumeCards } from "@/features/usage/AutoResumeCard";
 import { UsageFooter } from "@/features/usage/UsageFooter";
 import { useIsPhone } from "@/hooks/use-media-query";
