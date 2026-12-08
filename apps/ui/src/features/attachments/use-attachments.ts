@@ -398,6 +398,9 @@ export function replaceAttachmentFile(
     if (index < 0) continue;
     const previous = tasks[index];
     if (!previous) return false;
+    // A file that could never upload (too large, empty) would leave an
+    // invalid chip and lose the one that works; the chip stays as it is.
+    if (validateFile(file)) return false;
     previous.uploader.cancel();
     if (previous.previewUrl) URL.revokeObjectURL(previous.previewUrl);
     const next = uploadTask(file, undefined, itemKey);

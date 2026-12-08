@@ -155,7 +155,8 @@
       "textLabel": "标签文字",
       "textPlaceholder": "输入标签后按 Enter",
       "surface": "{{name}} 的绘图区域",
-      "saveFailed": "无法保存绘制内容。请重试或取消。"
+      "saveFailed": "无法保存绘制内容。请重试或取消。",
+      "tooLarge": "绘制后的图片将达到 {{size}}，超过 {{limit}} 的上限，因此未保存。你的标注仍在这里；点“取消”可保留原图。"
     }
   },
   "queue": {

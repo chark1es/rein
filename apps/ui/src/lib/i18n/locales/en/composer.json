@@ -158,7 +158,8 @@
       "textLabel": "Label text",
       "textPlaceholder": "Type a label, then Enter",
       "surface": "Drawing surface for {{name}}",
-      "saveFailed": "The drawing couldn't be saved. Try again or cancel."
+      "saveFailed": "The drawing couldn't be saved. Try again or cancel.",
+      "tooLarge": "The drawn image would be {{size}}, over the {{limit}} limit, so it wasn't saved. Your marks are still here; Cancel keeps the picture as it was."
     }
   },
   "queue": {

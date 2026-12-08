@@ -52,6 +52,7 @@ vi.mock("./upload", async (importOriginal) => {
 });
 
 import type { Mark } from "./annotation";
+import { MAX_ATTACHMENT_BYTES } from "./chunker";
 import {
   clearAttachmentDrafts,
   replaceAttachmentFile,
@@ -115,6 +116,35 @@ describe("drawing on an attached image", () => {
     expect(latest?.tasks[0]?.file).toBe(original);
     expect(latest?.tasks[0]?.annotation).toBeUndefined();
     expect(latest?.tasks).toHaveLength(2);
+  });
+
+  it("keeps the chip and its Restore when the drawn copy is too large to send", () => {
+    render(<Probe />);
+    const original = new File([new Uint8Array([1, 2, 3])], "shot.jpg", { type: "image/jpeg" });
+    act(() => latest?.addFiles([original]));
+    const key = latest?.tasks[0]?.key ?? "";
+    const first = new File([new Uint8Array([9, 9])], "shot.png", { type: "image/png" });
+    act(() => {
+      replaceAttachmentFile(key, first, { original, marks: [mark] });
+    });
+    const uploadsBefore = uploads.made.length;
+
+    const huge = new File([new Uint8Array([1])], "shot.png", { type: "image/png" });
+    Object.defineProperty(huge, "size", { value: MAX_ATTACHMENT_BYTES + 1 });
+    let swapped = true;
+    act(() => {
+      swapped = replaceAttachmentFile(key, huge, { original, marks: [mark, mark] });
+    });
+
+    expect(swapped).toBe(false);
+    const chip = latest?.tasks[0];
+    expect(chip?.file).toBe(first);
+    expect(chip?.invalid).toBeFalsy();
+    expect(chip?.annotation?.original).toBe(original);
+    expect(chip?.annotation?.marks).toEqual([mark]);
+    // The working upload keeps going; nothing new starts.
+    expect(uploads.made.at(-1)?.cancelled).toBe(false);
+    expect(uploads.made).toHaveLength(uploadsBefore);
   });
 
   it("does nothing for a chip that is gone", () => {

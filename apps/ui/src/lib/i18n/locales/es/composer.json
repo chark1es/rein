@@ -161,7 +161,8 @@
       "textLabel": "Texto de la etiqueta",
       "textPlaceholder": "Escribe una etiqueta y pulsa Intro",
       "surface": "Superficie de dibujo de {{name}}",
-      "saveFailed": "No se pudo guardar el dibujo. Inténtalo de nuevo o cancela."
+      "saveFailed": "No se pudo guardar el dibujo. Inténtalo de nuevo o cancela.",
+      "tooLarge": "La imagen dibujada ocuparía {{size}}, más del límite de {{limit}}, así que no se guardó. Tus marcas siguen aquí; Cancelar deja la imagen como estaba."
     }
   },
   "queue": {

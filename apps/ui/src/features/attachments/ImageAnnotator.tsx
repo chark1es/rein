@@ -42,6 +42,8 @@ import {
   startHistory,
   undoMarks,
 } from "./annotation";
+import { MAX_ATTACHMENT_BYTES } from "./chunker";
+import { formatBytes } from "./upload";
 import { replaceAttachmentFile } from "./use-attachments";
 
 const TOOLS: { id: AnnotationTool; icon: typeof PencilIcon }[] = [
@@ -110,7 +112,13 @@ export function ImageAnnotator({
   const [live, setLive] = useState<Mark | null>(null);
   const [textDraft, setTextDraft] = useState<TextDraft | null>(null);
   const [saving, setSaving] = useState(false);
-  const [failed, setFailed] = useState(false);
+  /**
+   * Why the last Save did not go through; the editor stays open with every
+   * mark, so nothing is lost.
+   */
+  const [failed, setFailed] = useState<
+    { kind: "error" } | { kind: "tooLarge"; size: number } | null
+  >(null);
   const pointer = useRef<number | null>(null);
   // Made and revoked in one effect: a memoised URL would be revoked by a
   // StrictMode remount (or any cleanup) while the <img> still points at it.
@@ -218,14 +226,26 @@ export function ImageAnnotator({
       return;
     }
     setSaving(true);
-    setFailed(false);
+    setFailed(null);
     const file = await flattenImage(original, final).catch(() => null);
     if (!file) {
       setSaving(false);
-      setFailed(true);
+      setFailed({ kind: "error" });
       return;
     }
-    replaceAttachmentFile(itemKey, file, { original, marks: final });
+    // A flattened PNG can be far larger than the photo it came from. One
+    // over the limit would make an unsendable chip and lose Restore, so the
+    // chip keeps what it has and the marks stay here.
+    if (file.size > MAX_ATTACHMENT_BYTES) {
+      setSaving(false);
+      setFailed({ kind: "tooLarge", size: file.size });
+      return;
+    }
+    if (!replaceAttachmentFile(itemKey, file, { original, marks: final })) {
+      setSaving(false);
+      setFailed({ kind: "error" });
+      return;
+    }
     onClose();
   };
 
@@ -408,7 +428,12 @@ export function ImageAnnotator({
           </div>
           {failed ? (
             <p role="alert" className="text-small text-danger">
-              {t("composer:attachments.annotate.saveFailed")}
+              {failed.kind === "tooLarge"
+                ? t("composer:attachments.annotate.tooLarge", {
+                    size: formatBytes(failed.size),
+                    limit: formatBytes(MAX_ATTACHMENT_BYTES),
+                  })
+                : t("composer:attachments.annotate.saveFailed")}
             </p>
           ) : null}
         </DialogBody>
