@@ -7807,7 +7807,7 @@ watermarks a second. Tokens an older daemon still sends for a thread nobody here
 no state and draw nothing (`appStore.machines.test.ts`). The startup bundle grows by the registry's code only. To keep
 room in the 900 KB budget, Settings and the Move to project / side question dialogs load when
 first opened (`lazyPanes.tsx`, as ADR-114's screens do): startup went from 899.7 KB to
-850.6 KB gzip.
+850.6 KB gzip, and is 851.3 KB with ADR-114's wire merged in.
 
 **Where it meets the per-thread subscriptions (ADR-114's wire).** Each computer's connection
 follows its own threads, and nothing else. Its set is the daemon's own ids of the logs held for
