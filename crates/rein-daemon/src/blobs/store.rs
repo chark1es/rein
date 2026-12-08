@@ -562,8 +562,21 @@ impl BlobStore {
 
     /// Metadata and the whole content of one committed blob, for the daemon's
     /// own use (a dictation recording it transcribes).
-    pub async fn read(&self, id: &AttachmentId) -> Result<(BlobInfo, Vec<u8>), BlobError> {
+    ///
+    /// A blob larger than `max` is refused from its recorded size, before a
+    /// byte of it is read into memory.
+    pub async fn read_at_most(
+        &self,
+        id: &AttachmentId,
+        max: u64,
+    ) -> Result<(BlobInfo, Vec<u8>), BlobError> {
         let info = self.info(id).await?;
+        if info.size > max {
+            return Err(BlobError::TooLarge {
+                size: info.size,
+                max,
+            });
+        }
         let path = self.blob_path(id);
         let bytes = tokio::task::spawn_blocking(move || std::fs::read(path))
             .await

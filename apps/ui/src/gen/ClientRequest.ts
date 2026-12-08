@@ -1955,6 +1955,10 @@ settings: DictationSettings, } | { "type": "transcribe_audio",
 /**
  * Content address of the uploaded recording.
  */
+blob: AttachmentId, } | { "type": "discard_recording", 
+/**
+ * Content address of the uploaded recording.
+ */
 blob: AttachmentId, } | { "type": "rename_thread", 
 /**
  * Thread to rename.

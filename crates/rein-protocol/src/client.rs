@@ -2144,6 +2144,15 @@ pub enum ClientRequest {
         /// Content address of the uploaded recording.
         blob: AttachmentId,
     },
+    /// Delete an uploaded recording the person threw away before it was
+    /// transcribed, so the host never keeps audio nobody asked it to read.
+    ///
+    /// Only an audio blob that nothing else uses goes; answers
+    /// [`crate::ResponseBody::Ack`] whether or not one did.
+    DiscardRecording {
+        /// Content address of the uploaded recording.
+        blob: AttachmentId,
+    },
     /// Rename a thread. A generated title never replaces this name.
     RenameThread {
         /// Thread to rename.
@@ -2427,6 +2436,7 @@ impl ClientRequest {
             | Self::GenerateGitCommitMessage { .. }
             | Self::GeneratePullRequestText { .. }
             | Self::TranscribeAudio { .. }
+            | Self::DiscardRecording { .. }
             | Self::ForgeRerunChecks { .. }
             | Self::ForgeReply { .. }
             | Self::ForgeComment { .. }

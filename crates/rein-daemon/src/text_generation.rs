@@ -45,7 +45,7 @@ use tokio::process::Command;
 use crate::config::create_private_dir;
 
 mod dictation;
-pub use dictation::{DictationError, MAX_RECORDING_BYTES, TRANSCRIBE_TIMEOUT};
+pub use dictation::{DictationError, MAX_RECORDING_BYTES, TRANSCRIBE_TIMEOUT, audio_extension};
 
 /// File holding the generator list (never a key).
 pub const GENERATORS_FILE: &str = "text-generators.json";

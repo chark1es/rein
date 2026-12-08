@@ -28,6 +28,7 @@ pub(super) fn matches(request: &ClientRequest) -> bool {
             | ClientRequest::GetDictationSettings
             | ClientRequest::SetDictationSettings { .. }
             | ClientRequest::TranscribeAudio { .. }
+            | ClientRequest::DiscardRecording { .. }
     )
 }
 
@@ -134,6 +135,10 @@ pub(super) async fn handle(
             );
             Ok(ResponseBody::DictationSettings { settings })
         }
+        ClientRequest::DiscardRecording { blob } => {
+            discard_recording(&conn.state, &blob).await?;
+            Ok(ResponseBody::Ack)
+        }
         // Deferred by the read loop like a Test; the same work if called here.
         request @ ClientRequest::TranscribeAudio { .. } => {
             off_loop(&conn.state, &conn.origin, request).await
@@ -227,13 +232,34 @@ async fn transcribe(
     origin: &SessionOrigin,
     blob: rein_protocol::AttachmentId,
 ) -> Result<ResponseBody, ProtoError> {
-    let (info, bytes) = state
+    use crate::blobs::BlobError;
+    use crate::text_generation::{DictationError, MAX_RECORDING_BYTES};
+
+    // The recorded size is checked first: an oversized blob is never read
+    // into memory.
+    let (size, result) = match state
         .blobs
-        .read(&blob)
+        .read_at_most(&blob, MAX_RECORDING_BYTES as u64)
         .await
-        .map_err(crate::blobs::BlobError::into_proto)?;
-    let result = state.text_generation.transcribe(&bytes, &info.mime).await;
-    drop(bytes);
+    {
+        Ok((info, bytes)) => (
+            info.size,
+            state
+                .text_generation
+                .transcribe(&bytes, &info.mime)
+                .await
+                .map_err(ProtoError::from),
+        ),
+        Err(BlobError::TooLarge { size, max }) => (
+            size,
+            Err(DictationError::InvalidAudio(format!(
+                "the recording is larger than {} MiB",
+                max / (1024 * 1024)
+            ))
+            .into()),
+        ),
+        Err(error) => return Err(error.into_proto()),
+    };
     if let Err(error) = state.blobs.discard_if_unused(&blob).await {
         tracing::warn!(%error, "could not delete a dictation recording; the sweep will");
     }
@@ -245,11 +271,38 @@ async fn transcribe(
         None,
         serde_json::json!({
             "ok": result.is_ok(),
-            "bytes": info.size,
+            "bytes": size,
         }),
     );
     let text = result?;
     Ok(ResponseBody::Transcription { text })
+}
+
+/// Deletes a recording the person discarded after its upload finished but
+/// before it was transcribed. Only audio goes, and only when nothing else uses
+/// the same bytes; a blob already gone is not an error.
+async fn discard_recording(
+    state: &AppState,
+    blob: &rein_protocol::AttachmentId,
+) -> Result<(), ProtoError> {
+    let info = match state.blobs.info(blob).await {
+        Ok(info) => info,
+        Err(crate::blobs::BlobError::NotFound(_)) => return Ok(()),
+        Err(error) => return Err(error.into_proto()),
+    };
+    if crate::text_generation::audio_extension(&info.mime).is_none() {
+        return Err(ProtoError::new(
+            rein_protocol::ProtoErrorCode::InvalidRequest,
+            "only a dictation recording can be discarded this way",
+            "Remove other attachments from the composer instead.",
+        ));
+    }
+    state
+        .blobs
+        .discard_if_unused(blob)
+        .await
+        .map_err(crate::blobs::BlobError::into_proto)?;
+    Ok(())
 }
 
 /// Settings live in files and renames arrive as normal thread upserts, so the
