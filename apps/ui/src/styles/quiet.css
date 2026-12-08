@@ -21,9 +21,11 @@
 }
 
 /* Touch. A tap gets no grey WebView box (Android paints one over whatever
-   was tapped); controls answer with their own pressed state instead, and
-   hover colours are kept to pointers that hover, so a tapped button does not
-   stay lit after the finger lifts. */
+   was tapped); controls answer with their own pressed state instead. Every
+   hover colour in this file sits under @media (hover: hover), so a tapped
+   control does not stay lit after the finger lifts (a tap sets :hover and
+   keeps it). Hover rules that reveal an action (row tools, a group's + and
+   ⋯) stay ungated on purpose: on touch that tap is how they appear. */
 html {
   -webkit-tap-highlight-color: transparent;
   /* No double-tap zoom to wait for, so a tap acts at once. */
@@ -41,8 +43,33 @@ body {
   .q-ibtn:active,
   .q-row:active,
   .q-shelf:active,
-  .q-ph-pg-h:active {
+  .q-shelf-more:active,
+  .q-ph-pg-h:active,
+  .q-badge.q-pr-badge:active,
+  .q-pr-pick:active,
+  .q-rewind-choice:active,
+  .q-tool:active,
+  .q-diff-file:active,
+  .q-model:active,
+  .q-harness-switch:active,
+  .q-node:active,
+  .q-chip:active,
+  .q-tchip:active,
+  .q-mrow:active,
+  .q-fr:active,
+  .q-agentchg:active,
+  .q-nav:active,
+  .q-set-subrow:active,
+  .q-hero-pick:active,
+  .q-merge-item:active,
+  .q-addp-mode:active,
+  .q-pg-empty:active,
+  .q-imp-row:active,
+  .q-fb-row:active {
     background: var(--hover);
+  }
+  .q-issue-row:active {
+    background: var(--bg-sunk);
   }
   .q-btn.primary:active {
     background: var(--accent-hi);
@@ -72,8 +99,10 @@ body {
   color: var(--accent);
   cursor: pointer;
 }
-.q-link:hover {
-  text-decoration: underline;
+@media (hover: hover) {
+  .q-link:hover {
+    text-decoration: underline;
+  }
 }
 .q-num {
   font-variant-numeric: tabular-nums;
@@ -257,9 +286,11 @@ body {
     background var(--duration-micro),
     box-shadow var(--duration-micro);
 }
-.q-keybind:hover {
-  background: var(--hover);
-  box-shadow: inset 0 0 0 1px var(--line);
+@media (hover: hover) {
+  .q-keybind:hover {
+    background: var(--hover);
+    box-shadow: inset 0 0 0 1px var(--line);
+  }
 }
 .q-keybind.on {
   justify-content: center;
@@ -405,8 +436,10 @@ body {
   font-size: 12px;
   font-weight: 500;
 }
-.q-badge.q-pr-badge:hover {
-  background: var(--hover);
+@media (hover: hover) {
+  .q-badge.q-pr-badge:hover {
+    background: var(--hover);
+  }
 }
 .q-pr-more {
   color: var(--fg-3);
@@ -442,8 +475,10 @@ body {
   text-align: left;
   cursor: pointer;
 }
-.q-pr-pick:hover {
-  background: var(--hover);
+@media (hover: hover) {
+  .q-pr-pick:hover {
+    background: var(--hover);
+  }
 }
 .q-pr-pick-title {
   flex: 1;
@@ -651,9 +686,11 @@ body {
   width: 100%;
   text-align: left;
 }
-.q-nav:hover {
-  background: var(--hover);
-  color: var(--fg);
+@media (hover: hover) {
+  .q-nav:hover {
+    background: var(--hover);
+    color: var(--fg);
+  }
 }
 .q-nav[aria-current="page"] {
   background: var(--fill-2);
@@ -721,9 +758,11 @@ body {
   font-size: 13px;
   text-align: left;
 }
-.q-set-subrow:hover {
-  background: var(--hover);
-  color: var(--fg);
+@media (hover: hover) {
+  .q-set-subrow:hover {
+    background: var(--hover);
+    color: var(--fg);
+  }
 }
 .q-set-subrow[aria-current="true"] {
   background: var(--fill-2);
@@ -768,8 +807,10 @@ body {
   transition: background var(--duration-micro);
   text-align: left;
 }
-.q-pg-tog:hover {
-  background: var(--hover);
+@media (hover: hover) {
+  .q-pg-tog:hover {
+    background: var(--hover);
+  }
 }
 .q-pg-tog .nm {
   font-weight: 600;
@@ -821,8 +862,10 @@ body {
 .q-pg-h:focus-within .q-pg-add {
   opacity: 1;
 }
-.q-pg-add:hover {
-  background: var(--hover);
+@media (hover: hover) {
+  .q-pg-add:hover {
+    background: var(--hover);
+  }
 }
 .q-pmono {
   width: 16px;
@@ -925,8 +968,10 @@ body {
   font-size: 13px;
   text-align: left;
 }
-.q-side .q-snoozed:hover {
-  background: var(--hover);
+@media (hover: hover) {
+  .q-side .q-snoozed:hover {
+    background: var(--hover);
+  }
 }
 .q-snoozed span:nth-child(2) {
   flex: 1;
@@ -957,10 +1002,15 @@ body {
   white-space: nowrap;
   text-align: left;
 }
-.q-hostbtn:hover,
 .q-hostbtn.on {
   background: var(--hover);
   color: var(--fg);
+}
+@media (hover: hover) {
+  .q-hostbtn:hover {
+    background: var(--hover);
+    color: var(--fg);
+  }
 }
 .q-hostbtn span:nth-child(2) {
   flex: 1;
@@ -1003,10 +1053,14 @@ body {
   right: 6px;
 }
 .q-row.sel::before,
-.q-row.sel + .q-row::before,
-.q-row:hover::before,
-.q-row:hover + .q-row::before {
+.q-row.sel + .q-row::before {
   opacity: 0;
+}
+@media (hover: hover) {
+  .q-row:hover::before,
+  .q-row:hover + .q-row::before {
+    opacity: 0;
+  }
 }
 .q-rows [data-index]:not(:first-child) > .q-row::before {
   content: "";
@@ -1018,10 +1072,14 @@ body {
   background: var(--line);
 }
 .q-rows [data-index]:not(:first-child) > .q-row.sel::before,
-.q-rows [data-index]:not(:first-child) > .q-row:hover::before,
-.q-rows [data-index]:has(> .q-row.sel) + [data-index] > .q-row::before,
-.q-rows [data-index]:has(> .q-row:hover) + [data-index] > .q-row::before {
+.q-rows [data-index]:has(> .q-row.sel) + [data-index] > .q-row::before {
   opacity: 0;
+}
+@media (hover: hover) {
+  .q-rows [data-index]:not(:first-child) > .q-row:hover::before,
+  .q-rows [data-index]:has(> .q-row:hover) + [data-index] > .q-row::before {
+    opacity: 0;
+  }
 }
 .q-row-main {
   flex: 1;
@@ -1576,8 +1634,10 @@ body {
   color: var(--fg-3);
   gap: 4px;
 }
-.q-edit-here:hover {
-  color: var(--fg);
+@media (hover: hover) {
+  .q-edit-here:hover {
+    color: var(--fg);
+  }
 }
 .q-rewind-choices {
   margin: 0;
@@ -1598,8 +1658,10 @@ body {
 .q-rewind-choice + .q-rewind-choice {
   border-top: 1px solid var(--line);
 }
-.q-rewind-choice:hover {
-  background: var(--hover);
+@media (hover: hover) {
+  .q-rewind-choice:hover {
+    background: var(--hover);
+  }
 }
 .q-rewind-choice.on {
   background: var(--sel);
@@ -1744,9 +1806,11 @@ body {
     background var(--duration-micro),
     color var(--duration-micro);
 }
-.q-att-x:hover {
-  background: var(--fill-2);
-  color: var(--fg);
+@media (hover: hover) {
+  .q-att-x:hover {
+    background: var(--fill-2);
+    color: var(--fg);
+  }
 }
 .q-att-x:focus-visible {
   outline: 2px solid var(--focus);
@@ -1805,10 +1869,12 @@ body {
 .q-fork-link span {
   color: var(--fg-2);
 }
-.q-fork-link:hover {
-  color: var(--fg-2);
-  text-decoration: underline;
-  text-underline-offset: 2px;
+@media (hover: hover) {
+  .q-fork-link:hover {
+    color: var(--fg-2);
+    text-decoration: underline;
+    text-underline-offset: 2px;
+  }
 }
 .q-turn-menu {
   margin-left: auto;
@@ -1830,9 +1896,11 @@ body {
 .q-turn-menu:focus-visible {
   opacity: 1;
 }
-.q-turn-menu:hover {
-  background: var(--hover);
-  color: var(--fg);
+@media (hover: hover) {
+  .q-turn-menu:hover {
+    background: var(--hover);
+    color: var(--fg);
+  }
 }
 @media (hover: none) {
   .q-turn-menu {
@@ -1879,8 +1947,10 @@ body {
   text-align: left;
   transition: background-color var(--duration-micro);
 }
-.q-tool:hover {
-  background: var(--hover);
+@media (hover: hover) {
+  .q-tool:hover {
+    background: var(--hover);
+  }
 }
 .q-tool .st {
   width: 16px;
@@ -1916,8 +1986,10 @@ body {
   overflow: hidden;
   text-overflow: ellipsis;
 }
-.q-tool:hover .tgt {
-  color: var(--fg);
+@media (hover: hover) {
+  .q-tool:hover .tgt {
+    color: var(--fg);
+  }
 }
 .q-tool .m {
   font-size: 12px;
@@ -2334,8 +2406,10 @@ dl.q-tool-io-in {
   text-align: left;
   cursor: pointer;
 }
-.q-diff-file:hover {
-  background: var(--hover);
+@media (hover: hover) {
+  .q-diff-file:hover {
+    background: var(--hover);
+  }
 }
 .q-diff-file.sel {
   background: var(--sel);
@@ -2772,10 +2846,15 @@ dl.q-tool-io-in {
   font-size: 12px;
   font-weight: 500;
 }
-.q-model:hover,
 .q-model[data-open] {
   background: var(--hover);
   color: var(--fg-1);
+}
+@media (hover: hover) {
+  .q-model:hover {
+    background: var(--hover);
+    color: var(--fg-1);
+  }
 }
 .q-model:disabled {
   opacity: 0.45;
@@ -2808,9 +2887,11 @@ dl.q-tool-io-in {
   font-size: 12px;
   font-weight: 500;
 }
-.q-harness-switch:hover {
-  background: var(--hover);
-  color: var(--fg-1);
+@media (hover: hover) {
+  .q-harness-switch:hover {
+    background: var(--hover);
+    color: var(--fg-1);
+  }
 }
 /* The picker's hover pad hangs into the gaps on both sides, so its label
    keeps the same spacing to the separators as plain text. */
@@ -3053,8 +3134,10 @@ dl.q-tool-io-in {
   bottom: 0;
   border-left: 1px solid var(--line-2);
 }
-.q-node:hover {
-  background: var(--hover);
+@media (hover: hover) {
+  .q-node:hover {
+    background: var(--hover);
+  }
 }
 .q-node.sel {
   background: var(--sel);
@@ -3248,8 +3331,10 @@ dl.q-tool-io-in {
   border-radius: 6px;
   transition: background var(--duration-micro);
 }
-.q-ttab-row:hover {
-  background: var(--hover);
+@media (hover: hover) {
+  .q-ttab-row:hover {
+    background: var(--hover);
+  }
 }
 .q-ttab-row.sel {
   background: var(--sel);
@@ -3293,9 +3378,11 @@ dl.q-tool-io-in {
 :where(.q-ttab-wrap):focus-within .q-ttab-x {
   opacity: 1;
 }
-.q-ttab-x:hover {
-  background: var(--hover);
-  color: var(--fg);
+@media (hover: hover) {
+  .q-ttab-x:hover {
+    background: var(--hover);
+    color: var(--fg);
+  }
 }
 /* The active terminal always shows its close control. */
 .sel > .q-ttab-x {
@@ -3518,8 +3605,10 @@ dl.q-tool-io-in {
 .q-tbl th.r {
   text-align: right;
 }
-.q-tbl tr.hov:hover td {
-  background: var(--hover);
+@media (hover: hover) {
+  .q-tbl tr.hov:hover td {
+    background: var(--hover);
+  }
 }
 /* A table cell's inline field: as tall as the row's buttons and as wide as
    the name it replaces could be, so editing does not move the columns. */
@@ -3626,8 +3715,10 @@ dl.q-tool-io-in {
   text-decoration: underline dotted transparent;
   text-underline-offset: 3px;
 }
-.q-usage-cost:hover {
-  text-decoration-color: var(--fg-3);
+@media (hover: hover) {
+  .q-usage-cost:hover {
+    text-decoration-color: var(--fg-3);
+  }
 }
 .q-usage-cost:focus-visible {
   outline: 2px solid var(--ring);
@@ -3647,10 +3738,15 @@ dl.q-tool-io-in {
   height: 24px;
   color: var(--fg-3);
 }
-.q-usage-menu:hover,
 .q-usage-menu[aria-expanded="true"] {
   background: var(--hover);
   color: var(--fg);
+}
+@media (hover: hover) {
+  .q-usage-menu:hover {
+    background: var(--hover);
+    color: var(--fg);
+  }
 }
 @media (hover: hover) and (min-width: 721px) {
   .q-usage-tbl .q-usage-menu {
@@ -3683,10 +3779,15 @@ dl.q-tool-io-in {
   padding: 1px 4px;
   margin: -1px -4px;
 }
-.q-usage-hidden-trigger:hover,
 .q-usage-hidden-trigger[aria-expanded="true"] {
   background: var(--hover);
   color: var(--fg);
+}
+@media (hover: hover) {
+  .q-usage-hidden-trigger:hover {
+    background: var(--hover);
+    color: var(--fg);
+  }
 }
 .q-usage-hidden-trigger:focus-visible {
   outline: 2px solid var(--ring);
@@ -3720,8 +3821,10 @@ dl.q-tool-io-in {
   border-radius: 4px;
   cursor: default;
 }
-.q-merge-item:hover {
-  background: var(--hover);
+@media (hover: hover) {
+  .q-merge-item:hover {
+    background: var(--hover);
+  }
 }
 .q-merge-id {
   min-width: 0;
@@ -4119,9 +4222,11 @@ dl.q-tool-io-in {
   color: var(--fg);
   font-weight: 500;
 }
-.q-hero-pick:hover {
-  background: var(--hover);
-  color: var(--fg);
+@media (hover: hover) {
+  .q-hero-pick:hover {
+    background: var(--hover);
+    color: var(--fg);
+  }
 }
 .q-hero-project {
   font: inherit;
@@ -4130,8 +4235,10 @@ dl.q-tool-io-in {
   border-bottom: 1px dotted var(--line-strong);
   cursor: pointer;
 }
-.q-hero-project:hover {
-  border-bottom-color: var(--fg-3);
+@media (hover: hover) {
+  .q-hero-project:hover {
+    border-bottom-color: var(--fg-3);
+  }
 }
 .q-hero-pick:focus-visible,
 .q-hero-project:focus-visible {
@@ -4173,8 +4280,10 @@ dl.q-tool-io-in {
   white-space: nowrap;
   max-width: 220px;
 }
-.q-chip:hover {
-  background: var(--hover);
+@media (hover: hover) {
+  .q-chip:hover {
+    background: var(--hover);
+  }
 }
 .q-ch-diffhead {
   position: sticky;
@@ -4407,8 +4516,10 @@ dl.q-tool-io-in {
   min-height: 0;
   height: 100%;
 }
-.q-hover-row:hover {
-  background: var(--hover);
+@media (hover: hover) {
+  .q-hover-row:hover {
+    background: var(--hover);
+  }
 }
 
 /* Usage */
@@ -4890,9 +5001,11 @@ dl.q-tool-io-in {
   color: var(--fg-2);
   white-space: nowrap;
 }
-.q-resume-act:hover:not(:disabled) {
-  background: color-mix(in oklch, var(--fg) 7%, transparent);
-  color: var(--fg);
+@media (hover: hover) {
+  .q-resume-act:hover:not(:disabled) {
+    background: color-mix(in oklch, var(--fg) 7%, transparent);
+    color: var(--fg);
+  }
 }
 .q-resume-act.primary {
   color: var(--accent);
@@ -4915,8 +5028,10 @@ dl.q-tool-io-in {
   align-items: flex-start;
   text-align: left;
 }
-.q-mrow:hover {
-  background: var(--hover);
+@media (hover: hover) {
+  .q-mrow:hover {
+    background: var(--hover);
+  }
 }
 .q-mrow.sel {
   background: var(--sel);
@@ -5052,9 +5167,11 @@ dl.q-tool-io-in {
   color: inherit;
   cursor: pointer;
 }
-.q-crumb-link:hover {
-  color: var(--fg);
-  text-decoration: underline;
+@media (hover: hover) {
+  .q-crumb-link:hover {
+    color: var(--fg);
+    text-decoration: underline;
+  }
 }
 .q-quote {
   margin: 4px 0 12px;
@@ -5151,9 +5268,11 @@ dl.q-tool-io-in {
   text-decoration: none;
   flex: none;
 }
-.q-commit-sha:hover {
-  color: var(--fg);
-  text-decoration: underline;
+@media (hover: hover) {
+  .q-commit-sha:hover {
+    color: var(--fg);
+    text-decoration: underline;
+  }
 }
 .q-side-sec {
   padding: 0 0 18px;
@@ -6893,8 +7012,10 @@ html.q-scanning #root {
   flex: 0 1 auto;
   transition: background var(--duration-micro);
 }
-.q-tchip:hover {
-  background: var(--hover);
+@media (hover: hover) {
+  .q-tchip:hover {
+    background: var(--hover);
+  }
 }
 
 /* One right panel, scoped to the selected thread */
@@ -6965,8 +7086,10 @@ html.q-scanning #root {
   color: var(--fg-3);
   text-align: left;
 }
-.q-fr:hover {
-  background: var(--hover);
+@media (hover: hover) {
+  .q-fr:hover {
+    background: var(--hover);
+  }
 }
 .q-fr.sel {
   background: var(--sel);
@@ -7122,8 +7245,10 @@ html.q-scanning #root {
   text-align: left;
   transition: background var(--duration-micro);
 }
-.q-agentchg:hover {
-  background: var(--hover);
+@media (hover: hover) {
+  .q-agentchg:hover {
+    background: var(--hover);
+  }
 }
 
 .q-sub-empty {
@@ -7481,8 +7606,10 @@ html.q-scanning #root {
   font: inherit;
   cursor: pointer;
 }
-.q-node.q-sub-node:hover {
-  background: var(--hover);
+@media (hover: hover) {
+  .q-node.q-sub-node:hover {
+    background: var(--hover);
+  }
 }
 .q-node.q-sub-node.sel {
   background: var(--sel);
@@ -7893,8 +8020,10 @@ button.q-upd-notes {
   text-underline-offset: 3px;
   cursor: pointer;
 }
-button.q-upd-notes:hover {
-  text-decoration-color: var(--fg-3);
+@media (hover: hover) {
+  button.q-upd-notes:hover {
+    text-decoration-color: var(--fg-3);
+  }
 }
 .q-upd-btn {
   flex: none;
@@ -7949,8 +8078,10 @@ button.q-upd-notes:hover {
 .q-pg-more[data-state="open"] {
   opacity: 1;
 }
-.q-pg-more:hover {
-  background: var(--hover);
+@media (hover: hover) {
+  .q-pg-more:hover {
+    background: var(--hover);
+  }
 }
 /* Projects heading: sort menu and Add project sit at its trailing edge. */
 .q-proj-h {
@@ -7964,9 +8095,13 @@ button.q-upd-notes:hover {
 .q-proj-acts .q-ibtn {
   color: var(--fg-3);
 }
-.q-proj-acts .q-ibtn:hover,
 .q-proj-acts .q-ibtn[data-state="open"] {
   color: var(--fg);
+}
+@media (hover: hover) {
+  .q-proj-acts .q-ibtn:hover {
+    color: var(--fg);
+  }
 }
 /* Drag to reorder: the target shows a line where the project will land. */
 .q-pg-h[draggable="true"] {
@@ -7996,9 +8131,11 @@ button.q-upd-notes:hover {
   color: var(--fg-3);
   text-align: left;
 }
-.q-pg-empty:hover {
-  background: var(--hover);
-  color: var(--fg-2);
+@media (hover: hover) {
+  .q-pg-empty:hover {
+    background: var(--hover);
+    color: var(--fg-2);
+  }
 }
 /* Phone: in line with the folder name, with a full-size tap target. */
 .q-ph-pg .q-pg-empty {
@@ -8028,8 +8165,10 @@ button.q-upd-notes:hover {
     background var(--duration-micro),
     box-shadow var(--duration-micro);
 }
-.q-addp-mode:hover {
-  background: var(--hover);
+@media (hover: hover) {
+  .q-addp-mode:hover {
+    background: var(--hover);
+  }
 }
 .q-addp-mode[aria-checked="true"] {
   background: var(--accent-soft);
@@ -8118,10 +8257,15 @@ button.q-upd-notes:hover {
   color: var(--fg-2);
   text-align: left;
 }
-.q-fb-row:hover,
 .q-fb-row:focus-visible {
   background: var(--hover);
   color: var(--fg);
+}
+@media (hover: hover) {
+  .q-fb-row:hover {
+    background: var(--hover);
+    color: var(--fg);
+  }
 }
 .q-fb-nm {
   flex: 1;
@@ -8265,10 +8409,15 @@ button.q-upd-notes:hover {
   font-size: 12px;
 }
 
-.q-imp-link:hover,
 .q-imp-link:focus-visible {
   background: var(--hover);
   color: var(--fg);
+}
+@media (hover: hover) {
+  .q-imp-link:hover {
+    background: var(--hover);
+    color: var(--fg);
+  }
 }
 
 .q-imp-link.on {
@@ -8304,9 +8453,11 @@ button.q-upd-notes:hover {
   cursor: pointer;
 }
 
-.q-imp-row:hover {
-  background: var(--hover);
-  color: var(--fg);
+@media (hover: hover) {
+  .q-imp-row:hover {
+    background: var(--hover);
+    color: var(--fg);
+  }
 }
 
 .q-imp-row.done {
@@ -8544,11 +8695,15 @@ button.q-upd-notes:hover {
   box-shadow: inset 1px 0 0 var(--line-2);
   color: var(--fg-3);
 }
-.q-git-part:not(:disabled, [aria-disabled="true"]):hover {
-  background: var(--hover);
+@media (hover: hover) {
+  .q-git-part:not(:disabled, [aria-disabled="true"]):hover {
+    background: var(--hover);
+  }
 }
-.q-git-part.menu:not(:disabled):hover {
-  color: var(--fg);
+@media (hover: hover) {
+  .q-git-part.menu:not(:disabled):hover {
+    color: var(--fg);
+  }
 }
 .q-git-part.off {
   color: var(--fg-3);
@@ -8653,8 +8808,10 @@ button.q-upd-notes:hover {
   text-align: left;
   cursor: pointer;
 }
-.q-issue-row:hover {
-  background: var(--bg-sunk);
+@media (hover: hover) {
+  .q-issue-row:hover {
+    background: var(--bg-sunk);
+  }
 }
 .q-issue-row[aria-current="true"] {
   background: var(--sel);
@@ -8817,8 +8974,10 @@ button.q-upd-notes:hover {
   font-size: 13px;
   text-decoration: none;
 }
-.q-issue-pr:hover {
-  text-decoration: underline;
+@media (hover: hover) {
+  .q-issue-pr:hover {
+    text-decoration: underline;
+  }
 }
 .q-issue-comment {
   padding: 10px 0;
@@ -9715,9 +9874,11 @@ button.q-upd-notes:hover {
   text-align: left;
   transition: background var(--duration-micro);
 }
-.q-shelf:hover {
-  background: var(--hover);
-  color: var(--fg-2);
+@media (hover: hover) {
+  .q-shelf:hover {
+    background: var(--hover);
+    color: var(--fg-2);
+  }
 }
 .q-shelf-ct {
   font-weight: 400;
@@ -9743,9 +9904,11 @@ button.q-upd-notes:hover {
   color: var(--fg-3);
   text-align: left;
 }
-.q-shelf-more:hover {
-  background: var(--hover);
-  color: var(--fg-2);
+@media (hover: hover) {
+  .q-shelf-more:hover {
+    background: var(--hover);
+    color: var(--fg-2);
+  }
 }
 .q-row-pin {
   flex: none;

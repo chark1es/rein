@@ -141,8 +141,10 @@ button {
     border-radius: 4px;
   }
 
-  .stream-prose details > summary:hover {
-    color: var(--fg);
+  @media (hover: hover) {
+    .stream-prose details > summary:hover {
+      color: var(--fg);
+    }
   }
 
   .stream-prose details > summary:focus-visible {
