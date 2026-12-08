@@ -470,6 +470,7 @@ async fn read_probe(
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
     use std::sync::Mutex;
 
     use super::*;
@@ -554,9 +555,12 @@ mod tests {
     }
 
     /// A source a test can edit while a resolved snapshot is still in use.
+    /// Its test drives shell stand-ins, which only Unix runs.
+    #[cfg(unix)]
     #[derive(Default)]
     struct EditableAgents(Mutex<BTreeMap<String, AcpAgentSpec>>);
 
+    #[cfg(unix)]
     impl EditableAgents {
         fn set(&self, agent: AcpAgentSpec) {
             self.0
@@ -566,6 +570,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     impl AcpAgentConfigSource for EditableAgents {
         fn acp_agent(&self, id: &str) -> Option<AcpAgentSpec> {
             self.0.lock().expect("agents").get(id).cloned()
@@ -583,6 +588,8 @@ mod tests {
         }
     }
 
+    // The stand-in is a shell script, which only Unix runs as a program.
+    #[cfg(unix)]
     #[test]
     fn an_absolute_executable_resolves() {
         let temp = tempfile::tempdir().expect("tempdir");

@@ -751,12 +751,15 @@ mod tests {
     use super::*;
 
     /// Writes an executable stand-in CLI called `name` into `dir`.
+    ///
+    /// Through [`crate::test_scripts::write_script`], never `std::fs::write`:
+    /// a script this process had open for writing while another test thread
+    /// forked can fail to start with `ETXTBSY` ("Text file busy"), which the
+    /// sign-in reported as "Codex could not be started" under load.
     #[cfg(unix)]
     fn fake_cli(dir: &tempfile::TempDir, name: &str, script: &str) -> PathBuf {
-        use std::os::unix::fs::PermissionsExt;
         let cli = dir.path().join(name);
-        std::fs::write(&cli, script).expect("write");
-        std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        crate::test_scripts::write_script(&cli, script);
         cli
     }
 
@@ -989,18 +992,15 @@ mod tests {
     #[tokio::test]
     async fn a_cancelled_sign_in_kills_what_the_cli_started() {
         let dir = tempfile::tempdir().expect("dir");
-        let cli = dir.path().join("claude");
         let marker = dir.path().join("pid");
-        std::fs::write(
-            &cli,
-            format!(
+        let cli = fake_cli(
+            &dir,
+            "claude",
+            &format!(
                 "#!/bin/sh\nsleep 30 & echo $! > '{}'\nwait\n",
                 marker.display()
             ),
-        )
-        .expect("write");
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        );
         let (updates, _seen) = mpsc::unbounded_channel();
         let (_codes, received) = mpsc::unbounded_channel();
         let run = tokio::time::timeout(
@@ -1022,23 +1022,20 @@ mod tests {
     #[tokio::test]
     async fn claude_sign_in_shows_the_printed_link_and_passes_the_pasted_code() {
         let dir = tempfile::tempdir().expect("dir");
-        let cli = dir.path().join("claude");
         let got = dir.path().join("got");
         // A stand-in `claude`: `auth login` prints its link and reads the code;
         // `auth status --json` says it is signed in once a code arrived.
-        std::fs::write(
-            &cli,
-            format!(
+        let cli = fake_cli(
+            &dir,
+            "claude",
+            &format!(
                 "#!/bin/sh\nif [ \"$2\" = status ]; then if [ -f '{got}' ]; then echo '{{\"loggedIn\":true}}'; else echo '{{\"loggedIn\":false}}'; fi; exit 0; fi\n\
                  echo 'Browser did not open? Use the url below to sign in:'\n\
                  echo 'https://claude.ai/oauth/authorize?code=true'\n\
                  read code\nprintf '%s' \"$code\" > '{got}'\n",
                 got = got.display()
             ),
-        )
-        .expect("write");
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        );
         let (updates, mut seen) = mpsc::unbounded_channel();
         let (codes, received) = mpsc::unbounded_channel();
         let run = tokio::spawn({
@@ -1062,23 +1059,20 @@ mod tests {
     #[tokio::test]
     async fn on_this_computer_claude_gets_the_link_it_wanted_to_open_and_no_code() {
         let dir = tempfile::tempdir().expect("dir");
-        let cli = dir.path().join("claude");
         let go = dir.path().join("go");
         // The stand-in "opens the browser" through $BROWSER, prints the code
         // page link too, and finishes once the test says the callback came.
-        std::fs::write(
-            &cli,
-            format!(
+        let cli = fake_cli(
+            &dir,
+            "claude",
+            &format!(
                 "#!/bin/sh\nif [ \"$2\" = status ]; then echo '{{\"loggedIn\":true}}'; exit 0; fi\n\
                  \"$BROWSER\" 'https://claude.ai/oauth/authorize?redirect_uri=http://localhost:5555/callback'\n\
                  echo 'https://claude.ai/oauth/authorize?code=true'\n\
                  while [ ! -f '{go}' ]; do sleep 0.05; done\n",
                 go = go.display()
             ),
-        )
-        .expect("write");
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        );
         let (updates, mut seen) = mpsc::unbounded_channel();
         let (_codes, received) = mpsc::unbounded_channel();
         let run = tokio::spawn({

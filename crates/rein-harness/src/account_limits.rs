@@ -1008,6 +1008,8 @@ sleep 30"#,
         ["sk", "ant", "SENTINEL0123456789"].join("-")
     }
 
+    // Its callers drive shell stand-ins, which only Unix runs.
+    #[cfg(unix)]
     fn assert_clean(what: &str, text: &str) {
         assert!(!text.contains(&sentinel()), "{what} leaked: {text}");
         assert!(!text.contains("upstream.example"), "{what} leaked: {text}");
