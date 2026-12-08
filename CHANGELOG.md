@@ -26,13 +26,35 @@ All notable changes to rein are recorded here. The format follows
 - **Picker shortcuts.** Model `⌘⌥M`, reasoning effort `⌘⇧E`, and for a new thread branch `⌘⇧G`,
   local or new worktree `⌘⇧X` and host `⌘⌥⇧H`. All can be changed in Settings → Shortcuts.
 
+### Changed
+
+- **The docs are current and have an index.** [docs/README.md](docs/README.md) lists every guide by
+  what it is for. Point-in-time material whose work has shipped is gone: the UI review rounds, the
+  UI audit and its screenshots (about 29 MB), the rejected editorial prototype, and the 2026-11-12
+  research snapshots no code or doc relied on. `PRODUCT.md`, `DESIGN.md`, the root README and
+  `docs/ux.md` no longer describe the old Working / Done / Settled tabs, single-key shortcuts or
+  routes that are gone; `docs/ux.md` is a third of its old length, and its HTML preview,
+  notification and composer sections moved to their own pages. CI now fails on a Markdown link to a
+  missing file or heading (`scripts/check-doc-links.mjs`).
+
 ### Fixed
+
+- **Connecting is faster when the app starts and when the phone comes back.** On start the app
+  dials your last computer at once instead of waiting for rein-connect to list your machines first,
+  which saved a round trip on every LAN or tailnet connect and up to 6 s when rein-connect was slow.
+  A computer switched off on another device meanwhile is still left as soon as rein-connect says so.
+  When the phone app (or a tab hidden for 10 s or more) comes back, a socket that died in the
+  background is replaced after 150 ms instead of about 1.5 s: a new socket is opened beside it and
+  whichever answers first carries on, with nothing sent twice (ADR-113).
 
 - **The phone's Settings tab opens Settings.** On a phone the Settings and Hosts tabs both opened
   Hosts & devices, and no other Settings page could be reached. Settings now opens a grouped list
   of every Settings page, in the desktop sidebar's order, with MCP servers and Skills under Tools;
   Hosts & devices stays on its own tab. Each page opened from the list has a **‹ Settings** back
   control.
+- **Thread rows show the harness as its logo.** Line 2 of a thread row spelled out the harness
+  ("Claude Code"), which crowded the project and branch into ellipses. It now ends with the
+  harness's logo in its own colours; hovering it, or a screen reader, still gives the name.
 
 ## 2.3.0 — 2026-12-07
 
@@ -4123,7 +4145,7 @@ protocol, with the desktop, mobile and browser clients as pure views over it. v1
   static web serving, CORS and per-IP rate limits.
 - **OIDC login**: authorization code + S256 PKCE via `openidconnect` with a stored nonce,
   device authorization grant for daemons, `userinfo` fallback for thin ID tokens, refresh and
-  revocation, and the OrbitID quirks documented in `docs/research.md` §9.
+  revocation, and the OrbitID quirks documented in `docs/research.md` §9 (now §7 of `docs/research/orbitid.md`).
 - **Sessions and devices**: h4rn-signed EdDSA access tokens plus rotating refresh tokens
   bound to the device's Ed25519 key through DPoP-style proofs with a per-request nonce; refresh
   rotation is single-flight per family with a 30-second idempotent successor window and

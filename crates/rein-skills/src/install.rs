@@ -2,10 +2,10 @@
 //!
 //! Every harness reads a directory containing `SKILL.md`, but the parent
 //! directory differs. rein never guesses a path it has not verified (ADR-034):
-//! the table below mirrors the layouts recorded in `docs/research/` and
-//! `docs/skills.md`. Installs are copies, not symlinks, because the
-//! `.rein-managed` marker must travel with the copy and because Codex and
-//! Antigravity can share the project `.agents/skills` directory.
+//! the table below mirrors the layouts recorded in `docs/skills.md`. Installs
+//! are copies, not symlinks, because the `.rein-managed` marker must travel
+//! with the copy and because Codex and Antigravity can share the project
+//! `.agents/skills` directory.
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};

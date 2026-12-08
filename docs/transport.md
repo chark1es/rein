@@ -1,6 +1,6 @@
 # Encrypted multipath transport
 
-This document describes the Phase 3 transport: how a device and a daemon
+This document describes the transport: how a device and a daemon
 establish an end-to-end encrypted session, how that session survives packet
 loss and path changes, and what the relay can and cannot see. The decisions
 behind it are [ADR-009](decisions.md#adr-009-multipath-transport-with-a-path-agnostic-session-layer),
@@ -288,6 +288,13 @@ Rules:
   native `Client::redial_now`) probes every live path, which must then answer
   within 1.5 s, and re-dials every failed path without waiting for its
   backoff. Call it on wake, app foreground or a network change.
+- **Whichever answers first after a wake carries the session** (ADR-113).
+  While the active path still owes an answer to its wake probe, any other
+  path of the same or a better kind that has answered (its own probe, or its
+  `Welcome` after joining since the wake) takes over at once, instead of
+  waiting for the 1.5 s deadline. A relay standby never takes a LAN session
+  this way. Unacknowledged frames move with the session and the daemon drops
+  any copy the old socket delivers late, so nothing is sent twice.
 - **A path is usable only after its `Welcome`.** A re-dialed path whose Noise
   handshake finished stays `probing` until the daemon's authenticated
   `Welcome`, so an unconfirmed resume never looks online or takes traffic.
@@ -790,6 +797,38 @@ Every socket has an identity from one counter for the transport's life,
 checked before any of its events or timers is handled, so a late event from a
 replaced socket never reaches its successor.
 
+**Cold start** (ADR-113). The app dials the machine it last used as soon as
+it starts. Nothing waits on rein-connect first: the switch check (ADR-057)
+uses the last answer this device saw (`rein.remote.switched-off`), the direct
+and Tailscale sockets open at once, and the relay URL is minted while they
+dial. Connect's first machine read runs beside the dial; if it says the
+machine's main host was switched off meanwhile, the attempt closes with
+`relayHostDisabled` and the app leaves the machine, the same clean disconnect
+as a switch seen while connected. A machine this device last saw switched
+off still waits for that read (up to 6 s, then the cached answer), since it
+may have been switched back on.
+
+**Resume** (ADR-113). When the phone app returns to the foreground
+(`rein-app-resumed`), or a page hidden for at least 10 s is shown again,
+`ReinClient` calls `SecureTransport.resume()`: `redialNow()`, and if the path
+carrying the session has received nothing 150 ms later, a replacement socket
+on the same route is added to the running session (`add_path`) and dialed
+beside it. The engine moves the session to whichever answers first, and the
+transport withdraws the loser (`remove_path`): the old socket once the
+replacement carries the session, or the replacement once it is ready while
+the old one still carries it, or when it fails. It is one session throughout,
+so `ReinClient` sees no close and its outbox is never replayed. The engine
+lists one status candidate per live path in the order they were added, which
+is how the transport tells the two sockets of one route apart. A dead socket
+costs about 150 ms plus one connect instead of 1.5 s before the re-dial.
+
+**Timing marks.** In a dev build, or with
+`localStorage["rein.debug.connect-timing"] = "1"`, the transport records
+User Timing marks (`rein:cold-start`, `rein:first-frame`, `rein:resume`,
+`rein:live-again`) with measures "cold start → first frame" and "resume →
+live again", and logs one `console.debug` line for each. Nothing leaves the
+device.
+
 The running session follows the machine's advertised addresses: a machine-list
 refresh (`refresh()`, `refreshMachines`) writes the active machine's addresses
 when they change, and the transport then withdraws paths that are no longer
@@ -850,7 +889,7 @@ every re-dial, and a fresh restart dials the current addresses.
 | Test | What it proves |
 | --- | --- |
 | `rein-transport` unit tests | Framing, Noise handshake, pinned key, PSK, revocation, rekey, session acks/retransmit. |
-| `crates/rein-transport/tests/multipath.rs` | Reorder/duplication, failover with no loss or duplication in under 2 s, hysteretic switch-back, resume without replay, per-kind path timeouts, re-dial while degraded with jittered backoff and no new session, offline after the resume grace, `redial_now`, a refused resume ending the session. |
+| `crates/rein-transport/tests/multipath.rs` | Reorder/duplication, failover with no loss or duplication in under 2 s, hysteretic switch-back, resume without replay, per-kind path timeouts, re-dial while degraded with jittered backoff and no new session, offline after the resume grace, `redial_now`, a refused resume ending the session, a replacement beside a dead socket taking over once it answers (ADR-113). |
 | `rein-transport` `server` tests | A session detached for 60 s resumes its application loop; after the grace, or with a wrong token, the resume is refused as `session expired`; detached sessions per device are capped. |
 | `crates/rein-daemon/tests/secure.rs` | Real daemon over Noise WebSocket: `CreateThread` with `FakeHarness`, revoked device, PSK pairing, a quiet session keeps its path, an idle session resumes after its path detaches. |
 | `crates/rein-daemon/tests/remote.rs` | Docker-backed end-to-end remote access: device grant, connect pairing, relay-only `CreateThread`, direct-to-relay failover under 2 s, revocation and audit. Run with `./scripts/test-remote.sh`. |

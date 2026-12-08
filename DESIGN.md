@@ -244,47 +244,13 @@ Three columns at most, and only one of them is on the left.
 
 **Projects.** A "Projects" heading sits above the groups with two quiet icons: a sort menu (projects by Recent activity, Date added, Name or Manual; threads by Recent activity or Name, stored per device) and Add project. Add project is a dialog with three choices, as in T3 Code: *Open folder* (browse the host's folders), *New folder* (name, location, optional `git init`) and *Clone repository* (HTTPS/SSH URL or `owner/repo`, location, folder name). A one-line mono summary always says what will happen ("Creates ~/code/demo and runs git init"). The daemon keeps registered projects in `projects.json`, so a project shows before its first thread ("No threads yet. Start one"). Each group header has a ⋯ menu (New thread here, Rename…, Copy path, Remove from sidebar; folders that only have threads offer Keep in the sidebar) and can be dragged to reorder, which switches the sort to Manual. Removing never touches the folder.
 
-**Footer.** `● 3 of 4 hosts ▾` opens the hosts menu (presence, latency, route, Pair a device…, Manage hosts), followed by icon buttons for Pull requests, Usage and Settings (MCP servers and skills live under Settings → Tools). Each has a tooltip with its shortcut and a palette entry. This replaces the old nav list and the Hosts group.
+**Footer.** `● 3 of 4 hosts ▾` opens the hosts menu (presence, latency, route, Pair a device…, Manage hosts), followed by icon buttons for Pull requests, Issues, Usage, Memory (only while that Labs feature is on) and Settings (MCP servers and skills live under Settings → Tools). Each has a tooltip with its shortcut and a palette entry. This replaces the old nav list and the Hosts group.
 
 **IDE view.** ⌘E switches the main area to the IDE for the **selected thread's project**: editor tabs, path bar with `Edit | Diff` and one source picker (Uncommitted, Turn, Branch, Commits), the scope strip ("Changes by Claude Code in *Fix flaky auth test* since 12:03 · Revert file · Accept"), the code view, and the status bar. The file tree lives in the right panel's **Files** tab, not in a second left column. Selecting a thread in another project switches the IDE to that project's workspace and restores its open tabs ("Restored 3 tabs" appears quietly at the end of the tab strip). Tabs are kept per project. The header names the workspace (monogram, host, path) and carries a **thread chip** with the state glyph and title ("Needs approval" in accent when it applies). Clicking the chip, or pressing ⌘E, returns to the thread. The thread's context stays reachable in three places: the chip, the scope strip, and the Changes tab, which in IDE view collapses to a file list because the editor shows the diff. While the agent is still writing a file, the strip says so and Accept waits until the turn ends. A thread without a workspace shows "No files open in *project*" with ⌘P and Show files.
 
 ### Shortcuts
 
-Every command is ⌘ (Ctrl on Windows and Linux) plus a key, with optional ⇧ or ⌥. There are no single-key shortcuts and no `G`-sequences, so typing can never run a command. The registry is `apps/ui/src/lib/keybindings.ts`; Settings → Shortcuts rebinds any of them per device, and tooltips, the palette and the ⌘/ sheet all read the current binding.
-
-| Keys | Action |
-|---|---|
-| `⌘K` | Search or run |
-| `⌘/` | Keyboard shortcuts |
-| `⌘⇧N` | New thread |
-| `⌘,` | Settings |
-| `⌘⇧L` | Toggle light and dark |
-| `⌘⇧H` | Go to threads |
-| `⌘⇧P` | Go to pull requests |
-| `⌘⇧U` | Go to usage |
-| `⌘⇧M` | Go to MCP servers and skills |
-| `⌘⌥↓` | Next thread |
-| `⌘⌥↑` | Previous thread |
-| `⌘L` | Focus the composer |
-| `⌘↵` | Approve pending action |
-| `⌘⌫` | Deny pending action |
-| `⌘.` | Interrupt turn |
-| `⌘[` | Previous message |
-| `⌘]` | Next message |
-| `⌘⇧S` | Settle or un-settle thread |
-| `⌘⌥S` | Snooze for an hour, or wake |
-| `⌘⌥P` | Pin or unpin thread |
-| `⌘Z` | Undo the last thread action |
-| `⌘⌥G` | Share with guest |
-| `⌘U` | Attach files |
-| `⌘B` | Toggle sidebar |
-| `⌘⌥B` | Toggle right panel |
-| `⌘E` | Switch thread and IDE |
-| <code>⌘`</code> | Toggle terminal |
-| `⌘⇧D` | Show changes |
-| `⌘J` | Show subagents |
-| `⌘P` | Find a file |
-| Esc | Close palette or dialog / leave Settings |
+Every command is ⌘ (Ctrl on Windows and Linux) plus a key, with optional ⇧ or ⌥. There are no single-key shortcuts and no `G`-sequences, so typing can never run a command. The registry is `apps/ui/src/lib/keybindings.ts`; Settings → Shortcuts rebinds any of them per device, and tooltips, the palette and the ⌘/ sheet all read the current binding. The default map is in [`docs/ux.md`](docs/ux.md#shortcut-map). Esc closes the palette or a dialog and leaves Settings.
 
 ## Motion
 
@@ -350,7 +316,7 @@ Every command is ⌘ (Ctrl on Windows and Linux) plus a key, with optional ⇧ o
 
 ### Phone
 
-- **Shell.** Status-bar safe area, a nav bar with 44 px targets, a large title on top-level screens, and a 5-item tab bar (Inbox with badge, PRs, Usage, Hosts, Settings) with 24 px icons and 11 px labels. Compose lives in the nav bar, not in a floating button.
+- **Shell.** Status-bar safe area, a nav bar with 44 px targets, a large title on top-level screens, and a tab bar (Inbox with badge, PRs, Usage, Memory while that Labs feature is on, Hosts, Settings) with 24 px icons and 11 px labels. Compose lives in the nav bar, not in a floating button.
 - **Inbox.** The large title, then the same sections as desktop in one column: 66 px rows (title 16/500, project, harness and status word on line 2), and the Working, Snoozed and Settled headings as 44 px rows at the bottom, in thumb reach. Grouping by project adds the desktop's folders: a 40 px header (20 px monogram, name 15/600, host in `fg-3`, chevron).
 - **Thread.** A pushed screen with a "‹ Inbox" back button, Terminal, Changes and More in the nav bar, a 20/600 title, and a provenance + state line. The "2 files changed" card and the delegated-subagent row open the panel sheet. The stream sticks to the live tail. A compact approval card sits above the composer with Details / Review (44 px). The usage line sits under the composer.
 - **Approval.** A bottom sheet with a grabber: who and where, the full command wrapping at word boundaries, a grouped list (folder, worktree, asked, "Always allow in this thread" switch), and Deny | Approve as two 44 px buttons in the bottom third.
@@ -361,7 +327,7 @@ Every command is ⌘ (Ctrl on Windows and Linux) plus a key, with optional ⇧ o
 
 ## Identity and state
 
-- **Blobatars** (placeholder drawn in the prototype; production uses `blobatar@2.7.0`). Machine is a squircle, harness a circle, subagent a free shape. They're 14–18 px in rows, 32 px in host headers and 56 px on the phone pairing screen. They're always static, and they always sit next to the name, which carries the accessible label. Seeds follow the type-prefixed scheme in the old DESIGN.md (`machine:`, `harness:`, `subagent:`), so WSL distros get their own faces.
+- **Blobatars** (placeholder drawn in the prototype; production uses `blobatar@2.7.0`). Machine is a squircle, harness a circle, subagent a free shape. They're 14–18 px in rows, 32 px in host headers and 56 px on the phone pairing screen. They're always static, and they always sit next to the name, which carries the accessible label. Seeds follow the type-prefixed scheme in ADR-014 (`machine:`, `harness:`, `subagent:`), so WSL distros get their own faces.
 - **Orbs** (placeholder; production uses `thinking-orbs`). Inline size is 14 px, with 20 px reserved for a large thread header. Running = orbit, queued = breathe, waiting for approval = still ring. Every terminal state is a static Lucide glyph instead. There's one orb per row and they're never used as a loader.
 - **Icons:** Lucide at 1.5 px stroke, 14/16 px in UI, 22–24 px on phone. Keyboard glyphs (⌘ ↵ ⌫ ⇧) are drawn as SVG so they render regardless of the font.
 
@@ -372,7 +338,7 @@ Every command is ⌘ (Ctrl on Windows and Linux) plus a key, with optional ⇧ o
 | Prompt Book / stage-manager metaphor, cue/standby/strike vocabulary | It added a layer of translation between the user and the state words already defined in `docs/ux.md`. |
 | Amber cue gutter and numbered turns (01, 02…) | Row numbers carried no information, and amber attention bars made every thread look urgent. |
 | Stage-black rail and status bar in both themes | It was branding through chrome. The new silhouette comes from typography and the single accent. |
-| Orange "h4" logo block | The wordmark is undecided (`PRODUCT.md`), so lowercase text is honest until a mark exists. |
+| Orange "h4" logo block | Branding through chrome. The wordmark is lowercase text; the mark lives in `design/brand/` and is used for app icons and the website. |
 | Pill/chip rows for host, harness, model, branch | Replaced by one provenance line, which reads faster and can truncate cleanly. |
 | Uppercase tracked labels | Replaced by sentence-case section headings. |
 | Mono for times, counts and cue numbers | Tabular figures in the sans do this job better. Mono is reserved for code. |
@@ -382,16 +348,15 @@ Every command is ⌘ (Ctrl on Windows and Linux) plus a key, with optional ⇧ o
 1. Accent hue: 258° blue is the most "native" choice. A greener or more indigo accent would be more ownable, but would weaken the "Blue means you" rule's familiarity with the OS.
 2. Should the terminal follow the theme (as prototyped) or stay dark in both, as before?
 3. Resolved by Layout v2: hosts moved from the sidebar into the footer's hosts menu. Still open: should a pinned-projects section sit above the groups once someone has more than about 8 projects?
-4. Should "Done" auto-collapse project groups that only hold acknowledged-soon threads, or is the segment count enough?
 
 ## Layout v2 (Nov 13, 2026)
 
 The owner asked for T3 Code's single left panel: one left panel, one collapsible right panel, and an IDE view that follows the selected thread's project. The visual language (tokens, type, hairlines, blue means you, orb and blobatar rules) is unchanged. Only the frame moved.
 
 - **Merged nav and inbox into one sidebar.** Two left columns (212 + 328) became one 288 px column. Threads are grouped by project, and the project is the unit the IDE opens, so grouping and IDE switching use the same key. A project is a folder on a host, so a repo checked out on atlas and orion is two groups with the host shown subtly. That keeps "where it runs" honest at the group level instead of repeating the host on every row.
-- **Kept rein's lifecycle as a segment instead of T3's stacked Active / Working / Snoozed / Settled sections.** rein has a Done state that T3 lacks, and stacking three sections under project folders would show each project up to three times. The segment keeps one level of grouping.
+- **Superseded by ADR-056 (the stacked sections above).** *Kept rein's lifecycle as a segment instead of T3's stacked Active / Working / Snoozed / Settled sections.* rein has a Done state that T3 lacks, and stacking three sections under project folders would show each project up to three times. The segment keeps one level of grouping.
 - **Moved secondary destinations to the footer, the palette and Settings.** Pull requests, Usage, MCP & skills and Settings are a click or two keys away, and none of them claims a column. Settings (with MCP servers and Skills inside it) temporarily takes over the sidebar, as T3's settings route does. Hosts and devices became a footer menu that still shows presence at a glance.
 - **Put the file tree in the right panel.** In IDE view the tree is the Files tab. A narrow tree pane inside the main area would have recreated the two-left-columns look the owner rejected, and the same Files tab also serves thread view, so the tree has one home. ⌘P makes the tree optional.
 - **Scoped the right panel to the thread.** Changes, Files, Preview and Subagents all answer "what has this thread touched or spawned?". The terminal stays a bottom drawer (as in T3) because it is interactive, wide, and belongs under the conversation, not beside it.
-- **Mapped the right panel to one sheet on phone** (Changes | Preview | Subagents) rather than two pushed screens. The thread stays one swipe away and the pattern matches the approval sheet.
+- **Mapped the right panel to one sheet on phone** (Changes | Subagents, plus Preview while an HTML file is open) rather than two pushed screens. The thread stays one swipe away and the pattern matches the approval sheet.
 - **Kept attention from hiding.** The accent survives every collapse: the pip on the show-sidebar button, the dot on a collapsed project group, the dot on the Subagents tab, and the "Needs approval" thread chip in IDE view.

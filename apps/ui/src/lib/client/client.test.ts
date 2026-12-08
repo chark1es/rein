@@ -11,7 +11,13 @@ import type {
 } from "@/gen";
 
 import { setLocalePreference } from "@/lib/i18n";
-import { APP_RESUMED_EVENT, CREDENTIALS_CHANGED_EVENT, chunkText, ReinClient } from "./client";
+import {
+  APP_RESUMED_EVENT,
+  CREDENTIALS_CHANGED_EVENT,
+  chunkText,
+  LONG_BACKGROUND_MS,
+  ReinClient,
+} from "./client";
 import { diagnoseConnection } from "./connectionStatus";
 import { clientSource, errorWords, ReinRequestError } from "./errors";
 import type { EventEnvelope, ReadyInfo, Transport, TransportHandlers } from "./types";
@@ -1837,6 +1843,68 @@ describe("recovery (ADR-092)", () => {
       client.stop();
     } finally {
       Reflect.deleteProperty(globalThis, "window");
+      vi.useRealTimers();
+    }
+  });
+
+  /** A secure transport that can also race a replacement on resume (ADR-113). */
+  class ResumeTransport extends RedialTransport {
+    readonly resume = vi.fn();
+  }
+
+  it("asks the transport to race a replacement on a phone resume", async () => {
+    vi.useFakeTimers();
+    const windowStub = stubWindow();
+    try {
+      const { client, transports } = harness(() => new ResumeTransport());
+      client.start();
+      await vi.advanceTimersByTimeAsync(2_000);
+      const first = transports[0] as ResumeTransport;
+
+      windowStub.dispatchEvent(new Event(APP_RESUMED_EVENT));
+      expect(first.resume).toHaveBeenCalledTimes(1);
+      expect(first.redialNow).not.toHaveBeenCalled();
+      // A network change is not a resume: it only re-dials.
+      windowStub.dispatchEvent(new Event("online"));
+      expect(first.resume).toHaveBeenCalledTimes(1);
+      expect(first.redialNow).toHaveBeenCalledTimes(1);
+      client.stop();
+    } finally {
+      Reflect.deleteProperty(globalThis, "window");
+      vi.useRealTimers();
+    }
+  });
+
+  it("treats a page shown after 10 s hidden as a resume, and a short switch as a probe", async () => {
+    vi.useFakeTimers();
+    stubWindow();
+    const documentStub = Object.assign(new EventTarget(), { visibilityState: "visible" });
+    Object.defineProperty(globalThis, "document", { value: documentStub, configurable: true });
+    const show = (state: "visible" | "hidden") => {
+      documentStub.visibilityState = state;
+      documentStub.dispatchEvent(new Event("visibilitychange"));
+    };
+    try {
+      const { client, transports } = harness(() => new ResumeTransport());
+      client.start();
+      await vi.advanceTimersByTimeAsync(2_000);
+      const first = transports[0] as ResumeTransport;
+
+      show("hidden");
+      await vi.advanceTimersByTimeAsync(LONG_BACKGROUND_MS - 1);
+      show("visible");
+      expect(first.resume).not.toHaveBeenCalled();
+      expect(first.redialNow).not.toHaveBeenCalled();
+
+      await vi.advanceTimersByTimeAsync(2_000);
+      show("hidden");
+      await vi.advanceTimersByTimeAsync(LONG_BACKGROUND_MS);
+      show("visible");
+      expect(first.resume).toHaveBeenCalledTimes(1);
+      client.stop();
+    } finally {
+      Reflect.deleteProperty(globalThis, "window");
+      Reflect.deleteProperty(globalThis, "document");
       vi.useRealTimers();
     }
   });

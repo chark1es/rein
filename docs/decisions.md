@@ -1,8 +1,10 @@
 # rein — Architecture Decision Records
 
 Statuses: **Accepted** = decided by the lead engineer, final for v1. **Proposed** = recommended
-by the architecture research, still open to objection. Everything below elaborates the verdicts
-in [research.md](research.md) and the detail documents in [research/](research/).
+by the architecture research, still open to objection. The early ADRs elaborate the verdicts of
+the 2026-11-12 research synthesis (`docs/research.md`, removed in the 2026-12 docs cleanup and kept
+in git history); the source studies that still back a live integration are in
+[research/](research/). An ADR that a later one replaced says so in its status line.
 
 ---
 
@@ -5558,7 +5560,9 @@ subscribe replay ran, and any request in flight failed.
 - **`redial_now`** (wasm `redial_now`, `SecureTransport.redialNow()`, native `Client::redial_now`,
   the optional `Transport.redialNow`) is the hook for wake, foreground and network-change events:
   every live path is probed and must answer within 1.5 s (or its own timeout, if shorter), and
-  every failed path is re-dialed without waiting for its backoff.
+  every failed path is re-dialed without waiting for its backoff. *Since ADR-113:* a path that
+  answers while the active one still owes its wake probe takes the session at once, and a resume
+  from the background also dials a replacement beside the active path after 150 ms.
 - **Each relay socket is new, and the LAN never waits for it.** Direct and Tailscale sockets open
   at once; a relay URL is minted when the relay socket is dialed (the token is refreshed when it
   expires within 60 s) with a fresh `conn_id`. Mint failures are typed (`RelayMintError`:
@@ -5633,7 +5637,10 @@ computer going offline showed up only at the next 30 s poll.
   transport's optional `redialNow()` (ADR-091) and gives it one more 3 s probe, because tearing the
   transport down throws away its resume grace; while the transport reports `degraded` the client
   shows Reconnecting and does not tear it down at all. A liveness check that fires far later than
-  planned means the device slept, so it probes instead of dropping.
+  planned means the device slept, so it probes instead of dropping. *Since ADR-113:* the phone
+  app's resume, and a page shown after 10 s or more hidden, call the transport's `resume()`
+  instead, which races a replacement socket beside the old one; the 3 s probe stays as the
+  backstop.
 - **Presence.** The secure transport forwards relay `presence` events to a small registry
   (`relayPresence.ts`, the only edit to `secure.ts`); the remote store applies them to its machine
   rows at once, reads `last_seen_at` (ADR-089) or the older `last_seen` for "offline since", and
@@ -6664,3 +6671,64 @@ custom ones); probing Claude without `--safe-mode` to get skills from the CLI (i
 `SessionStart` hooks on every menu open); inline chip tokens in the textarea text (a textarea
 cannot render them, and raw tokens would reach the agent if anything slipped); `$` as a separate
 skills trigger (`$` starts too much ordinary text; skills are in `/`).
+
+## ADR-113: Connect at once on a cold start, and race a replacement socket on resume
+
+**Status:** Accepted
+
+Two waits made rein slower to connect than T3 Code.
+
+**A cold start waited for rein-connect before dialing anything.** The transport asked the switch
+gate (ADR-057) whether the saved machine may be dialed, and the gate waited for the remote store's
+first `/v1/machines` read, up to 6 s. So a LAN or tailnet connect cost a round trip to Connect (and
+a token refresh when the token was stale) before the first socket opened. T3 reads its cached
+server config and dials at once.
+
+Now the transport dials on the last answer this device saw (`rein.remote.switched-off`): a machine
+last seen on is dialed at once, the relay URL is minted while the direct paths dial, and
+Connect's answer is heard beside the dial (`SecureTransportOptions.confirmAdmission`). If the first
+read says the machine's main host was switched off meanwhile, the attempt closes with
+`relayHostDisabled` and the remote store leaves the machine: the same clean disconnect ADR-057
+already gives a switch seen while connected. A machine last seen off still waits for the read, so a
+machine switched back on elsewhere is not left by mistake. A machine Connect no longer lists is
+forgotten by the remote store's own read, as before.
+
+Trade-off: a machine switched off on another device while this one was closed can be reached for
+the length of one Connect round trip before the app leaves it. The switch is an account
+preference, not an access control (Connect refuses relay sessions to it; a direct path never asked
+Connect), and the same window already existed whenever Connect was unreachable.
+
+**A phone resume waited 1.5 s for a dead socket.** A socket that died while the app was in the
+background gives no close event. `redial_now` probed it and waited for the 1.5 s wake deadline
+before failing it and re-dialing, and the client's own 3 s probe ran beside that. T3 opens a
+replacement beside the old socket when its probe has not answered within 150 ms, and whichever
+answers first wins (`RESUME_REPLACEMENT_AFTER`).
+
+Now `SecureTransport.resume()`, called for the phone shell's `rein-app-resumed` and for a page
+shown after at least 10 s hidden (`LONG_BACKGROUND_MS`, T3's mobile "long background"), calls
+`redial_now` and, if the active path has received nothing 150 ms later
+(`RESUME_REPLACEMENT_AFTER_MS`), adds a path with the same kind and endpoint to the running
+session (`add_path`) and dials it. The engine (`TransportEngine::evaluate_active`) moves the
+session to a path that answered while the active one still owes its wake probe, if it is of the
+same or a better kind; a replacement that joined since the wake has answered by definition once its
+`Welcome` arrives. The transport then withdraws the loser: the old path once the replacement is
+active, the replacement once it is ready while the old path is still active (the old one answered
+first), or when it fails. There is never a second session: both sockets belong to the one session,
+unacknowledged frames move with it, the daemon drops by sequence number any copy the old socket
+delivers late, and `ReinClient` sees no close, so its outbox (ADR-093) is never replayed.
+
+Measured with simulated latency (virtual clocks in the tests):
+
+| | Before | After |
+| --- | --- | --- |
+| Cold start to first socket, Connect answering in 800 ms | 800 ms (up to 6 s) | 0 ms |
+| Resume to a path carrying the session, old socket dead | 1455 ms | 160 ms |
+| Same, old socket answering at 200 ms | 200 ms | 160 ms |
+| Same, old socket answering at 140 ms | 150 ms (no replacement) | 150 ms (no replacement) |
+
+Debug-only User Timing marks (`connectTiming.ts`) measure the same two spans in a real app.
+
+Rejected: closing the old socket at 150 ms and re-dialing it (a slow but live socket would be
+thrown away); a second `SecureTransport` beside the first (two sessions for one device, and
+`ReinClient` would have to choose); arming the race on every focus event (a window switch on a
+desktop is not a resume, and costs a socket each time).

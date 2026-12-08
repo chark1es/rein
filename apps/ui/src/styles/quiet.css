@@ -1021,8 +1021,8 @@
 .q-row:has(.q-row-tools [data-open]) .q-row-time {
   visibility: hidden;
 }
-/* Line 2 gives way branch first: the harness keeps its name and the status
-   its word, while the branch ellipsizes (its title has the full value). */
+/* Line 2 gives way branch first: the status keeps its word and the harness
+   its logo, while the branch ellipsizes (its title has the full value). */
 .q-row-meta {
   flex: none;
   max-width: 60%;
@@ -1074,6 +1074,27 @@
 }
 .q-row-status.danger {
   color: var(--danger);
+}
+/* The harness, as its logo in its own colours at the end of line 2. Its name
+   is the label and the tooltip. */
+.q-row-harness {
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: 14px;
+  height: 16px;
+  color: var(--fg-2);
+}
+/* A dragged row inside its own section shows no status; the logo still sits
+   flush right. */
+.q-row-meta + .q-row-harness,
+.q-row-branch + .q-row-harness,
+.q-row-harness:first-child {
+  margin-left: auto;
+}
+.q-ph-pg .q-row-harness {
+  width: 16px;
+  height: 20px;
 }
 /* A pull request row. Line 1: title, then the number flush right (it stays
    put on hover: PR rows have no hover tools). Line 2: state and branch on the

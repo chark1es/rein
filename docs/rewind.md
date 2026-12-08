@@ -1,14 +1,14 @@
 # Editing an earlier prompt
 
-**Edit from here** sits beneath a turn's first sent message, its cue. Choosing
+**Edit from here** sits beneath the message that started a turn. Choosing
 it rewinds the thread to just before that message: the message and everything
 after it leave the active conversation and the harness's own history. The
 prompt and its attachments come back to the composer, ready to edit and resend.
 
 A message steered into a running turn is journaled inside that same turn. It
 has no edit action of its own, and the daemon refuses one that names it: cutting
-there would also remove the cue before it, a message the person did not choose.
-Edit the cue to rewind the whole turn.
+there would also remove the message that started the turn, which the person did not
+choose. Edit that message to rewind the whole turn.
 
 This is a conversation edit, not a time machine. It does not undo external
 actions the agent took elsewhere — a push, a deploy, a message to another
