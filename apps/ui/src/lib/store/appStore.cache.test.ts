@@ -1257,7 +1257,7 @@ describe("following only the threads on this device (ADR-114)", () => {
 
   it("stops following a thread whose log the cap dropped, but never a pinned one", async () => {
     fake.client.threadWatch = true;
-    const ids = Array.from({ length: 20 }, (_, index) => `w${index}`);
+    const ids = Array.from({ length: 27 }, (_, index) => `w${index}`);
     const needsYou = { ...summary("w0"), needs_attention: true } as ThreadSummary;
     fake.answers.set("list_threads", () => ({
       type: "threads",
@@ -1272,7 +1272,7 @@ describe("following only the threads on this device (ADR-114)", () => {
     connect(ready({ resumedFrom: null }));
     await flush();
 
-    for (const id of ids) {
+    for (const id of ids.slice(0, 20)) {
       app.openThread(id);
       await flush();
     }
@@ -1285,13 +1285,14 @@ describe("following only the threads on this device (ADR-114)", () => {
     expect(followed).not.toContain("w1");
 
     // A read-ahead log trimmed by its own cap leaves the set too.
-    for (const id of ["w1", "w2", "w3", "w4", "w5", "w6", "w7"]) {
+    for (const id of ids.slice(20)) {
       app.prefetchThread(id);
       await flush();
     }
     const after = sent("watch_threads").at(-1)?.thread_ids as string[];
     expect(after).toEqual(Object.keys(app.getState().logs).sort());
-    expect(after).not.toContain("w1");
-    expect(after).toContain("w7");
+    expect(after).toHaveLength(app.OPEN_LOGS_MAX + app.WARM_PREFETCH_MAX);
+    expect(after).not.toContain("w20");
+    expect(after).toContain("w26");
   });
 });
