@@ -1,0 +1,4 @@
+{
+  "$comment": "What index.html loads before the app draws, gzip. 843.7 KB when set (ADR-114); raise only with a reason in the same change.",
+  "startupGzipBytes": 921600
+}
