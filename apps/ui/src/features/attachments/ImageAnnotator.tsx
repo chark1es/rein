@@ -201,7 +201,12 @@ export function ImageAnnotator({
   const redo = () => setHistory(redoMarks);
 
   const restore = () => {
-    replaceAttachmentFile(itemKey, original, null);
+    // The chip may have gone (another tab cleared the tray): stay open and
+    // say so rather than closing as if the original came back.
+    if (!replaceAttachmentFile(itemKey, original, null)) {
+      setFailed({ kind: "error" });
+      return;
+    }
     onClose();
   };
 

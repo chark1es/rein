@@ -27,7 +27,11 @@ pub const TRANSCRIBE_TIMEOUT: Duration = Duration::from_secs(120);
 const REPLY_MAX_BYTES: usize = 256 * 1024;
 
 /// Longest transcript returned; five minutes of speech is far below it.
-const TRANSCRIPT_MAX_CHARS: usize = 100_000;
+/// Longest transcript returned. Five minutes of speech is a few thousand
+/// characters; the cap keeps a broken provider's reply inside one secure
+/// frame (`MAX_RESPONSE_BYTES`, about 504 KiB) even when every character is
+/// a JSON `\uXXXX` escape (6 bytes): 50 000 × 6 = 300 000 bytes.
+const TRANSCRIPT_MAX_CHARS: usize = 50_000;
 
 /// A dictation failure at the daemon boundary.
 #[derive(Clone, Debug, thiserror::Error)]

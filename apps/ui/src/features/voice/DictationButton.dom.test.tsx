@@ -149,8 +149,40 @@ describe("dictation in the composer", () => {
     expect(screen.getByLabelText<HTMLTextAreaElement>("draft").value).toBe("keep");
   });
 
+  it("says nothing until the host's dictation settings answer", () => {
+    // This device can record; only the host's answer is missing.
+    (globalThis as { MediaRecorder?: unknown }).MediaRecorder = class {};
+    Object.defineProperty(navigator, "mediaDevices", {
+      configurable: true,
+      value: { getUserMedia: vi.fn() },
+    });
+    try {
+      setDictationPreference("host");
+      render(<Composer />);
+      expect(screen.queryByRole("button", { name: "Dictate" })).toBeNull();
+      act(() => {
+        window.dispatchEvent(new CustomEvent(DICTATE_EVENT));
+      });
+      expect(mocks.toast).not.toHaveBeenCalled();
+      // Once the host answers that nothing is set up, the shortcut says so.
+      act(() => {
+        resetHostDictationForTests({ loaded: true, settings: null });
+      });
+      act(() => {
+        window.dispatchEvent(new CustomEvent(DICTATE_EVENT));
+      });
+      expect(mocks.toast).toHaveBeenCalledWith(
+        expect.objectContaining({ title: "Dictation isn't set up on this device" }),
+      );
+    } finally {
+      delete (globalThis as { MediaRecorder?: unknown }).MediaRecorder;
+      Object.defineProperty(navigator, "mediaDevices", { configurable: true, value: undefined });
+    }
+  });
+
   it("is hidden when nothing here can transcribe, and the shortcut points to Settings", () => {
     setDictationPreference("host");
+    resetHostDictationForTests({ loaded: true, settings: null });
     render(<Composer />);
     expect(screen.queryByRole("button", { name: "Dictate" })).toBeNull();
     act(() => {

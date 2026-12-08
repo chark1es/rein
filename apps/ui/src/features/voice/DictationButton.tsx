@@ -116,6 +116,7 @@ export function DictationButton({
 }) {
   const { t } = useTranslation("composer");
   const choice = useDictationChoice();
+  const hostPending = useHostDictation((state) => !state.loaded && !state.error);
   const [phase, setPhase] = useState<DictationPhase | null>(null);
   const [startedAt, setStartedAt] = useState(0);
   const [now, setNow] = useState(0);
@@ -163,6 +164,9 @@ export function DictationButton({
       return;
     }
     if (!choice.engine) {
+      // The host's dictation settings have not answered yet: "not set up"
+      // would be a guess, so the press waits for them instead.
+      if (hostPending && choice.reason === "hostNotSetUp") return;
       pushToast({
         variant: "info",
         title: t("dictation.unavailable"),
@@ -186,7 +190,7 @@ export function DictationButton({
         reportFailure(failure);
       },
     });
-  }, [choice.engine, disabled, end, insert, phase, scope, t]);
+  }, [choice.engine, choice.reason, disabled, end, hostPending, insert, phase, scope, t]);
 
   // The shortcut reaches only the composer that owns the screen.
   useEffect(() => {

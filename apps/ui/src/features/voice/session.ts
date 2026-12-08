@@ -275,7 +275,15 @@ function startHostSession(callbacks: DictationCallbacks): DictationSession {
       return;
     }
     const mimeType = recordingMimeType();
-    const active = mimeType ? new MediaRecorder(stream, { mimeType }) : new MediaRecorder(stream);
+    let active: MediaRecorder;
+    try {
+      active = mimeType ? new MediaRecorder(stream, { mimeType }) : new MediaRecorder(stream);
+    } catch {
+      // The encoder was refused: nothing can be recorded on this device.
+      release();
+      out.fail({ kind: "service" });
+      return;
+    }
     recorder = active;
     active.ondataavailable = (event) => {
       if (event.data.size > 0) chunks.push(event.data);
@@ -302,7 +310,15 @@ function startHostSession(callbacks: DictationCallbacks): DictationSession {
       }
       void transcribe(new Blob(chunks, { type }));
     };
-    active.start(1000);
+    try {
+      active.start(1000);
+    } catch {
+      // The microphone went away, or the encoder refused to start.
+      recorder = null;
+      release();
+      out.fail({ kind: "service" });
+      return;
+    }
     out.phase("listening");
     timer = setTimeout(stop, MAX_RECORDING_MS);
   })();

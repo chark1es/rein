@@ -162,6 +162,27 @@ describe("a recording the host transcribes", () => {
     expect(FakeRecorder.last?.state).toBe("inactive");
   });
 
+  it("fails with a message, releasing the microphone, when the recorder refuses to start", async () => {
+    const start = FakeRecorder.prototype.start;
+    FakeRecorder.prototype.start = () => {
+      throw new Error("NotSupportedError");
+    };
+    try {
+      const out = callbacks();
+      const session = startDictation("host", "en", out);
+      await settle();
+      expect(out.onFailure).toHaveBeenCalledWith({ kind: "service" });
+      expect(tracks[0]?.stopped).toBe(true);
+      // A stop afterwards has nothing to transcribe and sends nothing.
+      session.finish();
+      await settle();
+      expect(out.onText).not.toHaveBeenCalled();
+      expect(mocks.request).not.toHaveBeenCalled();
+    } finally {
+      FakeRecorder.prototype.start = start;
+    }
+  });
+
   it("ends with a message when the recorder stops by itself", async () => {
     const out = callbacks();
     startDictation("host", "en", out);
