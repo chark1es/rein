@@ -163,12 +163,10 @@ async fn a_stop_mid_turn_continues_once(kind: HarnessKind) {
 
     let mut events = second.subscribe();
     assert_eq!(second.continue_restarted_threads().await, 1);
-    let (continuation, status) = tokio::time::timeout(
-        Duration::from_secs(10),
-        next_turn_completion(&mut events),
-    )
-    .await
-    .expect("the continuation finished");
+    let (continuation, status) =
+        tokio::time::timeout(Duration::from_secs(10), next_turn_completion(&mut events))
+            .await
+            .expect("the continuation finished");
     assert_eq!(status, TurnStatus::Completed);
     assert_ne!(continuation, stopped.turn_id);
     assert_eq!(
@@ -227,18 +225,19 @@ async fn a_turn_cut_short_by_a_crash_continues_once() {
     let (fake, prompts) = finishing_fake(HarnessKind::ClaudeCode, true).with_sent_prompts();
     let second = reopen(fake, &stopped, true).await;
     let meta = persisted_meta(&stopped.journal, &stopped.thread_id).await;
-    let mark = meta.restart.interrupted.expect("the restart marked the turn");
+    let mark = meta
+        .restart
+        .interrupted
+        .expect("the restart marked the turn");
     assert_eq!(mark.turn_id, stopped.turn_id);
     assert_eq!(mark.cause, RestartCause::Crashed);
 
     let mut events = second.subscribe();
     assert_eq!(second.continue_restarted_threads().await, 1);
-    let (_, status) = tokio::time::timeout(
-        Duration::from_secs(10),
-        next_turn_completion(&mut events),
-    )
-    .await
-    .expect("the continuation finished");
+    let (_, status) =
+        tokio::time::timeout(Duration::from_secs(10), next_turn_completion(&mut events))
+            .await
+            .expect("the continuation finished");
     assert_eq!(status, TurnStatus::Completed);
     assert_eq!(continuations(&prompts), 1);
     second.shutdown().await;
@@ -256,7 +255,10 @@ async fn a_crash_while_the_continuation_starts_never_sends_it_twice() {
     assert_eq!(second.continue_restarted_threads().await, 1);
     let meta = persisted_meta(&stopped.journal, &stopped.thread_id).await;
     assert!(meta.restart.interrupted.is_none(), "cleared with the send");
-    let continued = meta.restart.continued.expect("the continuation is recorded");
+    let continued = meta
+        .restart
+        .continued
+        .expect("the continuation is recorded");
     assert_eq!(continued.chain, 1);
     // The session never started, so nothing reached a harness.
     assert!(held.get().is_empty());
@@ -284,12 +286,10 @@ async fn a_crash_while_the_continuation_starts_never_sends_it_twice() {
 
     let mut events = third.subscribe();
     assert_eq!(third.continue_restarted_threads().await, 1);
-    let (_, status) = tokio::time::timeout(
-        Duration::from_secs(10),
-        next_turn_completion(&mut events),
-    )
-    .await
-    .expect("the continuation finished");
+    let (_, status) =
+        tokio::time::timeout(Duration::from_secs(10), next_turn_completion(&mut events))
+            .await
+            .expect("the continuation finished");
     assert_eq!(status, TurnStatus::Completed);
     assert_eq!(
         prompts.get().len(),
@@ -321,12 +321,10 @@ async fn a_harness_without_resume_waits_for_continue() {
         .continue_thread(&stopped.thread_id, &stopped.turn_id)
         .await
         .expect("the person's Continue");
-    let (_, status) = tokio::time::timeout(
-        Duration::from_secs(10),
-        next_turn_completion(&mut events),
-    )
-    .await
-    .expect("the continuation finished");
+    let (_, status) =
+        tokio::time::timeout(Duration::from_secs(10), next_turn_completion(&mut events))
+            .await
+            .expect("the continuation finished");
     assert_eq!(status, TurnStatus::Completed);
     let sent = prompts.get();
     assert_eq!(sent.len(), 1);
@@ -358,12 +356,10 @@ async fn a_message_queued_during_the_restart_runs_after_the_continuation() {
     let mut events = second.subscribe();
     assert_eq!(second.continue_restarted_threads().await, 1);
     for _ in 0..2 {
-        let (_, status) = tokio::time::timeout(
-            Duration::from_secs(10),
-            next_turn_completion(&mut events),
-        )
-        .await
-        .expect("both turns finished");
+        let (_, status) =
+            tokio::time::timeout(Duration::from_secs(10), next_turn_completion(&mut events))
+                .await
+                .expect("both turns finished");
         assert_eq!(status, TurnStatus::Completed);
     }
     let sent = prompts.get();
@@ -397,7 +393,12 @@ async fn the_setting_and_a_thread_opt_out_leave_it_to_the_person() {
         .await
         .expect("opt out");
     assert!(!opted_out.continue_after_restart);
-    assert!(persisted_meta(&stopped.journal, &stopped.thread_id).await.restart.opt_out);
+    assert!(
+        persisted_meta(&stopped.journal, &stopped.thread_id)
+            .await
+            .restart
+            .opt_out
+    );
     assert_eq!(second.continue_restarted_threads().await, 0);
     assert!(prompts.get().is_empty());
 

@@ -10673,7 +10673,10 @@ impl ThreadManager {
     /// do so on its own (ADR-117). Run once the daemon is assembled; returns
     /// how many it continued.
     pub async fn continue_restarted_threads(&self) -> usize {
-        let enabled = self.thread_lifecycle_settings().await.continue_after_restart;
+        let enabled = self
+            .thread_lifecycle_settings()
+            .await
+            .continue_after_restart;
         let handles: Vec<ThreadHandle> = {
             let threads = self.inner.threads.lock().await;
             threads.values().cloned().collect()
@@ -13833,12 +13836,7 @@ impl Inner {
                 // The turn can still continue (ADR-117): the mark is written
                 // with the interruption below.
                 let mark = interrupted.as_ref().and_then(|turn_id| {
-                    restart_mark(
-                        &record,
-                        turn_id,
-                        crate::journal::RestartCause::Crashed,
-                        now,
-                    )
+                    restart_mark(&record, turn_id, crate::journal::RestartCause::Crashed, now)
                 });
                 let hint = if mark.is_some() {
                     "Continue picks up where it left off"
