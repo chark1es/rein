@@ -68,7 +68,14 @@
     "terminal": {
       "toggle": "Toggle terminal",
       "focusControls": "Focus terminal controls"
-    }
+    },
+    "composer.stash": "Stash or bring back the prompt",
+    "composer.startInBackground": "Start the new thread and draft another",
+    "composer.modelPicker": "Choose the model",
+    "composer.effortPicker": "Choose the reasoning effort",
+    "composer.branch": "Choose the new thread’s branch",
+    "composer.workspaceMode": "Switch between local and a new worktree",
+    "composer.hostPicker": "Choose the new thread’s host"
   },
   "palette": {
     "title": "Command palette",

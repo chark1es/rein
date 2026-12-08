@@ -68,7 +68,14 @@
     "terminal": {
       "toggle": "切换终端",
       "focusControls": "聚焦终端控件"
-    }
+    },
+    "composer.stash": "暂存或取回提示",
+    "composer.startInBackground": "启动新线程并继续起草下一个",
+    "composer.modelPicker": "选择模型",
+    "composer.effortPicker": "选择推理强度",
+    "composer.branch": "选择新线程的分支",
+    "composer.workspaceMode": "在本地与新工作树之间切换",
+    "composer.hostPicker": "选择新线程的主机"
   },
   "palette": {
     "title": "命令面板",

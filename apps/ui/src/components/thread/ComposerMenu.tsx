@@ -1,9 +1,15 @@
 import type { TFunction } from "i18next";
 import {
+  BoxIcon,
   Code2Icon,
   FileDiffIcon,
   FileIcon,
+  FolderIcon,
+  GitPullRequestIcon,
+  MessageSquareIcon,
   PlusIcon,
+  SlashIcon,
+  SparklesIcon,
   SquareIcon,
   TerminalIcon,
   WorkflowIcon,
@@ -21,7 +27,10 @@ import {
   splitPath,
 } from "@/lib/composerMenu";
 
-export type ComposerMenuRow =
+/** What a mention, pull request or harness row stands for. */
+export type ComposerEntityKind = "thread" | "project" | "model" | "pr" | "slash" | "skill";
+
+export type ComposerMenuRow = (
   | { kind: "file"; id: string; path: string }
   | {
       kind: "command";
@@ -29,7 +38,32 @@ export type ComposerMenuRow =
       label: string;
       hint?: string;
       icon: ComposerCommandIcon;
-    };
+    }
+  | {
+      kind: "entity";
+      id: string;
+      entity: ComposerEntityKind;
+      label: string;
+      /** The harness's argument hint (`<model>`), after the label. */
+      detail?: string;
+      hint?: string;
+    }
+) & {
+  /** The heading the row sits under; a new value starts a new group. */
+  group?: string;
+};
+
+/** The kinds of menu, by the trigger that opened it. */
+export type ComposerMenuKind = "file" | "command" | "pr";
+
+const ENTITY_ICONS = {
+  thread: MessageSquareIcon,
+  project: FolderIcon,
+  model: BoxIcon,
+  pr: GitPullRequestIcon,
+  slash: SlashIcon,
+  skill: SparklesIcon,
+} as const;
 
 const COMMAND_ICONS = {
   changes: FileDiffIcon,
@@ -47,20 +81,26 @@ function cappedNote(t: TFunction<["composer", "common"]>, indexed: number, trunc
 
 function emptyText(
   t: TFunction<["composer", "common"]>,
-  kind: "file" | "command",
+  kind: ComposerMenuKind,
   query: string,
   error: string | null,
   workspaceName: string,
 ): string {
   // The daemon's own reason for an unreadable workspace is shown as sent.
-  if (kind === "file" && error) return error;
+  if ((kind === "file" || kind === "pr") && error) return error;
   const needle = query.trim();
   if (needle.length > 0) {
     return kind === "file"
       ? t("menu.noFilesMatch", { query: needle })
-      : t("menu.noCommandsMatch", { query: needle });
+      : kind === "pr"
+        ? t("menu.noPullsMatch", { query: needle })
+        : t("menu.noCommandsMatch", { query: needle });
   }
-  return kind === "file" ? t("menu.noFiles", { workspace: workspaceName }) : t("menu.noCommands");
+  return kind === "file"
+    ? t("menu.noFiles", { workspace: workspaceName })
+    : kind === "pr"
+      ? t("menu.noPulls", { workspace: workspaceName })
+      : t("menu.noCommands");
 }
 
 function MenuRow({
@@ -97,7 +137,8 @@ function MenuRow({
       </button>
     );
   }
-  const Icon = COMMAND_ICONS[row.icon];
+  const Icon = row.kind === "command" ? COMMAND_ICONS[row.icon] : ENTITY_ICONS[row.entity];
+  const mono = row.kind === "entity" && (row.entity === "slash" || row.entity === "skill");
   return (
     <button
       type="button"
@@ -105,15 +146,23 @@ function MenuRow({
       id={id}
       aria-selected={active}
       className="q-comp-menu-item q-comp-menu-cmd"
+      data-entity={row.kind === "entity" ? row.entity : undefined}
       onMouseEnter={onHighlight}
       onMouseDown={(event) => event.preventDefault()}
       onClick={onSelect}
     >
       <Icon className="q-icon s14 q-faint" strokeWidth={1.5} aria-hidden />
-      <span className="truncate">{row.label}</span>
+      <span className={mono ? "q-mono shrink-0" : "truncate"}>{row.label}</span>
+      {row.kind === "entity" && row.detail ? (
+        <span className="q-mono q-faint shrink truncate">{row.detail}</span>
+      ) : null}
       {row.hint ? <span className="q-comp-menu-hint truncate">{row.hint}</span> : null}
     </button>
   );
+}
+
+function menuLabel(t: TFunction<["composer", "common"]>, kind: ComposerMenuKind): string {
+  return kind === "file" ? t("menu.mentions") : kind === "pr" ? t("menu.pulls") : t("menu.commands");
 }
 
 export function ComposerMenu({
@@ -134,7 +183,7 @@ export function ComposerMenu({
   onHighlight,
   onClose,
 }: {
-  kind: "file" | "command";
+  kind: ComposerMenuKind;
   rows: ComposerMenuRow[];
   activeIndex: number;
   anchor: { left: number; bottom: number };
@@ -155,11 +204,11 @@ export function ComposerMenu({
   onClose: () => void;
 }) {
   const { t } = useTranslation(["composer", "common"]);
-  const label = kind === "file" ? t("menu.files") : t("menu.commands");
+  const label = menuLabel(t, kind);
   const empty = emptyText(t, kind, query, error, workspaceName);
-  // Files still being searched show rows shaped like file results, not a sentence.
+  // Rows still being read show rows shaped like results, not a sentence.
   const emptyView =
-    kind === "file" && loading && !error ? (
+    loading && !error ? (
       <LoadingState label={t("menu.searching")}>
         {["46%", "62%", "38%"].map((width) => (
           <div key={width} className="q-comp-menu-item">
@@ -178,16 +227,28 @@ export function ComposerMenu({
   const [placement, setPlacement] = useState<PopoverPlacement | null>(null);
   /** The measured sheet geometry on a phone, or null before layout. */
   const [sheet, setSheet] = useState<PhoneSheetGeometry | null>(null);
-  const rowsView = rows.map((row, index) => (
-    <MenuRow
-      key={row.id}
-      id={`${listId}-option-${index}`}
-      row={row}
-      active={index === activeIndex}
-      onSelect={() => onSelect(index)}
-      onHighlight={() => onHighlight(index)}
-    />
-  ));
+  const rowsView = rows.flatMap((row, index) => {
+    const option = (
+      <MenuRow
+        key={`${row.kind}:${row.id}`}
+        id={`${listId}-option-${index}`}
+        row={row}
+        active={index === activeIndex}
+        onSelect={() => onSelect(index)}
+        onHighlight={() => onHighlight(index)}
+      />
+    );
+    // A heading where the group changes; it is not an option, so the
+    // highlighted index still counts rows only.
+    const previous = index > 0 ? rows[index - 1]?.group : undefined;
+    if (!row.group || row.group === previous) return [option];
+    return [
+      <div key={`group:${row.group}:${index}`} role="presentation" className="q-comp-menu-group">
+        {row.group}
+      </div>,
+      option,
+    ];
+  });
 
   // Follow the highlight with the keyboard: a long list must show the row it
   // is about to insert.

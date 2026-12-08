@@ -131,7 +131,9 @@
       "chat": "何に取り組みましょうか？",
       "project": "<project>{{name}}</project> で何を作りますか？",
       "withoutProject": "またはプロジェクトなしで開始"
-    }
+    },
+    "backgroundShortcut": "開始して次を書く",
+    "startedInBackground": "「{{title}}」を開始しました。続けて書けます。"
   },
   "git": {
     "failed": "git の操作が完了しませんでした。",

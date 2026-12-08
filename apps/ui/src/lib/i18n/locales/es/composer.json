@@ -26,7 +26,7 @@
     "count_many": "{{count, number}} adjuntos",
     "count_other": "{{count, number}} adjuntos"
   },
-  "mention": "Mencionar un archivo",
+  "mention": "Mencionar un archivo, hilo, proyecto o modelo",
   "menu": {
     "files": "Archivos",
     "commands": "Comandos",
@@ -48,6 +48,20 @@
     "errors": {
       "unexpected": "El daemon respondió a un listado de archivos con otra cosa.",
       "unreadable": "No se pudo leer el espacio de trabajo."
+    },
+    "mentions": "Mencionar",
+    "pulls": "Pull requests",
+    "noPullsMatch": "Ningún pull request abierto coincide con «{{query}}».",
+    "noPulls": "No hay pull requests abiertos en {{workspace}}.",
+    "groups": {
+      "files": "Archivos",
+      "threads": "Hilos",
+      "projects": "Proyectos",
+      "models": "Modelos",
+      "actions": "rein",
+      "commands": "Comandos",
+      "harnessCommands": "Comandos de {{harness}}",
+      "skills": "Skills"
     }
   },
   "commands": {
@@ -207,5 +221,22 @@
     "noFavoritesHere": "Todavía no hay favoritos aquí.",
     "loadingModels": "Leyendo los modelos de {{provider}}",
     "useProvider": "Usar {{provider}}"
+  },
+  "references": {
+    "label": "Hilos y pull requests citados",
+    "remove": "Quitar {{name}}",
+    "threadGone": "Este hilo ya no está en este dispositivo.",
+    "threadMeta": "{{project}} · {{harness}}",
+    "chat": "Chat",
+    "sent": {
+      "thread": "Hilo citado «{{title}}» (hilo de rein {{id}}, {{harness}} en {{workspace}}).",
+      "threadBare": "Hilo citado «{{title}}» (hilo de rein {{id}}).",
+      "threadLatest": "Su última respuesta: {{text}}",
+      "pr": "Pull request citado #{{number}} «{{title}}»: {{url}}"
+    }
+  },
+  "stash": {
+    "stashed": "Guardado aparte",
+    "restoreTitle": "Recuperar el prompt guardado aparte"
   }
 }

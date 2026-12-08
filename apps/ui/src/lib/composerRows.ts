@@ -1,0 +1,260 @@
+/**
+ * The rows each composer menu shows, and what choosing one does (ADR-111).
+ *
+ * Pure, so the merge and filter rules are tested without a DOM:
+ *
+ * - `@` mentions files, then threads, projects and models. Every word of the
+ *   query must appear in a thread, project or model, so typing a path never
+ *   fills the list with loosely matching titles.
+ * - `/` lists rein's own actions, then the harness's commands, then its
+ *   skills, each filtered as typed. Only what the harness reported is there.
+ * - `#` lists the workspace's open pull requests.
+ */
+import type { ComposerEntityKind, ComposerMenuRow } from "@/components/thread/ComposerMenu";
+import type { ForgePrSummary, HarnessCommand, Project, ThreadSummary } from "@/gen";
+import type { ComposerCommand } from "@/lib/composerCommands";
+import {
+  type ComposerTrigger,
+  fileReference,
+  rankCommands,
+  rankEntities,
+  rankFilePaths,
+} from "@/lib/composerMenu";
+import type { ComposerReference } from "@/lib/composerReferences";
+
+/** A model the `@` menu can mention. */
+export type MentionModel = { id: string; label: string; owner: string };
+
+export type ComposerRowSources = {
+  files: readonly string[];
+  threads: readonly ThreadSummary[];
+  projects: readonly Project[];
+  models: readonly MentionModel[];
+  actions: readonly ComposerCommand[];
+  harnessCommands: readonly HarnessCommand[];
+  pulls: readonly ForgePrSummary[];
+};
+
+/** Group headings, in the person's language. */
+export type ComposerRowLabels = {
+  files: string;
+  threads: string;
+  projects: string;
+  models: string;
+  actions: string;
+  commands: string;
+  skills: string;
+  untitled: string;
+  /** "{project} · {harness}" under a thread. */
+  threadHint: (thread: ThreadSummary) => string;
+};
+
+/** What choosing a row does. */
+export type ComposerPick =
+  | { type: "insert"; text: string }
+  | { type: "run"; command: ComposerCommand }
+  | { type: "reference"; reference: ComposerReference };
+
+export type ComposerRow = { row: ComposerMenuRow; pick: ComposerPick };
+
+/** Most files shown while other mentions match too, so those stay in view. */
+export const FILES_WITH_OTHERS = 12;
+export const MAX_FILES = 50;
+export const MAX_ENTITIES = 5;
+/** With nothing typed, a few recent threads and projects follow the files. */
+export const EMPTY_QUERY_ENTITIES = 3;
+export const EMPTY_QUERY_FILES = 8;
+export const MAX_PULLS = 30;
+
+function folderName(path: string): string {
+  return path.split(/[\\/]/).filter(Boolean).pop() ?? path;
+}
+
+function entityRow(
+  entity: ComposerEntityKind,
+  id: string,
+  label: string,
+  group: string,
+  extra: { hint?: string; detail?: string } = {},
+): ComposerMenuRow {
+  return {
+    kind: "entity",
+    entity,
+    id: `${entity}:${id}`,
+    label,
+    group,
+    ...(extra.hint ? { hint: extra.hint } : {}),
+    ...(extra.detail ? { detail: extra.detail } : {}),
+  };
+}
+
+/** Headings appear only when the menu holds more than one group. */
+function withHeadings(rows: ComposerRow[]): ComposerRow[] {
+  const groups = new Set(rows.map((entry) => entry.row.group));
+  if (groups.size > 1) return rows;
+  return rows.map(({ row, pick }) => {
+    const { group: _group, ...rest } = row;
+    return { row: rest as ComposerMenuRow, pick };
+  });
+}
+
+function mentionRows(
+  query: string,
+  sources: ComposerRowSources,
+  labels: ComposerRowLabels,
+): ComposerRow[] {
+  const empty = query.trim().length === 0;
+  const entityLimit = empty ? EMPTY_QUERY_ENTITIES : MAX_ENTITIES;
+  const threads = rankEntities(
+    sources.threads.map((thread) => ({
+      thread,
+      label: thread.title || labels.untitled,
+      keywords: `${folderName(thread.workspace_path)} ${thread.harness}`,
+    })),
+    query,
+    entityLimit,
+  );
+  const projects = rankEntities(
+    sources.projects.map((project) => ({
+      project,
+      label: project.name || folderName(project.path),
+      keywords: project.path,
+    })),
+    query,
+    entityLimit,
+  );
+  // A model is something one asks for by name: none until a word is typed.
+  const models = empty
+    ? []
+    : rankEntities(
+        sources.models.map((model) => ({ model, label: model.label, keywords: model.id })),
+        query,
+        MAX_ENTITIES,
+      );
+  const others = threads.length + projects.length + models.length;
+  const fileLimit = empty ? EMPTY_QUERY_FILES : others > 0 ? FILES_WITH_OTHERS : MAX_FILES;
+  const files = rankFilePaths(sources.files, query, fileLimit);
+
+  const rows: ComposerRow[] = files.map((path) => ({
+    row: { kind: "file", id: path, path, group: labels.files },
+    pick: { type: "insert", text: fileReference(path) },
+  }));
+  for (const { thread, label } of threads) {
+    rows.push({
+      row: entityRow("thread", thread.thread_id, label, labels.threads, {
+        hint: labels.threadHint(thread),
+      }),
+      pick: {
+        type: "reference",
+        reference: {
+          kind: "thread",
+          threadId: thread.thread_id,
+          host: thread.host,
+          title: label,
+        },
+      },
+    });
+  }
+  for (const { project, label } of projects) {
+    rows.push({
+      row: entityRow("project", project.id, label, labels.projects, { hint: project.path }),
+      pick: { type: "insert", text: fileReference(project.path) },
+    });
+  }
+  for (const { model } of models) {
+    rows.push({
+      row: entityRow("model", `${model.owner}:${model.id}`, model.label, labels.models, {
+        hint: model.owner,
+      }),
+      pick: { type: "insert", text: model.id },
+    });
+  }
+  return withHeadings(rows);
+}
+
+function commandRows(
+  query: string,
+  sources: ComposerRowSources,
+  labels: ComposerRowLabels,
+): ComposerRow[] {
+  const rows: ComposerRow[] = rankCommands(sources.actions, query).map((command) => ({
+    row: {
+      kind: "command",
+      id: command.id,
+      label: command.label,
+      ...(command.hint ? { hint: command.hint } : {}),
+      icon: command.icon,
+      group: labels.actions,
+    },
+    pick: { type: "run", command },
+  }));
+  const searchable = sources.harnessCommands.map((command) => ({
+    command,
+    label: command.invocation,
+    keywords: command.name,
+    ...(command.description ? { hint: command.description } : {}),
+  }));
+  const ranked = rankCommands(searchable, query);
+  for (const kind of ["command", "skill"] as const) {
+    for (const { command } of ranked) {
+      if (command.kind !== kind) continue;
+      rows.push({
+        row: entityRow(
+          kind === "command" ? "slash" : "skill",
+          command.invocation,
+          command.invocation,
+          kind === "command" ? labels.commands : labels.skills,
+          {
+            ...(command.description ? { hint: command.description } : {}),
+            ...(command.argument_hint ? { detail: command.argument_hint } : {}),
+          },
+        ),
+        pick: { type: "insert", text: command.invocation },
+      });
+    }
+  }
+  return withHeadings(rows);
+}
+
+function pullRows(query: string, sources: ComposerRowSources): ComposerRow[] {
+  const ranked = rankEntities(
+    sources.pulls.map((pr) => ({
+      pr,
+      label: `#${pr.number} ${pr.title}`,
+      keywords: `${pr.head_branch} ${pr.author}`,
+    })),
+    query,
+    MAX_PULLS,
+  );
+  return ranked.map(({ pr, label }) => ({
+    row: entityRow("pr", `${pr.repo.owner}/${pr.repo.repo}#${pr.number}`, label, "", {
+      hint: pr.head_branch,
+    }),
+    pick: {
+      type: "reference",
+      reference: {
+        kind: "pr",
+        number: pr.number,
+        title: pr.title,
+        url: pr.web_url,
+        repo: `${pr.repo.owner}/${pr.repo.repo}`,
+      },
+    },
+  }));
+}
+
+/** The rows for the menu `trigger` opened, ranked for its query. */
+export function composerRows(
+  trigger: ComposerTrigger,
+  sources: ComposerRowSources,
+  labels: ComposerRowLabels,
+): ComposerRow[] {
+  switch (trigger.kind) {
+    case "file":
+      return mentionRows(trigger.query, sources, labels);
+    case "command":
+      return commandRows(trigger.query, sources, labels);
+    case "pr":
+      return pullRows(trigger.query, sources);
+  }
+}

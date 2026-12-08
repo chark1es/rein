@@ -135,7 +135,9 @@
       "chat": "¿En qué trabajamos?",
       "project": "¿Qué construimos en <project>{{name}}</project>?",
       "withoutProject": "o empieza sin proyecto"
-    }
+    },
+    "backgroundShortcut": "iniciar y redactar otro",
+    "startedInBackground": "Se inició «{{title}}». Sigue redactando."
   },
   "git": {
     "failed": "La acción de git no terminó.",

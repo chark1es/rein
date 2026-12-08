@@ -68,7 +68,14 @@
     "terminal": {
       "toggle": "ターミナルを切り替え",
       "focusControls": "ターミナルの操作にフォーカス"
-    }
+    },
+    "composer.stash": "プロンプトを退避または戻す",
+    "composer.startInBackground": "新しいスレッドを開始して次を書く",
+    "composer.modelPicker": "モデルを選ぶ",
+    "composer.effortPicker": "推論の強さを選ぶ",
+    "composer.branch": "新しいスレッドのブランチを選ぶ",
+    "composer.workspaceMode": "ローカルと新しいワークツリーを切り替える",
+    "composer.hostPicker": "新しいスレッドのホストを選ぶ"
   },
   "palette": {
     "title": "コマンドパレット",

@@ -68,7 +68,14 @@
     "terminal": {
       "toggle": "Alternar terminal",
       "focusControls": "Enfocar los controles de la terminal"
-    }
+    },
+    "composer.stash": "Guardar aparte o recuperar el prompt",
+    "composer.startInBackground": "Iniciar el hilo nuevo y redactar otro",
+    "composer.modelPicker": "Elegir el modelo",
+    "composer.effortPicker": "Elegir el esfuerzo de razonamiento",
+    "composer.branch": "Elegir la rama del hilo nuevo",
+    "composer.workspaceMode": "Cambiar entre local y un worktree nuevo",
+    "composer.hostPicker": "Elegir el host del hilo nuevo"
   },
   "palette": {
     "title": "Paleta de comandos",

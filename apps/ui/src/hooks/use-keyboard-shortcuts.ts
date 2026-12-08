@@ -18,6 +18,7 @@ import {
   formatChord,
   matchCommand,
 } from "@/lib/keybindings";
+import { COMPOSER_PICKERS, requestComposerPicker } from "@/lib/composerPickers";
 import { canSnooze, firstSnoozePreset } from "@/lib/snooze";
 import {
   getState,
@@ -226,6 +227,16 @@ export function runCommand(id: CommandId, state: State = getState()): boolean {
       // The focused composer owns its file picker and listens for this event.
       window.dispatchEvent(new CustomEvent("rein:attach"));
       return true;
+    case "composer.stash":
+    case "composer.startInBackground":
+      // The focused composer handles these itself: only it knows its draft.
+      return false;
+    case "composer.modelPicker":
+    case "composer.effortPicker":
+    case "composer.branch":
+    case "composer.workspaceMode":
+    case "composer.hostPicker":
+      return requestComposerPicker(COMPOSER_PICKERS[id]);
     case "thread.steerQueuedMessage":
       if (!openId) return false;
       return steerOldestQueued(openId);

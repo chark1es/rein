@@ -24,7 +24,7 @@
     "drop": "拖放文件以附加",
     "count_other": "已附加 {{count, number}} 个"
   },
-  "mention": "提及文件",
+  "mention": "提及文件、线程、项目或模型",
   "menu": {
     "files": "文件",
     "commands": "命令",
@@ -44,6 +44,20 @@
     "errors": {
       "unexpected": "守护进程对文件列表请求返回了其他内容。",
       "unreadable": "无法读取工作区。"
+    },
+    "mentions": "提及",
+    "pulls": "拉取请求",
+    "noPullsMatch": "没有与“{{query}}”匹配的未合并拉取请求。",
+    "noPulls": "{{workspace}} 没有未合并的拉取请求。",
+    "groups": {
+      "files": "文件",
+      "threads": "线程",
+      "projects": "项目",
+      "models": "模型",
+      "actions": "rein",
+      "commands": "命令",
+      "harnessCommands": "{{harness}} 命令",
+      "skills": "技能"
     }
   },
   "commands": {
@@ -201,5 +215,22 @@
     "noFavoritesHere": "这里还没有收藏。",
     "loadingModels": "正在读取 {{provider}} 模型",
     "useProvider": "使用 {{provider}}"
+  },
+  "references": {
+    "label": "引用的线程和拉取请求",
+    "remove": "移除 {{name}}",
+    "threadGone": "此设备上已没有这个线程。",
+    "threadMeta": "{{project}} · {{harness}}",
+    "chat": "聊天",
+    "sent": {
+      "thread": "引用的线程“{{title}}”（rein 线程 {{id}}，{{workspace}} 中的 {{harness}}）。",
+      "threadBare": "引用的线程“{{title}}”（rein 线程 {{id}}）。",
+      "threadLatest": "它的最新回复：{{text}}",
+      "pr": "引用的拉取请求 #{{number}}“{{title}}”：{{url}}"
+    }
+  },
+  "stash": {
+    "stashed": "已暂存",
+    "restoreTitle": "取回暂存的提示"
   }
 }

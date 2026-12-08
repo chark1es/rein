@@ -133,7 +133,9 @@
       "chat": "What should we work on?",
       "project": "What should we build in <project>{{name}}</project>?",
       "withoutProject": "or start without a project"
-    }
+    },
+    "backgroundShortcut": "start and draft another",
+    "startedInBackground": "Started “{{title}}”. Keep drafting."
   },
   "git": {
     "failed": "The git action did not finish.",
