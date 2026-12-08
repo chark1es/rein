@@ -96,11 +96,18 @@ function emptyText(
         ? t("menu.noPullsMatch", { query: needle })
         : t("menu.noCommandsMatch", { query: needle });
   }
-  return kind === "file"
-    ? t("menu.noFiles", { workspace: workspaceName })
-    : kind === "pr"
+  // A chat draft has no folder to name: say so instead of "No files in ."
+  if (kind === "file") {
+    return workspaceName
+      ? t("menu.noFiles", { workspace: workspaceName })
+      : t("menu.noFilesNoFolder");
+  }
+  if (kind === "pr") {
+    return workspaceName
       ? t("menu.noPulls", { workspace: workspaceName })
-      : t("menu.noCommands");
+      : t("menu.noPullsNoFolder");
+  }
+  return t("menu.noCommands");
 }
 
 function MenuRow({
@@ -356,7 +363,11 @@ export function ComposerMenu({
       >
         <div className="q-grab" />
         <div className="q-comp-sheet-head">
-          <span>{kind === "file" ? t("menu.filesIn", { workspace: workspaceName }) : label}</span>
+          <span>
+            {kind === "file" && workspaceName
+              ? t("menu.filesIn", { workspace: workspaceName })
+              : label}
+          </span>
           <span className="grow" />
           <button type="button" className="q-comp-sheet-done" onClick={onClose}>
             {t("common:done")}

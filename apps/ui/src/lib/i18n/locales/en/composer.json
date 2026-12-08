@@ -34,6 +34,7 @@
     "noFilesMatch": "No files match “{{query}}”.",
     "noCommandsMatch": "No commands match “{{query}}”.",
     "noFiles": "No files in {{workspace}}.",
+    "noFilesNoFolder": "This chat has no project folder, so there are no files to mention.",
     "noCommands": "No commands are available for this thread.",
     "capped_one": "Showing the first {{count, number}} file.",
     "capped_other": "Showing the first {{count, number}} files.",
@@ -51,6 +52,7 @@
     "pulls": "Pull requests",
     "noPullsMatch": "No open pull requests match “{{query}}”.",
     "noPulls": "No open pull requests for {{workspace}}.",
+    "noPullsNoFolder": "This chat has no project folder, so there are no pull requests to mention.",
     "groups": {
       "files": "Files",
       "threads": "Threads",

@@ -33,6 +33,7 @@
     "noFilesMatch": "「{{query}}」に一致するファイルはありません。",
     "noCommandsMatch": "「{{query}}」に一致するコマンドはありません。",
     "noFiles": "{{workspace}} にファイルはありません。",
+    "noFilesNoFolder": "このチャットにはプロジェクトフォルダがないため、参照できるファイルはありません。",
     "noCommands": "このスレッドで使えるコマンドはありません。",
     "capped_other": "最初の {{count, number}} 件のファイルを表示しています。",
     "cappedUnknown": "インデックスが到達できたファイルのみを表示しています。",
@@ -49,6 +50,7 @@
     "pulls": "プルリクエスト",
     "noPullsMatch": "「{{query}}」に一致するオープンなプルリクエストはありません。",
     "noPulls": "{{workspace}} にオープンなプルリクエストはありません。",
+    "noPullsNoFolder": "このチャットにはプロジェクトフォルダがないため、参照できるプルリクエストはありません。",
     "groups": {
       "files": "ファイル",
       "threads": "スレッド",

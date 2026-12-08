@@ -127,18 +127,20 @@ function renderMenu(
     rows?: ComposerMenuRow[];
     query?: string;
     lineHeight?: number;
+    kind?: "file" | "pr";
+    workspaceName?: string;
   } = {},
 ) {
   const view = render(
     <ComposerMenu
-      kind="file"
+      kind={overrides.kind ?? "file"}
       rows={overrides.rows ?? rows}
       activeIndex={0}
       anchor={anchor}
       {...(overrides.lineHeight === undefined ? {} : { lineHeight: overrides.lineHeight })}
       loading={false}
       error={null}
-      workspaceName="repo"
+      workspaceName={overrides.workspaceName ?? "repo"}
       query={overrides.query ?? ""}
       isPhone={overrides.isPhone ?? false}
       indexedCount={overrides.indexedCount ?? rows.length}
@@ -279,5 +281,22 @@ describe("ComposerMenu phone sheet height", () => {
     expect(done.top).toBeGreaterThanOrEqual(0);
     expect(done.bottom).toBeLessThanOrEqual(540);
     expect(screen.getByRole("listbox", { name: "Mention" })).toBeTruthy();
+  });
+
+  it("names no folder when the draft has none (a chat)", () => {
+    renderMenu({ left: 0, bottom: 0 }, { rows: [], workspaceName: "" });
+    expect(
+      screen.getByText("This chat has no project folder, so there are no files to mention."),
+    ).toBeTruthy();
+    cleanup();
+    renderMenu({ left: 0, bottom: 0 }, { rows: [], kind: "pr", workspaceName: "" });
+    expect(
+      screen.getByText(
+        "This chat has no project folder, so there are no pull requests to mention.",
+      ),
+    ).toBeTruthy();
+    cleanup();
+    renderMenu({ left: 0, bottom: 0 }, { rows: [], isPhone: true, workspaceName: "" });
+    expect(screen.queryByText(/Files in/)).toBeNull();
   });
 });

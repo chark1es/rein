@@ -35,6 +35,7 @@
     "noFilesMatch": "Ningún archivo coincide con «{{query}}».",
     "noCommandsMatch": "Ningún comando coincide con «{{query}}».",
     "noFiles": "No hay archivos en {{workspace}}.",
+    "noFilesNoFolder": "Este chat no tiene carpeta de proyecto, así que no hay archivos que mencionar.",
     "noCommands": "No hay comandos disponibles para este hilo.",
     "capped_one": "Se muestra solo {{count, number}} archivo.",
     "capped_many": "Se muestran los primeros {{count, number}} archivos.",
@@ -53,6 +54,7 @@
     "pulls": "Pull requests",
     "noPullsMatch": "Ningún pull request abierto coincide con «{{query}}».",
     "noPulls": "No hay pull requests abiertos en {{workspace}}.",
+    "noPullsNoFolder": "Este chat no tiene carpeta de proyecto, así que no hay pull requests que mencionar.",
     "groups": {
       "files": "Archivos",
       "threads": "Hilos",

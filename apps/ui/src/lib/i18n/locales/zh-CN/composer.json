@@ -33,6 +33,7 @@
     "noFilesMatch": "没有与“{{query}}”匹配的文件。",
     "noCommandsMatch": "没有与“{{query}}”匹配的命令。",
     "noFiles": "{{workspace}} 中没有文件。",
+    "noFilesNoFolder": "此对话没有项目文件夹，因此没有可引用的文件。",
     "noCommands": "此对话没有可用的命令。",
     "capped_other": "仅显示前 {{count, number}} 个文件。",
     "cappedUnknown": "仅显示索引能访问到的文件。",
@@ -49,6 +50,7 @@
     "pulls": "拉取请求",
     "noPullsMatch": "没有与“{{query}}”匹配的未合并拉取请求。",
     "noPulls": "{{workspace}} 没有未合并的拉取请求。",
+    "noPullsNoFolder": "此对话没有项目文件夹，因此没有可引用的拉取请求。",
     "groups": {
       "files": "文件",
       "threads": "线程",
