@@ -374,10 +374,10 @@ impl ThreadManager {
             }
             brief
         });
-        if record.closed || record.pull_request == brief {
+        if record.closed || record.pull_request.as_deref() == brief.as_ref() {
             return;
         }
-        let previous = std::mem::replace(&mut record.pull_request, brief);
+        let previous = std::mem::replace(&mut record.pull_request, brief.map(Box::new));
         if let Err(error) = self.inner.emit(&mut record, Vec::new(), Vec::new()).await {
             tracing::warn!(%thread_id, %error, "could not publish a pull request's state");
             record.pull_request = previous;

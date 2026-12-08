@@ -1615,7 +1615,7 @@ struct ThreadRecord {
     rename_epoch: u64,
     /// The newest linked pull request and its last read state (ADR-112).
     /// Memory only: refreshed by every forge read of the link.
-    pull_request: Option<rein_protocol::ThreadPullRequestBrief>,
+    pull_request: Option<Box<rein_protocol::ThreadPullRequestBrief>>,
 }
 
 struct ActiveTurn {

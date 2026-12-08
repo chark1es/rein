@@ -328,6 +328,8 @@ side_chat_of?: ThreadId,
 /**
  * The pull request linked to this thread, newest link first, with the
  * last state the daemon read for it (ADR-112).
+ *
+ * Boxed so the summary (and the `ThreadUpserted` event) stays small.
  */
 pull_request?: ThreadPullRequestBrief, 
 /**

@@ -961,9 +961,11 @@ pub struct ThreadSummary {
     pub side_chat_of: Option<ThreadId>,
     /// The pull request linked to this thread, newest link first, with the
     /// last state the daemon read for it (ADR-112).
+    ///
+    /// Boxed so the summary (and the `ThreadUpserted` event) stays small.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub pull_request: Option<ThreadPullRequestBrief>,
+    #[ts(optional, as = "Option<ThreadPullRequestBrief>")]
+    pub pull_request: Option<Box<ThreadPullRequestBrief>>,
 }
 
 /// A thread row's linked pull request and its last read state (ADR-112).
