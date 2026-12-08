@@ -270,9 +270,14 @@ Shortcuts and the ⌘/ sheet show the bindings in effect on this device.
 | Go to issues | `⌘⇧I` | `Ctrl+Shift+I` | `⌘⇧⌥X` | Navigate |
 | Go to usage | `⌘⇧U` | `Ctrl+Shift+U` |  | Navigate |
 | Go to MCP servers and skills | `⌘⇧M` | `Ctrl+Shift+M` |  | Navigate |
+| Back (the page visited before) | `⌘⌥←` | `Ctrl+Alt+←` | `⌘⌥[` | Navigate |
+| Forward | `⌘⌥→` | `Ctrl+Alt+→` | `⌘⌥]` | Navigate |
+| Focus next area (sidebar, conversation, composer, right panel) | `⌘F6` | `Ctrl+F6` |  | Navigate |
+| Focus previous area | `⌘F7` | `Ctrl+F7` |  | Navigate |
 | Next thread | `⌘⌥↓` | `Ctrl+Alt+↓` |  | Navigate |
 | Previous thread | `⌘⌥↑` | `Ctrl+Alt+↑` |  | Navigate |
 | Focus the composer | `⌘L` | `Ctrl+L` | `⌘'` | Thread |
+| Find in thread | `⌘F` | `Ctrl+F` | `⌘⇧F` | Thread |
 | Thread permissions | `⌘⇧A` | `Ctrl+Shift+A` |  | Thread |
 | Approve pending action | `⌘↵` | `Ctrl+Enter` |  | Thread |
 | Deny pending action | `⌘⌫` | `Ctrl+Backspace` |  | Thread |
@@ -303,6 +308,33 @@ Shortcuts and the ⌘/ sheet show the bindings in effect on this device.
 | Show changes | `⌘⇧D` | `Ctrl+Shift+D` |  | Panels |
 | Show subagents | `⌘J` | `Ctrl+J` | `⌘\` | Panels |
 | Find a file | `⌘P` | `Ctrl+P` |  | Panels |
+| Maximize or restore the right panel (opens it if closed) | `⌘⌥E` | `Ctrl+Alt+E` |  | Panels |
+
+Focus previous area is `F7` rather than `⇧F6` because `⌘⇧F6` already takes focus out of the
+terminal.
+
+### Working through threads like an inbox (ADR-110)
+
+- **Send and go to next.** In a thread with no turn running, `⌘↵` (`Ctrl+Enter`) sends and opens
+  the next thread in the sidebar's order; after the last thread it opens a new draft in the same
+  project (or a new chat after a chat). When the send key is already `⌘↵` (Settings → **Enter inserts a new line**), add `⇧`. While a turn runs, `⌘↵` keeps its meaning: the opposite of `↵`
+  (queue instead of steer, or steer instead of queue). On a phone the send stays on the thread.
+- **Settle and go to next.** Settling the thread on screen, by the shortcut, the thread menu, the
+  row's Settle action, a sweep or the palette, opens the next thread once the daemon has settled
+  it. Next means the rows after it as the sidebar shows them, then the rows above it, skipping
+  settled and snoozed threads; with nothing left it opens a new draft. A failed settle stays put.
+  On a phone the settled thread stays on screen; it does not move on.
+- **Find in thread.** `⌘F` in the conversation opens a find bar that searches every loaded
+  message, plan and tool call, including rows scrolled out of view and folded tool output (the
+  matching call opens while find is on it, even with tool calls hidden). `↵` and `⇧↵` step through
+  matches, `Esc` closes. The IDE's editor keeps its own `⌘F`. Where the webview cannot highlight
+  (older WebKitGTK), the current match is selected instead.
+- **Copy and quote.** Every message has a Copy button (the Markdown source). Selecting text in a
+  reply or plan offers **Quote in composer**, which adds it below the draft as a `>` quote with
+  the caret after it.
+- **The sidebar by keyboard.** `↑` and `↓` move between thread rows without opening them; `↵`
+  or `⌘↵` opens one (on a focused row `⌘↵` opens it, never approving the open thread's
+  request); `⇧F10` or the context-menu key opens its menu.
 
 The picker chords follow T3 Code's `⌘⇧M/E/G/X/H` where rein has the chord free. `⌘⇧M` is already MCP servers and skills and `⌘⇧H` the threads list, so the model picker is `⌘⌥M` and the host picker `⌘⇧⌥H` (`⌘⌥H` hides other apps on macOS). Branch, workspace mode and host apply to the new-thread draft; elsewhere the key is left alone. T3's start in background is `⌘↵` in a draft; rein's `⌘↵` already sends and approves, so it adds `⌥`.
 
@@ -318,7 +350,12 @@ settle, snooze, auto-settle behavior, copy the thread link), **View** (the proje
 right panel, terminal and sidebar), **Threads** (search, recent threads, new thread in a project)
 and **Navigate** (pull requests, MCP servers and skills, usage, memory, hosts, pair a device,
 settings, reconnect). Every row shows its shortcut, and the footer names the hosts being searched.
-One Escape closes it, even with a query typed, and focus returns to where it was.
+One Escape closes it, even with a query typed, and focus returns to where it was. Typing searches every thread by title, branch, project, host and
+model, and, on a daemon that reports `thread_search`, message text and linked pull requests;
+`"exact phrase"` keeps words together, and accents on Latin letters are ignored. Message search
+reads the newest messages first; when older ones remain, **Search older messages** continues.
+Recent searches show while the box is empty (per device), and a message match opens the thread
+with find on the matching words (ADR-110).
 
 ---
 

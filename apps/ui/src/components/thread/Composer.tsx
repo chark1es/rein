@@ -16,6 +16,7 @@ import { AttachmentTray } from "@/features/attachments/AttachmentTray";
 import { threadTrayKey } from "@/features/attachments/persistence";
 import { FILE_ACCEPT } from "@/features/attachments/picker";
 import { useAttachmentDrafts, useAttachShortcut } from "@/features/attachments/use-attachments";
+import { isOpenThread, planSendAndNext } from "@/features/threads/flow";
 import { DictationButton } from "@/features/voice/DictationButton";
 import type { QueuedMessage, ThreadSummary } from "@/gen";
 import { useIsPhone } from "@/hooks/use-media-query";
@@ -263,7 +264,10 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
     onReferencesChange: setReferences,
     attachments,
     enterAlwaysSends: editing !== null,
-    onSubmit: (opposite) => void submit(opposite),
+    // While a turn runs the other chord is the opposite of queue or steer;
+    // with nothing running there is no opposite, so it sends and goes to the
+    // next thread (T3's "Send and go to next", ADR-110).
+    onSubmit: (opposite) => void (running ? submit(opposite) : submit(false, opposite)),
     onKeyDown: (event) => {
       // Alt/Option+Up with the caret at the very start edits the newest
       // queued message; the chord is rebindable in Settings → Shortcuts.
@@ -413,7 +417,12 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
     references: references.length,
   });
 
-  const submit = async (opposite = false) => {
+  /**
+   * Sends the box. `opposite` is the other of queue and steer while a turn
+   * runs; `next` then opens the next thread in the list, or a new draft after
+   * the last (T3's "Send and go to next", ADR-110).
+   */
+  const submit = async (opposite = false, next = false) => {
     if (!typable || sending || attachments.blockedReason || !sendable) return;
     if (editing) {
       await saveEdit();
@@ -441,6 +450,9 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
     const preservedDraft = editor.history.current.draft;
     /** Where in history this send started; a newer recall replaces the restore. */
     const submittedHistoryIndex = editor.history.current.index;
+    // Planned now, while this thread still sits where the person saw it.
+    // Phones never advance (ADR-110): the thread stays open after the send.
+    const advance = next ? planSendAndNext(submittedThread) : null;
     // The button and the send shortcut agree: a running turn on a harness with
     // mid-turn input now gets Steer when the client's default says so; the
     // opposite shortcut always means the other action.
@@ -528,6 +540,7 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
       setText("");
     }
     requestAnimationFrame(autosize);
+    if (advance && isOpenThread(submittedThread)) advance();
   };
 
   const beginEdit = (message: QueuedMessage) => {

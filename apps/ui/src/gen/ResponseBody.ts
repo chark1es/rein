@@ -127,6 +127,7 @@ import type { ThreadId } from "./ThreadId";
 import type { ThreadIssue } from "./ThreadIssue";
 import type { ThreadLifecycleSettings } from "./ThreadLifecycleSettings";
 import type { ThreadPullRequest } from "./ThreadPullRequest";
+import type { ThreadSearchHit } from "./ThreadSearchHit";
 import type { ThreadSummary } from "./ThreadSummary";
 import type { TrackedWorktree } from "./TrackedWorktree";
 import type { TurnId } from "./TurnId";
@@ -273,7 +274,14 @@ self_update?: SelfUpdate,
  * the request and answers with an error the client cannot match to
  * it, so a client checks this before asking.
  */
-connect_sign_in?: boolean, } | { "type": "host_update", 
+connect_sign_in?: boolean, 
+/**
+ * Whether the daemon answers `SearchThreads` (ADR-110).
+ *
+ * Omitted (`false`) by a daemon that predates it; a client then
+ * searches only the thread fields it already holds.
+ */
+thread_search?: boolean, } | { "type": "host_update", 
 /**
  * Why the request was refused; absent when it was accepted.
  */
@@ -285,7 +293,17 @@ hosts: Array<HostSummary>, } | { "type": "threads",
 /**
  * Matching threads.
  */
-threads: Array<ThreadSummary>, } | { "type": "thread", 
+threads: Array<ThreadSummary>, } | { "type": "thread_search", 
+/**
+ * One entry per thread: its pull request, or else its newest matching
+ * message.
+ */
+hits: Array<ThreadSearchHit>, 
+/**
+ * Older messages remain unsearched: ask again with this as
+ * `before_seq`. Absent when the whole journal was searched.
+ */
+next_before_seq?: number, } | { "type": "thread", 
 /**
  * Current projection.
  */

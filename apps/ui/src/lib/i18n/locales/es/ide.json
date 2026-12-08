@@ -222,6 +222,17 @@
     "agentChanges": "Cambios del agente",
     "inThisTurn_one": "{{count, number}} archivo en este turno",
     "inThisTurn_many": "{{count, number}} archivos en este turno",
-    "inThisTurn_other": "{{count, number}} archivos en este turno"
+    "inThisTurn_other": "{{count, number}} archivos en este turno",
+    "fileActions": "Acciones de {{name}}",
+    "copyPath": "Copiar ruta",
+    "copyRelativePath": "Copiar ruta relativa",
+    "download": "Descargar",
+    "pathCopied": "Ruta copiada",
+    "copyFailed": "El portapapeles rechazó la copia.",
+    "downloadTooLarge": "{{name}} es demasiado grande para descargarlo aquí.",
+    "downloadFailed": "No se pudo descargar {{name}}.",
+    "markdownLoading": "Cargando el archivo",
+    "markdownTooLarge": "Este archivo es demasiado grande para la vista previa.",
+    "markdownFailed": "No se pudo cargar el archivo."
   }
 }

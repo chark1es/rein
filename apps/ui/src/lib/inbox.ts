@@ -17,11 +17,11 @@
  * derived from those instead (`isLegacySummary`).
  */
 import type { HarnessKind, HostId, ThreadSection, ThreadSummary } from "@/gen";
-import { harnessLabel, harnessSlug } from "@/lib/entities";
 import { hostEnabled } from "@/lib/host-switch";
 import type { Route } from "@/lib/router";
 import type { AppState, DropOverlay, ThreadFilterState } from "@/lib/store/appStore";
 import { withPlacement } from "@/lib/threadDrop";
+import { parseSearchQuery, threadMatches } from "@/lib/threadSearch";
 
 /** The five sections, in the order the list shows them. */
 export const SECTION_ORDER: readonly ThreadSection[] = [
@@ -287,7 +287,7 @@ export function inboxForState(state: AppState, now: number, layout: InboxLayout)
     .map(withDrop(state.dropOverlay))
     .filter(
       (thread) =>
-        matchesQuery(thread, state.ui.query) &&
+        matchesQuery(thread, state.ui.query, state.hosts[thread.host]?.name) &&
         matchesFilter(thread, state.ui.filter, now, state.hosts[thread.host]?.name),
     );
   return partitionThreads(visible, {
@@ -385,20 +385,9 @@ export function inboxOrder(parts: InboxPartition): ThreadSummary[] {
   return SECTION_ORDER.flatMap((section) => parts[section]);
 }
 
-export function matchesQuery(thread: ThreadSummary, query: string): boolean {
-  const needle = query.trim().toLowerCase();
-  if (!needle) return true;
-  const haystack = [
-    thread.title,
-    thread.host,
-    thread.workspace_path,
-    thread.model,
-    harnessLabel(thread.harness),
-    harnessSlug(thread.harness),
-  ]
-    .join(" ")
-    .toLowerCase();
-  return haystack.includes(needle);
+/** The list filter's search: the palette's matcher (`lib/threadSearch`). */
+export function matchesQuery(thread: ThreadSummary, query: string, hostName?: string): boolean {
+  return threadMatches(thread, parseSearchQuery(query), hostName);
 }
 
 export function matchesFilter(

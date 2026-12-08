@@ -59,7 +59,13 @@ export type CommandId =
   | "composer.hostPicker"
   | "composer.dictate"
   | "thread.steerQueuedMessage"
-  | "thread.editQueuedMessage";
+  | "thread.editQueuedMessage"
+  | "thread.find"
+  | "nav.back"
+  | "nav.forward"
+  | "focus.next"
+  | "focus.previous"
+  | "panel.maximize";
 
 /**
  * A command's name is not kept here: it lives once, per language, in the
@@ -288,6 +294,38 @@ export const COMMANDS: readonly CommandSpec[] = [
     inInputs: true,
   },
   {
+    // Back and Forward through the pages visited (T3's Cmd+[ and Cmd+],
+    // which are Previous and Next turn here). In a browser the chords switch
+    // tabs on macOS, so the hosted app uses Alt with the brackets instead.
+    id: "nav.back",
+    group: "Navigate",
+    binding: "mod+alt+arrowleft",
+    webBinding: "mod+alt+[",
+    inInputs: false,
+  },
+  {
+    id: "nav.forward",
+    group: "Navigate",
+    binding: "mod+alt+arrowright",
+    webBinding: "mod+alt+]",
+    inInputs: false,
+  },
+  {
+    // Moves focus between the sidebar, the conversation, the composer and the
+    // right panel (T3's F6). Chords only: Cmd/Ctrl+Shift+F6 already leaves
+    // the terminal, so the reverse direction is F7, not Shift.
+    id: "focus.next",
+    group: "Navigate",
+    binding: "mod+f6",
+    inInputs: true,
+  },
+  {
+    id: "focus.previous",
+    group: "Navigate",
+    binding: "mod+f7",
+    inInputs: true,
+  },
+  {
     id: "thread.next",
     group: "Navigate",
     binding: "mod+alt+arrowdown",
@@ -304,6 +342,16 @@ export const COMMANDS: readonly CommandSpec[] = [
     group: "Thread",
     binding: "mod+l",
     webBinding: "mod+'",
+    inInputs: true,
+  },
+  {
+    // Find in the open thread, including folded tool output and rows scrolled
+    // out of view. The IDE's editor keeps its own Cmd+F. A browser keeps
+    // Cmd+F for its own find, so the hosted app adds Shift.
+    id: "thread.find",
+    group: "Thread",
+    binding: "mod+f",
+    webBinding: "mod+shift+f",
     inInputs: true,
   },
   {
@@ -503,6 +551,14 @@ export const COMMANDS: readonly CommandSpec[] = [
     inInputs: false,
   },
   { id: "panel.files", group: "Panels", binding: "mod+p", inInputs: false },
+  {
+    // Fills the window with the right panel, opening it first if it is
+    // closed; again puts it back beside the conversation.
+    id: "panel.maximize",
+    group: "Panels",
+    binding: "mod+alt+e",
+    inInputs: true,
+  },
 ];
 
 export const COMMAND_GROUPS: readonly CommandGroup[] = ["General", "Navigate", "Thread", "Panels"];
