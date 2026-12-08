@@ -10,6 +10,7 @@ import { SegmentedControl, SegmentedControlItem } from "@/components/ui/segmente
 import { LoadingState, Skeleton } from "@/components/ui/skeleton";
 import { Tip } from "@/components/ui/tooltip";
 import type { HarnessKind } from "@/gen";
+import { useComposerPicker } from "@/lib/composerPickers";
 import { effortLabel } from "@/lib/threadControls";
 import { cn } from "@/lib/utils";
 import type { EffortLevel } from "./effortChoice";
@@ -91,6 +92,7 @@ export function ModelSelector({
   disabled = false,
   side = "top",
   align = "end",
+  chordActive = false,
 }: {
   providers: readonly ModelProvider[];
   /** The chosen provider's key. */
@@ -118,6 +120,11 @@ export function ModelSelector({
   disabled?: boolean;
   side?: "top" | "bottom";
   align?: "start" | "end";
+  /**
+   * Opens on the model and effort picker chords while true: the composer
+   * that holds this picker is the one on screen (ADR-111).
+   */
+  chordActive?: boolean;
 }) {
   const { t } = useTranslation(["composer", "common"]);
   const favorites = useModelFavorites();
@@ -204,6 +211,22 @@ export function ModelSelector({
       onBrowse?.(homeTab);
     }
   };
+
+  const effortsRef = useRef<HTMLFieldSetElement>(null);
+  useComposerPicker(["model", "effort"], chordActive && !disabled, (picker) => {
+    setOpenState(true);
+    if (picker === "effort") {
+      // After the panel mounts: the chosen level, else the first one.
+      requestAnimationFrame(() => {
+        const levels = effortsRef.current;
+        const target =
+          levels?.querySelector<HTMLElement>("[aria-checked='true'], [aria-pressed='true']") ??
+          levels?.querySelector<HTMLElement>("button");
+        target?.focus();
+      });
+    }
+    return true;
+  });
 
   const pick = async (providerKey: string, model: string, group: string) => {
     const owner = providers.find((entry) => entry.key === providerKey);
@@ -493,6 +516,7 @@ export function ModelSelector({
             </div>
             {levels.length > 0 ? (
               <fieldset
+                ref={effortsRef}
                 aria-label={t("composer:controls.effort")}
                 className="m-0 flex min-h-0 min-w-0 flex-col gap-px overflow-y-auto border-0 p-1 phone:flex-row phone:flex-wrap"
               >

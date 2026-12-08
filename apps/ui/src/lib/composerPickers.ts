@@ -44,7 +44,6 @@ export function useComposerPicker(
   const latest = useRef(open);
   latest.current = open;
   const key = pickers.join(",");
-  // biome-ignore lint/correctness/useExhaustiveDependencies: `key` stands for `pickers`.
   useEffect(() => {
     if (!active) return;
     const wanted = new Set(key.split(","));

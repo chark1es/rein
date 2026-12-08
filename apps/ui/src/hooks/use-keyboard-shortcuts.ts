@@ -9,6 +9,7 @@ import {
 } from "@/features/threads/lifecycleSettings";
 import { getThreadSettings } from "@/features/threads/settings";
 import { getSettledTailCount } from "@/features/threads/settledTail";
+import { COMPOSER_PICKERS, requestComposerPicker } from "@/lib/composerPickers";
 import { inboxForState, isSettled, isSnoozed, routeThreadId, visibleInboxOrder } from "@/lib/inbox";
 import {
   type CommandId,
@@ -18,7 +19,6 @@ import {
   formatChord,
   matchCommand,
 } from "@/lib/keybindings";
-import { COMPOSER_PICKERS, requestComposerPicker } from "@/lib/composerPickers";
 import { canSnooze, firstSnoozePreset } from "@/lib/snooze";
 import {
   getState,

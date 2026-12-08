@@ -177,7 +177,7 @@ describe("ComposerMenu placement wiring", () => {
     // composer's bottom edge and has no top offset.
     expect(menu.style.bottom).toBe("80px");
     expect(menu.style.top).toBe("");
-    expect(screen.getByRole("listbox", { name: "Files" })).toBeTruthy();
+    expect(screen.getByRole("listbox", { name: "Mention" })).toBeTruthy();
   });
 
   it("flips below the caret when the measured height does not fit above", async () => {
@@ -278,6 +278,6 @@ describe("ComposerMenu phone sheet height", () => {
     const done = within(menu).getByRole("button", { name: "Done" }).getBoundingClientRect();
     expect(done.top).toBeGreaterThanOrEqual(0);
     expect(done.bottom).toBeLessThanOrEqual(540);
-    expect(screen.getByRole("listbox", { name: "Files" })).toBeTruthy();
+    expect(screen.getByRole("listbox", { name: "Mention" })).toBeTruthy();
   });
 });

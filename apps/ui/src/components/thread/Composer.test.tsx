@@ -1035,7 +1035,7 @@ describe("Composer @ file picker", () => {
     const input = textarea();
     typeInto(input, "ask @");
 
-    expect(await screen.findByRole("listbox", { name: "Files" })).toBeTruthy();
+    expect(await screen.findByRole("listbox", { name: "Mention" })).toBeTruthy();
     await waitFor(() => expect(option(/README\.md/)).not.toBeNull());
     expect(option(/with space/)).not.toBeNull();
     expect(input.value).toBe("ask @");
@@ -1063,7 +1063,7 @@ describe("Composer @ file picker", () => {
     renderComposer();
     const input = textarea();
     typeInto(input, "look (@");
-    expect(await screen.findByRole("listbox", { name: "Files" })).toBeTruthy();
+    expect(await screen.findByRole("listbox", { name: "Mention" })).toBeTruthy();
 
     typeInto(input, "look (@read");
     expect(await screen.findByRole("option", { name: /README\.md/ })).toBeTruthy();
@@ -1164,18 +1164,22 @@ describe("Composer @ file picker", () => {
     mock.state.connection.status = "offline";
     renderComposer();
     const attach = screen.getByRole("button", { name: "Attach files" });
-    const mention = screen.getByRole("button", { name: "Mention a file" });
+    const mention = screen.getByRole("button", {
+      name: "Mention a file, thread, project or model",
+    });
     expect(attach.hasAttribute("disabled")).toBe(true);
     expect(mention.hasAttribute("disabled")).toBe(true);
     expect(attach.getAttribute("title")).toBeTruthy();
-    expect(mention.getAttribute("title")).toBe("Mention a file");
+    expect(mention.getAttribute("title")).toBe("Mention a file, thread, project or model");
   });
 
   it("opens from the @ button", async () => {
     renderComposer();
-    fireEvent.click(screen.getByRole("button", { name: "Mention a file" }));
+    fireEvent.click(
+      screen.getByRole("button", { name: "Mention a file, thread, project or model" }),
+    );
 
-    expect(await screen.findByRole("listbox", { name: "Files" })).toBeTruthy();
+    expect(await screen.findByRole("listbox", { name: "Mention" })).toBeTruthy();
     expect(textarea().value).toBe("@");
   });
 
@@ -1184,10 +1188,12 @@ describe("Composer @ file picker", () => {
     const input = textarea();
     typeInto(input, "ask");
 
-    fireEvent.click(screen.getByRole("button", { name: "Mention a file" }));
+    fireEvent.click(
+      screen.getByRole("button", { name: "Mention a file, thread, project or model" }),
+    );
     runAnimationFrames();
     expect(input.value).toBe("ask @");
-    expect(await screen.findByRole("listbox", { name: "Files" })).toBeTruthy();
+    expect(await screen.findByRole("listbox", { name: "Mention" })).toBeTruthy();
 
     // The next keystroke filters instead of closing the menu.
     typeInto(input, "ask @read");
@@ -1200,7 +1206,9 @@ describe("Composer @ file picker", () => {
     // The caret sits inside "Review this part", just before "this".
     typeInto(input, "Review this part", 7);
 
-    fireEvent.click(screen.getByRole("button", { name: "Mention a file" }));
+    fireEvent.click(
+      screen.getByRole("button", { name: "Mention a file, thread, project or model" }),
+    );
     runAnimationFrames();
     expect(input.value).toBe("Review @ this part");
     expect(input.selectionStart).toBe(8);
@@ -1293,7 +1301,7 @@ describe("Composer @ file picker", () => {
     // the key was not swallowed on the way.
     expect(shiftEnter.defaultPrevented).toBe(false);
     expect(input.value).toBe("@read");
-    expect(screen.queryByRole("listbox", { name: "Files" })).not.toBeNull();
+    expect(screen.queryByRole("listbox", { name: "Mention" })).not.toBeNull();
 
     fireEvent.keyDown(input, { key: "Enter" });
     runAnimationFrames();
@@ -1318,7 +1326,7 @@ describe("Composer @ file picker", () => {
     input.scrollTop = 40;
     typeInto(input, "@");
 
-    const menu = (await screen.findByRole("listbox", { name: "Files" })).parentElement;
+    const menu = (await screen.findByRole("listbox", { name: "Mention" })).parentElement;
     expect(menu?.className).toContain("q-comp-menu");
     await waitFor(() => expect((menu as HTMLElement).style.bottom).toBe("126px"));
   });
@@ -1342,7 +1350,7 @@ describe("Composer @ file picker", () => {
     // The caret is after "do" in "@docs"; the token runs to "next".
     typeInto(input, "a @docs next", 4);
 
-    const menu = (await screen.findByRole("listbox", { name: "Files" })).parentElement;
+    const menu = (await screen.findByRole("listbox", { name: "Mention" })).parentElement;
     // "ocs next" is 80 px down; 30 px is scrolled away; 400 - 50 + 6 = 356.
     await waitFor(() => expect((menu as HTMLElement).style.bottom).toBe("356px"));
   });
@@ -1410,7 +1418,7 @@ describe("Composer @ file picker", () => {
     renderComposer();
     typeInto(textarea(), "@read");
 
-    const menu = (await screen.findByRole("listbox", { name: "Files" })).parentElement;
+    const menu = (await screen.findByRole("listbox", { name: "Mention" })).parentElement;
     await waitFor(() => expect((menu as HTMLElement).style.top).toBe("158px"));
     // 120 (caret) + 34 (line) + 4, not 120 + 21 + 4.
     expect((menu as HTMLElement).style.top).not.toBe("145px");
@@ -1689,7 +1697,7 @@ describe("Composer / command menu", () => {
     const input = textarea();
     typeInto(input, "@read");
 
-    const sheet = await screen.findByRole("dialog", { name: "Files" });
+    const sheet = await screen.findByRole("dialog", { name: "Mention" });
     await waitFor(() => expect(sheet.style.bottom).toBe("204px"));
     // Bottom edge 796 - 204 = 592, 8 px above the visible viewport's bottom
     // (600), not at the composer's top (700). The sheet keeps 584 px on screen.
@@ -1710,7 +1718,7 @@ describe("Composer / command menu", () => {
     fireEvent.click(await within(sheet).findByRole("option", { name: /README\.md/ }));
     runAnimationFrames();
     expect(input.value).toBe("@README.md ");
-    expect(screen.queryByRole("dialog", { name: "Files" })).toBeNull();
+    expect(screen.queryByRole("dialog", { name: "Mention" })).toBeNull();
   });
 
   it("keeps the phone sheet closed after Done, like Escape", async () => {
@@ -1719,16 +1727,16 @@ describe("Composer / command menu", () => {
     const input = textarea();
     typeInto(input, "@read");
 
-    const sheet = await screen.findByRole("dialog", { name: "Files" });
+    const sheet = await screen.findByRole("dialog", { name: "Mention" });
     fireEvent.click(within(sheet).getByRole("button", { name: "Done" }));
-    expect(screen.queryByRole("dialog", { name: "Files" })).toBeNull();
+    expect(screen.queryByRole("dialog", { name: "Mention" })).toBeNull();
 
     // The same @token stays dismissed on the next keystroke, as with Esc.
     typeInto(input, "@rea");
     await act(async () => {
       await Promise.resolve();
     });
-    expect(screen.queryByRole("dialog", { name: "Files" })).toBeNull();
+    expect(screen.queryByRole("dialog", { name: "Mention" })).toBeNull();
   });
 });
 

@@ -162,7 +162,11 @@ function MenuRow({
 }
 
 function menuLabel(t: TFunction<["composer", "common"]>, kind: ComposerMenuKind): string {
-  return kind === "file" ? t("menu.mentions") : kind === "pr" ? t("menu.pulls") : t("menu.commands");
+  return kind === "file"
+    ? t("menu.mentions")
+    : kind === "pr"
+      ? t("menu.pulls")
+      : t("menu.commands");
 }
 
 export function ComposerMenu({
@@ -243,7 +247,11 @@ export function ComposerMenu({
     const previous = index > 0 ? rows[index - 1]?.group : undefined;
     if (!row.group || row.group === previous) return [option];
     return [
-      <div key={`group:${row.group}:${index}`} role="presentation" className="q-comp-menu-group">
+      <div
+        key={`group:${row.group}:${row.kind}:${row.id}`}
+        role="presentation"
+        className="q-comp-menu-group"
+      >
         {row.group}
       </div>,
       option,

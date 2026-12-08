@@ -21,7 +21,11 @@ import {
 } from "react";
 import { useTranslation } from "react-i18next";
 
-import { type CommandTarget, useHarnessCommands, useWorkspacePulls } from "@/features/composer/menuSources";
+import {
+  type CommandTarget,
+  useHarnessCommands,
+  useWorkspacePulls,
+} from "@/features/composer/menuSources";
 import { useWorkspaceFiles, type WorkspaceTarget } from "@/features/composer/workspaceFiles";
 import { useModels } from "@/features/models/modelStore";
 import { useProjects } from "@/features/projects/store";
@@ -342,16 +346,19 @@ export function useComposerEditor(options: ComposerEditorOptions) {
     });
   };
 
-  const focusCaret = (caret: number) => {
-    const element = inputRef.current;
-    if (!element) return;
-    requestAnimationFrame(() => {
-      if (!inputRef.current) return;
-      element.focus();
-      element.setSelectionRange(caret, caret);
-      latest.current.autosize?.();
-    });
-  };
+  const focusCaret = useCallback(
+    (caret: number) => {
+      const element = inputRef.current;
+      if (!element) return;
+      requestAnimationFrame(() => {
+        if (!inputRef.current) return;
+        element.focus();
+        element.setSelectionRange(caret, caret);
+        latest.current.autosize?.();
+      });
+    },
+    [inputRef],
+  );
 
   const closeMenu = useCallback((dismiss: boolean) => {
     setMenu((current) => {
@@ -437,8 +444,7 @@ export function useComposerEditor(options: ComposerEditorOptions) {
       change(value);
       focusCaret(start + lead.length + insert.length);
     },
-    // biome-ignore lint/correctness/useExhaustiveDependencies: focusCaret reads refs only.
-    [change, inputRef],
+    [change, inputRef, focusCaret],
   );
 
   const recall = (direction: "backward" | "forward"): boolean => {
@@ -501,7 +507,9 @@ export function useComposerEditor(options: ComposerEditorOptions) {
         if (rows.length === 0) return;
         const delta = event.key === "ArrowDown" ? 1 : -1;
         setMenu((open) =>
-          open ? { ...open, activeIndex: stepSelection(open.activeIndex, rows.length, delta) } : open,
+          open
+            ? { ...open, activeIndex: stepSelection(open.activeIndex, rows.length, delta) }
+            : open,
         );
         return;
       }
@@ -592,7 +600,8 @@ export function useComposerEditor(options: ComposerEditorOptions) {
   const textareaProps = {
     "aria-autocomplete": "list" as const,
     "aria-controls": menu ? listId : undefined,
-    "aria-activedescendant": menu && rows.length > 0 ? `${listId}-option-${activeIndex}` : undefined,
+    "aria-activedescendant":
+      menu && rows.length > 0 ? `${listId}-option-${activeIndex}` : undefined,
     onChange: (event: React.ChangeEvent<HTMLTextAreaElement>) => {
       const next = event.target.value;
       change(next);

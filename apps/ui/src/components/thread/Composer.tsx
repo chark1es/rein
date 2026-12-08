@@ -54,8 +54,8 @@ import {
 } from "@/lib/store/appStore";
 import { cn } from "@/lib/utils";
 import { composerMessage } from "./composerMessage";
-import { useComposerEditor } from "./useComposerEditor";
 import { ThreadControls } from "./ThreadControls";
+import { useComposerEditor } from "./useComposerEditor";
 
 export function Composer({ summary }: { summary: ThreadSummary }) {
   const { t } = useTranslation(["composer", "common"]);

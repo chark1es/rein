@@ -59,12 +59,7 @@ export function removeReference(
 
 /** Lines the agent reads for each reference, in the person's language. */
 export type ReferenceWords = {
-  thread: (values: {
-    title: string;
-    id: string;
-    harness: string;
-    workspace: string;
-  }) => string;
+  thread: (values: { title: string; id: string; harness: string; workspace: string }) => string;
   threadLatest: (values: { text: string }) => string;
   pr: (values: { number: number; title: string; url: string }) => string;
 };
