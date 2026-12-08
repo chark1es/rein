@@ -130,14 +130,20 @@ fn pr_label(link: &PrLinkRecord) -> String {
     format!("{}/{}#{}", link.repo.owner, link.repo.repo, link.number)
 }
 
-/// Whether a linked PR matches: by `#123`, `123`, `owner/repo#123` or the
-/// repository name. Every word must match the label; a phrase too.
+/// Whether a linked PR matches: `#123` or `123` by its exact number,
+/// `owner/repo#123` (or `repo#123`) as written, and any other word by the
+/// repository's `owner/repo`. Every word and phrase must match.
 fn pr_matches(link: &PrLinkRecord, query: &SearchQuery) -> bool {
-    let label = pr_label(link).to_lowercase();
+    let repo = format!("{}/{}", link.repo.owner, link.repo.repo).to_lowercase();
     let number = link.number.to_string();
-    let term = |term: &str| {
-        let bare = term.trim_start_matches('#');
-        label.contains(term) || (!bare.is_empty() && bare == number)
+    let term = |term: &str| match term.rsplit_once('#') {
+        // `#123`: the number alone, never a prefix of a longer one.
+        Some(("", digits)) => digits == number,
+        Some((name, digits)) => {
+            digits == number && (repo == name || repo.ends_with(&format!("/{name}")))
+        }
+        None if term.chars().all(|c| c.is_ascii_digit()) => term == number,
+        None => repo.contains(term),
     };
     query.words.iter().all(|word| term(word)) && query.phrases.iter().all(|phrase| term(phrase))
 }
@@ -460,7 +466,7 @@ mod tests {
                 .await
                 .unwrap();
             let all = visible(&["th_pr"]);
-            for query in ["#412", "412", "acme/widgets#412", "widgets"] {
+            for query in ["#412", "412", "acme/widgets#412", "widgets#412", "widgets"] {
                 let page = search(&journal, &all, query, None, None).await.unwrap();
                 assert_eq!(page.hits.len(), 1, "{query}");
                 assert_eq!(page.hits[0].kind, ThreadSearchHitKind::PullRequest);
