@@ -24,7 +24,7 @@ beforeEach(() => {
 
 describe("Turn into project", () => {
   it("applies to a chat of its own, never to its side chat or subagent", () => {
-    const chat = { chat: true, side_chat_of: null, parent_thread_id: null };
+    const chat = { chat: true, parent_thread_id: null };
     expect(canTurnIntoProject(chat)).toBe(true);
     expect(canTurnIntoProject({ ...chat, chat: false })).toBe(false);
     expect(canTurnIntoProject({ ...chat, side_chat_of: "parent" })).toBe(false);
