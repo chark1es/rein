@@ -27,6 +27,7 @@ const mock = vi.hoisted(() => {
   const restoreAttachments = vi.fn((attachments: typeof restoredAttachments) => {
     restoredAttachments.push(...attachments);
   });
+  const clearTray = vi.fn(() => undefined);
   /** Each tray `discard` records the tray it was bound to and the item ids. */
   const discarded: { threadId: string; keys: readonly string[] }[] = [];
   /**
@@ -74,6 +75,7 @@ const mock = vi.hoisted(() => {
   return {
     state,
     restoredAttachments,
+    clearTray,
     sendMessage:
       vi.fn<
         (
@@ -90,9 +92,14 @@ const mock = vi.hoisted(() => {
     setPanelTab: vi.fn(),
     openNewThread: vi.fn(),
     consumeComposerRestore: vi.fn(),
+    pushToast: vi.fn(),
     restoreAttachments,
     discarded,
     prepare,
+    /** What the daemon answers a request other than a file listing. */
+    request: vi.fn(async (_request: { type: string }): Promise<unknown> => {
+      throw new Error("Tests inject a workspace file lister.");
+    }),
     attachments: (threadId: string) => ({
       attachments: restoredAttachments,
       tasks: restoredAttachments.map((attachment, index) => ({
@@ -119,7 +126,7 @@ const mock = vi.hoisted(() => {
       onInputChange: () => undefined,
       remove: () => undefined,
       retry: () => undefined,
-      clear: () => undefined,
+      clear: clearTray,
       prepareSubmit: async () => {
         prepare.calls.push(threadId);
         const items = [...restoredAttachments];
@@ -148,9 +155,8 @@ vi.mock("@/lib/store/appStore", () => ({
   setPanelTab: mock.setPanelTab,
   openNewThread: mock.openNewThread,
   consumeComposerRestore: mock.consumeComposerRestore,
-  getClient: () => {
-    throw new Error("Tests inject a workspace file lister.");
-  },
+  pushToast: mock.pushToast,
+  getClient: () => ({ request: mock.request }),
 }));
 
 vi.mock("@/features/attachments/use-attachments", () => ({
@@ -181,6 +187,26 @@ vi.mock("@/hooks/use-media-query", () => ({
   useIsPhone: () => mock.state.ui.phone,
 }));
 
+// Dictation stands in as a button that adds spoken words after the box's text,
+// the way a finished transcript lands through the button's onChange.
+vi.mock("@/features/voice/DictationButton", () => ({
+  DictationButton: ({
+    target,
+    onChange,
+  }: {
+    target: { current: HTMLTextAreaElement | null };
+    onChange: (value: string) => void;
+  }) => (
+    <button
+      type="button"
+      aria-label="Test dictation"
+      onClick={() => onChange(`${target.current?.value ?? ""} spoken words`)}
+    />
+  ),
+}));
+
+import { quoteBlock } from "@/features/composer/cite";
+import { resetMenuSourceCaches } from "@/features/composer/menuSources";
 import {
   clearWorkspaceFilesCache,
   type WorkspaceFileLister,
@@ -188,8 +214,15 @@ import {
 } from "@/features/composer/workspaceFiles";
 import type { FileEntry, FsListing } from "@/gen";
 import { setFollowUpBehavior, setMultilineEnter } from "@/lib/chatSettings";
+import {
+  readReferences,
+  referencesKey,
+  resetReferenceMemory,
+  writeReferences,
+} from "@/lib/composerReferences";
 import { draftStorageKey, flushDrafts, readThreadDraft, writeThreadDraft } from "@/lib/drafts";
 import { setLocalePreference } from "@/lib/i18n";
+import { readStashes, resetStashMemory, stashKey } from "@/lib/promptStash";
 import { Composer } from "./Composer";
 
 const HOST = "host_ui";
@@ -420,6 +453,14 @@ beforeEach(() => {
   mock.toggleView.mockReset();
   mock.setPanelTab.mockReset();
   mock.openNewThread.mockReset();
+  mock.request.mockReset();
+  mock.request.mockImplementation(async () => {
+    throw new Error("Tests inject a workspace file lister.");
+  });
+  mock.state.threads = {};
+  resetMenuSourceCaches();
+  resetReferenceMemory();
+  resetStashMemory();
   flow.advance.mockReset();
   flow.planSendAndNext.mockReset();
   flow.planSendAndNext.mockImplementation(() => flow.advance);
@@ -606,6 +647,20 @@ describe("Composer drafts and history", () => {
       ),
     );
     await waitFor(() => expect(input.value).toBe(""));
+  });
+
+  it("offers Send and takes Enter alike for a chips-only reply while offline", async () => {
+    mock.state.connection.status = "offline";
+    mock.sendMessage.mockResolvedValue("queued");
+    writeReferences(referencesKey("thread", HOST, THREAD), [
+      { kind: "thread", threadId: "thr_other", host: HOST, title: "Billing retries" },
+    ]);
+    renderComposer();
+    // The button and Enter follow one rule: a chip is text, so it can wait.
+    expect(screen.getByRole("button", { name: "Send reply" }).hasAttribute("disabled")).toBe(false);
+    fireEvent.keyDown(textarea(), { key: "Enter" });
+    await waitFor(() => expect(mock.sendMessage).toHaveBeenCalledTimes(1));
+    expect(mock.sendMessage.mock.calls[0]?.[1]).toContain("Billing retries");
   });
 
   it("clears the stored draft once the outbox holds the reply, so a reload has one copy", async () => {
@@ -1107,7 +1162,7 @@ describe("Composer @ file picker", () => {
     const input = textarea();
     typeInto(input, "ask @");
 
-    expect(await screen.findByRole("listbox", { name: "Files" })).toBeTruthy();
+    expect(await screen.findByRole("listbox", { name: "Mention" })).toBeTruthy();
     await waitFor(() => expect(option(/README\.md/)).not.toBeNull());
     expect(option(/with space/)).not.toBeNull();
     expect(input.value).toBe("ask @");
@@ -1135,7 +1190,7 @@ describe("Composer @ file picker", () => {
     renderComposer();
     const input = textarea();
     typeInto(input, "look (@");
-    expect(await screen.findByRole("listbox", { name: "Files" })).toBeTruthy();
+    expect(await screen.findByRole("listbox", { name: "Mention" })).toBeTruthy();
 
     typeInto(input, "look (@read");
     expect(await screen.findByRole("option", { name: /README\.md/ })).toBeTruthy();
@@ -1236,18 +1291,22 @@ describe("Composer @ file picker", () => {
     mock.state.connection.status = "offline";
     renderComposer();
     const attach = screen.getByRole("button", { name: "Attach files" });
-    const mention = screen.getByRole("button", { name: "Mention a file" });
+    const mention = screen.getByRole("button", {
+      name: "Mention a file, thread, project or model",
+    });
     expect(attach.hasAttribute("disabled")).toBe(true);
     expect(mention.hasAttribute("disabled")).toBe(true);
     expect(attach.getAttribute("title")).toBeTruthy();
-    expect(mention.getAttribute("title")).toBe("Mention a file");
+    expect(mention.getAttribute("title")).toBe("Mention a file, thread, project or model");
   });
 
   it("opens from the @ button", async () => {
     renderComposer();
-    fireEvent.click(screen.getByRole("button", { name: "Mention a file" }));
+    fireEvent.click(
+      screen.getByRole("button", { name: "Mention a file, thread, project or model" }),
+    );
 
-    expect(await screen.findByRole("listbox", { name: "Files" })).toBeTruthy();
+    expect(await screen.findByRole("listbox", { name: "Mention" })).toBeTruthy();
     expect(textarea().value).toBe("@");
   });
 
@@ -1256,10 +1315,12 @@ describe("Composer @ file picker", () => {
     const input = textarea();
     typeInto(input, "ask");
 
-    fireEvent.click(screen.getByRole("button", { name: "Mention a file" }));
+    fireEvent.click(
+      screen.getByRole("button", { name: "Mention a file, thread, project or model" }),
+    );
     runAnimationFrames();
     expect(input.value).toBe("ask @");
-    expect(await screen.findByRole("listbox", { name: "Files" })).toBeTruthy();
+    expect(await screen.findByRole("listbox", { name: "Mention" })).toBeTruthy();
 
     // The next keystroke filters instead of closing the menu.
     typeInto(input, "ask @read");
@@ -1272,7 +1333,9 @@ describe("Composer @ file picker", () => {
     // The caret sits inside "Review this part", just before "this".
     typeInto(input, "Review this part", 7);
 
-    fireEvent.click(screen.getByRole("button", { name: "Mention a file" }));
+    fireEvent.click(
+      screen.getByRole("button", { name: "Mention a file, thread, project or model" }),
+    );
     runAnimationFrames();
     expect(input.value).toBe("Review @ this part");
     expect(input.selectionStart).toBe(8);
@@ -1365,7 +1428,7 @@ describe("Composer @ file picker", () => {
     // the key was not swallowed on the way.
     expect(shiftEnter.defaultPrevented).toBe(false);
     expect(input.value).toBe("@read");
-    expect(screen.queryByRole("listbox", { name: "Files" })).not.toBeNull();
+    expect(screen.queryByRole("listbox", { name: "Mention" })).not.toBeNull();
 
     fireEvent.keyDown(input, { key: "Enter" });
     runAnimationFrames();
@@ -1390,7 +1453,7 @@ describe("Composer @ file picker", () => {
     input.scrollTop = 40;
     typeInto(input, "@");
 
-    const menu = (await screen.findByRole("listbox", { name: "Files" })).parentElement;
+    const menu = (await screen.findByRole("listbox", { name: "Mention" })).parentElement;
     expect(menu?.className).toContain("q-comp-menu");
     await waitFor(() => expect((menu as HTMLElement).style.bottom).toBe("126px"));
   });
@@ -1414,7 +1477,7 @@ describe("Composer @ file picker", () => {
     // The caret is after "do" in "@docs"; the token runs to "next".
     typeInto(input, "a @docs next", 4);
 
-    const menu = (await screen.findByRole("listbox", { name: "Files" })).parentElement;
+    const menu = (await screen.findByRole("listbox", { name: "Mention" })).parentElement;
     // "ocs next" is 80 px down; 30 px is scrolled away; 400 - 50 + 6 = 356.
     await waitFor(() => expect((menu as HTMLElement).style.bottom).toBe("356px"));
   });
@@ -1482,7 +1545,7 @@ describe("Composer @ file picker", () => {
     renderComposer();
     typeInto(textarea(), "@read");
 
-    const menu = (await screen.findByRole("listbox", { name: "Files" })).parentElement;
+    const menu = (await screen.findByRole("listbox", { name: "Mention" })).parentElement;
     await waitFor(() => expect((menu as HTMLElement).style.top).toBe("158px"));
     // 120 (caret) + 34 (line) + 4, not 120 + 21 + 4.
     expect((menu as HTMLElement).style.top).not.toBe("145px");
@@ -1508,6 +1571,24 @@ describe("Composer @ file picker", () => {
 
     typeInto(input, "@zzz");
     expect(await screen.findByText("No files match “zzz”.")).toBeTruthy();
+  });
+
+  it("uses the folder-less sentences in a chat thread, not the host's name", async () => {
+    stubWorkspaceFiles([]);
+    renderComposer({ workspace_path: "" });
+    const input = textarea();
+    typeInto(input, "@");
+    expect(
+      await screen.findByText("This chat has no project folder, so there are no files to mention."),
+    ).toBeTruthy();
+    expect(screen.queryByText(`No files in ${HOST}.`)).toBeNull();
+
+    typeInto(input, "#");
+    expect(
+      await screen.findByText(
+        "This chat has no project folder, so there are no pull requests to mention.",
+      ),
+    ).toBeTruthy();
   });
 });
 
@@ -1761,7 +1842,7 @@ describe("Composer / command menu", () => {
     const input = textarea();
     typeInto(input, "@read");
 
-    const sheet = await screen.findByRole("dialog", { name: "Files" });
+    const sheet = await screen.findByRole("dialog", { name: "Mention" });
     await waitFor(() => expect(sheet.style.bottom).toBe("204px"));
     // Bottom edge 796 - 204 = 592, 8 px above the visible viewport's bottom
     // (600), not at the composer's top (700). The sheet keeps 584 px on screen.
@@ -1782,7 +1863,7 @@ describe("Composer / command menu", () => {
     fireEvent.click(await within(sheet).findByRole("option", { name: /README\.md/ }));
     runAnimationFrames();
     expect(input.value).toBe("@README.md ");
-    expect(screen.queryByRole("dialog", { name: "Files" })).toBeNull();
+    expect(screen.queryByRole("dialog", { name: "Mention" })).toBeNull();
   });
 
   it("keeps the phone sheet closed after Done, like Escape", async () => {
@@ -1791,16 +1872,16 @@ describe("Composer / command menu", () => {
     const input = textarea();
     typeInto(input, "@read");
 
-    const sheet = await screen.findByRole("dialog", { name: "Files" });
+    const sheet = await screen.findByRole("dialog", { name: "Mention" });
     fireEvent.click(within(sheet).getByRole("button", { name: "Done" }));
-    expect(screen.queryByRole("dialog", { name: "Files" })).toBeNull();
+    expect(screen.queryByRole("dialog", { name: "Mention" })).toBeNull();
 
     // The same @token stays dismissed on the next keystroke, as with Esc.
     typeInto(input, "@rea");
     await act(async () => {
       await Promise.resolve();
     });
-    expect(screen.queryByRole("dialog", { name: "Files" })).toBeNull();
+    expect(screen.queryByRole("dialog", { name: "Mention" })).toBeNull();
   });
 });
 
@@ -2177,6 +2258,29 @@ describe("follow-up behaviour and queued messages", () => {
     expect(mock.editQueuedMessage).not.toHaveBeenCalled();
   });
 
+  it("keeps the draft's chips when a chip is added while a queued message is open", () => {
+    mock.state.threads = {
+      thr_a: { ...summary, thread_id: "thr_a", title: "Alpha" },
+      thr_b: { ...summary, thread_id: "thr_b", title: "Beta" },
+    };
+    render(showQueued({}, [queuedMessage("qm_one", "queued words")]));
+    const input = textarea();
+    const pasteLink = (id: string) =>
+      fireEvent.paste(input, {
+        clipboardData: { files: [], getData: () => `http://localhost:5173/t/${id}` },
+      });
+    pasteLink("thr_a");
+    input.setSelectionRange(0, 0);
+    fireEvent.keyDown(input, { key: "ArrowUp", altKey: true });
+    expect(input.value).toBe("queued words");
+
+    pasteLink("thr_b");
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    const chips = screen.getByRole("list", { name: /Referenced threads/ });
+    expect(within(chips).getAllByText("Alpha").length).toBeGreaterThan(0);
+    expect(within(chips).getAllByText("Beta").length).toBeGreaterThan(0);
+  });
+
   it("saves an edit in place", async () => {
     render(showQueued({}, [queuedMessage("qm_one", "queued words")]));
     const input = textarea();
@@ -2188,6 +2292,22 @@ describe("follow-up behaviour and queued messages", () => {
 
     await waitFor(() =>
       expect(mock.editQueuedMessage).toHaveBeenCalledWith(THREAD, "qm_one", "edited words", []),
+    );
+  });
+
+  it("saves an edit that empties the queued message, by button and by Enter", async () => {
+    render(showQueued({}, [queuedMessage("qm_one", "queued words")]));
+    const input = textarea();
+    input.setSelectionRange(0, 0);
+    fireEvent.keyDown(input, { key: "ArrowUp", altKey: true });
+
+    fireEvent.change(input, { target: { value: "" } });
+    const save = screen.getByRole("button", { name: "Save" }) as HTMLButtonElement;
+    expect(save.disabled).toBe(false);
+    fireEvent.keyDown(input, { key: "Enter" });
+
+    await waitFor(() =>
+      expect(mock.editQueuedMessage).toHaveBeenCalledWith(THREAD, "qm_one", "", []),
     );
   });
 
@@ -2316,6 +2436,39 @@ describe("follow-up behaviour and queued messages", () => {
     expect(readThreadDraft(HOST, THREAD)).toBe("changed while it started");
   });
 
+  it("closes a recall when the message starts and its changed text becomes the draft", async () => {
+    writeThreadDraft(HOST, THREAD, "");
+    flushDrafts();
+    mock.state.logs[THREAD] = log(["earlier prompt"]);
+    mock.sendMessage.mockResolvedValue("sent");
+    const view = render(showQueued({}, [queuedMessage("qm_one", "queued words")]));
+    const input = textarea();
+    input.setSelectionRange(0, 0);
+    fireEvent.keyDown(input, { key: "ArrowUp", altKey: true });
+    expect(input.value).toBe("queued words");
+    input.setSelectionRange(0, 0);
+    fireEvent.keyDown(input, { key: "ArrowUp" });
+    runAnimationFrames();
+    expect(input.value).toBe("earlier prompt");
+
+    // The message's turn starts while the recalled prompt is on screen.
+    view.rerender(showQueued({}, []));
+    expect(input.value).toBe("earlier prompt");
+
+    fireEvent.keyDown(input, { key: "Enter" });
+    await waitFor(() =>
+      expect(mock.sendMessage).toHaveBeenCalledWith(
+        THREAD,
+        "earlier prompt",
+        [],
+        expect.anything(),
+      ),
+    );
+    await waitFor(() => expect(input.value).toBe(""));
+    flushDrafts();
+    expect(readThreadDraft(HOST, THREAD)).toBe("");
+  });
+
   it("restores the draft when the message is removed mid-edit", () => {
     const view = render(showQueued({}, [queuedMessage("qm_one", "queued words")]));
     const input = textarea();
@@ -2437,6 +2590,448 @@ describe("follow-up behaviour and queued messages", () => {
     view.rerender(showQueued({}, []));
 
     expect(input.value).toBe("");
+    expect(readThreadDraft(HOST, THREAD)).toBe("");
+  });
+});
+
+describe("Composer harness commands, references and stash (ADR-119)", () => {
+  it("lists the harness's own commands and skills under / and inserts the chosen one", async () => {
+    mock.request.mockImplementation(async (request) => {
+      expect(request).toMatchObject({
+        type: "list_harness_commands",
+        harness: "claude_code",
+        thread_id: THREAD,
+      });
+      return {
+        type: "harness_commands",
+        commands: [
+          {
+            name: "compact",
+            kind: "command",
+            invocation: "/compact",
+            description: "Free up context",
+            argument_hint: "<instructions>",
+          },
+          {
+            name: "release-notes",
+            kind: "skill",
+            invocation: "/release-notes",
+            description: "Write release notes",
+            argument_hint: null,
+          },
+        ],
+      };
+    });
+    renderComposer();
+    const input = textarea();
+    typeInto(input, "/");
+    await waitFor(() => expect(option(/\/compact/)).not.toBeNull());
+    expect(option(/\/release-notes/)).not.toBeNull();
+    // rein's own actions stay, under their own heading.
+    expect(option(/Open the terminal/)).not.toBeNull();
+    expect(screen.getByText("Claude Code commands")).toBeTruthy();
+    expect(screen.getByText("Skills")).toBeTruthy();
+
+    // The closest match leads, whichever group it is in.
+    typeInto(input, "/comp");
+    await waitFor(() =>
+      expect(screen.getAllByRole("option")[0]?.textContent).toContain("/compact"),
+    );
+    fireEvent.keyDown(input, { key: "Enter" });
+    runAnimationFrames();
+    expect(input.value).toBe("/compact ");
+    expect(mock.sendMessage).not.toHaveBeenCalled();
+  });
+
+  it("shows no harness commands when the daemon reports none", async () => {
+    mock.request.mockResolvedValue({ type: "harness_commands", commands: [] });
+    renderComposer();
+    typeInto(textarea(), "/");
+    await waitFor(() => expect(option(/Open the terminal/)).not.toBeNull());
+    expect(screen.queryByText("Skills")).toBeNull();
+    expect(screen.queryAllByRole("option").every((row) => !row.textContent?.startsWith("/"))).toBe(
+      true,
+    );
+  });
+
+  it("turns a pasted thread link into a chip that the send carries as text", async () => {
+    mock.state.threads = {
+      thr_other: {
+        ...summary,
+        thread_id: "thr_other",
+        title: "Billing retries",
+        workspace_path: "/code/billing",
+        harness: "codex",
+      },
+    };
+    mock.sendMessage.mockResolvedValue("sent");
+    renderComposer();
+    const input = textarea();
+    fireEvent.paste(input, {
+      clipboardData: {
+        files: [],
+        getData: () => "http://localhost:5173/t/thr_other",
+      },
+    });
+    const chips = await screen.findByRole("list", { name: /Referenced threads/ });
+    expect(within(chips).getAllByText("Billing retries").length).toBeGreaterThan(0);
+    // Its card says what the agent will be told about it.
+    expect(within(chips).getByRole("tooltip", { hidden: true }).textContent).toContain(
+      "billing · Codex",
+    );
+    expect(input.value).toBe("");
+
+    typeInto(input, "Pick up where this left off");
+    fireEvent.keyDown(input, { key: "Enter" });
+    await waitFor(() => expect(mock.sendMessage).toHaveBeenCalledTimes(1));
+    const sent = mock.sendMessage.mock.calls[0]?.[1] ?? "";
+    expect(sent).toBe(
+      "Pick up where this left off\n\n" +
+        "Referenced thread “Billing retries” (rein thread thr_other, Codex in /code/billing).",
+    );
+    // The chip went with it.
+    await waitFor(() =>
+      expect(screen.queryByRole("list", { name: /Referenced threads/ })).toBeNull(),
+    );
+  });
+
+  it("sends the chips there when the file check ends, not the ones the press rendered", async () => {
+    mock.sendMessage.mockResolvedValue("sent");
+    const key = referencesKey("thread", HOST, THREAD);
+    const chip = (threadId: string, title: string) => ({
+      kind: "thread" as const,
+      threadId,
+      host: HOST,
+      title,
+    });
+    writeReferences(key, [chip("thr_gone", "Removed meanwhile")]);
+    let release: () => void = () => undefined;
+    mock.prepare.hold = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    renderComposer();
+    const input = textarea();
+    typeInto(input, "Look at these");
+    fireEvent.keyDown(input, { key: "Enter" });
+    await waitFor(() => expect(mock.prepare.calls).toHaveLength(1));
+
+    // During the check one chip is removed and another is added.
+    act(() => writeReferences(key, [chip("thr_new", "Added meanwhile")]));
+    await act(async () => release());
+
+    await waitFor(() => expect(mock.sendMessage).toHaveBeenCalledTimes(1));
+    const sent = mock.sendMessage.mock.calls[0]?.[1] ?? "";
+    expect(sent).toContain("Added meanwhile");
+    expect(sent).not.toContain("Removed meanwhile");
+    // What went is what leaves: nothing is left looking unsent or sent wrongly.
+    await waitFor(() => expect(readReferences(key)).toEqual([]));
+  });
+
+  it("leaves the start-in-background chord alone in a thread", async () => {
+    mock.sendMessage.mockResolvedValue("sent");
+    renderComposer();
+    const input = textarea();
+    typeInto(input, "not yet");
+    fireEvent.keyDown(input, { key: "Enter", code: "Enter", ctrlKey: true, altKey: true });
+    await act(async () => undefined);
+    expect(mock.sendMessage).not.toHaveBeenCalled();
+    expect(input.value).toBe("not yet");
+  });
+
+  it("drops an unconfirmed send's chips once its recovered row appears", async () => {
+    mock.state.threads = {
+      thr_other: { ...summary, thread_id: "thr_other", title: "Billing retries" },
+    };
+    mock.sendMessage.mockResolvedValue("unclear");
+    const view = renderComposer();
+    const input = textarea();
+    fireEvent.paste(input, {
+      clipboardData: { files: [], getData: () => "http://localhost:5173/t/thr_other" },
+    });
+    await screen.findByRole("list", { name: /Referenced threads/ });
+    typeInto(input, "maybe delivered");
+    fireEvent.keyDown(input, { key: "Enter" });
+    await waitFor(() => expect(mock.sendMessage).toHaveBeenCalledTimes(1));
+    const sent = mock.sendMessage.mock.calls[0]?.[1] ?? "";
+    // Until the row appears the box (text and chip) is the only copy.
+    expect(screen.getByRole("list", { name: /Referenced threads/ })).toBeTruthy();
+
+    mock.state.queues = {
+      [THREAD]: {
+        queued: [
+          {
+            message_id: "qm_recovered",
+            text: sent,
+            attachments: [],
+            queued_at: "2026-01-01T00:00:00.000Z",
+            steerable: false,
+            delivery_unknown: true,
+          },
+        ],
+        total: 1,
+        revision: 1,
+      },
+    };
+    view.rerender(
+      <WorkspaceFilesContext.Provider value={fileLister}>
+        <Composer summary={summary} />
+      </WorkspaceFilesContext.Provider>,
+    );
+    await waitFor(() => expect(input.value).toBe(""));
+    expect(screen.queryByRole("list", { name: /Referenced threads/ })).toBeNull();
+  });
+
+  it("removes a chip with its button", async () => {
+    mock.state.threads = { thr_other: { ...summary, thread_id: "thr_other", title: "Other" } };
+    renderComposer();
+    fireEvent.paste(textarea(), {
+      clipboardData: { files: [], getData: () => "https://relay.example/app/t/thr_other" },
+    });
+    fireEvent.click(await screen.findByRole("button", { name: "Remove Other" }));
+    expect(screen.queryByRole("list", { name: /Referenced threads/ })).toBeNull();
+  });
+
+  it("stashes the draft with Cmd/Ctrl+S and brings it back into an empty composer", async () => {
+    renderComposer();
+    const input = textarea();
+    typeInto(input, "half a thought");
+    fireEvent.keyDown(input, { key: "s", code: "KeyS", ctrlKey: true });
+    expect(input.value).toBe("");
+    expect(readThreadDraft(HOST, THREAD)).toBe("");
+    const restore = screen.getByRole("button", { name: "Bring back the stashed prompt" });
+    expect(restore).toBeTruthy();
+
+    fireEvent.keyDown(input, { key: "s", code: "KeyS", ctrlKey: true });
+    expect(input.value).toBe("half a thought");
+    expect(screen.queryByRole("button", { name: "Bring back the stashed prompt" })).toBeNull();
+  });
+
+  it("keeps a stash this page can't save to storage, and brings it back", async () => {
+    const realSetItem = Storage.prototype.setItem;
+    const setItem = vi.spyOn(Storage.prototype, "setItem").mockImplementation(function (
+      this: Storage,
+      key: string,
+      value: string,
+    ) {
+      if (key.startsWith("rein.prompt-stash.")) {
+        throw new DOMException("The quota has been exceeded.", "QuotaExceededError");
+      }
+      realSetItem.call(this, key, value);
+    });
+    try {
+      renderComposer();
+      const input = textarea();
+      typeInto(input, "half a thought");
+      fireEvent.keyDown(input, { key: "s", code: "KeyS", ctrlKey: true });
+      expect(input.value).toBe("");
+      expect(screen.getByRole("button", { name: "Bring back the stashed prompt" })).toBeTruthy();
+      fireEvent.keyDown(input, { key: "s", code: "KeyS", ctrlKey: true });
+      expect(input.value).toBe("half a thought");
+    } finally {
+      setItem.mockRestore();
+    }
+  });
+
+  it("stashes a recalled prompt and keeps the draft recall preserved", async () => {
+    mock.state.logs[THREAD] = log(["an earlier prompt"]);
+    renderComposer();
+    const input = textarea();
+    typeInto(input, "my draft");
+    input.setSelectionRange(0, 0);
+    fireEvent.keyDown(input, { key: "ArrowUp" });
+    expect(input.value).toBe("an earlier prompt");
+    fireEvent.keyDown(input, { key: "s", code: "KeyS", ctrlKey: true });
+    expect(input.value).toBe("my draft");
+    flushDrafts();
+    expect(readThreadDraft(HOST, THREAD)).toBe("my draft");
+    typeInto(input, "");
+    fireEvent.keyDown(input, { key: "s", code: "KeyS", ctrlKey: true });
+    expect(input.value).toBe("an earlier prompt");
+  });
+
+  it("stashes a recalled prompt alone and leaves the draft's files and chips", async () => {
+    mock.state.logs[THREAD] = log(["an earlier prompt"]);
+    mock.state.threads = { thr_other: { ...summary, thread_id: "thr_other", title: "Other" } };
+    mock.restoredAttachments.push({
+      id: "blob_draft",
+      name: "draft.png",
+      mime: "image/png",
+      size: 4,
+      local_path: "/tmp/draft.png",
+    });
+    renderComposer();
+    const input = textarea();
+    typeInto(input, "my draft");
+    fireEvent.paste(input, {
+      clipboardData: { files: [], getData: () => "https://relay.example/app/t/thr_other" },
+    });
+    expect(screen.getByRole("list", { name: /Referenced threads/ })).toBeTruthy();
+    input.setSelectionRange(0, 0);
+    fireEvent.keyDown(input, { key: "ArrowUp" });
+    expect(input.value).toBe("an earlier prompt");
+    mock.clearTray.mockClear();
+
+    fireEvent.keyDown(input, { key: "s", code: "KeyS", ctrlKey: true });
+
+    expect(input.value).toBe("my draft");
+    expect(mock.clearTray).not.toHaveBeenCalled();
+    expect(screen.getByRole("list", { name: /Referenced threads/ })).toBeTruthy();
+    const [stashed] = readStashes(stashKey("thread", HOST, THREAD));
+    expect(stashed).toMatchObject({ text: "an earlier prompt", attachments: [], references: [] });
+  });
+
+  it("keeps a waiting stash when another prompt is stashed, and brings back the newest", async () => {
+    renderComposer();
+    const input = textarea();
+    const stash = () => fireEvent.keyDown(input, { key: "s", code: "KeyS", ctrlKey: true });
+    typeInto(input, "first thought");
+    stash();
+    typeInto(input, "second thought");
+    stash();
+    expect(input.value).toBe("");
+    expect(screen.getByRole("button", { name: "Bring back the stashed prompt" }).textContent).toBe(
+      "Stashed · 2",
+    );
+
+    // The button does what the chord does in an empty box.
+    fireEvent.click(screen.getByRole("button", { name: "Bring back the stashed prompt" }));
+    expect(input.value).toBe("second thought");
+    typeInto(input, "");
+    stash();
+    expect(input.value).toBe("first thought");
+    expect(screen.queryByRole("button", { name: "Bring back the stashed prompt" })).toBeNull();
+  });
+});
+
+/**
+ * ArrowUp recall shows an earlier prompt without touching the stored draft, so
+ * a send in recall mode keeps that draft. Any other change to the box makes
+ * the box the draft again: if recall stayed open, the send would leave the
+ * sent words in storage and offer them again (ADR-119).
+ */
+describe("recall closes on every change that is not a recall step", () => {
+  beforeEach(() => {
+    mock.state.ui.composerRestore = null;
+  });
+
+  /** Types a draft, then recalls the thread's earlier prompt over it. */
+  const recallOverDraft = () => {
+    mock.state.logs[THREAD] = log(["earlier prompt"]);
+    mock.sendMessage.mockResolvedValue("sent");
+    const view = renderComposer();
+    const input = textarea();
+    fireEvent.change(input, { target: { value: "half typed" } });
+    input.setSelectionRange(0, 0);
+    fireEvent.keyDown(input, { key: "ArrowUp" });
+    runAnimationFrames();
+    expect(input.value).toBe("earlier prompt");
+    return { view, input };
+  };
+
+  /** Hands the box a prompt the way a rewind or a quote does. */
+  const handBack = (view: ReturnType<typeof renderComposer>, prompt: string, token: number) => {
+    mock.state.ui.composerRestore = { threadId: THREAD, token, prompt, attachments: [] };
+    view.rerender(
+      <WorkspaceFilesContext.Provider value={fileLister}>
+        <Composer summary={summary} />
+      </WorkspaceFilesContext.Provider>,
+    );
+    runAnimationFrames();
+    mock.state.ui.composerRestore = null;
+  };
+
+  /** Sends what is on screen and checks nothing is left to send again. */
+  const sendAndExpectNothingLeft = async (input: HTMLTextAreaElement, sent: string) => {
+    expect(input.value).toBe(sent);
+    fireEvent.click(screen.getByRole("button", { name: "Send reply" }));
+    await waitFor(() =>
+      expect(mock.sendMessage).toHaveBeenCalledWith(
+        THREAD,
+        sent,
+        [],
+        expect.objectContaining({ steer: false }),
+      ),
+    );
+    await waitFor(() => expect(input.value).toBe(""));
+    flushDrafts();
+    expect(readThreadDraft(HOST, THREAD)).toBe("");
+    // Opening the thread again offers nothing: the sent words are gone.
+    cleanup();
+    renderComposer();
+    expect(textarea().value).toBe("");
+  };
+
+  it("sends a rewound prompt adopted during a recall and clears the draft", async () => {
+    const { view, input } = recallOverDraft();
+    handBack(view, "the edited prompt", 41);
+    await sendAndExpectNothingLeft(input, "half typed\n\nthe edited prompt");
+  });
+
+  it("sends a quote added during a recall and clears the draft", async () => {
+    const { view, input } = recallOverDraft();
+    const quote = quoteBlock("a line from the reply");
+    handBack(view, quote, 42);
+    await sendAndExpectNothingLeft(input, `half typed\n\n${quote}`);
+  });
+
+  it("sends dictated words added during a recall and clears the draft", async () => {
+    const { input } = recallOverDraft();
+    fireEvent.click(screen.getAllByRole("button", { name: "Test dictation" })[0] as HTMLElement);
+    await sendAndExpectNothingLeft(input, "earlier prompt spoken words");
+  });
+
+  it("closes a recall when a queued message is opened and cancelled", async () => {
+    mock.state.logs[THREAD] = log(["earlier prompt"]);
+    mock.sendMessage.mockResolvedValue("queued");
+    mock.state.queues = {
+      [THREAD]: {
+        queued: [
+          {
+            message_id: "qm_one",
+            text: "queued words",
+            attachments: [],
+            queued_at: "2026-01-01T00:00:00.000Z",
+            steerable: false,
+            delivery_unknown: false,
+          },
+        ],
+        total: 1,
+        revision: 1,
+      },
+    };
+    const running: Partial<ThreadSummary> = {
+      agent_state: "thinking",
+      active_turn_id: "turn_running",
+      steer: false,
+      queued_count: 1,
+      queue_revision: 1,
+    };
+    renderComposer(running);
+    const input = textarea();
+    fireEvent.change(input, { target: { value: "half typed" } });
+    input.setSelectionRange(0, 0);
+    fireEvent.keyDown(input, { key: "ArrowUp" });
+    runAnimationFrames();
+    expect(input.value).toBe("earlier prompt");
+
+    input.setSelectionRange(0, 0);
+    fireEvent.keyDown(input, { key: "ArrowUp", altKey: true });
+    expect(input.value).toBe("queued words");
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    runAnimationFrames();
+    expect(input.value).toBe("half typed");
+
+    fireEvent.keyDown(input, { key: "Enter" });
+    await waitFor(() =>
+      expect(mock.sendMessage).toHaveBeenCalledWith(
+        THREAD,
+        "half typed",
+        [],
+        expect.objectContaining({ steer: false }),
+      ),
+    );
+    await waitFor(() => expect(input.value).toBe(""));
+    flushDrafts();
     expect(readThreadDraft(HOST, THREAD)).toBe("");
   });
 });

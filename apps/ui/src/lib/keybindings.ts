@@ -50,6 +50,13 @@ export type CommandId =
   | "panel.subagents"
   | "panel.files"
   | "composer.attach"
+  | "composer.stash"
+  | "composer.startInBackground"
+  | "composer.modelPicker"
+  | "composer.effortPicker"
+  | "composer.branch"
+  | "composer.workspaceMode"
+  | "composer.hostPicker"
   | "composer.dictate"
   | "thread.steerQueuedMessage"
   | "thread.editQueuedMessage"
@@ -415,6 +422,56 @@ export const COMMANDS: readonly CommandSpec[] = [
     group: "Thread",
     binding: "mod+u",
     webBinding: "mod+shift+'",
+    inInputs: true,
+  },
+  {
+    // T3 Code's prompt stash. The composer handles it, so it applies only
+    // there; the hosted app keeps the browser's Save Page from running.
+    id: "composer.stash",
+    group: "Thread",
+    binding: "mod+s",
+    inInputs: true,
+  },
+  {
+    // T3's "start in background" on the new-thread draft: Cmd/Ctrl+Enter is
+    // already send (and approve), so Alt joins it.
+    id: "composer.startInBackground",
+    group: "Thread",
+    binding: "mod+alt+enter",
+    inInputs: true,
+  },
+  {
+    // T3 uses Cmd+Shift+M, which is Tools here.
+    id: "composer.modelPicker",
+    group: "Thread",
+    binding: "mod+alt+m",
+    inInputs: true,
+  },
+  {
+    id: "composer.effortPicker",
+    group: "Thread",
+    binding: "mod+shift+e",
+    inInputs: true,
+  },
+  {
+    // Find Previous in a browser, so the hosted app adds Alt.
+    id: "composer.branch",
+    group: "Thread",
+    binding: "mod+shift+g",
+    webBinding: "mod+shift+alt+g",
+    inInputs: true,
+  },
+  {
+    id: "composer.workspaceMode",
+    group: "Thread",
+    binding: "mod+shift+x",
+    inInputs: true,
+  },
+  {
+    // T3 uses Cmd+Shift+H, which is the inbox here; ⌘⌥H hides other apps.
+    id: "composer.hostPicker",
+    group: "Thread",
+    binding: "mod+shift+alt+h",
     inInputs: true,
   },
   {

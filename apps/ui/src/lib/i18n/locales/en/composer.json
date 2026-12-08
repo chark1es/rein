@@ -25,7 +25,7 @@
     "count_one": "{{count, number}} attached",
     "count_other": "{{count, number}} attached"
   },
-  "mention": "Mention a file",
+  "mention": "Mention a file, thread, project or model",
   "menu": {
     "files": "Files",
     "commands": "Commands",
@@ -34,6 +34,7 @@
     "noFilesMatch": "No files match “{{query}}”.",
     "noCommandsMatch": "No commands match “{{query}}”.",
     "noFiles": "No files in {{workspace}}.",
+    "noFilesNoFolder": "This chat has no project folder, so there are no files to mention.",
     "noCommands": "No commands are available for this thread.",
     "capped_one": "Showing the first {{count, number}} file.",
     "capped_other": "Showing the first {{count, number}} files.",
@@ -46,6 +47,21 @@
     "errors": {
       "unexpected": "The daemon answered a file listing with something else.",
       "unreadable": "The workspace could not be read."
+    },
+    "mentions": "Mention",
+    "pulls": "Pull requests",
+    "noPullsMatch": "No open pull requests match “{{query}}”.",
+    "noPulls": "No open pull requests for {{workspace}}.",
+    "noPullsNoFolder": "This chat has no project folder, so there are no pull requests to mention.",
+    "groups": {
+      "files": "Files",
+      "threads": "Threads",
+      "projects": "Projects",
+      "models": "Models",
+      "actions": "rein",
+      "commands": "Commands",
+      "harnessCommands": "{{harness}} commands",
+      "skills": "Skills"
     }
   },
   "commands": {
@@ -235,6 +251,26 @@
     "noFavoritesHere": "No favorites here yet.",
     "loadingModels": "Reading {{provider}} models",
     "useProvider": "Use {{provider}}"
+  },
+  "references": {
+    "label": "Referenced threads and pull requests",
+    "remove": "Remove {{name}}",
+    "threadGone": "This thread is no longer on this device.",
+    "threadMeta": "{{project}} · {{harness}}",
+    "chat": "Chat",
+    "sent": {
+      "thread": "Referenced thread “{{title}}” (rein thread {{id}}, {{harness}} in {{workspace}}).",
+      "threadBare": "Referenced thread “{{title}}” (rein thread {{id}}).",
+      "threadLatest": "Its latest reply: {{text}}",
+      "pr": "Referenced pull request #{{number}} “{{title}}”: {{url}}"
+    }
+  },
+  "stash": {
+    "stashed": "Stashed",
+    "restoreTitle": "Bring back the stashed prompt",
+    "stashedCount": "Stashed · {{count, number}}",
+    "full": "{{count, number}} prompts are already stashed here. Bring one back before stashing another.",
+    "failed": "This prompt couldn't be stashed, so it stays in the box."
   },
   "dictation": {
     "start": "Dictate",

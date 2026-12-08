@@ -41,6 +41,8 @@ export function CompactPicker({
   side = "top",
   disabled = false,
   triggerClassName = "q-model",
+  open: openProp,
+  onOpenChange,
 }: {
   groups: readonly CompactPickerGroup[];
   /** The chosen option's value; "" when none. */
@@ -56,8 +58,16 @@ export function CompactPicker({
   side?: "top" | "bottom";
   disabled?: boolean;
   triggerClassName?: string;
+  /** Controlled open state, for a picker chord that opens the menu. */
+  open?: boolean;
+  onOpenChange?: (open: boolean) => void;
 }) {
-  const [open, setOpen] = useState(false);
+  const [ownOpen, setOwnOpen] = useState(false);
+  const open = openProp ?? ownOpen;
+  const setOpen = (next: boolean) => {
+    if (openProp === undefined) setOwnOpen(next);
+    onOpenChange?.(next);
+  };
   const shown = groups.flatMap((group) => group.options).find((option) => option.value === value);
   const text = shown?.label ?? placeholder;
   const offered = groups.filter((group) => group.options.length > 0);

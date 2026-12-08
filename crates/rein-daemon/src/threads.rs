@@ -887,6 +887,11 @@ struct Inner {
     /// a thread on a model another thread already ran has a window before
     /// its own first report. Seeded from the persisted readings at restore.
     learned_windows: std::sync::Mutex<HashMap<(HarnessKind, String), u64>>,
+    /// The slash commands each thread's live session advertised (an ACP
+    /// `available_commands_update`), newest last, for the composer's `/`
+    /// menu (ADR-119). In memory only: a session advertises them again when
+    /// it starts.
+    advertised_commands: std::sync::Mutex<AdvertisedCommands>,
     /// Told when a thread settles (guest links, pull-request watches).
     settle_hooks: std::sync::RwLock<Vec<Arc<dyn SettleHook>>>,
     /// The machine's auto-settle settings (ADR-056).
@@ -2183,6 +2188,21 @@ enum StartFailure {
     /// A native copy outlived its deadline. Its result is fenced, and the fork
     /// continues on the handoff.
     Expired,
+}
+
+/// Commands advertised by live sessions, by thread.
+#[derive(Default)]
+struct AdvertisedCommands {
+    /// Bumped on every list, so the newest list for a harness can be found.
+    serial: u64,
+    by_thread: HashMap<ThreadId, AdvertisedEntry>,
+}
+
+struct AdvertisedEntry {
+    harness: HarnessKind,
+    agent_id: Option<String>,
+    commands: Vec<rein_protocol::HarnessCommand>,
+    serial: u64,
 }
 
 /// Whether a native fork's first output shows that its copy is done.
@@ -4878,6 +4898,7 @@ impl ThreadManager {
             managed_root: std::sync::OnceLock::new(),
             reported_efforts: Arc::new(std::sync::OnceLock::new()),
             learned_windows: std::sync::Mutex::new(HashMap::new()),
+            advertised_commands: std::sync::Mutex::new(AdvertisedCommands::default()),
             settle_hooks: std::sync::RwLock::new(Vec::new()),
             lifecycle_settings: std::sync::RwLock::new(Arc::new(
                 crate::thread_lifecycle::ThreadLifecycleSettingsStore::in_memory(
@@ -5046,6 +5067,39 @@ impl ThreadManager {
             None => dirs::home_dir()?.join(crate::projects::MANAGED_DIR),
         };
         Some(crate::chats::chats_root(&managed))
+    }
+
+    /// The commands `thread_id`'s live session last advertised, when it
+    /// advertised any (ADR-119).
+    pub fn advertised_commands(
+        &self,
+        thread_id: &ThreadId,
+    ) -> Option<Vec<rein_protocol::HarnessCommand>> {
+        self.inner
+            .advertised_commands
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .by_thread
+            .get(thread_id)
+            .map(|entry| entry.commands.clone())
+    }
+
+    /// The newest list any session of `harness` (and, for `acp`, of
+    /// `agent_id`) advertised, for a composer whose thread has none yet.
+    pub fn latest_advertised_commands(
+        &self,
+        harness: HarnessKind,
+        agent_id: Option<&str>,
+    ) -> Option<Vec<rein_protocol::HarnessCommand>> {
+        self.inner
+            .advertised_commands
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .by_thread
+            .values()
+            .filter(|entry| entry.harness == harness && entry.agent_id.as_deref() == agent_id)
+            .max_by_key(|entry| entry.serial)
+            .map(|entry| entry.commands.clone())
     }
 
     /// Installs the detected model lists whose effort levels a thread may
@@ -13388,6 +13442,29 @@ impl Inner {
         open
     }
 
+    /// Keeps the commands a thread's session just advertised.
+    fn remember_advertised_commands(
+        &self,
+        meta: &ThreadMeta,
+        commands: Vec<rein_protocol::HarnessCommand>,
+    ) {
+        let mut advertised = self
+            .advertised_commands
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        advertised.serial += 1;
+        let serial = advertised.serial;
+        advertised.by_thread.insert(
+            meta.thread_id.clone(),
+            AdvertisedEntry {
+                harness: meta.harness,
+                agent_id: meta.agent_id.clone(),
+                commands,
+                serial,
+            },
+        );
+    }
+
     /// Remembers the window `harness` reported for `model`.
     fn learn_context_window(&self, harness: HarnessKind, model: &str, window: u64) {
         self.learned_windows
@@ -17202,6 +17279,12 @@ impl Inner {
             // A result of a turn the provider started by itself settles only
             // that turn (ADR-078). When it ran inside a turn of rein's, whose
             // prompt waits behind it in the provider, that turn goes on.
+            // Advertised commands describe the session, not a turn: kept for
+            // the composer's menu and never journalled.
+            if let HarnessEvent::CommandsAdvertised { commands } = event {
+                self.remember_advertised_commands(&record.meta, commands);
+                continue;
+            }
             let event = match event {
                 HarnessEvent::ProviderTurnCompleted { status, usage } => {
                     match record.active.as_mut() {
@@ -17517,6 +17600,8 @@ impl Inner {
             }
 
             match event {
+                // Taken out above, before any turn bookkeeping.
+                HarnessEvent::CommandsAdvertised { .. } => {}
                 HarnessEvent::ControlsChanged => {
                     // The agent changed what this session offers on its own
                     // (an ACP `config_option_update`). Read the controls again
@@ -37207,6 +37292,55 @@ mod tests {
                 .and_then(|started| started.reasoning_effort.clone()),
             None
         );
+    }
+
+    #[tokio::test]
+    async fn advertised_commands_are_kept_for_the_thread_and_its_harness() {
+        let workspace = tempfile::tempdir().expect("tempdir");
+        let (harness, injector) = FakeHarness::new()
+            .with_kind(HarnessKind::Codex)
+            .with_event_injector();
+        let host = HostId::new("host_test");
+        let manager = open_test_manager(harness, host.clone()).await;
+        let mut request = new_thread(host, workspace.path(), "first");
+        request.harness = HarnessKind::Codex;
+        let created = manager.create_thread(request).await.expect("create");
+        wait_for_idle(&manager, &created.thread_id).await;
+        assert_eq!(manager.advertised_commands(&created.thread_id), None);
+
+        let plan = rein_protocol::HarnessCommand {
+            name: "plan".into(),
+            kind: rein_protocol::HarnessCommandKind::Command,
+            invocation: "/plan".into(),
+            description: Some("Make a plan".into()),
+            argument_hint: None,
+        };
+        injector.emit(HarnessEvent::CommandsAdvertised {
+            commands: vec![plan.clone()],
+        });
+        assert!(
+            wait_until(|| manager.advertised_commands(&created.thread_id).is_some()).await,
+            "the session's list is kept"
+        );
+        assert_eq!(
+            manager.advertised_commands(&created.thread_id),
+            Some(vec![plan.clone()])
+        );
+        // A draft on the same harness starts from the newest list.
+        assert_eq!(
+            manager.latest_advertised_commands(HarnessKind::Codex, None),
+            Some(vec![plan])
+        );
+        assert_eq!(
+            manager.latest_advertised_commands(HarnessKind::ClaudeCode, None),
+            None
+        );
+        // Nothing about it reaches the thread's history.
+        let log = manager
+            .get_thread(&created.thread_id, 0)
+            .await
+            .expect("thread");
+        assert!(!format!("{:?}", log.events).contains("/plan"));
     }
 
     #[tokio::test]
