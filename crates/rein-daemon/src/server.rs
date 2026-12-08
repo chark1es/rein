@@ -120,6 +120,8 @@ pub struct AppState {
     pub meter: Arc<rein_meter::MeterHub>,
     /// Harness CLI versions and updates (ADR-043).
     pub harness_versions: Arc<crate::harness_versions::HarnessVersionService>,
+    /// Installing and signing in harnesses (ADR-116).
+    pub harness_setup: Arc<crate::harness_setup::HarnessSetupService>,
     /// Cached harness model lists and their detection.
     pub harness_models: Arc<crate::harness_models::HarnessModelService>,
     /// Harness commands and skills for the composer's `/` menu (ADR-119).
@@ -1113,6 +1115,9 @@ struct Connection {
     replay_gate: Arc<tokio::sync::RwLock<()>>,
     /// Threads whose transcript detail this connection receives (ADR-114).
     thread_watch: Arc<thread_watch::ThreadWatch>,
+    /// This connection as harness setup tells clients apart: a sign-in's
+    /// prompt goes only to the connection that started it (ADR-116).
+    setup_client: Arc<crate::harness_setup::SetupClient>,
 }
 
 impl Connection {
@@ -1552,6 +1557,9 @@ where
     ));
 
     let viewer_id = state.terminals.next_viewer_id();
+    // Holds `admin` while this device does, so a sign-in it starts can tell
+    // when it lost it.
+    let setup_client = handlers::harness_setup::setup_client(&state.devices, &origin);
     let mut connection = Connection {
         state,
         hello_done: false,
@@ -1568,6 +1576,7 @@ where
         notify: Arc::clone(&notify),
         replay_gate: Arc::new(tokio::sync::RwLock::new(())),
         thread_watch: Arc::default(),
+        setup_client,
     };
     let watch = Arc::clone(&connection.thread_watch);
     let journal_forward = tokio::spawn(forward::forward_loop(
@@ -1621,6 +1630,12 @@ where
         .terminals
         .detach_viewer(connection.viewer_id);
     connection.stop_watches();
+    // A sign-in this connection started hands its prompt to the other
+    // admin connections, so another open page can finish it.
+    connection
+        .state
+        .harness_setup
+        .client_left(&connection.setup_client);
     drop(connection);
     drop(tx);
     let _ = writer.await;
@@ -4220,6 +4235,7 @@ mod tests {
             notify: Arc::new(Notify::new()),
             replay_gate: Arc::default(),
             thread_watch: Arc::default(),
+            setup_client: crate::harness_setup::SetupClient::new(),
         };
         (connection, rx)
     }

@@ -206,7 +206,11 @@
     "loadFailed": "The file could not be loaded.",
     "cancelled": "The download was cancelled.",
     "stalled": "The daemon stopped sending the file.",
-    "notSavedOffline": "Not saved offline"
+    "notSavedOffline": "Not saved offline",
+    "viewerHint": "Pinch or double-tap to zoom. Swipe sideways for the other images, or down to close.",
+    "position": "{{index, number}} of {{count, number}}",
+    "previous": "Previous image",
+    "next": "Next image"
   },
   "fork": {
     "open": "Open {{title}}",
@@ -480,7 +484,9 @@
   "message": {
     "copy": "Copy message",
     "copied": "Copied",
-    "quote": "Quote in composer"
+    "quote": "Quote in composer",
+    "share": "Share reply",
+    "shareFailed": "Couldn’t open the share sheet. Copy the reply instead."
   },
   "find": {
     "label": "Find in thread",

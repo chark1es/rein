@@ -1367,8 +1367,9 @@ fn write_mcp_config(
 
 /// Detects a `claude` installation on this host.
 ///
-/// Search order: every `PATH` entry, then the common per-user install
-/// locations (`~/.local/bin`, `~/.claude/local`, `~/.npm-global/bin`,
+/// Search order: every `PATH` entry, then where Claude's own installer puts
+/// it (`~/.local/bin`, `%USERPROFILE%\.local\bin` on Windows), then the common
+/// per-user install locations (`~/.local/bin`, `~/.claude/local`, `~/.npm-global/bin`,
 /// `~/.bun/bin`, and on Windows `%APPDATA%\npm`). The first candidate that
 /// answers `claude --version` wins; a binary that cannot report a version is
 /// treated as broken rather than usable.
@@ -1388,13 +1389,16 @@ pub fn detect_claude_install() -> crate::Detection {
 }
 
 fn candidate_dirs() -> Vec<PathBuf> {
-    crate::versions::install_search_dirs(&[
-        ".local/bin",
-        ".claude/local",
-        ".npm-global/bin",
-        ".bun/bin",
-        "bin",
-    ])
+    crate::versions::install_search_dirs(
+        HarnessKind::ClaudeCode,
+        &[
+            ".local/bin",
+            ".claude/local",
+            ".npm-global/bin",
+            ".bun/bin",
+            "bin",
+        ],
+    )
 }
 
 fn candidate_names() -> Vec<&'static str> {

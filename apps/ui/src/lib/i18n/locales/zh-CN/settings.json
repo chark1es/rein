@@ -48,7 +48,10 @@
     "title": "通用",
     "lead": "rein 如何启动，以及在哪里保存本地状态。",
     "daemon": "守护进程",
-    "dataDirectory": "数据目录"
+    "dataDirectory": "数据目录",
+    "welcome": "欢迎页面",
+    "welcomeHint": "再次设置智能体、手机和项目",
+    "welcomeOpen": "打开"
   },
   "startup": {
     "title": "启动",
@@ -170,7 +173,10 @@
       "senderUnknown": "无法检查此 Connect 服务器能否发送提醒。"
     },
     "agentAlertsFailed": "无法更改智能体提醒",
-    "phoneAppOnly": "手机提醒仅在 rein 手机应用中可用。"
+    "phoneAppOnly": "手机提醒仅在 rein 手机应用中可用。",
+    "liveActivity": "在锁定屏幕上显示智能体",
+    "liveActivityHint": "实时活动会统计需要你处理和正在运行的智能体，并显示第一个的名称。rein 打开时或最近几分钟内打开过时会更新；内容过旧时 iOS 会将其变灰。",
+    "liveActivityBlocked": "已在 iOS 设置 → rein 中关闭 rein 的实时活动。"
   },
   "chat": {
     "title": "聊天",
@@ -1535,5 +1541,18 @@
     "languageHint": "两个字母的代码，例如 en 或 ja。留空则自动检测语言。",
     "offline": "连接到主机以查看和更改其语音输入设置。",
     "loadFailed": "无法读取主机的语音输入设置。"
+  },
+  "glance": {
+    "title": "智能体",
+    "needsYou_other": "{{count, number}} 个需要你处理",
+    "working_other": "{{count, number}} 个正在运行",
+    "empty": "没有正在运行的智能体",
+    "stale": "打开 rein 以刷新",
+    "untitled": "未命名对话",
+    "state": {
+      "approval": "需要批准",
+      "attention": "需要你处理",
+      "working": "运行中"
+    }
   }
 }

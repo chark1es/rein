@@ -1942,6 +1942,31 @@ thread_id?: ThreadId, } | { "type": "update_harness",
 /**
  * Harness to update.
  */
+harness: HarnessKind, } | { "type": "get_harness_setup" } | { "type": "install_harness", 
+/**
+ * Harness to install.
+ */
+harness: HarnessKind, } | { "type": "sign_in_harness", 
+/**
+ * Harness to sign in.
+ */
+harness: HarnessKind, 
+/**
+ * The person's browser runs on this computer, so the CLI's own
+ * localhost callback can finish the sign-in with no code to copy.
+ */
+same_machine: boolean, } | { "type": "submit_harness_sign_in_code", 
+/**
+ * Harness being signed in.
+ */
+harness: HarnessKind, 
+/**
+ * The code, as pasted.
+ */
+code: string, } | { "type": "cancel_harness_setup", 
+/**
+ * Harness whose step to stop.
+ */
 harness: HarnessKind, } | { "type": "prepare_host_update", 
 /**
  * Chosen by the client; every progress frame carries it.

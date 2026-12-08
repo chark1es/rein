@@ -1,35 +1,19 @@
 import { DownloadIcon, FileTextIcon, ImageOffIcon } from "lucide-react";
 import { useState } from "react";
 import { useTranslation } from "react-i18next";
-import { Button } from "@/components/ui/button";
-import {
-  Dialog,
-  DialogBody,
-  DialogContent,
-  DialogDescription,
-  DialogFooter,
-  DialogHeader,
-  DialogTitle,
-} from "@/components/ui/dialog";
-import { LoadingState, Skeleton } from "@/components/ui/skeleton";
+import { Skeleton } from "@/components/ui/skeleton";
 import { Tip } from "@/components/ui/tooltip";
 import type { Attachment } from "@/gen";
 import { getClient, pushToast } from "@/lib/store/appStore";
 import { cn } from "@/lib/utils";
 import { saveBlob } from "./download";
+import { ImageViewer } from "./ImageViewer";
+import { attachmentKey } from "./keys";
 import { formatBytes } from "./upload";
 import { useBlobUrl } from "./use-blob";
 
 function isImage(mime: string): boolean {
   return mime.startsWith("image/");
-}
-
-/**
- * A key that stays unique for attachments shown from this device's saved
- * copy, which keeps no attachment id (ADR-094).
- */
-function attachmentKey(attachment: Attachment, index: number): string {
-  return attachment.id || `saved:${index}:${attachment.name}`;
 }
 
 /**
@@ -136,58 +120,6 @@ function Thumbnail({ attachment, onOpen }: { attachment: Attachment; onOpen: () 
   );
 }
 
-function Lightbox({ attachment, onClose }: { attachment: Attachment | null; onClose: () => void }) {
-  if (!attachment) return null;
-  return <LightboxBody attachment={attachment} onClose={onClose} />;
-}
-
-function LightboxBody({ attachment, onClose }: { attachment: Attachment; onClose: () => void }) {
-  const { t } = useTranslation(["thread", "common"]);
-  const { url, loading, error } = useBlobUrl(attachment.id);
-
-  return (
-    <Dialog open onOpenChange={(open) => (open ? undefined : onClose())}>
-      <DialogContent size="xl">
-        <DialogHeader>
-          <DialogTitle className="truncate">{attachment.name}</DialogTitle>
-          <DialogDescription className="tabular-nums">
-            {attachment.mime} · {formatBytes(attachment.size)}
-          </DialogDescription>
-        </DialogHeader>
-        <DialogBody className="px-0 pb-0">
-          <div className="flex min-h-40 items-center justify-center overflow-auto border-t border-border bg-bg-sunk p-2">
-            {loading || !url ? (
-              // An image-shaped block where the image will be.
-              <LoadingState
-                label={t("attachments.loading", { name: attachment.name })}
-                className="w-full max-w-[560px]"
-              >
-                <Skeleton shape="block" className="aspect-[4/3] max-h-[62dvh] w-full" />
-              </LoadingState>
-            ) : error ? (
-              <p className="max-w-[42ch] py-16 text-center text-sm text-danger">
-                {t("attachments.previewFailed", { message: error })}
-              </p>
-            ) : (
-              <img
-                src={url}
-                alt={attachment.name}
-                className="max-h-[62dvh] max-w-full object-contain"
-              />
-            )}
-          </div>
-        </DialogBody>
-        <DialogFooter>
-          <DownloadButton attachment={attachment} />
-          <Button variant="secondary" onClick={onClose}>
-            {t("common:close")}
-          </Button>
-        </DialogFooter>
-      </DialogContent>
-    </Dialog>
-  );
-}
-
 /** Images render as a thumbnail grid, other files as labelled rows. */
 export function MessageAttachments({
   attachments,
@@ -196,10 +128,12 @@ export function MessageAttachments({
   attachments: Attachment[];
   align?: "start" | "end";
 }) {
-  const [open, setOpen] = useState<Attachment | null>(null);
+  const [open, setOpen] = useState<number | null>(null);
   if (attachments.length === 0) return null;
 
   const images = attachments.filter((attachment) => isImage(attachment.mime));
+  // The viewer pages through the images that can be fetched.
+  const viewable = images.filter((attachment) => attachment.id);
   const files = attachments.filter((attachment) => !isImage(attachment.mime));
 
   return (
@@ -211,7 +145,7 @@ export function MessageAttachments({
               <Thumbnail
                 key={attachmentKey(attachment, index)}
                 attachment={attachment}
-                onOpen={() => setOpen(attachment)}
+                onOpen={() => setOpen(viewable.indexOf(attachment))}
               />
             ) : (
               <SavedAttachment key={attachmentKey(attachment, index)} attachment={attachment} />
@@ -244,7 +178,21 @@ export function MessageAttachments({
         </div>
       ) : null}
 
-      <Lightbox attachment={open} onClose={() => setOpen(null)} />
+      {open !== null && viewable[open] ? (
+        <ImageViewer
+          images={viewable}
+          index={open}
+          onIndexChange={setOpen}
+          onClose={() => setOpen(null)}
+          footer={(attachment) => (
+            <DownloadButton
+              key={attachment.id}
+              attachment={attachment}
+              className="size-11 text-[var(--viewer-fg)] hover:bg-[var(--viewer-hover)] hover:text-[var(--viewer-fg)] sm:size-11"
+            />
+          )}
+        />
+      ) : null}
     </div>
   );
 }

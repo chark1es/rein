@@ -2089,6 +2089,47 @@ pub enum ClientRequest {
         /// Harness to update.
         harness: HarnessKind,
     },
+    /// Report each harness this daemon can run: installed or not, signed in
+    /// or not, the vendor installer it would run, and any setup step in
+    /// progress (ADR-116). Answered with
+    /// [`crate::ResponseBody::HarnessSetup`].
+    GetHarnessSetup,
+    /// Install a missing harness CLI with its vendor's own installer.
+    ///
+    /// Answered with `Ack` once the command started; its output and result
+    /// follow as [`crate::ServerFrame::HarnessSetupEvent`] frames on the
+    /// `hosts` topic. One step per harness at a time; refused when the CLI is
+    /// already installed or rein knows no installer for this platform.
+    InstallHarness {
+        /// Harness to install.
+        harness: HarnessKind,
+    },
+    /// Start the harness CLI's own sign-in (ADR-116).
+    ///
+    /// The sign-in link (and device code) arrives as a `prompt` event; a code
+    /// the vendor's page shows is sent back with
+    /// [`Self::SubmitHarnessSignInCode`]. Ends with a `finished` event.
+    SignInHarness {
+        /// Harness to sign in.
+        harness: HarnessKind,
+        /// The person's browser runs on this computer, so the CLI's own
+        /// localhost callback can finish the sign-in with no code to copy.
+        #[serde(default)]
+        same_machine: bool,
+    },
+    /// Send the code the vendor's sign-in page showed to the running sign-in.
+    SubmitHarnessSignInCode {
+        /// Harness being signed in.
+        harness: HarnessKind,
+        /// The code, as pasted.
+        code: String,
+    },
+    /// Stop a running install or sign-in. The command and its children are
+    /// killed; a `finished` event with `cancelled` follows.
+    CancelHarnessSetup {
+        /// Harness whose step to stop.
+        harness: HarnessKind,
+    },
     /// Check for and download a newer rein for this machine (ADR-095).
     ///
     /// Answered with [`crate::ResponseBody::HostUpdate`] once admitted or
@@ -2518,6 +2559,7 @@ impl ClientRequest {
             | Self::ListResets
             | Self::ListFailoverOptions { .. }
             | Self::ListHarnessVersions
+            | Self::GetHarnessSetup
             | Self::ListHarnessModels { .. }
             | Self::ListAcpAgents
             | Self::GetThreadQueue { .. }
@@ -2696,6 +2738,10 @@ impl ClientRequest {
             | Self::RevokeDirectDevice { .. }
             | Self::ForgeImportCli { .. }
             | Self::UpdateHarness { .. }
+            | Self::InstallHarness { .. }
+            | Self::SignInHarness { .. }
+            | Self::SubmitHarnessSignInCode { .. }
+            | Self::CancelHarnessSetup { .. }
             | Self::PrepareHostUpdate { .. }
             | Self::CommitHostUpdate { .. }
             | Self::CancelHostUpdate { .. }
@@ -2930,6 +2976,35 @@ mod tests {
         let thread = || ThreadId::new("th_1");
         let cases: Vec<(ClientRequest, crate::connect::PairScope)> = vec![
             (ClientRequest::ListHosts, View),
+            // Reading what each agent needs is a view; installing software
+            // and signing an agent in to an account are the owner's (ADR-116).
+            (ClientRequest::GetHarnessSetup, View),
+            (
+                ClientRequest::InstallHarness {
+                    harness: HarnessKind::Codex,
+                },
+                Admin,
+            ),
+            (
+                ClientRequest::SignInHarness {
+                    harness: HarnessKind::Codex,
+                    same_machine: false,
+                },
+                Admin,
+            ),
+            (
+                ClientRequest::SubmitHarnessSignInCode {
+                    harness: HarnessKind::ClaudeCode,
+                    code: "code".into(),
+                },
+                Admin,
+            ),
+            (
+                ClientRequest::CancelHarnessSetup {
+                    harness: HarnessKind::Codex,
+                },
+                Admin,
+            ),
             // A fork writes a new thread, so a viewer may not ask for one.
             (
                 ClientRequest::ForkThread {

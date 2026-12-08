@@ -39,6 +39,7 @@ mod fs;
 mod git_actions;
 mod guest;
 mod harness;
+mod harness_setup;
 mod host_update;
 mod ids;
 pub mod import;
@@ -106,6 +107,10 @@ pub use harness::{
     HarnessCommand, HarnessCommandKind, HarnessModel, HarnessModelCatalog, HarnessModelSource,
     HarnessModelStatus, HarnessOutputStream, HarnessUpdateEvent, HarnessUpdateMethod,
     HarnessVersionInfo,
+};
+pub use harness_setup::{
+    HarnessSetupEvent, HarnessSetupInfo, HarnessSetupOutcome, HarnessSetupStep,
+    HarnessSignInMethod, HarnessSignInPrompt,
 };
 pub use host_update::{
     HostUpdateEvent, HostUpdateFailure, HostUpdateStage, SelfUpdate, SelfUpdateBlock,

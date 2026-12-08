@@ -202,7 +202,11 @@
     "loadFailed": "ファイルを読み込めませんでした。",
     "cancelled": "ダウンロードはキャンセルされました。",
     "stalled": "デーモンがファイルの送信を停止しました。",
-    "notSavedOffline": "オフライン用に保存されていません"
+    "notSavedOffline": "オフライン用に保存されていません",
+    "viewerHint": "ピンチまたはダブルタップで拡大します。左右にスワイプすると他の画像、下にスワイプすると閉じます。",
+    "position": "{{index, number}} / {{count, number}}",
+    "previous": "前の画像",
+    "next": "次の画像"
   },
   "fork": {
     "open": "{{title}} を開く",
@@ -464,7 +468,9 @@
   "message": {
     "copy": "メッセージをコピー",
     "copied": "コピーしました",
-    "quote": "入力欄に引用"
+    "quote": "入力欄に引用",
+    "share": "返信を共有",
+    "shareFailed": "共有シートを開けませんでした。代わりに返信をコピーしてください。"
   },
   "find": {
     "label": "スレッド内を検索",

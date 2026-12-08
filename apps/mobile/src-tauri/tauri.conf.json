@@ -33,7 +33,7 @@
       "minSdkVersion": 26
     },
     "iOS": {
-      "minimumSystemVersion": "16.0",
+      "minimumSystemVersion": "16.2",
       "infoPlist": "Info.plist"
     },
     "icon": [

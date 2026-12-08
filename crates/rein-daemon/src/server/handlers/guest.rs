@@ -536,6 +536,7 @@ mod tests {
             notify: Arc::new(Notify::new()),
             replay_gate: Arc::default(),
             thread_watch: Arc::default(),
+            setup_client: crate::harness_setup::SetupClient::new(),
         };
 
         // Drop the handler while the claim is in flight, the way a closed
@@ -695,6 +696,7 @@ mod tests {
             notify: Arc::new(Notify::new()),
             replay_gate: Arc::default(),
             thread_watch: Arc::default(),
+            setup_client: crate::harness_setup::SetupClient::new(),
         };
 
         let error = handle(

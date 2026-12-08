@@ -20,6 +20,7 @@ pub(super) mod git_actions;
 pub(super) mod guest;
 pub(super) mod harness_commands;
 pub(super) mod harness_models;
+pub(super) mod harness_setup;
 pub(super) mod harness_versions;
 pub(super) mod host_update;
 pub(super) mod hosts;
@@ -99,6 +100,7 @@ declare_services! {
     Usage => usage,
     AccountLimits => account_limits,
     HarnessVersions => harness_versions,
+    HarnessSetup => harness_setup,
     HostUpdate => host_update,
     HarnessModels => harness_models,
     HarnessCommands => harness_commands,

@@ -27,6 +27,11 @@
     <!-- A paired computer on the same network is reached directly, without the relay. -->
     <key>NSLocalNetworkUsageDescription</key>
     <string>rein connects directly to your paired computers on this network.</string>
+    <!-- The Live Activity for agents that need you (ADR-118). The app starts
+         one only when the widget extension that draws it is embedded and the
+         person turned it on in Settings → Notifications. -->
+    <key>NSSupportsLiveActivities</key>
+    <true/>
     <key>NSAppTransportSecurity</key>
     <dict>
         <key>NSAllowsLocalNetworking</key>
