@@ -918,6 +918,35 @@ describe("each computer streams only its own open threads (ADR-114, ADR-115)", (
       await answer();
     });
 
+    it("never reads a start from the front when adopting it in the back threw", async () => {
+      const { upsert, answer } = await startThenLeave();
+      const { onThreadDraftMoved } = await import("@/lib/drafts");
+      // Moving the start's draft to its real id fails mid-adoption (a tray
+      // that can't persist), so the fold throws after the start was adopted.
+      const stop = onThreadDraftMoved(() => {
+        throw new Error("storage refused");
+      });
+      upsert();
+      expect(() => store.flushEvents()).toThrow("storage refused");
+      stop();
+      // The next flush, of an event from the computer in front, must not
+      // read the start there: the laptop's `t_new` is another thread.
+      const laptop = clientNamed("laptop");
+      for (const listener of laptop.handlers.event)
+        listener({
+          seq: 60,
+          event: { type: "thread_upserted", ...thread("t_2", "host_laptop", "Another on the laptop") },
+        } as EventEnvelope);
+      store.flushEvents();
+      await settle();
+      expect(reads("laptop", "t_new")).toBe(0);
+
+      store.focusMachine("local");
+      await settle();
+      expect(reads("laptop", "t_new")).toBe(0);
+      await answer();
+    });
+
     it("reads a start its reply adopted in the back on its own computer, once in front", async () => {
       const { answer } = await startThenLeave();
       await answer();

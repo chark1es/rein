@@ -1424,10 +1424,12 @@ export function flushEvents(): void {
       applied = applyEvent(composed, envelope);
     } finally {
       foldingFor = null;
+      // A start adopted on a computer in the back is read on that computer,
+      // once it is in front, never on the front's by the same id: even when
+      // the fold threw after adopting it, so the next flush can't read it
+      // from the front.
+      for (const threadId of adoptedStarts.splice(mark)) rereadInFront(key, threadId);
     }
-    // A start adopted on a computer in the back is read on that computer,
-    // once it is in front, never on the front's by the same id.
-    for (const threadId of adoptedStarts.splice(mark)) rereadInFront(key, threadId);
     if (applied === composed) continue;
     next = { ...next, elsewhere: { ...next.elsewhere, [key]: sliceOf(applied) } };
   }
