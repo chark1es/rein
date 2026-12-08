@@ -7287,20 +7287,37 @@ ADR-101 (fix batch C) had already cut what a thread open reads; this ADR is the 
   synchronously. The idea follows T3's `markdownStreamBlocks.ts`.
 - **Large screens load on first use.** `lazyPanes.tsx` wraps the editor, Usage and the terminal in
   `React.lazy`; `useDiffTokens` imports its grammar module (`highlightGrammar.ts`) on first use,
-  where plain text was already drawn first.
+  where plain text was already drawn first. While a screen's code arrives it shows a skeleton of
+  its shape after the usual 180 ms. Code that does not arrive is a failure startup never had: a
+  window kept open across a deploy asks for chunk names the new build dropped (the hosted `/app/`,
+  a phone WebView), and an offline one gets nothing. `staleChunks.ts` handles Vite's
+  `vite:preloadError` by reloading the page once, and not again within a minute (or at all when
+  session storage refuses the guard), so a real outage never loops. What is left lands in a
+  `PaneLoadBoundary` around that one screen, terminal included: a translated message and Retry,
+  which imports again and reloads when that fails too. Any other error passes to the boundary
+  above, as before.
 - **One stream per thread.** `ThreadPane` keys `ThreadStream` by thread. A thread never seen opens
   at its end before the first paint (`initialOffset` past the end, then `scrollToIndex` in a layout
-  effect); leaving a thread remembers whether it was at the end, its offset and the virtualizer's
-  measurements (40 threads, least recently used first), and going back restores them.
+  effect, which also points Previous Turn at the newest turn). Leaving a thread remembers its place
+  (`lib/store/streamPlaces.ts`, 40 threads, least recently used first), keyed by host and thread
+  and forgotten when the app shows another computer's threads. A place is the row at the top of the
+  viewport and how far into it, plus the virtualizer's measurements, not a pixel offset: the log may
+  have been dropped and read again, rebuilt or cut since. Going back finds that row and puts the
+  same part of it at the top; when the row is gone, the thread opens at its end.
 - **Opened logs are bounded.** The 16 most recently opened threads keep their logs in memory
-  (`OPEN_LOGS_MAX`); past that the least recently opened is dropped unless it is on screen,
-  selected, loading or has unconfirmed messages. Opening it again draws the saved copy and reads
+  (`OPEN_LOGS_MAX`); past that the least recently opened is dropped unless `logPinned` keeps it: on
+  screen or selected, loading, unconfirmed messages, an approval or question not yet answered (or
+  whose answer is in flight or failed), a guest message, an edit queued or under way, or a summary
+  that says the thread needs the person. Read-ahead logs follow the same rule under their own cap,
+  and one dropped unopened joins neither set, so the opened order only names threads with a log. Opening it again draws the saved copy and reads
   the live one beside it (ADR-101). T3 uses a 5-minute idle TTL; a count is deterministic and
   bounds memory directly.
 - **Budgets fail CI** (`docs/performance.md`): a fold time ceiling and exact identity checks for the
   projection, a render-count test for streaming (no sidebar commit, one message body per token),
   an equivalence test for the Markdown split at every prefix of tricky samples, and a startup
   bundle budget (`bundle-budget.json`, gzip of what `index.html` loads) checked after the CI build.
+  The report resolves every URL against the build's `--base` and fails when the entry script or
+  any file is not found, so a sub-path build can never pass at 0 KB.
 
 Measured (desktop, Node 24 and jsdom):
 
@@ -7316,4 +7333,5 @@ Measured (desktop, Node 24 and jsdom):
 Rejected: React Compiler (above); a time-to-live for opened logs (non-deterministic in tests, and a
 count bounds memory directly); highlighting a streaming block on every token with a debounce
 (still Shiki per pause, and the colours would flicker); virtualising per timeline entry instead of
-per turn (a larger change of the stream's layout, left for later).
+per turn (a larger change of the stream's layout, left for later: a turn with hundreds of tool
+calls is still one unvirtualised row).

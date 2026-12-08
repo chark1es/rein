@@ -73,9 +73,12 @@ All notable changes to rein are recorded here. The format follows
   A long reply re-reads only its last paragraph as it grows (40 ms to 3 ms per update for a 15 KB
   reply), its code is coloured once it stops changing, and coloured code stays coloured when you
   scroll back to it. The editor, the terminal and the Usage page load the first time you open them,
-  so the app starts with 23% less to load (1.1 MB to 844 KB compressed). Switching threads opens
-  the next one at its end, and going back lands where you left it. The 16 most recently opened
-  threads stay in memory; older ones open from the copy saved on the device. CI now fails a change
+  so the app starts with 23% less to load (1.1 MB to 844 KB compressed); while one loads it shows
+  its outline, and if its code can't be fetched (offline, or rein updated while the window was
+  open) it says so with Retry instead of leaving a blank window. Switching threads opens the next
+  one at its end, and going back lands where you left it, on the same computer. The 16 most
+  recently opened threads stay in memory, never dropping one that waits on you; older ones open
+  from the copy saved on the device. CI now fails a change
   that makes any of this slower ([docs/performance.md](docs/performance.md), ADR-114).
 - **The docs are current and have an index.** [docs/README.md](docs/README.md) lists every guide by
   what it is for. Point-in-time material whose work has shipped is gone: the UI review rounds, the

@@ -11,7 +11,7 @@ is a test or a CI check that fails when a change makes it worse (ADR-114).
 | Folding a thread's journal | `apps/ui/src/lib/store/projection.perf.test.ts` | Folding 64,000 events (800 turns) one at a time takes over 1.5 s, or a streamed token changes any turn or item other than its own. |
 | Streaming render | `apps/ui/src/components/thread/streamRenders.dom.test.tsx` | A token redraws the sidebar, another turn's message, or anything for a thread that is not on screen. |
 | Markdown while streaming | `apps/ui/src/lib/markdownBlocks.test.tsx` | Splitting a reply into blocks renders anything different from the whole reply, at any point of a stream. |
-| Startup bundle | `apps/ui/scripts/bundle-report.mjs`, budget in `apps/ui/scripts/bundle-budget.json` | What `index.html` loads before the app draws passes the gzip budget. |
+| Startup bundle | `apps/ui/scripts/bundle-report.mjs`, budget in `apps/ui/scripts/bundle-budget.json`; tested by `apps/ui/src/test/bundleReport.test.ts` | What `index.html` loads before the app draws passes the gzip budget, or the report could not find the files it names. |
 
 Run the bundle report after a build:
 
@@ -20,7 +20,10 @@ bun run --cwd apps/ui build
 bun run --cwd apps/ui bundle:check
 ```
 
-It prints every startup file with its raw and gzip size. CI runs it after the UI build. When new
+For a build made under a sub-path, pass its base, as in
+`node apps/ui/scripts/bundle-report.mjs <dist> --base /app/` (`./` for relative URLs). It prints
+every startup file with its raw and gzip size. It fails when the entry script or any file
+`index.html` names cannot be found, instead of passing with nothing measured. CI runs it after the UI build. When new
 code has to load at startup, raise the budget in the same change and say why in the pull request;
 otherwise load it lazily (see below).
 
@@ -39,12 +42,19 @@ otherwise load it lazily (see below).
   scrolled back into view is coloured at once.
 - **Large screens load on first use.** The editor (CodeMirror), the terminal (xterm), the Usage page
   and the diff grammars are split out of the startup bundle (`components/shell/lazyPanes.tsx`,
-  `features/ide/highlightGrammar.ts`).
+  `features/ide/highlightGrammar.ts`). While one loads it shows a skeleton of its shape. If its
+  code does not arrive (offline, or a deploy renamed it while the window was open), the page
+  reloads once (`lib/platform/staleChunks.ts`); after that the screen says it did not load and
+  offers Retry, and the rest of the app keeps working.
 - **Memory is bounded.** The logs of the 16 most recently opened threads stay in memory and follow
   live events (`OPEN_LOGS_MAX`); threads read ahead on hover are capped separately at 6
-  (ADR-101). A dropped thread opens from the device's saved copy while the live copy loads.
+  (ADR-101). A thread waiting on the person (an approval, a question, a guest, a queued edit, a
+  message not yet confirmed) is never dropped. A dropped thread opens from the device's saved copy
+  while the live copy loads.
 - **A thread opens where you left it.** The stream is keyed by thread: another thread opens at its
-  end, and one you go back to lands at the place you left, measured rows included.
+  end, and one you go back to lands on the turn you left, measured rows included. Places are kept
+  per computer and anchored to a row, so a thread whose log changed meanwhile never lands on
+  another turn or past its end.
 
 ## Measured on this change
 
