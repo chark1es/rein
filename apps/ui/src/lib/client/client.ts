@@ -928,6 +928,8 @@ export class ReinClient {
   private threadWatchSupported = false;
   /** A watermark that arrived while a subscribe replay was held. */
   private heldWatermark = 0;
+  /** The threads a subscribe names as followed (`followThreads`, ADR-114). */
+  private followedThreads: (() => readonly string[]) | null = null;
   /** Whether the daemon answers the thread extras (`hello.thread_extras`, ADR-112). */
   private threadExtrasSupported = false;
   private snapshot: ConnectionSnapshot;
@@ -1115,6 +1117,17 @@ export class ReinClient {
    */
   get threadWatch(): boolean {
     return this.threadWatchSupported;
+  }
+
+  /**
+   * Names the threads every subscribe on this client follows (ADR-114). Each
+   * reconnect's subscribe carries the set read at that moment, so the
+   * daemon's replay of the gap leaves out other threads' transcript detail,
+   * exactly as its live stream does once the set is known. Sent only to a
+   * daemon that reports `thread_watch`.
+   */
+  followThreads(provider: () => readonly string[]): void {
+    this.followedThreads = provider;
   }
 
   /**
@@ -1420,6 +1433,7 @@ export class ReinClient {
       // The cursor the daemon accepted and replayed from on this socket; null
       // for a live-edge start, a refused or timed-out subscribe, or a skip.
       let resumedFrom: number | null = null;
+      let followedThreads: string[] | null = null;
       this.attemptBeforeOnline = this.attempt;
       this.onlineAt = Date.now();
       this.attempt = 0;
@@ -1455,12 +1469,19 @@ export class ReinClient {
             resumeFrom = saved.seq;
           }
         }
+        // The set goes with the subscribe, so the replay of the gap is
+        // filtered like the live stream (ADR-114); the daemon applies it
+        // before replaying, whatever happens to the answer.
+        if (this.threadWatchSupported && this.followedThreads) {
+          followedThreads = [...this.followedThreads()].sort();
+        }
         const answer = await this.request(
           {
             type: "subscribe",
             topics: ["all"],
             since_seq: resumeFrom > 0 ? resumeFrom : null,
             accepts_snapshot: true,
+            ...(followedThreads ? { thread_ids: followedThreads } : {}),
           },
           { timeoutMs: 6_000 },
         );
@@ -1504,6 +1525,8 @@ export class ReinClient {
         journalId,
         snapshotRequired: this.snapshotRequired || journalChanged,
         resumedFrom: journalChanged ? null : resumedFrom,
+        followedThreads,
+        daemonBootId: hello.daemon_boot_id ?? null,
       };
       for (const listener of this.readyListeners) listener(ready);
     } catch (error) {

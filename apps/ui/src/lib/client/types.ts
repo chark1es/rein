@@ -113,6 +113,20 @@ export type ReadyInfo = {
    * extended from a cursor at or below this one (ADR-094).
    */
   resumedFrom: number | null;
+  /**
+   * The threads this socket's subscribe named as followed (ADR-114), sorted:
+   * the daemon replayed and goes on streaming their transcript detail only.
+   * `null` when none was named (an older daemon, or no provider), so the
+   * connection follows every thread.
+   */
+  followedThreads: string[] | null;
+  /**
+   * A random id the daemon chose when it started (`hello.daemon_boot_id`,
+   * ADR-114). A list read under another one may be stale, since a restart
+   * re-reads thread fields without journaling them. `null` from an older
+   * daemon.
+   */
+  daemonBootId: string | null;
 };
 
 /**

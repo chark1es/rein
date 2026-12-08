@@ -519,7 +519,21 @@ since_seq: number | null,
  * `snapshot_required`. A client that omits this (an older one) gets
  * the whole gap replayed, as before.
  */
-accepts_snapshot?: boolean, } | { "type": "watch_threads", 
+accepts_snapshot?: boolean, 
+/**
+ * The threads whose transcript this connection follows, as
+ * [`Self::WatchThreads`] names them, applied before the replay
+ * (ADR-114).
+ *
+ * The replay and the `snapshot_required` count then leave out the
+ * transcript detail of every other thread, exactly as the live
+ * stream does afterwards, so a client waking from sleep is not sent
+ * (or told to reload over) another thread's tokens. `None` keeps the
+ * set the connection already has: every thread on a new one. Only a
+ * daemon whose `hello` reports `thread_watch` reads it; a client
+ * sends it only then.
+ */
+thread_ids?: Array<ThreadId>, } | { "type": "watch_threads", 
 /**
  * Threads to follow in full.
  */

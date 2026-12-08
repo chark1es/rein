@@ -1291,9 +1291,16 @@ const adoptedStarts: ThreadId[] = [];
 /** The thread set last sent with `watch_threads`; `null` before one on this connection. */
 let watchedKey: string | null = null;
 
+/** The threads whose transcripts this client follows: the logs it holds. */
+function followedThreadIds(): string[] {
+  return Object.keys(getState().logs).sort();
+}
+
 /**
  * Tells the daemon which threads' transcripts this client follows: exactly
- * the threads whose logs it holds (ADR-114). Every other thread's
+ * the threads whose logs it holds (ADR-114). A reconnect's subscribe already
+ * carries the set (`followThreads`), so the replay of the gap is filtered
+ * too; this sends only later changes. Every other thread's
  * `message_delta`, `tool_call`, `item_completed` and `plan` stay on the
  * computer; their summaries, turn starts and ends, approvals and alerts
  * still arrive. It runs on every store change, so the set is sent before the
@@ -1306,7 +1313,7 @@ function syncThreadWatch(): void {
   if (!app?.threadWatch) return;
   const state = getState();
   if (state.connection.status !== "online") return;
-  const threadIds = Object.keys(state.logs).sort();
+  const threadIds = followedThreadIds();
   const key = threadIds.join("\u0000");
   if (key === watchedKey) return;
   watchedKey = key;
@@ -1384,6 +1391,9 @@ export function startConnection(): void {
   // The machine this client dials. The transport reads the active machine on
   // each attempt, so a handshake counts for it only while it is still active.
   const target = activeMachineId();
+  // Every subscribe names the threads this device follows, so a reconnect
+  // after sleep is not replayed another thread's tokens (ADR-114).
+  app.followThreads(followedThreadIds);
 
   app.onStatus((connection) => {
     setState({ ...getState(), connection });
@@ -1405,19 +1415,24 @@ export function startConnection(): void {
   });
 
   app.onReady((info) => {
-    // A new connection follows every thread until it is told otherwise.
-    watchedKey = null;
-    // The list on screen is this daemon's own, and the subscribe replayed
-    // every event since it was read, every summary change included: a warm
-    // resume keeps it instead of reading up to 1,000 summaries again
-    // (ADR-114). A cold start, a skipped gap or another computer reads it.
+    // The connection follows the set its subscribe named, or every thread
+    // until it is told otherwise.
+    watchedKey = info.followedThreads ? info.followedThreads.join("\u0000") : null;
+    // The list on screen is this daemon's own, read since it last started,
+    // and the subscribe replayed every event since it was read, every summary
+    // change included: a warm resume keeps it instead of reading up to 1,000
+    // summaries again (ADR-114). A cold start, a skipped gap, another
+    // computer or a restarted daemon (whose restore re-read fields such as a
+    // branch without journaling them) reads it.
     const keepList =
       info.resumedFrom !== null &&
       !info.snapshotRequired &&
       getState().savedData === null &&
       listedHostKey !== null &&
       listedHostKey === liveHostKey &&
-      hostKeyFor(info.journalId ?? null, info.daemonMachineId) === liveHostKey;
+      hostKeyFor(info.journalId ?? null, info.daemonMachineId) === liveHostKey &&
+      info.daemonBootId !== null &&
+      listedBootId === info.daemonBootId;
     adoptLiveHost(info);
     const state = getState();
     setState({
@@ -1534,6 +1549,10 @@ let liveEpoch = -1;
 let viewHostKey: string | null = null;
 /** The live host whose own list this connection received; only then is it saved. */
 let listedHostKey: string | null = null;
+/** The live daemon's boot id (`hello.daemon_boot_id`, ADR-114). */
+let liveBootId: string | null = null;
+/** The boot id of the daemon whose list `listedHostKey` marks. */
+let listedBootId: string | null = null;
 /**
  * The last live host this view was connected to. It survives a session reset
  * (a restart onto the same target), so a journal replaced in between is still
@@ -1573,6 +1592,8 @@ function resetCacheSession(): void {
   liveMachineId = null;
   liveEpoch = -1;
   listedHostKey = null;
+  listedBootId = null;
+  liveBootId = null;
   savedLogLookups.clear();
   savedThreadsRef = null;
   savedCursor = -1;
@@ -1623,6 +1644,7 @@ function dropShownView(): void {
   viewHostKey = null;
   lastLiveHostKey = null;
   listedHostKey = null;
+  listedBootId = null;
   savedLogLookups.clear();
   const state = getState();
   const threads: Record<ThreadId, ThreadSummary> = {};
@@ -1782,6 +1804,8 @@ function adoptLiveHost(info: ReadyInfo): void {
   liveEpoch = savedThreadsEpoch();
   // The list on screen is this connection's only once it sends one.
   listedHostKey = null;
+  listedBootId = null;
+  liveBootId = info.daemonBootId;
   if (info.snapshotRequired) {
     const state = getState();
     const logs: Record<ThreadId, ThreadLog> = {};
@@ -1947,6 +1971,7 @@ async function keepThreadList(): Promise<void> {
   setState({ ...state, loadingThreads: false, threadsError: null, lastSyncAt: Date.now() });
   // Still this daemon's own list, as `loadThreads` would mark it.
   listedHostKey = liveHostKey;
+  listedBootId = liveBootId;
   viewHostKey = liveHostKey;
   for (const summary of Object.values(state.threads)) {
     if (summary.queued_count > 0) void loadThreadQueue(summary.thread_id);
@@ -1958,6 +1983,7 @@ export async function loadThreads(): Promise<void> {
   // if the same connection and host are still current when it arrives.
   const forClient = client;
   const forHost = liveHostKey;
+  const forBoot = liveBootId;
   const state = getState();
   if (!state.loadingThreads) setState({ ...state, loadingThreads: true });
   try {
@@ -1999,6 +2025,9 @@ export async function loadThreads(): Promise<void> {
     });
     if (forClient === client && forHost === liveHostKey) {
       listedHostKey = forHost;
+      // Read from the daemon run now live; otherwise the next resume reads
+      // the list again.
+      listedBootId = forBoot === liveBootId ? forBoot : null;
       viewHostKey = forHost;
     }
     // A reload clears the cached rows (the daemon's revision counter starts

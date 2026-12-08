@@ -30,9 +30,14 @@ const fake = vi.hoisted(() => {
   const config = { remote: true, secure: false, mock: false, pairing: null as string | null };
   const active: { current: { machineId: string } | null } = { current: { machineId: "m_1" } };
   const pinned: { current: string | null } = { current: null };
+  /** What the store names for each subscribe (`followThreads`, ADR-114). */
+  const followed: { provider: (() => readonly string[]) | null } = { provider: null };
   const client = {
     /** `hello.thread_watch` of the daemon reached (ADR-114). */
     threadWatch: false,
+    followThreads: (provider: () => readonly string[]) => {
+      followed.provider = provider;
+    },
     request,
     onStatus: (listener: (snapshot: unknown) => void) => {
       handlers.status = listener;
@@ -48,7 +53,7 @@ const fake = vi.hoisted(() => {
     seedCursor: (seed: Promise<unknown>) => seeds.push(seed),
     cursor: () => ({ ...cursor }),
   };
-  return { handlers, answers, request, seeds, cursor, config, active, pinned, client };
+  return { handlers, answers, request, seeds, cursor, config, active, pinned, client, followed };
 });
 
 vi.mock("@/lib/client/config", () => ({
@@ -117,6 +122,8 @@ function ready(overrides: Partial<ReadyInfo> = {}): ReadyInfo {
     snapshotRequired: false,
     // The daemon accepted the saved cursor (40) and replayed after it.
     resumedFrom: 40,
+    followedThreads: null,
+    daemonBootId: "boot_a",
     ...overrides,
   };
 }
@@ -1188,6 +1195,55 @@ describe("following only the threads on this device (ADR-114)", () => {
     connect(ready({ reconnected: true, resumedFrom: null, snapshotRequired: true }));
     await flush();
     expect(sent("list_threads")).toHaveLength(2);
+  });
+
+  it("reads the list again after the daemon restarted, or from one that names no boot", async () => {
+    const app = await boot(new ThreadCache(memoryBackend()));
+    connect(ready({ resumedFrom: null }));
+    await flush();
+    expect(sent("list_threads")).toHaveLength(1);
+
+    // The same journal and a replayed gap, but a new daemon run: its restore
+    // re-read fields (a branch, a linked worktree) it never journaled.
+    connect(ready({ reconnected: true, resumedFrom: 52, daemonBootId: "boot_b" }));
+    await flush();
+    expect(sent("list_threads")).toHaveLength(2);
+
+    // That list is the new run's own, so a resume onto it keeps it.
+    connect(ready({ reconnected: true, resumedFrom: 60, daemonBootId: "boot_b" }));
+    await flush();
+    expect(sent("list_threads")).toHaveLength(2);
+
+    // An older daemon names no boot: it is read every time, as before.
+    connect(ready({ reconnected: true, resumedFrom: 70, daemonBootId: null }));
+    await flush();
+    connect(ready({ reconnected: true, resumedFrom: 80, daemonBootId: null }));
+    await flush();
+    expect(sent("list_threads")).toHaveLength(4);
+    expect(app.getState().loadingThreads).toBe(false);
+  });
+
+  it("names the threads it holds for the subscribe, and adopts what it sent", async () => {
+    fake.client.threadWatch = true;
+    const app = await boot(new ThreadCache(memoryBackend()));
+    connect(ready({ resumedFrom: null, followedThreads: [] }));
+    await flush();
+    app.openThread("t1");
+    await flush();
+    // The client reads the set when it subscribes, so a reconnect's replay is
+    // filtered from its first row.
+    expect(fake.followed.provider?.()).toEqual(["t1"]);
+    const before = sent("watch_threads").length;
+
+    // The reconnect's subscribe carried the set: it is not sent again.
+    connect(ready({ reconnected: true, resumedFrom: 52, followedThreads: ["t1"] }));
+    await flush();
+    expect(sent("watch_threads")).toHaveLength(before);
+
+    // A subscribe that named an older set is brought up to date at once.
+    connect(ready({ reconnected: true, resumedFrom: 53, followedThreads: [] }));
+    await flush();
+    expect(sent("watch_threads").at(-1)).toEqual({ type: "watch_threads", thread_ids: ["t1"] });
   });
 
   it("reads a thread it just started once more when the daemon filters", async () => {

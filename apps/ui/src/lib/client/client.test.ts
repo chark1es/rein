@@ -1534,6 +1534,55 @@ describe("ReinClient", () => {
     expect(client.threadWatch).toBe(true);
   });
 
+  it("names the followed threads with the subscribe itself, so the replay is filtered (ADR-114)", async () => {
+    const hello = (threadWatch: boolean) =>
+      new FakeTransport((frame, reply) => {
+        if (frame.body.type !== "hello") return false;
+        reply({
+          type: "hello",
+          protocol_version: 1,
+          server_version: "test",
+          device_id: "dev_test",
+          daemon_machine_id: null,
+          local_host: "host_test",
+          hosts: [],
+          daemon_timezone: "",
+          thread_watch: threadWatch,
+          daemon_boot_id: "boot_1",
+        });
+        return true;
+      });
+    const following = hello(true);
+    const { client } = harness(() => following);
+    let followed = ["t2", "t1"];
+    client.followThreads(() => followed);
+    const ready = new Promise<ReadyInfo>((resolve) => client.onReady(resolve));
+    client.start();
+    await settle();
+    const info = await ready;
+
+    const types = following.sent.map((frame) => frame.body.type);
+    // Nothing is sent between the hello and the subscribe that could race it:
+    // the set rides on the subscribe.
+    expect(types.slice(0, 2)).toEqual(["hello", "subscribe"]);
+    const subscribe = following.sent.find((frame) => frame.body.type === "subscribe");
+    expect(subscribe?.body).toMatchObject({ type: "subscribe", thread_ids: ["t1", "t2"] });
+    expect(info.followedThreads).toEqual(["t1", "t2"]);
+    expect(info.daemonBootId).toBe("boot_1");
+    followed = [];
+
+    // A daemon that does not filter is never sent the field.
+    const older = hello(false);
+    const other = harness(() => older);
+    other.client.followThreads(() => ["t1"]);
+    const olderReady = new Promise<ReadyInfo>((resolve) => other.client.onReady(resolve));
+    other.client.start();
+    await settle();
+    const olderSubscribe = older.sent.find((frame) => frame.body.type === "subscribe");
+    expect(olderSubscribe?.body).not.toHaveProperty("thread_ids");
+    expect((await olderReady).followedThreads).toBeNull();
+  });
+
   it("resumes a first connect from the head its reply acknowledged", async () => {
     vi.useFakeTimers();
     try {
