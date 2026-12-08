@@ -58,33 +58,11 @@ read_env() {
   done < <(node "${REPO_ROOT}/scripts/ota-fingerprint.mjs" --env)
 }
 
-# Refuses HTML the phone would refuse: inline scripts and <style> elements
-# need CSP hashes or nonces a downloaded bundle does not get
-# (apps/mobile/src-tauri/src/ota/archive.rs `needs_csp_hashes`).
+# Refuses HTML the phone would refuse: an inline <script> needs a CSP hash a
+# downloaded bundle does not get. Same rule as the phone
+# (apps/mobile/src-tauri/src/ota/archive.rs `inline_script`).
 check_html() {
-  node - "$1" <<'JS'
-const { readdirSync, readFileSync, statSync } = require("node:fs");
-const { join } = require("node:path");
-const bad = [];
-const walk = (dir) => {
-  for (const name of readdirSync(dir)) {
-    const path = join(dir, name);
-    if (statSync(path).isDirectory()) walk(path);
-    else if (name.endsWith(".html")) {
-      const html = readFileSync(path, "utf8").toLowerCase();
-      for (const match of html.matchAll(/<script(?=[\s>\/])([^>]*)>([\s\S]*?)<\/script/g)) {
-        if (!match[1].includes("src=") || match[2].trim() !== "") bad.push(`${path}: inline <script>`);
-      }
-      if (/<style(?=[\s>])/.test(html)) bad.push(`${path}: <style> element`);
-    }
-  }
-};
-walk(process.argv[2]);
-if (bad.length > 0) {
-  console.error(bad.join("\n"));
-  process.exit(1);
-}
-JS
+  node "${REPO_ROOT}/packaging/scripts/ota-html-check.mjs" "$1"
 }
 
 sign() {

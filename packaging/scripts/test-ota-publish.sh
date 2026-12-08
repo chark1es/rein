@@ -20,6 +20,8 @@ fail() {
   exit 1
 }
 
+node "${REPO_ROOT}/packaging/scripts/ota-html-check.mjs" --self-test
+
 bun run --cwd "${REPO_ROOT}/apps/desktop" tauri signer generate --ci -p "" -w "${work}/key" >/dev/null
 [[ -s "${work}/key" && -s "${work}/key.pub" ]] || fail "no key was generated"
 

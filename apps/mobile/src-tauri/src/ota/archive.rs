@@ -201,8 +201,8 @@ fn safe_relative_path(raw: &[u8]) -> Result<Option<PathBuf>, String> {
     Ok((!out.as_os_str().is_empty()).then_some(out))
 }
 
-/// A bundle must start at `index.html`, and its HTML must not need the CSP
-/// hashes or nonces Tauri computes for the built-in bundle at compile time.
+/// A bundle must start at `index.html`, and its HTML must not carry inline
+/// scripts, which would need the CSP hashes only the built-in bundle has.
 fn check_bundle(root: &Path) -> Result<(), String> {
     let index = root.join("index.html");
     let meta =
@@ -213,7 +213,7 @@ fn check_bundle(root: &Path) -> Result<(), String> {
     for html in html_files(root)? {
         let text = fs::read_to_string(&html)
             .map_err(|error| format!("read {}: {error}", html.display()))?;
-        if let Some(problem) = needs_csp_hashes(&text) {
+        if let Some(problem) = inline_script(&text) {
             return Err(format!(
                 "{} {problem}; an over-the-air bundle cannot carry inline code",
                 html.strip_prefix(root).unwrap_or(&html).display()
@@ -245,14 +245,20 @@ fn html_files(root: &Path) -> Result<Vec<PathBuf>, String> {
     Ok(out)
 }
 
-/// Whether `html` has an inline `<script>` or a `<style>` element.
+/// Why `html` would be refused for an inline `<script>`, or `None`.
 ///
 /// Tauri's codegen gives the built-in bundle a SHA-256 for every inline
-/// script and a nonce for every `<style>`, and adds them to the policy. A
-/// bundle from disk gets neither (`OtaAssets::csp_hashes` returns nothing for
-/// it rather than the built-in hashes), so such HTML would be blocked by the
-/// policy and never start. Vite's output has neither; this check keeps it so.
-pub fn needs_csp_hashes(html: &str) -> Option<&'static str> {
+/// script and adds them to `script-src`. A bundle from disk gets none
+/// (`OtaAssets::csp_hashes` returns nothing for it rather than the built-in
+/// hashes), so an inline script would be blocked and the bundle would never
+/// start. Inline styles are fine: the policy has `style-src 'unsafe-inline'`,
+/// and with no nonce added for a downloaded bundle it stays in force. Vite
+/// writes no inline script; this check keeps it so.
+///
+/// `packaging/scripts/ota-html-check.mjs` runs the same steps before a
+/// bundle is published; both are tested against
+/// `packaging/scripts/ota-html-cases.json`.
+pub fn inline_script(html: &str) -> Option<&'static str> {
     let lower = html.to_ascii_lowercase();
     let mut rest = lower.as_str();
     while let Some(start) = rest.find("<script") {
@@ -268,18 +274,11 @@ pub fn needs_csp_hashes(html: &str) -> Option<&'static str> {
         let tag = &after[..tag_end];
         let body = &after[tag_end + 1..];
         let close = body.find("</script").unwrap_or(body.len());
-        if !tag.contains("src=") || !body[..close].trim().is_empty() {
+        let inner = body[..close].trim_matches(|ch: char| ch.is_ascii_whitespace());
+        if !tag.contains("src=") || !inner.is_empty() {
             return Some("has an inline <script>");
         }
         rest = &body[close..];
-    }
-    let mut rest = lower.as_str();
-    while let Some(start) = rest.find("<style") {
-        let after = &rest[start + "<style".len()..];
-        if after.starts_with(|ch: char| ch.is_ascii_whitespace() || ch == '>') {
-            return Some("has a <style> element");
-        }
-        rest = after;
     }
     None
 }
@@ -458,21 +457,47 @@ pub(crate) mod tests {
 
     #[test]
     fn the_inline_check_matches_what_vite_writes() {
-        assert_eq!(
-            needs_csp_hashes(std::str::from_utf8(INDEX).expect("utf8")),
-            None
-        );
+        assert_eq!(inline_script(std::str::from_utf8(INDEX).expect("utf8")), None);
         // The UI's own source page: external scripts only.
-        assert_eq!(
-            needs_csp_hashes(include_str!("../../../../ui/index.html")),
-            None
-        );
-        assert!(needs_csp_hashes("<script>1</script>").is_some());
-        assert!(needs_csp_hashes("<SCRIPT type=module>x</SCRIPT>").is_some());
-        assert!(needs_csp_hashes("<script src=a.js>x</script>").is_some());
-        assert!(needs_csp_hashes("<style>p{}</style>").is_some());
-        assert_eq!(needs_csp_hashes("<link rel=stylesheet href=a.css>"), None);
-        assert_eq!(needs_csp_hashes("<scripts></scripts><styles>"), None);
+        assert_eq!(inline_script(include_str!("../../../../ui/index.html")), None);
+    }
+
+    /// The same cases the publish check runs (`ota-html-check.mjs --self-test`),
+    /// so the phone and the publisher refuse exactly the same HTML.
+    #[test]
+    fn the_inline_check_agrees_with_the_publish_check() {
+        #[derive(serde::Deserialize)]
+        struct Case {
+            html: String,
+            refused: Option<String>,
+        }
+        #[derive(serde::Deserialize)]
+        struct Cases {
+            cases: Vec<Case>,
+        }
+        let cases: Cases = serde_json::from_str(include_str!(
+            "../../../../../packaging/scripts/ota-html-cases.json"
+        ))
+        .expect("parse the shared cases");
+        assert!(cases.cases.len() >= 10);
+        for case in cases.cases {
+            assert_eq!(
+                inline_script(&case.html),
+                case.refused.as_deref(),
+                "{:?}",
+                case.html
+            );
+        }
+    }
+
+    #[test]
+    fn inline_styles_are_allowed() {
+        let (result, dir) = unpack(&[Item::File(
+            "index.html",
+            b"<html><style>p{}</style><script src=/a.js></script></html>",
+        )]);
+        result.expect("a <style> element is fine under style-src 'unsafe-inline'");
+        fs::remove_dir_all(dir).ok();
     }
 
     #[test]

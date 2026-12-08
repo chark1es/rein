@@ -7260,9 +7260,11 @@ so expo-updates and EAS Update do not apply, and Tauri's updater plugin is deskt
   (`"create": false`) and the first page is never served before the choice.
 - **CSP hashes.** The built-in bundle's hashes are computed at compile time from its own HTML, so
   the provider returns none for a downloaded bundle, and staging refuses HTML with an inline
-  `<script>` or a `<style>` element, which would need them. Vite writes neither (a test reads
-  `apps/ui/index.html`), and the per-file `.js` hashes Tauri adds are covered by `script-src
-  'self'` anyway.
+  `<script>`, which would need one. Inline styles stay allowed: the phone's policy has `style-src
+  'unsafe-inline'`, and no nonce is added for a downloaded bundle to switch it off. Vite writes no
+  inline script (a test reads `apps/ui/index.html`), and the per-file `.js` hashes Tauri adds are
+  covered by `script-src 'self'` anyway. The publish script runs the same rule in JavaScript
+  (`packaging/scripts/ota-html-check.mjs`); both are tested against one case file.
 - **A runtime fingerprint, like Expo's runtimeVersion.** `scripts/ota-fingerprint.mjs` hashes the
   tracked native surface (the shell crate without icons, `apps/mobile/native`, the mobile
   `package.json` and the two scripts that shape the native projects), ignoring the app version so

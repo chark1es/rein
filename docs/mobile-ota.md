@@ -89,9 +89,10 @@ to a pre-release, so none of them can pick an `ota-*` release.
 3. **Unpack.** Only plain files and folders with relative paths are allowed;
    absolute paths, `..`, symlinks, hard links and device entries refuse the
    whole bundle. It is unpacked into a scratch folder, must have `index.html`
-   and no inline `<script>` or `<style>` (those need CSP hashes only the
-   built-in bundle gets), and is then renamed into `ota/bundles/<id>` in app
-   data.
+   and no inline `<script>` (it would need a CSP hash only the built-in bundle
+   gets; inline styles are fine under `style-src 'unsafe-inline'`), and is then
+   renamed into `ota/bundles/<id>` in app data. The publish script applies the
+   same rule first (`packaging/scripts/ota-html-check.mjs`).
 4. **Stage.** The bundle becomes `pending`, and the app shows one toast, "An
    update is ready", with **Restart**. It is not shown again for that update.
 5. **Apply.** The next cold start runs it. **Restart** runs it at once: the

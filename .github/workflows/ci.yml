@@ -523,6 +523,10 @@ jobs:
           [[ "${first}" =~ ^[0-9a-f]{64}$ ]] || { echo "not a SHA-256: ${first}" >&2; exit 1; }
           [[ "${first}" == "${second}" ]] || { echo "changed between runs: ${second}" >&2; exit 1; }
           node scripts/ota-fingerprint.mjs --env | grep -Eq '^REIN_OTA_EMBEDDED_ID=[0-9]+-[0-9a-f]{12}$'
+      # The publish check and the phone refuse the same HTML (ADR-120); the
+      # phone's side reads the same cases in its Rust tests.
+      - name: The publish-side inline-script check agrees with the phone
+        run: node packaging/scripts/ota-html-check.mjs --self-test
       - name: Release manifests render from per-architecture DMGs
         run: bash packaging/scripts/test-release-scripts.sh
       - name: Compose files keep an h4rn deployment on its database
