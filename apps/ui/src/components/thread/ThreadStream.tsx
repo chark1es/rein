@@ -1,6 +1,6 @@
-import { observeElementRect, useVirtualizer } from "@tanstack/react-virtual";
+import { observeElementRect, useVirtualizer, type VirtualItem } from "@tanstack/react-virtual";
 import { CircleCheckIcon, RotateCcwIcon, XIcon } from "lucide-react";
-import { useEffect, useMemo, useRef } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef } from "react";
 import { useTranslation } from "react-i18next";
 import { LoadingState, Skeleton } from "@/components/ui/skeleton";
 
@@ -153,6 +153,27 @@ export function ThreadReceipt({ summary, turns }: { summary: ThreadSummary; turn
   );
 }
 
+/** Where the reader left a thread's stream, so going back lands there. */
+type StreamPlace = { atBottom: boolean; offset: number; measurements: VirtualItem[] };
+
+/** How many threads' places are kept; the oldest is forgotten first. */
+const PLACES_MAX = 40;
+const places = new Map<string, StreamPlace>();
+
+function rememberPlace(threadId: string, place: StreamPlace): void {
+  places.delete(threadId);
+  places.set(threadId, place);
+  if (places.size > PLACES_MAX) {
+    const oldest = places.keys().next().value;
+    if (oldest !== undefined) places.delete(oldest);
+  }
+}
+
+/** For tests. */
+export function forgetStreamPlaces(): void {
+  places.clear();
+}
+
 /** The window's height, or 0 where there is no window. */
 function viewportHeight(): number {
   return typeof window === "undefined" ? 0 : window.innerHeight;
@@ -179,7 +200,12 @@ export function ThreadStream({
 }) {
   const { t } = useTranslation("thread");
   const scrollRef = useRef<HTMLDivElement | null>(null);
-  const atBottom = useRef(true);
+  // ThreadPane keys the stream by thread, so this is read once per thread
+  // shown: a thread opened again lands where it was left, measured rows and
+  // all, and one never visited (or left at its end) opens at its end
+  // (ADR-114).
+  const place = useRef(places.get(threadId)).current;
+  const atBottom = useRef(place?.atBottom ?? true);
   const focusTurn = useRef(0);
   const isPhone = useIsPhone();
 
@@ -226,6 +252,10 @@ export function ThreadStream({
     overscan: 4,
     paddingStart: isPhone ? 8 : 28,
     paddingEnd: 20,
+    // The first frame already shows the rows it will rest on: the newest, or
+    // the ones the reader left. Past the end, the range is the last rows.
+    initialOffset: place && !place.atBottom ? place.offset : Number.MAX_SAFE_INTEGER,
+    ...(place ? { initialMeasurementsCache: place.measurements } : {}),
     getItemKey: (index) => rows[index]?.key ?? index,
     // A scroller that measures 0 tall would get no rows at all (see
     // `measuredOrViewport`); the thread is never drawn as an empty stream.
@@ -250,6 +280,21 @@ export function ThreadStream({
         ? `${lastRow.key}:${lastRow.message.sending}:${lastRow.message.unsent ?? false}`
         : `${lastRow.key}:${lastRow.message.text.length}`
     : "";
+
+  // Before the first paint: rest at the end, or where the reader left it.
+  // Leaving remembers the place for the next visit.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: runs once per mount; the stream is keyed by thread
+  useLayoutEffect(() => {
+    if (place && !place.atBottom) virtualizer.scrollToOffset(place.offset);
+    else if (rows.length > 0) virtualizer.scrollToIndex(rows.length - 1, { align: "end" });
+    return () => {
+      rememberPlace(threadId, {
+        atBottom: atBottom.current,
+        offset: virtualizer.scrollOffset ?? 0,
+        measurements: virtualizer.takeSnapshot(),
+      });
+    };
+  }, []);
 
   // Follow the tail only while the reader is already at the bottom.
   // biome-ignore lint/correctness/useExhaustiveDependencies: signature is the content fingerprint that retriggers the tail follow

@@ -423,6 +423,9 @@ export function ThreadPane({ threadId }: { threadId: string }) {
         </div>
       ) : (
         <ThreadStream
+          // One stream per thread: its scroll place and "at the end" state
+          // never carry into another thread (ADR-114).
+          key={threadId}
           threadId={threadId}
           summary={summary}
           turns={turns}
