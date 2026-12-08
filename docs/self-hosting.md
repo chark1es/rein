@@ -445,9 +445,9 @@ with its own session, whatever its scopes; a daemon still needs `admin` over the
 computer's daemon also removes the desktop app that signed it in (`devices.host_machine_id`,
 migration `0013_device_computers.sql`), and device lists show the two as one computer. A token
 refresh may carry the app's current `device_name` and `platform`; the relay takes them unless a
-person renamed the device (`devices.name_set_by_person`). Upgrading the relay applies the migration;
-nothing is backfilled, so a desktop app is grouped with its computer from the next time it signs
-that computer in.
+person renamed the device (`devices.name_set_by_person`; migration `0014` marks names people gave
+before the upgrade). A desktop app's refresh also carries the machine its own daemon is signed in
+as, so an app and its computer are grouped from the app's next refresh after the upgrade.
 Devices signed in to one account reach that account's computers with no
 pairing at all (ADR-097). The relay links every signed-in phone, desktop app
 and browser to every computer of the account whose daemon says it admits them
