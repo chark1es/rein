@@ -15,9 +15,20 @@ All notable changes to rein are recorded here. The format follows
   routes that are gone; `docs/ux.md` is a third of its old length, and its HTML preview,
   notification and composer sections moved to their own pages. CI now fails on a Markdown link to a
   missing file or heading (`scripts/check-doc-links.mjs`).
+- **Threads open faster from your phone and the browser.** Opening a thread that lives on another
+  computer sends about a fifth of the data it did: the daemon leaves out the copies of the thread's
+  summary that made up most of the history (on a real thread, 2.6 MB in 11 round trips through
+  rein-connect became 546 KB in 3). A thread saved on this device is drawn while the live copy
+  loads, instead of first being read and then fetched. Pressing, focusing or hovering a thread
+  starts loading it before it opens. Needs a daemon from this release; an older one still works,
+  just without the smaller history.
 
 ### Fixed
 
+- **Opening a thread on the phone no longer leaves a black screen.** If a thread failed to draw,
+  the whole app disappeared and left the dark background. The thread screen now shows its header,
+  what went wrong and **Retry**. A thread whose list had not been given a size yet also drew nothing
+  until something resized it; it now draws its newest turns at once.
 - **The phone's Settings tab opens Settings.** On a phone the Settings and Hosts tabs both opened
   Hosts & devices, and no other Settings page could be reached. Settings now opens a grouped list
   of every Settings page, in the desktop sidebar's order, with MCP servers and Skills under Tools;

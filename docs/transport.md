@@ -85,6 +85,10 @@ Application frames larger than one record are fragmented. A Noise message is
 limited to 65 535 bytes, so `MAX_RECORD_PLAINTEXT` is 65 519 and
 `MAX_FRAGMENT_BYTES` is 65 479. The daemon's default maximum application frame
 is 512 KiB; larger frames are rejected rather than silently truncated.
+A thread's replay (`get_thread`) on such a session therefore comes in pages of at
+most 256 KiB of events; a client that asks with `skip_summaries` gets the
+transcript without `thread_upserted` events, which cost nothing against a page,
+so a long thread needs far fewer round trips (ADR-101).
 
 Padding to 256-byte buckets hides exact prompt and chunk sizes from the relay.
 It is not a defence against traffic analysis over time.
