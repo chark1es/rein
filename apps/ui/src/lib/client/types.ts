@@ -164,6 +164,13 @@ export interface Transport {
    * change. Only the secure transport has it; others reconnect instead.
    */
   redialNow?: () => void;
+  /**
+   * Like `redialNow`, for an app back from the background, where the socket
+   * in use may have died without a close: when it has not answered within
+   * 150 ms a replacement is dialed beside it on the same route, and
+   * whichever answers first carries the session (ADR-113).
+   */
+  resume?: () => void;
 }
 
 export type TransportContext = {
