@@ -208,6 +208,27 @@ describe("CommandPalette and side chats", () => {
     expect(screen.queryByText("Why is CI red?")).toBeNull();
   });
 
+  it("never finds a side chat when searching", async () => {
+    const side: ThreadSummary = {
+      ...summary,
+      thread_id: "side_1",
+      title: "Why is the deploy red?",
+      side_chat_of: "thread_1",
+    };
+    const other: ThreadSummary = {
+      ...summary,
+      thread_id: "thread_2",
+      title: "Make the deploy green",
+    };
+    renderPalette([turn()], summary, [side, other]);
+    const input = await waitFor(() => screen.getByRole("combobox"));
+    act(() => {
+      fireEvent.change(input, { target: { value: "deploy" } });
+    });
+    await waitFor(() => expect(screen.getByText("Make the deploy green")).toBeTruthy());
+    expect(screen.queryByText("Why is the deploy red?")).toBeNull();
+  });
+
   it("offers Turn into project for a chat but never for its side chat", async () => {
     extras.on = true;
     renderPalette([turn()], { ...summary, chat: true });
