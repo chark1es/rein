@@ -2524,8 +2524,7 @@ describe("NewThreadView drafts", () => {
 
     it("keeps a waiting stash when another prompt is stashed", async () => {
       await ready();
-      const stash = () =>
-        fireEvent.keyDown(textarea(), { key: "s", code: "KeyS", ctrlKey: true });
+      const stash = () => fireEvent.keyDown(textarea(), { key: "s", code: "KeyS", ctrlKey: true });
       fireEvent.change(textarea(), { target: { value: "first" } });
       stash();
       fireEvent.change(textarea(), { target: { value: "second" } });

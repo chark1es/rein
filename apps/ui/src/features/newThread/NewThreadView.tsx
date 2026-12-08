@@ -1046,7 +1046,10 @@ export function NewThreadView() {
     if (kept) {
       pushToast({
         variant: "info",
-        title: t("newThread.backgroundStashed", { title, shortcut: shortcutText("composer.stash") }),
+        title: t("newThread.backgroundStashed", {
+          title,
+          shortcut: shortcutText("composer.stash"),
+        }),
       });
       return;
     }
