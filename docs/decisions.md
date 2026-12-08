@@ -7238,11 +7238,15 @@ connection's forwarder checks against that device's scopes at the moment it forw
 relayed session is checked by the key its Noise handshake authenticated, exactly like a direct
 one. `started` and `finished` reach everyone; `output` (installer logs can carry links and codes)
 reaches `admin` connections; `prompt` reaches only the connection that started the step, while it
-holds `admin`. When that connection closes, the daemon hands the prompt to every `admin`
-connection (a `prompt` event at once, and in `GetHarnessSetup`), so a reloaded page can finish the
+holds `admin`. When that connection closes, or loses `admin` while it stays open (checked live,
+and pushed by a once-a-second check while the sign-in runs), the daemon hands the prompt to every
+`admin` connection (a `prompt` event, and in `GetHarnessSetup`), so a reloaded page can finish the
 sign-in. `GetHarnessSetup` stays `view` but leaves the prompt out for anyone the event would not
 reach. We chose any-admin takeover over cancelling the step on disconnect: a page reload must not
-throw away a half-finished sign-in, and `admin` is already the bar for starting one.
+throw away a half-finished sign-in, and `admin` is already the bar for starting one. Text that
+reaches everyone is rein's own: a sign-in error is a `SignInFailure` whose `message` never holds
+CLI output, and whose `detail` (the CLI's stderr tail or answer) goes out as an `admin`-only
+`output` line just before `finished`.
 
 **Set up all** (client side) installs every missing harness at once, then signs in the ones that
 need it one at a time, because each needs the person.

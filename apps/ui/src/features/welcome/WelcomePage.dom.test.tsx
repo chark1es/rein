@@ -128,6 +128,43 @@ describe("the Welcome page (ADR-116)", () => {
     expect(request).toHaveBeenCalledWith({ type: "cancel_harness_setup", harness: "codex" });
   });
 
+  it("shows what the CLI said under a failed sign-in, when the daemon sent it", () => {
+    resetWelcomeStoreForTests({
+      loaded: true,
+      rows: [row({ harness: "claude_code", signed_in: false })],
+    });
+    render(<WelcomePage />);
+    act(() => {
+      applyHarnessSetupEvent({
+        type: "started",
+        harness: "claude_code",
+        step: "sign_in",
+        command: "claude auth login",
+      });
+      applyHarnessSetupEvent({
+        type: "output",
+        harness: "claude_code",
+        step: "sign_in",
+        stream: "stderr",
+        line: "Network error: the sign-in server did not answer",
+      });
+      applyHarnessSetupEvent({
+        type: "finished",
+        harness: "claude_code",
+        step: "sign_in",
+        outcome: "failed",
+        message: "Claude Code could not finish signing in. Start sign-in again.",
+        info: row({ harness: "claude_code", signed_in: false }),
+      });
+    });
+    expect(
+      screen.getByText("Claude Code could not finish signing in. Start sign-in again."),
+    ).toBeTruthy();
+    expect(screen.getByRole("log").textContent).toBe(
+      "Network error: the sign-in server did not answer",
+    );
+  });
+
   it("puts the phone app's real download page and the web app in reach", () => {
     resetWelcomeStoreForTests({ loaded: true, rows: [row()] });
     render(<WelcomePage />);

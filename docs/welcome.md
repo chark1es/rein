@@ -62,13 +62,20 @@ sign-in with someone else's account, so they go to as few places as possible:
 
 | | Started / finished | Installer and sign-in output | Sign-in link and code |
 |---|---|---|---|
-| The window or device that pressed **Sign in** | Yes | Yes | Yes |
-| Another window or device with `admin` | Yes | Yes | Only once the one that started it has closed |
+| The window or device that pressed **Sign in** | Yes | Yes | Yes, while it keeps `admin` |
+| Another window or device with `admin` | Yes | Yes | Only once the one that started it has closed or lost `admin` |
 | A device without `admin` (view only, or linked through your account) | Yes | No | Never |
 
 This holds for a device on the LAN and one coming through the relay alike, and for a page opened
 later (the list it loads leaves the code out the same way). If the window that started a sign-in
-closes or reloads, any window with `admin` can finish it. **Cancel** stops the step for everyone,
+closes or reloads, or its device loses `admin` while the window stays open (a time-limited grant
+runs out, or it is paired again with fewer permissions), any window with `admin` can finish it; an
+open one is sent the code within a second, without reloading.
+
+"Started / finished" only ever says what happened in rein's own words: "Claude Code could not
+finish signing in", never what the CLI printed. A CLI can print a link or a code as it gives up,
+so its last words are sign-in output: windows with `admin` see them under the failure, and a
+device without `admin` does not. **Cancel** stops the step for everyone,
 and the row then shows the agent as it really is: a Cancel pressed after the installer had already
 finished still shows the agent installed.
 

@@ -236,11 +236,21 @@ function AgentDetail({
 }) {
   const { t } = useTranslation("welcome");
   const need = harnessNeed(row);
+  // What the command said as it failed. Only windows with `admin` are sent
+  // output, so a view-only device gets rein's sentence alone (ADR-116).
+  const lastWords = output && output.length > 0 ? output.slice(-VISIBLE_LINES) : null;
   const failure =
     result && result.outcome === "failed" && need !== "running" ? (
-      <p className="q-welcome-error" role="alert">
-        {result.message}
-      </p>
+      <>
+        <p className="q-welcome-error" role="alert">
+          {result.message}
+        </p>
+        {lastWords ? (
+          <pre className="q-welcome-log q-mono" role="log" aria-label={t("agents.output")}>
+            {lastWords.join("\n")}
+          </pre>
+        ) : null}
+      </>
     ) : null;
 
   if (need === "running") {

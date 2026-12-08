@@ -16,8 +16,9 @@ All notable changes to rein are recorded here. The format follows
   the phone app (a QR code to the latest release for Android; the web app for iPhone, which isn't
   in the App Store yet), signs this computer in to rein-connect so the phone finds it, and imports
   your existing projects. Open it again from Settings → General. A sign-in's link and code only
-  reach the window that started it (or another admin window once that one closes), never a device
-  without `admin`. See [docs/welcome.md](docs/welcome.md).
+  reach the window that started it (or another admin window once that one closes or loses
+  `admin`), never a device without `admin`; what a CLI printed as its sign-in failed shows only in
+  admin windows. See [docs/welcome.md](docs/welcome.md).
 - **Regenerate a thread's title.** **Regenerate title** in the thread menu or the palette asks the
   title model again; the title shimmers in the sidebar while it writes, and a rename you make
   meanwhile wins ([docs/thread-extras.md](docs/thread-extras.md), ADR-112).
