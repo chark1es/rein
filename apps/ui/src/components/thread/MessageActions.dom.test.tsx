@@ -8,6 +8,7 @@ import {
   MessageCopyButton,
   MessageShareButton,
   ThreadCite,
+  PRESS_RELEASE_MS,
   TOUCH_SETTLE_MS,
 } from "./MessageActions";
 
@@ -209,6 +210,58 @@ describe("ThreadCite", () => {
         prompt: "> cache is cold\n\n",
       });
       expect(screen.queryByRole("button", { name: "Quote in composer" })).toBeNull();
+    });
+
+    it("lets go of a press that ends off the action, so it never quotes a stale selection", () => {
+      render(<ThreadCite threadId="th_1" container={pane} />);
+      touchSelect("reply", 4, 18);
+      act(() => vi.advanceTimersByTime(TOUCH_SETTLE_MS));
+      const quote = screen.getByRole("button", { name: "Quote in composer" });
+      // The finger lands on Quote, the tap clears the selection, and the
+      // finger slides off and lifts elsewhere: no click follows.
+      fireEvent.pointerDown(quote);
+      act(() => {
+        window.getSelection()?.removeAllRanges();
+        document.dispatchEvent(new Event("selectionchange"));
+      });
+      fireEvent.pointerLeave(quote);
+      fireEvent.pointerUp(quote);
+      act(() => vi.advanceTimersByTime(PRESS_RELEASE_MS));
+      expect(screen.queryByRole("button", { name: "Quote in composer" })).toBeNull();
+    });
+
+    it("hides after a press that ended without a click once the selection goes", () => {
+      render(<ThreadCite threadId="th_1" container={pane} />);
+      touchSelect("reply", 4, 18);
+      act(() => vi.advanceTimersByTime(TOUCH_SETTLE_MS));
+      const quote = screen.getByRole("button", { name: "Quote in composer" });
+      fireEvent.pointerDown(quote);
+      fireEvent.lostPointerCapture(quote);
+      act(() => vi.advanceTimersByTime(PRESS_RELEASE_MS));
+      // The selection is still there, so the action stays for now...
+      expect(screen.getByRole("button", { name: "Quote in composer" })).toBeTruthy();
+      // ...and goes with it, as it would had it never been pressed.
+      act(() => {
+        window.getSelection()?.removeAllRanges();
+        document.dispatchEvent(new Event("selectionchange"));
+      });
+      expect(screen.queryByRole("button", { name: "Quote in composer" })).toBeNull();
+    });
+
+    it("still quotes when the click comes just after the finger lifts", () => {
+      render(<ThreadCite threadId="th_1" container={pane} />);
+      touchSelect("reply", 4, 18);
+      act(() => vi.advanceTimersByTime(TOUCH_SETTLE_MS));
+      const quote = screen.getByRole("button", { name: "Quote in composer" });
+      fireEvent.pointerDown(quote);
+      act(() => {
+        window.getSelection()?.removeAllRanges();
+        document.dispatchEvent(new Event("selectionchange"));
+      });
+      fireEvent.pointerUp(quote);
+      fireEvent.pointerLeave(quote);
+      fireEvent.click(screen.getByRole("button", { name: "Quote in composer" }));
+      expect(getState().ui.composerRestore).toMatchObject({ prompt: "> cache is cold\n\n" });
     });
 
     it("comes back under the selection once a scroll settles", () => {

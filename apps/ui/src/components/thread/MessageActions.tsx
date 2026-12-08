@@ -105,6 +105,12 @@ type Anchor = { text: string; top: number; left: number; touch: boolean };
 
 /** How long a touch selection must hold still before the action shows. */
 export const TOUCH_SETTLE_MS = 350;
+/**
+ * How long a press on Quote that ended waits for its click. A finger that
+ * lifts on the action is followed by a click; one that slid off or lifted
+ * elsewhere is not, and the press must not keep the action alive after it.
+ */
+export const PRESS_RELEASE_MS = 120;
 
 /**
  * Where the action sits: just under the selection's end, kept on screen. On
@@ -152,6 +158,26 @@ export function ThreadCite({
   const touch = useRef(false);
   // A press on the action itself: the tap may collapse the selection first.
   const pressing = useRef(false);
+  const release = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const clearRelease = useCallback(() => {
+    if (release.current) clearTimeout(release.current);
+    release.current = null;
+  }, []);
+  useEffect(() => clearRelease, [clearRelease]);
+  // The press is over: a selection that went while it lasted takes the
+  // action with it, so it can never quote text that is no longer selected.
+  const endPress = useCallback(() => {
+    clearRelease();
+    if (!pressing.current) return;
+    pressing.current = false;
+    const selection = window.getSelection();
+    if (!selection || selection.isCollapsed) setAnchor(null);
+  }, [clearRelease]);
+  // The finger lifted or left the action: give a click a moment to arrive.
+  const releasePress = useCallback(() => {
+    if (!pressing.current || release.current) return;
+    release.current = setTimeout(endPress, PRESS_RELEASE_MS);
+  }, [endPress]);
 
   const read = useCallback(() => {
     const selection = window.getSelection();
@@ -245,13 +271,16 @@ export function ThreadCite({
       // and on touch the tap may clear it anyway, so the text is kept here.
       onPointerDown={(event) => {
         event.preventDefault();
+        clearRelease();
         pressing.current = true;
       }}
-      onPointerCancel={() => {
-        pressing.current = false;
-      }}
+      onPointerUp={releasePress}
+      onPointerLeave={releasePress}
+      onLostPointerCapture={releasePress}
+      onPointerCancel={endPress}
       onMouseDown={(event) => event.preventDefault()}
       onClick={() => {
+        clearRelease();
         pressing.current = false;
         if (citeIntoComposer(threadId, anchor.text)) window.getSelection()?.removeAllRanges();
         setAnchor(null);
