@@ -73,6 +73,7 @@ import { draftPrompts } from "@/lib/composerHistory";
 import { type ComposerPicker, useComposerPicker } from "@/lib/composerPickers";
 import {
   type ComposerReference,
+  mergeReferences,
   readReferences,
   referenceKey,
   referencesKey,
@@ -1035,7 +1036,7 @@ export function NewThreadView() {
       session.setText(draft.text);
       setPrompt(draft.text);
       attachments.restore(sent.attachments ?? []);
-      writeReferences(refsKey, [...sentReferences, ...readReferences(refsKey)]);
+      writeReferences(refsKey, mergeReferences(sentReferences, readReferences(refsKey)));
       return;
     }
     const title = draft.text.trim().split("\n")[0]?.slice(0, 56) ?? "";
@@ -1070,7 +1071,7 @@ export function NewThreadView() {
     } else {
       drafts.writeNewThreadDraft(draft.host, draft.slotWorkspace, merged);
     }
-    writeReferences(refsKey, [...sentReferences, ...readReferences(refsKey)]);
+    writeReferences(refsKey, mergeReferences(sentReferences, readReferences(refsKey)));
     pushToast({ variant: "info", title: t("newThread.backgroundAppended", { title }) });
   };
 

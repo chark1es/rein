@@ -50,6 +50,14 @@ export function addReference(
   return [...list, reference];
 }
 
+/** `list` followed by `more`, one chip per reference and at most [`MAX_REFERENCES`]. */
+export function mergeReferences(
+  list: readonly ComposerReference[],
+  more: readonly ComposerReference[],
+): ComposerReference[] {
+  return [...list, ...more].reduce<ComposerReference[]>(addReference, []);
+}
+
 export function removeReference(
   list: readonly ComposerReference[],
   key: string,
@@ -264,6 +272,22 @@ export function subscribeReferences(key: string, listener: Listener): () => void
   return () => {
     set?.delete(listener);
   };
+}
+
+// Another tab's chips show here too: its write replaces what this page read.
+if (typeof window !== "undefined") {
+  window.addEventListener("storage", (event) => {
+    if (event.key === null) {
+      // Storage was cleared: every list is read again.
+      const keys = [...memory.keys()];
+      memory.clear();
+      for (const key of keys) for (const listener of listeners.get(key) ?? []) listener();
+      return;
+    }
+    if (!event.key.startsWith(STORAGE_PREFIX)) return;
+    memory.delete(event.key);
+    for (const listener of listeners.get(event.key) ?? []) listener();
+  });
 }
 
 /** Test hook: forget what this module read. */

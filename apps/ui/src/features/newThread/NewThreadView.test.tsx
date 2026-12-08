@@ -2498,6 +2498,30 @@ describe("NewThreadView drafts", () => {
       expect(textarea().value).toBe("first task");
     });
 
+    it("puts a refused background start's chips back once each", async () => {
+      resetReferenceMemory();
+      const key = referencesKey("new-thread", "host_a", DEFAULT_NEW_THREAD_WORKSPACE);
+      const chip = { kind: "thread" as const, threadId: "thr_a", host: "host_a", title: "Alpha" };
+      writeReferences(key, [chip]);
+      let finish: (ok: boolean) => void = () => undefined;
+      mock.createThread.mockImplementation(
+        () =>
+          new Promise<boolean>((resolve) => {
+            finish = resolve;
+          }),
+      );
+      await ready();
+      fireEvent.change(textarea(), { target: { value: "first task" } });
+      fireEvent.keyDown(textarea(), { key: "Enter", code: "Enter", ctrlKey: true, altKey: true });
+      await waitFor(() => expect(mock.createThread).toHaveBeenCalledTimes(1));
+      await waitFor(() => expect(readReferences(key)).toEqual([]));
+      // The same thread is referenced again while the start runs.
+      act(() => writeReferences(key, [chip]));
+      await act(async () => finish(false));
+      await waitFor(() => expect(textarea().value).toBe("first task"));
+      expect(readReferences(key)).toEqual([chip]);
+    });
+
     it("starts with the chips there when the file check ends, not the ones the press rendered", async () => {
       resetReferenceMemory();
       mock.createThread.mockResolvedValue(true);

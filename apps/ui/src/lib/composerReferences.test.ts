@@ -7,11 +7,13 @@ import {
   type ComposerReference,
   latestReply,
   MAX_REFERENCES,
+  mergeReferences,
   parseReferences,
   readReferences,
   referencesKey,
   resetReferenceMemory,
   serializeMessage,
+  subscribeReferences,
   threadIdFromLink,
   writeReferences,
 } from "@/lib/composerReferences";
@@ -137,6 +139,44 @@ describe("chips with the draft", () => {
     expect(readReferences(key)).toEqual([threadRef, prRef]);
     writeReferences(key, []);
     expect(window.localStorage.getItem(key)).toBeNull();
+  });
+
+  it("merge a list back without duplicates, up to the limit", () => {
+    const other: ComposerReference = { ...threadRef, threadId: "thr_2", title: "Other" };
+    expect(mergeReferences([threadRef, prRef], [prRef, other, threadRef])).toEqual([
+      threadRef,
+      prRef,
+      other,
+    ]);
+    const many = Array.from({ length: MAX_REFERENCES }, (_, index) => ({
+      ...prRef,
+      number: index,
+      url: `u${index}`,
+    }));
+    expect(mergeReferences([threadRef], many)).toHaveLength(MAX_REFERENCES);
+  });
+
+  it("follow another tab's write and a cleared storage", () => {
+    const key = referencesKey("thread", "h", "thr_9");
+    writeReferences(key, [threadRef]);
+    let calls = 0;
+    const unsubscribe = subscribeReferences(key, () => {
+      calls += 1;
+    });
+    // Another tab writes the same key: this page's cached copy is stale.
+    window.localStorage.setItem(key, JSON.stringify([prRef]));
+    window.dispatchEvent(new StorageEvent("storage", { key }));
+    expect(calls).toBe(1);
+    expect(readReferences(key)).toEqual([prRef]);
+
+    window.dispatchEvent(new StorageEvent("storage", { key: "rein.something-else" }));
+    expect(calls).toBe(1);
+
+    window.localStorage.clear();
+    window.dispatchEvent(new StorageEvent("storage", { key: null }));
+    expect(calls).toBe(2);
+    expect(readReferences(key)).toEqual([]);
+    unsubscribe();
   });
 
   it("drop anything malformed from storage", () => {
