@@ -9,8 +9,8 @@ enum GlanceStyle {
   static let accent = Color(
     UIColor { traits in
       traits.userInterfaceStyle == .dark
-        ? UIColor(red: 0x2A / 255, green: 0x71 / 255, blue: 0xD6 / 255, alpha: 1)
-        : UIColor(red: 0x1B / 255, green: 0x6A / 255, blue: 0xD4 / 255, alpha: 1)
+        ? UIColor(red: 42.0 / 255.0, green: 113.0 / 255.0, blue: 214.0 / 255.0, alpha: 1)
+        : UIColor(red: 27.0 / 255.0, green: 106.0 / 255.0, blue: 212.0 / 255.0, alpha: 1)
     })
 }
 

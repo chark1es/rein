@@ -54,7 +54,8 @@ struct AgentsWidgetView: View {
 
   var body: some View {
     content
-      .widgetURL(entry.snapshot?.lead?.link ?? URL(string: "rein://"))
+      // The first thread that needs you; with none, a tap just opens rein.
+      .widgetURL(entry.snapshot?.lead?.link)
       .glanceBackground()
   }
 
