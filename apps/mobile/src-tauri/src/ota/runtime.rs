@@ -677,7 +677,10 @@ mod tests {
             Some("1800000000-bbbbbbbbbbbb")
         );
         assert!(fifth.status().last_error.is_some());
-        assert_eq!(fifth.status().rolled_back.as_deref(), Some("1900000000-cccccccccccc"));
+        assert_eq!(
+            fifth.status().rolled_back.as_deref(),
+            Some("1900000000-cccccccccccc")
+        );
         // The blocked bundle is never downloaded again.
         assert_eq!(fifth.check(&newer, false), Outcome::UpToDate);
         assert!(
