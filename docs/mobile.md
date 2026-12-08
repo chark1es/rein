@@ -385,15 +385,17 @@ the shared UI has no platform branch beyond detecting the phone.
 
 ## iOS
 
-iOS is configured in `apps/mobile/src-tauri/tauri.conf.json` (bundle id, minimum iOS 16,
-`rein` URL scheme via `plugins.deep-link.mobile`) but **cannot be initialised or built on
+iOS is configured in `apps/mobile/src-tauri/tauri.conf.json` (bundle id, minimum iOS 16.2,
+the first release whose Live Activities carry a stale date, and the `rein` URL scheme via
+`plugins.deep-link.mobile`) but **cannot be initialised or built on
 Linux**: every `tauri ios` command is macOS-only. The CI job `mobile-ios` runs on
 `macos-latest` and does:
 
 ```sh
 swift test --package-path apps/mobile/native/ios-notifications
+swift test --package-path apps/mobile/native/ios-widgets
 bun run --cwd apps/mobile tauri ios init --ci
-scripts/mobile-ios-notifications.sh
+REIN_IOS_WIDGETS=1 scripts/mobile-ios-notifications.sh
 bun run --cwd apps/mobile tauri ios build --debug --ci --target aarch64-sim
 ```
 

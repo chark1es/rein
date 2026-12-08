@@ -578,7 +578,10 @@ jobs:
       # A signed build needs the Apple Distribution certificate (IOS_*), the
       # App Store provisioning profiles for the app and its notification
       # extension (IOS_APP_PROFILE, IOS_NSE_PROFILE) and an App Store Connect
-      # API key for the upload.
+      # API key for the upload. The widget extension (ADR-118) ships only when
+      # its profile (IOS_WIDGETS_PROFILE) is set too: its App ID and the App
+      # Group `group.dev.spwnd.rein` must exist first, and the app's profile
+      # must then include that App Group.
       - name: Detect Apple signing credentials
         env:
           IOS_CERTIFICATE: ${{ github.event_name == 'push' && secrets.IOS_CERTIFICATE || '' }}
@@ -589,7 +592,14 @@ jobs:
           ASC_ISSUER: ${{ github.event_name == 'push' && secrets.APPLE_API_ISSUER || '' }}
           IOS_APP_PROFILE: ${{ github.event_name == 'push' && secrets.IOS_APP_PROFILE || '' }}
           IOS_NSE_PROFILE: ${{ github.event_name == 'push' && secrets.IOS_NSE_PROFILE || '' }}
+          IOS_WIDGETS_PROFILE: ${{ github.event_name == 'push' && secrets.IOS_WIDGETS_PROFILE || '' }}
         run: |
+          if [[ -n "${IOS_WIDGETS_PROFILE}" ]]; then
+            echo "REIN_IOS_WIDGETS=1" >>"$GITHUB_ENV"
+          else
+            echo "REIN_IOS_WIDGETS=0" >>"$GITHUB_ENV"
+            echo "IOS_WIDGETS_PROFILE is not set; the widget extension is left out"
+          fi
           if [[ -n "${IOS_CERTIFICATE}" && -n "${IOS_CERTIFICATE_PASSWORD}" && -n "${APPLE_TEAM_ID}" \
                 && -n "${ASC_KEY}" && -n "${ASC_KEY_ID}" && -n "${ASC_ISSUER}" \
                 && -n "${IOS_APP_PROFILE}" && -n "${IOS_NSE_PROFILE}" ]]; then
@@ -600,7 +610,7 @@ jobs:
           fi
       - name: Initialise the iOS project
         run: bun run --cwd apps/mobile tauri ios init --ci
-      - name: Add the Notification Service Extension
+      - name: Add the Notification Service Extension (and the widget extension)
         env:
           APPLE_DEVELOPMENT_TEAM: ${{ github.event_name == 'push' && secrets.APPLE_TEAM_ID || '' }}
           REIN_IOS_SIGNING_STYLE: ${{ env.REIN_HAS_APPLE_SIGNING == 'true' && 'Manual' || 'Automatic' }}
@@ -666,13 +676,16 @@ jobs:
         env:
           IOS_APP_PROFILE: ${{ github.event_name == 'push' && secrets.IOS_APP_PROFILE || '' }}
           IOS_NSE_PROFILE: ${{ github.event_name == 'push' && secrets.IOS_NSE_PROFILE || '' }}
+          IOS_WIDGETS_PROFILE: ${{ github.event_name == 'push' && secrets.IOS_WIDGETS_PROFILE || '' }}
           APPLE_TEAM_ID: ${{ github.event_name == 'push' && secrets.APPLE_TEAM_ID || '' }}
         run: |
           dir="${HOME}/Library/MobileDevice/Provisioning Profiles"
           mkdir -p "${dir}"
           map="${RUNNER_TEMP}/rein-profiles.tsv"
           : >"${map}"
-          for profile in "${IOS_APP_PROFILE}" "${IOS_NSE_PROFILE}"; do
+          profiles=("${IOS_APP_PROFILE}" "${IOS_NSE_PROFILE}")
+          if [[ "${REIN_IOS_WIDGETS}" == "1" ]]; then profiles+=("${IOS_WIDGETS_PROFILE}"); fi
+          for profile in "${profiles[@]}"; do
             file="${RUNNER_TEMP}/rein-profile.mobileprovision"
             printf '%s' "${profile}" | base64 --decode >"${file}"
             decoded="${RUNNER_TEMP}/rein-profile.plist"
@@ -685,11 +698,14 @@ jobs:
             rm -f "${decoded}"
           done
           python3 - "${map}" "${APPLE_TEAM_ID}" \
-            apps/mobile/src-tauri/gen/apple/ExportOptions.plist <<'PY'
+            apps/mobile/src-tauri/gen/apple/ExportOptions.plist "${REIN_IOS_WIDGETS}" <<'PY'
           import plistlib, sys
           rows = [line.rstrip("\n").split("\t") for line in open(sys.argv[1]) if line.strip()]
           profiles = {bundle: uuid for bundle, uuid in rows}
-          for bundle in ("dev.spwnd.rein", "dev.spwnd.rein.notifications"):
+          bundles = ["dev.spwnd.rein", "dev.spwnd.rein.notifications"]
+          if sys.argv[4] == "1":
+              bundles.append("dev.spwnd.rein.widgets")
+          for bundle in bundles:
               if bundle not in profiles:
                   sys.exit(f"no App Store profile for {bundle}; got {sorted(profiles)}")
           with open(sys.argv[3], "wb") as out:

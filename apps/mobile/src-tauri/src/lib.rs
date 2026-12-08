@@ -12,6 +12,8 @@
 //!   a thread, and forward the OIDC callback;
 //! - QR scanning through the barcode-scanner plugin (called by the UI);
 //! - `share_text`: the system share sheet for a reply (ADR-118);
+//! - `glance_status` / `glance_sync`: the iPhone's widget and Live Activity
+//!   (ADR-118);
 //! - the Android back button, mapped onto WebView history in MainActivity.
 //!
 //! The daemon itself does not run on the phone; the app connects to a daemon on
@@ -31,6 +33,8 @@ tauri::ios_plugin_binding!(init_plugin_rein_secret_store);
 tauri::ios_plugin_binding!(init_plugin_rein_push);
 #[cfg(target_os = "ios")]
 tauri::ios_plugin_binding!(init_plugin_rein_share);
+#[cfg(target_os = "ios")]
+tauri::ios_plugin_binding!(init_plugin_rein_glance);
 
 /// The DOM event the UI's client treats as a wake (`APP_RESUMED_EVENT` in
 /// `apps/ui/src/lib/client/client.ts`).
@@ -82,6 +86,55 @@ fn validate_share(text: &str, title: Option<&str>) -> Result<Option<String>, Str
         return Err(format!("the title is longer than {MAX_SHARE_TITLE} bytes"));
     }
     Ok(title.map(str::to_string))
+}
+
+/// The iPhone's widget and Live Activity (ADR-118).
+#[cfg(target_os = "ios")]
+struct GlanceBridge(PluginHandle<tauri::Wry>);
+
+/// Upper bound for a glance snapshot: four rows and their words.
+const MAX_GLANCE_SNAPSHOT: usize = 16 * 1024;
+
+/// What the iOS build can show; every field is false on other targets.
+#[derive(serde::Serialize, serde::Deserialize, Default, Debug, PartialEq)]
+#[serde(rename_all = "camelCase")]
+struct GlanceStatusValue {
+    #[serde(default)]
+    widgets: bool,
+    #[serde(default)]
+    live_activities: bool,
+    #[serde(default)]
+    live_activities_allowed: bool,
+}
+
+#[cfg(target_os = "ios")]
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct GlanceSyncArgs<'a> {
+    /// The snapshot as JSON text; the Swift side decodes it itself.
+    snapshot: &'a str,
+    live_activity: bool,
+}
+
+/// Checks the UI's snapshot and returns it as JSON text for the extension.
+///
+/// Only the shape is checked here (an object of the version the extension
+/// reads, within the size bound); the extension decodes the fields itself and
+/// treats a snapshot it cannot read as no snapshot.
+fn encode_glance(snapshot: &serde_json::Value) -> Result<String, String> {
+    let object = snapshot
+        .as_object()
+        .ok_or_else(|| "the glance snapshot is not an object".to_string())?;
+    if object.get("v").and_then(serde_json::Value::as_u64) != Some(1) {
+        return Err("the glance snapshot is not version 1".into());
+    }
+    let text = serde_json::to_string(snapshot).map_err(|error| error.to_string())?;
+    if text.len() > MAX_GLANCE_SNAPSHOT {
+        return Err(format!(
+            "the glance snapshot is larger than {MAX_GLANCE_SNAPSHOT} bytes"
+        ));
+    }
+    Ok(text)
 }
 
 /// The command's answer on every target; the host build reports unavailable.
@@ -464,6 +517,58 @@ fn share_text(app: tauri::AppHandle, text: String, title: Option<String>) -> Res
     }
 }
 
+/// Reports whether this build has the widget extension and can start a Live
+/// Activity. Only an iOS build with the extension says yes (ADR-118).
+#[tauri::command]
+fn glance_status(app: tauri::AppHandle) -> Result<GlanceStatusValue, String> {
+    #[cfg(target_os = "ios")]
+    {
+        let bridge = app.state::<GlanceBridge>();
+        bridge
+            .0
+            .run_mobile_plugin::<GlanceStatusValue>("glanceStatus", ())
+            .map_err(|error| error.to_string())
+    }
+
+    #[cfg(not(target_os = "ios"))]
+    {
+        let _ = app;
+        Ok(GlanceStatusValue::default())
+    }
+}
+
+/// Hands the widget and the Live Activity a new snapshot of the agents that
+/// need the person and those working. A no-op off iOS.
+#[tauri::command]
+fn glance_sync(
+    app: tauri::AppHandle,
+    snapshot: serde_json::Value,
+    live_activity: bool,
+) -> Result<(), String> {
+    let text = encode_glance(&snapshot)?;
+
+    #[cfg(target_os = "ios")]
+    {
+        let bridge = app.state::<GlanceBridge>();
+        bridge
+            .0
+            .run_mobile_plugin::<()>(
+                "glanceSync",
+                GlanceSyncArgs {
+                    snapshot: &text,
+                    live_activity,
+                },
+            )
+            .map_err(|error| error.to_string())
+    }
+
+    #[cfg(not(target_os = "ios"))]
+    {
+        let _ = (app, text, live_activity);
+        Ok(())
+    }
+}
+
 /// Returns the `rein://` URLs that launched this process, if any.
 ///
 /// Android delivers a cold-start deep link through the launching intent rather
@@ -568,6 +673,22 @@ pub fn run() {
                 })
                 .build(),
         )
+        .plugin(
+            tauri::plugin::Builder::<tauri::Wry>::new("rein-glance")
+                .setup(|app, api| {
+                    #[cfg(target_os = "ios")]
+                    {
+                        let handle = api.register_ios_plugin(init_plugin_rein_glance)?;
+                        app.manage(GlanceBridge(handle));
+                    }
+                    #[cfg(not(target_os = "ios"))]
+                    {
+                        let _ = (app, api);
+                    }
+                    Ok(())
+                })
+                .build(),
+        )
         .invoke_handler(tauri::generate_handler![
             secret_get,
             secret_set,
@@ -582,6 +703,8 @@ pub fn run() {
             push_reconcile_live,
             push_take_pending_link,
             share_text,
+            glance_status,
+            glance_sync,
             deep_link_current,
             preview::preview_capabilities,
             preview::preview_prepare,

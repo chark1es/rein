@@ -31,9 +31,16 @@ let package = Package(
       type: .static,
       targets: ["ReinShare"]
     ),
+    .library(
+      name: "rein-glance",
+      type: .static,
+      targets: ["ReinGlancePlugin"]
+    ),
   ],
   dependencies: [
-    .package(name: "Tauri", path: "../.tauri/tauri-api")
+    .package(name: "Tauri", path: "../.tauri/tauri-api"),
+    // The snapshot model the widget extension shares (ADR-118).
+    .package(name: "rein-widgets", path: "../ios-widgets"),
   ],
   targets: [
     .target(
@@ -56,6 +63,14 @@ let package = Package(
         .byName(name: "Tauri")
       ],
       path: "Sources/ReinShare"
+    ),
+    .target(
+      name: "ReinGlancePlugin",
+      dependencies: [
+        .byName(name: "Tauri"),
+        .product(name: "ReinGlance", package: "rein-widgets"),
+      ],
+      path: "Sources/ReinGlancePlugin"
     ),
     .testTarget(
       name: "ReinPushTests",
