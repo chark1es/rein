@@ -12,10 +12,10 @@ All notable changes to rein are recorded here. The format follows
   meanwhile wins ([docs/thread-extras.md](docs/thread-extras.md), ADR-112).
 - **Move a thread to another project, or turn a chat into a project.** The conversation moves and
   the next turn runs in the new folder with the conversation handed over; files stay where they
-  were. **Undo** moves it back only to a project on the same computer. Its side chats and subagents move with it, including one asked as the move starts.
-  Refused while a turn runs in the thread or in any of them, each time saying why. Only a project
-  on the thread's own computer is a destination, and an imported or forked thread is grouped under
-  its new project. A chat's folder can become a project in place and shows in the sidebar at once;
+  were. **Undo** moves it back only to a project on the same computer. Its side chats and
+  subagents move with it, including one asked as the move starts. Refused while a turn runs in the
+  thread or in any of them, each time saying why. Only a project on the thread's own computer is a
+  destination, and an imported or forked thread is grouped under its new project. A chat's folder can become a project in place and shows in the sidebar at once;
   a side chat or a chat on another host cannot, and a failed attempt leaves no stray project.
 - **Side chats.** Send `/btw <question>` (or `/side`) to ask about a thread without adding to it.
   The answer appears in the right panel's **Side chat** tab, and **Add to chat** quotes it into the
@@ -34,6 +34,12 @@ All notable changes to rein are recorded here. The format follows
 - **Richer thread rows.** A row shows its linked pull request with its checks, and the providers a
   thread used before a switch as a small stack behind its harness logo. **Settings → Threads →
   Thread rows** chooses what line two shows.
+- **The phone app updates its interface without a store update.** A fix to rein's screens no
+  longer waits for App Store or Play review: the phone downloads a signed newer interface in the
+  background and uses it from the next start, or at once with **Restart** in the "An update is
+  ready" notice. Settings → About shows which interface is running and has **Check for updates**.
+  An update that fails to start is rolled back on the next launch and never tried again. Native
+  changes still come through the stores (ADR-120, [docs/mobile-ota.md](docs/mobile-ota.md)).
 - **Running threads survive updates, crashes and reboots.** A turn rein cut short by a restart now
   continues on its own once rein is back, in the same conversation, where the agent can resume it
   (Claude Code, Codex, OpenCode, Antigravity, and ACP agents that can load a session). The others,

@@ -157,6 +157,12 @@
     "confirmAction": "再起動",
     "confirmBodyContinue_other": "{{count, number}} 件のスレッドが実行中です。rein の再起動中は一時停止します。{{version}} では、ほとんどは自動で続行し、残りは「続行」を押すまで待機します。"
   },
+  "ota": {
+    "ready": "アップデートの準備ができました",
+    "readyBody": "次に rein を開いたときに使われます。",
+    "restart": "再起動",
+    "applyFailed": "アップデートで再起動できませんでした。"
+  },
   "errors": {
     "notConnected": {
       "message": "デーモンに接続されていません。",
