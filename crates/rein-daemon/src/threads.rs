@@ -12421,13 +12421,14 @@ impl ThreadManager {
                     // continues it (ADR-117). The harness is stopped below
                     // with the same signal a quit sends it, which every
                     // adapter's CLI handles by saving its conversation.
+                    let before = record.meta.restart.interrupted.clone();
                     record.meta.restart.interrupted = restart_mark(
                         &record,
                         &turn_id,
                         crate::journal::RestartCause::Stopped,
                         self.now(),
                     );
-                    let _ = self
+                    let settled = self
                         .inner
                         .settle_turn_locked(
                             &mut record,
@@ -12435,6 +12436,11 @@ impl ThreadManager {
                             TurnEnd::new(TurnStatus::Interrupted, Usage::default()),
                         )
                         .await;
+                    // Another path ended the turn first (it finished): there
+                    // is nothing to continue.
+                    if !settled {
+                        record.meta.restart.interrupted = before;
+                    }
                 }
                 let thread_id = record.meta.thread_id.clone();
                 // `detach_session` is the one place that stops the pump.
