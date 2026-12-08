@@ -1,0 +1,90 @@
+# rein documentation
+
+Every page in this folder, by what you want to do. Each page describes what the code does
+today; if one disagrees with the app, the page is wrong. Building and running rein from source is
+in the [root README](../README.md).
+
+## Product and design
+
+- [PRODUCT.md](../PRODUCT.md): who rein is for, what it promises, and the principles behind it.
+- [DESIGN.md](../DESIGN.md): the Quiet native design system: tokens, type, layout, components.
+- [ux.md](ux.md): the frame, the thread lifecycle (Pinned, Active, Working, Snoozed, Settled), the
+  keyboard map, and the rules for states, errors and wording.
+- [PRIVACY.md](../PRIVACY.md): the privacy policy (the website's `/privacy/` renders it).
+- [design/brand](../design/brand/README.md): the logo and app icon sources.
+
+## Getting started and self-hosting
+
+- [self-hosting.md](self-hosting.md): run the `rein-connect` relay yourself: compose, OIDC
+  providers, every setting, upgrading an h4rn deployment.
+- [release.md](release.md): what a release ships, how a tag becomes one, update signing, the
+  secrets it needs, and rollback.
+
+## Using rein
+
+- [composer.md](composer.md): the reply box: drafts, model and permission controls, `@` files,
+  `/` commands, the queue and the offline outbox.
+- [worktrees.md](worktrees.md): start a thread in its own git checkout, from origin or a local
+  branch.
+- [diffs.md](diffs.md): the IDE's four diff sources (Uncommitted, Turn, Branch, Commits) and line
+  comments.
+- [git-actions.md](git-actions.md): the git button: commit, push and open a pull request in one
+  click.
+- [fork.md](fork.md): start a new thread from a finished point in another one.
+- [rewind.md](rewind.md): edit an earlier prompt and rewind the thread (and optionally the files).
+- [provider-switch.md](provider-switch.md): move a thread to another harness between turns.
+- [models.md](models.md): where model lists come from and why rein never names a model itself.
+- [import.md](import.md): turn conversations Claude Code and Codex already saved into threads.
+- [subagents.md](subagents.md): child threads, delegation and the subagent tree.
+- [guest-links.md](guest-links.md): let one teammate follow one thread in a browser.
+- [scheduled-tasks.md](scheduled-tasks.md): run prompts on a schedule or from a webhook.
+- [text-generation.md](text-generation.md): thread titles written by a model.
+- [html-preview.md](html-preview.md): the sandboxed Preview tab for HTML an agent wrote.
+- [notifications.md](notifications.md): desktop and browser notifications, and when they stay
+  quiet.
+- [memory.md](memory.md): cross-harness memory (Labs, off by default).
+
+## Phone and connectivity
+
+- [mobile.md](mobile.md): the Android and iOS app: how it starts, pairing, demo mode, and building
+  and running it.
+- [mobile-notifications.md](mobile-notifications.md): phone alerts through Connect, and Android
+  Live Updates.
+- [transport.md](transport.md): the end-to-end encrypted, multipath connection between a device
+  and a daemon, and what the relay can see.
+
+## Integrations
+
+- [forges.md](forges.md): pull requests and issues on GitHub, GitLab, Gitea, Forgejo, Bitbucket
+  Cloud and Azure DevOps.
+- [mcp.md](mcp.md): the MCP hub every harness session gets, and sharing servers across machines.
+- [skills.md](skills.md): the skill registry and how each harness receives skills.
+- [cliproxyapi.md](cliproxyapi.md): putting CLIProxyAPI in front of harnesses.
+- [acp.md](acp.md): running any Agent Client Protocol command as a harness.
+- [outside-agents.md](outside-agents.md): tools for agents rein runs, and OAuth access for agents
+  it did not start.
+- [research/cliproxyapi.md](research/cliproxyapi.md) and
+  [research/orbitid.md](research/orbitid.md): the source studies the CLIProxyAPI and OrbitID
+  integrations were built on.
+
+## Internals
+
+- [metering.md](metering.md): the usage ledger, account limits and automatic resume after a rate
+  limit.
+- [i18n.md](i18n.md): how strings are translated (en, zh-CN, es, ja) and the guard tests.
+- [upstream-ui-sdk.md](upstream-ui-sdk.md): UI SDK bugs rein works around, and when to remove the
+  workarounds.
+
+## Decisions
+
+- [decisions.md](decisions.md): every architecture decision record (ADR-001 onward). A replaced
+  ADR stays, and its status names the one that replaced it.
+
+## Keeping docs tidy
+
+- `node scripts/check-doc-links.mjs` fails on a relative Markdown link to a missing file or heading;
+  CI runs it when Markdown changes.
+- Feature pages keep their paths (`docs/<name>.md`), because code comments and other pages link to
+  them. Add a new page to this index.
+- Point-in-time material (review rounds, audits, screenshots) belongs in the pull request that used
+  it, not in this folder.

@@ -1,8 +1,10 @@
 # rein — Architecture Decision Records
 
 Statuses: **Accepted** = decided by the lead engineer, final for v1. **Proposed** = recommended
-by the architecture research, still open to objection. Everything below elaborates the verdicts
-in [research.md](research.md) and the detail documents in [research/](research/).
+by the architecture research, still open to objection. The early ADRs elaborate the verdicts of
+the 2026-11-12 research synthesis (`docs/research.md`, removed in the 2026-12 docs cleanup and kept
+in git history); the source studies that still back a live integration are in
+[research/](research/). An ADR that a later one replaced says so in its status line.
 
 ---
 

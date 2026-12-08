@@ -1,6 +1,6 @@
 # Encrypted multipath transport
 
-This document describes the Phase 3 transport: how a device and a daemon
+This document describes the transport: how a device and a daemon
 establish an end-to-end encrypted session, how that session survives packet
 loss and path changes, and what the relay can and cannot see. The decisions
 behind it are [ADR-009](decisions.md#adr-009-multipath-transport-with-a-path-agnostic-session-layer),

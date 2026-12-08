@@ -1,6 +1,6 @@
 # Metering and auto-resume
 
-Phase 5 adds a durable usage ledger, provider-limit tracking and automatic
+rein keeps a durable usage ledger, provider-limit tracking and automatic
 resume after a rate limit (ADR-024). The ledger is local first: every turn is
 metered from the harness event stream, stored in SQLite next to the daemon's
 other data, and only then synced to rein-connect. Proxy reports are enrichment,
