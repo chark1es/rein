@@ -136,14 +136,23 @@ export function isOpenThread(threadId: string, state: State = getState()): boole
 
 /**
  * Phone screens push a thread over the inbox, so finishing one returns there
- * rather than opening the next; only wider layouts advance.
+ * rather than opening the next; only wider layouts advance. Every path that
+ * moves on (settle, sweep, send-and-next) asks this.
  */
-function advancesHere(): boolean {
+export function advancesHere(): boolean {
   try {
     return !window.matchMedia("(max-width: 639px)").matches;
   } catch {
     return true;
   }
+}
+
+/**
+ * Send and go to next: the move to plan when a send leaves `threadId`, or
+ * null on a phone, where the person stays on the thread they wrote in.
+ */
+export function planSendAndNext(threadId: string): ForwardPlan | null {
+  return advancesHere() ? planForward(threadId, { wrap: false }) : null;
 }
 
 /**

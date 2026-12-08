@@ -16,7 +16,7 @@ import { threadTrayKey } from "@/features/attachments/persistence";
 import { FILE_ACCEPT } from "@/features/attachments/picker";
 import { useAttachmentDrafts, useAttachShortcut } from "@/features/attachments/use-attachments";
 import { useWorkspaceFiles } from "@/features/composer/workspaceFiles";
-import { isOpenThread, planForward } from "@/features/threads/flow";
+import { isOpenThread, planSendAndNext } from "@/features/threads/flow";
 import type { QueuedMessage, ThreadSummary } from "@/gen";
 import { useIsPhone } from "@/hooks/use-media-query";
 import { isTurnRunning } from "@/lib/agent";
@@ -472,7 +472,8 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
     /** Where in history this send started; a newer recall replaces the restore. */
     const submittedHistoryIndex = historyIndex.current;
     // Planned now, while this thread still sits where the person saw it.
-    const advance = next ? planForward(submittedThread, { wrap: false }) : null;
+    // Phones never advance (ADR-110): the thread stays open after the send.
+    const advance = next ? planSendAndNext(submittedThread) : null;
     // The button and the send shortcut agree: a running turn on a harness with
     // mid-turn input now gets Steer when the client's default says so; the
     // opposite shortcut always means the other action.

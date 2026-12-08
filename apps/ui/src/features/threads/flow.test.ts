@@ -45,6 +45,7 @@ import {
   forwardCandidates,
   newDraftTarget,
   planForward,
+  planSendAndNext,
   renderedThreadOrder,
   settleAndAdvance,
   settleManyAndAdvance,
@@ -230,6 +231,33 @@ describe("settle then next", () => {
     seed([], "a1");
     actions.settle.mockImplementation(async (id: string) => id !== "a1");
     await settleManyAndAdvance(["a1", "a2"]);
+    expect(routeId()).toBe("a1");
+  });
+});
+
+describe("on a phone", () => {
+  const phone = (matches: boolean) =>
+    vi.stubGlobal(
+      "matchMedia",
+      vi.fn((query: string) => ({ matches: matches && query.includes("max-width"), media: query })),
+    );
+  afterEach(() => vi.unstubAllGlobals());
+
+  it("plans no move for send-and-next, so the thread stays open", () => {
+    seed([], "a1");
+    phone(true);
+    expect(planSendAndNext("a1")).toBeNull();
+    phone(false);
+    const go = planSendAndNext("a1");
+    expect(go).not.toBeNull();
+    go?.();
+    expect(routeId()).toBe("a2");
+  });
+
+  it("settles without moving on", async () => {
+    seed([], "a1");
+    phone(true);
+    await settleAndAdvance("a1");
     expect(routeId()).toBe("a1");
   });
 });

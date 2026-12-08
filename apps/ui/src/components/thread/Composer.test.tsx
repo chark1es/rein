@@ -165,6 +165,18 @@ vi.mock("@/features/proxy/proxyStore", () => ({
   proxyModelsFor: () => [],
 }));
 
+/** Send and go to next: the planned move, and whether the thread is still open. */
+const flow = vi.hoisted(() => ({
+  advance: vi.fn(),
+  planSendAndNext: vi.fn(),
+  open: true,
+}));
+
+vi.mock("@/features/threads/flow", () => ({
+  planSendAndNext: flow.planSendAndNext,
+  isOpenThread: () => flow.open,
+}));
+
 vi.mock("@/hooks/use-media-query", () => ({
   useIsPhone: () => mock.state.ui.phone,
 }));
@@ -408,6 +420,10 @@ beforeEach(() => {
   mock.toggleView.mockReset();
   mock.setPanelTab.mockReset();
   mock.openNewThread.mockReset();
+  flow.advance.mockReset();
+  flow.planSendAndNext.mockReset();
+  flow.planSendAndNext.mockImplementation(() => flow.advance);
+  flow.open = true;
   clearWorkspaceFilesCache();
   stubWorkspaceFiles();
 });
@@ -509,6 +525,62 @@ describe("Composer drafts and history", () => {
       expect.objectContaining({ steer: false }),
     );
     expect(readThreadDraft(HOST, THREAD)).toBe("");
+  });
+
+  it("sends and opens the next thread with Cmd/Ctrl+Enter in an idle thread", async () => {
+    mock.sendMessage.mockResolvedValue("sent");
+    renderComposer({ agent_state: "idle" });
+    const input = textarea();
+    fireEvent.change(input, { target: { value: "done here" } });
+    fireEvent.keyDown(input, { key: "Enter", metaKey: true });
+
+    await waitFor(() => expect(flow.advance).toHaveBeenCalledTimes(1));
+    expect(flow.planSendAndNext).toHaveBeenCalledWith(THREAD);
+    expect(mock.sendMessage).toHaveBeenCalledWith(
+      THREAD,
+      "done here",
+      [],
+      expect.objectContaining({ steer: false }),
+    );
+    // The move comes after the send landed.
+    expect(mock.sendMessage.mock.invocationCallOrder[0]).toBeLessThan(
+      flow.advance.mock.invocationCallOrder[0] ?? 0,
+    );
+  });
+
+  it("stays on the thread when plain Enter sends, the send fails, or another thread is open", async () => {
+    mock.sendMessage.mockResolvedValue("sent");
+    renderComposer({ agent_state: "idle" });
+    const input = textarea();
+    fireEvent.change(input, { target: { value: "plain" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+    await waitFor(() => expect(input.value).toBe(""));
+    expect(flow.planSendAndNext).not.toHaveBeenCalled();
+
+    mock.sendMessage.mockResolvedValue("failed");
+    fireEvent.change(input, { target: { value: "lost" } });
+    fireEvent.keyDown(input, { key: "Enter", ctrlKey: true });
+    await waitFor(() => expect(mock.sendMessage).toHaveBeenCalledTimes(2));
+    expect(flow.advance).not.toHaveBeenCalled();
+
+    mock.sendMessage.mockResolvedValue("sent");
+    flow.open = false;
+    fireEvent.change(input, { target: { value: "elsewhere" } });
+    fireEvent.keyDown(input, { key: "Enter", ctrlKey: true });
+    await waitFor(() => expect(input.value).toBe(""));
+    expect(flow.advance).not.toHaveBeenCalled();
+  });
+
+  it("does not move on when the layout plans no move (a phone)", async () => {
+    mock.sendMessage.mockResolvedValue("sent");
+    flow.planSendAndNext.mockImplementation(() => null);
+    renderComposer({ agent_state: "idle" });
+    const input = textarea();
+    fireEvent.change(input, { target: { value: "on a phone" } });
+    fireEvent.keyDown(input, { key: "Enter", metaKey: true });
+    await waitFor(() => expect(input.value).toBe(""));
+    expect(mock.sendMessage).toHaveBeenCalledTimes(1);
+    expect(flow.advance).not.toHaveBeenCalled();
   });
 
   it("lets a text reply be written and sent while the host reconnects (ADR-093)", async () => {
@@ -1939,6 +2011,8 @@ describe("follow-up behaviour and queued messages", () => {
         }),
       ),
     );
+    // While a turn runs, Cmd/Ctrl+Enter keeps its meaning and stays put.
+    expect(flow.planSendAndNext).not.toHaveBeenCalled();
   });
 
   it("shows Queue, not Steer, while the computer is out of reach (ADR-093)", async () => {
