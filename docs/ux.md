@@ -293,6 +293,13 @@ Shortcuts and the ⌘/ sheet show the bindings in effect on this device.
 | Dictate (start or stop; `Esc` discards) | `⌘⌥V` | `Ctrl+Alt+V` |  | Thread |
 | Steer the oldest queued message | `⌘⇧↵` | `Ctrl+Shift+Enter` |  | Thread |
 | Edit the newest queued message | `⌥↑` | `Alt+↑` |  | Thread |
+| Stash or bring back the prompt | `⌘S` | `Ctrl+S` |  | Thread |
+| Start the new thread and draft another | `⌘⌥↵` | `Ctrl+Alt+Enter` |  | Thread |
+| Choose the model | `⌘⌥M` | `Ctrl+Alt+M` |  | Thread |
+| Choose the reasoning effort | `⌘⇧E` | `Ctrl+Shift+E` |  | Thread |
+| Choose the new thread's branch | `⌘⇧G` | `Ctrl+Shift+G` | `⌘⇧⌥G` | Thread |
+| Switch between local and a new worktree | `⌘⇧X` | `Ctrl+Shift+X` |  | Thread |
+| Choose the new thread's host | `⌘⇧⌥H` | `Ctrl+Shift+Alt+H` |  | Thread |
 | Toggle sidebar | `⌘B` | `Ctrl+B` |  | Panels |
 | Toggle right panel | `⌘⌥B` | `Ctrl+Alt+B` | `⌘⇧⌥B` | Panels |
 | Switch thread and IDE | `⌘E` | `Ctrl+E` |  | Panels |
@@ -329,9 +336,11 @@ terminal.
   or `⌘↵` opens one (on a focused row `⌘↵` opens it, never approving the open thread's
   request); `⇧F10` or the context-menu key opens its menu.
 
+The picker chords follow T3 Code's `⌘⇧M/E/G/X/H` where rein has the chord free. `⌘⇧M` is already MCP servers and skills and `⌘⇧H` the threads list, so the model picker is `⌘⌥M` and the host picker `⌘⇧⌥H` (`⌘⌥H` hides other apps on macOS). Branch, workspace mode and host apply to the new-thread draft; elsewhere the key is left alone. T3's start in background is `⌘↵` in a draft; rein's `⌘↵` already sends and approves, so it adds `⌥`.
+
 The desktop app quits with `⌘Q` (the macOS app menu) or `Ctrl+Q` (Windows and Linux, which have no app menu). Quit is not a rebindable command: it belongs to the app, not the view, and a command someone binds to `Ctrl+Q` wins over it. Closing the window never quits.
 
-Keys that edit text rather than run commands: `↵` sends, `⇧↵` adds a line (Settings → Chat can swap them), `↑` on the first line recalls an earlier prompt (`↓` walks forward and restores what you were typing), `@` opens the file picker, `/` at the start of the box opens the command menu, `↑`/`↓` move inside either menu, `↵` or `Tab` inserts the highlighted file or runs the highlighted command, and `Esc` closes a menu or overlay (or leaves Settings). In the IDE, `⌘S` saves and `⌘⇧F` searches files.
+Keys that edit text rather than run commands: `↵` sends, `⇧↵` adds a line (Settings → Chat can swap them), `↑` on the first line recalls an earlier prompt (`↓` walks forward and restores what you were typing), `@` opens the mention picker (files, threads, projects, models), `/` at the start of the box opens the command menu, `#` at the start of a word opens the pull request picker, `↑`/`↓` move inside a menu, `↵` or `Tab` inserts the highlighted row or runs the highlighted command, and `Esc` closes a menu or overlay (or leaves Settings). The new-thread draft is the same composer and takes the same keys ([composer.md](composer.md)). In the IDE, `⌘S` saves and `⌘⇧F` searches files.
 
 ### Command palette
 
@@ -428,6 +437,7 @@ controls are one row that scrolls sideways so Start stays in reach.
 - New thread asks where first. A project's own New thread action (its sidebar row, or the composer's New thread command inside a thread) skips the chooser. "No project" starts a chat: the daemon gives it its own new, empty folder in the `chats` folder of the rein-managed folder (`~/rein/chats/<slug>` by default; it follows Settings → Cloned repositories, and chats already started keep their folders). Chats have no worktree or branch and sit together in the sidebar's and the phone inbox's **Chats** group. "Add project…" opens Add project and continues into the new thread in the project that add made, once Add project closes: the folder it opened or created, or the clone that finished while Add project still showed it. A project another device adds meanwhile is never opened. A clone sent to the background ends the wait: it does not open a draft when it finishes later, and its completion notification offers **Start a thread** instead. A worktree start waits for the host's fetch (up to five minutes); if even that runs out, the start is not reported as failed: the draft stays busy, a notification says it is still starting, and the thread opens when the host announces it, so starting again never makes a second worktree.
 - The empty inbox is a way into this flow, not a second composer: its four most recent projects open the draft there in one click, then **No project**, **Add project…**, and **New thread…** (`⌘⇧N`, the full chooser).
 - The draft's composer footer has the same compact controls as a thread's composer: harness (detected harnesses, then configured ACP agents), model (grouped under the harness, with search and "Use “…”" for an id the list lacks), thinking level with the fast tier, and permission mode.
+- The draft's box is the thread's composer (ADR-119, [composer.md](composer.md#the-new-thread-draft)), with **Start in background** (`⌘⌥↵`) to start a thread and draft the next one.
 - The permission mode starts on this device's default for new threads (Settings → Threads → New threads), and the draft shows which mode it is.
 - Worktree: **Local** (the project's own checkout) by default; **New worktree** is offered for a registered git project and names its branch `rein/<slug>` unless one is typed. **From origin** (on by default, remembered per device) fetches the remote's default branch first and starts the new branch there, as T3 Code's `startFromOrigin`; a local thread never fetches, as in T3. When the remote is missing or unreachable, nothing is created and the draft offers **Start from local branch**.
 - Attachments: paste, drop, or `⌘U`; images get thumbnails, text over 32 KiB becomes a text-file attachment, and every attachment shows a size. A failed upload keeps the draft and shows a retry per file.

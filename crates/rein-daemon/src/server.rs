@@ -123,6 +123,8 @@ pub struct AppState {
     pub harness_setup: Arc<crate::harness_setup::HarnessSetupService>,
     /// Cached harness model lists and their detection.
     pub harness_models: Arc<crate::harness_models::HarnessModelService>,
+    /// Harness commands and skills for the composer's `/` menu (ADR-119).
+    pub harness_commands: Arc<crate::harness_commands::HarnessCommandService>,
     /// Updates of this machine asked for from another rein (ADR-095).
     pub host_updates: Arc<crate::host_update::HostUpdateService>,
     /// Account limits for the Usage page (ADR-064).

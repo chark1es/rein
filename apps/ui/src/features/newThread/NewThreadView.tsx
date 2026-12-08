@@ -1,5 +1,7 @@
 import {
+  ArchiveRestoreIcon,
   ArrowUpIcon,
+  AtSignIcon,
   ChevronDownIcon,
   FolderGit2Icon,
   FolderIcon,
@@ -9,12 +11,23 @@ import {
   RefreshCwIcon,
   XIcon,
 } from "lucide-react";
-import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
+import {
+  useCallback,
+  useEffect,
+  useId,
+  useMemo,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from "react";
 import { Trans, useTranslation } from "react-i18next";
 import { CompactPicker } from "@/components/thread/CompactPicker";
+import { composerMessage } from "@/components/thread/composerMessage";
 import { PermissionPicker } from "@/components/thread/PermissionPicker";
+import { useComposerBox, useComposerEditor } from "@/components/thread/useComposerEditor";
+import { FileDropOverlay, useFileDrop } from "@/components/thread/useFileDrop";
 import { Button } from "@/components/ui/button";
-import { ENTER, Kbd, MOD } from "@/components/ui/kbd";
+import { ENTER, Kbd, MOD, ShortcutCaps } from "@/components/ui/kbd";
 import { SegmentedControl, SegmentedControlItem } from "@/components/ui/segmented-control";
 import { Switch } from "@/components/ui/switch";
 import { Tip } from "@/components/ui/tooltip";
@@ -56,10 +69,23 @@ import { useThreadSettings } from "@/features/threads/settings";
 import { DictationButton } from "@/features/voice/DictationButton";
 import type { HarnessKind, HostId, ProtoError, RuntimeMode } from "@/gen";
 import { useIsPhone } from "@/hooks/use-media-query";
+import { useMultilineEnter } from "@/lib/chatSettings";
+import { draftPrompts } from "@/lib/composerHistory";
+import { type ComposerPicker, useComposerPicker } from "@/lib/composerPickers";
+import {
+  type ComposerReference,
+  mergeReferences,
+  readReferences,
+  referenceKey,
+  referencesKey,
+  subscribeReferences,
+  writeReferences,
+} from "@/lib/composerReferences";
 import { DEFAULT_NEW_THREAD_WORKSPACE, drafts } from "@/lib/drafts";
 import { HARNESS_LABELS } from "@/lib/entities";
 import { projectName } from "@/lib/grouping";
 import { hostEnabled } from "@/lib/host-switch";
+import { shortcutText, titleWithShortcut } from "@/lib/keybindings";
 import {
   detectedHarnesses,
   HARNESS_DEFAULT_MODEL,
@@ -74,9 +100,20 @@ import {
   writePendingDraftStart,
 } from "@/lib/pendingStarts";
 import {
+  MAX_STASHES,
+  popStash,
+  pushStash,
+  readStashes,
+  stashAction,
+  stashKey,
+  useStashes,
+} from "@/lib/promptStash";
+import {
   closeNewThread,
+  getState,
   newStartId,
   openNewThread,
+  pushToast,
   startIdsSupported,
   startRunning,
   startThread,
@@ -100,12 +137,39 @@ import {
 
 const HARNESSES: HarnessKind[] = ["claude_code", "codex", "opencode", "antigravity"];
 
+/** A draft has no thread yet, so `/` lists only the harness's own commands. */
+const NO_ACTIONS = [] as const;
+
+/** Every picker chord the draft answers. */
+const DRAFT_PICKERS: readonly ComposerPicker[] = [
+  "model",
+  "effort",
+  "branch",
+  "workspaceMode",
+  "host",
+];
+
 /** How each harness names its thinking control, under the model field. */
 const THINKING_KEYS = {
   claude_code: "newThread.thinking.effort",
   codex: "newThread.thinking.reasoningEffort",
   antigravity: "newThread.thinking.modelLevel",
 } as const;
+
+/** The chips of the slot a submission came from. */
+function draftReferencesKey(draft: { host: string; slotWorkspace: string }): string {
+  return referencesKey("new-thread", draft.host, draft.slotWorkspace);
+}
+
+/** Takes the chips a start sent out of their slot; one added meanwhile stays. */
+function clearSentReferences(key: string, sent: readonly ComposerReference[]): void {
+  if (sent.length === 0) return;
+  const keys = new Set(sent.map(referenceKey));
+  writeReferences(
+    key,
+    readReferences(key).filter((reference) => !keys.has(referenceKey(reference))),
+  );
+}
 
 /** A saved start's first line, short enough for one note. */
 function savedStartPrompt(start: PendingDraftStart): string {
@@ -235,7 +299,11 @@ export function NewThreadView() {
   const [fromOrigin, setFromOrigin] = useState(readStartFromOrigin);
   /** A start-from-origin the daemon could not do, offered again from local. */
   const [originError, setOriginError] = useState<ProtoError | null>(null);
-  const [prompt, setPrompt] = useState("");
+  // The box's text and its recall live together: anything that puts text in
+  // the box goes through `box.show`, which closes an open recall (ADR-119).
+  const box = useComposerBox("");
+  const prompt = box.text;
+  const showText = box.show;
   /**
    * The start this draft is waiting on, by start id; `null` when Start is
    * free. It is restored from the slot's saved start on every open, so a
@@ -269,12 +337,15 @@ export function NewThreadView() {
     return sessionRef.current;
   }, [presetWorkspace]);
 
-  const showDraft = useCallback((draft: NewThreadDraftSnapshot) => {
-    setHost(draft.host);
-    setBoundHost(draft.host);
-    setWorkspace(draft.workspace);
-    setPrompt(draft.text);
-  }, []);
+  const showDraft = useCallback(
+    (draft: NewThreadDraftSnapshot) => {
+      setHost(draft.host);
+      setBoundHost(draft.host);
+      setWorkspace(draft.workspace);
+      showText(draft.text);
+    },
+    [showText],
+  );
 
   /** A host is usable only while it is online and this daemon allows it. */
   const hostEligible = useCallback(
@@ -296,7 +367,7 @@ export function NewThreadView() {
       setHost("");
       setBoundHost("");
       setWorkspace(DEFAULT_NEW_THREAD_WORKSPACE);
-      setPrompt("");
+      showText("");
       setEnvMode("local");
       setWorktreeBranch("");
       setOriginError(null);
@@ -347,6 +418,7 @@ export function NewThreadView() {
     draftSession,
     showDraft,
     hostEligible,
+    showText,
   ]);
 
   // A project's own "New thread" (or the chooser) names the host and folder.
@@ -570,6 +642,81 @@ export function NewThreadView() {
   });
 
   useAttachShortcut(attachments.openPicker, open && !offline && Boolean(boundHost));
+  // Files dragged onto the draft attach, as in a thread's composer.
+  const fileDrop = useFileDrop(!offline && Boolean(boundHost), attachments.addFiles);
+
+  const multiline = useMultilineEnter();
+  const rootRef = useRef<HTMLFieldSetElement | null>(null);
+  const [hostPickerOpen, setHostPickerOpen] = useState(false);
+  // Chips and the stash belong to the draft's slot, like its text.
+  const draftRefsKey = referencesKey("new-thread", boundHost, workspace);
+  const references = useSyncExternalStore(
+    (listener) => subscribeReferences(draftRefsKey, listener),
+    () => readReferences(draftRefsKey),
+    () => readReferences(draftRefsKey),
+  );
+  const setReferences = useCallback(
+    (next: ComposerReference[]) => writeReferences(draftRefsKey, next),
+    [draftRefsKey],
+  );
+  const draftStashKey = boundHost ? stashKey("new-thread", boundHost, workspace) : null;
+  const stashes = useStashes(draftStashKey);
+  const filesTarget = useMemo(
+    () => (!boundHost || chat ? null : { host: boundHost, workspace: workspacePath }),
+    [boundHost, chat, workspacePath],
+  );
+  const commandAgent = harness === "acp" ? agentId : null;
+  const commandTarget = useMemo(
+    () =>
+      boundHost
+        ? {
+            host: boundHost,
+            harness,
+            agentId: commandAgent,
+            workspace: chat ? null : workspacePath,
+            threadId: null,
+          }
+        : null,
+    [boundHost, harness, commandAgent, chat, workspacePath],
+  );
+  const editor = useComposerEditor({
+    box,
+    onTextChange: (value) => {
+      showText(value);
+      draftSession().setText(value);
+    },
+    inputRef: textareaRef,
+    prompts: () => {
+      const state = getState();
+      return draftPrompts(
+        Object.values(state.threads),
+        state.logs,
+        boundHost,
+        chat ? null : workspacePath,
+      );
+    },
+    menusEnabled: !offline && Boolean(boundHost),
+    isPhone,
+    listId: "new-thread-menu",
+    workspace: filesTarget,
+    commandTarget,
+    actions: NO_ACTIONS,
+    currentThreadId: null,
+    references,
+    onReferencesChange: setReferences,
+    attachments,
+    onSubmit: () => void submit(),
+    onStash: () => toggleStash(),
+    onBackground: () => void submit({ background: true }),
+    dropRoot: rootRef,
+  });
+  /** Recall's place, for a start that settles after the press. */
+  const editorHistory = box.history;
+  // Another slot is another draft: recall starts over there.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: runs when the slot changes.
+  useEffect(() => {
+    editor.reset();
+  }, [boundHost, workspace, editor.reset]);
 
   // Leaving the draft (Back, navigating, Escape) keeps its attachments, like
   // its text: they come back with the draft, even after a reload (ADR-075).
@@ -652,7 +799,7 @@ export function NewThreadView() {
               ? t("newThread.chooseFirst")
               : !model.trim() && !agentPicksModel
                 ? t("common:models.chooseFirst")
-                : !prompt.trim() && attachments.attachments.length === 0
+                : !prompt.trim() && attachments.attachments.length === 0 && references.length === 0
                   ? t("newThread.describeFirst")
                   : null);
   const canStart = !starting && disabledReason === null;
@@ -677,16 +824,29 @@ export function NewThreadView() {
     [],
   );
 
-  /** Clears what a successful start sent, unless newer text replaced it. */
+  /**
+   * Clears what a successful start sent, unless newer text replaced it. A
+   * recalled prompt (`keepDraft`) leaves the slot's draft alone, and the box
+   * shows that draft again. `historyIndex` is where recall stood at the press:
+   * a newer recall the person made while it ran stays on screen.
+   */
   const settleStarted = useCallback(
-    (submission: PendingDraftStart["submission"], isChat: boolean, sentKeys: readonly string[]) => {
+    (
+      submission: PendingDraftStart["submission"],
+      isChat: boolean,
+      sentKeys: readonly string[],
+      historyIndex = -1,
+    ) => {
       const session = sessionRef.current;
       if (session) {
         // Only the text's own slot, and only while it still holds the
         // revision that was sent: newer text from another tab survives.
-        session.clearSubmitted(submission);
-        setPrompt(session.snapshot().text);
-      } else {
+        if (!submission.keepDraft) session.clearSubmitted(submission);
+        const recalledNow = editorHistory.current.index;
+        if (recalledNow < 0 || recalledNow === historyIndex) {
+          showText(session.snapshot().text);
+        }
+      } else if (!submission.keepDraft) {
         drafts.clearNewThreadDraftIfRevision(
           submission.host,
           submission.slotWorkspace,
@@ -702,7 +862,7 @@ export function NewThreadView() {
         sentKeys,
       );
     },
-    [],
+    [editorHistory, showText],
   );
 
   /**
@@ -739,7 +899,7 @@ export function NewThreadView() {
     setSavedStart(pending);
   }, [open, boundHost, workspace, resendSaved]);
 
-  const submit = async (options: { fromOrigin?: boolean } = {}) => {
+  const submit = async (options: { fromOrigin?: boolean; background?: boolean } = {}) => {
     if (starting) return;
     if (savedStart) {
       // Sent again exactly as saved: the draft's current chips do not gate it.
@@ -753,7 +913,16 @@ export function NewThreadView() {
     const draft = session.submission(target() || CHAT_DRAFT_SLOT);
     if (!draft || !hostEligible(draft.host)) return;
     if (!model.trim() && !agentPicksModel) return;
-    if (!draft.text.trim() && attachments.attachments.length === 0) return;
+    // Send what is on screen. A recalled prompt is shown without touching the
+    // slot's draft (recall never writes it), so the slot keeps the person's
+    // in-progress text and a successful start must not clear it.
+    const historyIndex = box.history.current.index;
+    const recalled = historyIndex >= 0;
+    const typed = recalled ? prompt : draft.text;
+    const submission: PendingDraftStart["submission"] = recalled
+      ? { ...draft, text: typed, keepDraft: true }
+      : draft;
+    if (!typed.trim() && attachments.attachments.length === 0 && references.length === 0) return;
     // The press's snapshot: the slot (`draft`, above) and the tray's chips,
     // confirmed with the daemon (awaited: a draft left idle past the recheck
     // window has not rendered since) and narrowed to the chips still there.
@@ -767,7 +936,11 @@ export function NewThreadView() {
       preparing.current = false;
     }
     if (sent === null) return;
-    if (!draft.text.trim() && sent.attachments.length === 0) return;
+    // The slot's chips as they are now, not as the press rendered them: one
+    // added during the check goes with this start (and leaves the draft with
+    // it), one removed during it stays out. No chip looks sent without being sent.
+    const sentReferences = readReferences(draftReferencesKey(draft));
+    if (!typed.trim() && sent.attachments.length === 0 && sentReferences.length === 0) return;
     const origin = options.fromOrigin ?? fromOrigin;
     const input: PendingDraftStart["input"] = {
       host: draft.host,
@@ -788,7 +961,8 @@ export function NewThreadView() {
               modelPicked,
               isNativeList(catalogs[catalogKey(harness, harness === "acp" ? agentId : null)]),
             ),
-      prompt: draft.text.trim(),
+      // Chips go along as plain lines after the text (ADR-119).
+      prompt: composerMessage(typed.trim(), sentReferences).trim(),
       attachments: sent.attachments,
       runtimeMode,
       reasoningEffort: effortPicked ? reasoningEffort : null,
@@ -797,13 +971,17 @@ export function NewThreadView() {
       startFromOrigin: worktree && origin,
       chat,
     };
+    if (options.background) {
+      await startInBackground(input, submission, sent, sentReferences, historyIndex);
+      return;
+    }
     // Saved with the draft's slot before it is sent, so a lost answer is
     // asked for again under the same id instead of starting twice.
     const pending: PendingDraftStart | null = startIdsSupported()
       ? {
           startId: newStartId(),
           input,
-          submission: draft,
+          submission,
           attachmentKeys: sent.keys,
           at: Date.now(),
         }
@@ -811,11 +989,189 @@ export function NewThreadView() {
     if (pending) writePendingDraftStart(pending);
     const result = await runStart(pending, input, pending?.startId ?? "local");
     if (result.ok) {
-      settleStarted(draft, chat, sent.keys);
+      settleStarted(submission, chat, sent.keys, historyIndex);
+      clearSentReferences(draftReferencesKey(draft), sentReferences);
       return;
     }
     if (result.error.code === "origin_unavailable") setOriginError(result.error);
   };
+
+  /**
+   * T3's "start in background": the thread starts while the draft is cleared
+   * for the next task, keeping the project, host, harness, workspace mode and
+   * branch. The start keeps its client start id (ADR-062), so while this
+   * window is open a lost answer is asked again (by `startThread`) rather than
+   * starting twice. It is not saved with the slot, which stays free for the
+   * next draft: after a reload before the answer, a thread that started still
+   * shows in the sidebar, but a refusal is not put back. A refusal this window
+   * hears puts the text, files and chips back into an empty draft.
+   */
+  const startInBackground = async (
+    input: PendingDraftStart["input"],
+    draft: PendingDraftStart["submission"],
+    sent: { attachments: PendingDraftStart["input"]["attachments"]; keys: string[] },
+    sentReferences: readonly ComposerReference[],
+    historyIndex: number,
+  ) => {
+    const refsKey = draftReferencesKey(draft);
+    settleStarted(draft, input.chat === true, sent.keys, historyIndex);
+    clearSentReferences(refsKey, sentReferences);
+    textareaRef.current?.focus();
+    const result = await startThread({ ...input, fromDraft: true, background: true });
+    if (result.ok) {
+      pushToast({
+        variant: "info",
+        title: t("newThread.startedInBackground", {
+          title: draft.text.trim().split("\n")[0]?.slice(0, 56) ?? "",
+        }),
+      });
+      return;
+    }
+    // Back into the same slot when nothing new was typed there. Otherwise the
+    // refused prompt goes onto that slot's stash, never over newer text.
+    const session = sessionRef.current;
+    const snapshot = session?.snapshot();
+    if (
+      session &&
+      snapshot &&
+      snapshot.host === draft.host &&
+      snapshot.workspace === draft.slotWorkspace &&
+      snapshot.text.trim().length === 0 &&
+      // A recalled prompt left the slot's draft in storage; the box may be
+      // showing the recall, but the slot is not free.
+      !draft.keepDraft
+    ) {
+      session.setText(draft.text);
+      // A recall the person opened while the start was in flight is closed:
+      // the box now shows the slot's own text, and a retry must start it as
+      // the draft (cleared on success), not as a recall that keeps it.
+      showText(draft.text);
+      attachments.restore(sent.attachments ?? []);
+      writeReferences(refsKey, mergeReferences(sentReferences, readReferences(refsKey)));
+      // The refused prompt is back in the box, so the offer to start it from
+      // the local branch starts this prompt, as it does after a plain Start.
+      if (result.error.code === "origin_unavailable") setOriginError(result.error);
+      return;
+    }
+    const title = draft.text.trim().split("\n")[0]?.slice(0, 56) ?? "";
+    const kept = pushStash(stashKey("new-thread", draft.host, draft.slotWorkspace), {
+      text: draft.text,
+      attachments: sent.attachments ?? [],
+      references: [...sentReferences],
+      at: Date.now(),
+    });
+    if (kept) {
+      pushToast({
+        variant: "info",
+        title: t("newThread.backgroundStashed", {
+          title,
+          shortcut: shortcutText("composer.stash"),
+        }),
+      });
+      return;
+    }
+    // A full stash: the prompt goes under the slot's text instead, so it is
+    // never lost.
+    const stored = drafts.readNewThreadDraft(draft.host, draft.slotWorkspace);
+    const merged = stored.trim() ? `${stored.trimEnd()}\n\n${draft.text}` : draft.text;
+    if (session && snapshot?.host === draft.host && snapshot.workspace === draft.slotWorkspace) {
+      session.setText(merged);
+      // The toast says the prompt is under the draft, so the box shows it,
+      // after a recalled start too. A recall the person opened since is
+      // closed: typing over it would replace the slot's text, and with it the
+      // refused prompt the toast just promised was kept.
+      showText(merged);
+      attachments.restore(sent.attachments ?? []);
+    } else {
+      drafts.writeNewThreadDraft(draft.host, draft.slotWorkspace, merged);
+    }
+    writeReferences(refsKey, mergeReferences(sentReferences, readReferences(refsKey)));
+    pushToast({ variant: "info", title: t("newThread.backgroundAppended", { title }) });
+  };
+
+  /**
+   * Cmd/Ctrl+S: puts the draft's text, files and chips aside, or brings them
+   * back into an empty draft (T3 Code's prompt stash).
+   */
+  const toggleStash = () => {
+    if (!draftStashKey || starting) return;
+    const action = stashAction(
+      { text: prompt, attachments: attachments.attachments, references },
+      readStashes(draftStashKey).length,
+    );
+    if (action === "none") return;
+    if (action === "stash") {
+      // A recalled prompt is on screen, not the draft: stash the recalled
+      // text alone. The tray and chips belong to the draft recall preserved
+      // in the slot, so they stay with it.
+      const recalled = box.history.current.index >= 0;
+      // Files still uploading or failed cannot be kept by reference.
+      if (!recalled && (attachments.uploading || attachments.failed)) return;
+      const kept = pushStash(draftStashKey, {
+        text: prompt,
+        attachments: recalled ? [] : attachments.attachments,
+        references: recalled ? [] : [...references],
+        at: Date.now(),
+      });
+      // A full list, or a stash that can't be read back, leaves the draft as it was.
+      if (!kept) {
+        const full = readStashes(draftStashKey).length >= MAX_STASHES;
+        pushToast({
+          variant: "error",
+          title: full
+            ? t("composer:stash.full", { count: MAX_STASHES })
+            : t("composer:stash.failed"),
+        });
+        return;
+      }
+      if (recalled) {
+        // The draft recall preserved in the slot comes back, with its files
+        // and chips untouched.
+        showText(draftSession().snapshot().text);
+      } else {
+        showText("");
+        draftSession().setText("");
+        attachments.clear();
+        setReferences([]);
+      }
+      return;
+    }
+    const saved = popStash(draftStashKey);
+    if (!saved) return;
+    showText(saved.text);
+    draftSession().setText(saved.text);
+    attachments.restore(saved.attachments);
+    setReferences(saved.references);
+    requestAnimationFrame(() => {
+      const element = textareaRef.current;
+      if (!element) return;
+      element.focus();
+      element.setSelectionRange(saved.text.length, saved.text.length);
+    });
+  };
+
+  // The picker chords, while this draft is what is on screen.
+  useComposerPicker(DRAFT_PICKERS, open && !chooserOpen, (picker) => {
+    if (picker === "host") {
+      if (onlineHosts.length === 0) return false;
+      setHostPickerOpen(true);
+      return true;
+    }
+    if (picker === "workspaceMode") {
+      if (!gitProject) return false;
+      setEnvMode((current) => (current === "local" ? "worktree" : "local"));
+      setOriginError(null);
+      return true;
+    }
+    if (picker === "branch") {
+      if (!gitProject) return false;
+      setEnvMode("worktree");
+      requestAnimationFrame(() => document.getElementById("new-thread-worktree-branch")?.focus());
+      return true;
+    }
+    // The model and effort pickers answer through `ModelSelector`.
+    return false;
+  });
 
   if (!open) return null;
 
@@ -860,6 +1216,8 @@ export function NewThreadView() {
         groups={[{ key: "hosts", label: t("fields.host"), options: hostOptions }]}
         side="top"
         align="start"
+        open={hostPickerOpen}
+        onOpenChange={setHostPickerOpen}
         triggerClassName="q-model -ms-1.5"
         onChange={(value) => {
           if (value === "") return;
@@ -997,6 +1355,7 @@ export function NewThreadView() {
         efforts={efforts}
         effort={reasoningEffort}
         onEffort={setReasoningEffort}
+        chordActive={open && !chooserOpen}
         fast={{
           offered: fastAvailable,
           value: fast,
@@ -1212,15 +1571,23 @@ export function NewThreadView() {
             ) : null}
 
             <fieldset
+              ref={rootRef}
+              {...editor.dropTargetProps}
               aria-label={t("newThread.composer")}
               className="q-composer"
-              style={{ margin: 0, minWidth: 0 }}
+              style={{ margin: 0, minWidth: 0, position: "relative" }}
+              onBlur={(event) => {
+                if (event.currentTarget.contains(event.relatedTarget as Node | null)) return;
+                editor.closeMenu(false);
+              }}
+              {...fileDrop.handlers}
             >
               <AttachmentTray
                 tasks={attachments.tasks}
                 onRemove={attachments.remove}
                 onRetry={attachments.retry}
               />
+              {fileDrop.dragging ? <FileDropOverlay label={t("composer:attach.drop")} /> : null}
               <input
                 ref={attachments.inputRef}
                 type="file"
@@ -1232,6 +1599,7 @@ export function NewThreadView() {
                 onChange={(event) => attachments.onInputChange(event.target.files)}
               />
               <div className="q-comp-in">
+                {editor.chips}
                 <textarea
                   ref={textareaRef}
                   id="new-thread-task"
@@ -1245,27 +1613,7 @@ export function NewThreadView() {
                   value={prompt}
                   rows={isPhone ? 3 : 4}
                   style={{ height: "auto", minHeight: isPhone ? 63 : 84 }}
-                  onChange={(event) => {
-                    const value = event.target.value;
-                    setPrompt(value);
-                    draftSession().setText(value);
-                  }}
-                  onPaste={(event) => {
-                    const files = Array.from(event.clipboardData.files);
-                    if (files.length > 0) {
-                      event.preventDefault();
-                      attachments.addFiles(files);
-                      return;
-                    }
-                    const pasted = event.clipboardData.getData("text/plain");
-                    if (attachments.addPastedText(pasted)) event.preventDefault();
-                  }}
-                  onKeyDown={(event) => {
-                    if ((event.metaKey || event.ctrlKey) && event.key === "Enter") {
-                      event.preventDefault();
-                      void submit();
-                    }
-                  }}
+                  {...editor.textareaProps}
                   placeholder={
                     !boundHost
                       ? t("newThread.connecting")
@@ -1274,6 +1622,7 @@ export function NewThreadView() {
                         : t("newThread.placeholder")
                   }
                 />
+                {editor.desktopMenu}
               </div>
               <div
                 className={cn("q-comp-f", isPhone ? "flex-nowrap gap-1.5" : "flex-wrap")}
@@ -1292,19 +1641,55 @@ export function NewThreadView() {
                     <PaperclipIcon className="q-icon" strokeWidth={1.5} aria-hidden />
                   </button>
                 </Tip>
+                {isPhone ? null : (
+                  <Tip label={t("composer:mention")}>
+                    <button
+                      type="button"
+                      className="q-ibtn"
+                      disabled={offline || !boundHost}
+                      onClick={editor.insertMention}
+                      aria-label={t("composer:mention")}
+                    >
+                      <AtSignIcon className="q-icon" strokeWidth={1.5} aria-hidden />
+                    </button>
+                  </Tip>
+                )}
                 <DictationButton
                   // The box follows the host and folder slot; a recording
                   // started for one slot never lands in another.
                   scope={open ? `${boundHost}/${workspace}` : ""}
                   target={textareaRef}
                   onChange={(value) => {
-                    setPrompt(value);
+                    // Like typing: a recall the words land in becomes the draft.
+                    showText(value);
                     draftSession().setText(value);
                   }}
                   disabled={offline || !boundHost}
                   active={open}
                 />
                 {isPhone ? null : <span className="grow" />}
+                {/* Brings back the newest, like the chord in an empty draft. */}
+                {stashes.length > 0 ? (
+                  <button
+                    type="button"
+                    className="q-stash"
+                    onClick={toggleStash}
+                    disabled={
+                      prompt.trim().length > 0 ||
+                      attachments.attachments.length > 0 ||
+                      references.length > 0
+                    }
+                    title={titleWithShortcut(t("composer:stash.restoreTitle"), "composer.stash")}
+                    aria-label={t("composer:stash.restoreTitle")}
+                  >
+                    <ArchiveRestoreIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
+                    {isPhone
+                      ? null
+                      : stashes.length > 1
+                        ? t("composer:stash.stashedCount", { count: stashes.length })
+                        : t("composer:stash.stashed")}
+                  </button>
+                ) : null}
                 {controls}
                 <button
                   type="button"
@@ -1323,6 +1708,7 @@ export function NewThreadView() {
                   <ArrowUpIcon className="q-icon" strokeWidth={2} aria-hidden />
                 </button>
               </div>
+              {editor.phoneMenu}
             </fieldset>
 
             <div className="flex min-h-7 min-w-0 flex-wrap items-center gap-x-3 gap-y-2 px-1">
@@ -1337,14 +1723,19 @@ export function NewThreadView() {
                 </span>
               ) : null}
               <span className="ms-auto hidden shrink-0 items-center gap-1.5 text-xs text-fg-3 sm:inline-flex">
-                <Kbd>
-                  {MOD} {ENTER}
-                </Kbd>
+                {/* The send key follows the "Enter sends" setting, as in a thread. */}
+                <Kbd>{multiline ? `${MOD} ${ENTER}` : ENTER}</Kbd>
                 {starting
                   ? worktree && fromOrigin
                     ? t("newThread.fetching")
                     : t("newThread.starting")
                   : t("newThread.startShortcut")}
+                {starting ? null : (
+                  <>
+                    <ShortcutCaps command="composer.startInBackground" className="ms-2" />
+                    {t("newThread.backgroundShortcut")}
+                  </>
+                )}
               </span>
             </div>
           </div>

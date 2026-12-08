@@ -33,6 +33,7 @@ mod antigravity;
 mod attachments;
 mod claude_code;
 mod codex;
+pub mod commands;
 mod controls;
 mod fake;
 mod homes;
@@ -283,6 +284,12 @@ pub enum HarnessEvent {
     /// The daemon reads [`HarnessSession::controls`] again and publishes what
     /// changed. Adapters whose controls only change on request never send it.
     ControlsChanged,
+    /// The agent advertised the slash commands its session takes (an ACP
+    /// `available_commands_update`), replacing any earlier list.
+    CommandsAdvertised {
+        /// Every command, as the composer runs it.
+        commands: Vec<rein_protocol::HarnessCommand>,
+    },
     /// The agent published a plan, replacing any earlier one.
     Plan {
         /// Every step, in the agent's order.
@@ -1021,6 +1028,20 @@ pub trait Harness: Send + Sync {
             harness: self.kind(),
             feature: "model listing".into(),
         })
+    }
+
+    /// Lists the commands and skills this harness offers for a prompt run in
+    /// `workspace` (ADR-119), for the composer's `/` menu.
+    ///
+    /// Only what the harness itself reports or reads is listed (see
+    /// [`commands`]). Adapters without a way to say keep this default, an
+    /// empty list: the menu then shows none rather than a guessed set.
+    async fn list_commands(
+        &self,
+        _install: &HarnessInstall,
+        _workspace: Option<&std::path::Path>,
+    ) -> Result<Vec<rein_protocol::HarnessCommand>, HarnessError> {
+        Ok(Vec::new())
     }
 
     /// Reads how much is left on the account this harness's CLI is signed

@@ -131,7 +131,11 @@
       "chat": "我们要做什么？",
       "project": "要在 <project>{{name}}</project> 中构建什么？",
       "withoutProject": "或者不选项目直接开始"
-    }
+    },
+    "backgroundShortcut": "启动并继续起草",
+    "startedInBackground": "已启动“{{title}}”。继续起草吧。",
+    "backgroundStashed": "“{{title}}”未能启动，已放入此草稿的暂存。在空草稿中按 {{shortcut}} 即可取回。",
+    "backgroundAppended": "“{{title}}”未能启动。暂存已满，已放在此草稿文字的下方。"
   },
   "git": {
     "failed": "git 操作未完成。",

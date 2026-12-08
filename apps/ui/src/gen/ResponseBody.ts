@@ -52,6 +52,7 @@ import type { GitSettings } from "./GitSettings";
 import type { GitThreadStatus } from "./GitThreadStatus";
 import type { GuestSettings } from "./GuestSettings";
 import type { GuestSharing } from "./GuestSharing";
+import type { HarnessCommand } from "./HarnessCommand";
 import type { HarnessModelCatalog } from "./HarnessModelCatalog";
 import type { HarnessSetupInfo } from "./HarnessSetupInfo";
 import type { HarnessVersionInfo } from "./HarnessVersionInfo";
@@ -1192,4 +1193,8 @@ catalogs: Array<HarnessModelCatalog>,
  * rein 1.2.0 clients that read only this flat list. Empty when no
  * single harness was requested.
  */
-models: Array<string>, } | { "type": "ack" };
+models: Array<string>, } | { "type": "harness_commands", 
+/**
+ * Every entry, without duplicates by invocation.
+ */
+commands: Array<HarnessCommand>, } | { "type": "ack" };
