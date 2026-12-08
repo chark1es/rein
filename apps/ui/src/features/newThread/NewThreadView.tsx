@@ -1061,7 +1061,11 @@ export function NewThreadView() {
     const merged = stored.trim() ? `${stored.trimEnd()}\n\n${draft.text}` : draft.text;
     if (session && snapshot?.host === draft.host && snapshot.workspace === draft.slotWorkspace) {
       session.setText(merged);
-      if (!draft.keepDraft) setPrompt(merged);
+      // The toast says the prompt is under the draft, so the box shows it,
+      // after a recalled start too. A recall the person opened since stays
+      // on screen; leaving it brings back the merged draft, not the old one.
+      if (editorHistory.current.index >= 0) editorHistory.current.draft = merged;
+      else setPrompt(merged);
       attachments.restore(sent.attachments ?? []);
     } else {
       drafts.writeNewThreadDraft(draft.host, draft.slotWorkspace, merged);

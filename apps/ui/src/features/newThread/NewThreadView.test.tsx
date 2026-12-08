@@ -178,7 +178,7 @@ import {
   writeNewThreadDraft,
 } from "@/lib/drafts";
 import { readPendingDraftStart, writePendingDraftStart } from "@/lib/pendingStarts";
-import { readStashes, stashKey } from "@/lib/promptStash";
+import { MAX_STASHES, pushStash, readStashes, stashKey } from "@/lib/promptStash";
 import { installPopupStubs } from "@/test/popups";
 import { NewThreadView } from "./NewThreadView";
 import { readHomeTarget } from "./prefs";
@@ -2531,6 +2531,35 @@ describe("NewThreadView drafts", () => {
       expect(prompt).toContain("Added meanwhile");
       expect(prompt).not.toContain("Removed meanwhile");
       await waitFor(() => expect(readReferences(key)).toEqual([]));
+    });
+
+    it("shows a refused recalled background start under the draft when the stash is full", async () => {
+      earlierPrompt();
+      const key = stashKey("new-thread", "host_a", DEFAULT_NEW_THREAD_WORKSPACE);
+      for (let index = 0; index < MAX_STASHES; index += 1) {
+        pushStash(key, { text: `kept ${index}`, attachments: [], references: [], at: index });
+      }
+      let finish: (ok: boolean) => void = () => undefined;
+      mock.createThread.mockImplementation(
+        () =>
+          new Promise<boolean>((resolve) => {
+            finish = resolve;
+          }),
+      );
+      await ready();
+      fireEvent.change(textarea(), { target: { value: "half-written idea" } });
+      fireEvent.keyDown(textarea(), { key: "ArrowUp" });
+      expect(textarea().value).toBe("run the tests");
+      fireEvent.keyDown(textarea(), { key: "Enter", code: "Enter", ctrlKey: true, altKey: true });
+      await waitFor(() => expect(mock.createThread).toHaveBeenCalledTimes(1));
+      await waitFor(() => expect(textarea().value).toBe("half-written idea"));
+      await act(async () => finish(false));
+      // What the toast promises is what the box shows.
+      expect(textarea().value).toBe("half-written idea\n\nrun the tests");
+      flushDrafts();
+      expect(readNewThreadDraft("host_a", DEFAULT_NEW_THREAD_WORKSPACE)).toBe(
+        "half-written idea\n\nrun the tests",
+      );
     });
 
     it("attaches files dropped on the draft", async () => {
