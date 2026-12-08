@@ -147,10 +147,7 @@ describe("the threads the glance reads (ADR-115)", () => {
         "machine:m_laptop": { threads: { t_1: thread("t_1", "On the laptop") }, lastSyncAt: 2 },
       },
     });
-    expect(Object.keys(threads ?? {}).sort()).toEqual([
-      "t_1@@local",
-      "t_1@@machine:m_laptop",
-    ]);
+    expect(Object.keys(threads ?? {}).sort()).toEqual(["t_1@@local", "t_1@@machine:m_laptop"]);
     const rows = buildGlance(threads ?? {}, Date.now()).rows;
     expect(rows.map((row) => row.url)).not.toContain("rein://thread/t_1");
   });
