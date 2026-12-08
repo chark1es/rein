@@ -310,7 +310,7 @@ terminal.
 - **Send and go to next.** In a thread with no turn running, `⌘↵` (`Ctrl+Enter`) sends and opens
   the next thread in the sidebar's order; after the last thread it opens a new draft in the same
   project (or a new chat after a chat). When the send key is already `⌘↵` (Settings → **Enter inserts a new line**), add `⇧`. While a turn runs, `⌘↵` keeps its meaning: the opposite of `↵`
-  (queue instead of steer, or steer instead of queue).
+  (queue instead of steer, or steer instead of queue). On a phone the send stays on the thread.
 - **Settle and go to next.** Settling the thread on screen, by the shortcut, the thread menu, the
   row's Settle action, a sweep or the palette, opens the next thread once the daemon has settled
   it. Next means the rows after it as the sidebar shows them, then the rows above it, skipping
@@ -319,7 +319,8 @@ terminal.
 - **Find in thread.** `⌘F` in the conversation opens a find bar that searches every loaded
   message, plan and tool call, including rows scrolled out of view and folded tool output (the
   matching call opens while find is on it, even with tool calls hidden). `↵` and `⇧↵` step through
-  matches, `Esc` closes. The IDE's editor keeps its own `⌘F`.
+  matches, `Esc` closes. The IDE's editor keeps its own `⌘F`. Where the webview cannot highlight
+  (older WebKitGTK), the current match is selected instead.
 - **Copy and quote.** Every message has a Copy button (the Markdown source). Selecting text in a
   reply or plan offers **Quote in composer**, which adds it below the draft as a `>` quote with
   the caret after it.
@@ -340,8 +341,10 @@ and **Navigate** (pull requests, MCP servers and skills, usage, memory, hosts, p
 settings, reconnect). Every row shows its shortcut, and the footer names the hosts being searched.
 One Escape closes it, even with a query typed, and focus returns to where it was. Typing searches every thread by title, branch, project, host and
 model, and, on a daemon that reports `thread_search`, message text and linked pull requests;
-`"exact phrase"` keeps words together. Recent searches show while the box is empty (per device),
-and a message match opens the thread with find on it (ADR-110).
+`"exact phrase"` keeps words together, and accents on Latin letters are ignored. Message search
+reads the newest messages first; when older ones remain, **Search older messages** continues.
+Recent searches show while the box is empty (per device), and a message match opens the thread
+with find on the matching words (ADR-110).
 
 ---
 

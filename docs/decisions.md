@@ -6760,21 +6760,30 @@ copying, pasting and typing `>` by hand.
   messages, so `SearchThreads { query, before_seq, limit }` asks the daemon, behind
   `hello.thread_search`; an older daemon gives title-and-fields search only. The daemon walks
   completed messages newest first through a partial index (`idx_daemon_wire_events_messages`, on
-  `seq` where the event is a completed message), matches in Rust with the same rules, keeps each
-  thread's newest match, and stops at `limit` threads (default 20, at most 50) or 5,000 messages,
-  answering with `next_before_seq` to continue. System messages and child threads are left out.
-  Linked pull requests match by `#123`, `123`, `owner/repo#123` or the repository name. A palette
-  row found by a message opens the thread with find on the query.
+  `seq` where the event is a completed message), matches in Rust with the same rules (case and
+  accents on Latin letters ignored, as the client's `fold` does), keeps each thread's newest
+  match, and stops at `limit` threads (default 20, at most 50) or 5,000 messages, answering with
+  `next_before_seq` to continue. System messages and child threads are left out. Linked pull
+  requests match by `#123`, `123`, `owner/repo#123` or the repository name. The palette follows
+  the cursor on its own for up to four answers (20,000 messages), listing each thread once, and
+  then offers **Search older messages** for the rest. Hits belong to the query they answer and
+  are dropped the moment it changes. A palette row found by a message opens the thread with find
+  on a literal term from the query: quotes dropped, the words as typed when they occur together
+  in the match, else the first word or phrase that does.
 - **Next thread.** `features/threads/flow.ts` plans the next thread from the list as rendered
   (`renderedThreadOrder`, which already drives Cmd+Alt+Down) at the moment of the action, skipping
   settled and snoozed threads, and checks again when the action lands. Settling the open thread
   (every path) wraps from the bottom; Cmd+Enter in an idle thread does not wrap and opens a new
   draft in the same project after the last thread. While a turn runs, Cmd+Enter keeps its old
   meaning (the opposite of Enter). With Enter set to insert lines, the chord is Cmd+Shift+Enter.
-  The phone layout does not advance.
+  The phone layout does not advance, for settling or for sending (`advancesHere`). A sweep moves
+  on once the daemon accepts the open thread's settle, not when its new summary arrives, which
+  comes in a separate frame.
 - **Find in thread** matches the thread's data, not the DOM: each match names a stream row, an
   item and the occurrence within it. The stream scrolls the row into view, then the bar marks
-  matches with the CSS Custom Highlight API (no DOM changes) and centres the current one. A match
+  matches with the CSS Custom Highlight API (no DOM changes) and centres the current one. A
+  webview without that API (older WebKitGTK) shows the current match as the page selection
+  instead; typing in the field takes the caret back. A match
   in a tool call shows that call (open, and listed even with tool calls hidden) only while find is
   on it.
 - **Copy and quote.** A Copy button on every message copies its Markdown source. Selecting text

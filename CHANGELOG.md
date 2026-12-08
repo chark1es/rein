@@ -10,12 +10,14 @@ All notable changes to rein are recorded here. The format follows
 - **Cmd/Ctrl+K finds any thread, and what was said in it.** The palette searched only the five
   most recent threads. It now searches every thread by title, branch, project, host and model,
   and, on an updated daemon, the text of every message and linked pull requests (`#123`). Words
-  can come in any order; put `"exact phrases"` in quotes. Recent searches show while the box is
-  empty, and a match in a message opens the thread with find on it (ADR-110).
+  can come in any order, accents don't matter, and `"exact phrases"` go in quotes. When older
+  messages remain unsearched, **Search older messages** continues. Recent searches show while the
+  box is empty, and a match in a message opens the thread with find on the matching words
+  (ADR-110).
 - **Send and go to next.** In a thread with nothing running, `Cmd/Ctrl+Enter` sends and opens the
   next thread in the list, or a new draft after the last one. Settling the thread you have open
   (shortcut, menu, row action or palette) also moves on to the next thread. While a turn runs,
-  `Cmd/Ctrl+Enter` still queues or steers as before.
+  `Cmd/Ctrl+Enter` still queues or steers as before. On a phone you stay on the thread.
 - **Find in thread** (`Cmd/Ctrl+F`): searches every message, plan and tool call of the open thread,
   including parts scrolled away or folded. `Enter` and `Shift+Enter` step through matches.
 - **Copy and quote replies.** Every message has a Copy button. Select text in a reply or plan and
