@@ -86,14 +86,6 @@ import {
 import { hostKeyFor, type SavedLog, type ThreadCache } from "./cache/threadCache";
 import { type HeldStatus, readAllHeldReplies, removeHeldReply, saveHeldReply } from "./heldReplies";
 import {
-  createThreadLog,
-  foldEvent,
-  foldEvents,
-  isRealTurn,
-  type PendingMessage,
-  type ThreadLog,
-} from "./projection";
-import {
   defaultNewThreadMachine,
   LOCAL_MACHINE,
   type MachineInfo,
@@ -105,6 +97,14 @@ import {
   writeAlwaysOn,
   writeLastNewThreadMachine,
 } from "./machines";
+import {
+  createThreadLog,
+  foldEvent,
+  foldEvents,
+  isRealTurn,
+  type PendingMessage,
+  type ThreadLog,
+} from "./projection";
 import { forgetStreamPlaces } from "./streamPlaces";
 
 export type Theme = "light" | "dark" | "system";
@@ -1859,11 +1859,7 @@ function cacheTargetFor(key: MachineKey): string | null {
  * client of its own, built by `make`, which connects in the background and
  * shows its saved list until its own arrives.
  */
-export function keepMachine(
-  key: MachineKey,
-  info: { name: string },
-  make: () => ReinClient,
-): void {
+export function keepMachine(key: MachineKey, info: { name: string }, make: () => ReinClient): void {
   const state = getState();
   const machines = withMachineInfo(state.machines, key, { name: info.name });
   if (machines !== state.machines) setState({ ...getState(), machines });

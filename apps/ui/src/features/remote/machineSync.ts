@@ -41,9 +41,9 @@ import {
 } from "@/lib/store/appStore";
 import { LOCAL_MACHINE, type MachineKey, machineIdOf, machineKeyFor } from "@/lib/store/machines";
 import { readActiveRemote, rememberRemote, remoteDescriptor } from "./active";
-import { isVerified, type VerifiedMachines } from "./verified";
-import { onRemovedMachinesChange, removedMachines } from "./removedMachines";
 import { remoteDescriptorFor, remoteStore, remoteUsesFixtures } from "./remoteStore";
+import { onRemovedMachinesChange, removedMachines } from "./removedMachines";
+import { isVerified, type VerifiedMachines } from "./verified";
 
 /** What the rules read. */
 export type WantedInput = {
@@ -150,7 +150,11 @@ function clientFactory(machine: MachineSummary): () => ReinClient {
   // The dev mock account (`?mock=1&computers=1`) has no relay to dial.
   if (remoteUsesFixtures()) {
     return () =>
-      createMockComputerClient({ host: machine.name, machineId: machine.id, online: machine.online });
+      createMockComputerClient({
+        host: machine.name,
+        machineId: machine.id,
+        online: machine.online,
+      });
   }
   return () => createMachineClient(machine.id);
 }
@@ -169,7 +173,8 @@ export function syncMachines(): void {
   if (fixtures && !mockComputersOn()) return;
   const local = hasOwnWayIn();
 
-  if (local && app.focus !== LOCAL_MACHINE) keepMachine(LOCAL_MACHINE, { name: "" }, createLocalClient);
+  if (local && app.focus !== LOCAL_MACHINE)
+    keepMachine(LOCAL_MACHINE, { name: "" }, createLocalClient);
 
   // The desktop's own daemon is on the account too. Until it names itself on
   // a first start, the account's machines wait a moment, so it is never
@@ -185,21 +190,21 @@ export function syncMachines(): void {
 
   const signedIn = remote.user !== null;
   const wanted = wantedAccountMachines({
-          signedIn,
-          machines: remote.machines,
-          deviceId: remote.device?.id ?? null,
-          verified: remote.verified,
-          link: (machineId) =>
-            remote.linkedSupported !== true
-              ? "unknown"
-              : remote.linkedMachines.some((machine) => machine.id === machineId)
-                ? "linked"
-                : "unlinked",
-          keyOf: (machineId) => remoteDescriptorFor(machineId)?.daemonNoiseKey ?? null,
-          removed,
-          ownMachineId: own,
-          fixtures,
-        });
+    signedIn,
+    machines: remote.machines,
+    deviceId: remote.device?.id ?? null,
+    verified: remote.verified,
+    link: (machineId) =>
+      remote.linkedSupported !== true
+        ? "unknown"
+        : remote.linkedMachines.some((machine) => machine.id === machineId)
+          ? "linked"
+          : "unlinked",
+    keyOf: (machineId) => remoteDescriptorFor(machineId)?.daemonNoiseKey ?? null,
+    removed,
+    ownMachineId: own,
+    fixtures,
+  });
 
   for (const machine of wanted) {
     const key = machineKeyFor(machine.id);
@@ -322,4 +327,3 @@ export function resetMachineSyncForTests(): void {
   if (ownTimer !== null) clearTimeout(ownTimer);
   ownTimer = null;
 }
-

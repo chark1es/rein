@@ -56,9 +56,9 @@ describe("which computers stay connected (ADR-115)", () => {
 
   it("leaves out a computer removed on this device", () => {
     const machines = [machine("atlas"), machine("orion")];
-    expect(
-      ids(wantedAccountMachines(input({ machines, removed: new Set(["orion"]) }))),
-    ).toEqual(["atlas"]);
+    expect(ids(wantedAccountMachines(input({ machines, removed: new Set(["orion"]) })))).toEqual([
+      "atlas",
+    ]);
   });
 
   it("never reaches the desktop's own daemon a second time through the account", () => {
@@ -85,9 +85,9 @@ describe("which computers stay connected (ADR-115)", () => {
       wantedAccountMachines(input({ machines: [machine("atlas")], link: () => "unlinked" })),
     ).toEqual([]);
     // No daemon key published: nothing to dial.
-    expect(wantedAccountMachines(input({ machines: [machine("atlas")], keyOf: () => null }))).toEqual(
-      [],
-    );
+    expect(
+      wantedAccountMachines(input({ machines: [machine("atlas")], keyOf: () => null })),
+    ).toEqual([]);
   });
 
   it("keeps the computer in front until the account says it went", () => {

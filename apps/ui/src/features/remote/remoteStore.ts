@@ -61,8 +61,8 @@ import {
 import { listenOnShell } from "@/lib/platform/tauri";
 import { AUTH_CALLBACK_ROUTE, isAuthCallbackPath, safeReturnTo, withBase } from "@/lib/router";
 import {
-  getState as getAppState,
   focusMachine,
+  getState as getAppState,
   keepMachine,
   navigate,
   onConnectionReady,
@@ -70,12 +70,12 @@ import {
   releaseMachine,
   restartConnection,
 } from "@/lib/store/appStore";
-import { LOCAL_MACHINE, machineKeyFor } from "@/lib/store/machines";
 import {
   forgetRemovedMachines,
   forgetSavedTarget,
   forgetSavedThreads,
 } from "@/lib/store/cache/instance";
+import { LOCAL_MACHINE, machineKeyFor } from "@/lib/store/machines";
 import {
   type ActiveRemote,
   clearActiveRemote,
@@ -86,7 +86,6 @@ import {
   rememberRemote,
   writeActiveRemote,
 } from "./active";
-import { addMachineBack, clearRemovedMachines, removeMachineHere } from "./removedMachines";
 import {
   base64UrlToHex,
   ConnectClient,
@@ -111,6 +110,7 @@ import { browserDeviceName, deviceLabel } from "./deviceName";
 import { mockOffer, offerFromCreate, type PairingOffer } from "./pairingOffer";
 import { DEFAULT_PAIR_SCOPES, isPairScope, orderedScopes } from "./pairingScopes";
 import { type RemoteError, RemoteFailure, remoteErrorText, toRemoteError } from "./remoteError";
+import { addMachineBack, clearRemovedMachines, removeMachineHere } from "./removedMachines";
 import { CREDENTIALS_SECRET } from "./secretStore";
 import {
   currentConnectClient,

@@ -15,7 +15,6 @@ import { getThreadSettings } from "@/features/threads/settings";
 import { getSettledTailCount } from "@/features/threads/settledTail";
 import type { ThreadSummary } from "@/gen";
 import { inboxForState, isSettled, isSnoozed, routeThreadId, visibleInboxOrder } from "@/lib/inbox";
-import { mergedRows } from "@/lib/store/machines";
 import {
   getState,
   type NewThreadTarget,
@@ -27,6 +26,7 @@ import {
   summaryOf,
   toggleSettle,
 } from "@/lib/store/appStore";
+import { mergedRows } from "@/lib/store/machines";
 
 type State = ReturnType<typeof getState>;
 

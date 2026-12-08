@@ -12,10 +12,10 @@ import { type PointerEvent as ReactPointerEvent, useCallback, useEffect, useRef 
 import { useTranslation } from "react-i18next";
 
 import { AgentGlyph } from "@/components/agent/AgentGlyph";
+import { EntityAvatar } from "@/components/agent/EntityAvatar";
 import { ThreadMenuItems } from "@/components/inbox/ThreadMenu";
 import { snoozeWakeLabel } from "@/components/shell/snoozeWake";
 import { HarnessIcon } from "@/components/thread/HarnessIcon";
-import { EntityAvatar } from "@/components/agent/EntityAvatar";
 import { Menu, MenuContent, MenuContextTrigger, MenuTrigger } from "@/components/ui/menu";
 import { Tip } from "@/components/ui/tooltip";
 import { settleAndAdvance } from "@/features/threads/flow";

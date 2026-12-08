@@ -5,8 +5,8 @@ import { hostedRefusesPairing, isHostedWeb } from "@/lib/platform/hosted";
 import { peekSecret } from "@/lib/platform/secrets";
 import { ReinClient } from "./client";
 import { clientProto, ReinRequestError } from "./errors";
-import { createSecureTransportFactory, hasStoredSecurity } from "./secure";
 import type { MockComputer } from "./mockComputer";
+import { createSecureTransportFactory, hasStoredSecurity } from "./secure";
 import type { ClientOptions, Transport, TransportFactory } from "./types";
 
 export const DEFAULT_WS_URL = "ws://127.0.0.1:47800/ws";

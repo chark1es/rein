@@ -2,7 +2,7 @@ import { createCommandController } from "@ui-sdk/react/command";
 import { FolderGit2Icon, FolderIcon, FolderPlusIcon, MessageSquareDashedIcon } from "lucide-react";
 import { type KeyboardEvent, useEffect, useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
-
+import { CompactPicker } from "@/components/thread/CompactPicker";
 import {
   Command,
   CommandDialog,
@@ -14,9 +14,8 @@ import {
 } from "@/components/ui/command";
 import { ESC, Kbd, KbdGroup } from "@/components/ui/kbd";
 import { shortPath, useProjects } from "@/features/projects/store";
-import { hostEnabled } from "@/lib/host-switch";
-import { CompactPicker } from "@/components/thread/CompactPicker";
 import { machineName } from "@/hooks/use-inbox-input";
+import { hostEnabled } from "@/lib/host-switch";
 import {
   chooseNewThreadMachine,
   closeNewThreadChooser,

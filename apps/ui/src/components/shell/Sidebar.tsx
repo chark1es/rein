@@ -104,8 +104,8 @@ import {
   toggleSidebar,
   useApp,
 } from "@/lib/store/appStore";
-import { cn } from "@/lib/utils";
 import { LOCAL_MACHINE, type MachineKey } from "@/lib/store/machines";
+import { cn } from "@/lib/utils";
 import { hostStatus } from "./hostStatus";
 import { sidebarSpeaksFor, useConnectionProblem } from "./useConnectionProblem";
 

@@ -21,8 +21,8 @@ import {
   store,
 } from "@/lib/store/appStore";
 import {
-  type MachineKey,
   everyThreadScoped,
+  type MachineKey,
   scopedThreadId,
   stableThreadId,
 } from "@/lib/store/machines";

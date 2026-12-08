@@ -41,7 +41,13 @@ import { hostEnabled, machineEnabled, mainHost } from "@/lib/host-switch";
 import { formatList, formatNumber, formatRelativeTime, i18n } from "@/lib/i18n";
 import { hasLocalDaemon } from "@/lib/platform/phoneStart";
 import { ADD_COMPUTER_ROUTE } from "@/lib/router";
-import { getState as getAppState, getClient, navigate, pushToast, useApp } from "@/lib/store/appStore";
+import {
+  getState as getAppState,
+  getClient,
+  navigate,
+  pushToast,
+  useApp,
+} from "@/lib/store/appStore";
 import { LOCAL_MACHINE } from "@/lib/store/machines";
 import { cn } from "@/lib/utils";
 import { vouchedForByAccount } from "./accountTrust";
@@ -50,12 +56,7 @@ import { useComputerSignIn, useComputerSignInControls } from "./computerSignIn";
 import { DeleteAccountButton } from "./DeleteAccount";
 import { entryHolds, entryLastSeen, groupDevices } from "./deviceGroups";
 import { UseThisMachineButton } from "./LocalMachineAction";
-import {
-  connectionOf,
-  keyForMachine,
-  presenceOf,
-  useMachineStateSignature,
-} from "./machineStatus";
+import { connectionOf, keyForMachine, presenceOf, useMachineStateSignature } from "./machineStatus";
 import { NetworkAccessSettings, networkAccessVisible } from "./NetworkAccess";
 import {
   DEFAULT_PAIR_SCOPES,
@@ -69,21 +70,21 @@ import {
 } from "./pairingScopes";
 import { QrCode } from "./QrCode";
 import { RelayLinkRow } from "./RelayLinkRow";
-import { addMachineBack, useRemovedMachines } from "./removedMachines";
 import { type RemoteError, signedInErrorText } from "./remoteError";
 import {
   activateMachine,
   createPairing,
   dismissPairing,
-  removeMachine,
   type RemoteBusy,
   refresh,
+  removeMachine,
   renameDevice,
   revokeDevice,
   setHostEnabled,
   shellKind,
   useRemote,
 } from "./remoteStore";
+import { addMachineBack, useRemovedMachines } from "./removedMachines";
 
 /** A presence word after a 6px dot, so every state's word starts on one column. */
 function Health({ tone, children }: { tone: "on" | "off" | "danger"; children: React.ReactNode }) {

@@ -55,8 +55,7 @@ export function ownMachineIdOf(state: AppState): string | null {
  * daemon is `local`, even though it is on the account too.
  */
 export function keyForMachine(state: AppState, machineId: string): MachineKey {
-  return ownMachineIdOf(state) === machineId &&
-    connectedMachines(state).includes(LOCAL_MACHINE)
+  return ownMachineIdOf(state) === machineId && connectedMachines(state).includes(LOCAL_MACHINE)
     ? LOCAL_MACHINE
     : machineKeyFor(machineId);
 }

@@ -107,9 +107,7 @@ function scopedSummary(machine: MachineKey, summary: ThreadSummary): ThreadSumma
     thread_id: scopedThreadId(machine, summary.thread_id),
     host: scopedHostId(machine, summary.host),
     parent_thread_id:
-      summary.parent_thread_id === null
-        ? null
-        : scopedThreadId(machine, summary.parent_thread_id),
+      summary.parent_thread_id === null ? null : scopedThreadId(machine, summary.parent_thread_id),
   };
   copies.set(summary, copy);
   return copy;
@@ -172,7 +170,11 @@ export function everyThreadScoped(input: {
   threads: Record<string, ThreadSummary>;
   elsewhere?: Record<MachineKey, { threads: Record<string, ThreadSummary> }>;
 }): Record<string, ThreadSummary> {
-  const state = { focus: input.focus ?? null, threads: input.threads, elsewhere: input.elsewhere ?? {} };
+  const state = {
+    focus: input.focus ?? null,
+    threads: input.threads,
+    elsewhere: input.elsewhere ?? {},
+  };
   if (
     lastEvery !== null &&
     lastEvery.focus === state.focus &&

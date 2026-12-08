@@ -154,7 +154,11 @@ function thread(threadId: string, hostId: string, title = threadId): ThreadSumma
   } as unknown as ThreadSummary;
 }
 
-function ready(hostId: string, machineId: string | null, alwaysOn: boolean | null = null): ReadyInfo {
+function ready(
+  hostId: string,
+  machineId: string | null,
+  alwaysOn: boolean | null = null,
+): ReadyInfo {
   return {
     reconnected: false,
     hosts: [host(hostId)],
@@ -210,15 +214,17 @@ describe("every computer at once (ADR-115)", () => {
     fake.lists.laptop = [thread("t_1", "host_laptop", "On the laptop")];
     startConnection();
     const local = clientNamed("local");
-    local.handlers.status.forEach((listener) => listener(online()));
-    local.handlers.ready.forEach((listener) => listener(ready("host_desk", "m_desk")));
+    for (const listener of local.handlers.status) listener(online());
+    for (const listener of local.handlers.ready) listener(ready("host_desk", "m_desk"));
     await settle();
-    keepMachine(LAPTOP, { name: "Laptop" }, () =>
-      fake.makeClient("laptop", fake.answerFor("laptop")) as unknown as ReinClient,
+    keepMachine(
+      LAPTOP,
+      { name: "Laptop" },
+      () => fake.makeClient("laptop", fake.answerFor("laptop")) as unknown as ReinClient,
     );
     const laptop = clientNamed("laptop");
-    laptop.handlers.status.forEach((listener) => listener(online()));
-    laptop.handlers.ready.forEach((listener) => listener(ready("host_laptop", "m_laptop", false)));
+    for (const listener of laptop.handlers.status) listener(online());
+    for (const listener of laptop.handlers.ready) listener(ready("host_laptop", "m_laptop", false));
     await settle();
   });
 
@@ -242,11 +248,10 @@ describe("every computer at once (ADR-115)", () => {
       hosts: slice.hosts,
     }));
     const merged = mergeMachineRows({ threads: state.threads, hosts: state.hosts }, others);
-    const parts = inboxForState(
-      { ...merged, dropOverlay: null, ui: state.ui },
-      Date.now(),
-      { workingSection: false, groupByProject: false },
-    );
+    const parts = inboxForState({ ...merged, dropOverlay: null, ui: state.ui }, Date.now(), {
+      workingSection: false,
+      groupByProject: false,
+    });
     const titles = Object.values(parts)
       .flat()
       .map((row) => row.title)
@@ -262,9 +267,8 @@ describe("every computer at once (ADR-115)", () => {
   it("applies a background computer's events to its own copy only", async () => {
     const laptop = clientNamed("laptop");
     const renamed = { ...thread("t_1", "host_laptop", "Laptop, renamed") };
-    laptop.handlers.event.forEach((listener) =>
-      listener({ seq: 9, event: { type: "thread_upserted", ...renamed } } as EventEnvelope),
-    );
+    for (const listener of laptop.handlers.event)
+      listener({ seq: 9, event: { type: "thread_upserted", ...renamed } } as EventEnvelope);
     await settle();
     expect(store.getState().threads.t_1?.title).toBe("On the desktop");
     expect(store.getState().elsewhere[LAPTOP]?.threads.t_1?.title).toBe("Laptop, renamed");
@@ -278,7 +282,7 @@ describe("every computer at once (ADR-115)", () => {
     });
     // 200 tokens of a thread nobody here has open: no list row changes.
     for (let index = 0; index < 200; index += 1) {
-      laptop.handlers.event.forEach((listener) =>
+      for (const listener of laptop.handlers.event)
         listener({
           seq: 100 + index,
           event: {
@@ -288,8 +292,7 @@ describe("every computer at once (ADR-115)", () => {
             item_id: "item_1",
             text: "x",
           },
-        } as unknown as EventEnvelope),
-      );
+        } as unknown as EventEnvelope);
     }
     await settle();
     stop();
@@ -317,9 +320,9 @@ describe("every computer at once (ADR-115)", () => {
     expect(laptop.background).toBe(false);
     expect(local.background).toBe(true);
     // The thread's own log is read on its own computer, by its own id.
-    expect(laptop.requests.some((body) => body.type === "get_thread" && body.thread_id === "t_1")).toBe(
-      true,
-    );
+    expect(
+      laptop.requests.some((body) => body.type === "get_thread" && body.thread_id === "t_1"),
+    ).toBe(true);
     expect(local.requests.some((body) => body.type === "get_thread")).toBe(false);
   });
 
@@ -327,9 +330,8 @@ describe("every computer at once (ADR-115)", () => {
     const local = clientNamed("local");
     store.focusMachine(LAPTOP);
     const renamed = thread("t_1", "host_desk", "Desktop, renamed");
-    local.handlers.event.forEach((listener) =>
-      listener({ seq: 3, event: { type: "thread_upserted", ...renamed } } as EventEnvelope),
-    );
+    for (const listener of local.handlers.event)
+      listener({ seq: 3, event: { type: "thread_upserted", ...renamed } } as EventEnvelope);
     await settle();
     expect(store.getState().threads.t_1?.title).toBe("On the laptop");
     expect(store.getState().elsewhere.local?.threads.t_1?.title).toBe("Desktop, renamed");
@@ -380,15 +382,17 @@ describe("a computer that is often offline, at start (T3's rule)", () => {
     vi.resetModules();
     store = await import("./appStore");
     store.startConnection();
-    store.keepMachine(LAPTOP, { name: "Laptop" }, () =>
-      fake.makeClient("laptop", fake.answerFor("laptop")) as unknown as ReinClient,
+    store.keepMachine(
+      LAPTOP,
+      { name: "Laptop" },
+      () => fake.makeClient("laptop", fake.answerFor("laptop")) as unknown as ReinClient,
     );
   });
 
   it("does not hold the app: the first computer that answers comes to the front", async () => {
     const laptop = clientNamed("laptop");
-    laptop.handlers.status.forEach((listener) => listener(online()));
-    laptop.handlers.ready.forEach((listener) => listener(ready("host_laptop", "m_laptop")));
+    for (const listener of laptop.handlers.status) listener(online());
+    for (const listener of laptop.handlers.ready) listener(ready("host_laptop", "m_laptop"));
     await settle();
     expect(store.getState().focus).toBe(LAPTOP);
     expect(store.getState().threads.t_9?.title).toBe("On the laptop");
@@ -397,7 +401,7 @@ describe("a computer that is often offline, at start (T3's rule)", () => {
   it("stays while the person reads one of its threads", async () => {
     store.navigate({ kind: "thread", threadId: "t_1" });
     const laptop = clientNamed("laptop");
-    laptop.handlers.status.forEach((listener) => listener(online()));
+    for (const listener of laptop.handlers.status) listener(online());
     await settle();
     expect(store.getState().focus).toBe("local");
   });

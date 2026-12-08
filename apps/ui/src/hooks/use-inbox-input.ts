@@ -1,7 +1,7 @@
 import { useCallback, useMemo } from "react";
 import type { ThreadSummary } from "@/gen";
-import type { InboxInput } from "@/lib/inbox";
 import { i18n } from "@/lib/i18n";
+import type { InboxInput } from "@/lib/inbox";
 import { useApp } from "@/lib/store/appStore";
 import {
   LOCAL_MACHINE,
