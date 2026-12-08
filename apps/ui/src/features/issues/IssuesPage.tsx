@@ -1,6 +1,7 @@
 import {
   CircleDotIcon,
   ExternalLinkIcon,
+  FolderIcon,
   LinkIcon,
   MessageSquareIcon,
   SearchIcon,
@@ -9,6 +10,7 @@ import {
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Trans, useTranslation } from "react-i18next";
 import { ChipSelect } from "@/components/common/ChipSelect";
+import { PhoneLargeTitle } from "@/components/shell/PhoneNav";
 import { Markdown } from "@/components/thread/Markdown";
 import {
   Menu,
@@ -40,6 +42,7 @@ import type {
   LinearProjectTeam,
   ThreadIssue,
 } from "@/gen";
+import { useIsPhone } from "@/hooks/use-media-query";
 import { formatList, formatNumber } from "@/lib/i18n";
 import { getClient, pushToast, useApp } from "@/lib/store/appStore";
 
@@ -166,6 +169,7 @@ function filterSupported(groups: Group[], filter: ForgeIssueFilter): boolean {
  */
 export function IssuesPage() {
   const { t } = useTranslation(["issues", "common"]);
+  const isPhone = useIsPhone();
   const projects = useProjects((state) => state.projects);
   const projectsLoaded = useProjects((state) => state.loaded);
   const selectedThreadId = useApp((state) => state.ui.selectedThreadId);
@@ -691,10 +695,66 @@ export function IssuesPage() {
             );
           });
 
+  const projectsMenu = (
+    <Menu>
+      {/* On a phone, Projects is an icon in the nav bar, so the filters
+          keep the whole width. */}
+      <MenuTrigger className={isPhone ? "navbtn" : "q-btn ghost"} aria-label={t("projects.label")}>
+        {isPhone ? (
+          <FolderIcon className="q-icon s22" strokeWidth={1.5} aria-hidden />
+        ) : (
+          t("projects.label")
+        )}
+      </MenuTrigger>
+      <MenuContent align="end" className="w-64">
+        {projects.length === 0 ? (
+          <MenuFooter>{t("projects.none")}</MenuFooter>
+        ) : (
+          projects.map((project) => {
+            const repo = repos[project.id];
+            const candidates = repo ? accountsForRepo(accounts, repo) : [];
+            const chosen =
+              candidates.find((candidate) => candidate.account_id === accountChoices[project.id]) ??
+              candidates[0];
+            return (
+              <MenuGroup
+                key={project.id}
+                aria-label={project.name}
+                className="not-first:-mx-1 not-first:mt-1 not-first:border-t not-first:border-border not-first:px-1 not-first:pt-1"
+              >
+                <MenuCheckboxItem
+                  value={project.id}
+                  checked={!hidden.has(project.id)}
+                  onCheckedChange={() => toggleProject(project.id)}
+                >
+                  {project.name}
+                </MenuCheckboxItem>
+                {candidates.length > 1 ? (
+                  <MenuRadioGroup
+                    value={chosen?.account_id ?? ""}
+                    onValueChange={(accountId: string) => chooseAccount(project.id, accountId)}
+                    aria-label={t("projects.accountFor", { name: project.name })}
+                  >
+                    {candidates.map((candidate) => (
+                      <MenuRadioItem key={candidate.account_id} value={candidate.account_id}>
+                        {candidate.username ?? candidate.display_name ?? candidate.account_id}
+                      </MenuRadioItem>
+                    ))}
+                  </MenuRadioGroup>
+                ) : null}
+              </MenuGroup>
+            );
+          })
+        )}
+      </MenuContent>
+    </Menu>
+  );
+
   return (
     <main className="q-main" aria-label={t("title")}>
+      {isPhone ? <PhoneLargeTitle title={t("title")} actions={projectsMenu} /> : null}
       <header className="q-page-head q-issues-head">
-        <h1>{t("title")}</h1>
+        {isPhone ? null : <h1>{t("title")}</h1>}
         <form
           className="q-issues-search"
           aria-label={t("search.label")}
@@ -724,7 +784,7 @@ export function IssuesPage() {
           ) : null}
         </form>
         <SegmentedControl
-          className="max-[560px]:h-auto max-[560px]:w-full max-[560px]:flex-wrap max-[560px]:[&>[data-slot=segmented-control-item]]:min-h-11 max-[560px]:[&>[data-slot=segmented-control-item]]:flex-auto"
+          className="phone:w-full phone:overflow-x-auto phone:[scrollbar-width:none] phone:[&>[data-slot=segmented-control-item]]:flex-auto"
           aria-label={t("filters.label")}
           value={filter}
           onValueChange={(value) => {
@@ -738,53 +798,7 @@ export function IssuesPage() {
           ))}
         </SegmentedControl>
         <span className="grow" />
-        <Menu>
-          <MenuTrigger className="q-btn ghost" aria-label={t("projects.label")}>
-            {t("projects.label")}
-          </MenuTrigger>
-          <MenuContent align="end" className="w-64">
-            {projects.length === 0 ? (
-              <MenuFooter>{t("projects.none")}</MenuFooter>
-            ) : (
-              projects.map((project) => {
-                const repo = repos[project.id];
-                const candidates = repo ? accountsForRepo(accounts, repo) : [];
-                const chosen =
-                  candidates.find(
-                    (candidate) => candidate.account_id === accountChoices[project.id],
-                  ) ?? candidates[0];
-                return (
-                  <MenuGroup
-                    key={project.id}
-                    aria-label={project.name}
-                    className="not-first:-mx-1 not-first:mt-1 not-first:border-t not-first:border-border not-first:px-1 not-first:pt-1"
-                  >
-                    <MenuCheckboxItem
-                      value={project.id}
-                      checked={!hidden.has(project.id)}
-                      onCheckedChange={() => toggleProject(project.id)}
-                    >
-                      {project.name}
-                    </MenuCheckboxItem>
-                    {candidates.length > 1 ? (
-                      <MenuRadioGroup
-                        value={chosen?.account_id ?? ""}
-                        onValueChange={(accountId: string) => chooseAccount(project.id, accountId)}
-                        aria-label={t("projects.accountFor", { name: project.name })}
-                      >
-                        {candidates.map((candidate) => (
-                          <MenuRadioItem key={candidate.account_id} value={candidate.account_id}>
-                            {candidate.username ?? candidate.display_name ?? candidate.account_id}
-                          </MenuRadioItem>
-                        ))}
-                      </MenuRadioGroup>
-                    ) : null}
-                  </MenuGroup>
-                );
-              })
-            )}
-          </MenuContent>
-        </Menu>
+        {isPhone ? null : projectsMenu}
       </header>
 
       <div className="q-issues-body">
