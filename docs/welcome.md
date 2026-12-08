@@ -1,0 +1,71 @@
+# Getting set up: the Welcome page
+
+The Welcome page takes a new computer from "rein is installed" to "an agent runs here and my
+phone can reach it". It opens by itself once, the first time the desktop app starts on a computer
+with no threads, and you can open it again any time from **Settings → General → Welcome page**
+(it is also at `/welcome` in the web app). The decision record is ADR-116 in
+[decisions.md](decisions.md).
+
+## Agents
+
+Each agent rein can run on this computer is listed: Claude Code, Codex, OpenCode and Antigravity.
+Beside each is what it needs next.
+
+- **Install** runs the vendor's own installer on the computer. The exact command is shown under
+  the row before you press anything, and the output streams in while it runs. **Cancel** stops it
+  and everything it started. None of the installers uses `sudo`; stdin is closed, so a script that
+  asked for a password would fail instead of waiting.
+
+  | Agent | macOS and Linux | Windows |
+  |---|---|---|
+  | Claude Code | `curl -fsSL https://claude.ai/install.sh \| bash` | `irm https://claude.ai/install.ps1 \| iex` |
+  | Codex | `curl -fsSL https://chatgpt.com/codex/install.sh \| CODEX_NON_INTERACTIVE=1 sh` | `$env:CODEX_NON_INTERACTIVE='1'; irm https://chatgpt.com/codex/install.ps1 \| iex` |
+  | OpenCode | `curl -fsSL https://opencode.ai/install \| bash` | `npm install -g opencode-ai` |
+  | Antigravity | `curl -fsSL https://antigravity.google/cli/install.sh \| bash` | `irm https://antigravity.google/cli/install.ps1 \| iex` |
+
+- **Sign in** runs the agent's own sign-in.
+  - *Claude Code* runs `claude auth login`. On the computer itself, **Open sign-in page** opens the
+    page the CLI wanted to open, and the CLI finishes by itself once you approve. From another
+    device (the web app, a phone with admin access), the page shows a code: paste it back into
+    rein and press **Finish**.
+  - *Codex* runs its ChatGPT sign-in through `codex app-server`: the browser flow on the computer
+    itself, a device code from anywhere else. If ChatGPT refuses device-code sign-in for your
+    account, turn it on in ChatGPT's security settings or sign in on the computer.
+  - *OpenCode* and *Antigravity* only sign in interactively. The row shows the command to run in a
+    terminal (`opencode auth login`, `agy`). rein can't tell whether they are signed in, so they
+    count as ready once installed; the first turn says if they are not.
+- **Set up all** installs every missing agent at once, then signs in the ones that need it one at
+  a time, since each sign-in needs you.
+
+rein never reads, stores or sends an agent's credentials. It learns that a sign-in worked from the
+CLI's exit status and the CLI's own answer (`claude auth status --json`, `codex login status`).
+Installing and signing in need the `admin` permission on the computer, so a phone that reaches it
+through your account (which has no `admin`, ADR-097) can't install software there.
+
+## Your phone
+
+- **Android:** the QR code opens the latest release, which carries the APK. There is no Play Store
+  listing yet, so rein links the release instead.
+- **iPhone:** the app is not in the App Store yet. The page links the web app on your relay
+  (`https://<relay>/app/`), which works in Safari.
+- Sign in to rein-connect on the page (the same panel as Settings → Account & relay). Signing in
+  on the desktop also makes this computer reachable (ADR-096). Sign in to the same account on the
+  phone and the computer is listed there with no code (ADR-097); tap it.
+
+## Projects
+
+The same import as **Add project → Import**: projects and recent conversations your agents already
+have on this computer, with the recommended ones checked.
+
+## From install to a working phone
+
+| | Before | With the Welcome page |
+|---|---|---|
+| 1 | Install the desktop app | Install the desktop app; the Welcome page opens |
+| 2 | Install and log in to a harness in a terminal | **Set up all** (install and sign in, in the app) |
+| 3 | Find Settings → Account & relay and sign in | Sign in on the same page |
+| 4 | Find the phone app (no link anywhere) | Scan the QR code, install the app |
+| 5 | Phone: Add a computer → Sign in | Phone: sign in |
+| 6 | Tap the computer | Tap the computer |
+
+Every step now happens on one page, in order, with nothing to look up.

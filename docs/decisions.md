@@ -6979,3 +6979,83 @@ Rejected: closing the old socket at 150 ms and re-dialing it (a slow but live so
 thrown away); a second `SecureTransport` beside the first (two sessions for one device, and
 `ReinClient` would have to choose); arming the race on every focus event (a window switch on a
 desktop is not a resume, and costs a socket each time).
+
+## ADR-116: A Welcome page that installs and signs in agents, and points the phone at the app
+
+**Status:** Accepted.
+
+A new person needed about six unguided steps from installing the desktop app to a phone that
+reaches it: install and log in to a harness in a terminal, find Settings → Account & relay, find
+the phone app (no link existed anywhere), sign in on the phone, tap the computer. T3 Code does it
+from one Welcome page (`docs/user/welcome-page.md` in its source). rein had nothing for it: no
+welcome page, and `harnesses.rs` only detected CLIs.
+
+**The page.** `/welcome` (`features/welcome`) has three parts: Agents, Your phone, Projects. It
+opens by itself once, when the desktop app is attached to its own daemon, the thread list has
+loaded and is empty, and the person is on the inbox (`shouldOpenWelcome`); the "seen" mark is a
+per-device `localStorage` flag. An upgrade with threads never sees it. Settings → General has
+**Welcome page → Open**. The browser app reaches it by URL and the same Settings row.
+
+**Installing.** The daemon runs the vendor's own documented installer for the platform
+(`rein_harness::setup::install_command`: `curl … | sh` through `sh -c`, or `irm … | iex` through
+PowerShell; OpenCode on Windows is `npm install -g opencode-ai`, which its docs give). The command
+shown on the page is the exact string the daemon runs. The child runs in its own process group with
+stdin closed, so a script that asked for `sudo` fails instead of waiting, and a cancel kills the
+whole group (`run_install`, tested). Output is streamed with terminal escapes removed. After an
+install the daemon drops its version cache and re-reads the host list and the new harness's models,
+so the rest of the app sees the CLI without a restart. We took the vendor scripts over npm because
+they need no Node and are what the vendors document first; the version updater (ADR-043) keeps its
+own npm path for CLIs installed that way.
+
+**Signing in.** rein drives each CLI's own sign-in and never handles its credentials:
+
+- *Claude Code:* `claude auth login --claudeai`. When the person's browser is on the computer
+  (`same_machine`, the desktop app on its own daemon), a one-line `BROWSER` helper records the link
+  the CLI wanted to open, so nothing opens until the person presses **Open sign-in page**, and the
+  CLI's localhost callback finishes the sign-in. Otherwise `BROWSER=true` makes the CLI print
+  claude.ai's code-page link, and the code that page shows is written to the CLI's stdin
+  (`SubmitHarnessSignInCode`). Windows has no `true` and no portable helper; there the CLI opens the
+  browser itself as it always has, and the printed link and pasted code remain available.
+- *Codex:* `codex app-server`'s `account/login/start`, `chatgpt` on the same machine and
+  `chatgptDeviceCode` elsewhere, then `account/login/completed` and `account/read`. ChatGPT's
+  refusal of device-code sign-in gets its own sentence; Codex's own error text is matched, never
+  shown.
+- *OpenCode* and *Antigravity* only sign in interactively (a TUI; Antigravity's ACP
+  authentication), so the page shows the command for a terminal. They have no cheap "am I signed
+  in" answer, so they count as ready once installed.
+
+Links are accepted only as `https` URLs on the vendor's own domains, without credentials.
+Success is the CLI's exit status plus `claude auth status --json` or `codex login status`.
+
+**Protocol.** `GetHarnessSetup` (view) answers each harness's install, sign-in state, installer
+command, sign-in method, and any running step with its prompt, so a page opened later recovers.
+`InstallHarness`, `SignInHarness { same_machine }`, `SubmitHarnessSignInCode` and
+`CancelHarnessSetup` need `admin`: account-linked devices (ADR-097) never hold it, so a phone that
+reaches the computer through the account cannot install software or change the CLI's account there.
+Progress is `HarnessSetupEvent` (`started`, `output`, `prompt`, `finished`) on the `hosts` topic,
+not replayed. One step runs per harness; different harnesses run side by side. Every step ends in
+exactly one `finished`: the end of a run and a cancel take the same lock to remove the step and
+send the event, so a race produces one.
+
+**Set up all** (client side) installs every missing harness at once, then signs in the ones that
+need it one at a time, because each needs the person.
+
+**The phone.** There is no App Store or Play listing yet (docs/mobile.md), and the page never
+links one that doesn't exist. Android gets a QR code and link to the latest GitHub release, which
+carries `app-release.apk`; iPhone gets the web app on the account's relay (`<relay>/app/`,
+ADR-098). The page embeds the existing rein-connect sign-in; once signed in on the desktop, the
+relay-link row shows the computer becoming reachable (ADR-096), and the phone lists it with no code
+(ADR-097). The QR is hidden at phone width.
+
+**Projects** embeds the existing import panel.
+
+**Steps from install to a working phone.** Still six, but all on one page, in order, with nothing
+to find: install the desktop app (the page opens); Set up all; sign in on the page; scan the QR
+and install; sign in on the phone; tap the computer. The terminal step and the hunt for the phone
+app are gone. The final tap stays: ADR-083 and ADR-097 keep picking a computer the person's
+choice.
+
+Rejected: auto-opening the browser for a sign-in (T3 waits for the press, and a surprise tab from a
+background daemon is worse); running installers through npm (needs Node, and the vendors document
+their scripts first); a store link "coming soon" placeholder; installing from a phone over an
+account link (that would hand the account the `admin` power ADR-097 withheld).

@@ -5,6 +5,18 @@ All notable changes to rein are recorded here. The format follows
 
 ## Unreleased
 
+### Added
+
+- **A Welcome page that gets a new computer ready.** The first time the desktop app starts on a
+  computer with no threads, it opens a page that installs Claude Code, Codex, OpenCode or
+  Antigravity with each vendor's own installer (the exact command is shown, its output streams,
+  Cancel stops it), and signs in to Claude Code and Codex in the app: open the sign-in page, then
+  paste the code or enter the device code. **Set up all** does every agent. The same page links
+  the phone app (a QR code to the latest release for Android; the web app for iPhone, which isn't
+  in the App Store yet), signs this computer in to rein-connect so the phone finds it, and imports
+  your existing projects. Open it again from Settings → General. See
+  [docs/welcome.md](docs/welcome.md).
+
 ### Changed
 
 - **The docs are current and have an index.** [docs/README.md](docs/README.md) lists every guide by
