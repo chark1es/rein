@@ -545,10 +545,12 @@ pub struct ConnectSessionTokens {
 pub struct ConnectMeResponse {
     /// The signed-in user.
     pub user: ConnectUser,
-    /// The caller's devices.
+    /// The caller's devices. A device still waiting for approval (ADR-121)
+    /// gets only itself.
     pub devices: Vec<ConnectDevice>,
-    /// Devices of the account waiting for approval (ADR-121), the caller's
-    /// own included. Absent from older relays.
+    /// Devices of the account waiting for approval (ADR-121), with their
+    /// codes. An app already in gets all of them; a waiting device gets only
+    /// its own; a computer gets none. Absent from older relays.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[ts(as = "Option<Vec<DeviceApproval>>", optional)]
     pub waiting: Vec<DeviceApproval>,

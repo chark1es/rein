@@ -1590,12 +1590,28 @@ async fn logout(
 }
 
 async fn me(State(state): State<AppState>, authed: Authed) -> Result<Json<ConnectMeResponse>> {
-    let devices = device_wires(&state, authed.user.id).await?;
+    // Who is told what (ADR-121): an app already in sees every waiting device
+    // and its code, since it can approve them. A device still waiting learns
+    // only about itself, so a sign-in nobody approved cannot list the account
+    // or the other codes. A computer cannot approve, so it gets no codes.
+    let own = authed.device.id.to_string();
+    let waiting_self = authed.approval.is_some();
+    let mut devices = device_wires(&state, authed.user.id).await?;
+    if waiting_self {
+        devices.retain(|device| device.id == own);
+    }
     let waiting = state
         .store
         .pending_approvals(authed.user.id)
         .await?
         .into_iter()
+        .filter(|waiting| {
+            if waiting_self {
+                waiting.device_id == authed.device.id
+            } else {
+                authed.is_person_app()
+            }
+        })
         .map(|waiting| rein_protocol::DeviceApproval {
             device_id: waiting.device_id.to_string(),
             code: waiting.code,

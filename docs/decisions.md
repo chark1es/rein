@@ -7797,7 +7797,12 @@ signs in to an account with devices gets a `device_approvals` row (migration `00
 code and a ten-minute expiry. The device holds a session but every request except `GET /v1/me`
 and sign-out is refused with `device_approval_pending`, the relay socket included, and the
 account-link rule leaves it out (and leaves out a computer whose daemon waits), so no computer
-admits it. `/v1/me` lists the account's waiting devices (`waiting`) and the setting. The waiting
+admits it. `/v1/me` lists the account's waiting devices (`waiting`) and the setting, by audience:
+an app device that is in gets every waiting device and code; a waiting device gets only its own
+entry, and `devices` holds only itself, so an unapproved sign-in cannot list the account or read
+another waiting device's code; a computer (`daemon`) gets no `waiting` at all, since it cannot
+approve. Approving is an account action like revoking (any app device, a `view`-only phone
+included), not a computer permission, so it does not take `admin`. The waiting
 device shows its code and the time left and asks again every three seconds; the account's other
 apps show it in the notice with **Approve** (`POST /v1/devices/{id}/approve`, any app device of the
 account) and **Remove**, and the push names the code. A device not approved in time is removed: at

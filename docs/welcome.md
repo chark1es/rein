@@ -138,3 +138,11 @@ app shows a notice with **It's me** and **Remove**. Under **Settings → Account
 approval for new devices** makes a new device wait (up to 10 minutes) until you approve it from a
 device that's already signed in: it shows a six-digit code, and the same code appears on your
 other devices beside **Approve**. A device nobody approves is removed.
+
+While it waits, the new device learns nothing about your account: it sees only itself and its own
+code, not your other devices or another waiting device's code, and it can't reach any computer.
+Only your rein apps (phone, desktop, browser) see the codes and can approve; a computer can't.
+The code is there so you can tell which device you're letting in; approving takes a device
+that's already in, not the code. Any of your apps can approve, the phone included, even though a
+phone has only `view` on your computers: letting a device into your account is an account
+action, like removing one, not a permission on a computer.

@@ -6036,6 +6036,53 @@ async fn a_new_device_on_an_account_is_queued_for_an_alert_once() {
 
 #[tokio::test]
 #[ignore = "requires REIN_TEST_DATABASE_URL (use ./scripts/test-connect.sh)"]
+async fn approval_codes_reach_only_the_apps_that_can_approve() {
+    let state = test_state().await;
+    let subject = Uuid::now_v7().to_string();
+    let desktop = another_device(&state, ConnectDeviceKind::Desktop, &subject).await;
+    let computer =
+        actor_with_subject(&state, ConnectDeviceKind::Daemon, Some("box"), &subject).await;
+    let (status, body) = send(
+        &state,
+        request(
+            Method::PUT,
+            "/v1/account/settings",
+            Some(&desktop),
+            Some(serde_json::json!({"require_device_approval": true})),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    let phone = another_device(&state, ConnectDeviceKind::Mobile, &subject).await;
+    let browser = another_device(&state, ConnectDeviceKind::Web, &subject).await;
+
+    // An app already in sees every waiting device and its code.
+    let (_, seen) = send(&state, request(Method::GET, "/v1/me", Some(&desktop), None)).await;
+    assert_eq!(seen["waiting"].as_array().map(Vec::len), Some(2), "{seen}");
+
+    // A waiting device sees its own code and itself, nothing of the rest of
+    // the account: not the other device's code, not the account's devices.
+    for (waiting, other) in [(&phone, &browser), (&browser, &phone)] {
+        let (status, me) = send(&state, request(Method::GET, "/v1/me", Some(waiting), None)).await;
+        assert_eq!(status, StatusCode::OK, "{me}");
+        let codes = me["waiting"].as_array().expect("waiting").clone();
+        assert_eq!(codes.len(), 1, "{me}");
+        assert_eq!(codes[0]["device_id"], waiting.device.id.to_string(), "{me}");
+        let devices = me["devices"].as_array().expect("devices").clone();
+        assert_eq!(devices.len(), 1, "{me}");
+        assert_eq!(devices[0]["id"], waiting.device.id.to_string(), "{me}");
+        assert!(!me.to_string().contains(&other.device.id.to_string()), "{me}");
+        assert!(!me.to_string().contains(&desktop.device.id.to_string()), "{me}");
+    }
+
+    // A computer cannot approve, so it is told no codes.
+    let (status, me) = send(&state, request(Method::GET, "/v1/me", Some(&computer), None)).await;
+    assert_eq!(status, StatusCode::OK, "{me}");
+    assert!(me.get("waiting").is_none(), "{me}");
+}
+
+#[tokio::test]
+#[ignore = "requires REIN_TEST_DATABASE_URL (use ./scripts/test-connect.sh)"]
 async fn a_new_device_waits_for_approval_when_the_account_asks() {
     let state = test_state().await;
     let subject = Uuid::now_v7().to_string();
