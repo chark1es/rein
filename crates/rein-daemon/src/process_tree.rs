@@ -64,7 +64,10 @@ impl ChildTree {
         #[cfg(windows)]
         {
             imp::spawn_in_job(command, spawn)
-                .map(|(child, job)| Self { child, job: Some(job) })
+                .map(|(child, job)| Self {
+                    child,
+                    job: Some(job),
+                })
                 .or_else(|error| match error {
                     imp::JobSpawn::Spawn(error) => Err(error),
                     // No job: the child still runs, and a kill reaches it
@@ -377,8 +380,7 @@ mod tests {
         std::fs::write(&fake, format!("#!/bin/sh\n{PROBE}\n")).expect("fake git");
         {
             use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755))
-                .expect("chmod");
+            std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).expect("chmod");
         }
         crate::worktrees::git::GIT_PROGRAM.with(|slot| *slot.borrow_mut() = Some(fake));
         let answer = crate::worktrees::git::run_with_timeout(
@@ -414,7 +416,9 @@ mod tests {
             String::from_utf8_lossy(&inherited.stdout).trim()
         );
         let mut tree = ChildTree::spawn(
-            Command::new("sh").args(["-c", PROBE]).stdout(Stdio::piped()),
+            Command::new("sh")
+                .args(["-c", PROBE])
+                .stdout(Stdio::piped()),
             Command::spawn,
         )
         .expect("spawn a tree");
