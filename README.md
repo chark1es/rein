@@ -1,6 +1,6 @@
 # rein
 
-A cross-harness, cross-machine control surface for coding agents — the prompt book above the work.
+A cross-harness, cross-machine control surface for coding agents.
 
 rein is one instrument for every agent you run: Claude Code, Codex, OpenCode, Antigravity, any
 local ACP command ([docs/acp.md](docs/acp.md)) and whatever comes next, on this machine or another
@@ -11,9 +11,11 @@ where you sign in with your rein-connect account and use your computers as on th
 
 > **Status: v2.3.0.** The daemon, the typed protocol, the Noise transport,
 > the relay, MCP sharing, skills, metering, forges and packaging are implemented and tested; the
-> desktop, mobile and browser clients are pure views over the daemon. Two paths are deliberately
-> not implemented yet — see [Known limits](#known-limits). The detailed history is in
+> desktop, mobile and browser clients are pure views over the daemon. One path is deliberately
+> not implemented yet; see [Known limits](#known-limits). The detailed history is in
 > [CHANGELOG.md](CHANGELOG.md).
+
+**Documentation:** [docs/README.md](docs/README.md) lists every guide, by what it is for.
 
 > **rein was called h4rn up to 1.3.** Updating an h4rn install keeps its data, settings, pairings
 > and sign-ins; [ADR-066](docs/decisions.md) lists what carries over and how, and
@@ -24,7 +26,7 @@ where you sign in with your rein-connect account and use your computers as on th
 | Path | What it is |
 |---|---|
 | `crates/rein-protocol` | The wire contract: IDs, client/server frames, events, projections, PTY framing. TypeScript is generated from it. |
-| `crates/rein-core` | ADR-004 lifecycle state machine, thread projections, event store (SQLite + in-memory). |
+| `crates/rein-core` | The thread lifecycle (ADR-056: Pinned, Active, Working, Snoozed, Settled), thread projections, event store (SQLite + in-memory). |
 | `crates/rein-harness` | The async `Harness`/`HarnessSession` trait, normalized harness events, and a `FakeHarness` for tests. |
 | `crates/rein-daemon` | The process that owns threads, sessions, files, terminals, MCP, skills, proxy routing and the local store. |
 | `crates/rein-connect` | The self-hostable relay (axum + Postgres): OIDC/DPoP auth, pairing scopes, enrollment and skill/usage sync. |
@@ -34,35 +36,26 @@ where you sign in with your rein-connect account and use your computers as on th
 | `crates/rein-mcp`, `rein-skills` | The in-tree MCP hub with cross-machine sharing, and skill bundles with registry sync. |
 | `crates/rein-proxy`, `rein-meter` | CLIProxyAPI routing and failover, and the durable usage ledger. |
 | `crates/rein-memory` | Cross-harness memory: the `memory.db` store with FTS5 search, ranking, budgets, the `<rein_memory>` renderer and secret refusal. |
-| `crates/rein-forge` | Forge integration (branches, PRs). |
-| `apps/ui` | React 19 + Vite + Tailwind v4 shell; shadcn primitives, design tokens from `DESIGN.md`. |
+| `crates/rein-forge` | Forge integration (branches, pull requests, issues). |
+| `crates/rein-test-fixtures` | Test-only harness peers for the integration tests. |
+| `apps/ui` | React 19 + Vite + Tailwind v4 view; UI SDK components behind shadcn-style wrappers, design tokens from `DESIGN.md`. |
 | `apps/desktop`, `apps/mobile` | Tauri v2 shells. Excluded from the Cargo workspace; they consume `apps/ui/dist`. |
 | `apps/web` | The hosted web app: the UI built for `/app/`, which a relay serves beside its website (ADR-098). |
-| `deploy/` | `rein-connect` container image and compose file. |
+| `apps/site` | The website: landing page, privacy policy and a live demo (ADR-071; [apps/site/README.md](apps/site/README.md)). |
+| `deploy/` | `rein-connect` container image and compose files. |
+| `design/` | The approved Quiet native prototype and the brand mark sources. |
+| `docs/` | Guides and decisions; start at [docs/README.md](docs/README.md). |
 
-Architecture decisions live in [docs/decisions.md](docs/decisions.md); product intent is in
-[PRODUCT.md](PRODUCT.md) and the design system in [DESIGN.md](DESIGN.md). Diff review scopes and
-line comments are in [docs/diffs.md](docs/diffs.md); scheduled tasks and webhooks are described in
-[docs/scheduled-tasks.md](docs/scheduled-tasks.md); thread titles written by a model are described
-in [docs/text-generation.md](docs/text-generation.md). Packaging and the tag-driven release process
-are in [docs/release.md](docs/release.md); relay deployment is in
-[docs/self-hosting.md](docs/self-hosting.md). Tools for agents rein runs, and OAuth access for
-outside agents, are in [docs/outside-agents.md](docs/outside-agents.md). Cross-harness memory (a
-Labs feature) is in [docs/memory.md](docs/memory.md).
+Product intent is in [PRODUCT.md](PRODUCT.md), the design system in [DESIGN.md](DESIGN.md), and
+architecture decisions in [docs/decisions.md](docs/decisions.md). Every other guide is listed in
+[docs/README.md](docs/README.md).
 
 ## Known limits
 
-These paths exist in the protocol but not in the daemon yet. The UI never
-offers them: the new-thread dialog says it does not create a worktree, and the
-Delegate dialog lists other online hosts as a disabled option with the reason.
-
-- **A new thread cannot request a worktree.** `CreateThread` with `worktree`
-  set fails with `NotImplemented`; a new thread runs directly in the workspace
-  directory you choose. Subagent worktree isolation is implemented and is a
-  different path ([docs/subagents.md](docs/subagents.md)).
-- **A subagent runs only on its parent's host.** `spawn_subagent` with another
-  host fails with `Unsupported` before creating a thread; the Delegate dialog
-  lists other online hosts but disables them with that reason.
+- **A subagent runs only on its parent's host.** The protocol can name another
+  host, but `spawn_subagent` with one fails with `Unsupported` before creating a
+  thread; the Delegate dialog lists other online hosts but disables them with
+  that reason ([docs/subagents.md](docs/subagents.md)).
 
 ## Prerequisites
 
@@ -151,6 +144,8 @@ bun run typecheck
 bun run lint
 bun run test
 bun run build
+
+node ../../scripts/check-doc-links.mjs   # no broken Markdown links
 ```
 
 ## Relay

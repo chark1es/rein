@@ -1,5 +1,9 @@
 # CLIProxyAPI — integration research for rein
 
+A source study from 2026-11-13 that rein's CLIProxyAPI support was built on. How to set it up
+in rein today is in [cliproxyapi.md](../cliproxyapi.md); this is the reference for why it works
+the way it does.
+
 Sources read (read-only clones):
 
 | Repo | Path | HEAD | Describe |

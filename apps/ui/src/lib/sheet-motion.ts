@@ -41,7 +41,7 @@ const REVEAL_FRAMES = 30;
  * A ref for any UI SDK sheet surface. On touch screens the SDK's scroll-snap
  * driver slides sheets in and out even with reduced motion on, and a sheet
  * whose content resizes while it opens can stay scrolled off screen (see
- * docs/ui-audit/upstream-ui-sdk.md). On every open and close this jumps the
+ * docs/upstream-ui-sdk.md). On every open and close this jumps the
  * motion to the end and puts a stranded sheet at its open snap point. Popover
  * presentations have no `data-driver` and are left alone.
  */
