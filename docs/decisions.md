@@ -7335,6 +7335,91 @@ for the reverse focus cycle: it collides with the terminal's exit chord. T3's mu
 tabs and Cmd+Shift+T to reopen a closed tab: rein's panel tabs are fixed (nothing closes), and the
 chord is browser-reserved.
 
+## ADR-112: Thread extras: regenerate, move, side chats, tool-call modes, richer rows
+
+Status: accepted (2026-12-08). Matches T3 Code's thread menu, side chats, activity-log modes and
+sidebar rows ([thread-extras.md](thread-extras.md)).
+
+**Regenerate title** is a request that answers once the model has: `RegenerateThreadTitle` runs off
+the connection's read loop (like a generator Test) and inside its own task, so a client that
+disconnects cannot leave the thread stuck. The model call runs in a task of its own inside that, so
+a backend that panics ends as a failure and the flag is still cleared. While it runs, the summary's `title_generating` (memory
+only) lets every client shimmer the title. A per-record `rename_epoch`, bumped by every rename, is
+read when the job starts and again when it ends; a different value means the person renamed the
+thread meanwhile, and their name stays. It sends what a first title sends, the first prompt and the
+folder name, and nothing else.
+
+**Move** reuses the provider-switch machinery instead of inventing a second path: under the same
+settings and switch gates, the record's workspace changes, the resume id is cleared,
+`handoff_pending` is set and `switch_generation` is bumped, all in one journal write with a
+`ThreadMoved` divider; then the old session is shut down. The next turn starts fresh in the new
+folder with the bounded handoff. Files are never moved: a worktree or chat folder the thread made is
+left on disk and released (`worktree_identity` cleared, `chat` false), because moving a checkout
+between repositories has no meaning and deleting one on a move would lose work. An import's or
+fork's saved grouping (`project_path`) is cleared too, since the thread now runs in a project's own
+folder. Only a registered project whose `host` is the thread's host is a destination, so a client
+cannot point a thread at an arbitrary folder. The same in-flight work that refuses a switch refuses
+a move. Side chats and subagents (found transitively through `side_chat_of` and `parent_thread_id`)
+move with their thread: every gate of the family is taken in id order, every member is checked
+before anything changes, and a busy child refuses the whole move. A side chat holds its parent's
+switch gate while it is made, and the move reads the family again once its gates are held (and
+retakes them if it grew), so one asked mid-move is never left behind. Moving the children is best
+effort only after the parent's own journal write: a child whose write then fails keeps its folder
+and is logged, because undoing the parent's committed move could fail the same way.
+**Turn into project** is only for a chat of its own (never a side chat or subagent) on the daemon's
+own host: it registers the chat's folder (`ProjectSource::Existing`), then clears `chat` and the
+saved grouping; if that write fails, a project the request added is removed again. Requests are
+serialized so one never removes another's project.
+
+**Side chats** are forks (`fork_thread_as`) with a new durable `side_chat_of`, not subagents:
+`parent_thread_id` means delegation, and its cascades (stop, settle, the subagent tree) are wrong
+for a question on the side. The list filter that hides children hides side chats too, unless the
+client asks for them with `include_side_chats`: rein's own clients do, so a reload or reconnect
+(which replaces the client's list) keeps every side chat findable by its panel and by a link, and
+the UI's partition keeps them out of the rows. Subagents stay hidden. The fork copies the parent
+through its latest finished turn (so the parent may keep running) and the daemon sends the question
+at once. `StartSideChat.turn_id` is optional: without it the daemon picks the newest turn its
+journal saw finish, as T3 does, so a client that has not loaded the transcript can still ask. The copy keeps the
+parent's turn ids, so the panel shows only the turns after `forked_from.turn_id`. A side chat of a
+side chat is refused. A move or switch divider is the UI's own row, never a turn a fork can name.
+A side chat's progress never notifies (finished, failed, working or a limit, in the UI or as a
+daemon alert to the phone) and never counts as unread, and its panel visits it while shown. A
+raised hand (an approval or a question) does alert, since only the person can answer it: the
+daemon's `alertable_thread` lets a side chat through for a hand only, and an answered hand held
+while the relay was down is dropped instead of turning back into `working`. The approval card and
+limit notice render in the Side chat tab. Opening a notification for a side chat shows its parent
+with the tab on it (`openThreadOrSideChat`), and a side chat in that tab counts as on screen for
+notification suppression only when the shell actually renders the panel: both ask the same
+`panelPlacement` predicate (phone, draft, maximized, and room beside a 560 px main), so an open
+panel squeezed out of a narrow window never hides a hand. Where the panel cannot fit even with the
+sidebar closed, a side chat opens as its own thread, as on a phone. "Needs you" counts only threads with rows, so side chats are left out
+there rather than folded into their parent: a count must point at something the list can show,
+and the alert plus the tab already carry the hand. A side chat started from another thread's menu
+opens that thread first. A side chat whose first send failed has no way to be removed (rein has no
+thread delete), so `start_side_chat` asks the same question again in that side chat (same parent,
+fork turn and title; nothing of its own journaled, running or queued) instead of forking another.
+The side chat an ask picks is marked "being asked" (in memory, under the parent's switch gate) until
+its send succeeds or fails, and the reuse rule skips a marked one, so two identical asks that race
+fork two side chats rather than sending one question twice into the same one.
+
+**Tool-call modes** are a device setting (as T3) plus a per-thread override on this device, both in
+local storage; the old boolean is migrated once (Off → Hide all). One pure function,
+`visibleTurnItems`, decides what a turn shows for every mode; the side-chat panel applies the side
+chat's own mode (its override, else the device setting) like any thread, rather than a fixed one.
+
+**Rows.** `previous_harnesses` is durable on the thread row and updated by each switch (oldest first,
+each once, never the current one). The PR chip is fed by the reads the daemon already makes (link,
+list, watch poll, auto-settle check) through `PrWakeSink::pull_request_state`; the summary carries
+the newest link and the last read's state, and is republished only when what it shows changes. No
+new forge polling was added, so after a restart a chip appears with the next read; ADR-056's rule
+that an open PR's state is never cached as truth holds, since the chip is labelled as the last read.
+Row layout is a set of per-device switches rather than T3's drag-lane editor: the same choices with
+far less surface.
+
+Rejected: a separate "side chat" harness session that shares the parent's (two writers on one
+provider conversation); polling every linked PR for rows (forge rate limits for a decoration);
+moving worktrees with `git worktree move` (a project in another repository cannot own them).
+
 ## ADR-114: Copy-on-write projection, rows that redraw only when they change, and budgets that keep it so
 
 **Status:** Accepted

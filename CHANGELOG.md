@@ -18,6 +18,34 @@ All notable changes to rein are recorded here. The format follows
   your existing projects. Open it again from Settings → General. A sign-in's link and code only
   reach the window that started it (or another admin window once that one closes), never a device
   without `admin`. See [docs/welcome.md](docs/welcome.md).
+- **Regenerate a thread's title.** **Regenerate title** in the thread menu or the palette asks the
+  title model again; the title shimmers in the sidebar while it writes, and a rename you make
+  meanwhile wins ([docs/thread-extras.md](docs/thread-extras.md), ADR-112).
+- **Move a thread to another project, or turn a chat into a project.** The conversation moves and
+  the next turn runs in the new folder with the conversation handed over; files stay where they
+  were. **Undo** moves it back only to a project on the same computer. Its side chats and
+  subagents move with it, including one asked as the move starts. Refused while a turn runs in the
+  thread or in any of them, each time saying why. Only a project on the thread's own computer is a
+  destination, and an imported or forked thread is grouped under its new project. A chat's folder
+  can become a project in place and shows in the sidebar at once; a side chat or a chat on another
+  host cannot, and a failed attempt leaves no stray project.
+- **Side chats.** Send `/btw <question>` (or `/side`) to ask about a thread without adding to it.
+  The answer appears in the right panel's **Side chat** tab, and **Add to chat** quotes it into the
+  thread's composer. Side chats never clutter the sidebar or the palette's recent threads, stay
+  listed after a reload or reconnect, and can be asked before the thread's transcript has loaded
+  or right after a move or provider switch. Their answers never notify or count as unread; an
+  approval or question in one does notify, shows its card in the Side chat tab, and opens there.
+  Asking from another thread's menu opens that thread. In a desktop window too narrow for the
+  panel, a side chat opens as its own screen, as on a phone, and still notifies while it isn't on
+  screen. The Side chat tab follows your **Tool calls in chat** choice. `/btw` that cannot start a
+  side chat stays in the box with a notice instead of reaching the agent, and a retry after a failed
+  first send reuses the side chat it made, but the same question asked twice at once asks two.
+- **Four ways to show tool calls.** **Settings → Chat → Tool calls in chat** offers Show all, Hide
+  successful, Hide all and Zen (only your prompt and the final reply), with a per-thread choice in
+  the thread header. The old on/off switch carries over.
+- **Richer thread rows.** A row shows its linked pull request with its checks, and the providers a
+  thread used before a switch as a small stack behind its harness logo. **Settings → Threads →
+  Thread rows** chooses what line two shows.
 - **The phone app updates its interface without a store update.** A fix to rein's screens no
   longer waits for App Store or Play review: the phone downloads a signed newer interface in the
   background and uses it from the next start, or at once with **Restart** in the "An update is

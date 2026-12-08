@@ -212,6 +212,7 @@ export async function localRunningTurnCount(): Promise<number | null> {
           search: null,
           include_snoozed: true,
           include_children: true,
+          include_side_chats: true,
         },
       },
       { timeoutMs: RUNNING_QUERY_TIMEOUT_MS },

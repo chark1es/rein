@@ -417,6 +417,7 @@ export type * from "./ThreadIssue";
 export type * from "./ThreadLifecycleSettings";
 export type * from "./ThreadOrderKey";
 export type * from "./ThreadPullRequest";
+export type * from "./ThreadPullRequestBrief";
 export type * from "./ThreadSearchHit";
 export type * from "./ThreadSearchHitKind";
 export type * from "./ThreadSection";

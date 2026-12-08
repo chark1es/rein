@@ -11,6 +11,9 @@ import type { StreamTurn } from "@/lib/store/projection";
  * daemon row and is settled by definition.
  */
 export function forkableTurn(turn: StreamTurn, turns: StreamTurn[]): string | null {
+  // A provider-switch or move divider is a row the UI made, not a daemon
+  // turn: naming it would ask the daemon for a turn it never had.
+  if (turn.divider) return null;
   if (turn.forkTurnId) {
     if (turn.imported) return turn.forkTurnId;
     const daemonTurn = turns.find((candidate) => candidate.id === turn.forkTurnId);
@@ -34,12 +37,14 @@ export function forkableTurn(turn: StreamTurn, turns: StreamTurn[]): string | nu
  * cues. Each row is ordered by the position of the cue that introduced its
  * turn, so a promoted turn never hides a later prompt that is still waiting.
  * The cue is preferred on a tie because it is the row that also names a
- * prompt-only turn whose daemon row stays empty.
+ * prompt-only turn whose daemon row stays empty. A divider (a provider switch
+ * or a move) is never a turn, so the newest real turn before it is named.
  */
 export function latestForkableTurn(turns: StreamTurn[]): string | null {
   let best: StreamTurn | null = null;
   let bestPosition = -1;
   turns.forEach((turn, index) => {
+    if (turn.divider) return;
     const cueIndex = turn.forkTurnId
       ? index
       : turns.findIndex((candidate) => candidate.forkTurnId === turn.id);

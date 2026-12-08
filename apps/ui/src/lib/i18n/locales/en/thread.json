@@ -117,7 +117,9 @@
       "armedIn": "Auto-resume is armed; it resumes in {{time}}.",
       "off": "Auto-resume is off. Resume manually.",
       "offAfter": "Auto-resume is off. Resume manually after {{time}}."
-    }
+    },
+    "moved": "Moved from {{from}} to {{to}}",
+    "movedDetail": "Files stayed in {{from}}. Turns from here run in {{to}}."
   },
   "rewind": {
     "notLoaded": "The thread is not loaded yet.",
@@ -246,6 +248,7 @@
     "needsYou": "needs you",
     "close": "Close panel",
     "resize": "Resize panel",
+    "sideChat": "Side chat",
     "maximize": "Maximize panel",
     "restore": "Restore panel"
   },
@@ -438,6 +441,35 @@
     "wakeup": "wakes {{time}}",
     "more": "{{what}} +{{count, number}}",
     "title": "Waiting on {{what}}"
+  },
+  "toolCallModes": {
+    "all": "Show all",
+    "allHint": "Every tool call, folded under one line per run. Open a run to see its calls.",
+    "hideSuccessful": "Hide successful",
+    "hideSuccessfulHint": "A call shows while it runs and stays only if it fails or is denied.",
+    "hideAll": "Hide all",
+    "hideAllHint": "Only what the agent says is shown. The live line still names the tool that is running.",
+    "zen": "Zen",
+    "zenHint": "Only your prompt and the agent's final reply once the turn ends. Approvals and errors still show.",
+    "label": "Tool calls in this thread",
+    "followDevice": "Use the device setting ({{mode}})"
+  },
+  "sideChat": {
+    "pick": "Side chat",
+    "newQuestion": "New side question",
+    "none": "No side chats yet",
+    "openAsThread": "Open as a thread",
+    "new": "New",
+    "unsupported": "Update rein on this thread's computer to ask side questions.",
+    "notInSideChat": "A side chat can't start another. Ask it here as a reply, or in the thread.",
+    "noFinishedTurn": "A side chat starts from a finished turn. Ask once the first reply is done.",
+    "lead": "Ask about this thread without adding to it. The side chat sees the conversation so far and runs on the same agent; the thread keeps working.",
+    "ask": "Ask",
+    "askTitle": "Ask a side question",
+    "placeholder": "What do you want to know?",
+    "addToChat": "Add to chat",
+    "followUp": "Reply in the side chat",
+    "send": "Send"
   },
   "restart": {
     "cutShort": "rein restarted while this turn was running.",

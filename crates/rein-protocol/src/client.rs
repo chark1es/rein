@@ -2285,6 +2285,53 @@ pub enum ClientRequest {
         /// New title, trimmed; empty is refused.
         title: String,
     },
+    /// Write a new title for a thread with the title model (ADR-112).
+    ///
+    /// Answers once the model has answered, with the renamed thread. While it
+    /// runs the summary says `title_generating`. A rename that lands
+    /// meanwhile wins: the generated title is then dropped. Refused while the
+    /// title model is Off or cannot title this thread's harness.
+    RegenerateThreadTitle {
+        /// Thread to retitle.
+        thread_id: ThreadId,
+    },
+    /// Move a thread to another project on the same host (ADR-112).
+    ///
+    /// The conversation moves; files stay where they are. The next turn starts
+    /// a fresh session in the project's folder with a handoff of the
+    /// conversation. Refused while a turn runs, a message is queued or an
+    /// approval waits.
+    MoveThreadToProject {
+        /// Thread to move.
+        thread_id: ThreadId,
+        /// Folder of a project registered on the thread's host.
+        project_path: String,
+    },
+    /// Turn a chat into a project, in place (ADR-112).
+    ///
+    /// The chat's own folder is registered as a project and the thread stops
+    /// being a chat. Nothing moves on disk and the session keeps running.
+    TurnChatIntoProject {
+        /// The chat thread.
+        thread_id: ThreadId,
+    },
+    /// Ask a side question about a thread (ADR-112).
+    ///
+    /// Forks the thread at `turn_id` into a side chat nested under it, then
+    /// sends `question` there. The parent is never changed and may keep
+    /// working meanwhile.
+    StartSideChat {
+        /// The parent thread.
+        thread_id: ThreadId,
+        /// The turn the side chat sees through. Omitted, the daemon picks the
+        /// parent's latest finished turn, so a client that has not loaded the
+        /// transcript can still ask.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        turn_id: Option<crate::ids::TurnId>,
+        /// The question, sent as the side chat's first message.
+        question: String,
+    },
     // ------------------------------------------------------------------
     // Projects: sidebar folders that exist before their first thread.
     // ------------------------------------------------------------------
@@ -2582,6 +2629,9 @@ impl ClientRequest {
             | Self::LinkIssue { .. }
             | Self::UnlinkIssue { .. }
             | Self::RenameThread { .. }
+            | Self::RegenerateThreadTitle { .. }
+            | Self::MoveThreadToProject { .. }
+            | Self::StartSideChat { .. }
             | Self::RenameProject { .. }
             | Self::RemoveProject { .. }
             | Self::SendGuestRequest { .. }
@@ -2611,6 +2661,7 @@ impl ClientRequest {
             | Self::FsDiffCommits { .. }
             | Self::FsBranches { .. }
             | Self::AddProject { .. }
+            | Self::TurnChatIntoProject { .. }
             | Self::StartProjectClone { .. }
             | Self::CancelProjectClone { .. }
             | Self::BrowseDirectories { .. } => Files,

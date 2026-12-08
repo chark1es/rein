@@ -1,0 +1,249 @@
+/**
+ * How much of an agent's work a turn shows (T3 Code's "Tool calls in chat").
+ *
+ * - **Show all**: every tool call, folded into its group.
+ * - **Hide successful**: a call shows while it runs and stays only when it
+ *   failed or was denied.
+ * - **Hide all**: no tool calls; the live line still names what is running.
+ * - **Zen**: no tool calls and no intermediate replies either. A turn shows
+ *   your prompt and, once it ends, the agent's final reply (plus any reply it
+ *   finished before you steered it).
+ *
+ * Approvals, questions, limits and errors are always shown. The choice lives
+ * on this device; a thread can override it from its header for this device.
+ */
+import { useSyncExternalStore } from "react";
+
+import type { TurnItem, TurnStatusOrRunning } from "@/lib/store/projection";
+
+export const TOOL_CALL_MODES = ["all", "hide-successful", "hide-all", "zen"] as const;
+export type ToolCallMode = (typeof TOOL_CALL_MODES)[number];
+
+/** The device setting. */
+export const TOOL_CALL_MODE_KEY = "rein.chat.toolCalls";
+/** The on/off switch this setting replaced; read once and then removed. */
+export const LEGACY_SHOW_TOOL_CALLS_KEY = "rein.chat.showToolCalls";
+/** Per-thread overrides on this device, as `{ [threadId]: mode }`. */
+export const THREAD_TOOL_CALL_MODES_KEY = "rein.chat.toolCalls.threads";
+/** Overrides kept, newest last; older ones fall back to the device setting. */
+export const MAX_THREAD_OVERRIDES = 200;
+
+export function isToolCallMode(value: unknown): value is ToolCallMode {
+  return typeof value === "string" && (TOOL_CALL_MODES as readonly string[]).includes(value);
+}
+
+type StorageLike = Pick<Storage, "getItem" | "setItem" | "removeItem">;
+
+function storage(): StorageLike | null {
+  try {
+    return typeof window === "undefined" ? null : window.localStorage;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Reads the device setting, migrating the old on/off switch: Off becomes
+ * **Hide all** (what Off did), On or unset becomes **Show all**. The old key is
+ * removed once the new one is written, so the migration runs once.
+ */
+export function readToolCallMode(store: StorageLike | null = storage()): ToolCallMode {
+  if (!store) return "all";
+  try {
+    const saved = store.getItem(TOOL_CALL_MODE_KEY);
+    if (isToolCallMode(saved)) return saved;
+    const legacy = store.getItem(LEGACY_SHOW_TOOL_CALLS_KEY);
+    if (legacy === null) return "all";
+    const migrated: ToolCallMode = legacy === "false" ? "hide-all" : "all";
+    store.setItem(TOOL_CALL_MODE_KEY, migrated);
+    store.removeItem(LEGACY_SHOW_TOOL_CALLS_KEY);
+    return migrated;
+  } catch {
+    return "all";
+  }
+}
+
+function readThreadOverrides(store: StorageLike | null = storage()): Map<string, ToolCallMode> {
+  const overrides = new Map<string, ToolCallMode>();
+  if (!store) return overrides;
+  try {
+    const raw = store.getItem(THREAD_TOOL_CALL_MODES_KEY);
+    if (!raw) return overrides;
+    const parsed: unknown = JSON.parse(raw);
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      for (const [threadId, mode] of Object.entries(parsed)) {
+        if (isToolCallMode(mode)) overrides.set(threadId, mode);
+      }
+    }
+  } catch {
+    // A damaged value only loses the overrides.
+  }
+  return overrides;
+}
+
+let deviceMode: ToolCallMode = readToolCallMode();
+let threadModes: Map<string, ToolCallMode> = readThreadOverrides();
+const listeners = new Set<() => void>();
+
+function notify(): void {
+  for (const listener of listeners) listener();
+}
+
+function subscribe(listener: () => void): () => void {
+  listeners.add(listener);
+  return () => listeners.delete(listener);
+}
+
+export function toolCallMode(): ToolCallMode {
+  return deviceMode;
+}
+
+export function setToolCallMode(next: ToolCallMode): void {
+  deviceMode = next;
+  try {
+    storage()?.setItem(TOOL_CALL_MODE_KEY, next);
+  } catch {
+    // Non-fatal: the choice still applies for this session.
+  }
+  notify();
+}
+
+/** The mode a thread shows: its override on this device, else the device setting. */
+export function threadToolCallMode(threadId: string): ToolCallMode {
+  return threadModes.get(threadId) ?? deviceMode;
+}
+
+/** Whether the thread has its own choice on this device. */
+export function threadToolCallOverride(threadId: string): ToolCallMode | null {
+  return threadModes.get(threadId) ?? null;
+}
+
+/**
+ * Sets or clears (with `null`) one thread's own choice. Choosing the device
+ * setting itself clears the override, so the thread follows later changes.
+ */
+export function setThreadToolCallMode(threadId: string, next: ToolCallMode | null): void {
+  const updated = new Map(threadModes);
+  updated.delete(threadId);
+  if (next !== null && next !== deviceMode) updated.set(threadId, next);
+  while (updated.size > MAX_THREAD_OVERRIDES) {
+    const oldest = updated.keys().next().value;
+    if (oldest === undefined) break;
+    updated.delete(oldest);
+  }
+  threadModes = updated;
+  try {
+    storage()?.setItem(THREAD_TOOL_CALL_MODES_KEY, JSON.stringify(Object.fromEntries(updated)));
+  } catch {
+    // Non-fatal.
+  }
+  notify();
+}
+
+export function useToolCallMode(): ToolCallMode {
+  return useSyncExternalStore(
+    subscribe,
+    () => deviceMode,
+    () => "all",
+  );
+}
+
+export function useThreadToolCallMode(threadId: string): ToolCallMode {
+  return useSyncExternalStore(
+    subscribe,
+    () => threadToolCallMode(threadId),
+    () => "all",
+  );
+}
+
+export function useThreadToolCallOverride(threadId: string): ToolCallMode | null {
+  return useSyncExternalStore(
+    subscribe,
+    () => threadToolCallOverride(threadId),
+    () => null,
+  );
+}
+
+/** Reloads both values from storage (tests). */
+export function reloadToolCallModes(): void {
+  deviceMode = readToolCallMode();
+  threadModes = readThreadOverrides();
+  notify();
+}
+
+function hasWords(item: TurnItem): boolean {
+  return item.kind === "message" && item.text.trim() !== "";
+}
+
+/**
+ * The items a turn shows under `mode`, in order.
+ *
+ * Pure, so each mode's rules are tested without rendering a turn.
+ */
+export function visibleTurnItems(
+  items: readonly TurnItem[],
+  mode: ToolCallMode,
+  status: TurnStatusOrRunning,
+): TurnItem[] {
+  switch (mode) {
+    case "all":
+      return [...items];
+    case "hide-successful":
+      return items.filter((item) => item.kind !== "tool" || item.toolCall.status !== "completed");
+    case "hide-all":
+      return items.filter((item) => item.kind !== "tool");
+    case "zen": {
+      // The final reply exists only once the turn has ended.
+      const ended = status !== "running";
+      let finalReply = -1;
+      if (ended) {
+        for (let index = items.length - 1; index >= 0; index -= 1) {
+          const item = items[index];
+          if (item?.kind === "message" && item.role === "assistant" && hasWords(item)) {
+            finalReply = index;
+            break;
+          }
+        }
+      }
+      return items.filter((item, index) => {
+        switch (item.kind) {
+          case "message": {
+            if (item.role !== "assistant") return true;
+            if (index === finalReply) return true;
+            // A reply the agent finished before a steer stays with it, so the
+            // steer still answers something on screen.
+            const next = items.slice(index + 1).find((later) => later.kind === "message");
+            return (
+              hasWords(item) && !item.streaming && next?.kind === "message" && next.role === "user"
+            );
+          }
+          case "approval":
+          case "limit":
+          case "error":
+          case "harness_switch":
+          case "thread_moved":
+            return true;
+          case "tool":
+          case "plan":
+          case "delegated":
+            return false;
+        }
+        return false;
+      });
+    }
+  }
+}
+
+/** The i18n key stem for a mode (`thread:toolCallModes.<key>` and `<key>Hint`). */
+export function toolCallModeKey(mode: ToolCallMode): "all" | "hideSuccessful" | "hideAll" | "zen" {
+  switch (mode) {
+    case "all":
+      return "all";
+    case "hide-successful":
+      return "hideSuccessful";
+    case "hide-all":
+      return "hideAll";
+    case "zen":
+      return "zen";
+  }
+}

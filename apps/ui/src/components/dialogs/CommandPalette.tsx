@@ -9,12 +9,15 @@ import {
   CircleDotIcon,
   Code2Icon,
   FileDiffIcon,
+  FolderInputIcon,
+  FolderPlusIcon,
   GitForkIcon,
   GitPullRequestIcon,
   HistoryIcon,
   KeyboardIcon,
   LibraryIcon,
   LinkIcon,
+  MessageCircleQuestionIcon,
   MessageSquareTextIcon,
   PanelLeftIcon,
   PanelRightIcon,
@@ -28,6 +31,7 @@ import {
   Share2Icon,
   ShieldCheckIcon,
   SmartphoneIcon,
+  SparklesIcon,
   SquareIcon,
   SunMoonIcon,
   TerminalIcon,
@@ -59,8 +63,16 @@ import {
 import { ESC, Kbd, KbdGroup } from "@/components/ui/kbd";
 import { openGuestShare } from "@/features/guest/guestStore";
 import { useMemoryOn } from "@/features/memory/store";
+import { openSideChatAsk } from "@/features/sideChats/sideChatStore";
 import { openThreadFind } from "@/features/threadFind/store";
 import { openCustomSnooze } from "@/features/threads/customSnooze";
+import {
+  canTurnIntoProject,
+  openMoveThread,
+  regenerateTitle,
+  turnChatIntoProject,
+  useThreadExtras,
+} from "@/features/threads/extras";
 import { toggleSettleAndAdvance } from "@/features/threads/flow";
 import { useSnoozePresets } from "@/features/threads/lifecycleSettings";
 import type { ThreadSummary } from "@/gen";
@@ -101,7 +113,7 @@ import {
   wakeThread,
 } from "@/lib/store/appStore";
 import type { StreamTurn } from "@/lib/store/projection";
-import { threadMenuModel } from "@/lib/threadMenu";
+import { settleRefused, threadMenuModel } from "@/lib/threadMenu";
 import {
   findTextForHit,
   readSearchHistory,
@@ -253,6 +265,7 @@ export function CommandPalette() {
     currentId ? (state.logs[currentId]?.turns ?? NO_TURNS) : NO_TURNS,
   );
   const forkTurn = latestForkableTurn(currentTurns);
+  const threadExtras = useThreadExtras();
   const lifecycle = useApp((state) => threadLifecycleSupported(state));
   const now = Date.now();
   const currentMenu = current ? threadMenuModel(current, { now, lifecycle }) : null;
@@ -272,7 +285,8 @@ export function CommandPalette() {
   // first; the daemon adds threads whose messages or linked pull requests
   // match.
   const found = useMemo(() => {
-    const all = Object.values(threads);
+    // A side chat lives in its parent's panel, never as a thread of its own.
+    const all = Object.values(threads).filter((thread) => thread.side_chat_of == null);
     if (!searching) {
       return all
         .filter((thread) => thread.thread_id !== currentId && !thread.parent_thread_id)
@@ -286,7 +300,12 @@ export function CommandPalette() {
   const messageHits = useMemo(() => {
     const listed = new Set(found.map((thread) => thread.thread_id));
     return messages.hits
-      .filter((hit) => !listed.has(hit.thread_id) && threads[hit.thread_id])
+      .filter(
+        (hit) =>
+          !listed.has(hit.thread_id) &&
+          threads[hit.thread_id] &&
+          threads[hit.thread_id]?.side_chat_of == null,
+      )
       .slice(0, MESSAGE_RESULTS);
   }, [messages.hits, found, threads]);
   const history = useSyncExternalStore(
@@ -432,6 +451,55 @@ export function CommandPalette() {
             if (forkTurn) close(() => void forkThread(current.thread_id, forkTurn));
           },
         }),
+        // Thread extras (ADR-112), on a daemon that answers them.
+        ...(threadExtras
+          ? [
+              paletteRow({
+                key: "regenerateTitle",
+                row: item("regenerateTitle"),
+                synonyms: "regenerate rename title name write again",
+                icon: <SparklesIcon aria-hidden />,
+                disabled: current.title_generating === true,
+                onSelect: () => close(() => void regenerateTitle(current.thread_id)),
+              }),
+              ...(current.side_chat_of == null
+                ? [
+                    paletteRow({
+                      key: "sideChat",
+                      row: item("sideChat"),
+                      synonyms: "side chat btw question aside",
+                      opensDialog: true,
+                      icon: <MessageCircleQuestionIcon aria-hidden />,
+                      onSelect: () => close(() => openSideChatAsk(current.thread_id)),
+                    }),
+                  ]
+                : []),
+              ...(current.side_chat_of == null && current.parent_thread_id == null
+                ? [
+                    paletteRow({
+                      key: "moveToProject",
+                      row: item("moveToProject"),
+                      synonyms: "move project folder relocate",
+                      opensDialog: true,
+                      icon: <FolderInputIcon aria-hidden />,
+                      disabled: settleRefused(current),
+                      onSelect: () => close(() => openMoveThread(current.thread_id)),
+                    }),
+                  ]
+                : []),
+              ...(canTurnIntoProject(current)
+                ? [
+                    paletteRow({
+                      key: "turnIntoProject",
+                      row: item("turnIntoProject"),
+                      synonyms: "turn chat into project promote folder",
+                      icon: <FolderPlusIcon aria-hidden />,
+                      onSelect: () => close(() => void turnChatIntoProject(current.thread_id)),
+                    }),
+                  ]
+                : []),
+            ]
+          : []),
         ...(currentMenu?.share
           ? [
               paletteRow({

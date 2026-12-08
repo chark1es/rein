@@ -2653,6 +2653,8 @@ fn idle_thread_meta(
         switch_generation: 0,
         chat: false,
         start_id: None,
+        previous_harnesses: Vec::new(),
+        side_chat_of: None,
         restart: Default::default(),
     }
 }

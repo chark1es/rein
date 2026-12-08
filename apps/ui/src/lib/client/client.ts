@@ -75,6 +75,13 @@ const CONNECT_SIGN_IN_REQUESTS: ReadonlySet<ClientRequest["type"]> = new Set([
   "start_connect_sign_in",
   "cancel_connect_sign_in",
 ]);
+/** Requests only a daemon that reports `hello.thread_extras` understands (ADR-112). */
+const THREAD_EXTRAS_REQUESTS: ReadonlySet<ClientRequest["type"]> = new Set([
+  "regenerate_thread_title",
+  "move_thread_to_project",
+  "turn_chat_into_project",
+  "start_side_chat",
+]);
 
 type ResponseOfRest<T extends ClientRequest["type"]> = T extends "hello" | "list_harness_models"
   ? Extract<ResponseBody, { type: T extends "hello" ? "hello" : "harness_models" }>
@@ -84,20 +91,22 @@ type ResponseOfRest<T extends ClientRequest["type"]> = T extends "hello" | "list
       ? Extract<ResponseBody, { type: "harness_versions" }>
       : T extends "get_harness_setup"
         ? Extract<ResponseBody, { type: "harness_setup" }>
-        : T extends "pairing_confirmations"
-          ? Extract<ResponseBody, { type: "pairing_confirmations" }>
-          : T extends "list_hosts"
-            ? Extract<ResponseBody, { type: "hosts" }>
-            : T extends "list_threads"
-              ? Extract<ResponseBody, { type: "threads" }>
-              : T extends "search_threads"
-                ? Extract<ResponseBody, { type: "thread_search" }>
-                : T extends "get_thread"
-                  ? Extract<ResponseBody, { type: "thread" }>
-                  : T extends "create_thread"
-                    ? Extract<ResponseBody, { type: "thread_created" }>
-                    : T extends "fork_thread"
-                      ? Extract<ResponseBody, { type: "thread_forked" }>
+      : T extends "pairing_confirmations"
+        ? Extract<ResponseBody, { type: "pairing_confirmations" }>
+        : T extends "list_hosts"
+          ? Extract<ResponseBody, { type: "hosts" }>
+          : T extends "list_threads"
+            ? Extract<ResponseBody, { type: "threads" }>
+            : T extends "search_threads"
+              ? Extract<ResponseBody, { type: "thread_search" }>
+              : T extends "get_thread"
+                ? Extract<ResponseBody, { type: "thread" }>
+                : T extends "create_thread"
+                  ? Extract<ResponseBody, { type: "thread_created" }>
+                  : T extends "fork_thread" | "start_side_chat"
+                    ? Extract<ResponseBody, { type: "thread_forked" }>
+                    : T extends "move_thread_to_project" | "turn_chat_into_project"
+                      ? Extract<ResponseBody, { type: "thread_moved" }>
                       : T extends "send_message"
                         ? Extract<ResponseBody, { type: "message_accepted" }>
                         : T extends "rewind_thread"
@@ -377,7 +386,9 @@ type ResponseOfRest<T extends ClientRequest["type"]> = T extends "hello" | "list
                                                                                                                                   type: "guest_settings";
                                                                                                                                 }
                                                                                                                               >
-                                                                                                                            : T extends "rename_thread"
+                                                                                                                            : T extends
+                                                                                                                                  | "rename_thread"
+                                                                                                                                  | "regenerate_thread_title"
                                                                                                                               ? Extract<
                                                                                                                                   ResponseBody,
                                                                                                                                   {
@@ -913,6 +924,8 @@ export class ReinClient {
    * (`hello.connect_sign_in`, ADR-096).
    */
   private connectSignInSupported = false;
+  /** Whether the daemon answers the thread extras (`hello.thread_extras`, ADR-112). */
+  private threadExtrasSupported = false;
   private snapshot: ConnectionSnapshot;
   private readonly transportFactory: (context: {
     url: string;
@@ -1109,6 +1122,15 @@ export class ReinClient {
   }
 
   /**
+   * Whether the daemon last reached regenerates titles, moves threads and
+   * starts side chats (ADR-112). `false` before the first hello and for an
+   * older daemon.
+   */
+  get threadExtras(): boolean {
+    return this.threadExtrasSupported;
+  }
+
+  /**
    * Sends one request. Requests wait for the hello handshake (and its
    * subscribe replay) to finish instead of racing it, and an idempotent
    * request that is cut off by a dropped connection is sent again after each
@@ -1145,6 +1167,9 @@ export class ReinClient {
     }
     if (CONNECT_SIGN_IN_REQUESTS.has(body.type) && !this.connectSignInSupported) {
       throw new ReinRequestError(clientProto("unsupported", "connectSignInUnsupported"));
+    }
+    if (THREAD_EXTRAS_REQUESTS.has(body.type) && !this.threadExtrasSupported) {
+      throw new ReinRequestError(clientProto("unsupported", "threadExtrasUnsupported"));
     }
     for (;;) {
       try {
@@ -1360,6 +1385,7 @@ export class ReinClient {
       this.threadSearchSupported = hello.thread_search ?? false;
       this.clientMessageIdsSupported = hello.client_message_ids ?? false;
       this.connectSignInSupported = hello.connect_sign_in ?? false;
+      this.threadExtrasSupported = hello.thread_extras ?? false;
 
       const reconnected = this.everReady;
       this.everReady = true;

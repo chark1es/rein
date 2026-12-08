@@ -187,9 +187,7 @@
     "enterNewLineOn": "Cmd/Ctrl+Enter で送信。ターン実行中に Shift を加えるともう一方のフォローアップ操作、実行中でなければ送信して次のスレッドへ移動します。",
     "enterNewLineOff": "Enter で送信。ターン実行中は Cmd/Ctrl+Enter でもう一方のフォローアップ操作、実行中でなければ送信して次のスレッドへ移動します。",
     "toolCalls": "ツール呼び出し",
-    "showToolCalls": "ツール呼び出しを表示",
-    "showToolCallsOn": "連続したツール呼び出しは 1 行にまとめて折りたたみます。開くと一覧が表示され、呼び出しをクリックすると入力と出力を確認できます。",
-    "showToolCallsOff": "エージェントの発言だけを表示します。実行中のツール名はライブ行に引き続き表示されます。"
+    "toolCallsInChat": "チャット内のツール呼び出し"
   },
   "shortcuts": {
     "title": "ショートカット",
@@ -1497,6 +1495,14 @@
     "confirmAction": "アップデートして再起動",
     "confirmTitleContinue": "アップデートして再起動しますか？",
     "confirmBodyContinue": "アップデートすると {{machines}} の rein が再起動します。実行中のターンは一時停止します。戻ったあと、ほとんどは自動で続行し、残りは「続行」を押すまで待機します。"
+  },
+  "threadRows": {
+    "title": "スレッドの行",
+    "lead": "このデバイスで、サイドバーの各行がタイトルの下に表示する内容です。状態は常に表示されます。",
+    "project": "プロジェクト",
+    "branch": "ブランチ",
+    "pullRequest": "プルリクエストとチェック",
+    "provider": "切り替え前のプロバイダー"
   },
   "voice": {
     "title": "音声",

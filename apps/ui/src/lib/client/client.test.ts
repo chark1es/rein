@@ -167,6 +167,7 @@ const EMPTY_FILTER: ThreadFilter = {
   search: null,
   include_snoozed: true,
   include_children: false,
+  include_side_chats: false,
 };
 
 function approvalEvent(approvalId: string): Event {
@@ -412,6 +413,65 @@ describe("ReinClient", () => {
     const current = helloWith({ usage_model_merges: true });
     current.client.start();
     expect((await current.client.request(merge)).type).toBe("usage_model_merges");
+    current.client.stop();
+  });
+
+  it("refuses thread extras at once when the daemon predates them", async () => {
+    const helloWith = (extra: Partial<Extract<ResponseBody, { type: "hello" }>>) =>
+      harness(
+        () =>
+          new FakeTransport((frame, reply) => {
+            if (frame.body.type === "hello") {
+              reply({
+                type: "hello",
+                protocol_version: 1,
+                server_version: "test",
+                device_id: "dev_test",
+                daemon_machine_id: null,
+                local_host: "host_test",
+                hosts: [],
+                daemon_timezone: "Europe/Berlin",
+                ...extra,
+              });
+              return true;
+            }
+            if (frame.body.type !== "regenerate_thread_title") return false;
+            reply({
+              type: "thread_renamed",
+              summary: { thread_id: "th_a", title: "Written again" } as Extract<
+                ResponseBody,
+                { type: "thread_renamed" }
+              >["summary"],
+            });
+            return true;
+          }),
+        { requestTimeoutMs: 60_000 },
+      );
+    const requests = [
+      { type: "regenerate_thread_title", thread_id: "th_a" },
+      { type: "move_thread_to_project", thread_id: "th_a", project_path: "/work/api" },
+      { type: "turn_chat_into_project", thread_id: "th_a" },
+      { type: "start_side_chat", thread_id: "th_a", question: "why?" },
+    ] as const;
+
+    const older = helloWith({});
+    older.client.start();
+    for (const request of requests) {
+      const error = await older.client.request(request).catch((caught: unknown) => caught);
+      expect(error).toBeInstanceOf(ReinRequestError);
+      expect(clientSource((error as ReinRequestError).proto)?.kind).toBe("threadExtrasUnsupported");
+    }
+    expect(older.client.threadExtras).toBe(false);
+    const sent = (older.transports[0]?.sent ?? []).map((frame) => frame.body.type);
+    for (const request of requests) expect(sent).not.toContain(request.type);
+    older.client.stop();
+
+    // A daemon that reports them gets the request and answers it itself.
+    const current = helloWith({ thread_extras: true });
+    current.client.start();
+    const answer = await current.client.request(requests[0]);
+    expect(current.client.threadExtras).toBe(true);
+    expect(answer.type).toBe("thread_renamed");
     current.client.stop();
   });
 
