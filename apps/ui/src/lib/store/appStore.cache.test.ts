@@ -783,3 +783,128 @@ describe("switching computers (round 3)", () => {
     expect(await cache.loadTarget("machine:m_1")).toBeNull();
   });
 });
+
+describe("opening a thread (ADR-101)", () => {
+  /** A `get_thread` answer the test releases by hand. */
+  function heldAnswer(): { release: () => void } {
+    let release = () => undefined as void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    fake.answers.set("get_thread", async (body) => {
+      await gate;
+      return page(
+        String(body.thread_id),
+        [{ seq: 41, event: started(String(body.thread_id), "u2") }],
+        41,
+      );
+    });
+    return { release };
+  }
+
+  it("asks the daemon at once and draws the saved copy meanwhile, then the live one", async () => {
+    const app = await boot(await savedCache());
+    connect(ready());
+    await flush();
+    const answer = heldAnswer();
+    fake.request.mockClear();
+
+    app.openThread("t1");
+    // The read is on its way before the saved copy has been looked up: the
+    // two no longer wait on each other.
+    expect(sent("get_thread")).toEqual([
+      { type: "get_thread", thread_id: "t1", since_seq: 0, skip_summaries: true },
+    ]);
+    await flush();
+    expect(app.getState().logs.t1).toMatchObject({
+      loaded: true,
+      loading: true,
+      cached: true,
+      saved: true,
+    });
+    expect(app.getState().logs.t1?.turns.map((turn) => turn.id)).toEqual(["u1"]);
+
+    // A live event during the read is held for it, not folded into the copy.
+    live(app, { seq: 42, event: started("t1", "u3") } as EventEnvelope);
+    expect(app.getState().logs.t1?.turns.map((turn) => turn.id)).toEqual(["u1"]);
+
+    answer.release();
+    await flush();
+    const log = app.getState().logs.t1;
+    expect(log).toMatchObject({ loaded: true, loading: false, nextSeq: 42 });
+    expect(log?.cached).toBeUndefined();
+    expect(log?.saved).toBeUndefined();
+    expect(log?.turns.map((turn) => turn.id)).toEqual(["u2", "u3"]);
+    expect(sent("get_thread")).toHaveLength(1);
+  });
+
+  it("keeps the saved copy, marked stale, when the read fails", async () => {
+    const app = await boot(await savedCache());
+    connect(ready());
+    await flush();
+    fake.answers.set("get_thread", async () => {
+      await flush();
+      throw new Error("relay dropped");
+    });
+
+    app.openThread("t1");
+    await flush();
+    await flush();
+    const state = app.getState();
+    expect(state.logs.t1).toMatchObject({ loaded: true, loading: false, cached: true });
+    expect(state.logs.t1?.turns.map((turn) => turn.id)).toEqual(["u1"]);
+    expect(state.threadErrors.t1).toBeDefined();
+  });
+
+  it("sends one visit per open, however many parts of the screen ask", async () => {
+    const app = await boot(await savedCache());
+    connect(ready());
+    await flush();
+    let answered = () => undefined as void;
+    fake.answers.set(
+      "visit_thread",
+      () =>
+        new Promise((resolve) => {
+          answered = () => resolve({ type: "ack" });
+        }),
+    );
+    fake.request.mockClear();
+
+    app.openThread("t3");
+    // The open thread visits again while it still reads unread.
+    app.visitThread("t3");
+    app.visitThread("t3");
+    expect(sent("visit_thread")).toHaveLength(1);
+
+    answered();
+    await flush();
+    // A later open is a new visit.
+    app.visitThread("t3");
+    expect(sent("visit_thread")).toHaveLength(2);
+  });
+
+  it("starts reading a thread the person is about to open, once", async () => {
+    const app = await boot(await savedCache());
+    connect(ready());
+    await flush();
+    fake.request.mockClear();
+
+    app.prefetchThread("t3");
+    app.prefetchThread("t3");
+    await flush();
+    expect(sent("get_thread")).toEqual([
+      { type: "get_thread", thread_id: "t3", since_seq: 0, skip_summaries: true },
+    ]);
+    expect(app.getState().logs.t3).toMatchObject({ loaded: true, loading: false });
+    // Opening it now reads nothing more: it is already warm.
+    app.openThread("t3");
+    await flush();
+    expect(sent("get_thread")).toHaveLength(1);
+    expect(app.getState().ui.route).toEqual({ kind: "thread", threadId: "t3" });
+
+    // A thread this device does not list is not read on a hover.
+    app.prefetchThread("t_unknown");
+    await flush();
+    expect(sent("get_thread")).toHaveLength(1);
+  });
+});

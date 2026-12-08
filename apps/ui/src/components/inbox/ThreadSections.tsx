@@ -18,6 +18,7 @@ import {
 } from "@/lib/inbox";
 import {
   openThread,
+  prefetchThread,
   settleThreads,
   threadArrangeSupported,
   threadLifecycleSupported,
@@ -80,6 +81,7 @@ export function ThreadRows({
           context={withProject ? threadProject(thread, projectNames) : null}
           showHost={showHost}
           onOpen={() => openThread(thread.thread_id)}
+          onIntent={() => prefetchThread(thread.thread_id)}
           {...(drag ? { drag: drag(thread) } : {})}
         />
       ))}

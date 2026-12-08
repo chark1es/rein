@@ -8,7 +8,7 @@ import {
   PinOffIcon,
   RotateCcwIcon,
 } from "lucide-react";
-import type { PointerEvent as ReactPointerEvent } from "react";
+import { type PointerEvent as ReactPointerEvent, useCallback, useEffect, useRef } from "react";
 import { useTranslation } from "react-i18next";
 
 import { AgentGlyph } from "@/components/agent/AgentGlyph";
@@ -80,6 +80,11 @@ type ThreadRowProps = {
   showHost?: boolean;
   onOpen: () => void;
   onFocus?: () => void;
+  /**
+   * The person is about to open the row: a press, a hover that lingers, or
+   * keyboard focus. Used to start reading the thread before the open lands.
+   */
+  onIntent?: () => void;
   /** Dragging and the range action, in the desktop sidebar. */
   drag?: RowDrag;
 };
@@ -143,6 +148,34 @@ function statusFor(thread: ThreadSummary): {
   }
 }
 
+/** How long a mouse rests on a row before it counts as about to open it. */
+export const HOVER_INTENT_MS = 120;
+
+/**
+ * Calls `onIntent` once a mouse has rested on the row for
+ * {@link HOVER_INTENT_MS}, so sweeping across the list reads nothing. Touch
+ * and pen have no hover; a press says it for them.
+ */
+function useHoverIntent(onIntent: (() => void) | undefined) {
+  const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const clear = useCallback(() => {
+    if (timer.current !== null) clearTimeout(timer.current);
+    timer.current = null;
+  }, []);
+  useEffect(() => clear, [clear]);
+  return {
+    enter: (event: ReactPointerEvent) => {
+      if (!onIntent || event.pointerType !== "mouse") return;
+      clear();
+      timer.current = setTimeout(() => {
+        timer.current = null;
+        onIntent();
+      }, HOVER_INTENT_MS);
+    },
+    leave: clear,
+  };
+}
+
 export function ThreadRow({
   thread,
   host,
@@ -154,9 +187,11 @@ export function ThreadRow({
   showHost = false,
   onOpen,
   onFocus,
+  onIntent,
   drag,
 }: ThreadRowProps) {
   const { t } = useTranslation("sidebar");
+  const hover = useHoverIntent(onIntent);
   const lifecycle = useApp((state) => threadLifecycleSupported(state));
   const hostOnline = host?.online ?? false;
   const glyph = glyphForThread(thread, hostOnline);
@@ -232,7 +267,13 @@ export function ThreadRow({
           data-thread-id={thread.thread_id}
           className="flex min-w-0 basis-full gap-2.5 rounded-sm outline-none focus-visible:ring-2 focus-visible:ring-ring"
           onClick={onOpen}
-          onFocus={onFocus}
+          onFocus={() => {
+            onFocus?.();
+            onIntent?.();
+          }}
+          onPointerDown={() => onIntent?.()}
+          onPointerEnter={hover.enter}
+          onPointerLeave={hover.leave}
           onKeyDown={(event) => {
             if (event.key === "Enter" || event.key === " ") {
               event.preventDefault();
