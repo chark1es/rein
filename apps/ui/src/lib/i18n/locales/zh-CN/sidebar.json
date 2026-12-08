@@ -183,7 +183,9 @@
         "passing": "检查通过",
         "failing": "检查失败",
         "pending": "检查进行中"
-      }
+      },
+      "short": "#{{number}}",
+      "joined": "{{first}} · {{rest}}"
     },
     "harnessHistory": "{{harness}}，之前为 {{earlier}}"
   },

@@ -193,7 +193,9 @@
         "passing": "Comprobaciones superadas",
         "failing": "Comprobaciones fallidas",
         "pending": "Comprobaciones en curso"
-      }
+      },
+      "short": "#{{number}}",
+      "joined": "{{first}} · {{rest}}"
     },
     "harnessHistory": "{{harness}}, antes {{earlier}}"
   },

@@ -183,7 +183,9 @@
         "passing": "チェック成功",
         "failing": "チェック失敗",
         "pending": "チェック実行中"
-      }
+      },
+      "short": "#{{number}}",
+      "joined": "{{first}} · {{rest}}"
     },
     "harnessHistory": "{{harness}}（以前は {{earlier}}）"
   },

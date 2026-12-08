@@ -188,7 +188,9 @@
         "passing": "Checks passing",
         "failing": "Checks failing",
         "pending": "Checks running"
-      }
+      },
+      "short": "#{{number}}",
+      "joined": "{{first}} · {{rest}}"
     },
     "harnessHistory": "{{harness}}, earlier {{earlier}}"
   },

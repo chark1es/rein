@@ -9,7 +9,7 @@ import { useTranslation } from "react-i18next";
 import { HarnessIcon } from "@/components/thread/HarnessIcon";
 import type { HarnessKind, ThreadPullRequestBrief } from "@/gen";
 import { harnessLabel } from "@/lib/entities";
-import { i18n } from "@/lib/i18n";
+import { formatList, i18n } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
 
 /** Most earlier providers a row draws behind the current one. */
@@ -26,7 +26,10 @@ export function pullRequestWords(brief: ThreadPullRequestBrief): { short: string
   if (brief.checks && brief.checks !== "unknown") {
     parts.push(i18n.t(`sidebar:row.pr.checks.${brief.checks}`));
   }
-  return { short: `#${brief.number}`, label: parts.join(" · ") };
+  return {
+    short: i18n.t("sidebar:row.pr.short", { number: brief.number }),
+    label: parts.reduce((first, rest) => i18n.t("sidebar:row.pr.joined", { first, rest })),
+  };
 }
 
 /** A thread row's linked pull request, with its last read state and checks. */
@@ -78,7 +81,7 @@ export function RowHarnesses({
     earlier.length > 0
       ? t("row.harnessHistory", {
           harness: current,
-          earlier: earlier.map((kind) => harnessLabel(kind)).join(", "),
+          earlier: formatList(earlier.map((kind) => harnessLabel(kind))),
         })
       : current;
   return (
