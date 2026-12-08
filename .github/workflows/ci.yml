@@ -304,6 +304,8 @@ jobs:
       - run: bun run --cwd apps/ui lint
       - run: bun run --cwd apps/ui test
       - run: bun run --cwd apps/ui build
+      # Startup bundle budget (ADR-114): fails when what index.html loads grows past it.
+      - run: bun run --cwd apps/ui bundle:check
       # The website embeds the UI's mock build as its live demo.
       - run: bun run --cwd apps/site lint
       - run: bun run --cwd apps/site build

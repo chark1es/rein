@@ -83,6 +83,19 @@ All notable changes to rein are recorded here. The format follows
 
 ### Changed
 
+- **Long threads and streaming replies stay fast.** Opening a long thread folds its history about
+  18 times faster (a 400-turn thread: 1.1 s to 63 ms on a desktop), and a streamed token now
+  redraws only the turn it lands in: the sidebar, the thread list and the other turns stay still.
+  A long reply re-reads only its last paragraph as it grows (40 ms to 3 ms per update for a 15 KB
+  reply), its code is coloured once it stops changing, and coloured code stays coloured when you
+  scroll back to it. The editor, the terminal and the Usage page load the first time you open them,
+  so the app starts with 23% less to load (1.1 MB to 844 KB compressed); while one loads it shows
+  its outline, and if its code can't be fetched (offline, or rein updated while the window was
+  open) it says so with Retry instead of leaving a blank window. Switching threads opens the next
+  one at its end, and going back lands where you left it, on the same computer. The 16 most
+  recently opened threads stay in memory, never dropping one that waits on you; older ones open
+  from the copy saved on the device. CI now fails a change
+  that makes any of this slower ([docs/performance.md](docs/performance.md), ADR-114).
 - **The docs are current and have an index.** [docs/README.md](docs/README.md) lists every guide by
   what it is for. Point-in-time material whose work has shipped is gone: the UI review rounds, the
   UI audit and its screenshots (about 29 MB), the rejected editorial prototype, and the 2026-11-12

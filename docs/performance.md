@@ -1,0 +1,71 @@
+# Performance budgets
+
+rein should feel instant: a thread opens without a wait, streaming tokens cost the screen almost
+nothing, and the phone's WebView starts quickly. This page lists what keeps it that way. Each item
+is a test or a CI check that fails when a change makes it worse (ADR-114).
+
+## What is measured
+
+| Budget | Where | Fails when |
+| --- | --- | --- |
+| Folding a thread's journal | `apps/ui/src/lib/store/projection.perf.test.ts` | Folding 64,000 events (800 turns) one at a time takes over 1.5 s, or a streamed token changes any turn or item other than its own. |
+| Streaming render | `apps/ui/src/components/thread/streamRenders.dom.test.tsx` | A token redraws the sidebar, another turn's message, or anything for a thread that is not on screen. |
+| Markdown while streaming | `apps/ui/src/lib/markdownBlocks.test.tsx` | Splitting a reply into blocks renders anything different from the whole reply, at any point of a stream. |
+| Startup bundle | `apps/ui/scripts/bundle-report.mjs`, budget in `apps/ui/scripts/bundle-budget.json`; tested by `apps/ui/src/test/bundleReport.test.ts` | What `index.html` loads before the app draws passes the gzip budget, or the report could not find the files it names. |
+
+Run the bundle report after a build:
+
+```sh
+bun run --cwd apps/ui build
+bun run --cwd apps/ui bundle:check
+```
+
+For a build made under a sub-path, pass its base, as in
+`node apps/ui/scripts/bundle-report.mjs <dist> --base /app/` (`./` for relative URLs). It prints
+every startup file with its raw and gzip size. It fails when the entry script or any file
+`index.html` names cannot be found, instead of passing with nothing measured. CI runs it after the UI build. When new
+code has to load at startup, raise the budget in the same change and say why in the pull request;
+otherwise load it lazily (see below).
+
+## How the app stays fast
+
+- **The thread projection is copy-on-write.** Folding an event copies only the turn it touches, and
+  a page of a replay folds into one draft, so a long thread opens in time proportional to its
+  events, not events × turns. Turns an event did not touch keep their identity.
+- **Rows redraw only when they change.** Each turn row is memoised and the store keeps the thread
+  map's identity for events that only change a log, so a streamed token redraws its own turn and
+  nothing else. Components read the fields they draw (`useApp((state) => state.threads)`, never the
+  whole state); the inbox reads through `useInboxInput`.
+- **A streaming reply parses only its open tail.** `splitMarkdownBlocks` cuts a reply at blank lines
+  that close every block; finished blocks render once. Code in the block still being written is
+  highlighted once it stops changing, and highlighted code is kept (`highlightCache.ts`), so a row
+  scrolled back into view is coloured at once.
+- **Large screens load on first use.** The editor (CodeMirror), the terminal (xterm), the Usage page
+  and the diff grammars are split out of the startup bundle (`components/shell/lazyPanes.tsx`,
+  `features/ide/highlightGrammar.ts`). While one loads it shows a skeleton of its shape. If its
+  code does not arrive (offline, or a deploy renamed it while the window was open), the page
+  reloads once (`lib/platform/staleChunks.ts`); after that the screen says it did not load and
+  offers Retry, and the rest of the app keeps working.
+- **Memory is bounded.** The logs of the 16 most recently opened threads stay in memory and follow
+  live events (`OPEN_LOGS_MAX`); threads read ahead on hover are capped separately at 6
+  (ADR-101). A thread waiting on the person (an approval, a question, a guest, a queued edit, a
+  message not yet confirmed) is never dropped. A dropped thread opens from the device's saved copy
+  while the live copy loads.
+- **A thread opens where you left it.** The stream is keyed by thread: another thread opens at its
+  end, and one you go back to lands on the turn you left, measured rows included. Places are kept
+  per computer and anchored to a row, so a thread whose log changed meanwhile never lands on
+  another turn or past its end.
+
+## Measured on this change
+
+Numbers from ADR-114, on a desktop (Node 24, jsdom for the UI). The phone's WebView is slower in
+absolute terms; the ratios hold.
+
+| | Before | After |
+| --- | --- | --- |
+| Fold a 400-turn journal (32,000 events) | 1,141 ms | 63 ms |
+| One streamed token into that thread | 75 µs | 2 µs |
+| Sidebar redraws while 20 tokens stream | 20 | 0 |
+| Message bodies redrawn for 20 tokens, 4 turns on screen | 80 | 20 |
+| Render per flush, 15.6 KB reply streaming | 40 ms | 3.3 ms |
+| Startup bundle (gzip) | 1,100.6 KB | 843.7 KB |

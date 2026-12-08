@@ -75,6 +75,8 @@ in the [root README](../README.md).
 - [metering.md](metering.md): the usage ledger, account limits and automatic resume after a rate
   limit.
 - [i18n.md](i18n.md): how strings are translated (en, zh-CN, es, ja) and the guard tests.
+- [performance.md](performance.md): the performance budgets CI checks (thread fold, streaming
+  render, startup bundle) and how the app stays fast.
 - [upstream-ui-sdk.md](upstream-ui-sdk.md): UI SDK bugs rein works around, and when to remove the
   workarounds.
 
