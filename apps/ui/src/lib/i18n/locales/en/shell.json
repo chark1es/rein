@@ -157,8 +157,8 @@
     "confirmBody_other": "{{count, number}} threads are running. Restarting stops their turns, and rein comes back on {{version}}.",
     "confirmBodyUnknown": "Running agents on this computer will stop, and rein comes back on {{version}}.",
     "confirmAction": "Restart",
-    "confirmBodyContinue_one": "{{count, number}} thread is running. It pauses while rein restarts and continues on {{version}}.",
-    "confirmBodyContinue_other": "{{count, number}} threads are running. They pause while rein restarts and continue on {{version}}."
+    "confirmBodyContinue_one": "{{count, number}} thread is running. It pauses while rein restarts. On {{version}} it continues on its own, or waits for you to press Continue if it can’t.",
+    "confirmBodyContinue_other": "{{count, number}} threads are running. They pause while rein restarts. On {{version}}, most continue on their own; the rest wait for you to press Continue."
   },
   "errors": {
     "notConnected": {

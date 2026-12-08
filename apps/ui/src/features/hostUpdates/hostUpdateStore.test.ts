@@ -346,7 +346,7 @@ describe("updating machines", () => {
     ]);
     expect(confirmTitle(machines)).toBe("Update and restart?");
     expect(confirmText(machines)).toBe(
-      "Updating restarts rein on orion (2 running). Running turns pause and continue when it’s back.",
+      "Updating restarts rein on orion (2 running). Running turns pause. When it’s back, most continue on their own; the rest wait for you to press Continue.",
     );
     answerConfirmation(false);
     await run;

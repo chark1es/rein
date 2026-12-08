@@ -2635,7 +2635,18 @@ impl Journal for SqliteJournal {
                     .try_get::<Option<String>, _>("restart_json")
                     .ok()
                     .flatten()
-                    .and_then(|json| serde_json::from_str(&json).ok())
+                    .and_then(|json| match serde_json::from_str(&json) {
+                        Ok(restart) => Some(restart),
+                        // The thread still loads; only its Continue offer is
+                        // lost, so say so instead of dropping it silently.
+                        Err(error) => {
+                            tracing::warn!(
+                                %error,
+                                "a thread's restart record could not be read; its Continue offer is dropped"
+                            );
+                            None
+                        }
+                    })
                     .unwrap_or_default(),
             });
         }

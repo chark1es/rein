@@ -155,7 +155,7 @@
     "confirmBody_other": "{{count, number}} 件のスレッドが実行中です。再起動するとそのターンは停止し、rein は {{version}} で再起動します。",
     "confirmBodyUnknown": "このコンピューターで実行中のエージェントは停止し、rein は {{version}} で再起動します。",
     "confirmAction": "再起動",
-    "confirmBodyContinue_other": "{{count, number}} 件のスレッドが実行中です。rein の再起動中は一時停止し、{{version}} で続行します。"
+    "confirmBodyContinue_other": "{{count, number}} 件のスレッドが実行中です。rein の再起動中は一時停止します。{{version}} では、ほとんどは自動で続行し、残りは「続行」を押すまで待機します。"
   },
   "errors": {
     "notConnected": {

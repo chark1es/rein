@@ -460,3 +460,82 @@ async fn a_turn_cut_short_again_and_again_stops_continuing_on_its_own() {
     );
     manager.shutdown().await;
 }
+
+/// Each condition that must wait for the person's Continue keeps the
+/// automatic pass from sending anything, and a subagent's child thread is
+/// never marked at all: its parent decides (ADR-117).
+#[tokio::test]
+async fn the_conditions_that_wait_for_continue_block_the_automatic_pass() {
+    let stopped = cut_short(HarnessKind::Codex, true, false).await;
+    let (fake, prompts) = finishing_fake(HarnessKind::Codex, true).with_sent_prompts();
+    let second = reopen(fake, &stopped, true).await;
+    let settings = second.inner.options.settings.clone();
+    let now = second.now();
+    let handle = second
+        .inner
+        .handle(&stopped.thread_id)
+        .await
+        .expect("handle");
+    {
+        let mut record = handle.lock().await;
+        let mark = record
+            .meta
+            .restart
+            .interrupted
+            .clone()
+            .expect("the stop left a mark");
+        let block = |record: &ThreadRecord| automatic_continue_block(record, true, &settings, now);
+        assert_eq!(block(&record), None, "nothing holds this one back");
+
+        if let Some(waiting) = record.meta.restart.interrupted.as_mut() {
+            waiting.awaiting_person = true;
+        }
+        assert_eq!(
+            block(&record),
+            Some("it was waiting for an approval or an answer")
+        );
+        record.meta.restart.interrupted = Some(mark.clone());
+
+        let phase = record.state.phase.clone();
+        record.state.phase = rein_core::Phase::RateLimited;
+        assert_eq!(block(&record), Some("a usage limit paused it"));
+        record.state.phase = phase;
+
+        record.state.snoozed_until = Some(now + chrono::Duration::hours(1));
+        assert_eq!(block(&record), Some("the thread is snoozed or settled"));
+        record.state.snoozed_until = None;
+
+        record.closed = true;
+        assert_eq!(block(&record), Some("the thread is closed"));
+        record.closed = false;
+        assert_eq!(block(&record), None);
+
+        // A stop while an approval is pending leaves a mark that waits.
+        record.state.pending_approval = true;
+        let held = restart_mark(&record, &mark.turn_id, RestartCause::Stopped, now)
+            .expect("a top-level thread is marked");
+        assert!(held.awaiting_person);
+        record.state.pending_approval = false;
+
+        // A subagent's child is never marked.
+        record.meta.parent_thread_id = Some(ThreadId::new("th_parent"));
+        assert!(restart_mark(&record, &mark.turn_id, RestartCause::Stopped, now).is_none());
+        assert!(restart_mark(&record, &mark.turn_id, RestartCause::Crashed, now).is_none());
+        record.meta.parent_thread_id = None;
+
+        // Leave it waiting on an approval for the real pass below.
+        if let Some(waiting) = record.meta.restart.interrupted.as_mut() {
+            waiting.awaiting_person = true;
+        }
+    }
+    assert_eq!(second.continue_restarted_threads().await, 0);
+    assert!(prompts.get().is_empty(), "nothing was sent on its own");
+    assert!(
+        summary(&second, &stopped.thread_id)
+            .await
+            .restart_interrupted
+            .is_some(),
+        "the turn still offers Continue"
+    );
+    second.shutdown().await;
+}

@@ -159,9 +159,9 @@
     "confirmBody_other": "{{count, number}} hilos están en ejecución. Al reiniciar se detienen sus turnos y rein vuelve con la versión {{version}}.",
     "confirmBodyUnknown": "Los agentes en ejecución en este equipo se detendrán y rein volverá con la versión {{version}}.",
     "confirmAction": "Reiniciar",
-    "confirmBodyContinue_one": "{{count, number}} hilo está en ejecución. Se pausa mientras rein se reinicia y continúa con la versión {{version}}.",
-    "confirmBodyContinue_many": "{{count, number}} hilos están en ejecución. Se pausan mientras rein se reinicia y continúan con la versión {{version}}.",
-    "confirmBodyContinue_other": "{{count, number}} hilos están en ejecución. Se pausan mientras rein se reinicia y continúan con la versión {{version}}."
+    "confirmBodyContinue_one": "{{count, number}} hilo está en ejecución. Se pausa mientras rein se reinicia. Con la versión {{version}} continúa solo o, si no puede, espera a que pulses Continuar.",
+    "confirmBodyContinue_many": "{{count, number}} hilos están en ejecución. Se pausan mientras rein se reinicia. Con la versión {{version}}, la mayoría continúa sola; el resto espera a que pulses Continuar.",
+    "confirmBodyContinue_other": "{{count, number}} hilos están en ejecución. Se pausan mientras rein se reinicia. Con la versión {{version}}, la mayoría continúa sola; el resto espera a que pulses Continuar."
   },
   "errors": {
     "notConnected": {

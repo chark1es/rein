@@ -1479,7 +1479,7 @@
     "confirmMachineUnknown": "{{name}}",
     "confirmAction": "更新并重启",
     "confirmTitleContinue": "更新并重启？",
-    "confirmBodyContinue": "更新会重启 {{machines}} 上的 rein。正在运行的轮次会暂停，并在它恢复后继续。"
+    "confirmBodyContinue": "更新会重启 {{machines}} 上的 rein。正在运行的轮次会暂停。恢复后，大多数会自动继续，其余的会等你点按“继续”。"
   },
   "voice": {
     "title": "语音",

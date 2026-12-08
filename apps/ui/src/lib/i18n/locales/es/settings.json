@@ -1527,7 +1527,7 @@
     "confirmMachineUnknown": "{{name}}",
     "confirmAction": "Actualizar y reiniciar",
     "confirmTitleContinue": "¿Actualizar y reiniciar?",
-    "confirmBodyContinue": "Al actualizar se reinicia rein en {{machines}}. Los turnos en ejecución se pausan y continúan cuando vuelva."
+    "confirmBodyContinue": "Al actualizar se reinicia rein en {{machines}}. Los turnos en ejecución se pausan. Cuando vuelva, la mayoría continúa sola; el resto espera a que pulses Continuar."
   },
   "voice": {
     "title": "Voz",

@@ -1503,7 +1503,7 @@
     "confirmMachineUnknown": "{{name}}",
     "confirmAction": "Update and restart",
     "confirmTitleContinue": "Update and restart?",
-    "confirmBodyContinue": "Updating restarts rein on {{machines}}. Running turns pause and continue when it’s back."
+    "confirmBodyContinue": "Updating restarts rein on {{machines}}. Running turns pause. When it’s back, most continue on their own; the rest wait for you to press Continue."
   },
   "voice": {
     "title": "Voice",

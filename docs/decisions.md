@@ -7146,7 +7146,9 @@ so the fresh session gets the thread's history with the continuation, as after a
 older daemon. The thread shows a slim strip above the composer with **Continue**; the thread menu
 has **Continue after restarts**; Settings → Threads → Restarts has the machine switch. A remote
 update no longer refuses with `active_turns` when the machine continues turns, and both update
-questions say the running turns pause and continue instead of stop.
+questions say the running turns pause instead of stop, and that most
+continue on their own while the rest wait for **Continue** (a thread that
+opted out, or a harness that cannot resume, waits).
 
 Tests: for Claude Code, Codex and a resuming ACP agent, a stop mid-turn continues exactly once in
 the same provider session, and neither a second pass, the person's Continue, nor another restart

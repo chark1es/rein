@@ -155,7 +155,7 @@
     "confirmBody_other": "有 {{count, number}} 个线程正在运行。重启会停止它们的轮次，rein 将以 {{version}} 重新启动。",
     "confirmBodyUnknown": "这台电脑上正在运行的智能体将会停止，rein 将以 {{version}} 重新启动。",
     "confirmAction": "重启",
-    "confirmBodyContinue_other": "有 {{count, number}} 个线程正在运行。rein 重启期间它们会暂停，并在 {{version}} 上继续。"
+    "confirmBodyContinue_other": "有 {{count, number}} 个线程正在运行。rein 重启期间它们会暂停。在 {{version}} 上，大多数会自动继续，其余的会等你点按“继续”。"
   },
   "errors": {
     "notConnected": {

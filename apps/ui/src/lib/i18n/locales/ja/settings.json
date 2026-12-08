@@ -1479,7 +1479,7 @@
     "confirmMachineUnknown": "{{name}}",
     "confirmAction": "アップデートして再起動",
     "confirmTitleContinue": "アップデートして再起動しますか？",
-    "confirmBodyContinue": "アップデートすると {{machines}} の rein が再起動します。実行中のターンは一時停止し、戻ったあとに続行します。"
+    "confirmBodyContinue": "アップデートすると {{machines}} の rein が再起動します。実行中のターンは一時停止します。戻ったあと、ほとんどは自動で続行し、残りは「続行」を押すまで待機します。"
   },
   "voice": {
     "title": "音声",
