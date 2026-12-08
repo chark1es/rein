@@ -4,7 +4,7 @@
  * computer is waiting with the code it printed, and lets it in.
  */
 import { MonitorIcon } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 
 import type { DeviceGrantLookupResponse } from "@/gen";
@@ -43,7 +43,7 @@ export function ApproveComputerPage() {
   const signedIn = phase === "signed_in" && user !== null;
   const account = user ? (user.email ?? user.display_name ?? user.id) : "";
 
-  const find = async (value: string) => {
+  const find = useCallback(async (value: string) => {
     const clean = cleanCode(value);
     if (!clean) return;
     setFailure(null);
@@ -56,12 +56,17 @@ export function ApproveComputerPage() {
       setFailure(approveFailure(error));
       setStep({ kind: "enter" });
     }
-  };
+  }, []);
 
-  // A link that carried its code looks it up once the account is ready.
+  // A link that carried its code looks it up once, when the account is
+  // ready. Typing into the box afterwards never triggers a lookup by itself.
+  const linkCode = useRef(code);
+  const lookedUpLink = useRef(false);
   useEffect(() => {
-    if (signedIn && code && step.kind === "enter" && failure === null) void find(code);
-  }, [signedIn]);
+    if (!signedIn || lookedUpLink.current) return;
+    lookedUpLink.current = true;
+    if (linkCode.current) void find(linkCode.current);
+  }, [signedIn, find]);
 
   const confirm = async (grant: DeviceGrantLookupResponse) => {
     setFailure(null);
