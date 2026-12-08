@@ -352,13 +352,13 @@ pub(crate) fn probe_dir() -> PathBuf {
 }
 
 /// Runs `probe` under `deadline`, turning a timeout into a transport error.
-pub(crate) async fn with_deadline<F>(
+pub(crate) async fn with_deadline<F, T>(
     harness: HarnessKind,
     deadline: Duration,
     probe: F,
-) -> Result<Vec<HarnessModel>, HarnessError>
+) -> Result<T, HarnessError>
 where
-    F: std::future::Future<Output = Result<Vec<HarnessModel>, HarnessError>>,
+    F: std::future::Future<Output = Result<T, HarnessError>>,
 {
     match tokio::time::timeout(deadline, probe).await {
         Ok(result) => result,
@@ -479,7 +479,10 @@ async fn probe_claude_with(
         let mut args: Vec<&str> = CLAUDE_PROBE_ARGS.to_vec();
         args.push(CLAUDE_SAFE_MODE);
         loop {
-            match claude_initialize(program, scrubbed, &args, configured.as_deref()).await {
+            let parse = |value: &Value| {
+                parse_claude_initialize_with(value, CLAUDE_REQUEST_ID, configured.as_deref())
+            };
+            match claude_initialize(program, scrubbed, &args, parse).await {
                 Err(ProbeFailure::ExitedEarly { stderr }) => {
                     if !drop_rejected_flag(&mut args, &stderr) {
                         return Err(with_stderr(
@@ -537,12 +540,47 @@ enum ProbeFailure {
     Failed(HarnessError),
 }
 
-async fn claude_initialize(
+/// Lists Claude Code's built-in commands from the same `initialize` reply.
+///
+/// Run with `--safe-mode` like the model probe, so no hook, plugin or MCP
+/// server starts; the person's own skills and command files are read from
+/// disk instead (see [`crate::commands`]).
+pub(crate) async fn probe_claude_commands(
+    program: &Path,
+    scrubbed: &[&str],
+) -> Result<Vec<rein_protocol::HarnessCommand>, HarnessError> {
+    let harness = HarnessKind::ClaudeCode;
+    with_deadline(harness, PROBE_TIMEOUT, async {
+        let mut args: Vec<&str> = CLAUDE_PROBE_ARGS.to_vec();
+        args.push(CLAUDE_SAFE_MODE);
+        let parse = |value: &Value| {
+            let reply = parse_claude_initialize_with(value, CLAUDE_REQUEST_ID, None)?;
+            Some(reply.map(|_| crate::commands::parse_claude_commands(value)))
+        };
+        loop {
+            match claude_initialize(program, scrubbed, &args, parse).await {
+                Err(ProbeFailure::ExitedEarly { stderr }) => {
+                    if !drop_rejected_flag(&mut args, &stderr) {
+                        return Err(with_stderr(
+                            transport(harness, "the CLI exited before it listed its commands"),
+                            &stderr,
+                        ));
+                    }
+                }
+                Err(ProbeFailure::Failed(error)) => return Err(error),
+                Ok(commands) => return Ok(commands),
+            }
+        }
+    })
+    .await
+}
+
+async fn claude_initialize<T>(
     program: &Path,
     scrubbed: &[&str],
     args: &[&str],
-    configured: Option<&str>,
-) -> Result<Vec<HarnessModel>, ProbeFailure> {
+    parse: impl Fn(&Value) -> Option<Result<T, String>>,
+) -> Result<T, ProbeFailure> {
     let harness = HarnessKind::ClaudeCode;
     let mut child = ProbeChild::spawn(
         program,
@@ -551,7 +589,7 @@ async fn claude_initialize(
         &[("CLAUDE_CODE_ENTRYPOINT", "rein")],
     )
     .map_err(|error| ProbeFailure::Failed(spawn_error(harness, program, error)))?;
-    match claude_exchange(&mut child, configured).await {
+    match claude_exchange(&mut child, parse).await {
         Ok(models) => Ok(models),
         Err(None) => Err(ProbeFailure::ExitedEarly {
             stderr: child.stderr().await,
@@ -561,10 +599,10 @@ async fn claude_initialize(
 }
 
 /// Sends `initialize` and reads its reply. `Err(None)` is an early exit.
-async fn claude_exchange(
+async fn claude_exchange<T>(
     child: &mut ProbeChild,
-    configured: Option<&str>,
-) -> Result<Vec<HarnessModel>, Option<HarnessError>> {
+    parse: impl Fn(&Value) -> Option<Result<T, String>>,
+) -> Result<T, Option<HarnessError>> {
     let harness = HarnessKind::ClaudeCode;
     let mut lines = child
         .take_stdout()
@@ -597,7 +635,7 @@ async fn claude_exchange(
         let Ok(value) = serde_json::from_str::<Value>(line.trim()) else {
             continue;
         };
-        if let Some(result) = parse_claude_initialize_with(&value, CLAUDE_REQUEST_ID, configured) {
+        if let Some(result) = parse(&value) {
             return result.map_err(|message| Some(protocol(harness, message)));
         }
     }
@@ -1857,7 +1895,7 @@ read config
         let result = with_deadline(
             HarnessKind::Codex,
             Duration::from_millis(10),
-            std::future::pending(),
+            std::future::pending::<Result<Vec<HarnessModel>, HarnessError>>(),
         )
         .await;
         assert!(matches!(result, Err(HarnessError::Transport { .. })));

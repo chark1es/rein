@@ -1968,6 +1968,36 @@ pub enum ClientRequest {
         #[ts(optional)]
         agent_id: Option<String>,
     },
+    /// List the commands and skills a harness offers, for the composer's `/`
+    /// menu.
+    ///
+    /// Answered with [`crate::ResponseBody::HarnessCommands`]. With
+    /// `thread_id`, what that thread's live session advertised comes first;
+    /// otherwise the daemon reads the harness's own command list and the
+    /// skill and command files it loads, for `workspace_path` when given. A
+    /// harness that reports nothing answers an empty list.
+    ListHarnessCommands {
+        /// Host whose harness to read; it must be this daemon's own host.
+        /// Omitted means this daemon's host.
+        #[serde(default)]
+        #[ts(optional)]
+        host: Option<HostId>,
+        /// The harness to ask.
+        harness: HarnessKind,
+        /// With `acp`, the configured agent.
+        #[serde(default)]
+        #[ts(optional)]
+        agent_id: Option<String>,
+        /// The folder the prompt will run in, so project commands and skills
+        /// are included.
+        #[serde(default)]
+        #[ts(optional)]
+        workspace_path: Option<String>,
+        /// The thread the composer belongs to, when there is one.
+        #[serde(default)]
+        #[ts(optional)]
+        thread_id: Option<ThreadId>,
+    },
     /// Update one harness CLI and stream its output as events.
     ///
     /// Refused while that harness has an active turn. The command runs with no
@@ -2427,7 +2457,8 @@ impl ClientRequest {
             | Self::RemoveProject { .. }
             | Self::SendGuestRequest { .. }
             | Self::DismissGuestRequest { .. }
-            | Self::ImportSessions { .. } => Approve,
+            | Self::ImportSessions { .. }
+            | Self::ListHarnessCommands { .. } => Approve,
             Self::TerminalOpen { .. }
             | Self::TerminalAttach { .. }
             | Self::TerminalList { .. }
