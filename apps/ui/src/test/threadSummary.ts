@@ -7,7 +7,7 @@ export function threadSummary(overrides: Partial<ThreadSummary> = {}): ThreadSum
     parent_thread_id: null,
     host: "host_a",
     harness: "claude_code",
-    title: "Refactor the daemon",
+    title: "t1",
     workspace_path: "/work/rein",
     model: "opus",
     runtime_mode: "approval_required",
