@@ -316,7 +316,7 @@ async fn fetch_claude(
                 .filter_map(|entry| {
                     let id = entry.get("id").and_then(Value::as_str)?;
                     Some(ProxyModel {
-                        id: id.to_owned(),
+                        id: uncloak_claude_id(id),
                         display_name: string(entry, &["display_name", "name"]),
                         shape: ProxyModelShape::Claude,
                         source: ProxyModelSource::Claude,
@@ -330,6 +330,34 @@ async fn fetch_claude(
                 .collect()
         })
         .unwrap_or_default())
+}
+
+/// The prefix a CLIProxyAPI fork puts on every non-Claude id in its Claude
+/// model list, so Claude Code accepts them: `claude-fable-5-dd-` and then
+/// the real id with its characters reversed (`gpt-4o` is listed as
+/// `claude-fable-5-dd-o4-tpg`).
+const CLOAKED_CLAUDE_PREFIX: &str = "claude-fable-5-dd-";
+
+/// The real id behind a cloaked Claude-list id, keeping a trailing
+/// `(level)` thinking suffix, as the fork's own `ResolveClaudeModelIDPrefix`
+/// decodes it. Any other id comes back unchanged.
+///
+/// The fork routes both spellings to the same model, and the real id is the
+/// one the OpenAI list already shows, so decoding folds each cloaked entry
+/// into that one instead of listing a reversed duplicate.
+fn uncloak_claude_id(id: &str) -> String {
+    let (base, suffix) = match id.rfind('(') {
+        Some(open) if id.ends_with(')') => id.split_at(open),
+        _ => (id, ""),
+    };
+    match base.strip_prefix(CLOAKED_CLAUDE_PREFIX) {
+        Some(encoded) if !encoded.is_empty() => {
+            let mut real: String = encoded.chars().rev().collect();
+            real.push_str(suffix);
+            real
+        }
+        _ => id.to_owned(),
+    }
 }
 
 async fn fetch_gemini(
@@ -641,6 +669,29 @@ mod tests {
         assert!(allowlist_admits(&patterns(&["*"]), "anything"));
         assert!(allowlist_admits(&patterns(&["*-mini"]), "o4-mini"));
         assert!(!allowlist_admits(&patterns(&["*-mini"]), "o4-mini-high"));
+    }
+
+    #[test]
+    fn cloaked_claude_ids_decode_to_the_real_model() {
+        let cases = [
+            ("claude-fable-5-dd-o4-tpg", "gpt-4o"),
+            (
+                "claude-fable-5-dd-hsalF-3.5-MLG/gro-iaz:fh",
+                "hf:zai-org/GLM-5.3-Flash",
+            ),
+            (
+                "claude-fable-5-dd-hsalf-3.5-mlg/og-edocnepo",
+                "opencode-go/glm-5.3-flash",
+            ),
+            ("claude-fable-5-dd-o4-tpg(high)", "gpt-4o(high)"),
+            // Real Claude ids, and the bare prefix, are left alone.
+            ("claude-sonnet-5", "claude-sonnet-5"),
+            ("claude-fable-5", "claude-fable-5"),
+            ("claude-fable-5-dd-", "claude-fable-5-dd-"),
+        ];
+        for (listed, real) in cases {
+            assert_eq!(uncloak_claude_id(listed), real, "{listed}");
+        }
     }
 
     #[test]
