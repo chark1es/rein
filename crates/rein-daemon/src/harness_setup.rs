@@ -9,11 +9,22 @@
 //!
 //! The commands run behind an injectable [`SetupRunner`] so tests never touch
 //! the network or a real CLI.
+//!
+//! **Who sees what.** A sign-in's prompt (Codex's device code, Claude's
+//! code-page link) is enough to finish that sign-in with someone else's
+//! account, and an installer's output can carry links and codes too. So every
+//! event carries a [`SetupAudience`] that each connection checks when it
+//! forwards it: a step starting and finishing reaches everyone, output reaches
+//! connections that hold `admin`, and a prompt reaches only the connection
+//! that started the step. If that connection goes away, any `admin`
+//! connection takes the prompt over, so a reloaded page can finish the
+//! sign-in. [`HarnessSetupService::list`] applies the same rule to the prompt
+//! it reports.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Weak};
 
 use async_trait::async_trait;
 use rein_harness::Detection;
@@ -131,12 +142,83 @@ impl SetupChanged for NoSetupChanged {
     async fn changed(&self, _kind: HarnessKind) {}
 }
 
+/// One client connection, as the setup service tells them apart.
+///
+/// A connection holds its `Arc` for as long as it is open; a step keeps only
+/// a [`Weak`] to the one that started it, so a step outlives its page without
+/// keeping the page's identity alive.
+#[derive(Debug)]
+pub struct SetupClient {
+    id: u64,
+}
+
+impl SetupClient {
+    /// A client distinct from every other one in this process.
+    pub fn new() -> Arc<Self> {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        Arc::new(Self {
+            id: NEXT.fetch_add(1, Ordering::Relaxed),
+        })
+    }
+}
+
+/// The connection asking, and whether it holds `admin` right now.
+#[derive(Clone, Copy, Debug)]
+pub struct SetupViewer<'a> {
+    /// The asking connection.
+    pub client: &'a Arc<SetupClient>,
+    /// Whether it may change this computer's configuration (`admin`).
+    pub admin: bool,
+}
+
+/// Which connections an event may reach.
+#[derive(Clone, Debug)]
+pub enum SetupAudience {
+    /// Every connection: a step started or finished.
+    Everyone,
+    /// Connections that hold `admin`: output, which can carry links and codes.
+    Admins,
+    /// The `admin` connection that started the step, or every `admin`
+    /// connection once that one has gone: a sign-in's prompt.
+    Starter(Weak<SetupClient>),
+}
+
+impl SetupAudience {
+    /// Whether `viewer` gets an event meant for this audience.
+    pub fn reaches(&self, viewer: SetupViewer<'_>) -> bool {
+        match self {
+            Self::Everyone => true,
+            Self::Admins => viewer.admin,
+            Self::Starter(starter) => {
+                viewer.admin
+                    && starter
+                        .upgrade()
+                        .is_none_or(|starter| starter.id == viewer.client.id)
+            }
+        }
+    }
+}
+
+/// One setup event and who may see it.
+#[derive(Clone, Debug)]
+pub struct SetupBroadcast {
+    /// The event as the client gets it.
+    pub event: HarnessSetupEvent,
+    /// Who may get it.
+    pub audience: SetupAudience,
+}
+
 struct Running {
     id: u64,
     step: HarnessSetupStep,
     task: Option<tokio::task::AbortHandle>,
     codes: Option<mpsc::UnboundedSender<String>>,
     prompt: Option<HarnessSignInPrompt>,
+    /// The connection that started the step; dangling once it has gone.
+    starter: Weak<SetupClient>,
+    /// A cancel stopped the task and is re-reading the harness; it, not the
+    /// task, sends this step's `finished`.
+    cancelling: bool,
 }
 
 /// One harness's install, sign-in, and their progress.
@@ -144,7 +226,7 @@ pub struct HarnessSetupService {
     catalog: Arc<dyn HarnessCatalog>,
     runner: Arc<dyn SetupRunner>,
     changed: Arc<dyn SetupChanged>,
-    events: broadcast::Sender<HarnessSetupEvent>,
+    events: broadcast::Sender<SetupBroadcast>,
     running: std::sync::Mutex<HashMap<HarnessKind, Running>>,
     next_id: AtomicU64,
 }
@@ -174,8 +256,9 @@ impl HarnessSetupService {
         }
     }
 
-    /// Subscribes to setup progress.
-    pub fn subscribe(&self) -> broadcast::Receiver<HarnessSetupEvent> {
+    /// Subscribes to setup progress. Each receiver must check
+    /// [`SetupBroadcast::audience`] before passing an event on.
+    pub fn subscribe(&self) -> broadcast::Receiver<SetupBroadcast> {
         self.events.subscribe()
     }
 
@@ -185,13 +268,15 @@ impl HarnessSetupService {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    /// Every harness this daemon can run, in stable order.
-    pub async fn list(&self) -> Vec<HarnessSetupInfo> {
+    /// Every harness this daemon can run, in stable order, as `viewer` may
+    /// see it: a running sign-in's prompt only goes to whoever would get its
+    /// [`HarnessSetupEvent::Prompt`].
+    pub async fn list(&self, viewer: SetupViewer<'_>) -> Vec<HarnessSetupInfo> {
         let kinds: Vec<HarnessKind> = all_harness_kinds()
             .into_iter()
             .filter(|kind| self.catalog.get(*kind).is_some())
             .collect();
-        futures::future::join_all(kinds.into_iter().map(|kind| self.info(kind))).await
+        futures::future::join_all(kinds.into_iter().map(|kind| self.info(kind, viewer))).await
     }
 
     async fn detect(&self, kind: HarnessKind) -> Found {
@@ -218,14 +303,15 @@ impl HarnessSetupService {
         }
     }
 
-    /// One harness as it is now.
-    pub async fn info(&self, kind: HarnessKind) -> HarnessSetupInfo {
+    /// One harness as it is now, as `viewer` may see it.
+    pub async fn info(&self, kind: HarnessKind, viewer: SetupViewer<'_>) -> HarnessSetupInfo {
         let found = self.detect(kind).await;
         let (running, prompt) = {
             let running = self.running();
-            running
-                .get(&kind)
-                .map_or((None, None), |run| (Some(run.step), run.prompt.clone()))
+            running.get(&kind).map_or((None, None), |run| {
+                let shown = SetupAudience::Starter(run.starter.clone()).reaches(viewer);
+                (Some(run.step), run.prompt.clone().filter(|_| shown))
+            })
         };
         let signed_in = match (&found.path, running) {
             (Some(path), None) => self.runner.signed_in(kind, path).await,
@@ -246,12 +332,66 @@ impl HarnessSetupService {
         }
     }
 
-    fn send(&self, event: HarnessSetupEvent) {
-        let _ = self.events.send(event);
+    fn send(&self, event: HarnessSetupEvent, audience: SetupAudience) {
+        let _ = self.events.send(SetupBroadcast { event, audience });
+    }
+
+    /// The harness as it is once a step ends: detected again, asked whether
+    /// it is signed in, with nothing running.
+    async fn settled_info(&self, kind: HarnessKind) -> HarnessSetupInfo {
+        let found = self.detect(kind).await;
+        let signed_in = match &found.path {
+            Some(path) => self.runner.signed_in(kind, path).await,
+            None => None,
+        };
+        HarnessSetupInfo {
+            harness: kind,
+            installed: found.installed,
+            version: found.version,
+            signed_in,
+            install_command: self
+                .runner
+                .install_command(kind)
+                .map(|command| command.display),
+            sign_in: rein_harness::setup::sign_in_method(kind),
+            running: None,
+            prompt: None,
+        }
+    }
+
+    /// Hands the prompts of steps `client` started to every `admin`
+    /// connection; called when that connection closes, so an open page
+    /// can take over without reloading.
+    pub fn client_left(&self, client: &Arc<SetupClient>) {
+        let mut running = self.running();
+        for (kind, run) in running.iter_mut() {
+            let started_here = run
+                .starter
+                .upgrade()
+                .is_some_and(|starter| starter.id == client.id);
+            if !started_here {
+                continue;
+            }
+            run.starter = Weak::new();
+            if let Some(prompt) = run.prompt.clone() {
+                self.send(
+                    HarnessSetupEvent::Prompt {
+                        harness: *kind,
+                        prompt,
+                    },
+                    SetupAudience::Admins,
+                );
+            }
+        }
     }
 
     /// Claims `kind`'s one slot for `step`, or says what is running.
-    fn reserve(&self, kind: HarnessKind, step: HarnessSetupStep) -> Result<u64, ProtoError> {
+    fn reserve(
+        &self,
+        kind: HarnessKind,
+        step: HarnessSetupStep,
+        starter: &Arc<SetupClient>,
+    ) -> Result<u64, ProtoError> {
         let mut running = self.running();
         if let Some(run) = running.get(&kind) {
             let what = match run.step {
@@ -273,14 +413,20 @@ impl HarnessSetupService {
                 task: None,
                 codes: None,
                 prompt: None,
+                starter: Arc::downgrade(starter),
+                cancelling: false,
             },
         );
         Ok(id)
     }
 
+    /// Gives up run `id` without an event, unless a cancel owns its end.
     fn release(&self, kind: HarnessKind, id: u64) {
         let mut running = self.running();
-        if running.get(&kind).is_some_and(|run| run.id == id) {
+        if running
+            .get(&kind)
+            .is_some_and(|run| run.id == id && !run.cancelling)
+        {
             running.remove(&kind);
         }
     }
@@ -301,10 +447,13 @@ impl HarnessSetupService {
         task: impl std::future::Future<Output = ()> + Send + 'static,
     ) -> bool {
         let mut running = self.running();
-        let Some(run) = running.get_mut(&kind).filter(|run| run.id == id) else {
+        let Some(run) = running
+            .get_mut(&kind)
+            .filter(|run| run.id == id && !run.cancelling)
+        else {
             return false;
         };
-        self.send(started);
+        self.send(started, SetupAudience::Everyone);
         run.codes = codes;
         run.task = Some(tokio::spawn(task).abort_handle());
         true
@@ -323,21 +472,31 @@ impl HarnessSetupService {
         // The check, the removal and the event happen under one lock, so a
         // cancel racing the end produces exactly one `finished`.
         let mut running = self.running();
-        if !running.get(&kind).is_some_and(|run| run.id == id) {
+        if !running
+            .get(&kind)
+            .is_some_and(|run| run.id == id && !run.cancelling)
+        {
             return;
         }
         running.remove(&kind);
-        self.send(HarnessSetupEvent::Finished {
-            harness: kind,
-            step,
-            outcome,
-            message,
-            info,
-        });
+        self.send(
+            HarnessSetupEvent::Finished {
+                harness: kind,
+                step,
+                outcome,
+                message,
+                info,
+            },
+            SetupAudience::Everyone,
+        );
     }
 
-    /// Installs `kind` with its vendor's installer.
-    pub async fn start_install(self: &Arc<Self>, kind: HarnessKind) -> Result<(), ProtoError> {
+    /// Installs `kind` with its vendor's installer, for `starter`.
+    pub async fn start_install(
+        self: &Arc<Self>,
+        kind: HarnessKind,
+        starter: &Arc<SetupClient>,
+    ) -> Result<(), ProtoError> {
         if self.catalog.get(kind).is_none() {
             return Err(unknown(kind));
         }
@@ -351,7 +510,7 @@ impl HarnessSetupService {
                 "Install it with the vendor's instructions, then check again.",
             )
         })?;
-        let id = self.reserve(kind, HarnessSetupStep::Install)?;
+        let id = self.reserve(kind, HarnessSetupStep::Install, starter)?;
         if self.detect(kind).await.installed {
             self.release(kind, id);
             return Err(ProtoError::new(
@@ -371,11 +530,14 @@ impl HarnessSetupService {
             let result = service
                 .runner
                 .install(&command, &move |line: UpdateLine| {
-                    let _ = sender.send(HarnessSetupEvent::Output {
-                        harness: kind,
-                        step: HarnessSetupStep::Install,
-                        stream: line.stream,
-                        line: line.text,
+                    let _ = sender.send(SetupBroadcast {
+                        event: HarnessSetupEvent::Output {
+                            harness: kind,
+                            step: HarnessSetupStep::Install,
+                            stream: line.stream,
+                            line: line.text,
+                        },
+                        audience: SetupAudience::Admins,
                     });
                 })
                 .await;
@@ -383,23 +545,7 @@ impl HarnessSetupService {
             // The harness as it is once this step ends (`running: None`, and
             // its sign-in asked), not as "installing": the step is released
             // by `finish` below, which sends this.
-            let info = {
-                let found = service.detect(kind).await;
-                let signed_in = match &found.path {
-                    Some(path) => service.runner.signed_in(kind, path).await,
-                    None => None,
-                };
-                HarnessSetupInfo {
-                    harness: kind,
-                    installed: found.installed,
-                    version: found.version,
-                    signed_in,
-                    install_command: Some(command.display.clone()),
-                    sign_in: rein_harness::setup::sign_in_method(kind),
-                    running: None,
-                    prompt: None,
-                }
-            };
+            let info = service.settled_info(kind).await;
             let name = display_name(kind);
             let (outcome, message) = match result {
                 Ok(0) if info.installed => (
@@ -435,11 +581,13 @@ impl HarnessSetupService {
         Ok(())
     }
 
-    /// Starts `kind`'s own sign-in.
+    /// Starts `kind`'s own sign-in for `starter`, the only connection its
+    /// prompt goes to while it stays open.
     pub async fn start_sign_in(
         self: &Arc<Self>,
         kind: HarnessKind,
         same_machine: bool,
+        starter: &Arc<SetupClient>,
     ) -> Result<(), ProtoError> {
         if self.catalog.get(kind).is_none() {
             return Err(unknown(kind));
@@ -452,7 +600,7 @@ impl HarnessSetupService {
                 format!("Run `{command}` in a terminal on this computer."),
             ));
         }
-        let id = self.reserve(kind, HarnessSetupStep::SignIn)?;
+        let id = self.reserve(kind, HarnessSetupStep::SignIn, starter)?;
         let Some(program) = self.detect(kind).await.path else {
             self.release(kind, id);
             return Err(ProtoError::new(
@@ -473,24 +621,31 @@ impl HarnessSetupService {
             let forward = async {
                 while let Some(update) = progress.recv().await {
                     match update {
-                        SignInUpdate::Output(line) => service.send(HarnessSetupEvent::Output {
-                            harness: kind,
-                            step: HarnessSetupStep::SignIn,
-                            stream: line.stream,
-                            line: line.text,
-                        }),
-                        SignInUpdate::Prompt(prompt) => {
-                            {
-                                let mut running = service.running();
-                                if let Some(run) = running.get_mut(&kind).filter(|run| run.id == id)
-                                {
-                                    run.prompt = Some(prompt.clone());
-                                }
-                            }
-                            service.send(HarnessSetupEvent::Prompt {
+                        SignInUpdate::Output(line) => service.send(
+                            HarnessSetupEvent::Output {
                                 harness: kind,
-                                prompt,
-                            });
+                                step: HarnessSetupStep::SignIn,
+                                stream: line.stream,
+                                line: line.text,
+                            },
+                            SetupAudience::Admins,
+                        ),
+                        SignInUpdate::Prompt(prompt) => {
+                            // Recorded and sent under one lock, so a starter
+                            // leaving in between cannot miss handing it over.
+                            let mut running = service.running();
+                            let Some(run) = running.get_mut(&kind).filter(|run| run.id == id)
+                            else {
+                                continue;
+                            };
+                            run.prompt = Some(prompt.clone());
+                            service.send(
+                                HarnessSetupEvent::Prompt {
+                                    harness: kind,
+                                    prompt,
+                                },
+                                SetupAudience::Starter(run.starter.clone()),
+                            );
                         }
                     }
                 }
@@ -502,24 +657,8 @@ impl HarnessSetupService {
                 forward
             );
             service.changed.changed(kind).await;
-            let found = service.detect(kind).await;
-            let signed_in = match &found.path {
-                Some(path) => service.runner.signed_in(kind, path).await,
-                None => None,
-            };
-            let info = HarnessSetupInfo {
-                harness: kind,
-                installed: found.installed,
-                version: found.version,
-                signed_in: signed_in.or(result.as_ref().ok().map(|()| true)),
-                install_command: service
-                    .runner
-                    .install_command(kind)
-                    .map(|command| command.display),
-                sign_in: rein_harness::setup::sign_in_method(kind),
-                running: None,
-                prompt: None,
-            };
+            let mut info = service.settled_info(kind).await;
+            info.signed_in = info.signed_in.or(result.as_ref().ok().map(|()| true));
             let (outcome, message) = match result {
                 Ok(()) => (
                     HarnessSetupOutcome::Done,
@@ -564,27 +703,56 @@ impl HarnessSetupService {
     }
 
     /// Stops `kind`'s running step.
-    pub fn cancel(&self, kind: HarnessKind) -> Result<(), ProtoError> {
-        let mut running = self.running();
-        let Some(run) = running.remove(&kind) else {
-            return Err(ProtoError::plain(
-                ProtoErrorCode::NotFound,
-                format!("Nothing is running for {}.", display_name(kind)),
-            ));
+    ///
+    /// The step's command stops at once. Its `finished` follows once the
+    /// harness has been read again, so it says what is really there: a cancel
+    /// that lands after the installer finished still reports the installed
+    /// CLI. Until then the slot stays taken, so no new step's `started` can be
+    /// overtaken by this one's `finished`.
+    pub fn cancel(self: &Arc<Self>, kind: HarnessKind) -> Result<(), ProtoError> {
+        let (id, step) = {
+            let mut running = self.running();
+            let Some(run) = running.get_mut(&kind) else {
+                return Err(ProtoError::plain(
+                    ProtoErrorCode::NotFound,
+                    format!("Nothing is running for {}.", display_name(kind)),
+                ));
+            };
+            if run.cancelling {
+                // Already stopping; its `finished` is on the way.
+                return Ok(());
+            }
+            run.cancelling = true;
+            run.codes = None;
+            if let Some(task) = run.task.take() {
+                task.abort();
+            }
+            (run.id, run.step)
         };
-        if let Some(task) = run.task {
-            task.abort();
-        }
-        let message = match run.step {
-            HarnessSetupStep::Install => format!("Stopped installing {}.", display_name(kind)),
-            HarnessSetupStep::SignIn => format!("Stopped signing in to {}.", display_name(kind)),
-        };
-        self.send(HarnessSetupEvent::Finished {
-            harness: kind,
-            step: run.step,
-            outcome: HarnessSetupOutcome::Cancelled,
-            message,
-            info: None,
+        let service = Arc::clone(self);
+        tokio::spawn(async move {
+            service.changed.changed(kind).await;
+            let info = service.settled_info(kind).await;
+            let message = match step {
+                HarnessSetupStep::Install => format!("Stopped installing {}.", display_name(kind)),
+                HarnessSetupStep::SignIn => {
+                    format!("Stopped signing in to {}.", display_name(kind))
+                }
+            };
+            let mut running = service.running();
+            if running.get(&kind).is_some_and(|run| run.id == id) {
+                running.remove(&kind);
+            }
+            service.send(
+                HarnessSetupEvent::Finished {
+                    harness: kind,
+                    step,
+                    outcome: HarnessSetupOutcome::Cancelled,
+                    message,
+                    info: Some(info),
+                },
+                SetupAudience::Everyone,
+            );
         });
         Ok(())
     }
@@ -619,7 +787,7 @@ fn unknown(kind: HarnessKind) -> ProtoError {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::sync::Mutex as StdMutex;
     use std::sync::atomic::AtomicBool;
     use std::time::Duration;
@@ -631,6 +799,21 @@ mod tests {
     use super::*;
     use crate::harnesses::StaticHarnessCatalog;
 
+    /// A connection the setup service has not seen, kept alive by the test.
+    pub(crate) fn admin() -> Arc<SetupClient> {
+        SetupClient::new()
+    }
+
+    /// The local app: `admin`, and never the starter of a test's step.
+    pub(crate) fn local() -> SetupViewer<'static> {
+        static LOCAL: std::sync::LazyLock<Arc<SetupClient>> =
+            std::sync::LazyLock::new(SetupClient::new);
+        SetupViewer {
+            client: &LOCAL,
+            admin: true,
+        }
+    }
+
     /// A harness whose CLI appears once `installed` is set.
     struct Switchable {
         kind: HarnessKind,
@@ -639,12 +822,28 @@ mod tests {
     }
 
     /// Holds the first detection until the test lets it go.
-    struct Gate {
+    pub(crate) struct Gate {
         entered: StdMutex<Option<std::sync::mpsc::Sender<()>>>,
         release: StdMutex<Option<std::sync::mpsc::Receiver<()>>>,
     }
 
     impl Gate {
+        /// A gate, the receiver that hears the first pass enter it, and the
+        /// sender that lets that pass go.
+        pub(crate) fn new() -> (
+            Arc<Self>,
+            std::sync::mpsc::Receiver<()>,
+            std::sync::mpsc::Sender<()>,
+        ) {
+            let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+            let (release_tx, release_rx) = std::sync::mpsc::channel();
+            let gate = Arc::new(Self {
+                entered: StdMutex::new(Some(entered_tx)),
+                release: StdMutex::new(Some(release_rx)),
+            });
+            (gate, entered_rx, release_tx)
+        }
+
         fn pass(&self) {
             let entered = self.entered.lock().expect("gate").take();
             let release = self.release.lock().expect("gate").take();
@@ -686,7 +885,7 @@ mod tests {
 
     /// A runner whose install "installs" the CLI, and whose sign-in shows a
     /// prompt and waits for a code (or never ends, with `hang`).
-    struct FakeRunner {
+    pub(crate) struct FakeRunner {
         installed: Arc<AtomicBool>,
         exit: i32,
         hang: bool,
@@ -734,6 +933,10 @@ mod tests {
             updates: mpsc::UnboundedSender<SignInUpdate>,
             mut codes: mpsc::UnboundedReceiver<String>,
         ) -> Result<(), String> {
+            let _ = updates.send(SignInUpdate::Output(UpdateLine {
+                stream: HarnessOutputStream::Stdout,
+                text: "Open https://claude.ai/oauth to sign in.".into(),
+            }));
             let _ = updates.send(SignInUpdate::Prompt(HarnessSignInPrompt {
                 url: "https://claude.ai/oauth".into(),
                 user_code: None,
@@ -752,14 +955,14 @@ mod tests {
         }
     }
 
-    fn setup(
+    pub(crate) fn setup(
         installed: bool,
         exit: i32,
         hang: bool,
     ) -> (
         Arc<HarnessSetupService>,
         Arc<FakeRunner>,
-        broadcast::Receiver<HarnessSetupEvent>,
+        broadcast::Receiver<SetupBroadcast>,
     ) {
         setup_gated(installed, exit, hang, None)
     }
@@ -772,7 +975,21 @@ mod tests {
     ) -> (
         Arc<HarnessSetupService>,
         Arc<FakeRunner>,
-        broadcast::Receiver<HarnessSetupEvent>,
+        broadcast::Receiver<SetupBroadcast>,
+    ) {
+        setup_with(installed, exit, hang, gate, Arc::new(NoSetupChanged))
+    }
+
+    fn setup_with(
+        installed: bool,
+        exit: i32,
+        hang: bool,
+        gate: Option<Arc<Gate>>,
+        changed: Arc<dyn SetupChanged>,
+    ) -> (
+        Arc<HarnessSetupService>,
+        Arc<FakeRunner>,
+        broadcast::Receiver<SetupBroadcast>,
     ) {
         let flag = Arc::new(AtomicBool::new(installed));
         let catalog = StaticHarnessCatalog::new()
@@ -796,20 +1013,21 @@ mod tests {
         let service = Arc::new(HarnessSetupService::new(
             Arc::new(catalog),
             runner.clone(),
-            Arc::new(NoSetupChanged),
+            changed,
         ));
         let events = service.subscribe();
         (service, runner, events)
     }
 
-    async fn next(events: &mut broadcast::Receiver<HarnessSetupEvent>) -> HarnessSetupEvent {
+    async fn next(events: &mut broadcast::Receiver<SetupBroadcast>) -> HarnessSetupEvent {
         tokio::time::timeout(Duration::from_secs(5), events.recv())
             .await
             .expect("an event in time")
             .expect("an event")
+            .event
     }
 
-    async fn finished(events: &mut broadcast::Receiver<HarnessSetupEvent>) -> HarnessSetupEvent {
+    async fn finished(events: &mut broadcast::Receiver<SetupBroadcast>) -> HarnessSetupEvent {
         loop {
             let event = next(events).await;
             if matches!(event, HarnessSetupEvent::Finished { .. }) {
@@ -821,7 +1039,7 @@ mod tests {
     #[tokio::test]
     async fn the_list_names_only_runnable_harnesses_with_their_installer_and_sign_in() {
         let (service, _, _) = setup(false, 0, false);
-        let rows = service.list().await;
+        let rows = service.list(local()).await;
         let kinds: Vec<_> = rows.iter().map(|row| row.harness).collect();
         assert_eq!(kinds, vec![HarnessKind::ClaudeCode, HarnessKind::Opencode]);
         let claude = &rows[0];
@@ -844,7 +1062,7 @@ mod tests {
     async fn an_install_streams_and_ends_with_the_harness_as_it_now_is() {
         let (service, runner, mut events) = setup(false, 0, false);
         service
-            .start_install(HarnessKind::ClaudeCode)
+            .start_install(HarnessKind::ClaudeCode, &admin())
             .await
             .expect("started");
         let HarnessSetupEvent::Started { command, .. } = next(&mut events).await else {
@@ -871,14 +1089,17 @@ mod tests {
         assert_eq!(info.signed_in, Some(false));
         assert_eq!(info.running, None);
         assert_eq!(runner.commands.lock().expect("commands").len(), 1);
-        assert_eq!(service.info(HarnessKind::ClaudeCode).await.running, None);
+        assert_eq!(
+            service.info(HarnessKind::ClaudeCode, local()).await.running,
+            None
+        );
     }
 
     #[tokio::test]
     async fn a_failed_installer_says_its_exit_code() {
         let (service, _, mut events) = setup(false, 7, false);
         service
-            .start_install(HarnessKind::ClaudeCode)
+            .start_install(HarnessKind::ClaudeCode, &admin())
             .await
             .expect("started");
         let HarnessSetupEvent::Finished {
@@ -895,29 +1116,32 @@ mod tests {
     async fn an_installed_harness_is_not_installed_again() {
         let (service, runner, _) = setup(true, 0, false);
         let error = service
-            .start_install(HarnessKind::ClaudeCode)
+            .start_install(HarnessKind::ClaudeCode, &admin())
             .await
             .expect_err("refused");
         assert_eq!(error.code, ProtoErrorCode::Conflict);
         assert!(runner.commands.lock().expect("commands").is_empty());
         // The refused start left no step behind.
-        assert_eq!(service.info(HarnessKind::ClaudeCode).await.running, None);
+        assert_eq!(
+            service.info(HarnessKind::ClaudeCode, local()).await.running,
+            None
+        );
     }
 
     #[tokio::test]
     async fn one_step_per_harness_and_a_cancel_ends_it_once() {
         let (service, _, mut events) = setup(false, 0, true);
         service
-            .start_install(HarnessKind::ClaudeCode)
+            .start_install(HarnessKind::ClaudeCode, &admin())
             .await
             .expect("started");
         let busy = service
-            .start_install(HarnessKind::ClaudeCode)
+            .start_install(HarnessKind::ClaudeCode, &admin())
             .await
             .expect_err("one at a time");
         assert_eq!(busy.code, ProtoErrorCode::Conflict);
         assert_eq!(
-            service.info(HarnessKind::ClaudeCode).await.running,
+            service.info(HarnessKind::ClaudeCode, local()).await.running,
             Some(HarnessSetupStep::Install)
         );
         service.cancel(HarnessKind::ClaudeCode).expect("cancelled");
@@ -929,18 +1153,16 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(50)).await;
         assert!(events.try_recv().is_err());
         assert!(service.cancel(HarnessKind::ClaudeCode).is_err());
-        assert_eq!(service.info(HarnessKind::ClaudeCode).await.running, None);
+        assert_eq!(
+            service.info(HarnessKind::ClaudeCode, local()).await.running,
+            None
+        );
     }
 
     /// Starts `step` with Claude Code's detection held, cancels while it is
     /// held, then lets it finish.
     async fn cancel_during_detection(step: HarnessSetupStep) {
-        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
-        let (release_tx, release_rx) = std::sync::mpsc::channel();
-        let gate = Arc::new(Gate {
-            entered: StdMutex::new(Some(entered_tx)),
-            release: StdMutex::new(Some(release_rx)),
-        });
+        let (gate, entered_rx, release_tx) = Gate::new();
         // Installed for a sign-in, missing for an install.
         let installed = step == HarnessSetupStep::SignIn;
         let (service, runner, mut events) = setup_gated(installed, 0, false, Some(gate));
@@ -949,10 +1171,14 @@ mod tests {
             async move {
                 match step {
                     HarnessSetupStep::Install => {
-                        service.start_install(HarnessKind::ClaudeCode).await
+                        service
+                            .start_install(HarnessKind::ClaudeCode, &admin())
+                            .await
                     }
                     HarnessSetupStep::SignIn => {
-                        service.start_sign_in(HarnessKind::ClaudeCode, false).await
+                        service
+                            .start_sign_in(HarnessKind::ClaudeCode, false, &admin())
+                            .await
                     }
                 }
             }
@@ -981,7 +1207,10 @@ mod tests {
                 .is_err()
         );
         assert!(!runner.signed_in.load(Ordering::SeqCst));
-        assert_eq!(service.info(HarnessKind::ClaudeCode).await.running, None);
+        assert_eq!(
+            service.info(HarnessKind::ClaudeCode, local()).await.running,
+            None
+        );
     }
 
     #[tokio::test]
@@ -1004,7 +1233,7 @@ mod tests {
             "no sign-in is running"
         );
         service
-            .start_sign_in(HarnessKind::ClaudeCode, false)
+            .start_sign_in(HarnessKind::ClaudeCode, false, &admin())
             .await
             .expect("started");
         let prompt = loop {
@@ -1014,7 +1243,7 @@ mod tests {
         };
         assert!(prompt.accepts_code);
         // A page opened now still sees the prompt.
-        let info = service.info(HarnessKind::ClaudeCode).await;
+        let info = service.info(HarnessKind::ClaudeCode, local()).await;
         assert_eq!(info.running, Some(HarnessSetupStep::SignIn));
         assert_eq!(info.prompt, Some(prompt));
         service
@@ -1038,7 +1267,7 @@ mod tests {
     async fn a_terminal_only_harness_is_not_signed_in_from_the_app() {
         let (service, _, _) = setup(true, 0, false);
         let error = service
-            .start_sign_in(HarnessKind::Opencode, true)
+            .start_sign_in(HarnessKind::Opencode, true, &admin())
             .await
             .expect_err("terminal only");
         assert_eq!(error.code, ProtoErrorCode::Unsupported);
@@ -1050,10 +1279,222 @@ mod tests {
     async fn a_missing_harness_cannot_sign_in() {
         let (service, _, _) = setup(false, 0, false);
         let error = service
-            .start_sign_in(HarnessKind::ClaudeCode, true)
+            .start_sign_in(HarnessKind::ClaudeCode, true, &admin())
             .await
             .expect_err("not installed");
         assert_eq!(error.code, ProtoErrorCode::NotFound);
-        assert_eq!(service.info(HarnessKind::ClaudeCode).await.running, None);
+        assert_eq!(
+            service.info(HarnessKind::ClaudeCode, local()).await.running,
+            None
+        );
+    }
+
+    /// Holds the first `changed` call (made once the installer is done)
+    /// until the test lets it go.
+    struct GatedChanged(Arc<Gate>);
+
+    #[async_trait]
+    impl SetupChanged for GatedChanged {
+        async fn changed(&self, _kind: HarnessKind) {
+            let gate = Arc::clone(&self.0);
+            let _ = tokio::task::spawn_blocking(move || gate.pass()).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn a_cancel_after_the_installer_finished_reports_what_it_installed() {
+        let (gate, entered, release) = Gate::new();
+        let (service, _, mut events) =
+            setup_with(false, 0, false, None, Arc::new(GatedChanged(gate)));
+        service
+            .start_install(HarnessKind::ClaudeCode, &admin())
+            .await
+            .expect("started");
+        // The installer ran to the end; the step is re-reading the harness.
+        tokio::task::spawn_blocking(move || entered.recv())
+            .await
+            .expect("joined")
+            .expect("the installer finished");
+        service.cancel(HarnessKind::ClaudeCode).expect("cancelled");
+        release.send(()).expect("release");
+        let HarnessSetupEvent::Finished { outcome, info, .. } = finished(&mut events).await else {
+            unreachable!()
+        };
+        assert_eq!(outcome, HarnessSetupOutcome::Cancelled);
+        let info = info.expect("the cancel says what is there now");
+        assert!(info.installed, "the CLI the installer put down is reported");
+        assert_eq!(info.version.as_deref(), Some("1.0.0"));
+        assert_eq!(info.running, None);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(events.try_recv().is_err(), "exactly one finished");
+        assert_eq!(
+            service.info(HarnessKind::ClaudeCode, local()).await.running,
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn a_second_step_waits_until_a_cancel_has_reported() {
+        let (gate, entered, release) = Gate::new();
+        let (service, _, mut events) =
+            setup_with(true, 0, true, None, Arc::new(GatedChanged(gate)));
+        service
+            .start_sign_in(HarnessKind::ClaudeCode, false, &admin())
+            .await
+            .expect("started");
+        service.cancel(HarnessKind::ClaudeCode).expect("cancelled");
+        // A double click on Cancel is not an error, and sends nothing more.
+        service
+            .cancel(HarnessKind::ClaudeCode)
+            .expect("still stopping");
+        tokio::task::spawn_blocking(move || entered.recv())
+            .await
+            .expect("joined")
+            .expect("the cancel is re-reading the harness");
+        let busy = service
+            .start_sign_in(HarnessKind::ClaudeCode, false, &admin())
+            .await
+            .expect_err("the cancelled step still holds the slot");
+        assert_eq!(busy.code, ProtoErrorCode::Conflict);
+        release.send(()).expect("release");
+        let HarnessSetupEvent::Finished { outcome, .. } = finished(&mut events).await else {
+            unreachable!()
+        };
+        assert_eq!(outcome, HarnessSetupOutcome::Cancelled);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(events.try_recv().is_err(), "exactly one finished");
+    }
+
+    /// Every broadcast up to and including the first prompt.
+    async fn until_prompt(events: &mut broadcast::Receiver<SetupBroadcast>) -> Vec<SetupBroadcast> {
+        let mut seen = Vec::new();
+        loop {
+            let broadcast = tokio::time::timeout(Duration::from_secs(5), events.recv())
+                .await
+                .expect("an event in time")
+                .expect("an event");
+            let prompt = matches!(broadcast.event, HarnessSetupEvent::Prompt { .. });
+            seen.push(broadcast);
+            if prompt {
+                return seen;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_sign_in_prompt_reaches_only_its_starter_and_output_only_admins() {
+        let (service, _, mut events) = setup(true, 0, false);
+        let starter = admin();
+        let other_admin = admin();
+        let viewer = admin();
+        let as_starter = SetupViewer {
+            client: &starter,
+            admin: true,
+        };
+        let as_other_admin = SetupViewer {
+            client: &other_admin,
+            admin: true,
+        };
+        let as_viewer = SetupViewer {
+            client: &viewer,
+            admin: false,
+        };
+        service
+            .start_sign_in(HarnessKind::ClaudeCode, false, &starter)
+            .await
+            .expect("started");
+        let seen = until_prompt(&mut events).await;
+        let reaching = |who: SetupViewer<'_>| -> Vec<&'static str> {
+            seen.iter()
+                .filter(|broadcast| broadcast.audience.reaches(who))
+                .map(|broadcast| match broadcast.event {
+                    HarnessSetupEvent::Started { .. } => "started",
+                    HarnessSetupEvent::Output { .. } => "output",
+                    HarnessSetupEvent::Prompt { .. } => "prompt",
+                    HarnessSetupEvent::Finished { .. } => "finished",
+                })
+                .collect()
+        };
+        assert_eq!(reaching(as_starter), ["started", "output", "prompt"]);
+        assert_eq!(reaching(as_other_admin), ["started", "output"]);
+        assert_eq!(reaching(as_viewer), ["started"]);
+
+        // The setup list follows the same rule.
+        let prompt_for = |info: HarnessSetupInfo| info.prompt.is_some();
+        assert!(prompt_for(
+            service.info(HarnessKind::ClaudeCode, as_starter).await
+        ));
+        assert!(!prompt_for(
+            service.info(HarnessKind::ClaudeCode, as_other_admin).await
+        ));
+        assert!(!prompt_for(
+            service.info(HarnessKind::ClaudeCode, as_viewer).await
+        ));
+        // Even the starter loses it if its `admin` scope is taken away.
+        let starter_demoted = SetupViewer {
+            client: &starter,
+            admin: false,
+        };
+        assert!(!prompt_for(
+            service.info(HarnessKind::ClaudeCode, starter_demoted).await
+        ));
+
+        // The starter's page closes: another admin takes the prompt over, at
+        // once and in the list, and a view-only device still never sees it.
+        service.client_left(&starter);
+        drop(starter);
+        let handed = next_broadcast(&mut events).await;
+        assert!(matches!(handed.event, HarnessSetupEvent::Prompt { .. }));
+        assert!(handed.audience.reaches(as_other_admin));
+        assert!(!handed.audience.reaches(as_viewer));
+        assert!(prompt_for(
+            service.info(HarnessKind::ClaudeCode, as_other_admin).await
+        ));
+        assert!(!prompt_for(
+            service.info(HarnessKind::ClaudeCode, as_viewer).await
+        ));
+        // The earlier prompt, still queued for some connection, now goes to
+        // admins but never to the viewer.
+        let earlier = seen.last().expect("the prompt");
+        assert!(earlier.audience.reaches(as_other_admin));
+        assert!(!earlier.audience.reaches(as_viewer));
+    }
+
+    #[tokio::test]
+    async fn install_output_reaches_admins_only() {
+        let (service, _, mut events) = setup(false, 0, false);
+        service
+            .start_install(HarnessKind::ClaudeCode, &admin())
+            .await
+            .expect("started");
+        let viewer = admin();
+        let as_viewer = SetupViewer {
+            client: &viewer,
+            admin: false,
+        };
+        let mut kinds = Vec::new();
+        loop {
+            let broadcast = next_broadcast(&mut events).await;
+            let done = matches!(broadcast.event, HarnessSetupEvent::Finished { .. });
+            if let HarnessSetupEvent::Output { .. } = broadcast.event {
+                assert!(broadcast.audience.reaches(local()));
+                assert!(!broadcast.audience.reaches(as_viewer));
+                kinds.push("output");
+            } else {
+                assert!(broadcast.audience.reaches(as_viewer));
+                kinds.push("other");
+            }
+            if done {
+                break;
+            }
+        }
+        assert!(kinds.contains(&"output"));
+    }
+
+    async fn next_broadcast(events: &mut broadcast::Receiver<SetupBroadcast>) -> SetupBroadcast {
+        tokio::time::timeout(Duration::from_secs(5), events.recv())
+            .await
+            .expect("an event in time")
+            .expect("an event")
     }
 }
