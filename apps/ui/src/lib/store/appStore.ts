@@ -10,6 +10,7 @@ import type {
   Attachment,
   ClientRequest,
   DroppedSetting,
+  Event,
   HarnessKind,
   HostId,
   HostSummary,
@@ -2119,62 +2120,75 @@ export function applyEvent(state: AppState, envelope: EventEnvelope): AppState {
         ? { ...currentLog, heldOverflow: true }
         : { ...currentLog, held: [...held, { seq: envelope.seq, event }] };
   } else if (currentLog.loaded && !currentLog.cached) {
-    folded = {
-      ...foldEvent(currentLog, event),
-      nextSeq: Math.max(currentLog.nextSeq, envelope.seq),
-    };
+    folded = foldEvent(currentLog, event);
+    if (envelope.seq > folded.nextSeq) folded = { ...folded, nextSeq: envelope.seq };
   }
 
   const summary = state.threads[threadId];
-  let nextSummary = summary;
+  const nextSummary = summary ? summaryAfter(summary, event) : summary;
+  const threadsChanged = nextSummary !== summary && nextSummary !== undefined;
+  const logChanged = folded !== null && folded !== currentLog;
+  if (!threadsChanged && !logChanged) return state;
 
-  if (summary) {
-    nextSummary = { ...summary };
-    if (event.type === "agent_state_changed") {
-      nextSummary.agent_state = event.state;
-      if (event.state === "awaiting_approval") nextSummary.needs_attention = true;
-    }
-    if (event.type === "turn_started") {
-      // An ADR-056 daemon sorts by `working`, not the legacy `tab`, so set
-      // both and the row moves to Working now rather than when the next
-      // summary lands. Turn end is left to the daemon: it holds the row in
-      // Working for a 2-second grace that clearing `working` here would skip.
-      nextSummary.tab = "working";
-      if (!isLegacySummary(summary)) nextSummary.working = true;
-      nextSummary.unread = false;
-      nextSummary.last_activity = event.started_at;
-    }
-    if (event.type === "approval_requested") {
-      nextSummary.agent_state = "awaiting_approval";
-      nextSummary.needs_attention = true;
-    }
-    if (event.type === "usage_limit_hit") {
-      nextSummary.agent_state = "rate_limited";
-      nextSummary.needs_attention = !event.auto_resume;
-    }
-    if (event.type === "error") {
-      nextSummary.needs_attention = true;
-    }
-    if (event.type === "turn_completed") {
-      nextSummary.last_activity = new Date().toISOString();
-    }
-    if (event.type === "guest_requested") {
-      nextSummary.pending_guest_requests = (nextSummary.pending_guest_requests ?? 0) + 1;
-      nextSummary.needs_attention = true;
-    }
-    if (event.type === "guest_request_resolved") {
-      nextSummary.pending_guest_requests = Math.max(
-        0,
-        (nextSummary.pending_guest_requests ?? 0) - 1,
-      );
-    }
-  }
-
+  // Most events (every streamed token) change only the log. The thread map
+  // keeps its identity then, so the list, the sidebar and everything else
+  // that reads `threads` is not drawn again for them (ADR-114).
   return {
     ...state,
-    threads: nextSummary ? { ...state.threads, [threadId]: nextSummary } : state.threads,
-    logs: folded ? { ...state.logs, [threadId]: folded } : state.logs,
+    threads: threadsChanged ? { ...state.threads, [threadId]: nextSummary } : state.threads,
+    logs: logChanged && folded ? { ...state.logs, [threadId]: folded } : state.logs,
   };
+}
+
+/**
+ * The summary as an event leaves it until the daemon's next upsert says
+ * otherwise; the same object when the event changes nothing it shows.
+ */
+function summaryAfter(summary: ThreadSummary, event: Event): ThreadSummary {
+  const patch: Partial<ThreadSummary> = {};
+  if (event.type === "agent_state_changed") {
+    patch.agent_state = event.state;
+    if (event.state === "awaiting_approval") patch.needs_attention = true;
+  }
+  if (event.type === "turn_started") {
+    // An ADR-056 daemon sorts by `working`, not the legacy `tab`, so set
+    // both and the row moves to Working now rather than when the next
+    // summary lands. Turn end is left to the daemon: it holds the row in
+    // Working for a 2-second grace that clearing `working` here would skip.
+    patch.tab = "working";
+    if (!isLegacySummary(summary)) patch.working = true;
+    patch.unread = false;
+    patch.last_activity = event.started_at;
+  }
+  if (event.type === "approval_requested") {
+    patch.agent_state = "awaiting_approval";
+    patch.needs_attention = true;
+  }
+  if (event.type === "usage_limit_hit") {
+    patch.agent_state = "rate_limited";
+    patch.needs_attention = !event.auto_resume;
+  }
+  if (event.type === "error") {
+    patch.needs_attention = true;
+  }
+  if (event.type === "turn_completed") {
+    patch.last_activity = new Date().toISOString();
+  }
+  if (event.type === "guest_requested") {
+    patch.pending_guest_requests = (summary.pending_guest_requests ?? 0) + 1;
+    patch.needs_attention = true;
+  }
+  if (event.type === "guest_request_resolved") {
+    patch.pending_guest_requests = Math.max(0, (summary.pending_guest_requests ?? 0) - 1);
+  }
+  let changed = false;
+  for (const key of Object.keys(patch) as Array<keyof ThreadSummary>) {
+    if (summary[key] !== patch[key]) {
+      changed = true;
+      break;
+    }
+  }
+  return changed ? { ...summary, ...patch } : summary;
 }
 
 // ---------------------------------------------------------------------------

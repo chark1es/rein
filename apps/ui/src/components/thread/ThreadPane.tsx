@@ -1,5 +1,5 @@
 import { CircleAlertIcon, CopyIcon, InboxIcon, RefreshCwIcon, ServerIcon } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { AgentGlyph } from "@/components/agent/AgentGlyph";
 import { PhonePanelSheet } from "@/components/panel/PhonePanelSheet";
@@ -114,6 +114,11 @@ export function ThreadPane({ threadId }: { threadId: string }) {
   const [phonePanel, setPhonePanel] = useState<"changes" | "subagents" | "preview" | null>(null);
   const [approvalSheetOpen, setApprovalSheetOpen] = useState(false);
   const [rewindTarget, setRewindTarget] = useState<{ itemId: string } | null>(null);
+  // Stable, so a memoised turn row is not drawn again for a new callback.
+  const editFromHere = useCallback(
+    (item: MessageItem) => setRewindTarget({ itemId: item.itemId }),
+    [],
+  );
   // The shortcut and the palette open the terminal through the store, not
   // the header button, so mount on any open.
   useEffect(() => {
@@ -426,7 +431,7 @@ export function ThreadPane({ threadId }: { threadId: string }) {
           // queued follow-up would be sent twice. Put the cursor back in the
           // composer instead.
           onReply={requestComposerFocus}
-          onEditFromHere={(item: MessageItem) => setRewindTarget({ itemId: item.itemId })}
+          onEditFromHere={editFromHere}
           editDisabledReason={rewindBlocked}
           staleAt={offline ? lastSyncAt : null}
         />
