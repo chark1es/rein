@@ -6880,14 +6880,20 @@ virtualizer draws no rows at all while its scroller measures 0 tall.
 - Online, opening a thread with a saved copy starts the live read and the saved-copy lookup
   together. The saved copy is drawn if it lands first, marked not caught up, while the read keeps
   holding live events for its own merge; the live read replaces it whole. Offline is unchanged.
-- A press, keyboard focus, or a mouse resting 120 ms on a thread row starts the same read before
-  the open lands. Loaded logs already stay in memory and follow live events, so a thread opened
+- A touch or pen press held 50 ms, keyboard focus, or a mouse resting 120 ms on a thread row
+  starts the same read before the open lands. A mouse press (where a sidebar drag starts) and any
+  button but the primary one do not, and a scroll that cancels the touch reads nothing. At most 6
+  threads read ahead but never opened stay in memory (the oldest are dropped and read again if
+  opened), and none of them is written to the device's saved copy, so read-ahead never evicts a
+  thread the person opened. Loaded logs stay in memory and follow live events, so a thread opened
   before is drawn at once.
 - One `visit_thread` per thread is in flight at a time.
 - The thread screen sits in an error boundary that draws its header, what failed and Retry instead
-  of unmounting the app. It returns one root shape in every state, so its `<main>` is not remounted
-  between loading and loaded. A scroller that measures 0 tall is laid out for the viewport's height,
-  so a thread with turns never draws an empty stream.
+  of unmounting the app; the raw error is behind Details and Copy diagnostics, as for a thread
+  that failed to load. A scroller that measures 0 tall is laid out for the viewport's height, so a
+  thread with turns never draws an empty stream. Separately, and not a blank-screen cause (the
+  remount still drew the header and a skeleton), the screen returns one root shape in every state,
+  so its `<main>` is not rebuilt between loading and loaded and does not flash.
 
 Rejected: tail-first loading (the newest turns first, older pages on scroll). A rewind cuts earlier
 turns, and a late event from a cut turn can land after the cut; folding from the middle needs the

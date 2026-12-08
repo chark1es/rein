@@ -875,6 +875,74 @@ async fn creates_streams_and_moves_between_active_pinned_and_settled() {
 }
 
 #[tokio::test]
+async fn a_local_replay_can_leave_summaries_out_and_ends_on_the_same_cursor() {
+    // The loopback socket has no frame limit, so `GetThread` answers in one
+    // piece through the manager's unpaged read (ADR-101).
+    let daemon = boot().await;
+    let host = host_id_for(&daemon).await;
+    let mut client = Client::connect(&daemon).await;
+    client.hello().await;
+    let summary = create_with_host(&mut client, host, "lean replay", HarnessKind::ClaudeCode).await;
+    loop {
+        let (_, event) = client.next_event().await;
+        if matches!(event, Event::TurnCompleted { .. }) {
+            break;
+        }
+    }
+
+    let (full, full_next, full_more) = replay_once(&mut client, &summary.thread_id, false).await;
+    let (lean, lean_next, lean_more) = replay_once(&mut client, &summary.thread_id, true).await;
+    assert!(!full_more && !lean_more, "a local replay is one answer");
+    assert!(
+        full.iter()
+            .any(|entry| matches!(entry.event, Event::ThreadUpserted(_))),
+        "the ordinary replay carries summaries"
+    );
+    assert!(
+        !lean
+            .iter()
+            .any(|entry| matches!(entry.event, Event::ThreadUpserted(_))),
+        "the lean replay carries none"
+    );
+    let transcript: Vec<_> = full
+        .into_iter()
+        .filter(|entry| !matches!(entry.event, Event::ThreadUpserted(_)))
+        .collect();
+    assert_eq!(lean, transcript, "the same transcript, in order");
+    assert_eq!(
+        lean_next, full_next,
+        "the cursor moves past the summaries left out"
+    );
+
+    daemon.stop().await;
+}
+
+/// One whole `GetThread` from the start: its events, cursor and `more`.
+async fn replay_once(
+    client: &mut Client,
+    thread_id: &rein_protocol::ThreadId,
+    skip_summaries: bool,
+) -> (Vec<rein_protocol::SeqEvent>, u64, bool) {
+    match client
+        .request(ClientRequest::GetThread {
+            thread_id: thread_id.clone(),
+            since_seq: 0,
+            skip_summaries,
+        })
+        .await
+        .expect("get thread")
+    {
+        ResponseBody::Thread {
+            events,
+            next_seq,
+            more,
+            ..
+        } => (events, next_seq, more),
+        other => panic!("unexpected get response: {other:?}"),
+    }
+}
+
+#[tokio::test]
 async fn reconnecting_with_since_seq_replays_without_gaps() {
     let daemon = boot().await;
     let host = host_id_for(&daemon).await;
