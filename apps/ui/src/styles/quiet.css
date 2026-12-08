@@ -9929,6 +9929,9 @@ button.q-upd-notes:hover {
   line-height: 16px;
   font-weight: 500;
 }
+.q-nav-status .q-home-status-head {
+  color: var(--fg-2);
+}
 .q-nav-status .q-home-status-head,
 .q-nav-status .q-home-status-sub {
   max-width: 100%;
