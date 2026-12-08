@@ -553,10 +553,7 @@ pub(crate) async fn probe_claude_commands(
     with_deadline(harness, PROBE_TIMEOUT, async {
         let mut args: Vec<&str> = CLAUDE_PROBE_ARGS.to_vec();
         args.push(CLAUDE_SAFE_MODE);
-        let parse = |value: &Value| {
-            let reply = parse_claude_initialize_with(value, CLAUDE_REQUEST_ID, None)?;
-            Some(reply.map(|_| crate::commands::parse_claude_commands(value)))
-        };
+        let parse = |value: &Value| parse_claude_initialize_commands(value, CLAUDE_REQUEST_ID);
         loop {
             match claude_initialize(program, scrubbed, &args, parse).await {
                 Err(ProbeFailure::ExitedEarly { stderr }) => {
@@ -650,6 +647,41 @@ pub fn parse_claude_initialize(
     parse_claude_initialize_with(value, request_id, None)
 }
 
+/// The answer to our `initialize` request, from one line of Claude Code's
+/// output: `None` for any other line, the CLI's error when it refused, else
+/// the `response` object. The model list and the command list each read their
+/// own part of it, so a reply missing one still yields the other.
+fn claude_initialize_reply<'a>(
+    value: &'a Value,
+    request_id: &str,
+) -> Option<Result<&'a Value, String>> {
+    if value.get("type").and_then(Value::as_str) != Some("control_response") {
+        return None;
+    }
+    let response = value.get("response")?;
+    if response.get("request_id").and_then(Value::as_str) != Some(request_id) {
+        return None;
+    }
+    if response.get("subtype").and_then(Value::as_str) == Some("error") {
+        let message = response
+            .get("error")
+            .and_then(Value::as_str)
+            .unwrap_or("the initialize request failed");
+        return Some(Err(message.to_owned()));
+    }
+    Some(Ok(response))
+}
+
+/// Claude Code's built-in commands from one line of its output, read apart
+/// from the model list: a reply that names no models still lists them.
+fn parse_claude_initialize_commands(
+    value: &Value,
+    request_id: &str,
+) -> Option<Result<Vec<rein_protocol::HarnessCommand>, String>> {
+    let reply = claude_initialize_reply(value, request_id)?;
+    Some(reply.map(|_| crate::commands::parse_claude_commands(value)))
+}
+
 /// Reads the model list from Claude Code's `initialize` control response.
 ///
 /// Returns `None` for any other line. Claude Code's `default` entry is an
@@ -666,20 +698,10 @@ pub fn parse_claude_initialize_with(
     request_id: &str,
     configured: Option<&str>,
 ) -> Option<Result<Vec<HarnessModel>, String>> {
-    if value.get("type").and_then(Value::as_str) != Some("control_response") {
-        return None;
-    }
-    let response = value.get("response")?;
-    if response.get("request_id").and_then(Value::as_str) != Some(request_id) {
-        return None;
-    }
-    if response.get("subtype").and_then(Value::as_str) == Some("error") {
-        let message = response
-            .get("error")
-            .and_then(Value::as_str)
-            .unwrap_or("the initialize request failed");
-        return Some(Err(message.to_owned()));
-    }
+    let response = match claude_initialize_reply(value, request_id)? {
+        Ok(response) => response,
+        Err(message) => return Some(Err(message)),
+    };
     let Some(models) = response
         .get("response")
         .and_then(|inner| inner.get("models"))
@@ -1300,6 +1322,44 @@ mod tests {
                 "response": {"models": models}
             }
         })
+    }
+
+    #[test]
+    fn claude_commands_are_read_from_a_reply_without_models() {
+        let reply = json!({
+            "type": "control_response",
+            "response": {
+                "subtype": "success",
+                "request_id": "r1",
+                "response": {"commands": [
+                    {"name": "compact", "description": "Clear history but keep a summary"}
+                ]}
+            }
+        });
+        // The model list is missing, which the model probe reports as such...
+        assert!(matches!(
+            parse_claude_initialize(&reply, "r1"),
+            Some(Err(_))
+        ));
+        // ...but the command list is still read.
+        let commands = parse_claude_initialize_commands(&reply, "r1")
+            .expect("our reply")
+            .expect("commands");
+        let names: Vec<&str> = commands
+            .iter()
+            .map(|command| command.name.as_str())
+            .collect();
+        assert_eq!(names, ["compact"]);
+        // Other lines and a refusal keep their meaning.
+        assert!(parse_claude_initialize_commands(&reply, "other").is_none());
+        let refused = json!({
+            "type": "control_response",
+            "response": {"subtype": "error", "request_id": "r1", "error": "nope"}
+        });
+        assert_eq!(
+            parse_claude_initialize_commands(&refused, "r1"),
+            Some(Err("nope".to_owned()))
+        );
     }
 
     fn defaults(models: &[HarnessModel]) -> Vec<&str> {
