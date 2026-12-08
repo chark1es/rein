@@ -17,16 +17,12 @@ import { loadProjects, useProjects } from "@/features/projects/store";
 import { closeSideChatAsk, showSideChat, useSideChatAsk } from "@/features/sideChats/sideChatStore";
 import { latestFinishedTurn } from "@/features/sideChats/sideChats";
 import type { ThreadSummary } from "@/gen";
+import { sameFolder } from "@/lib/paths";
 import { useApp } from "@/lib/store/appStore";
 import type { StreamTurn } from "@/lib/store/projection";
 import { closeMoveThread, moveThreadToProject, startSideChat, useMovingThread } from "./extras";
 
 const NO_TURNS: StreamTurn[] = [];
-
-function sameFolder(left: string, right: string): boolean {
-  const trim = (path: string) => path.replace(/[\\/]+$/, "");
-  return trim(left) === trim(right);
-}
 
 /** Mounted once by the shell: Move to project and Ask a side question (ADR-112). */
 export function ThreadExtrasDialogs() {

@@ -9,7 +9,7 @@ use serde_json::json;
 use tokio::task::JoinHandle;
 
 use crate::server::{AppState, Connection, SessionOrigin};
-use crate::threads::ManagerError;
+use crate::threads::{ManagerError, same_folder};
 
 /// Requests owned by this service.
 pub(super) fn matches(request: &ClientRequest) -> bool {
@@ -152,9 +152,4 @@ pub(crate) async fn regenerate_off_loop(
 /// Thread rows arrive as normal upserts; no stream of its own.
 pub(super) fn spawn(_conn: &Connection) -> JoinHandle<()> {
     tokio::spawn(async {})
-}
-
-fn same_folder(left: &str, right: &str) -> bool {
-    let trim = |path: &str| path.trim_end_matches(['/', '\\']).to_owned();
-    trim(left) == trim(right)
 }

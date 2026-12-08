@@ -443,9 +443,29 @@ impl Inner {
 
 /// Whether two folder strings name the same folder, ignoring a trailing
 /// separator.
-fn same_folder(left: &str, right: &str) -> bool {
-    let trim = |path: &str| path.trim_end_matches(['/', '\\']).to_owned();
-    trim(left) == trim(right)
+///
+/// A Windows path (a drive letter or a `\\server` share) is compared like
+/// Windows does, without case and with either slash, so `C:\Work\App` and
+/// `c:/work/app/` are one folder. Every other path is compared exactly. The
+/// shape decides, not the platform this daemon runs on, so a check reads the
+/// same everywhere; the UI's `sameFolder` follows the same rule.
+pub(crate) fn same_folder(left: &str, right: &str) -> bool {
+    folder_key(left) == folder_key(right)
+}
+
+fn folder_key(path: &str) -> String {
+    let trimmed = path.trim_end_matches(['/', '\\']);
+    if is_windows_path(trimmed) {
+        crate::terminal::shells::windows_path_key(trimmed)
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+fn is_windows_path(path: &str) -> bool {
+    let bytes = path.as_bytes();
+    let drive = bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':';
+    drive || path.starts_with("\\\\")
 }
 
 #[cfg(test)]
@@ -491,5 +511,14 @@ mod tests {
     fn folders_compare_without_a_trailing_separator() {
         assert!(same_folder("/work/app/", "/work/app"));
         assert!(!same_folder("/work/app", "/work/api"));
+    }
+
+    #[test]
+    fn windows_folders_compare_without_case() {
+        assert!(same_folder("C:\\Work\\App", "c:/work/app/"));
+        assert!(same_folder("\\\\server\\Share\\App\\", "\\\\SERVER\\share\\app"));
+        assert!(!same_folder("C:\\Work\\App", "C:\\Work\\Api"));
+        // A Unix path keeps its case: two folders can differ only by it.
+        assert!(!same_folder("/work/App", "/work/app"));
     }
 }
