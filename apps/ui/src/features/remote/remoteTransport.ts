@@ -3,7 +3,7 @@ import type { TransportFactory } from "@/lib/client/types";
 
 import { onActiveRemoteChange, pathsFor, readActiveRemote } from "./active";
 import { mintRelayUrlFor } from "./session";
-import { machineAdmitted, noteMachineRefused } from "./switchGate";
+import { machineAdmitted, machineAdmittedNow, noteMachineRefused } from "./switchGate";
 
 /**
  * Builds the secure transport for the machine selected in Settings → Hosts.
@@ -12,7 +12,10 @@ import { machineAdmitted, noteMachineRefused } from "./switchGate";
  * every re-dial (`latestPaths`), so a refresh that learns a new address is
  * used without a reconnect. The relay URL is minted fresh for every attempt
  * because its access token and DPoP proof are short-lived; a mint that fails
- * says why (`RelayMintError`) instead of looking like "no route".
+ * says why (`RelayMintError`) instead of looking like "no route". Nothing
+ * here waits on Connect before the first dial: the switch check uses this
+ * device's last answer, and the relay URL is minted while the direct paths
+ * are already dialing.
  */
 export function createRemoteTransportFactory(): TransportFactory {
   return (context) => {
@@ -37,8 +40,19 @@ export function createRemoteTransportFactory(): TransportFactory {
           }
         : null,
       // A machine switched off for the account is never dialed, not even on
-      // a direct path, and a cold start waits for Connect's answer first.
+      // a direct path. One this device last saw on is dialed at once, and
+      // Connect's own answer is heard beside the dial (ADR-113): switched
+      // off elsewhere meanwhile, it is left as soon as the first machine read
+      // says so. One last seen off waits for that read, as it may be back on.
       admit: active
+        ? async () => {
+            const admitted =
+              machineAdmittedNow(active.machineId) || (await machineAdmitted(active.machineId));
+            if (!admitted) noteMachineRefused(active.machineId);
+            return admitted;
+          }
+        : null,
+      confirmAdmission: active
         ? async () => {
             const admitted = await machineAdmitted(active.machineId);
             if (!admitted) noteMachineRefused(active.machineId);
