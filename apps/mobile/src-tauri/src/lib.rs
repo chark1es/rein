@@ -21,6 +21,7 @@ use tauri::Manager;
 #[cfg(any(target_os = "android", target_os = "ios"))]
 use tauri::plugin::PluginHandle;
 
+mod device_info;
 mod preview;
 
 #[cfg(target_os = "ios")]
@@ -202,6 +203,13 @@ fn secret_delete(app: tauri::AppHandle, key: String) -> Result<(), String> {
         let _ = app;
         Err("secret storage is only implemented on the mobile shells".into())
     }
+}
+
+/// This phone's model and platform, which the app registers its rein-connect
+/// device with (ADR-100) instead of its WebView's engine.
+#[tauri::command]
+fn device_info() -> device_info::DeviceInfo {
+    device_info::current()
 }
 
 /// Reports whether this build can push, the OS permission, and a cached token.
@@ -478,6 +486,7 @@ pub fn run() {
             secret_get,
             secret_set,
             secret_delete,
+            device_info,
             push_status,
             push_request_permission,
             push_token,

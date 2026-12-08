@@ -12,6 +12,7 @@ import app.tauri.plugin.Invoke
 import app.tauri.plugin.JSObject
 import app.tauri.plugin.Plugin
 import java.security.KeyStore
+import javax.crypto.AEADBadTagException
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
@@ -46,6 +47,14 @@ internal class SecretDeleteArgs {
  * This is deliberately not a general purpose credential vault: there is no
  * biometric gate yet (Android Keystore-backed is the Phase 3 requirement) and
  * values are capped by the caller in Rust.
+ *
+ * Durability (ADR-100): the app's device key and rein-connect session live
+ * here, and losing either signs the phone out, or makes it a new device. So
+ * a write is committed to disk before it resolves (`commit`, not `apply`,
+ * which a killed process can lose), and a read deletes an entry only when it
+ * can never be decrypted (another master key's ciphertext, or a damaged
+ * record). A Keystore that fails for any other reason (busy, not ready yet)
+ * rejects the read and keeps the entry for the next one.
  */
 @TauriPlugin
 class SecretStorePlugin(private val activity: Activity) : Plugin(activity) {
@@ -66,8 +75,16 @@ class SecretStorePlugin(private val activity: Activity) : Plugin(activity) {
     KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
   }
 
+  /** The master key, or null when none was ever made on this install. */
+  private fun existingKey(): SecretKey? = keyStore.getKey(KEY_ALIAS, null) as? SecretKey
+
+  /**
+   * The master key, made on first use. Synchronized so two first writes
+   * cannot each make one, leaving the first value under a key that is gone.
+   */
+  @Synchronized
   private fun masterKey(): SecretKey {
-    val existing = keyStore.getKey(KEY_ALIAS, null) as? SecretKey
+    val existing = existingKey()
     if (existing != null) return existing
 
     val generator = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, ANDROID_KEYSTORE)
@@ -96,28 +113,48 @@ class SecretStorePlugin(private val activity: Activity) : Plugin(activity) {
       return
     }
 
+    val parts = stored.split(":", limit = 2)
+    val (iv, ciphertext) =
+      try {
+        require(parts.size == 2) { "stored secret is malformed" }
+        Pair(Base64.decode(parts[0], Base64.NO_WRAP), Base64.decode(parts[1], Base64.NO_WRAP))
+      } catch (error: IllegalArgumentException) {
+        // A damaged record can never be read: drop it so the app starts over.
+        dropUnreadable(args.key)
+        invoke.reject("could not read the stored secret: ${error.message}")
+        return
+      }
+
     try {
-      val parts = stored.split(":", limit = 2)
-      require(parts.size == 2) { "stored secret is malformed" }
-      val iv = Base64.decode(parts[0], Base64.NO_WRAP)
-      val ciphertext = Base64.decode(parts[1], Base64.NO_WRAP)
+      // No master key while a record exists means the key is gone for good
+      // (the Keystore was reset); making a new one would not read it either.
+      val key = existingKey()
+      if (key == null) {
+        dropUnreadable(args.key)
+        invoke.reject("could not read the stored secret: its key is gone")
+        return
+      }
       val cipher = Cipher.getInstance(TRANSFORMATION)
-      cipher.init(
-        Cipher.DECRYPT_MODE,
-        masterKey(),
-        GCMParameterSpec(GCM_TAG_BITS, iv),
-      )
+      cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(GCM_TAG_BITS, iv))
       cipher.updateAAD(args.key.toByteArray(Charsets.UTF_8))
       val clear = cipher.doFinal(ciphertext).toString(Charsets.UTF_8)
       val result = JSObject()
       result.put("value", clear)
       invoke.resolve(result)
-    } catch (error: Exception) {
-      // A key invalidated by a lock-screen change cannot be recovered. Drop the
-      // unreadable entry so the UI can pair again instead of failing forever.
-      preferences.edit().remove(args.key).apply()
+    } catch (error: AEADBadTagException) {
+      // Sealed under another master key: it can never be decrypted.
+      dropUnreadable(args.key)
       invoke.reject("could not read the stored secret: ${error.message}")
+    } catch (error: Exception) {
+      // Anything else (a busy or not-yet-ready Keystore) may pass: keep the
+      // entry, or a hiccup at start would cost the phone its device key and
+      // its session.
+      invoke.reject("could not read the stored secret right now: ${error.message}")
     }
+  }
+
+  private fun dropUnreadable(key: String) {
+    preferences.edit().remove(key).commit()
   }
 
   @Command
@@ -132,7 +169,12 @@ class SecretStorePlugin(private val activity: Activity) : Plugin(activity) {
         Base64.encodeToString(cipher.iv, Base64.NO_WRAP) +
           ":" +
           Base64.encodeToString(ciphertext, Base64.NO_WRAP)
-      preferences.edit().putString(args.key, encoded).apply()
+      // Committed before the caller hears it is stored: `apply` writes later,
+      // and a process killed before then loses the write.
+      if (!preferences.edit().putString(args.key, encoded).commit()) {
+        invoke.reject("could not store the secret: the write did not reach the disk")
+        return
+      }
       invoke.resolve()
     } catch (error: Exception) {
       invoke.reject("could not store the secret: ${error.message}")
@@ -142,7 +184,10 @@ class SecretStorePlugin(private val activity: Activity) : Plugin(activity) {
   @Command
   fun secretDelete(invoke: Invoke) {
     val args = invoke.parseArgs(SecretDeleteArgs::class.java)
-    preferences.edit().remove(args.key).apply()
+    if (!preferences.edit().remove(args.key).commit()) {
+      invoke.reject("could not delete the secret: the write did not reach the disk")
+      return
+    }
     invoke.resolve()
   }
 }
