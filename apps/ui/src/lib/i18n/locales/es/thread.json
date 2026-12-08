@@ -208,7 +208,11 @@
     "loadFailed": "No se pudo cargar el archivo.",
     "cancelled": "Se canceló la descarga.",
     "stalled": "El daemon dejó de enviar el archivo.",
-    "notSavedOffline": "No se guardó sin conexión"
+    "notSavedOffline": "No se guardó sin conexión",
+    "viewerHint": "Pellizca o toca dos veces para ampliar. Desliza a los lados para ver las otras imágenes, o hacia abajo para cerrar.",
+    "position": "{{index}} de {{count}}",
+    "previous": "Imagen anterior",
+    "next": "Imagen siguiente"
   },
   "fork": {
     "open": "Abrir {{title}}",

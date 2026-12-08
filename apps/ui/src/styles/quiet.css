@@ -2063,6 +2063,144 @@ button.q-att-edit:focus-visible .q-att-edit-badge {
   outline: 2px solid var(--ring);
   outline-offset: 1px;
 }
+/* On touch it sits under the selection, clear of the system's own menu above
+   it, and is big enough for a thumb (ADR-118). */
+.q-cite[data-touch] {
+  height: 40px;
+  padding: 0 14px;
+  border-radius: 10px;
+  font-size: 14px;
+}
+.q-cite:active {
+  background: var(--hover);
+}
+/* Message actions take a thumb on touch: the icon stays small, the target grows. */
+@media (pointer: coarse) {
+  .q-msg-foot {
+    height: 36px;
+    gap: 4px;
+    margin: -4px 0 4px -10px;
+  }
+  .q-msg-foot .q-msg-act {
+    width: 36px;
+    height: 36px;
+    border-radius: 8px;
+  }
+}
+
+/* The image viewer (ADR-118): the photo on a dark ground in either theme, as
+   a phone's own viewer shows it. */
+.q-viewer {
+  --viewer-ground: oklch(0.13 0.005 260);
+  --viewer-fg: oklch(0.96 0 0);
+  --viewer-fg-2: oklch(0.78 0.005 260);
+  --viewer-hover: oklch(1 0 0 / 0.1);
+  position: fixed;
+  inset: 0;
+  width: 100%;
+  max-width: none;
+  height: 100%;
+  max-height: none;
+  margin: 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
+  color: var(--viewer-fg);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+.q-viewer-ground {
+  position: absolute;
+  inset: 0;
+  background: var(--viewer-ground);
+  opacity: var(--viewer-fade, 1);
+  pointer-events: none;
+}
+.q-viewer-bar,
+.q-viewer-pager {
+  position: relative;
+  z-index: 1;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 0 max(8px, env(safe-area-inset-right, 0px)) 0 max(8px, env(safe-area-inset-left, 0px));
+  opacity: var(--viewer-fade, 1);
+}
+.q-viewer-bar {
+  min-height: 56px;
+  padding-top: env(safe-area-inset-top, 0px);
+}
+.q-viewer-pager {
+  justify-content: center;
+  gap: 16px;
+  min-height: 56px;
+  padding-bottom: env(safe-area-inset-bottom, 0px);
+  color: var(--viewer-fg-2);
+  font-size: 13px;
+}
+.q-viewer-btn {
+  display: inline-grid;
+  place-items: center;
+  width: 44px;
+  height: 44px;
+  flex-shrink: 0;
+  border-radius: 10px;
+  color: var(--viewer-fg);
+  transition: background-color var(--duration-micro) var(--ease-enter);
+}
+.q-viewer-btn:disabled {
+  opacity: 0.35;
+}
+.q-viewer-btn:focus-visible {
+  outline: 2px solid var(--viewer-fg);
+  outline-offset: -2px;
+}
+@media (hover: hover) {
+  .q-viewer-btn:not(:disabled):hover {
+    background: var(--viewer-hover);
+  }
+}
+.q-viewer-btn:not(:disabled):active {
+  background: var(--viewer-hover);
+}
+.q-viewer-stage {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  overflow: hidden;
+  touch-action: none;
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-touch-callout: none;
+}
+.q-viewer-slide {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+.q-viewer-img {
+  max-width: 100%;
+  max-height: 100%;
+  object-fit: contain;
+  transform-origin: center;
+  will-change: transform;
+}
+.q-viewer-stage[data-animate],
+.q-viewer-slide[data-animate],
+.q-viewer-img[data-animate] {
+  transition: transform var(--duration-popup) var(--ease-enter);
+}
+@media (prefers-reduced-motion: reduce) {
+  .q-viewer-stage[data-animate],
+  .q-viewer-slide[data-animate],
+  .q-viewer-img[data-animate] {
+    transition: none;
+  }
+}
 .q-ag-head b {
   color: var(--fg-2);
   font-weight: 500;
