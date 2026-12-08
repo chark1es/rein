@@ -24,7 +24,7 @@ import { Trans, useTranslation } from "react-i18next";
 import { CompactPicker } from "@/components/thread/CompactPicker";
 import { composerMessage } from "@/components/thread/composerMessage";
 import { PermissionPicker } from "@/components/thread/PermissionPicker";
-import { useComposerEditor } from "@/components/thread/useComposerEditor";
+import { useComposerBox, useComposerEditor } from "@/components/thread/useComposerEditor";
 import { FileDropOverlay, useFileDrop } from "@/components/thread/useFileDrop";
 import { Button } from "@/components/ui/button";
 import { ENTER, Kbd, MOD, ShortcutCaps } from "@/components/ui/kbd";
@@ -299,7 +299,11 @@ export function NewThreadView() {
   const [fromOrigin, setFromOrigin] = useState(readStartFromOrigin);
   /** A start-from-origin the daemon could not do, offered again from local. */
   const [originError, setOriginError] = useState<ProtoError | null>(null);
-  const [prompt, setPrompt] = useState("");
+  // The box's text and its recall live together: anything that puts text in
+  // the box goes through `box.show`, which closes an open recall (ADR-119).
+  const box = useComposerBox("");
+  const prompt = box.text;
+  const showText = box.show;
   /**
    * The start this draft is waiting on, by start id; `null` when Start is
    * free. It is restored from the slot's saved start on every open, so a
@@ -333,12 +337,15 @@ export function NewThreadView() {
     return sessionRef.current;
   }, [presetWorkspace]);
 
-  const showDraft = useCallback((draft: NewThreadDraftSnapshot) => {
-    setHost(draft.host);
-    setBoundHost(draft.host);
-    setWorkspace(draft.workspace);
-    setPrompt(draft.text);
-  }, []);
+  const showDraft = useCallback(
+    (draft: NewThreadDraftSnapshot) => {
+      setHost(draft.host);
+      setBoundHost(draft.host);
+      setWorkspace(draft.workspace);
+      showText(draft.text);
+    },
+    [showText],
+  );
 
   /** A host is usable only while it is online and this daemon allows it. */
   const hostEligible = useCallback(
@@ -360,7 +367,7 @@ export function NewThreadView() {
       setHost("");
       setBoundHost("");
       setWorkspace(DEFAULT_NEW_THREAD_WORKSPACE);
-      setPrompt("");
+      showText("");
       setEnvMode("local");
       setWorktreeBranch("");
       setOriginError(null);
@@ -411,6 +418,7 @@ export function NewThreadView() {
     draftSession,
     showDraft,
     hostEligible,
+    showText,
   ]);
 
   // A project's own "New thread" (or the chooser) names the host and folder.
@@ -672,12 +680,11 @@ export function NewThreadView() {
     [boundHost, harness, commandAgent, chat, workspacePath],
   );
   const editor = useComposerEditor({
-    text: prompt,
+    box,
     onTextChange: (value) => {
-      setPrompt(value);
+      showText(value);
       draftSession().setText(value);
     },
-    onTextShow: setPrompt,
     inputRef: textareaRef,
     prompts: () => {
       const state = getState();
@@ -704,8 +711,7 @@ export function NewThreadView() {
     dropRoot: rootRef,
   });
   /** Recall's place, for a start that settles after the press. */
-  const editorHistory = editor.history;
-  const resetEditorHistory = editor.resetHistory;
+  const editorHistory = box.history;
   // Another slot is another draft: recall starts over there.
   // biome-ignore lint/correctness/useExhaustiveDependencies: runs when the slot changes.
   useEffect(() => {
@@ -838,8 +844,7 @@ export function NewThreadView() {
         if (!submission.keepDraft) session.clearSubmitted(submission);
         const recalledNow = editorHistory.current.index;
         if (recalledNow < 0 || recalledNow === historyIndex) {
-          resetEditorHistory();
-          setPrompt(session.snapshot().text);
+          showText(session.snapshot().text);
         }
       } else if (!submission.keepDraft) {
         drafts.clearNewThreadDraftIfRevision(
@@ -857,7 +862,7 @@ export function NewThreadView() {
         sentKeys,
       );
     },
-    [editorHistory, resetEditorHistory],
+    [editorHistory, showText],
   );
 
   /**
@@ -911,7 +916,7 @@ export function NewThreadView() {
     // Send what is on screen. A recalled prompt is shown without touching the
     // slot's draft (recall never writes it), so the slot keeps the person's
     // in-progress text and a successful start must not clear it.
-    const historyIndex = editor.history.current.index;
+    const historyIndex = box.history.current.index;
     const recalled = historyIndex >= 0;
     const typed = recalled ? prompt : draft.text;
     const submission: PendingDraftStart["submission"] = recalled
@@ -1040,8 +1045,7 @@ export function NewThreadView() {
       // A recall the person opened while the start was in flight is closed:
       // the box now shows the slot's own text, and a retry must start it as
       // the draft (cleared on success), not as a recall that keeps it.
-      resetEditorHistory();
-      setPrompt(draft.text);
+      showText(draft.text);
       attachments.restore(sent.attachments ?? []);
       writeReferences(refsKey, mergeReferences(sentReferences, readReferences(refsKey)));
       return;
@@ -1073,8 +1077,7 @@ export function NewThreadView() {
       // after a recalled start too. A recall the person opened since is
       // closed: typing over it would replace the slot's text, and with it the
       // refused prompt the toast just promised was kept.
-      resetEditorHistory();
-      setPrompt(merged);
+      showText(merged);
       attachments.restore(sent.attachments ?? []);
     } else {
       drafts.writeNewThreadDraft(draft.host, draft.slotWorkspace, merged);
@@ -1098,7 +1101,7 @@ export function NewThreadView() {
       // A recalled prompt is on screen, not the draft: stash the recalled
       // text alone. The tray and chips belong to the draft recall preserved
       // in the slot, so they stay with it.
-      const recalled = editor.history.current.index >= 0;
+      const recalled = box.history.current.index >= 0;
       // Files still uploading or failed cannot be kept by reference.
       if (!recalled && (attachments.uploading || attachments.failed)) return;
       const kept = pushStash(draftStashKey, {
@@ -1118,13 +1121,12 @@ export function NewThreadView() {
         });
         return;
       }
-      editor.resetHistory();
       if (recalled) {
         // The draft recall preserved in the slot comes back, with its files
         // and chips untouched.
-        setPrompt(draftSession().snapshot().text);
+        showText(draftSession().snapshot().text);
       } else {
-        setPrompt("");
+        showText("");
         draftSession().setText("");
         attachments.clear();
         setReferences([]);
@@ -1133,8 +1135,7 @@ export function NewThreadView() {
     }
     const saved = popStash(draftStashKey);
     if (!saved) return;
-    editor.resetHistory();
-    setPrompt(saved.text);
+    showText(saved.text);
     draftSession().setText(saved.text);
     attachments.restore(saved.attachments);
     setReferences(saved.references);
@@ -1657,8 +1658,7 @@ export function NewThreadView() {
                   target={textareaRef}
                   onChange={(value) => {
                     // Like typing: a recall the words land in becomes the draft.
-                    editor.resetHistory();
-                    setPrompt(value);
+                    showText(value);
                     draftSession().setText(value);
                   }}
                   disabled={offline || !boundHost}

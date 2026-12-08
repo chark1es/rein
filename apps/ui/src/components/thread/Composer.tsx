@@ -66,7 +66,7 @@ import {
 import { cn } from "@/lib/utils";
 import { composerMessage } from "./composerMessage";
 import { ThreadControls } from "./ThreadControls";
-import { useComposerEditor } from "./useComposerEditor";
+import { useComposerBox, useComposerEditor } from "./useComposerEditor";
 import { FileDropOverlay, useFileDrop } from "./useFileDrop";
 
 /** Takes the chips a send carried out of a draft; one added meanwhile stays. */
@@ -106,7 +106,10 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
   const connection = useApp((state) => state.connection.status);
   const hostOnline = useApp((state) => state.hosts[summary.host]?.online ?? false);
   const hostName = useApp((state) => state.hosts[summary.host]?.name ?? summary.host);
-  const [text, setText] = useState(() => readThreadDraft(summary.host, summary.thread_id));
+  // The box's text and its recall live together: anything that puts text in
+  // the box goes through `box.show`, which closes an open recall (ADR-119).
+  const box = useComposerBox(() => readThreadDraft(summary.host, summary.thread_id));
+  const text = box.text;
   const [sending, setSending] = useState(false);
   /**
    * The queued message open for editing, with the text it replaced.
@@ -244,9 +247,8 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
   );
 
   const editor = useComposerEditor({
-    text,
+    box,
     onTextChange: (value) => update(value),
-    onTextShow: setText,
     inputRef: ref,
     prompts: () => sentPrompts(getState().logs[summary.thread_id]),
     menusEnabled: writable,
@@ -295,7 +297,7 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
   useEffect(() => {
     shownThread.current = { host: summary.host, threadId: summary.thread_id };
     const entry = readThreadDraftEntry(summary.host, summary.thread_id);
-    setText(entry.text);
+    box.show(entry.text);
     revision.current = entry.revision;
     editor.reset();
     setEditing(null);
@@ -306,7 +308,7 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
       element.style.height = "auto";
       element.style.height = `${Math.min(element.scrollHeight, 132)}px`;
     });
-  }, [summary.host, summary.thread_id, editor.reset]);
+  }, [summary.host, summary.thread_id, editor.reset, box.show]);
 
   useEffect(() => {
     if (focusNonce > 0) ref.current?.focus();
@@ -322,9 +324,9 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
       if (editing) return;
       editor.reset();
       revision.current = change.revision;
-      setText(change.text);
+      box.show(change.text);
     });
-  }, [summary.host, summary.thread_id, editing, editor.reset]);
+  }, [summary.host, summary.thread_id, editing, editor.reset, box.show]);
 
   // A send the daemon could not confirm left its draft here as the only copy.
   // When the recovered **May have been delivered** row appears, the row holds
@@ -350,10 +352,9 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
     // a draft that differs only in surrounding whitespace is the same send.
     if (text.trim() !== pending.boxText) return;
     if (!clearThreadDraftIfRevision(pending.host, pending.threadId, pending.revision)) return;
-    editor.resetHistory();
     revision.current = null;
-    setText("");
-  }, [queued, text, editing, summary.host, summary.thread_id, editor.resetHistory]);
+    box.show("");
+  }, [queued, text, editing, summary.host, summary.thread_id, box.show]);
 
   const composerRestore = useApp((state) => state.ui.composerRestore);
   // A restored prompt is adopted exactly once. React StrictMode runs effects
@@ -372,7 +373,7 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
 
   const update = useCallback(
     (value: string) => {
-      setText(value);
+      box.show(value);
       // While editing a queued message the box holds that message, not the
       // thread's draft; the draft stays in storage untouched for Cancel.
       if (!editing) {
@@ -381,11 +382,12 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
         editRevision.current += 1;
       }
     },
-    [summary.host, summary.thread_id, editing],
+    [summary.host, summary.thread_id, editing, box.show],
   );
 
-  // A rewind hands back the edited prompt. The draft that was already in the
-  // box stays above it instead of being replaced.
+  // A rewind (or a quote) hands back text. The draft that was already in the
+  // box stays above it instead of being replaced, and a recall that was open
+  // closes: the box is the draft again, so a send clears it.
   useEffect(() => {
     if (!composerRestore || composerRestore.threadId !== summary.thread_id) return;
     const token = composerRestore.token;
@@ -446,10 +448,10 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
     // in-progress text in storage on purpose, so a successful send of the
     // recalled text must not clear it. Remember whether this send came from
     // history and what the box held before recall started.
-    const recalled = editor.history.current.index >= 0;
-    const preservedDraft = editor.history.current.draft;
+    const recalled = box.history.current.index >= 0;
+    const preservedDraft = box.history.current.draft;
     /** Where in history this send started; a newer recall replaces the restore. */
-    const submittedHistoryIndex = editor.history.current.index;
+    const submittedHistoryIndex = box.history.current.index;
     // Planned now, while this thread still sits where the person saw it.
     // Phones never advance (ADR-110): the thread stays open after the send.
     const advance = next ? planSendAndNext(submittedThread) : null;
@@ -525,19 +527,19 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
       shownThread.current.threadId === submittedThread;
     if (!stillShowing) return;
     // A recall the person made while the send waited is their newer intent:
-    // its text stays on screen instead of the draft recall had preserved.
+    // its text (and its recall) stays on screen instead of the draft recall
+    // had preserved.
     const stillRecalled =
       recalled &&
-      editor.history.current.index >= 0 &&
-      editor.history.current.index === submittedHistoryIndex;
-    editor.resetHistory();
+      box.history.current.index >= 0 &&
+      box.history.current.index === submittedHistoryIndex;
     if (stillRecalled) {
       // Put the preserved draft back: the recalled prompt was sent, but the
       // unsent text from before recall is still unsent.
-      setText(preservedDraft);
+      box.show(preservedDraft);
     } else if (cleared) {
       revision.current = null;
-      setText("");
+      box.show("");
     }
     requestAnimationFrame(autosize);
     if (advance && isOpenThread(submittedThread)) advance();
@@ -552,7 +554,8 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
       messageId: message.message_id,
       originalText: message.text,
     });
-    setText(message.text);
+    // The box holds the queued message now; a recall that was open closes.
+    box.show(message.text);
     setUi({
       queuedEdit: { threadId: summary.thread_id, messageId: message.message_id },
     });
@@ -578,7 +581,7 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
       // message, and that text is what the person's thread really has.
       const stored = readThreadDraftEntry(summary.host, summary.thread_id);
       if (restoreDraft) {
-        setText(stored.text);
+        box.show(stored.text);
         revision.current = stored.revision;
         return;
       }
@@ -587,13 +590,13 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
       // composer only when there was no draft to restore and something was
       // actually changed; otherwise the draft wins and the edit is dropped.
       if (stored.text.trim().length > 0 || text === current.originalText) {
-        setText(stored.text);
+        box.show(stored.text);
         revision.current = stored.revision;
         return;
       }
       revision.current = writeThreadDraft(summary.host, summary.thread_id, text);
     },
-    [editing, text, summary.host, summary.thread_id],
+    [editing, text, summary.host, summary.thread_id, box.show],
   );
 
   const saveEdit = async () => {
@@ -670,7 +673,7 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
       // A recalled prompt is on screen, not the draft: stash the recalled
       // text alone. The tray and chips belong to the draft recall preserved,
       // so they stay with it.
-      const recalled = editor.history.current.index >= 0;
+      const recalled = box.history.current.index >= 0;
       // Files still uploading or failed cannot be kept by reference.
       if (!recalled && (attachments.uploading || attachments.failed)) return;
       const kept = pushStash(draftStashKey, {
@@ -688,11 +691,10 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
         });
         return;
       }
-      editor.resetHistory();
       if (recalled) {
         // The draft recall preserved in storage comes back, with its files
         // and chips untouched.
-        setText(readThreadDraft(summary.host, summary.thread_id));
+        box.show(readThreadDraft(summary.host, summary.thread_id));
       } else {
         update("");
         attachments.clear();
@@ -703,7 +705,6 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
     }
     const saved = popStash(draftStashKey);
     if (!saved) return;
-    editor.resetHistory();
     update(saved.text);
     attachments.restore(saved.attachments);
     setReferences(saved.references);
@@ -857,7 +858,6 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
             target={ref}
             onChange={(value) => {
               // Like typing: a recall the words land in becomes the draft.
-              editor.resetHistory();
               update(value);
               requestAnimationFrame(autosize);
             }}
@@ -931,7 +931,6 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
             target={ref}
             onChange={(value) => {
               // Like typing: a recall the words land in becomes the draft.
-              editor.resetHistory();
               update(value);
               requestAnimationFrame(autosize);
             }}

@@ -140,12 +140,56 @@ export function caretAnchor(
 /** Prompt recall's place: -1 while the in-progress text is showing. */
 export type HistoryState = { index: number; draft: string };
 
+const RECALL_CLOSED: HistoryState = { index: -1, draft: "" };
+
+/**
+ * The box's text and the ArrowUp recall that may be showing in it, kept
+ * together so they cannot disagree (ADR-119).
+ *
+ * Recall shows an earlier prompt without touching the stored draft, so a send
+ * in recall mode keeps that draft. Every other change to the box (typing, a
+ * rewound prompt, a quote, dictation, a stash, a queued message opened or
+ * closed, a draft loaded) makes the box the draft again. `show` is the only
+ * way to put such text in the box, and it always closes recall; recall's own
+ * steps go through `showRecalled`. The raw state setter never leaves here.
+ */
+export function useComposerBox(initial: string | (() => string)) {
+  const [text, setText] = useState(initial);
+  const history = useRef<HistoryState>(RECALL_CLOSED);
+  const closeRecall = useCallback(() => {
+    history.current = RECALL_CLOSED;
+  }, []);
+  const show = useCallback((value: string) => {
+    history.current = RECALL_CLOSED;
+    setText(value);
+  }, []);
+  const showRecalled = useCallback((value: string, place: HistoryState) => {
+    history.current = place;
+    setText(value);
+  }, []);
+  return useMemo(
+    () => ({
+      text,
+      /** Where recall stands; read it, change it only through this box. */
+      history: history as Readonly<MutableRefObject<HistoryState>>,
+      show,
+      showRecalled,
+      closeRecall,
+    }),
+    [text, show, showRecalled, closeRecall],
+  );
+}
+
+export type ComposerBox = ReturnType<typeof useComposerBox>;
+
 export type ComposerEditorOptions = {
-  text: string;
-  /** A change the person made: the caller stores it as the draft. */
+  /** The box's text and recall state (`useComposerBox`). */
+  box: ComposerBox;
+  /**
+   * A change the person made: the caller shows it with `box.show` (which
+   * closes recall) and stores it as the draft.
+   */
   onTextChange: (value: string) => void;
-  /** A recalled prompt, shown without touching the stored draft. */
-  onTextShow: (value: string) => void;
   inputRef: MutableRefObject<HTMLTextAreaElement | null>;
   /** Prompts sent before, oldest first, for ArrowUp. */
   prompts: () => readonly string[];
@@ -193,7 +237,7 @@ export type ComposerEditorOptions = {
 export function useComposerEditor(options: ComposerEditorOptions) {
   const { t } = useTranslation(["composer", "sidebar"]);
   const {
-    text,
+    box,
     inputRef,
     isPhone,
     listId,
@@ -203,6 +247,7 @@ export function useComposerEditor(options: ComposerEditorOptions) {
     currentThreadId,
     references,
   } = options;
+  const text = box.text;
   const latest = useRef(options);
   latest.current = options;
   const multiline = useMultilineEnter();
@@ -212,7 +257,6 @@ export function useComposerEditor(options: ComposerEditorOptions) {
   const composing = useRef(false);
   /** The trigger Escape dismissed; typing the same token does not reopen it. */
   const dismissed = useRef<string | null>(null);
-  const history = useRef<HistoryState>({ index: -1, draft: "" });
   const language = useActiveLocale();
 
   const kind = menu?.trigger.kind ?? null;
@@ -309,17 +353,12 @@ export function useComposerEditor(options: ComposerEditorOptions) {
     setAnchor(caretAnchor(element, caret));
   }, [menu, isPhone, inputRef]);
 
-  const resetHistory = useCallback(() => {
-    history.current = { index: -1, draft: "" };
-  }, []);
+  const closeRecall = box.closeRecall;
 
-  const change = useCallback(
-    (value: string) => {
-      resetHistory();
-      latest.current.onTextChange(value);
-    },
-    [resetHistory],
-  );
+  // The caller's change shows the text through `box.show`, which closes recall.
+  const change = useCallback((value: string) => {
+    latest.current.onTextChange(value);
+  }, []);
 
   const syncMenu = (value: string, caret: number | null) => {
     if (!latest.current.menusEnabled) {
@@ -374,10 +413,10 @@ export function useComposerEditor(options: ComposerEditorOptions) {
   }, []);
 
   const reset = useCallback(() => {
-    resetHistory();
+    closeRecall();
     setMenu(null);
     dismissed.current = null;
-  }, [resetHistory]);
+  }, [closeRecall]);
 
   const addReferences = useCallback((added: ComposerReference[]) => {
     const current = latest.current;
@@ -442,7 +481,7 @@ export function useComposerEditor(options: ComposerEditorOptions) {
   const insertText = useCallback(
     (insert: string) => {
       const element = inputRef.current;
-      const current = element?.value ?? latest.current.text;
+      const current = element?.value ?? latest.current.box.text;
       const start = element?.selectionStart ?? current.length;
       const end = element?.selectionEnd ?? start;
       const before = current.slice(0, start);
@@ -460,16 +499,15 @@ export function useComposerEditor(options: ComposerEditorOptions) {
     const step = stepPromptHistory({
       direction,
       prompts: latest.current.prompts(),
-      state: history.current,
+      state: latest.current.box.history.current,
       current: element.value,
     });
     if (!step) return false;
-    history.current = { index: step.index, draft: step.draft };
     // Recall never touches the stored draft: the user's in-progress text
     // stays there until they edit the recalled prompt or send something.
     // The caret starts at the top so another ArrowUp keeps walking back
     // through a multi-line prompt instead of moving inside it.
-    latest.current.onTextShow(step.text);
+    latest.current.box.showRecalled(step.text, { index: step.index, draft: step.draft });
     requestAnimationFrame(() => {
       element.focus();
       element.setSelectionRange(0, 0);
@@ -595,7 +633,7 @@ export function useComposerEditor(options: ComposerEditorOptions) {
       // mode is open the caret sits at the top of the recalled text and
       // further ArrowUps keep walking back even through several lines.
       if (
-        history.current.index < 0 &&
+        box.history.current.index < 0 &&
         !caretOnFirstLine(element.value, element.selectionStart ?? 0, element.selectionEnd ?? 0)
       ) {
         return;
@@ -603,7 +641,7 @@ export function useComposerEditor(options: ComposerEditorOptions) {
       if (recall("backward")) event.preventDefault();
       return;
     }
-    if (history.current.index >= 0 && recall("forward")) event.preventDefault();
+    if (box.history.current.index >= 0 && recall("forward")) event.preventDefault();
   };
 
   const textareaProps = {
@@ -731,8 +769,6 @@ export function useComposerEditor(options: ComposerEditorOptions) {
     desktopMenu,
     phoneMenu,
     chips,
-    history,
-    resetHistory,
     reset,
     closeMenu,
     insertMention,

@@ -3,7 +3,7 @@
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { useRef, useState } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { useComposerEditor } from "@/components/thread/useComposerEditor";
+import { useComposerBox, useComposerEditor } from "@/components/thread/useComposerEditor";
 import type { ThreadSummary } from "@/gen";
 import type { ComposerReference } from "@/lib/composerReferences";
 import { getState, store } from "@/lib/store/appStore";
@@ -699,10 +699,10 @@ function DropComposer({ threadId, online }: { threadId: string | null; online: b
   const inputRef = useRef<HTMLTextAreaElement | null>(null);
   const rootRef = useRef<HTMLFieldSetElement | null>(null);
   const [references, setReferences] = useState<ComposerReference[]>([]);
+  const box = useComposerBox("");
   const editor = useComposerEditor({
-    text: "",
+    box,
     onTextChange: () => undefined,
-    onTextShow: () => undefined,
     inputRef,
     prompts: () => [],
     menusEnabled: online,
