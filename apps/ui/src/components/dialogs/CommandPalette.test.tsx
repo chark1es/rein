@@ -80,7 +80,6 @@ vi.mock("@/lib/store/appStore", () => ({
   openThread: vi.fn(),
   pendingApprovalIn: () => null,
   pushToast: vi.fn(),
-  requestSearchFocus: vi.fn(),
   respondApproval: vi.fn(),
   setPanelTab: vi.fn(),
   setThreadAutoSettle: vi.fn(),

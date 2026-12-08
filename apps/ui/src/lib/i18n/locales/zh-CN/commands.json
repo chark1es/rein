@@ -69,18 +69,28 @@
     "terminal": {
       "toggle": "切换终端",
       "focusControls": "聚焦终端控件"
-    }
+    },
+    "thread.find": "在线程中查找",
+    "nav.back": "后退",
+    "nav.forward": "前进",
+    "focus.next": "聚焦下一个区域",
+    "focus.previous": "聚焦上一个区域",
+    "panel.maximize": "最大化右侧面板"
   },
   "palette": {
     "title": "命令面板",
     "description": "搜索对话、运行命令，或在 rein 中跳转。",
     "placeholder": "搜索对话、主机、文件或命令",
     "empty": "没有匹配的命令。试试对话标题、主机名或命令。",
+    "searchOlder": "搜索更早的消息",
+    "searchedNewest": "仅搜索了最新的消息",
     "groups": {
       "thisThread": "当前对话",
       "threads": "对话",
       "goTo": "导航",
-      "view": "视图"
+      "view": "视图",
+      "recentSearches": "最近的搜索",
+      "inMessages": "消息中"
     },
     "items": {
       "switchHarness": "切换 harness…",

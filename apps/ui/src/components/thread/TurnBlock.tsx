@@ -18,6 +18,7 @@ import { EntityAvatar } from "@/components/agent/EntityAvatar";
 import { Menu, MenuContent, MenuItem, MenuTrigger } from "@/components/ui/menu";
 import { MessageAttachments } from "@/features/attachments/MessageAttachments";
 import { ChangeSetCard } from "@/features/changes/ChangeSetCard";
+import { useRevealedTool } from "@/features/threadFind/store";
 import type { PlanStep, ThreadSummary } from "@/gen";
 import { useSmoothText } from "@/hooks/use-smooth-text";
 import { agentStateIsActive, glyphForAgentState } from "@/lib/agent";
@@ -41,11 +42,23 @@ import { useThreadToolCallMode, visibleTurnItems } from "@/lib/toolCallMode";
 import { stoppedNotice } from "@/lib/turn";
 import { cn } from "@/lib/utils";
 import { Markdown } from "./Markdown";
+import { MessageCopyButton } from "./MessageActions";
 import { ToolCard, ToolGroup } from "./ToolCard";
 
 function AssistantMessage({ item, streaming }: { item: MessageItem; streaming: boolean }) {
   const text = useSmoothText(item.text, streaming);
-  return <Markdown text={text} interceptHtmlLinks />;
+  // `data-cite-source` lets a selection here be quoted into the composer;
+  // `data-find-item` lets find in thread highlight inside it (ADR-110).
+  return (
+    <div className="q-msg" data-cite-source="" data-find-item={item.itemId}>
+      <Markdown text={text} interceptHtmlLinks />
+      {streaming ? null : (
+        <div className="q-msg-foot">
+          <MessageCopyButton text={item.text} />
+        </div>
+      )}
+    </div>
+  );
 }
 
 function TurnMenu({
@@ -88,12 +101,17 @@ function UserMessage({
   const { t } = useTranslation("thread");
   return (
     <div className="q-turn q-you-msg">
-      {item.text ? <div className="q-bubble">{item.text}</div> : null}
+      {item.text ? (
+        <div className="q-bubble" data-find-item={item.itemId}>
+          {item.text}
+        </div>
+      ) : null}
       <MessageAttachments attachments={item.attachments} align="end" />
       <div className="q-you-meta">
         {/* First, so the hover-only menu takes its room on the free side and
             the row's right edge stays on the bubble's whether or not it shows. */}
         {fork ? <TurnMenu {...fork} /> : null}
+        {item.text ? <MessageCopyButton text={item.text} /> : null}
         <span>{absoluteTime(at)}</span>
         {onEdit ? (
           <button
@@ -193,7 +211,7 @@ function ErrorItemView({
 function PlanItemView({ item }: { item: PlanItem }) {
   const { t } = useTranslation("thread");
   return (
-    <div className="q-plan">
+    <div className="q-plan" data-cite-source="" data-find-item={item.itemId}>
       <ul aria-label={t("turn.plan")}>
         {item.entries.map((step: PlanStep, index) => {
           const status =
@@ -309,6 +327,9 @@ export function TurnBlock({
 }) {
   const { t } = useTranslation("thread");
   const toolCallMode = useThreadToolCallMode(threadId);
+  // Find in thread shows the call holding its current match, even when the
+  // tool-call mode hides it.
+  const revealedTool = useRevealedTool(threadId);
   const userItems = turn.items.filter(
     (item): item is MessageItem => item.kind === "message" && item.role === "user",
   );
@@ -390,12 +411,16 @@ export function TurnBlock({
         key={`tools:${group[0]?.itemId ?? content.length}`}
         calls={group.map((item) => item.toolCall)}
         scope={toolScope(threadId, turn.id)}
+        reveal={revealedTool}
       />,
     );
   };
   // Hidden calls leave the agent's messages next to each other; the live line
   // still names the tool that is running (lib/toolCallMode.ts).
-  for (const item of visibleTurnItems(turn.items, toolCallMode, turn.status)) {
+  const visible = new Set<TurnItem>(visibleTurnItems(turn.items, toolCallMode, turn.status));
+  for (const item of turn.items) {
+    const revealed = item.kind === "tool" && item.toolCall.tool_call_id === revealedTool;
+    if (!visible.has(item) && !revealed) continue;
     if (item.kind === "tool") {
       toolGroup.push(item);
       continue;

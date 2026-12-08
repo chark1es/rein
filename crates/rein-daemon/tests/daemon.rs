@@ -733,9 +733,11 @@ async fn creates_streams_and_moves_between_active_pinned_and_settled() {
             usage_model_merges,
             client_message_ids,
             connect_sign_in,
+            thread_search,
             ..
         } => {
             assert_eq!(protocol_version, rein_protocol::PROTOCOL_VERSION);
+            assert!(thread_search, "this daemon searches messages (ADR-110)");
             assert!(
                 connect_sign_in,
                 "the local socket may sign this computer in (ADR-096)"

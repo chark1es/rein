@@ -248,7 +248,9 @@
     "needsYou": "needs you",
     "close": "Close panel",
     "resize": "Resize panel",
-    "sideChat": "Side chat"
+    "sideChat": "Side chat",
+    "maximize": "Maximize panel",
+    "restore": "Restore panel"
   },
   "changes": {
     "compare": "Compare",
@@ -467,5 +469,19 @@
     "addToChat": "Add to chat",
     "followUp": "Reply in the side chat",
     "send": "Send"
+  },
+  "message": {
+    "copy": "Copy message",
+    "copied": "Copied",
+    "quote": "Quote in composer"
+  },
+  "find": {
+    "label": "Find in thread",
+    "placeholder": "Find in thread",
+    "count": "{{current}} of {{total}}",
+    "none": "No matches",
+    "previous": "Previous match",
+    "next": "Next match",
+    "close": "Close find"
   }
 }

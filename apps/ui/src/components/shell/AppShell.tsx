@@ -159,6 +159,7 @@ function ShellLayout() {
   const thread = activeThread(threads, selectedThreadId);
   const preview = useApp((state) => state.ui.preview);
   const previewExpanded = useApp((state) => state.ui.previewExpanded);
+  const panelMaximized = useApp((state) => state.ui.panelMaximized);
   const viewportWidth = useViewportWidth();
   const showPanel =
     !isPhone &&
@@ -217,8 +218,16 @@ function ShellLayout() {
     preview.threadId === thread.thread_id &&
     (isThread || ide);
 
+  // Cmd+Alt+E: the right panel fills the window in place of the conversation.
+  const maximizedPanel =
+    !isPhone && panelMaximized && layout.panelOpen && thread !== null && (isThread || ide);
+
   const main = drafting ? (
     <NewThreadView />
+  ) : maximizedPanel ? (
+    <main className="q-main q-rp-max">
+      <RightPanel thread={thread} ide={ide} maximized />
+    </main>
   ) : expandedPreview ? (
     <PreviewPanel
       key={`${thread.thread_id}:${preview.path}`}
@@ -261,7 +270,9 @@ function ShellLayout() {
         <McpApprovalCard />
         <ShellSplit
           side="end"
-          pane={showPanel && thread ? <RightPanel thread={thread} ide={ide} /> : null}
+          pane={
+            showPanel && thread && !maximizedPanel ? <RightPanel thread={thread} ide={ide} /> : null
+          }
           width={layout.panelWidth}
           min={320}
           max={640}

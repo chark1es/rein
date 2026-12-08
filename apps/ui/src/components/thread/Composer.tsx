@@ -18,6 +18,7 @@ import { useAttachmentDrafts, useAttachShortcut } from "@/features/attachments/u
 import { useWorkspaceFiles } from "@/features/composer/workspaceFiles";
 import { sendAsSideChat } from "@/features/sideChats/composerSideChat";
 import { useThreadExtras } from "@/features/threads/extras";
+import { isOpenThread, planSendAndNext } from "@/features/threads/flow";
 import { DictationButton } from "@/features/voice/DictationButton";
 import type { QueuedMessage, ThreadSummary } from "@/gen";
 import { useIsPhone } from "@/hooks/use-media-query";
@@ -440,7 +441,12 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
     return true;
   };
 
-  const submit = async (opposite = false) => {
+  /**
+   * Sends the box. `opposite` is the other of queue and steer while a turn
+   * runs; `next` then opens the next thread in the list, or a new draft after
+   * the last (T3's "Send and go to next", ADR-110).
+   */
+  const submit = async (opposite = false, next = false) => {
     if (!typable || sending || attachments.blockedReason) return;
     // Without a live daemon only a plain text reply can wait in the outbox.
     if (!writable && (editing || attachments.attachments.length > 0)) return;
@@ -476,6 +482,9 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
     const preservedDraft = historyDraft.current;
     /** Where in history this send started; a newer recall replaces the restore. */
     const submittedHistoryIndex = historyIndex.current;
+    // Planned now, while this thread still sits where the person saw it.
+    // Phones never advance (ADR-110): the thread stays open after the send.
+    const advance = next ? planSendAndNext(submittedThread) : null;
     // The button and the send shortcut agree: a running turn on a harness with
     // mid-turn input now gets Steer when the client's default says so; the
     // opposite shortcut always means the other action.
@@ -553,6 +562,7 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
       setText("");
     }
     requestAnimationFrame(autosize);
+    if (advance && isOpenThread(submittedThread)) advance();
   };
 
   const beginEdit = (message: QueuedMessage) => {
@@ -868,13 +878,20 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
               // the global "steer the oldest" shortcut have it.
               if (event.shiftKey && !text.trim()) return;
               event.preventDefault();
-              void submit(event.shiftKey);
+              // With no turn running there is no opposite action, so Shift
+              // means "send and go to the next thread" (T3's rule when the
+              // send key already needs Cmd/Ctrl).
+              if (event.shiftKey && !running) void submit(false, true);
+              else void submit(event.shiftKey);
             }
             return;
           }
           if (mod && !event.shiftKey) {
             event.preventDefault();
-            void submit(true);
+            // Idle: send and go to the next thread. Running: the opposite of
+            // Enter's queue or steer, as before.
+            if (running) void submit(true);
+            else void submit(false, true);
             return;
           }
           if (!mod && !event.shiftKey) {

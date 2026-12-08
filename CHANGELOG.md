@@ -28,6 +28,28 @@ All notable changes to rein are recorded here. The format follows
 - **Richer thread rows.** A row shows its linked pull request with its checks, and the providers a
   thread used before a switch as a small stack behind its harness logo. **Settings → Threads →
   Thread rows** chooses what line two shows.
+- **Cmd/Ctrl+K finds any thread, and what was said in it.** The palette searched only the five
+  most recent threads. It now searches every thread by title, branch, project, host and model,
+  and, on an updated daemon, the text of every message and linked pull requests (`#123`). Words
+  can come in any order, accents don't matter, and `"exact phrases"` go in quotes. When older
+  messages remain unsearched, **Search older messages** continues. Recent searches show while the
+  box is empty, and a match in a message opens the thread with find on the matching words
+  (ADR-110).
+- **Send and go to next.** In a thread with nothing running, `Cmd/Ctrl+Enter` sends and opens the
+  next thread in the list, or a new draft after the last one. Settling the thread you have open
+  (shortcut, menu, row action or palette) also moves on to the next thread. While a turn runs,
+  `Cmd/Ctrl+Enter` still queues or steers as before. On a phone you stay on the thread.
+- **Find in thread** (`Cmd/Ctrl+F`): searches every message, plan and tool call of the open thread,
+  including parts scrolled away or folded. `Enter` and `Shift+Enter` step through matches.
+- **Copy and quote replies.** Every message has a Copy button. Select text in a reply or plan and
+  choose **Quote in composer** to reply to that part.
+- **Keyboard moves.** `Cmd/Ctrl+F6` and `Cmd/Ctrl+F7` move focus between the sidebar, the
+  conversation, the composer and the right panel; `Cmd/Ctrl+Alt+←/→` go back and forward through
+  the pages you visited; arrow keys move between sidebar rows without opening them;
+  `Cmd/Ctrl+Alt+E` fills the window with the right panel (opening it if closed). All can be
+  rebound in Settings → Shortcuts.
+- **Files panel actions.** Each file has Copy path, Copy relative path and Download, and Markdown
+  files open as a rendered preview.
 - **Draw on an image before you send it.** Click an image in the composer's tray to mark it up
   with a pen, arrows, boxes and text, in a few calm colors, with undo and redo. Save swaps the
   attachment for the drawn-on PNG; the original stays with it until you send, so you can keep

@@ -252,7 +252,9 @@
     "needsYou": "te necesita",
     "close": "Cerrar panel",
     "resize": "Cambiar el tamaño del panel",
-    "sideChat": "Chat lateral"
+    "sideChat": "Chat lateral",
+    "maximize": "Maximizar el panel",
+    "restore": "Restaurar el panel"
   },
   "changes": {
     "compare": "Comparar",
@@ -483,5 +485,19 @@
     "addToChat": "Añadir al chat",
     "followUp": "Responder en el chat lateral",
     "send": "Enviar"
+  },
+  "message": {
+    "copy": "Copiar mensaje",
+    "copied": "Copiado",
+    "quote": "Citar en el editor"
+  },
+  "find": {
+    "label": "Buscar en el hilo",
+    "placeholder": "Buscar en el hilo",
+    "count": "{{current}} de {{total}}",
+    "none": "Sin coincidencias",
+    "previous": "Coincidencia anterior",
+    "next": "Coincidencia siguiente",
+    "close": "Cerrar búsqueda"
   }
 }

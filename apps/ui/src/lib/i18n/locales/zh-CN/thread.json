@@ -244,7 +244,9 @@
     "needsYou": "需要你处理",
     "close": "关闭面板",
     "resize": "调整面板大小",
-    "sideChat": "旁聊"
+    "sideChat": "旁聊",
+    "maximize": "最大化面板",
+    "restore": "还原面板"
   },
   "changes": {
     "compare": "比较",
@@ -451,5 +453,19 @@
     "addToChat": "添加到对话",
     "followUp": "在旁聊中回复",
     "send": "发送"
+  },
+  "message": {
+    "copy": "复制消息",
+    "copied": "已复制",
+    "quote": "引用到输入框"
+  },
+  "find": {
+    "label": "在线程中查找",
+    "placeholder": "在线程中查找",
+    "count": "第 {{current}} 个，共 {{total}} 个",
+    "none": "没有匹配项",
+    "previous": "上一个匹配项",
+    "next": "下一个匹配项",
+    "close": "关闭查找"
   }
 }

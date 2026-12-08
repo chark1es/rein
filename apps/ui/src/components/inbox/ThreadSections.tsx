@@ -4,6 +4,7 @@ import { useTranslation } from "react-i18next";
 
 import { type RowDrag, ThreadRow } from "@/components/inbox/ThreadRow";
 import { type DragView, type SweepView, useThreadDrag } from "@/components/inbox/useThreadDrag";
+import { settleManyAndAdvance } from "@/features/threads/flow";
 import { toggleSection, useThreadSettings } from "@/features/threads/settings";
 import { showMoreSettled, useSettledTailCount } from "@/features/threads/settledTail";
 import type { HostSummary, ThreadSection, ThreadSummary } from "@/gen";
@@ -19,7 +20,6 @@ import {
 import {
   openThread,
   prefetchThread,
-  settleThreads,
   threadArrangeSupported,
   threadLifecycleSupported,
   unsettleThread,
@@ -230,7 +230,7 @@ export function ThreadSections({
     onSweep: (action, keys) => {
       // One Undo for the whole sweep, as T3 offers; un-settle and wake have none.
       if (action === "settle") {
-        void settleThreads(keys);
+        void settleManyAndAdvance(keys);
         return;
       }
       void (async () => {

@@ -167,8 +167,8 @@
     "queue": "排队",
     "steer": "引导",
     "enterNewLine": "Enter 键换行",
-    "enterNewLineOn": "Cmd/Ctrl+Enter 发送；加按 Shift 执行另一种后续操作。",
-    "enterNewLineOff": "Enter 发送；Cmd/Ctrl+Enter 执行另一种后续操作。",
+    "enterNewLineOn": "Cmd/Ctrl+Enter 发送。轮次运行时加按 Shift 执行另一种后续操作；没有轮次运行时则发送并转到下一个线程。",
+    "enterNewLineOff": "Enter 发送。轮次运行时 Cmd/Ctrl+Enter 执行另一种后续操作；没有轮次运行时则发送并转到下一个线程。",
     "toolCalls": "工具调用",
     "toolCallsInChat": "聊天中的工具调用"
   },

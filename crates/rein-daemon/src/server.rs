@@ -1921,6 +1921,7 @@ impl Connection {
                             client_message_ids: true,
                             connect_sign_in: !self.origin.is_remote(),
                             thread_extras: true,
+                            thread_search: true,
                         })
                     }
                 }
@@ -1982,6 +1983,26 @@ impl Connection {
                 ClientRequest::ListThreads { filter } => Ok(ResponseBody::Threads {
                     threads: self.state.manager.list_threads(&filter).await,
                 }),
+                ClientRequest::SearchThreads {
+                    query,
+                    before_seq,
+                    limit,
+                } => match self
+                    .state
+                    .manager
+                    .search_threads(&query, before_seq, limit)
+                    .await
+                {
+                    Ok(page) => Ok(ResponseBody::ThreadSearch {
+                        hits: page.hits,
+                        next_before_seq: page.next_before_seq,
+                    }),
+                    Err(error) => Err(ProtoError::new(
+                        ProtoErrorCode::Internal,
+                        format!("the journal could not be searched: {error}"),
+                        "Try again; if it keeps failing, check the daemon log",
+                    )),
+                },
                 ClientRequest::GetThread {
                     thread_id,
                     since_seq,

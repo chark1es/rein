@@ -167,8 +167,8 @@
     "queue": "キュー",
     "steer": "ステア",
     "enterNewLine": "Enter で改行",
-    "enterNewLineOn": "Cmd/Ctrl+Enter で送信。Shift を加えるともう一方のフォローアップ操作になります。",
-    "enterNewLineOff": "Enter で送信。Cmd/Ctrl+Enter でもう一方のフォローアップ操作になります。",
+    "enterNewLineOn": "Cmd/Ctrl+Enter で送信。ターン実行中に Shift を加えるともう一方のフォローアップ操作、実行中でなければ送信して次のスレッドへ移動します。",
+    "enterNewLineOff": "Enter で送信。ターン実行中は Cmd/Ctrl+Enter でもう一方のフォローアップ操作、実行中でなければ送信して次のスレッドへ移動します。",
     "toolCalls": "ツール呼び出し",
     "toolCallsInChat": "チャット内のツール呼び出し"
   },
