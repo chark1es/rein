@@ -169,6 +169,23 @@ describe("the Side chat tab", () => {
     );
   });
 
+  it("asks before the thread's transcript has loaded, letting the daemon pick the turn", async () => {
+    const parent = summary();
+    seed([parent], {});
+    render(<SideChatPanel thread={parent} />);
+
+    const ask = screen.getByRole("button", { name: "Ask" }) as HTMLButtonElement;
+    expect(screen.queryByText(/starts from a finished turn/)).toBeNull();
+    fireEvent.change(screen.getByRole("textbox", { name: "Ask" }), {
+      target: { value: "what changed?" },
+    });
+    expect(ask.disabled).toBe(false);
+    fireEvent.click(ask);
+    await vi.waitFor(() =>
+      expect(extras.startSideChat).toHaveBeenCalledWith("parent", null, "what changed?"),
+    );
+  });
+
   it("explains why it cannot ask before a turn has finished", () => {
     const parent = summary();
     seed([parent], {
@@ -208,6 +225,30 @@ describe("/btw in a thread's composer", () => {
     seed([summary()], { parent: parentTurns });
     expect(await sendAsSideChat(summary(), "/side", true)).toBe("asked");
     await vi.waitFor(() => expect(seen.at(-1)).toBe("parent"));
+  });
+
+  it("asks before the transcript loads, leaving the turn to the daemon", async () => {
+    seed([summary()], {});
+    expect(await sendAsSideChat(summary(), "/btw why is CI red?", true)).toBe("asked");
+    expect(extras.startSideChat).toHaveBeenCalledWith("parent", null, "why is CI red?");
+  });
+
+  it("keeps the text when the loaded transcript has no finished turn", async () => {
+    seed([summary()], {
+      parent: [
+        turn("cue:a", [say("u1", "go", "user")], { forkTurnId: "t1" }),
+        turn("t1", [], { status: "running" }),
+      ],
+    });
+    expect(await sendAsSideChat(summary(), "/btw why?", true)).toBe("kept");
+    expect(extras.startSideChat).not.toHaveBeenCalled();
+  });
+
+  it("is an ordinary message inside a side chat", async () => {
+    const side = summary({ thread_id: "side_1", side_chat_of: "parent" });
+    seed([summary(), side], { parent: parentTurns, side_1: parentTurns });
+    expect(await sendAsSideChat(side, "/btw deeper?", true)).toBe("none");
+    expect(extras.startSideChat).not.toHaveBeenCalled();
   });
 
   it("keeps the text when the daemon refuses", async () => {

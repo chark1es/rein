@@ -15,14 +15,11 @@ import {
 import { Textarea } from "@/components/ui/textarea";
 import { loadProjects, useProjects } from "@/features/projects/store";
 import { closeSideChatAsk, showSideChat, useSideChatAsk } from "@/features/sideChats/sideChatStore";
-import { latestFinishedTurn } from "@/features/sideChats/sideChats";
+import { sideChatStart } from "@/features/sideChats/sideChats";
 import type { ThreadSummary } from "@/gen";
 import { sameFolder } from "@/lib/paths";
 import { useApp } from "@/lib/store/appStore";
-import type { StreamTurn } from "@/lib/store/projection";
 import { closeMoveThread, moveThreadToProject, startSideChat, useMovingThread } from "./extras";
-
-const NO_TURNS: StreamTurn[] = [];
 
 /** Mounted once by the shell: Move to project and Ask a side question (ADR-112). */
 export function ThreadExtrasDialogs() {
@@ -126,15 +123,17 @@ function MoveThreadForm({ thread }: { thread: ThreadSummary }) {
 /** **Ask a side question**: starts a side chat on the thread's latest finished turn. */
 function AskSideForm({ thread }: { thread: ThreadSummary }) {
   const { t } = useTranslation(["thread", "common"]);
-  const turns = useApp((state) => state.logs[thread.thread_id]?.turns ?? NO_TURNS);
-  const turnId = latestFinishedTurn(turns);
+  const turns = useApp((state) => state.logs[thread.thread_id]?.turns);
+  // Before the transcript loads, the daemon picks the latest finished turn.
+  const start = sideChatStart(turns);
+  const nothingFinished = start === "none";
   const [question, setQuestion] = useState("");
   const [busy, setBusy] = useState(false);
 
   const submit = async () => {
-    if (!turnId || busy || !question.trim()) return;
+    if (nothingFinished || busy || !question.trim()) return;
     setBusy(true);
-    const id = await startSideChat(thread.thread_id, turnId, question);
+    const id = await startSideChat(thread.thread_id, start, question);
     setBusy(false);
     if (id) {
       closeSideChatAsk();
@@ -166,7 +165,7 @@ function AskSideForm({ thread }: { thread: ThreadSummary }) {
               aria-label={t("sideChat.ask")}
               placeholder={t("sideChat.placeholder")}
               value={question}
-              disabled={!turnId || busy}
+              disabled={nothingFinished || busy}
               autoFocus
               onChange={(event) => setQuestion(event.currentTarget.value)}
               onKeyDown={(event) => {
@@ -176,13 +175,13 @@ function AskSideForm({ thread }: { thread: ThreadSummary }) {
                 }
               }}
             />
-            {turnId ? null : <p className="q-field-note m-0">{t("sideChat.noFinishedTurn")}</p>}
+            {nothingFinished ? <p className="q-field-note m-0">{t("sideChat.noFinishedTurn")}</p> : null}
           </DialogBody>
           <DialogFooter>
             <Button type="button" variant="secondary" onClick={closeSideChatAsk}>
               {t("common:cancel")}
             </Button>
-            <Button type="submit" disabled={!turnId || busy || !question.trim()}>
+            <Button type="submit" disabled={nothingFinished || busy || !question.trim()}>
               {t("sideChat.ask")}
             </Button>
           </DialogFooter>

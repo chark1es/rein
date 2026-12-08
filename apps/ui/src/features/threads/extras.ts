@@ -6,6 +6,7 @@
  */
 import { useSyncExternalStore } from "react";
 
+import { loadProjects } from "@/features/projects/store";
 import type { ThreadId, ThreadSummary } from "@/gen";
 import { toProtoError } from "@/lib/client/errors";
 import { i18n } from "@/lib/i18n";
@@ -108,6 +109,9 @@ export async function turnChatIntoProject(threadId: ThreadId): Promise<boolean> 
       thread_id: threadId,
     });
     if (response.type === "thread_moved") upsert(response.summary);
+    // The daemon registered the folder as a project; list it at once instead
+    // of waiting for the next time the projects are read.
+    await loadProjects();
     pushToast({ variant: "success", title: i18n.t("sidebar:extras.turnedIntoProject") });
     return true;
   } catch (error) {
@@ -117,12 +121,13 @@ export async function turnChatIntoProject(threadId: ThreadId): Promise<boolean> 
 }
 
 /**
- * Starts a side chat on `threadId` at its latest finished turn and returns
- * the new side chat's id, or `null` when the daemon refused.
+ * Starts a side chat on `threadId` at `turnId` and returns the new side
+ * chat's id, or `null` when the daemon refused. With no `turnId` (the
+ * transcript is not loaded here) the daemon picks the latest finished turn.
  */
 export async function startSideChat(
   threadId: ThreadId,
-  turnId: string,
+  turnId: string | null,
   question: string,
 ): Promise<ThreadId | null> {
   const trimmed = question.trim();
@@ -131,7 +136,7 @@ export async function startSideChat(
     const response = await getClient().request({
       type: "start_side_chat",
       thread_id: threadId,
-      turn_id: turnId,
+      ...(turnId ? { turn_id: turnId } : {}),
       question: trimmed,
     });
     if (response.type !== "thread_forked") return null;

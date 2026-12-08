@@ -9,7 +9,7 @@ import { i18n } from "@/lib/i18n";
 import { getState } from "@/lib/store/appStore";
 import { pushToast } from "@/lib/toast";
 import { openSideChatAsk, showSideChat } from "./sideChatStore";
-import { latestFinishedTurn, parseSideChatCommand } from "./sideChats";
+import { parseSideChatCommand, sideChatStart } from "./sideChats";
 
 /**
  * What a send did with a side-chat command: `"none"` when the text is not one
@@ -29,12 +29,13 @@ export async function sendAsSideChat(
     openSideChatAsk(thread.thread_id);
     return "asked";
   }
-  const turnId = latestFinishedTurn(getState().logs[thread.thread_id]?.turns ?? []);
-  if (!turnId) {
+  // Before the transcript loads, the daemon picks the turn.
+  const start = sideChatStart(getState().logs[thread.thread_id]?.turns);
+  if (start === "none") {
     pushToast({ variant: "error", title: i18n.t("thread:sideChat.noFinishedTurn") });
     return "kept";
   }
-  const id = await startSideChat(thread.thread_id, turnId, question);
+  const id = await startSideChat(thread.thread_id, start, question);
   if (!id) return "kept";
   showSideChat(thread.thread_id, id);
   return "asked";

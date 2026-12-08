@@ -20,7 +20,7 @@ import { ensureThread, openThread, sendMessage, useApp } from "@/lib/store/appSt
 import type { StreamTurn } from "@/lib/store/projection";
 import { visibleTurnItems } from "@/lib/toolCallMode";
 import { selectSideChat, useSelectedSideChat } from "./sideChatStore";
-import { lastReplyText, latestFinishedTurn, sideChatsOf, sideChatTurns } from "./sideChats";
+import { lastReplyText, sideChatStart, sideChatsOf, sideChatTurns } from "./sideChats";
 
 const NO_TURNS: StreamTurn[] = [];
 
@@ -102,21 +102,22 @@ export function SideChatPanel({ thread }: { thread: ThreadSummary }) {
 /** The form that asks a new side question about `parent`. */
 function AskForm({ parent, supported }: { parent: ThreadSummary; supported: boolean }) {
   const { t } = useTranslation("thread");
-  const turns = useApp((state) => state.logs[parent.thread_id]?.turns ?? NO_TURNS);
-  const turnId = latestFinishedTurn(turns);
+  const turns = useApp((state) => state.logs[parent.thread_id]?.turns);
+  // Before the transcript loads, the daemon picks the latest finished turn.
+  const start = sideChatStart(turns);
   const [question, setQuestion] = useState("");
   const [busy, setBusy] = useState(false);
   const reason = !supported
     ? t("sideChat.unsupported")
-    : !turnId
+    : start === "none"
       ? t("sideChat.noFinishedTurn")
       : null;
 
   const submit = async (event?: FormEvent) => {
     event?.preventDefault();
-    if (!turnId || busy || !question.trim()) return;
+    if (reason !== null || start === "none" || busy || !question.trim()) return;
     setBusy(true);
-    const id = await startSideChat(parent.thread_id, turnId, question);
+    const id = await startSideChat(parent.thread_id, start, question);
     setBusy(false);
     if (id) {
       setQuestion("");

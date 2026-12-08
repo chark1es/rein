@@ -64,6 +64,17 @@ export function latestFinishedTurn(turns: StreamTurn[]): string | null {
 }
 
 /**
+ * Where a side chat starts from, given what this device has of the thread:
+ * the newest finished turn when one is loaded; `null` to let the daemon pick
+ * it (the transcript is not loaded here); `"none"` when the loaded transcript
+ * shows nothing has finished yet.
+ */
+export function sideChatStart(turns: StreamTurn[] | undefined): string | null | "none" {
+  if (!turns || turns.length === 0) return null;
+  return latestFinishedTurn(turns) ?? "none";
+}
+
+/**
  * The side chat's own turns: everything after the parent history it copied.
  * The copy keeps the parent's turn ids, so the turn it was forked at marks
  * the end of the copy.
