@@ -6036,6 +6036,64 @@ async fn a_new_device_on_an_account_is_queued_for_an_alert_once() {
 
 #[tokio::test]
 #[ignore = "requires REIN_TEST_DATABASE_URL (use ./scripts/test-connect.sh)"]
+async fn a_computer_approved_by_code_is_queued_for_an_alert() {
+    let state = test_state().await;
+    // A store of its own, so the relay's alert task does not drain the queue.
+    let store = rein_connect::store::Store::from_pool(state.store.pool().clone());
+    let phone = actor(&state, ConnectDeviceKind::Mobile, None).await;
+    let pending = |store: rein_connect::store::Store| async move {
+        tokio::time::timeout(std::time::Duration::from_millis(200), async move {
+            store.new_sign_ins().next().await
+        })
+        .await
+        .ok()
+    };
+    let approve = |grant_id: Uuid, user_code: String, on_this_computer: bool| {
+        let store = store.clone();
+        let state = state.clone();
+        let approver = rein_connect::store::GrantApprover {
+            user_id: phone.user.id,
+            device_id: phone.device.id,
+            on_this_computer,
+        };
+        async move {
+            store
+                .approve_grant_for_user(
+                    &state.config,
+                    &state.envelope,
+                    grant_id,
+                    &user_code,
+                    approver,
+                )
+                .await
+                .unwrap()
+        }
+    };
+
+    // A phone approving a computer by the code it printed: the person may
+    // have been talked into someone else's code, so the account hears.
+    let (grant_id, user_code) = pending_grant(&state, ConnectDeviceKind::Daemon, None).await;
+    let computer = approve(grant_id, user_code.clone(), false).await;
+    let queued = pending(store.clone()).await.expect("an alert");
+    assert_eq!(queued.len(), 1);
+    assert_eq!(queued[0].user_id, phone.user.id);
+    assert_eq!(queued[0].device_id, computer.id);
+    assert_eq!(queued[0].kind, "daemon");
+    assert_eq!(queued[0].name, computer.name);
+    assert_eq!(queued[0].approval_code, None);
+    // Approving the same grant again is not news.
+    approve(grant_id, user_code, false).await;
+    assert_eq!(pending(store.clone()).await, None);
+
+    // The desktop app approving the daemon on its own computer (ADR-096)
+    // alerts nobody: its own sign-in did.
+    let (grant_id, user_code) = pending_grant(&state, ConnectDeviceKind::Daemon, None).await;
+    approve(grant_id, user_code, true).await;
+    assert_eq!(pending(store.clone()).await, None);
+}
+
+#[tokio::test]
+#[ignore = "requires REIN_TEST_DATABASE_URL (use ./scripts/test-connect.sh)"]
 async fn approval_codes_reach_only_the_apps_that_can_approve() {
     let state = test_state().await;
     let subject = Uuid::now_v7().to_string();

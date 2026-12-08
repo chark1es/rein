@@ -1242,6 +1242,9 @@ impl Store {
         if revoked == Some(true) {
             return Err(revoked_key_error());
         }
+        // A key rein-connect has never seen is a new device on the account
+        // (ADR-121), whoever approved it.
+        let new_key = revoked.is_none();
         let (device, mut relinked) = register_device_in(&mut tx, user_id, &new_device).await?;
         let (session, refresh) =
             insert_session(&mut *tx, config, user_id, device.id, None, None).await?;
@@ -1270,6 +1273,22 @@ impl Store {
         }
         tx.commit().await?;
         self.relinked.mark(relinked);
+        // A computer approved by its code is the case the device-code risk
+        // names: someone talked into approving another person's code. The
+        // account's other devices hear of it as of any new sign-in
+        // (ADR-121). The desktop app approving the daemon on its own
+        // computer (ADR-096) needs no alert: the app's own sign-in raised
+        // one already, and the grant came from the daemon it reaches over
+        // loopback.
+        if new_key && !approver_on_this_computer {
+            self.new_sign_ins.push(NewSignIn {
+                user_id,
+                device_id: device.id,
+                name: device.name.clone(),
+                kind: device.kind.clone(),
+                approval_code: None,
+            });
+        }
         Ok(device)
     }
 
