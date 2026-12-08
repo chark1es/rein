@@ -365,7 +365,10 @@ async fn wait_for_approval(
 ) -> anyhow::Result<Approval> {
     const LAPSED: &str = "Nobody approved this computer in time, so rein-connect removed it. \
                           Run `reind up` again for a new code.";
-    let Some(own) = client.credentials().map(|credentials| credentials.device_id) else {
+    let Some(own) = client
+        .credentials()
+        .map(|credentials| credentials.device_id)
+    else {
         return Ok(Approval::NotNeeded);
     };
     let own_wait = |me: &rein_protocol::ConnectMeResponse| {
@@ -631,9 +634,11 @@ mod tests {
         // Waiting for the first two reads, then let in.
         Mock::given(method("GET"))
             .and(path("/v1/me"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(me(serde_json::json!([
-                {"device_id": "device-1", "code": "482913", "expires_at": expires},
-            ]))))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(me(serde_json::json!([
+                    {"device_id": "device-1", "code": "482913", "expires_at": expires},
+                ]))),
+            )
             .up_to_n_times(2)
             .with_priority(1)
             .mount(&server)
@@ -691,9 +696,11 @@ mod tests {
         let expires = (chrono::Utc::now() + chrono::Duration::minutes(1)).to_rfc3339();
         Mock::given(method("GET"))
             .and(path("/v1/me"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(me(serde_json::json!([
-                {"device_id": "device-1", "code": "482913", "expires_at": expires},
-            ]))))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(me(serde_json::json!([
+                    {"device_id": "device-1", "code": "482913", "expires_at": expires},
+                ]))),
+            )
             .up_to_n_times(1)
             .with_priority(1)
             .mount(&server)
@@ -714,9 +721,10 @@ mod tests {
         let dir = tempfile::tempdir().expect("dir");
         let client = signed_in_computer(dir.path(), &server.uri());
 
-        let error = super::wait_for_approval(&client, std::time::Duration::from_millis(10), |_, _| {})
-            .await
-            .expect_err("lapsed");
+        let error =
+            super::wait_for_approval(&client, std::time::Duration::from_millis(10), |_, _| {})
+                .await
+                .expect_err("lapsed");
         assert!(error.to_string().contains("reind up"), "{error}");
         assert!(!client.is_logged_in());
     }
@@ -732,11 +740,12 @@ mod tests {
             .await;
         let dir = tempfile::tempdir().expect("dir");
         let client = signed_in_computer(dir.path(), &server.uri());
-        let approval = super::wait_for_approval(&client, std::time::Duration::from_millis(10), |_, _| {
-            panic!("nothing to announce")
-        })
-        .await
-        .expect("no wait");
+        let approval =
+            super::wait_for_approval(&client, std::time::Duration::from_millis(10), |_, _| {
+                panic!("nothing to announce")
+            })
+            .await
+            .expect("no wait");
         assert_eq!(approval, super::Approval::NotNeeded);
     }
 

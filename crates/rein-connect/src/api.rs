@@ -1389,9 +1389,12 @@ fn check_computer_code_budget(state: &AppState, authed: &Authed, client: &Client
         limit,
         Duration::from_secs(60),
     )?;
-    state
-        .rate
-        .check("device_approve_ip", &client.0, limit, Duration::from_secs(60))?;
+    state.rate.check(
+        "device_approve_ip",
+        &client.0,
+        limit,
+        Duration::from_secs(60),
+    )?;
     Ok(())
 }
 
