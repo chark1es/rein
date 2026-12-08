@@ -1,0 +1,181 @@
+//! Which local daemon this launch uses (ADR-099).
+//!
+//! T3 Code never reuses a backend it did not start: when its desktop app
+//! starts, it ends any backend an earlier launch left running, then starts its
+//! own from the app it ships with. rein's shell used to take whatever answered
+//! on the local port. After a crash, or an update that left the old `reind`
+//! running, the new app kept talking to the old daemon: the old version, with
+//! no control channel, and nothing to stop it on quit.
+//!
+//! Now, before the first start, the shell asks the daemon that answers for its
+//! version and running turns (`/healthz`), and counts the processes that run
+//! this install's bundled binary but were not started by this launch:
+//!
+//! - one of those is an earlier launch's sidecar: it is replaced by this
+//!   app's own, at once when no turn runs, otherwise as soon as the last one
+//!   finishes, so a restart never stops a turn;
+//! - otherwise the daemon belongs to another install (`reind` on `PATH`, a
+//!   service): it stays, since something else manages it. A different version
+//!   is logged.
+//!
+//! Pure: the shell feeds it what it read.
+
+/// What a daemon's `/healthz` reports.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Health {
+    /// The daemon's version; `None` when it did not say.
+    pub version: Option<String>,
+    /// Turns running right now.
+    pub active_turns: u64,
+}
+
+/// What to do about the daemon that answers on the local port.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Takeover {
+    /// Use it.
+    Keep,
+    /// Stop the leftover sidecars and start this app's own.
+    Replace,
+    /// The same, once no turn runs; look again later.
+    ReplaceWhenIdle {
+        /// Turns running now.
+        active_turns: u64,
+    },
+    /// Another install's daemon at another version: left alone.
+    Foreign {
+        /// Its version, when it said.
+        version: Option<String>,
+    },
+}
+
+/// Decides about the daemon that answered with `health`, given how many
+/// processes run this install's bundled binary without this launch having
+/// started them (`leftovers`), and this app's own version.
+pub fn decide(health: &Health, leftovers: usize, app_version: &str) -> Takeover {
+    if leftovers > 0 {
+        return match health.active_turns {
+            0 => Takeover::Replace,
+            active_turns => Takeover::ReplaceWhenIdle { active_turns },
+        };
+    }
+    match &health.version {
+        Some(version) if same_version(version, app_version) => Takeover::Keep,
+        version => Takeover::Foreign {
+            version: version.clone(),
+        },
+    }
+}
+
+/// Whether a waiting replacement may go ahead now: the daemon is idle, or it
+/// is gone (nothing answered).
+pub fn idle_now(health: Option<&Health>) -> bool {
+    health.is_none_or(|health| health.active_turns == 0)
+}
+
+/// Versions compare as semver when both parse (so `2.3.0` and `v2.3.0` are
+/// equal), else as trimmed text.
+fn same_version(left: &str, right: &str) -> bool {
+    let parse = |text: &str| semver::Version::parse(text.trim().trim_start_matches('v')).ok();
+    match (parse(left), parse(right)) {
+        (Some(left), Some(right)) => left == right,
+        _ => left.trim() == right.trim(),
+    }
+}
+
+/// The health report in a raw HTTP response to `GET /healthz`, or `None` when
+/// it is not a successful JSON answer.
+pub fn parse_health(response: &str) -> Option<Health> {
+    let (head, body) = response.split_once("\r\n\r\n")?;
+    let status = head.lines().next()?;
+    if !(status.starts_with("HTTP/1.1 200") || status.starts_with("HTTP/1.0 200")) {
+        return None;
+    }
+    let value: serde_json::Value = serde_json::from_str(body.trim()).ok()?;
+    Some(Health {
+        version: value
+            .get("version")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned),
+        active_turns: value
+            .get("active_turns")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn health(version: &str, active_turns: u64) -> Health {
+        Health {
+            version: Some(version.to_owned()),
+            active_turns,
+        }
+    }
+
+    #[test]
+    fn a_leftover_sidecar_is_replaced_whatever_its_version() {
+        // The old version after an update, or this version after a crash:
+        // either way no launch holds it, so this app runs its own.
+        assert_eq!(decide(&health("2.2.0", 0), 1, "2.3.0"), Takeover::Replace);
+        assert_eq!(decide(&health("2.3.0", 0), 1, "2.3.0"), Takeover::Replace);
+        assert_eq!(decide(&health("2.3.0", 0), 2, "2.3.0"), Takeover::Replace);
+    }
+
+    #[test]
+    fn a_busy_leftover_is_replaced_only_after_its_turns_finish() {
+        assert_eq!(
+            decide(&health("2.2.0", 2), 1, "2.3.0"),
+            Takeover::ReplaceWhenIdle { active_turns: 2 }
+        );
+        assert!(!idle_now(Some(&health("2.2.0", 1))));
+        assert!(idle_now(Some(&health("2.2.0", 0))));
+        assert!(idle_now(None), "a daemon that went away needs no wait");
+    }
+
+    #[test]
+    fn another_install_s_daemon_is_kept() {
+        assert_eq!(decide(&health("2.3.0", 0), 0, "2.3.0"), Takeover::Keep);
+        assert_eq!(decide(&health("v2.3.0", 3), 0, "2.3.0"), Takeover::Keep);
+        assert_eq!(
+            decide(&health("2.1.0", 0), 0, "2.3.0"),
+            Takeover::Foreign {
+                version: Some("2.1.0".into())
+            }
+        );
+        assert_eq!(
+            decide(
+                &Health {
+                    version: None,
+                    active_turns: 0
+                },
+                0,
+                "2.3.0"
+            ),
+            Takeover::Foreign { version: None }
+        );
+    }
+
+    #[test]
+    fn health_reads_the_daemon_s_answer() {
+        let response = "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\n\
+                        content-length: 80\r\n\r\n\
+                        {\"status\":\"ok\",\"version\":\"2.3.0\",\"threads\":4,\
+                        \"active_turns\":1,\"uptime_ms\":5}";
+        assert_eq!(parse_health(response), Some(health("2.3.0", 1)));
+        assert_eq!(
+            parse_health("HTTP/1.1 503 Service Unavailable\r\n\r\n{}"),
+            None
+        );
+        assert_eq!(parse_health("HTTP/1.1 200 OK\r\n\r\nnot json"), None);
+        assert_eq!(parse_health("garbage"), None);
+        assert_eq!(
+            parse_health("HTTP/1.1 200 OK\r\n\r\n{\"status\":\"ok\"}"),
+            Some(Health {
+                version: None,
+                active_turns: 0
+            })
+        );
+    }
+}
