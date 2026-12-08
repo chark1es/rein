@@ -26,21 +26,21 @@ export function ThreadDrawFailed({
     <main className="q-main" aria-label={title}>
       {isPhone ? (
         <>
-          <div className="q-ph-nav" data-view-keep="">
+          <div className="q-ph-nav">
             <button type="button" className="navbtn" aria-label={t("header.back")} onClick={back}>
               <ChevronLeftIcon className="q-icon s22 -ms-1" strokeWidth={1.5} aria-hidden />
               {t("header.inbox")}
             </button>
             <span className="ttl" />
           </div>
-          <div className="q-ph-th-title" data-view-keep="">
+          <div className="q-ph-th-title">
             <div className="q-ph-th-name" title={title}>
               {title}
             </div>
           </div>
         </>
       ) : (
-        <header className="q-th-head" data-view-keep="">
+        <header className="q-th-head">
           <div className="q-th-titles">
             <div className="q-th-crumb">
               <h1 className="q-th-name">{title}</h1>

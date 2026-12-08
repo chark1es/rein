@@ -231,9 +231,7 @@ export function ThreadStream({
     // `measuredOrViewport`); the thread is never drawn as an empty stream.
     initialRect: measuredOrViewport({ width: 0, height: 0 }, viewportHeight()),
     observeElementRect: (instance, callback) =>
-      observeElementRect(instance, (rect) =>
-        callback(measuredOrViewport(rect, viewportHeight())),
-      ),
+      observeElementRect(instance, (rect) => callback(measuredOrViewport(rect, viewportHeight()))),
   });
 
   const lastRow = rows[rows.length - 1];

@@ -45,7 +45,7 @@ import { ThreadStream, ThreadStreamSkeleton } from "./ThreadStream";
  */
 function HeaderSkeleton() {
   return (
-    <header className="q-th-head" data-view-keep="">
+    <header className="q-th-head">
       <div className="q-th-titles q-skel-wait">
         <Skeleton height={12} className="mb-2 w-60" />
         <Skeleton height={10} className="w-90 max-w-full" />
@@ -177,8 +177,8 @@ export function ThreadPane({ threadId }: { threadId: string }) {
 
   // The phone's panel sheet sits beside the pane. Every state below returns
   // the same shape (the pane, then the sheet or nothing), so the pane's
-  // <main> is never remounted as a thread goes from loading to loaded: a
-  // remount mid-open would drop the view's fade and redraw it from nothing.
+  // <main> is never remounted as a thread goes from loading to loaded: the
+  // header stays where it is while the stream fills in.
   const sheet =
     isPhone && phonePanel && summary ? (
       <PhonePanelSheet

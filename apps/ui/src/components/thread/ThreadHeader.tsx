@@ -280,7 +280,7 @@ export function ThreadHeader({
       <>
         {renameDialog}
         {gitActions(false)}
-        <div className="q-ph-nav" data-view-keep="">
+        <div className="q-ph-nav">
           <button type="button" className="navbtn" aria-label={t("header.back")} onClick={onBack}>
             <ChevronLeftIcon className="q-icon s22 -ms-1" strokeWidth={1.5} aria-hidden />
             {t("header.inbox")}
@@ -311,7 +311,7 @@ export function ThreadHeader({
             {threadMenu}
           </div>
         </div>
-        <div className="q-ph-th-title" data-view-keep="">
+        <div className="q-ph-th-title">
           <div className="q-ph-th-name" title={summary.title}>
             {summary.title}
           </div>
@@ -345,7 +345,7 @@ export function ThreadHeader({
   }
 
   return (
-    <header className="q-th-head" data-view-keep="">
+    <header className="q-th-head">
       {renameDialog}
       <SidebarReveal />
       <div className="q-th-titles">

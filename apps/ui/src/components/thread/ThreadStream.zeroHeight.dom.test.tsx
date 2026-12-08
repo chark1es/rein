@@ -5,8 +5,8 @@ import { afterEach, beforeAll, describe, expect, it } from "vitest";
 import type { ThreadSummary } from "@/gen";
 import type { StreamTurn } from "@/lib/store/projection";
 import { installPopupStubs, stubPhoneLayout } from "@/test/popups";
-import { ThreadStream } from "./ThreadStream";
 import { measuredOrViewport } from "./streamRect";
+import { ThreadStream } from "./ThreadStream";
 
 function turn(index: number): StreamTurn {
   return {

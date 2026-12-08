@@ -787,7 +787,7 @@ describe("switching computers (round 3)", () => {
 describe("opening a thread (ADR-101)", () => {
   /** A `get_thread` answer the test releases by hand. */
   function heldAnswer(): { release: () => void } {
-    let release = () => undefined as void;
+    let release: () => void = () => undefined;
     const gate = new Promise<void>((resolve) => {
       release = resolve;
     });
@@ -860,7 +860,7 @@ describe("opening a thread (ADR-101)", () => {
     const app = await boot(await savedCache());
     connect(ready());
     await flush();
-    let answered = () => undefined as void;
+    let answered: () => void = () => undefined;
     fake.answers.set(
       "visit_thread",
       () =>
