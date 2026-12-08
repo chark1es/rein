@@ -34,6 +34,22 @@ function createdAt(thread: ThreadSummary): number {
   return Date.parse(thread.created_at ?? thread.last_activity) || 0;
 }
 
+/**
+ * The side chat the panel shows for `parentId`: the one the person picked
+ * (`null` picked the ask form), or until they pick, one waiting for an
+ * answer from them, else the newest. `null` shows the ask form.
+ */
+export function shownSideChat(
+  threads: Readonly<Record<string, ThreadSummary>>,
+  parentId: string,
+  chosen: string | null | undefined,
+): ThreadSummary | null {
+  if (chosen === null) return null;
+  if (chosen !== undefined) return threads[chosen] ?? null;
+  const sideChats = sideChatsOf(threads, parentId);
+  return sideChats.find((side) => side.agent_state === "awaiting_approval") ?? sideChats[0] ?? null;
+}
+
 /** Whether a thread is a side chat (never a top-level row). */
 export function isSideChat(thread: Pick<ThreadSummary, "side_chat_of">): boolean {
   return thread.side_chat_of != null;

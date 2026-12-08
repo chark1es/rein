@@ -26,7 +26,14 @@ vi.mock("@/lib/store/appStore", async (importOriginal) => ({
 import { ThreadExtrasDialogs } from "@/features/threads/ThreadExtrasDialogs";
 import { sendAsSideChat } from "./composerSideChat";
 import { SideChatPanel } from "./SideChatPanel";
-import { openSideChatAsk, selectSideChat, selectedSideChat, useSideChatAsk } from "./sideChatStore";
+import {
+  openSideChatAsk,
+  openThreadOrSideChat,
+  selectedSideChat,
+  selectSideChat,
+  useSideChatAsk,
+  visibleSideChat,
+} from "./sideChatStore";
 
 function summary(overrides: Partial<ThreadSummary> = {}): ThreadSummary {
   return {
@@ -310,10 +317,83 @@ describe("Ask a side question from another thread's menu", () => {
     });
     fireEvent.click(screen.getByRole("button", { name: "Ask" }));
 
-    await vi.waitFor(() => expect(getState().ui.route).toEqual({ kind: "thread", threadId: "parent" }));
+    await vi.waitFor(() =>
+      expect(getState().ui.route).toEqual({ kind: "thread", threadId: "parent" }),
+    );
     expect(getState().ui.selectedThreadId).toBe("parent");
     expect(getState().ui.layout.panelOpen).toBe(true);
     expect(getState().ui.layout.panelTab).toBe("side-chat");
     expect(selectedSideChat("parent")).toBe("side_new");
+  });
+});
+
+describe("a side chat that needs the person", () => {
+  const approval: TurnItem = {
+    kind: "approval",
+    itemId: "ap1",
+    approvalId: "approval_1",
+    approvalKind: "command",
+    prompt: "bun test",
+    options: [],
+  } as TurnItem;
+
+  function seedWaiting() {
+    const parent = summary();
+    const older = summary({
+      thread_id: "side_0",
+      title: "older question",
+      side_chat_of: "parent",
+      forked_from: { thread_id: "parent", turn_id: "t1" },
+      agent_state: "awaiting_approval",
+      created_at: "2026-01-01T10:01:00.000Z",
+    } as Partial<ThreadSummary>);
+    const newer = summary({
+      thread_id: "side_1",
+      title: "newer question",
+      side_chat_of: "parent",
+      forked_from: { thread_id: "parent", turn_id: "t1" },
+      created_at: "2026-01-01T10:02:00.000Z",
+    } as Partial<ThreadSummary>);
+    seed([parent, older, newer], {
+      parent: parentTurns,
+      side_0: [
+        ...parentTurns,
+        turn("cue:q", [say("q1", "older question", "user")], { forkTurnId: "t9" }),
+        turn("t9", [approval, { kind: "limit", itemId: "l1", resetAt: null, autoResume: false }], {
+          status: "running",
+        }),
+      ],
+      side_1: parentTurns,
+    });
+    return parent;
+  }
+
+  it("shows its approval card, without the open thread's chords, and its limit notice", () => {
+    const parent = seedWaiting();
+    selectSideChat("parent", "side_0");
+    render(<SideChatPanel thread={parent} />);
+    const card = screen.getByRole("region", { name: "Approval request" });
+    expect(card.textContent).toContain("bun test");
+    expect(screen.getByRole("button", { name: /^Approve/ })).toBeTruthy();
+    expect(card.querySelector("kbd")).toBeNull();
+    expect(screen.getByText("Usage limit hit.")).toBeTruthy();
+  });
+
+  it("opens from a notification in its parent's Side chat tab, and counts as on screen there", () => {
+    seedWaiting();
+    openThreadOrSideChat("side_0");
+    expect(getState().ui.route).toEqual({ kind: "thread", threadId: "parent" });
+    expect(getState().ui.layout.panelTab).toBe("side-chat");
+    expect(visibleSideChat()).toBe("side_0");
+
+    const state = getState();
+    store.setState({
+      ...state,
+      ui: { ...state.ui, layout: { ...state.ui.layout, panelTab: "changes" } },
+    });
+    expect(visibleSideChat()).toBeNull();
+
+    openThreadOrSideChat("parent");
+    expect(getState().ui.route).toEqual({ kind: "thread", threadId: "parent" });
   });
 });

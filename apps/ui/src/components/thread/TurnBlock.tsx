@@ -137,7 +137,13 @@ function untilReset(resetAt: string | null, now = Date.now()): string | null {
   return formatDuration(then - now);
 }
 
-function LimitItemView({ resetAt, autoResume }: { resetAt: string | null; autoResume: boolean }) {
+export function LimitItemView({
+  resetAt,
+  autoResume,
+}: {
+  resetAt: string | null;
+  autoResume: boolean;
+}) {
   const { t } = useTranslation("thread");
   const time = untilReset(resetAt);
   return (

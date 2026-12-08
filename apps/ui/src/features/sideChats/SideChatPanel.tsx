@@ -9,7 +9,9 @@ import { useTranslation } from "react-i18next";
 
 import { AgentGlyph } from "@/components/agent/AgentGlyph";
 import { ChipSelect } from "@/components/common/ChipSelect";
+import { ApprovalCard } from "@/components/thread/ApprovalCard";
 import { Markdown } from "@/components/thread/Markdown";
+import { LimitItemView } from "@/components/thread/TurnBlock";
 import { Textarea } from "@/components/ui/textarea";
 import { Tip } from "@/components/ui/tooltip";
 import { citeIntoComposer } from "@/features/composer/cite";
@@ -21,7 +23,13 @@ import { ensureThread, openThread, sendMessage, useApp, visitThread } from "@/li
 import type { StreamTurn } from "@/lib/store/projection";
 import { visibleTurnItems } from "@/lib/toolCallMode";
 import { selectSideChat, useSelectedSideChat } from "./sideChatStore";
-import { lastReplyText, sideChatStart, sideChatsOf, sideChatTurns } from "./sideChats";
+import {
+  lastReplyText,
+  shownSideChat,
+  sideChatStart,
+  sideChatsOf,
+  sideChatTurns,
+} from "./sideChats";
 
 const NO_TURNS: StreamTurn[] = [];
 
@@ -38,14 +46,10 @@ export function SideChatPanel({ thread }: { thread: ThreadSummary }) {
     [threads, thread.thread_id],
   );
   const chosen = useSelectedSideChat(thread.thread_id);
-  // Until the person picks, the newest side chat shows; none shows the form.
-  const selectedId =
-    chosen === undefined
-      ? (sideChats[0]?.thread_id ?? null)
-      : chosen && threads[chosen]
-        ? chosen
-        : null;
-  const selected = selectedId ? threads[selectedId] : undefined;
+  // Until the person picks, one waiting for them shows, else the newest;
+  // none shows the form.
+  const selected = shownSideChat(threads, thread.thread_id, chosen) ?? undefined;
+  const selectedId = selected?.thread_id ?? null;
 
   const options = sideChats.map((side) => ({ value: side.thread_id, label: side.title }));
 
@@ -213,6 +217,12 @@ function SideChatView({ parent, side }: { parent: ThreadSummary; side: ThreadSum
                   <p key={item.itemId} className="q-side-err">
                     {item.message}
                   </p>
+                ) : item.kind === "limit" ? (
+                  <LimitItemView
+                    key={item.itemId}
+                    resetAt={item.resetAt}
+                    autoResume={item.autoResume}
+                  />
                 ) : null,
               )}
               {answer ? (
@@ -230,6 +240,10 @@ function SideChatView({ parent, side }: { parent: ThreadSummary; side: ThreadSum
             </div>
           );
         })}
+        {/* Side chats inherit the thread's approval mode, so a command or a
+            question can wait on the person here. The approve chords belong
+            to the open thread's own card. */}
+        <ApprovalCard threadId={side.thread_id} shortcuts={false} />
         {running ? (
           <div className="q-live-line">
             <AgentGlyph glyph={glyphForThread(side, online)} size={14} />

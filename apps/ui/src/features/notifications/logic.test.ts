@@ -947,6 +947,28 @@ describe("host offline", () => {
     ).toEqual([]);
   });
 
+  it("is already visible when the side chat shows in the open thread's panel", () => {
+    const draft = {
+      key: "thread:side_1",
+      kind: "approval" as const,
+      title: "why is CI red?",
+      body: "",
+      threadId: "side_1",
+    };
+    expect(
+      alreadyVisible(
+        draft,
+        focus({ windowFocused: true, openThreadId: "parent", openSideChatId: "side_1" }),
+      ),
+    ).toBe(true);
+    expect(
+      alreadyVisible(
+        draft,
+        focus({ windowFocused: true, openThreadId: "parent", openSideChatId: null }),
+      ),
+    ).toBe(false);
+  });
+
   it("is already visible when the hosts page is open", () => {
     expect(
       alreadyVisible(

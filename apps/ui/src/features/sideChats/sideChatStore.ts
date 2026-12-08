@@ -5,6 +5,7 @@
 import { useSyncExternalStore } from "react";
 
 import { getState, openThread, setPanelTab } from "@/lib/store/appStore";
+import { shownSideChat } from "./sideChats";
 
 let selected: Readonly<Record<string, string | null>> = {};
 const listeners = new Set<() => void>();
@@ -53,6 +54,35 @@ export function showSideChat(parentId: string, sideChatId: string | null): void 
   const route = getState().ui.route;
   if (route.kind !== "thread" || route.threadId !== parentId) openThread(parentId);
   setPanelTab("side-chat");
+}
+
+/**
+ * Opens a thread named by a notification: a side chat opens where it is
+ * shown (its parent's Side chat tab, or its own screen on a phone), since it
+ * has no row of its own (ADR-112).
+ */
+export function openThreadOrSideChat(threadId: string): void {
+  const parentId = getState().threads[threadId]?.side_chat_of;
+  if (parentId) showSideChat(parentId, threadId);
+  else openThread(threadId);
+}
+
+/**
+ * The side chat on screen beside the open thread, or `null`: the right
+ * panel is open on its Side chat tab. A person looking at it needs no
+ * notification for it.
+ */
+export function visibleSideChat(): string | null {
+  const state = getState();
+  const route = state.ui.route;
+  const layout = state.ui.layout;
+  if (route.kind !== "thread" || !layout.panelOpen || layout.panelTab !== "side-chat") {
+    return null;
+  }
+  return (
+    shownSideChat(state.threads, route.threadId, selectedSideChat(route.threadId))?.thread_id ??
+    null
+  );
 }
 
 let asking: string | null = null;

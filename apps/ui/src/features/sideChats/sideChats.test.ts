@@ -8,6 +8,7 @@ import {
   lastReplyText,
   latestFinishedTurn,
   parseSideChatCommand,
+  shownSideChat,
   sideChatsOf,
   sideChatTurns,
 } from "./sideChats";
@@ -117,6 +118,21 @@ describe("side chats are nested under their thread", () => {
       "side_2",
       "side_1",
     ]);
+  });
+
+  it("shows the one waiting for the person until they pick, else the newest", () => {
+    const waiting = { ...older, agent_state: "awaiting_approval" as const };
+    expect(shownSideChat({ parent, side_1: waiting, side_2: newer }, "parent", undefined)).toBe(
+      waiting,
+    );
+    expect(shownSideChat({ parent, side_1: older, side_2: newer }, "parent", undefined)).toBe(
+      newer,
+    );
+    expect(shownSideChat({ parent, side_1: waiting, side_2: newer }, "parent", "side_2")).toBe(
+      newer,
+    );
+    expect(shownSideChat({ parent, side_1: waiting }, "parent", null)).toBeNull();
+    expect(shownSideChat({ parent }, "parent", "gone")).toBeNull();
   });
 
   it("never shows a side chat as a sidebar row", () => {

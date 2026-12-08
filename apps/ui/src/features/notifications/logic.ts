@@ -42,6 +42,8 @@ export type NotificationDraft = {
 export type FocusSnapshot = {
   windowFocused: boolean;
   openThreadId: ThreadId | null;
+  /** The side chat shown beside the open thread, in its right panel (ADR-112). */
+  openSideChatId?: ThreadId | null;
   connection: ConnectionStatus;
 };
 
@@ -92,7 +94,10 @@ export function alreadyVisible(draft: NotificationDraft, focus: FocusSnapshot): 
   // A host going offline is shown in the hosts list and the status bar. The
   // person is in the app; do not also pull them out of it.
   if (draft.kind === "host_offline") return true;
-  return draft.threadId !== null && focus.openThreadId === draft.threadId;
+  return (
+    draft.threadId !== null &&
+    (focus.openThreadId === draft.threadId || focus.openSideChatId === draft.threadId)
+  );
 }
 
 /**
