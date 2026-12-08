@@ -452,6 +452,11 @@ export class SecureTransport implements Transport {
   private settleReplacement(states: ReadonlyArray<string>): void {
     const race = this.replacement;
     if (!race) return;
+    // A machine-list refresh withdrew the route: there is no race left.
+    if (this.retired.has(race.index) || this.retired.has(race.of)) {
+      this.replacement = null;
+      return;
+    }
     const live = this.livePaths();
     const stateOf = (index: number) => states[live.indexOf(index)];
     const replacement = stateOf(race.index);
@@ -535,9 +540,10 @@ export class SecureTransport implements Transport {
 
       const resolved = await this.resolveConfig();
       // A wake may have replaced this transport while its config was being
-      // resolved. A cancelled attempt must not create wasm state, sockets or
-      // timers behind the replacement's back.
-      if (this.closedByUs) return;
+      // resolved, or Connect's answer closed it (`confirmInBackground`). A
+      // cancelled attempt must not create wasm state, sockets or timers
+      // behind the replacement's back.
+      if (this.closedByUs || this.notifiedClose) return;
       if (!resolved) {
         if (this.options.remote) {
           this.finishClose(1011, "No route to this machine is available.", false, {

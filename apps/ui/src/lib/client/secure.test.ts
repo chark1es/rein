@@ -806,6 +806,21 @@ describe("secure transport admission confirmed beside the dial (ADR-113)", () =>
     });
   });
 
+  it("opens nothing when Connect's refusal arrives before the paths are dialed", async () => {
+    await withSockets(async () => {
+      const { frames } = start({
+        remote: remote([lan], "test.confirm.early"),
+        admit: async () => true,
+        confirmAdmission: async () => false,
+      });
+      await waitFor(() => frames.length === 1);
+      await flush();
+      expect(frames[0]).toMatchObject({ code: 4403, error: { kind: "relayHostDisabled" } });
+      expect(FakeSocket.instances).toEqual([]);
+      expect(cores).toEqual([]);
+    });
+  });
+
   it("leaves a machine Connect says was switched off while the optimistic dial is in flight", async () => {
     await withSockets(async () => {
       let confirm: (ok: boolean) => void = () => undefined;
@@ -945,6 +960,54 @@ describe("secure transport on resume (ADR-113)", () => {
         expect(core.calls.filter(([name]) => name === "send")).toHaveLength(1);
         expect(cores).toHaveLength(1);
         expect(frames).toEqual([]);
+        transport.close();
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+  });
+
+  it("ends a race whose route a machine-list refresh withdrew, so the next resume races again", async () => {
+    await withSockets(async () => {
+      vi.useFakeTimers();
+      try {
+        const tailnet = { kind: "tailscale" as const, endpoint: "ws://100.64.0.9:47810/secure" };
+        let latest: Array<{ kind: "direct" | "tailscale" | "relay"; endpoint: string }> = [lan];
+        const { transport } = start({ remote: remote([lan], "test.resume.moved", () => latest) });
+        await waitFor(() => FakeSocket.instances.length === 1);
+        const core = cores[0] as FakeCore;
+        (FakeSocket.instances[0] as FakeSocket).accept();
+        (core.callbacks.ticket as (token: string) => void)("22".repeat(32));
+        (core.callbacks.status as (json: string) => void)(online(["active"]));
+        await flush();
+
+        transport.resume();
+        await vi.advanceTimersByTimeAsync(150);
+        expect(added(core)).toHaveLength(1);
+
+        // The machine moved to its tailnet address meanwhile.
+        latest = [tailnet];
+        (core.callbacks.redial as (index: number) => void)(0);
+        await flush();
+        expect(core.calls).toContainEqual(["remove_path", 0, expect.any(Number)]);
+        expect(core.calls).toContainEqual(["remove_path", 1, expect.any(Number)]);
+        const moved = {
+          session_id: "11".repeat(16),
+          state: "online",
+          active: tailnet,
+          candidates: [{ ...tailnet, state: "active", rtt_ms: null, encrypted: true }],
+          switched: true,
+          detail: null,
+        };
+        (core.callbacks.status as (json: string) => void)(JSON.stringify(moved));
+        await flush();
+
+        // The refresh added the tailnet path; the next resume races beside it.
+        expect(added(core)).toHaveLength(2);
+        transport.resume();
+        await vi.advanceTimersByTimeAsync(150);
+        expect(added(core)).toHaveLength(3);
+        expect(added(core).at(-1)).toEqual(["add_path", "tailscale", tailnet.endpoint]);
         transport.close();
       } finally {
         vi.useRealTimers();
