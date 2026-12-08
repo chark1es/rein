@@ -115,7 +115,9 @@ impl Identity {
     #[cfg_attr(target_os = "macos", allow(dead_code))]
     fn is_image(&self, image: &Path, key: impl Fn(&Path) -> String) -> bool {
         let image = key(image);
-        self.images().iter().any(|candidate| key(candidate) == image)
+        self.images()
+            .iter()
+            .any(|candidate| key(candidate) == image)
     }
 }
 

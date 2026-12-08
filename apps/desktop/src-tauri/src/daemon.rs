@@ -560,16 +560,38 @@ fn check_takeover(app: &AppHandle) -> bool {
     if !app.state::<Quitting>().may_spawn_sidecar() {
         return false;
     }
-    let Some(health) = read_health(LOCAL_PORT, TAKEOVER_HEALTH_TIMEOUT) else {
-        // Nothing answers: the normal start runs this app's own.
+    let health = read_health(LOCAL_PORT, TAKEOVER_HEALTH_TIMEOUT);
+    if health.is_none() && !port_held(LOCAL_PORT) {
+        // Nothing holds the port: the normal start runs this app's own.
         return false;
-    };
+    }
     let Some(identity) = bundled_identity() else {
         return false;
     };
-    let leftovers = find_leftovers(app, &identity);
+    // Found by executable, so a leftover that does not answer still counts.
+    let leftovers = match find_leftovers(app, &identity) {
+        Ok(leftovers) => leftovers,
+        Err(error) => {
+            diagnostics::warn(&format!(
+                "could not look for a reind left by an earlier launch ({error}); \
+                 using the daemon on the local port as it is"
+            ));
+            return false;
+        }
+    };
     let version = app.package_info().version.to_string();
-    match takeover::decide(&health, leftovers.len(), &version) {
+    let theirs = health
+        .as_ref()
+        .and_then(|health| health.version.clone())
+        .unwrap_or_else(|| "of an unknown version".to_owned());
+    match takeover::decide(health.as_ref(), leftovers.len(), &version) {
+        Takeover::Keep if health.is_none() => {
+            diagnostics::warn(
+                "a daemon holds the local port but does not answer, and it is not this \
+                 install's; it is left running",
+            );
+            false
+        }
         Takeover::Keep => false,
         Takeover::Foreign { version: theirs } => {
             diagnostics::warn(&format!(
@@ -581,17 +603,15 @@ fn check_takeover(app: &AppHandle) -> bool {
         }
         Takeover::Replace => {
             diagnostics::info(&format!(
-                "replacing reind {} left by an earlier launch with this app's {version}",
-                health.version.as_deref().unwrap_or("of an unknown version")
+                "replacing reind {theirs} left by an earlier launch with this app's {version}"
             ));
             stop_leftovers(&identity, &leftovers);
             false
         }
         Takeover::ReplaceWhenIdle { active_turns } => {
             diagnostics::info(&format!(
-                "reind {} left by an earlier launch runs {active_turns} turn(s); it is \
-                 replaced with this app's {version} once they finish",
-                health.version.as_deref().unwrap_or("of an unknown version")
+                "reind {theirs} left by an earlier launch runs {active_turns} turn(s); it \
+                 is replaced with this app's {version} once they finish"
             ));
             true
         }
@@ -606,18 +626,25 @@ fn replace_when_idle(
     app: AppHandle,
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> {
     Box::pin(async move {
+        let mut silent_polls = 0;
         loop {
             tokio::time::sleep(TAKEOVER_IDLE_POLL).await;
             if !app.state::<Quitting>().may_spawn_sidecar() {
                 return;
             }
-            let health = tauri::async_runtime::spawn_blocking(|| {
-                read_health(LOCAL_PORT, TAKEOVER_HEALTH_TIMEOUT)
+            let (health, held) = tauri::async_runtime::spawn_blocking(|| {
+                let health = read_health(LOCAL_PORT, TAKEOVER_HEALTH_TIMEOUT);
+                let held = health.is_some() || port_held(LOCAL_PORT);
+                (health, held)
             })
             .await
-            .ok()
-            .flatten();
-            if takeover::idle_now(health.as_ref()) {
+            .unwrap_or((None, true));
+            silent_polls = if health.is_some() {
+                0
+            } else {
+                silent_polls + 1
+            };
+            if takeover::may_replace(health.as_ref(), held, silent_polls) {
                 break;
             }
         }
@@ -626,9 +653,15 @@ fn replace_when_idle(
             if !handle.state::<Quitting>().may_spawn_sidecar() {
                 return;
             }
-            if let Some(identity) = bundled_identity() {
-                let leftovers = find_leftovers(&handle, &identity);
-                stop_leftovers(&identity, &leftovers);
+            let Some(identity) = bundled_identity() else {
+                return;
+            };
+            match find_leftovers(&handle, &identity) {
+                Ok(leftovers) => stop_leftovers(&identity, &leftovers),
+                Err(error) => diagnostics::warn(&format!(
+                    "could not look for the earlier launch's reind again ({error}); \
+                     leaving it running"
+                )),
             }
         })
         .await;
@@ -646,24 +679,26 @@ fn bundled_identity() -> Option<leftovers::Identity> {
 }
 
 /// The processes running this install's bundled binary that this launch did
-/// not start.
-fn find_leftovers(app: &AppHandle, identity: &leftovers::Identity) -> Vec<u32> {
+/// not start; `Err` when the process list could not be read in time, which
+/// the caller reports rather than taking for "none".
+fn find_leftovers(app: &AppHandle, identity: &leftovers::Identity) -> Result<Vec<u32>, String> {
     let own = lock(&app.state::<DaemonState>().sidecar)
         .as_ref()
         .map(|sidecar| sidecar.pid);
     let deadline = Instant::now() + shutdown::UPDATE_STOP_BUDGET;
     let finder = identity.clone();
     match shutdown::within(deadline, move || finder.find()) {
-        Some(Ok(pids)) => pids.into_iter().filter(|pid| Some(*pid) != own).collect(),
-        Some(Err(error)) => {
-            diagnostics::warn(&format!("could not look for an earlier reind: {error}"));
-            Vec::new()
-        }
-        None => {
-            diagnostics::warn("the process list did not answer in time");
-            Vec::new()
-        }
+        Some(Ok(pids)) => Ok(pids.into_iter().filter(|pid| Some(*pid) != own).collect()),
+        Some(Err(error)) => Err(error),
+        None => Err("the process list did not answer in time".to_owned()),
     }
+}
+
+/// Whether anything accepts a connection on a loopback port, answering or
+/// not.
+fn port_held(port: u16) -> bool {
+    let address = SocketAddr::from(([127, 0, 0, 1], port));
+    TcpStream::connect_timeout(&address, HEALTH_TIMEOUT).is_ok()
 }
 
 /// Stops each leftover, gracefully where the platform allows, and waits for
