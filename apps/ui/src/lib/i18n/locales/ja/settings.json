@@ -67,6 +67,7 @@
     "daemonVersion": "デーモンのバージョン",
     "updates": "アップデート",
     "mobileUpdates": "モバイル版は App Store と Google Play でアップデートされます。",
+    "mobileUpdatesOta": "アプリは App Store と Google Play で更新されます。インターフェースは自動でも更新されます。",
     "webUpdates": "Web 版は、ホストが新しいバージョンを配信したときに更新されます。",
     "available": "rein {{version}} が利用可能です",
     "upToDate": "最新の状態です",

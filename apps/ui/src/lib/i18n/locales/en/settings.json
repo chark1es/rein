@@ -69,6 +69,7 @@
     "daemonVersion": "Daemon version",
     "updates": "Updates",
     "mobileUpdates": "Mobile updates come through the App Store and Google Play.",
+    "mobileUpdatesOta": "The app updates through the App Store and Google Play. Its interface also updates on its own.",
     "webUpdates": "The web build updates when its host serves a new version.",
     "available": "rein {{version}} is available",
     "upToDate": "You're up to date",

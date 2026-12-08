@@ -14,6 +14,7 @@ import {
   useAppUpdate,
 } from "./appUpdateStore";
 import { PhoneInterfaceRows } from "./PhoneInterface";
+import { usePhoneOta } from "./phoneOtaStore";
 
 function checkedLabel(checkedAtMs: number, now = Date.now()): string {
   if (now - checkedAtMs < 60_000) return i18n.t("settings:about.justNow");
@@ -80,6 +81,8 @@ export function AboutSettings() {
   const pending = useAppUpdate((view) => view.pending);
   const held = useAppUpdate((view) => view.restartHeld);
   const daemonVersion = useApp((state) => state.serverVersion);
+  // A phone build with interface updates on (ADR-120); off, only the stores update it.
+  const phoneOta = usePhoneOta((view) => view.status?.enabled === true);
   const shell = updateShell();
 
   if (!supported || !update) {
@@ -100,7 +103,11 @@ export function AboutSettings() {
           <div className="lab">
             <div className="t">{t("about.updates")}</div>
             <div className="s">
-              {shell === "mobile" ? t("about.mobileUpdates") : t("about.webUpdates")}
+              {shell !== "mobile"
+                ? t("about.webUpdates")
+                : phoneOta
+                  ? t("about.mobileUpdatesOta")
+                  : t("about.mobileUpdates")}
             </div>
           </div>
         </div>

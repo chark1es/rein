@@ -67,6 +67,7 @@
     "daemonVersion": "守护进程版本",
     "updates": "更新",
     "mobileUpdates": "移动端通过 App Store 和 Google Play 更新。",
+    "mobileUpdatesOta": "应用通过 App Store 和 Google Play 更新，界面也会自行更新。",
     "webUpdates": "网页版会在其主机提供新版本时更新。",
     "available": "rein {{version}} 已可用",
     "upToDate": "已是最新版本",
