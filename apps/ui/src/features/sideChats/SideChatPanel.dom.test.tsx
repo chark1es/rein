@@ -6,6 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ThreadSummary } from "@/gen";
 import { getState, store, visitThread } from "@/lib/store/appStore";
 import { createThreadLog, type StreamTurn, type TurnItem } from "@/lib/store/projection";
+import { setThreadToolCallMode } from "@/lib/toolCallMode";
 
 const extras = vi.hoisted(() => ({
   startSideChat: vi.fn(async () => "side_new" as string | null),
@@ -134,6 +135,7 @@ afterEach(() => {
   cleanup();
   store.setState(initial);
   selectSideChat("parent", null);
+  setThreadToolCallMode("side_1", null);
 });
 
 describe("the Side chat tab", () => {
@@ -154,11 +156,12 @@ describe("the Side chat tab", () => {
       ],
     });
     selectSideChat("parent", "side_1");
+    setThreadToolCallMode("side_1", "zen");
     render(<SideChatPanel thread={parent} />);
 
     expect(screen.queryByText("Looking into it.")).toBeNull();
     expect(screen.getByText("why is CI red?", { selector: ".q-side-q" })).toBeTruthy();
-    // Zen: the final reply only.
+    // The side chat's own mode, Zen here: the final reply only.
     expect(screen.queryByText("Checking the logs.")).toBeNull();
     expect(screen.getByText("The lint step fails.")).toBeTruthy();
 
@@ -166,6 +169,45 @@ describe("the Side chat tab", () => {
     const restore = getState().ui.composerRestore;
     expect(restore?.threadId).toBe("parent");
     expect(restore?.prompt).toBe("> The lint step fails.\n\n");
+  });
+
+  it("follows the side chat's own tool-call mode, not a fixed Zen", () => {
+    const parent = summary();
+    const side = summary({
+      thread_id: "side_1",
+      side_chat_of: "parent",
+      forked_from: { thread_id: "parent", turn_id: "t1" },
+    });
+    const read: TurnItem = {
+      kind: "tool",
+      itemId: "call_1",
+      toolCall: {
+        tool_call_id: "call_1",
+        name: "Read",
+        status: "completed",
+        summary: "Read ci.yml",
+        input: { path: "/work/rein/ci.yml" },
+        output: "lint: biome",
+        started_at: "2026-01-01T10:03:00Z",
+        completed_at: "2026-01-01T10:03:00.200Z",
+      },
+    } as TurnItem;
+    seed([parent, side], {
+      parent: parentTurns,
+      side_1: [
+        ...parentTurns,
+        turn("cue:q", [say("q1", "why is CI red?", "user")], { forkTurnId: "t9" }),
+        turn("t9", [say("a8", "Checking the logs."), read, say("a9", "The lint step fails.")]),
+      ],
+    });
+    selectSideChat("parent", "side_1");
+    setThreadToolCallMode("side_1", "all");
+    render(<SideChatPanel thread={parent} />);
+
+    // Show all: the intermediate reply and the tool call are on screen too.
+    expect(screen.getByText("Checking the logs.")).toBeTruthy();
+    expect(screen.getByText(/Read ci\.yml/)).toBeTruthy();
+    expect(screen.getByText("The lint step fails.")).toBeTruthy();
   });
 
   it("keeps /btw typed in the follow-up field instead of sending it as words", () => {

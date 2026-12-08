@@ -4,13 +4,22 @@ import {
   QuoteIcon,
   SquareArrowOutUpRightIcon,
 } from "lucide-react";
-import { type FormEvent, type KeyboardEvent, useEffect, useMemo, useRef, useState } from "react";
+import {
+  type FormEvent,
+  type KeyboardEvent,
+  type ReactNode,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import { useTranslation } from "react-i18next";
 
 import { AgentGlyph } from "@/components/agent/AgentGlyph";
 import { ChipSelect } from "@/components/common/ChipSelect";
 import { ApprovalCard } from "@/components/thread/ApprovalCard";
 import { Markdown } from "@/components/thread/Markdown";
+import { ToolGroup } from "@/components/thread/ToolCard";
 import { LimitItemView } from "@/components/thread/TurnBlock";
 import { Textarea } from "@/components/ui/textarea";
 import { Tip } from "@/components/ui/tooltip";
@@ -20,9 +29,9 @@ import type { ThreadSummary } from "@/gen";
 import { glyphForThread, isTurnRunning } from "@/lib/agent";
 import { isUnread } from "@/lib/inbox";
 import { ensureThread, openThread, sendMessage, useApp, visitThread } from "@/lib/store/appStore";
-import type { StreamTurn } from "@/lib/store/projection";
+import type { StreamTurn, ToolItem } from "@/lib/store/projection";
 import { pushToast } from "@/lib/toast";
-import { visibleTurnItems } from "@/lib/toolCallMode";
+import { type ToolCallMode, useThreadToolCallMode, visibleTurnItems } from "@/lib/toolCallMode";
 import { selectSideChat, useSelectedSideChat } from "./sideChatStore";
 import {
   lastReplyText,
@@ -168,6 +177,9 @@ function SideChatView({ parent, side }: { parent: ThreadSummary; side: ThreadSum
   const turns = useApp((state) => state.logs[side.thread_id]?.turns ?? NO_TURNS);
   const online = useApp((state) => state.hosts[side.host]?.online ?? false);
   const own = sideChatTurns(turns, side.forked_from?.turn_id ?? null);
+  // The side chat's own tool-call mode on this device (its header's choice
+  // when opened as a thread), else the device setting, like any thread.
+  const toolCallMode = useThreadToolCallMode(side.thread_id);
   const [reply, setReply] = useState("");
   const endRef = useRef<HTMLDivElement | null>(null);
 
@@ -208,31 +220,10 @@ function SideChatView({ parent, side }: { parent: ThreadSummary; side: ThreadSum
     <>
       <div className="q-rp-body q-scroll q-side-chat">
         {own.map((turn) => {
-          const items = visibleTurnItems(turn.items, "zen", turn.status);
           const answer = turn.status !== "running" ? lastReplyText(turn) : null;
           return (
             <div key={turn.id} className="q-side-turn">
-              {items.map((item) =>
-                item.kind === "message" ? (
-                  item.role === "user" ? (
-                    <p key={item.itemId} className="q-side-q">
-                      {item.text}
-                    </p>
-                  ) : (
-                    <Markdown key={item.itemId} text={item.text} className="q-side-a" />
-                  )
-                ) : item.kind === "error" ? (
-                  <p key={item.itemId} className="q-side-err">
-                    {item.message}
-                  </p>
-                ) : item.kind === "limit" ? (
-                  <LimitItemView
-                    key={item.itemId}
-                    resetAt={item.resetAt}
-                    autoResume={item.autoResume}
-                  />
-                ) : null,
-              )}
+              {sideTurnContent(turn, side.thread_id, toolCallMode)}
               {answer ? (
                 <div className="q-side-actions">
                   <button
@@ -293,4 +284,58 @@ function SideChatView({ parent, side }: { parent: ThreadSummary; side: ThreadSum
       </form>
     </>
   );
+}
+
+/**
+ * One side-chat turn as the mode shows it: questions, replies, errors and
+ * limits, with runs of tool calls folded into one group as in the thread.
+ */
+function sideTurnContent(turn: StreamTurn, threadId: string, mode: ToolCallMode): ReactNode[] {
+  const content: ReactNode[] = [];
+  let tools: ToolItem[] = [];
+  const flush = () => {
+    if (tools.length === 0) return;
+    const group = tools;
+    tools = [];
+    content.push(
+      <ToolGroup
+        key={`tools:${group[0]?.itemId}`}
+        calls={group.map((item) => item.toolCall)}
+        scope={`${threadId}/${turn.id}`}
+      />,
+    );
+  };
+  for (const item of visibleTurnItems(turn.items, mode, turn.status)) {
+    if (item.kind === "tool") {
+      tools.push(item);
+      continue;
+    }
+    if (item.kind === "message") {
+      if (item.role === "assistant" && item.text.trim() === "") continue;
+      flush();
+      content.push(
+        item.role === "user" ? (
+          <p key={item.itemId} className="q-side-q">
+            {item.text}
+          </p>
+        ) : (
+          <Markdown key={item.itemId} text={item.text} className="q-side-a" />
+        ),
+      );
+    } else if (item.kind === "error") {
+      flush();
+      content.push(
+        <p key={item.itemId} className="q-side-err">
+          {item.message}
+        </p>,
+      );
+    } else if (item.kind === "limit") {
+      flush();
+      content.push(
+        <LimitItemView key={item.itemId} resetAt={item.resetAt} autoResume={item.autoResume} />,
+      );
+    }
+  }
+  flush();
+  return content;
 }

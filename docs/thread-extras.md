@@ -83,8 +83,12 @@ folder and permissions. The thread keeps working meanwhile.
   running the thread picks its newest finished turn. If nothing has finished yet, it says so.
 - **Bring the answer back:** **Add to chat** under a reply quotes it into the thread's composer,
   below anything you had typed.
-- The panel shows the question and the final reply (like Zen below), and a field to reply in the
-  side chat. **Open as a thread** shows the whole side chat in the main view.
+- The panel shows the side chat's own turns (not the history it copied) as your **Tool calls in
+  chat** choice below shows them: the device setting, or the side chat's own choice when you set one
+  after **Open as a thread**. A field under them replies in the side chat. **Open as a thread** shows
+  the whole side chat in the main view.
+- In a desktop window too narrow for the panel beside a readable thread, a side chat opens as its
+  own screen instead, as on a phone.
 - A side chat cannot have side chats of its own, and it is not a subagent: stopping or settling the
   thread leaves it alone.
 - **Approvals and questions:** a side chat runs with its thread's permissions, so it can stop for

@@ -7294,7 +7294,10 @@ daemon's `alertable_thread` lets a side chat through for a hand only, and an ans
 while the relay was down is dropped instead of turning back into `working`. The approval card and
 limit notice render in the Side chat tab. Opening a notification for a side chat shows its parent
 with the tab on it (`openThreadOrSideChat`), and a side chat in that tab counts as on screen for
-notification suppression. "Needs you" counts only threads with rows, so side chats are left out
+notification suppression only when the shell actually renders the panel: both ask the same
+`panelPlacement` predicate (phone, draft, maximized, and room beside a 560 px main), so an open
+panel squeezed out of a narrow window never hides a hand. Where the panel cannot fit even with the
+sidebar closed, a side chat opens as its own thread, as on a phone. "Needs you" counts only threads with rows, so side chats are left out
 there rather than folded into their parent: a count must point at something the list can show,
 and the alert plus the tab already carry the hand. A side chat started from another thread's menu
 opens that thread first. A side chat whose first send failed has no way to be removed (rein has no
@@ -7303,8 +7306,8 @@ fork turn and title; nothing of its own journaled, running or queued) instead of
 
 **Tool-call modes** are a device setting (as T3) plus a per-thread override on this device, both in
 local storage; the old boolean is migrated once (Off → Hide all). One pure function,
-`visibleTurnItems`, decides what a turn shows for every mode, and the side-chat panel reuses its Zen
-rule.
+`visibleTurnItems`, decides what a turn shows for every mode; the side-chat panel applies the side
+chat's own mode (its override, else the device setting) like any thread, rather than a fixed one.
 
 **Rows.** `previous_harnesses` is durable on the thread row and updated by each switch (oldest first,
 each once, never the current one). The PR chip is fed by the reads the daemon already makes (link,
