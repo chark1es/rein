@@ -69,9 +69,13 @@ latest finished turn, sees the conversation up to there, and runs on the same ha
 folder and permissions. The thread keeps working meanwhile.
 
 - **Start one:** send `/btw <question>` or `/side <question>` from the thread's composer, choose
-  **Ask a side question…** in the `/` menu, the thread menu or the palette.
+  **Ask a side question…** in the `/` menu, the thread menu or the palette. Asked from another
+  thread's menu or the palette, it opens that thread first, so the new side chat is on screen.
+- **When it cannot start:** `/btw` typed inside a side chat (its own screen or the panel's reply
+  field), or on a computer whose rein predates side chats, stays in the box with a short notice; the
+  command is never sent to the agent as words.
 - **Find it:** on desktop it opens in the right panel's **Side chat** tab, which lists the thread's
-  side chats newest first. On a phone it opens as its own screen. Side chats never appear as rows in
+  side chats newest first and, until you pick one, shows one waiting for you before the newest. On a phone it opens as its own screen. Side chats never appear as rows in
   the sidebar or the phone inbox, but the app keeps them beside the thread list, so the tab and a
   link to a side chat still work after a reload or a reconnect.
 - **Before the transcript loads:** you can ask straight away. When this device has the thread's
@@ -83,9 +87,23 @@ folder and permissions. The thread keeps working meanwhile.
   side chat. **Open as a thread** shows the whole side chat in the main view.
 - A side chat cannot have side chats of its own, and it is not a subagent: stopping or settling the
   thread leaves it alone.
-- A side chat's answer never sends a finished-turn notification and never counts as unread (the
-  tab title and badges skip it); while its panel shows it, it is marked seen. It is never listed
-  among the palette's recent threads.
+- **Approvals and questions:** a side chat runs with its thread's permissions, so it can stop for
+  an approval or a question. The card (and a usage-limit notice) shows in the Side chat tab, with
+  Approve and Deny buttons; the approve chords stay with the open thread's own card.
+- **Notifications:** a side chat never notifies about its progress: no finished, failed or working
+  alert on this device or the phone, and it never counts as unread (the tab title and badges skip
+  it); while its panel shows it, it is marked seen. An approval or a question does notify, on this
+  device and on the phone, because only you can answer it. Opening that notification shows the
+  side chat where it lives: its thread with the Side chat tab open on it (on a phone, its own
+  screen). Nothing notifies while the panel already shows it.
+- **Needs you:** side chats have no row, so they are not counted in the sidebar's or the phone
+  inbox's **Needs you**; their approvals reach you through the notification and the Side chat tab.
+  (Counting them would point at a row that does not exist.)
+- **If the question does not reach it:** when the computer makes the side chat but cannot send the
+  question to it, asking the same question again sends it to that side chat instead of making a
+  second one. rein cannot delete threads, so an empty side chat you never ask again stays listed
+  under its question.
+- It is never listed among the palette's recent threads.
 - After a move or a provider switch, a side chat (and **Fork**) starts from the newest real turn,
   never from the divider.
 

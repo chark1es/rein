@@ -7287,7 +7287,19 @@ at once. `StartSideChat.turn_id` is optional: without it the daemon picks the ne
 journal saw finish, as T3 does, so a client that has not loaded the transcript can still ask. The copy keeps the
 parent's turn ids, so the panel shows only the turns after `forked_from.turn_id`. A side chat of a
 side chat is refused. A move or switch divider is the UI's own row, never a turn a fork can name.
-A side chat never notifies or counts as unread, and its panel visits it while shown.
+A side chat's progress never notifies (finished, failed, working or a limit, in the UI or as a
+daemon alert to the phone) and never counts as unread, and its panel visits it while shown. A
+raised hand (an approval or a question) does alert, since only the person can answer it: the
+daemon's `alertable_thread` lets a side chat through for a hand only, and an answered hand held
+while the relay was down is dropped instead of turning back into `working`. The approval card and
+limit notice render in the Side chat tab. Opening a notification for a side chat shows its parent
+with the tab on it (`openThreadOrSideChat`), and a side chat in that tab counts as on screen for
+notification suppression. "Needs you" counts only threads with rows, so side chats are left out
+there rather than folded into their parent: a count must point at something the list can show,
+and the alert plus the tab already carry the hand. A side chat started from another thread's menu
+opens that thread first. A side chat whose first send failed has no way to be removed (rein has no
+thread delete), so `start_side_chat` asks the same question again in that side chat (same parent,
+fork turn and title; nothing of its own journaled, running or queued) instead of forking another.
 
 **Tool-call modes** are a device setting (as T3) plus a per-thread override on this device, both in
 local storage; the old boolean is migrated once (Off → Hide all). One pure function,

@@ -21,7 +21,11 @@ All notable changes to rein are recorded here. The format follows
   The answer appears in the right panel's **Side chat** tab, and **Add to chat** quotes it into the
   thread's composer. Side chats never clutter the sidebar or the palette's recent threads, stay
   listed after a reload or reconnect, and can be asked before the thread's transcript has loaded
-  or right after a move or provider switch. Their answers never notify or count as unread.
+  or right after a move or provider switch. Their answers never notify or count as unread; an
+  approval or question in one does notify, shows its card in the Side chat tab, and opens there.
+  Asking from another thread's menu opens that thread. `/btw` that cannot start a side chat stays in
+  the box with a notice instead of reaching the agent, and a retry after a failed first send reuses
+  the side chat it made.
 - **Four ways to show tool calls.** **Settings → Chat → Tool calls in chat** offers Show all, Hide
   successful, Hide all and Zen (only your prompt and the final reply), with a per-thread choice in
   the thread header. The old on/off switch carries over.
