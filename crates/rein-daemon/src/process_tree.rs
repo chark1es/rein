@@ -131,7 +131,7 @@ impl Registry {
 }
 
 /// How often [`ChildTree::wait`] looks again.
-#[cfg(test)]
+#[cfg(all(test, unix))]
 const WAIT_POLL: std::time::Duration = std::time::Duration::from_millis(20);
 
 /// Every tree this daemon runs.
@@ -249,7 +249,7 @@ impl ChildTree {
     }
 
     /// Waits for the child to exit, leaving the registry as it is reaped.
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(crate) fn wait(&mut self) -> io::Result<std::process::ExitStatus> {
         loop {
             if let Some(status) = self.try_wait()? {
