@@ -4,7 +4,14 @@
  */
 import { useSyncExternalStore } from "react";
 
-import { getState, openThread, setPanelTab } from "@/lib/store/appStore";
+import {
+  getState,
+  openThread,
+  panelCanOpen,
+  panelPlacement,
+  setPanelTab,
+} from "@/lib/store/appStore";
+import { activeThread } from "@/lib/thread-selection";
 import { shownSideChat } from "./sideChats";
 
 let selected: Readonly<Record<string, string | null>> = {};
@@ -34,10 +41,19 @@ export function useSelectedSideChat(parentId: string): string | null | undefined
   );
 }
 
+function onPhone(): boolean {
+  return typeof window !== "undefined" && window.matchMedia?.("(max-width: 639px)").matches === true;
+}
+
+function viewportWidth(): number {
+  return typeof window === "undefined" ? 1440 : window.innerWidth;
+}
+
 /**
  * Shows a side chat: in the right panel beside its thread on desktop, or as
- * its own screen on a phone, which has no room beside the thread (T3 opens
- * side chats full screen there too). `null` opens the ask form.
+ * its own screen where there is no room beside the thread (a phone, or a
+ * desktop window too narrow for the panel and a 560 px main; T3 opens side
+ * chats full screen there too). `null` opens the ask form.
  *
  * The panel belongs to the open thread, so a side chat asked from another
  * thread's menu or the palette opens that thread first; otherwise the panel
@@ -45,9 +61,7 @@ export function useSelectedSideChat(parentId: string): string | null | undefined
  */
 export function showSideChat(parentId: string, sideChatId: string | null): void {
   selectSideChat(parentId, sideChatId);
-  const phone =
-    typeof window !== "undefined" && window.matchMedia?.("(max-width: 639px)").matches === true;
-  if (sideChatId && phone) {
+  if (sideChatId && (onPhone() || !panelCanOpen(getState(), viewportWidth()))) {
     openThread(sideChatId);
     return;
   }
@@ -58,7 +72,8 @@ export function showSideChat(parentId: string, sideChatId: string | null): void 
 
 /**
  * Opens a thread named by a notification: a side chat opens where it is
- * shown (its parent's Side chat tab, or its own screen on a phone), since it
+ * shown (its parent's Side chat tab, or its own screen where the panel has
+ * no room), since it
  * has no row of its own (ADR-112).
  */
 export function openThreadOrSideChat(threadId: string): void {
@@ -68,17 +83,26 @@ export function openThreadOrSideChat(threadId: string): void {
 }
 
 /**
- * The side chat on screen beside the open thread, or `null`: the right
- * panel is open on its Side chat tab. A person looking at it needs no
- * notification for it.
+ * The side chat on screen beside the open thread, or `null`: the shell
+ * renders the right panel on its Side chat tab. A person looking at it needs
+ * no notification for it.
  */
 export function visibleSideChat(): string | null {
   const state = getState();
-  const route = state.ui.route;
-  const layout = state.ui.layout;
-  if (route.kind !== "thread" || !layout.panelOpen || layout.panelTab !== "side-chat") {
-    return null;
-  }
+  const { route, layout } = state.ui;
+  if (route.kind !== "thread" || layout.panelTab !== "side-chat") return null;
+  // The shell's own predicate: an open panel it has no room to render is
+  // not on screen, and its side chat's approvals must still notify.
+  const placement = panelPlacement({
+    route,
+    layout,
+    drafting: state.ui.newThreadOpen,
+    panelMaximized: state.ui.panelMaximized,
+    hasThread: activeThread(state.threads, state.ui.selectedThreadId) !== null,
+    phone: onPhone(),
+    viewportWidth: viewportWidth(),
+  });
+  if (placement === null) return null;
   return (
     shownSideChat(state.threads, route.threadId, selectedSideChat(route.threadId))?.thread_id ??
     null

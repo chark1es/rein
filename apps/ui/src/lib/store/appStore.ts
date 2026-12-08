@@ -902,6 +902,44 @@ export function panelFits(layout: LayoutState, viewportWidth: number): boolean {
   return viewportWidth - sidebar - layout.panelWidth >= MAIN_MIN_WIDTH;
 }
 
+/** What decides whether the shell puts the right panel on screen. */
+export interface PanelScreen {
+  route: Route;
+  layout: LayoutState;
+  /** The new-thread draft has the main view. */
+  drafting: boolean;
+  panelMaximized: boolean;
+  /** The shell has a thread to hang the panel on. */
+  hasThread: boolean;
+  phone: boolean;
+  viewportWidth: number;
+}
+
+/**
+ * Where AppShell puts the right panel: `"beside"` main, `"maximized"` in
+ * place of it, or `null` when it renders none (a phone, a draft, no thread,
+ * or no room beside a 560 px main). The shell and anything that asks "is the
+ * panel on screen?" (a side chat's notifications) share this one predicate,
+ * so they can't drift.
+ */
+export function panelPlacement(screen: PanelScreen): "beside" | "maximized" | null {
+  const { route, layout } = screen;
+  if (screen.phone || screen.drafting || !layout.panelOpen || !screen.hasThread) return null;
+  const ide = layout.view === "ide" && (route.kind === "thread" || route.kind === "ide");
+  if (route.kind !== "thread" && !ide) return null;
+  if (screen.panelMaximized) return "maximized";
+  return panelFits(layout, screen.viewportWidth) ? "beside" : null;
+}
+
+/**
+ * Whether a request for the panel (which closes the sidebar to make room,
+ * `claimPanelRoom`) would get it on screen at this width.
+ */
+export function panelCanOpen(state: Pick<AppState, "ui">, viewportWidth: number): boolean {
+  if (state.ui.panelMaximized) return true;
+  return panelFits({ ...state.ui.layout, sidebarOpen: false }, viewportWidth);
+}
+
 /**
  * A person asked for the panel. When it would leave main under the floor,
  * the sidebar closes to make room instead of the request doing nothing.

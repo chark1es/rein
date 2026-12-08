@@ -433,4 +433,31 @@ describe("a side chat that needs the person", () => {
     openThreadOrSideChat("parent");
     expect(getState().ui.route).toEqual({ kind: "thread", threadId: "parent" });
   });
+
+  describe("in a desktop window too narrow for the panel", () => {
+    const wide = window.innerWidth;
+    function resize(width: number) {
+      Object.defineProperty(window, "innerWidth", { configurable: true, value: width });
+    }
+    afterEach(() => resize(wide));
+
+    it("does not count as on screen while the shell has no room to render the panel", () => {
+      seedWaiting();
+      openThreadOrSideChat("side_0");
+      expect(visibleSideChat()).toBe("side_0");
+      // 800 px: even with the sidebar closed, a 400 px panel leaves main under 560 px.
+      resize(800);
+      expect(getState().ui.layout.panelOpen).toBe(true);
+      expect(getState().ui.layout.panelTab).toBe("side-chat");
+      expect(visibleSideChat()).toBeNull();
+    });
+
+    it("opens the side chat as its own thread", () => {
+      seedWaiting();
+      resize(800);
+      openThreadOrSideChat("side_0");
+      expect(getState().ui.route).toEqual({ kind: "thread", threadId: "side_0" });
+      expect(visibleSideChat()).toBeNull();
+    });
+  });
 });
