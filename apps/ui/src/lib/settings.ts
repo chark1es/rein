@@ -9,6 +9,7 @@ import {
   GitPullRequestIcon,
   LayersIcon,
   MessageSquareIcon,
+  MicIcon,
   ServerIcon,
   SettingsIcon,
   Share2Icon,
@@ -30,6 +31,7 @@ export type SettingsSectionKey =
   | "appearance"
   | "notifications"
   | "chat"
+  | "voice"
   | "shortcuts"
   | "threads"
   | "schedules"
@@ -53,6 +55,7 @@ export const SETTINGS_SECTIONS: SettingsSection[] = [
   { key: "appearance", icon: SunIcon },
   { key: "notifications", icon: BellIcon },
   { key: "chat", icon: MessageSquareIcon },
+  { key: "voice", icon: MicIcon },
   { key: "shortcuts", icon: CommandIcon },
   { key: "threads", icon: MessageSquareIcon },
   { key: "schedules", icon: CalendarClockIcon },

@@ -33,7 +33,7 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 use rein_harness::HarnessInstall;
 use rein_protocol::{
-    HarnessKind, MAX_SOURCE_CONTROL_INSTRUCTIONS, ProtoError, ProtoErrorCode,
+    DictationSettings, HarnessKind, MAX_SOURCE_CONTROL_INSTRUCTIONS, ProtoError, ProtoErrorCode,
     SourceControlModelMode, SourceControlModelSetting, TextGenerationSettings, TextGenerator,
     TextGeneratorDraft, TextGeneratorId, TextGeneratorKind, TextGeneratorPatch,
     TextGeneratorTestReport, TitleModelMode, TitleModelSetting,
@@ -44,10 +44,15 @@ use tokio::process::Command;
 
 use crate::config::create_private_dir;
 
+mod dictation;
+pub use dictation::{DictationError, MAX_RECORDING_BYTES, TRANSCRIBE_TIMEOUT, audio_extension};
+
 /// File holding the generator list (never a key).
 pub const GENERATORS_FILE: &str = "text-generators.json";
 /// File holding the title model choice.
 pub const SETTINGS_FILE: &str = "text-generation.json";
+/// File name of the host's dictation settings, beside [`SETTINGS_FILE`].
+pub const DICTATION_FILE: &str = "dictation.json";
 /// Directory under the daemon data directory.
 pub const DATA_DIR: &str = "text-generation";
 /// OS keychain service name for generator keys.
@@ -320,6 +325,7 @@ impl StoredGenerator {
 struct Store {
     generators: Vec<StoredGenerator>,
     settings: TextGenerationSettings,
+    dictation: DictationSettings,
 }
 
 /// Keychain-first key storage with an encrypted-file fallback (ADR-016).
@@ -462,6 +468,7 @@ pub struct TextGenerationService {
     dir: PathBuf,
     generators_path: PathBuf,
     settings_path: PathBuf,
+    dictation_path: PathBuf,
     store: tokio::sync::Mutex<Store>,
     keys: KeyStore,
     agents: AgentLocator,
@@ -506,6 +513,7 @@ impl TextGenerationService {
         create_private_dir(dir)?;
         let generators_path = dir.join(GENERATORS_FILE);
         let settings_path = dir.join(SETTINGS_FILE);
+        let dictation_path = dir.join(DICTATION_FILE);
         let generators: GeneratorsFile = match std::fs::read(&generators_path) {
             Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_else(|error| {
                 tracing::warn!(%error, path = %generators_path.display(), "ignoring an unreadable text generator list");
@@ -524,6 +532,14 @@ impl TextGenerationService {
             }
             Err(error) => return Err(error.into()),
         };
+        let dictation: DictationSettings = match std::fs::read(&dictation_path) {
+            Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_else(|error| {
+                tracing::warn!(%error, path = %dictation_path.display(), "ignoring unreadable dictation settings");
+                DictationSettings::default()
+            }),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => DictationSettings::default(),
+            Err(error) => return Err(error.into()),
+        };
         let keys = KeyStore::new(dir.join("keys"), keychain)?;
         // Cache key presence once, before any lock exists. Listing and every
         // write then answer from memory instead of blocking the async worker
@@ -540,9 +556,11 @@ impl TextGenerationService {
             dir: dir.to_path_buf(),
             generators_path,
             settings_path,
+            dictation_path,
             store: tokio::sync::Mutex::new(Store {
                 generators,
                 settings,
+                dictation,
             }),
             keys,
             agents: AgentLocator {
@@ -752,6 +770,13 @@ impl TextGenerationService {
             save_json(&self.settings_path, &settings).await?;
             store.settings = settings;
         }
+        // Dictation goes off with its generator, like titles: no other
+        // provider is ever picked for the person.
+        if store.dictation.generator_id.as_ref() == Some(id) {
+            let dictation = DictationSettings::default();
+            save_json(&self.dictation_path, &dictation).await?;
+            store.dictation = dictation;
+        }
         Ok(())
     }
 
@@ -771,6 +796,25 @@ impl TextGenerationService {
         validate_source_control_setting(&settings.source_control, &store.generators)?;
         save_json(&self.settings_path, &settings).await?;
         store.settings = settings.clone();
+        Ok(settings)
+    }
+
+    /// Which text generator transcribes dictation on this host.
+    pub async fn dictation_settings(&self) -> DictationSettings {
+        self.store.lock().await.dictation.clone()
+    }
+
+    /// Replaces the dictation settings after checking the generator can
+    /// transcribe: it exists, speaks the OpenAI shape, and a model is named.
+    pub async fn set_dictation_settings(
+        &self,
+        settings: DictationSettings,
+    ) -> Result<DictationSettings, TextGenerationError> {
+        let settings = dictation::normalize(settings)?;
+        let mut store = self.store.lock().await;
+        dictation::validate(&settings, &store.generators)?;
+        save_json(&self.dictation_path, &settings).await?;
+        store.dictation = settings.clone();
         Ok(settings)
     }
 

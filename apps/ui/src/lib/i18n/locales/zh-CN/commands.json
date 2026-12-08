@@ -51,7 +51,8 @@
       "share": "与访客共享"
     },
     "composer": {
-      "attach": "附加文件"
+      "attach": "附加文件",
+      "dictate": "语音输入"
     },
     "sidebar": {
       "toggle": "切换侧边栏"

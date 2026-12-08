@@ -53,6 +53,7 @@ import {
 import { shortPath, useProjects } from "@/features/projects/store";
 import { useProxy, useProxyCatalog } from "@/features/proxy/proxyStore";
 import { useThreadSettings } from "@/features/threads/settings";
+import { DictationButton } from "@/features/voice/DictationButton";
 import type { HarnessKind, HostId, ProtoError, RuntimeMode } from "@/gen";
 import { useIsPhone } from "@/hooks/use-media-query";
 import { DEFAULT_NEW_THREAD_WORKSPACE, drafts } from "@/lib/drafts";
@@ -1291,6 +1292,18 @@ export function NewThreadView() {
                     <PaperclipIcon className="q-icon" strokeWidth={1.5} aria-hidden />
                   </button>
                 </Tip>
+                <DictationButton
+                  // The box follows the host and folder slot; a recording
+                  // started for one slot never lands in another.
+                  scope={open ? `${boundHost}/${workspace}` : ""}
+                  target={textareaRef}
+                  onChange={(value) => {
+                    setPrompt(value);
+                    draftSession().setText(value);
+                  }}
+                  disabled={offline || !boundHost}
+                  active={open}
+                />
                 {isPhone ? null : <span className="grow" />}
                 {controls}
                 <button
