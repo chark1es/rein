@@ -304,13 +304,18 @@ export function ThreadStream({
     return () => {
       const offset = virtualizer.scrollOffset ?? 0;
       const anchor = virtualizer.getVirtualItemForOffset(offset);
-      rememberPlace(host, threadId, {
-        atBottom: atBottom.current || anchor === undefined,
-        anchorKey: anchor ? String(anchor.key) : "",
-        anchorDelta: anchor ? offset - anchor.start : 0,
-        focusTurn: focusTurn.current,
-        measurements: virtualizer.takeSnapshot(),
-      }, mountedIn);
+      rememberPlace(
+        host,
+        threadId,
+        {
+          atBottom: atBottom.current || anchor === undefined,
+          anchorKey: anchor ? String(anchor.key) : "",
+          anchorDelta: anchor ? offset - anchor.start : 0,
+          focusTurn: focusTurn.current,
+          measurements: virtualizer.takeSnapshot(),
+        },
+        mountedIn,
+      );
     };
   }, []);
 
