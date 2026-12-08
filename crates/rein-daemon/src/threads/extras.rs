@@ -316,11 +316,7 @@ impl ThreadManager {
                 "thread {thread_id} is closed"
             )));
         }
-        if !record.meta.chat {
-            return Err(ManagerError::InvalidRequest(
-                "only a chat can become a project".into(),
-            ));
-        }
+        chat_of_its_own(&record)?;
         let previous_imported = record.meta.imported.clone();
         let previous_forked = record.meta.forked_from.clone();
         record.meta.chat = false;
@@ -338,16 +334,21 @@ impl ThreadManager {
         }
     }
 
-    /// The folder a chat thread runs in, for registering it as a project.
-    pub async fn chat_folder(&self, thread_id: &ThreadId) -> Result<String, ManagerError> {
+    /// The folder a chat thread runs in and the host it runs on, for
+    /// registering the folder as a project.
+    pub async fn chat_folder(
+        &self,
+        thread_id: &ThreadId,
+    ) -> Result<(String, HostId), ManagerError> {
         let handle = self.inner.handle(thread_id).await?;
         let record = handle.lock().await;
-        if !record.meta.chat {
-            return Err(ManagerError::InvalidRequest(
-                "only a chat can become a project".into(),
-            ));
+        if record.closed {
+            return Err(ManagerError::NotFound(format!(
+                "thread {thread_id} is closed"
+            )));
         }
-        Ok(record.meta.workspace_path.clone())
+        chat_of_its_own(&record)?;
+        Ok((record.meta.workspace_path.clone(), record.meta.host.clone()))
     }
 
     /// Asks a side question: forks `thread_id` at `turn_id` (by default its
@@ -630,6 +631,25 @@ impl Inner {
             }
         }
     }
+}
+
+/// Refuses **Turn into project** for anything but a chat of its own.
+///
+/// A side chat or a subagent shares its parent's folder and moves with it, so
+/// turning only it into a project would split it from its parent.
+fn chat_of_its_own(record: &ThreadRecord) -> Result<(), ManagerError> {
+    if record.meta.side_chat_of.is_some() || record.meta.parent_thread_id.is_some() {
+        return Err(ManagerError::Refused {
+            message: "A side chat or subagent belongs to its thread's folder.".into(),
+            hint: Some("Turn the thread it belongs to into a project instead.".into()),
+        });
+    }
+    if !record.meta.chat {
+        return Err(ManagerError::InvalidRequest(
+            "only a chat can become a project".into(),
+        ));
+    }
+    Ok(())
 }
 
 /// Forgets the project an import or a fork was grouped under.

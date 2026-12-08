@@ -457,11 +457,14 @@ async fn only_a_chat_becomes_a_project() {
 
 #[tokio::test]
 async fn a_chat_turned_into_a_project_is_grouped_under_its_own_folder() {
-    let folder = tempfile::tempdir().expect("chat folder");
+    let managed = tempfile::tempdir().expect("managed folder");
     let host = HostId::new("host_extras");
     let manager = open_test_manager(FakeHarness::new(), host.clone()).await;
+    // The chat's own folder is made under this, never under the real home.
+    let root = managed.path().to_path_buf();
+    manager.set_managed_root(Arc::new(move || root.clone()));
     let mut events = manager.subscribe();
-    let mut request = new_thread(host.clone(), folder.path(), "first");
+    let mut request = new_thread(host.clone(), std::path::Path::new(""), "first");
     request.chat = true;
     let created = manager.create_thread(request).await.expect("create");
     assert_eq!(next_turn_status(&mut events).await, TurnStatus::Completed);
