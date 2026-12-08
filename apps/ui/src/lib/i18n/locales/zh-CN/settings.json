@@ -261,6 +261,12 @@
       "reset": "恢复默认",
       "updateDaemon": "在这台机器上更新 rein 后才能选择稍后提醒选项。在此之前，菜单提供 1 小时后、3 小时后、今天晚上、明天和下周。",
       "failed": "稍后提醒选项未更改"
+    },
+    "restarts": {
+      "title": "重启",
+      "continue": "重启后继续线程",
+      "continueHint": "更新、崩溃或重启电脑后，被 rein 打断的轮次会在智能体能恢复对话时自动继续。其余的会等你点“继续”。",
+      "updateDaemon": "请在这台电脑上更新 rein，才能在重启后继续线程。"
     }
   },
   "schedules": {
@@ -1474,7 +1480,9 @@
     "confirmBody": "更新会重启 {{machines}} 上的 rein，那里正在运行的轮次会停止。",
     "confirmMachine_other": "{{name}}（{{count, number}} 个正在运行）",
     "confirmMachineUnknown": "{{name}}",
-    "confirmAction": "更新并重启"
+    "confirmAction": "更新并重启",
+    "confirmTitleContinue": "更新并重启？",
+    "confirmBodyContinue": "更新会重启 {{machines}} 上的 rein。正在运行的轮次会暂停。恢复后，大多数会自动继续，其余的会等你点按“继续”。"
   },
   "voice": {
     "title": "语音",

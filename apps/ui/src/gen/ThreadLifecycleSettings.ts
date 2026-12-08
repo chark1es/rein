@@ -29,4 +29,12 @@ keep_pull_requests: boolean,
  * (a client from before snooze options) keeps the stored list rather
  * than resetting it; an empty list means menus offer only Custom.
  */
-snooze_presets?: Array<SnoozePresetSetting>, };
+snooze_presets?: Array<SnoozePresetSetting>, 
+/**
+ * Continue threads after restarts (ADR-117, T3 Code's setting of the
+ * same name): after an update, a crash or a reboot, a turn rein cut
+ * short continues on its own where the harness can resume its
+ * conversation. On by default; a thread can opt out on its own. A save
+ * from a client that predates it turns it back on.
+ */
+continue_after_restart?: boolean, };

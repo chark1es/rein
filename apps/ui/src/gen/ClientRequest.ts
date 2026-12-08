@@ -473,6 +473,22 @@ thread_id: ThreadId,
 /**
  * Follow the machine settings.
  */
+enabled: boolean, } | { "type": "continue_thread", 
+/**
+ * Thread to continue.
+ */
+thread_id: ThreadId, 
+/**
+ * The cut-short turn, as `restart_interrupted` named it.
+ */
+turn_id: TurnId, } | { "type": "set_thread_continue_after_restart", 
+/**
+ * Thread to change.
+ */
+thread_id: ThreadId, 
+/**
+ * Continue on its own, when the machine's setting allows it.
+ */
 enabled: boolean, } | { "type": "visit_thread", 
 /**
  * Thread that was opened.

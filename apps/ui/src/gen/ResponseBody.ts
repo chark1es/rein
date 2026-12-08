@@ -277,6 +277,15 @@ self_update?: SelfUpdate,
  */
 connect_sign_in?: boolean, 
 /**
+ * Whether turns running when this daemon restarts continue
+ * afterwards (ADR-117): the machine's **Continue threads after
+ * restarts** setting. Present only from a daemon that keeps such
+ * turns and answers `ContinueThread` and
+ * `SetThreadContinueAfterRestart`; an older daemon omits it, and its
+ * turns stop with it.
+ */
+continue_after_restart?: boolean, 
+/**
  * Whether the daemon answers `SearchThreads` (ADR-110).
  *
  * Omitted (`false`) by a daemon that predates it; a client then

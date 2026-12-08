@@ -99,12 +99,24 @@ pub trait Backend: Send + Sync {
 pub trait ActiveTurns: Send + Sync {
     /// Turns running now.
     async fn active_turns(&self) -> usize;
+
+    /// Whether turns running at a restart continue after it (ADR-117), so a
+    /// restart pauses them rather than stopping them.
+    async fn continue_after_restart(&self) -> bool {
+        false
+    }
 }
 
 #[async_trait]
 impl ActiveTurns for crate::threads::ThreadManager {
     async fn active_turns(&self) -> usize {
         self.active_turn_count().await
+    }
+
+    async fn continue_after_restart(&self) -> bool {
+        self.thread_lifecycle_settings()
+            .await
+            .continue_after_restart
     }
 }
 
@@ -349,7 +361,9 @@ impl HostUpdateService {
             Ok(target) => target,
             Err(refusal) => return Some(refusal),
         };
-        if !stop_running_turns {
+        // Running turns pause and continue after the restart when the machine
+        // continues threads after restarts (ADR-117): nothing to agree to.
+        if !stop_running_turns && !self.turns.continue_after_restart().await {
             let count = self.turns.active_turns().await;
             if count > 0 {
                 return Some(HostUpdateFailure::ActiveTurns {
@@ -606,6 +620,20 @@ mod tests {
         }
     }
 
+    /// Running turns on a machine that continues them after a restart.
+    struct ContinuingTurns(usize);
+
+    #[async_trait]
+    impl ActiveTurns for ContinuingTurns {
+        async fn active_turns(&self) -> usize {
+            self.0
+        }
+
+        async fn continue_after_restart(&self) -> bool {
+            true
+        }
+    }
+
     fn service(backend: Arc<Fake>, turns: usize) -> Arc<HostUpdateService> {
         HostUpdateService::new(
             backend,
@@ -749,6 +777,20 @@ mod tests {
         );
         // The refusal kept the preparation.
         assert_eq!(service.commit("r1".into(), true).await, None);
+    }
+
+    /// With Continue threads after restarts on, the update only pauses the
+    /// running turns, so there is nothing for the person to agree to
+    /// (ADR-117).
+    #[tokio::test]
+    async fn running_turns_that_continue_do_not_stop_a_commit() {
+        let service = HostUpdateService::new(
+            Fake::new(SelfUpdateMethod::Daemon),
+            Arc::new(ContinuingTurns(2)),
+            Arc::new(RestartSignal::default()),
+        );
+        prepared(&service, "r1").await;
+        assert_eq!(service.commit("r1".into(), false).await, None);
     }
 
     #[tokio::test]

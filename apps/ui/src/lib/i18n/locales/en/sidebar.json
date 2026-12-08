@@ -205,7 +205,8 @@
     "snoozeCustom": "Custom…",
     "moveUp": "Move up",
     "moveDown": "Move down",
-    "arrange": "Arrange threads…"
+    "arrange": "Arrange threads…",
+    "continueAfterRestart": "Continue after restarts"
   },
   "snooze": {
     "inMinutes_one": "In {{count, number}} minute",

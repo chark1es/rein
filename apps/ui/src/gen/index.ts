@@ -325,6 +325,7 @@ export type * from "./RelaySignInError";
 export type * from "./RelaySignInState";
 export type * from "./Resets";
 export type * from "./ResponseBody";
+export type * from "./RestartInterruption";
 export type * from "./ResumeFailover";
 export type * from "./ResumeSchedule";
 export type * from "./ResumeState";

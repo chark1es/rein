@@ -64,7 +64,16 @@ type Probe = { version: string; selfUpdate: SelfUpdate | null };
 type Freshness = { at: number; key: string };
 
 export type ConfirmRequest = {
-  machines: Array<{ machineId: string; name: string; running: number | null }>;
+  machines: Array<{
+    machineId: string;
+    name: string;
+    running: number | null;
+    /**
+     * The machine continues its running turns after the restart (ADR-117),
+     * so they pause rather than stop. Absent when they stop.
+     */
+    continues?: boolean;
+  }>;
 };
 
 export type HostUpdatesState = {
@@ -634,7 +643,13 @@ function settle(machineId: string, run: HostRun): void {
 /** How a set of updates ended: `cancelled` when the person said no. */
 export type BatchOutcome = "done" | "cancelled";
 
-type Opened = { target: UpdateTarget; session: HostSession; running: number | null };
+type Opened = {
+  target: UpdateTarget;
+  session: HostSession;
+  running: number | null;
+  /** Its daemon continues running turns after a restart (ADR-117). */
+  continues: boolean;
+};
 
 /**
  * Updates `targets`: counts the turns each would stop, asks once about the
@@ -660,12 +675,13 @@ export async function updateMachines(targets: ReadonlyArray<UpdateTarget>): Prom
       continue;
     }
     setRun(target.machineId, { kind: "checking" });
-    opened.push({ target, session, running: null });
+    opened.push({ target, session, running: null, continues: false });
   }
   await Promise.all(
     opened.map(async (entry) => {
       try {
-        await entry.session.ready(PROBE_TIMEOUT_MS);
+        const info = await entry.session.ready(PROBE_TIMEOUT_MS);
+        entry.continues = info.continueAfterRestart === true;
         entry.running = await runningTurns(entry.session);
       } catch {
         entry.running = -1;
@@ -683,6 +699,9 @@ export async function updateMachines(targets: ReadonlyArray<UpdateTarget>): Prom
       machineId: entry.target.machineId,
       name: entry.target.name,
       running: entry.running,
+      // Only a machine that does is marked, so the question for one that
+      // stops its turns reads as it always has.
+      ...(entry.continues ? { continues: true } : {}),
     })),
   );
   if (asking.length > 0 && !(await askToStop({ machines: asking }))) {

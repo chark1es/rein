@@ -71,6 +71,13 @@ export type ReadyInfo = {
    * settlement, pins, order keys and visits (ADR-056).
    */
   threadLifecycle: number;
+  /**
+   * Whether turns running when this daemon restarts continue afterwards
+   * (ADR-117), from its `hello`: its **Continue threads after restarts**
+   * setting. `null` (or absent) from an older daemon, whose turns stop with
+   * it and which cannot answer `continue_thread`.
+   */
+  continueAfterRestart?: boolean | null;
   serverVersion: string;
   /**
    * How another rein can update this daemon's machine, and whether this

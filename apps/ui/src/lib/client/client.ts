@@ -1453,6 +1453,7 @@ export class ReinClient {
         daemonTimezone: hello.daemon_timezone ?? "",
         // A daemon older than ADR-056 omits it and speaks the three tabs.
         threadLifecycle: hello.thread_lifecycle ?? 1,
+        continueAfterRestart: hello.continue_after_restart ?? null,
         serverVersion: hello.server_version,
         selfUpdate: hello.self_update ?? null,
         deviceId: hello.device_id,
