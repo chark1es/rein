@@ -3515,6 +3515,8 @@ mod tests {
             chat: false,
             start_id: None,
             waits: Vec::new(),
+            restart_interrupted: None,
+            continue_after_restart: true,
         };
         assert!(guest_event(Event::ThreadUpserted(summary)).is_none());
         assert!(

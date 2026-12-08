@@ -13,6 +13,7 @@ const mock = vi.hoisted(() => ({
 vi.mock("@/lib/store/appStore", () => ({
   getClient: () => ({ request: mock.request }),
   pushToast: vi.fn(),
+  noteContinueAfterRestart: vi.fn(),
   threadLifecycleSupported: (state: { threadLifecycle: number }) => state.threadLifecycle >= 2,
   useApp: (selector: (state: unknown) => unknown) =>
     selector({ connection: { status: "online" }, threadLifecycle: mock.lifecycle }),
