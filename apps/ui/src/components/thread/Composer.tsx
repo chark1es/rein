@@ -80,10 +80,12 @@ export function hasSendable(input: {
   attachments: number;
   references: number;
 }): boolean {
+  // Editing a queued message saves its text, even emptied (the daemon keeps
+  // the message's files, and accepts empty text), so only the daemon gates it.
+  if (input.editing) return input.writable;
   const words = input.text.trim().length > 0;
-  // Editing a queued message saves its text; chips are not part of an edit.
-  const chips = !input.editing && input.references > 0;
-  if (!input.writable) return !input.editing && input.attachments === 0 && (words || chips);
+  const chips = input.references > 0;
+  if (!input.writable) return input.attachments === 0 && (words || chips);
   return words || input.attachments > 0 || chips;
 }
 

@@ -2152,6 +2152,22 @@ describe("follow-up behaviour and queued messages", () => {
     );
   });
 
+  it("saves an edit that empties the queued message, by button and by Enter", async () => {
+    render(showQueued({}, [queuedMessage("qm_one", "queued words")]));
+    const input = textarea();
+    input.setSelectionRange(0, 0);
+    fireEvent.keyDown(input, { key: "ArrowUp", altKey: true });
+
+    fireEvent.change(input, { target: { value: "" } });
+    const save = screen.getByRole("button", { name: "Save" }) as HTMLButtonElement;
+    expect(save.disabled).toBe(false);
+    fireEvent.keyDown(input, { key: "Enter" });
+
+    await waitFor(() =>
+      expect(mock.editQueuedMessage).toHaveBeenCalledWith(THREAD, "qm_one", "", []),
+    );
+  });
+
   it("keeps newer text typed while a Save acknowledgement is in flight", async () => {
     let resolveSave: (ok: boolean) => void = () => undefined;
     mock.editQueuedMessage.mockReturnValueOnce(
