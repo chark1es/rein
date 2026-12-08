@@ -1391,6 +1391,71 @@ async fn subscribe_answers_with_the_journal_head_it_served() {
     daemon.stop().await;
 }
 
+/// Wire budget (ADR-114, T3's idle resume is 200 B): a client that resumes
+/// at the journal head after an idle spell gets its subscribe answer and no
+/// history, in one small frame.
+#[tokio::test]
+async fn an_idle_resume_costs_one_small_answer() {
+    let daemon = boot().await;
+    let host = host_id_for(&daemon).await;
+
+    let mut client = Client::connect(&daemon).await;
+    client.hello().await;
+    create_with_host(&mut client, host, "go idle", HarnessKind::ClaudeCode).await;
+    client.wait_for_turn_completed().await;
+    client.wait_for_tab(ThreadTab::Done).await;
+    let ResponseBody::Subscribed { replay_through, .. } = client
+        .request(ClientRequest::Subscribe {
+            topics: vec![Topic::All],
+            since_seq: None,
+            accepts_snapshot: true,
+        })
+        .await
+        .expect("subscribe")
+    else {
+        panic!("subscribe must name its head");
+    };
+    drop(client);
+
+    let mut resumed = Client::connect(&daemon).await;
+    resumed.hello().await;
+    let id = resumed
+        .send(ClientRequest::Subscribe {
+            topics: vec![Topic::All],
+            since_seq: Some(replay_through),
+            accepts_snapshot: true,
+        })
+        .await;
+    let mut bytes = 0_usize;
+    let mut journal_frames = 0_usize;
+    loop {
+        let message = tokio::time::timeout(FRAME_TIMEOUT, resumed.ws.next())
+            .await
+            .expect("timed out waiting for a frame")
+            .expect("socket closed")
+            .expect("websocket error");
+        let Message::Text(text) = message else {
+            continue;
+        };
+        let frame: ServerFrame = serde_json::from_str(&text).expect("parse ServerFrame");
+        match frame {
+            ServerFrame::Response { id: answered, .. } if answered == id => {
+                bytes += text.len();
+                break;
+            }
+            ServerFrame::Event { .. } | ServerFrame::Watermark { .. } => {
+                bytes += text.len();
+                journal_frames += 1;
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(journal_frames, 0, "nothing happened since the cursor");
+    assert!(bytes <= 200, "an idle resume cost {bytes} bytes");
+
+    daemon.stop().await;
+}
+
 #[tokio::test]
 async fn send_message_starts_a_new_turn_and_keeps_a_pin() {
     let daemon = boot().await;
