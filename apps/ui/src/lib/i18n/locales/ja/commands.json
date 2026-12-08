@@ -127,7 +127,11 @@
       "autoSettleFollow": "このスレッドを設定どおり自動整理する",
       "snooze": "スヌーズ：{{choice}}",
       "snoozeCustom": "スヌーズ：カスタム…",
-      "memory": "メモリ"
+      "memory": "メモリ",
+      "regenerateTitle": "タイトルを再生成",
+      "sideChat": "サイドで質問する…",
+      "moveToProject": "プロジェクトへ移動…",
+      "turnIntoProject": "チャットをプロジェクトにする"
     },
     "footer": {
       "move": "選択",

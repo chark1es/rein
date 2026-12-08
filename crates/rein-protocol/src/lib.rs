@@ -78,9 +78,9 @@ pub use common::{
     HostSummary, Item, MAX_SNOOZE_PRESET_MINUTES, MAX_SNOOZE_PRESETS, MatchUnit, MessageRole,
     PlanStep, QUEUE_PAGE_BYTES, QUEUE_PAGE_MESSAGES, QueuedMessage, RestartInterruption,
     RuntimeMode, SettledOverride, SnoozePresetDay, SnoozePresetSetting, ThreadFilter,
-    ThreadLifecycleSettings, ThreadLifecycleView, ThreadOrderKey, ThreadSearchHit,
-    ThreadSearchHitKind, ThreadSection, ThreadSummary, ThreadTab, ThreadWait, ToolCall,
-    ToolCallStatus, ToolStats, Topic, TurnStatus, Usage, WaitTaskKind, WorktreeRequest,
+    ThreadLifecycleSettings, ThreadLifecycleView, ThreadOrderKey, ThreadPullRequestBrief,
+    ThreadSearchHit, ThreadSearchHitKind, ThreadSection, ThreadSummary, ThreadTab, ThreadWait,
+    ToolCall, ToolCallStatus, ToolStats, Topic, TurnStatus, Usage, WaitTaskKind, WorktreeRequest,
     context_fill_percent, default_snooze_presets, queue_page,
 };
 pub use connect::*;

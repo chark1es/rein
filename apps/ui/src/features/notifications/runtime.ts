@@ -10,16 +10,10 @@
 
 import { getRemoteState, type RemoteState, remoteStore } from "@/features/remote/remoteStore";
 import { currentConnectClient } from "@/features/remote/session";
+import { openThreadOrSideChat, visibleSideChat } from "@/features/sideChats/sideChatStore";
 import type { ConnectDevice, MachineSummary, ThreadId, TurnId } from "@/gen";
 import type { ConnectionStatus, EventEnvelope } from "@/lib/client/types";
-import {
-  type AppState,
-  getState,
-  onAppEvent,
-  openThread,
-  refreshHosts,
-  store,
-} from "@/lib/store/appStore";
+import { type AppState, getState, onAppEvent, refreshHosts, store } from "@/lib/store/appStore";
 
 import {
   type NotificationChannel,
@@ -724,6 +718,7 @@ function focusSnapshot(): FocusSnapshot {
   return {
     windowFocused: typeof document === "undefined" ? true : document.hasFocus(),
     openThreadId: state.ui.route.kind === "thread" ? state.ui.route.threadId : null,
+    openSideChatId: visibleSideChat(),
     connection: state.connection.status,
   };
 }
@@ -749,7 +744,7 @@ export function startNotifications(): void {
     onStateChange: (listener) => store.subscribe(listener),
     onRemoteChange: (listener) => remoteStore.subscribe(listener),
     onManualPlacement,
-    openThread,
+    openThread: openThreadOrSideChat,
     refreshHosts,
     connectClient: currentConnectClient,
     settings: getNotificationSettings,

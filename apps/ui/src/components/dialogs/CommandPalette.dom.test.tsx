@@ -11,6 +11,12 @@ vi.mock("@/lib/store/appStore", async (importOriginal) => {
   return { ...actual, forkThread: vi.fn(async () => true) };
 });
 
+const extras = vi.hoisted(() => ({ on: false }));
+vi.mock("@/features/threads/extras", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/features/threads/extras")>()),
+  useThreadExtras: () => extras.on,
+}));
+
 import { useKeyboardShortcuts } from "@/hooks/use-keyboard-shortcuts";
 import { forkThread, getState, store } from "@/lib/store/appStore";
 import { CommandPalette } from "./CommandPalette";
@@ -79,10 +85,17 @@ function turn(overrides: Partial<StreamTurn> = {}): StreamTurn {
   };
 }
 
-function renderPalette(turns: StreamTurn[], thread: ThreadSummary = summary) {
+function renderPalette(
+  turns: StreamTurn[],
+  thread: ThreadSummary = summary,
+  others: ThreadSummary[] = [],
+) {
   store.setState({
     ...getState(),
-    threads: { thread_1: thread },
+    threads: {
+      thread_1: thread,
+      ...Object.fromEntries(others.map((other) => [other.thread_id, other])),
+    },
     logs: { thread_1: { ...createThreadLog(), loaded: true, turns } },
     ui: {
       ...getState().ui,
@@ -167,6 +180,64 @@ describe("CommandPalette for a chat", () => {
     renderPalette([turn()], { ...summary, chat: true });
     await waitFor(() => forkItem());
     expect(screen.queryByText("Link pull request…")).toBeNull();
+  });
+});
+
+describe("CommandPalette and side chats", () => {
+  afterEach(() => {
+    cleanup();
+    extras.on = false;
+  });
+
+  it("never lists a side chat among the recent threads", async () => {
+    const side: ThreadSummary = {
+      ...summary,
+      thread_id: "side_1",
+      title: "Why is CI red?",
+      side_chat_of: "thread_1",
+      last_activity: "2026-01-03T00:00:00Z",
+    };
+    const other: ThreadSummary = {
+      ...summary,
+      thread_id: "thread_2",
+      title: "Tidy the docs",
+      last_activity: "2026-01-02T00:00:00Z",
+    };
+    renderPalette([turn()], summary, [side, other]);
+    await waitFor(() => expect(screen.getByText("Tidy the docs")).toBeTruthy());
+    expect(screen.queryByText("Why is CI red?")).toBeNull();
+  });
+
+  it("never finds a side chat when searching", async () => {
+    const side: ThreadSummary = {
+      ...summary,
+      thread_id: "side_1",
+      title: "Why is the deploy red?",
+      side_chat_of: "thread_1",
+    };
+    const other: ThreadSummary = {
+      ...summary,
+      thread_id: "thread_2",
+      title: "Make the deploy green",
+    };
+    renderPalette([turn()], summary, [side, other]);
+    const input = await waitFor(() => screen.getByRole("combobox"));
+    act(() => {
+      fireEvent.change(input, { target: { value: "deploy" } });
+    });
+    await waitFor(() => expect(screen.getByText("Make the deploy green")).toBeTruthy());
+    expect(screen.queryByText("Why is the deploy red?")).toBeNull();
+  });
+
+  it("offers Turn into project for a chat but never for its side chat", async () => {
+    extras.on = true;
+    renderPalette([turn()], { ...summary, chat: true });
+    await waitFor(() => expect(screen.getByText("Turn chat into project")).toBeTruthy());
+    cleanup();
+
+    renderPalette([turn()], { ...summary, chat: true, side_chat_of: "thread_0" });
+    await waitFor(() => forkItem());
+    expect(screen.queryByText("Turn chat into project")).toBeNull();
   });
 });
 

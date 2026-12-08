@@ -53,6 +53,9 @@ export function isSnoozed(thread: ThreadSummary, now: number): boolean {
  */
 export function needsAttention(thread: ThreadSummary, now: number): boolean {
   if (isSnoozed(thread, now)) return false;
+  // A side chat has no row, so no count may point at it: its approval shows
+  // in its parent's Side chat tab and alerts on its own (ADR-112).
+  if (thread.side_chat_of != null) return false;
   const daemonSays = isLegacySummary(thread)
     ? (thread.pending_guest_requests ?? 0) > 0
     : thread.needs_attention;
@@ -246,6 +249,8 @@ export function partitionThreads(
 ): InboxPartition {
   const parts: InboxPartition = { pinned: [], active: [], working: [], snoozed: [], settled: [] };
   for (const thread of threads) {
+    // A side chat lives under its thread, never as a row of its own (ADR-112).
+    if (thread.side_chat_of != null) continue;
     parts[threadSection(thread, options.now, options.workingSection)].push(thread);
   }
   return {

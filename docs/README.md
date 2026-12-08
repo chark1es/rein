@@ -31,6 +31,8 @@ in the [root README](../README.md).
 - [git-actions.md](git-actions.md): the git button: commit, push and open a pull request in one
   click.
 - [fork.md](fork.md): start a new thread from a finished point in another one.
+- [thread-extras.md](thread-extras.md): regenerate a title, move a thread to another project, side
+  chats, tool-call modes and what a thread row shows.
 - [rewind.md](rewind.md): edit an earlier prompt and rewind the thread (and optionally the files).
 - [provider-switch.md](provider-switch.md): move a thread to another harness between turns.
 - [models.md](models.md): where model lists come from and why rein never names a model itself.
