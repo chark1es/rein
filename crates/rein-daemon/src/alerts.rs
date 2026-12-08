@@ -772,7 +772,7 @@ impl AgentAlertService {
                 if !first_start {
                     return;
                 }
-                let Some(thread) = self.alertable_thread(&thread_id).await else {
+                let Some(thread) = self.alertable_thread(&thread_id, false).await else {
                     return;
                 };
                 self.publish(&thread, AgentAlertState::Working, Utc::now())
@@ -784,7 +784,7 @@ impl AgentAlertService {
                 kind,
                 ..
             } => {
-                let Some(thread) = self.alertable_thread(&thread_id).await else {
+                let Some(thread) = self.alertable_thread(&thread_id, true).await else {
                     return;
                 };
                 self.published
@@ -827,12 +827,17 @@ impl AgentAlertService {
                 // Answered while the relay was down: the held hand must not
                 // ring the phone once it is back.
                 if settled {
-                    self.retire_held_hand(&thread_id, running).await;
+                    // A side chat never shows working, so its answered hand
+                    // is dropped rather than turned back into working.
+                    let side_chat = self.is_side_chat(&thread_id).await;
+                    self.retire_held_hand(&thread_id, running && !side_chat)
+                        .await;
                 }
                 // The phone still shows "Waiting for approval". While the turn
                 // runs on, a fresh `working` transition puts its Live Update
                 // back; a hand still open keeps it waiting (ADR-053).
-                if back_to_work && let Some(thread) = self.alertable_thread(&thread_id).await {
+                if back_to_work && let Some(thread) = self.alertable_thread(&thread_id, false).await
+                {
                     self.publish(&thread, AgentAlertState::Working, Utc::now())
                         .await;
                 }
@@ -845,7 +850,7 @@ impl AgentAlertService {
                 let Some(state) = limit_alert(auto_resume) else {
                     return;
                 };
-                let Some(thread) = self.alertable_thread(&thread_id).await else {
+                let Some(thread) = self.alertable_thread(&thread_id, false).await else {
                     return;
                 };
                 if self.publish(&thread, state, Utc::now()).await {
@@ -903,7 +908,7 @@ impl AgentAlertService {
                         .deferred_finish = true;
                     return;
                 }
-                let Some(thread) = self.alertable_thread(&thread_id).await else {
+                let Some(thread) = self.alertable_thread(&thread_id, false).await else {
                     return;
                 };
                 self.publish(&thread, state, Utc::now()).await;
@@ -945,18 +950,34 @@ impl AgentAlertService {
         {
             return;
         }
-        let Some(thread) = self.alertable_thread(&summary.thread_id).await else {
+        let Some(thread) = self.alertable_thread(&summary.thread_id, false).await else {
             return;
         };
         self.publish(&thread, AgentAlertState::Completed, Utc::now())
             .await;
     }
 
+    /// Whether the thread is a side chat (ADR-112).
+    async fn is_side_chat(&self, thread_id: &ThreadId) -> bool {
+        match self.manager.as_ref() {
+            Some(manager) => manager
+                .thread_summary(thread_id)
+                .await
+                .is_some_and(|summary| summary.side_chat_of.is_some()),
+            None => false,
+        }
+    }
+
     /// The thread an alert may name, or `None` for a subagent's thread or a
     /// thread on a switched-off host.
-    async fn alertable_thread(&self, thread_id: &ThreadId) -> Option<ActivityThread> {
+    ///
+    /// A side chat names itself only for a raised hand (`hand`: an approval
+    /// or a question), which the person must answer and which opens the side
+    /// chat itself. Its progress (working, finished, failed, a limit) never
+    /// alerts: the answer shows in its parent's panel (ADR-112).
+    async fn alertable_thread(&self, thread_id: &ThreadId, hand: bool) -> Option<ActivityThread> {
         let summary = self.manager.as_ref()?.thread_summary(thread_id).await?;
-        if summary.parent_thread_id.is_some() {
+        if summary.parent_thread_id.is_some() || (!hand && summary.side_chat_of.is_some()) {
             return None;
         }
         if self
@@ -1537,6 +1558,52 @@ mod tests {
         assert!(
             recorder.sent.lock().await.is_empty(),
             "a subagent's own thread named itself instead of its parent"
+        );
+    }
+
+    /// A side chat's answer shows in its parent's panel: its progress never
+    /// alerts. A hand it raises still reaches the phone, and answering it
+    /// publishes nothing after (ADR-112).
+    #[tokio::test]
+    async fn a_side_chat_alerts_only_for_a_raised_hand() {
+        use rein_protocol::AgentAlertState;
+
+        let recorder = Arc::new(Recorder::default());
+        let thread_id = ThreadId::new("th_test");
+        let mut side = summary(&thread_id, None);
+        side.side_chat_of = Some(ThreadId::new("th_parent"));
+        let mut lookup = Lookup::default();
+        lookup.summaries.insert(thread_id.clone(), side);
+        let store = Arc::new(AgentAlertSettingsStore::in_memory());
+        let service = Arc::new(AgentAlertService::new(
+            store,
+            Some(Arc::new(lookup) as Arc<dyn ThreadLookup>),
+            Arc::clone(&recorder) as Arc<dyn ActivityPublisher>,
+            None,
+        ));
+        service.set_enabled(true).await.expect("enable");
+
+        observe(&service, turn_started("turn_1")).await;
+        assert!(
+            recorder.sent.lock().await.is_empty(),
+            "a side chat's turn start published working"
+        );
+
+        observe(&service, approval_requested()).await;
+        observe(&service, approval_resolved()).await;
+        observe(&service, completion(TurnStatus::Completed)).await;
+        observe(&service, completion(TurnStatus::Failed)).await;
+        let states: Vec<_> = recorder
+            .sent
+            .lock()
+            .await
+            .iter()
+            .map(|activity| activity.state)
+            .collect();
+        assert_eq!(
+            states,
+            vec![AgentAlertState::Approval],
+            "a side chat published more than its raised hand"
         );
     }
 
