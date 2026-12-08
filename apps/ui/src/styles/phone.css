@@ -68,3 +68,21 @@
     margin-inline-start: auto;
   }
 }
+
+@media (max-width: 639px) {
+  /* A pull request's meta line flows as text (DESIGN.md phone meta: 13/20),
+     so it wraps at word boundaries; the badge sits inline with the branch. */
+  .q-pr-meta-flow {
+    margin: 4px 0 0;
+    font-size: 13px;
+    line-height: 20px;
+  }
+  .q-pr-meta-flow > .q-badge {
+    display: inline-flex;
+    height: 18px;
+    vertical-align: 1px;
+  }
+  .q-pr-meta-flow > .mono {
+    font-size: 12px;
+  }
+}

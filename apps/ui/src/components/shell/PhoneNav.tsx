@@ -147,6 +147,29 @@ export function PhoneLargeTitle({
 }
 
 /**
+ * A pushed phone screen's back control: a chevron and the name of the screen
+ * it returns to ("‹ Pull requests"), the same as the thread's "‹ Inbox".
+ */
+export function PhoneBackButton({
+  label,
+  ariaLabel,
+  onClick,
+}: {
+  /** The screen it returns to, shown beside the chevron. */
+  label: string;
+  /** A fuller accessible name, such as "Back to list". */
+  ariaLabel?: string;
+  onClick: () => void;
+}) {
+  return (
+    <button type="button" className="navbtn" aria-label={ariaLabel} onClick={onClick}>
+      <ChevronLeftIcon className="q-icon s22" strokeWidth={1.5} aria-hidden />
+      <span>{label}</span>
+    </button>
+  );
+}
+
+/**
  * The nav bar's back control on a screen opened from the phone's Settings
  * list: a chevron and "Settings", returning to that list.
  */

@@ -20,7 +20,7 @@ import { useTranslation } from "react-i18next";
 import { AgentGlyph } from "@/components/agent/AgentGlyph";
 import { EntityAvatar } from "@/components/agent/EntityAvatar";
 import { ChipSelect } from "@/components/common/ChipSelect";
-import { PhoneLargeTitle, PhoneNavButton } from "@/components/shell/PhoneNav";
+import { PhoneBackButton, PhoneLargeTitle, PhoneNavButton } from "@/components/shell/PhoneNav";
 import { Markdown } from "@/components/thread/Markdown";
 import { Button } from "@/components/ui/button";
 import {
@@ -938,6 +938,7 @@ function PrDetail({
   onOpenSettings: () => void;
 }) {
   const { t } = useTranslation(["pullRequests", "common"]);
+  const isPhone = useIsPhone();
   const [pr, setPr] = useState<ForgePullRequest | null>(null);
   const [comments, setComments] = useState<ForgeCommentPage | null>(null);
   const [checks, setChecks] = useState<ForgeChecks | null>(null);
@@ -1414,45 +1415,84 @@ function PrDetail({
 
   return (
     <main className="q-main" aria-label={t("detail.label")}>
+      {isPhone ? (
+        <div className="q-ph-nav">
+          <PhoneBackButton label={t("title")} ariaLabel={t("detail.back")} onClick={onBack} />
+          <span className="ttl" />
+          <span className="q-ph-nav-actions" />
+        </div>
+      ) : null}
       <header className="q-page-head q-pr-head">
         <div className="flex-1 min-w-0">
-          <nav className="q-crumb" aria-label={t("detail.breadcrumb")}>
-            <button type="button" className="q-crumb-link" onClick={onBack}>
-              {t("title")}
-            </button>
-            <span className="q-sep" aria-hidden>
-              /
-            </span>
-            <span>
-              {repo.owner}/{repo.repo}
-            </span>
-            <span className="q-sep" aria-hidden>
-              /
-            </span>
-            <span aria-current="page">#{number}</span>
-          </nav>
+          {isPhone ? null : (
+            <nav className="q-crumb" aria-label={t("detail.breadcrumb")}>
+              <button type="button" className="q-crumb-link" onClick={onBack}>
+                {t("title")}
+              </button>
+              <span className="q-sep" aria-hidden>
+                /
+              </span>
+              <span>
+                {repo.owner}/{repo.repo}
+              </span>
+              <span className="q-sep" aria-hidden>
+                /
+              </span>
+              <span aria-current="page">#{number}</span>
+            </nav>
+          )}
           <h1 style={{ fontSize: 16, lineHeight: "22px" }}>
             {pr.summary.title} <span className="q-faint font-normal">#{number}</span>
           </h1>
-          <div className="q-muted q-pr-meta">
-            <span className={`q-badge ${state.tone}`} style={{ height: 18 }}>
-              {state.label}
-            </span>
-            <span className="mono text-xs">{pr.summary.head_branch}</span> →{" "}
-            <span className="mono text-xs">{pr.summary.base_branch}</span> ·{" "}
-            {t("detail.commits", { count: pr.commits })} ·{" "}
-            {isNow(pr.created_at)
-              ? t("detail.openedByNow", { author: pr.summary.author })
-              : t("detail.openedBy", {
-                  author: pr.summary.author,
-                  when: formatRelativeTime(pr.created_at),
-                })}{" "}
-            ·{" "}
-            {t("detail.onForge", {
-              repo: `${repo.owner}/${repo.repo}`,
-              forge: forgeLabel(repo.forge),
-            })}
-          </div>
+          {isPhone ? (
+            // On a phone the line flows as text. Each "·" is held to the item
+            // before it by a no-break space, so a wrapped line never starts
+            // with a separator.
+            <p className="q-muted q-pr-meta-flow">
+              <span className={`q-badge ${state.tone}`}>{state.label}</span>{" "}
+              <span className="mono">{pr.summary.head_branch}</span>
+              {"\u00a0→ "}
+              <span className="mono">{pr.summary.base_branch}</span>
+              {[
+                t("detail.commits", { count: pr.commits }),
+                isNow(pr.created_at)
+                  ? t("detail.openedByNow", { author: pr.summary.author })
+                  : t("detail.openedBy", {
+                      author: pr.summary.author,
+                      when: formatRelativeTime(pr.created_at),
+                    }),
+                t("detail.onForge", {
+                  repo: `${repo.owner}/${repo.repo}`,
+                  forge: forgeLabel(repo.forge),
+                }),
+              ].map((item) => (
+                <span key={item}>
+                  {"\u00a0· "}
+                  {item}
+                </span>
+              ))}
+            </p>
+          ) : (
+            <div className="q-muted q-pr-meta">
+              <span className={`q-badge ${state.tone}`} style={{ height: 18 }}>
+                {state.label}
+              </span>
+              <span className="mono text-xs">{pr.summary.head_branch}</span> →{" "}
+              <span className="mono text-xs">{pr.summary.base_branch}</span> ·{" "}
+              {t("detail.commits", { count: pr.commits })} ·{" "}
+              {isNow(pr.created_at)
+                ? t("detail.openedByNow", { author: pr.summary.author })
+                : t("detail.openedBy", {
+                    author: pr.summary.author,
+                    when: formatRelativeTime(pr.created_at),
+                  })}{" "}
+              ·{" "}
+              {t("detail.onForge", {
+                repo: `${repo.owner}/${repo.repo}`,
+                forge: forgeLabel(repo.forge),
+              })}
+            </div>
+          )}
         </div>
         <a
           className="q-btn secondary"
