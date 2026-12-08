@@ -812,7 +812,8 @@
       "noSignInWindow": "Esta aplicación no puede abrir una ventana de inicio de sesión.",
       "revokedDuringSignIn": "Este dispositivo se quitó de tu cuenta mientras iniciabas sesión. Ya tiene una clave nueva, así que vuelve a iniciar sesión.",
       "status": "rein-connect respondió {{status}}.",
-      "sessionEnded": "Tu sesión de rein-connect terminó. Vuelve a iniciar sesión para llegar a tus computadoras."
+      "sessionEnded": "Tu sesión de rein-connect terminó. Vuelve a iniciar sesión para llegar a tus computadoras.",
+      "signInNotSaved": "rein no pudo guardar tu inicio de sesión en este dispositivo. Es posible que se cierre tu sesión al reiniciar rein."
     }
   },
   "localMachine": {

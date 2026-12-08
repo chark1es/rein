@@ -52,6 +52,7 @@ import {
 } from "@/lib/platform/hosted";
 import { parsePairingUrl } from "@/lib/platform/pairingUrl";
 import { takeConnectPair, takeOidcCallback } from "@/lib/platform/pending";
+import { onSecretNotSaved } from "@/lib/platform/secrets";
 import {
   readSessionState,
   removeSessionState,
@@ -103,6 +104,7 @@ import { browserDeviceName, deviceLabel } from "./deviceName";
 import { mockOffer, offerFromCreate, type PairingOffer } from "./pairingOffer";
 import { DEFAULT_PAIR_SCOPES, isPairScope, orderedScopes } from "./pairingScopes";
 import { type RemoteError, RemoteFailure, remoteErrorText, toRemoteError } from "./remoteError";
+import { CREDENTIALS_SECRET } from "./secretStore";
 import {
   currentConnectClient,
   loadConnectClient,
@@ -390,6 +392,24 @@ onActiveRemoteChange((active) => {
   if (state.active === active && state.activeMachineId === activeMachineId) return;
   remoteStore.setState({ ...state, active, activeMachineId });
 });
+
+// A rotated sign-in the secure storage refused to save, after its retries,
+// is gone at the next start, and the app will be signed out then (ADR-100).
+// Said where the account is shown, and once as a toast.
+onSecretNotSaved((key) => {
+  if (key === CREDENTIALS_SECRET) noteSignInNotSaved();
+});
+
+/** Says that this device's sign-in could not be saved (ADR-100). */
+export function noteSignInNotSaved(): void {
+  const state = remoteStore.getState();
+  if (state.phase !== "signed_in" || state.error?.kind === "signInNotSaved") return;
+  patch({ error: { kind: "signInNotSaved" } });
+  pushToast({
+    variant: "error",
+    title: remoteErrorText({ kind: "signInNotSaved" }),
+  });
+}
 
 // The allowlist has one record too (`verified.ts`); every write lands here.
 onVerifiedChange((verified) => {

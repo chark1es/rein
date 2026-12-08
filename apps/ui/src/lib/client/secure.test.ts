@@ -40,6 +40,7 @@ vi.mock("@/lib/platform/secrets", () => ({
   peekSecret: secrets.peekSecret,
   setSecret: secrets.setSecret,
   forgetSecret: secrets.forgetSecret,
+  onSecretNotSaved: () => () => undefined,
 }));
 
 vi.mock("@/lib/client/wasm", () => ({ loadTransportWasm: async () => undefined }));

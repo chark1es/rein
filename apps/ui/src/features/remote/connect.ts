@@ -331,6 +331,17 @@ function shareSessionAcrossPages(): boolean {
   return !(window as unknown as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__;
 }
 
+/**
+ * The machine this desktop app's own local daemon is signed in as, or null
+ * (`watchLocalComputerMachine`). Reported on refresh (ADR-100).
+ */
+let localComputerMachine: string | null = null;
+
+/** Sets the machine the app's own local daemon is signed in as. */
+export function setLocalComputerMachine(machineId: string | null): void {
+  localComputerMachine = machineId;
+}
+
 /** This device's name for a refresh, or nothing when it can't be had. */
 async function deviceLabelForRefresh(): Promise<DeviceLabel | null> {
   try {
@@ -545,6 +556,11 @@ export class ConnectClient {
             // The relay takes the name unless a person renamed the device,
             // so devices named before ADR-100 get a real name (ADR-100).
             ...(label ? { device_name: label.name, platform: label.platform } : {}),
+            // The computer this desktop app runs on, as its own daemon says,
+            // so the two show as one computer (ADR-100).
+            ...(localComputerMachine && this.credentials.device.kind === "desktop"
+              ? { host_machine_id: localComputerMachine }
+              : {}),
           },
         }),
       );

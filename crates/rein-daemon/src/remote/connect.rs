@@ -998,6 +998,7 @@ impl ConnectClient {
                 // A daemon's name is its machine's, set when it signs in.
                 device_name: None,
                 platform: None,
+                host_machine_id: None,
             })
             .send()
             .await

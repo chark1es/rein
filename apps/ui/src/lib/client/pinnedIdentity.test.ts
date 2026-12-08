@@ -33,6 +33,7 @@ vi.mock("@/lib/platform/secrets", () => ({
   setSecret: secrets.setSecret,
   deleteSecret: secrets.deleteSecret,
   forgetSecret: secrets.forgetSecret,
+  onSecretNotSaved: () => () => undefined,
 }));
 
 vi.mock("@/lib/store/cache/instance", () => ({

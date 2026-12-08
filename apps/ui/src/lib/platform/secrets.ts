@@ -83,13 +83,14 @@ const memory = new Map<string, string>();
  */
 const generations = new Map<string, number>();
 /**
- * Keys a native store failed to read this page load (a keystore that was
- * busy or not ready), as opposed to keys it has no entry for. Such a key is
- * not "signed out" or "no device key": `getSecretStrict` asks again and,
- * failing that, throws, so nothing replaces a value that is only out of
- * reach for now (ADR-100).
+ * Whether the browser's secret database could not be opened or read when
+ * this page loaded, as opposed to holding nothing. Then a key missing from
+ * the cache is not "absent": `getSecretStrict` reads the database again
+ * and, failing that, throws (ADR-100).
  */
-const unreadable = new Set<string>();
+let webStoreFailed = false;
+/** Notified when a secret could not be saved after every retry (ADR-100). */
+const notSavedListeners = new Set<(key: string) => void>();
 let prepared: Promise<void> | null = null;
 let webDb: Promise<IDBDatabase | null> | null = null;
 let webKey: Promise<CryptoKey | null> | null = null;
@@ -188,27 +189,39 @@ export async function getSecretStrict(key: string): Promise<string | null> {
   await prepareSecrets();
   if (hostedLeavesAlone(key)) return null;
   if (memory.has(key)) return memory.get(key) ?? null;
-  if (secretShell() === "web") return null;
+  const web = secretShell() === "web";
+  // The browser loaded its whole store at start: a key it read cleanly and
+  // did not find is absent. A page with no IndexedDB at all (the demo's
+  // opaque origin) keeps secrets in memory by design.
+  if (web && (!webStoreFailed || typeof indexedDB === "undefined")) return null;
   for (let attempt = 0; ; attempt += 1) {
     const since = generation(key);
-    const value = await tryReadSlot(currentSlot(key));
+    const value = web ? await readWebSecretFromDisk(key) : await tryReadSlot(currentSlot(key));
     // A write or delete made during the read is newer than what was read.
     if (generation(key) !== since) return memory.get(key) ?? null;
     if (value !== undefined) {
-      unreadable.delete(key);
       if (value !== null) {
         memory.set(key, value);
         return value;
       }
       // No current entry: a 1.x copy may still be carried over.
-      return getSecret(key);
+      return web ? null : getSecret(key);
     }
     const wait = STRICT_READ_RETRY_MS[attempt];
     if (wait === undefined) break;
     await new Promise((resolve) => setTimeout(resolve, wait));
   }
-  unreadable.add(key);
   throw new SecretUnreadableError(key);
+}
+
+/**
+ * Calls `listener` with the key of a secret that could not be saved, after
+ * every retry: what the page holds in memory will be gone at the next start
+ * (ADR-100). Returns the unsubscribe.
+ */
+export function onSecretNotSaved(listener: (key: string) => void): () => void {
+  notSavedListeners.add(listener);
+  return () => notSavedListeners.delete(listener);
 }
 
 /**
@@ -267,7 +280,9 @@ export function prepareSecrets(): Promise<void> {
 /** Clears the in-memory cache between tests. */
 export function resetSecretStoreForTests(): void {
   memory.clear();
-  unreadable.clear();
+  webStoreFailed = false;
+  saveRetryMs = SAVE_RETRY_MS;
+  notSavedListeners.clear();
   generations.clear();
   prepared = null;
   webDb = null;
@@ -334,12 +349,9 @@ async function loadAll(): Promise<void> {
   } else {
     for (const key of KNOWN_KEYS) {
       const current = await tryReadSlot(currentSlot(key));
-      if (current === undefined) {
-        // Not absent, only out of reach for now: never carried over from
-        // 1.x over it, and asked again when it is needed.
-        unreadable.add(key);
-        continue;
-      }
+      // Not absent, only out of reach for now: never carried over from 1.x
+      // over it, and asked again when it is needed (`getSecretStrict`).
+      if (current === undefined) continue;
       const value = current ?? (await readCarryingOver(key));
       if (value !== null) memory.set(key, value);
     }
@@ -515,24 +527,52 @@ function nextGeneration(key: string): number {
   return next;
 }
 
+/** Waits before each new try at a write the store refused (ADR-100). */
+const SAVE_RETRY_MS = [1_000, 4_000, 15_000] as const;
+let saveRetryMs: readonly number[] = SAVE_RETRY_MS;
+
+/** Shortens the save retries so tests of a refusing store run fast. */
+export function setSaveRetryForTests(ms: readonly number[]): void {
+  saveRetryMs = ms;
+}
+
+/**
+ * Writes one value to the store; true once it is durable or superseded by a
+ * newer write or delete, false when the store refused it.
+ */
+async function writeOnce(key: string, value: string, own: number): Promise<boolean> {
+  if (generation(key) !== own) return true;
+  if (secretShell() !== "web") return writeSlot(currentSlot(key), value);
+  // No IndexedDB at all (the demo's opaque origin): memory is the store.
+  if (typeof indexedDB === "undefined") return true;
+  try {
+    await writeWebSecret(key, value, () => generation(key) === own);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 async function persist(key: string, value: string): Promise<void> {
   if (hostedLeavesAlone(key)) return;
   // Synchronously, before any await, so a later delete supersedes this write.
   const own = nextGeneration(key);
-  if (secretShell() !== "web") {
-    // The cache still serves this page load. A write the store refused is
-    // said out loud: it is the difference between staying signed in and
-    // being signed out at the next start (ADR-100).
-    if (!(await writeSlot(currentSlot(key), value))) {
-      console.warn(`rein: the system keychain did not store ${key}`);
-    }
-    return;
+  if (await writeOnce(key, value, own)) return;
+  // The cache still serves this page load, but a value that never reaches
+  // the store is gone at the next start: a rotated sign-in lost that way
+  // signs the app out (ADR-100). The store gets a few more tries in the
+  // background; if it refuses them all, whoever listens says so.
+  void retrySave(key, value, own);
+}
+
+async function retrySave(key: string, value: string, own: number): Promise<void> {
+  for (const wait of saveRetryMs) {
+    await new Promise((resolve) => setTimeout(resolve, wait));
+    if (await writeOnce(key, value, own)) return;
   }
-  try {
-    await writeWebSecret(key, value, () => generation(key) === own);
-  } catch {
-    // Same as above.
-  }
+  if (generation(key) !== own) return;
+  console.warn(`rein: the secure storage did not store ${key}`);
+  for (const listener of notSavedListeners) listener(key);
 }
 
 async function erase(key: string): Promise<void> {
@@ -792,7 +832,13 @@ function browserCrypto(): Crypto | null {
 
 function openWebDatabase(): Promise<IDBDatabase | null> {
   webDb ??= openSecretDatabase(DB_NAME);
-  return webDb;
+  const opening = webDb;
+  // A database that could not be opened is tried again next time, not
+  // remembered as missing for the rest of the page load.
+  void opening.then((database) => {
+    if (database === null && webDb === opening) webDb = null;
+  });
+  return opening;
 }
 
 /**
@@ -864,7 +910,8 @@ async function wrappingKey(database: IDBDatabase): Promise<CryptoKey | null> {
   return webKey;
 }
 
-async function readWrappingKey(database: IDBDatabase): Promise<CryptoKey | null> {
+/** The stored wrapping key, `null` when there is none, `undefined` when it can't be read. */
+async function readWrappingKey(database: IDBDatabase): Promise<CryptoKey | null | undefined> {
   try {
     const transaction = database.transaction(META_STORE, "readonly");
     const existing = await requestResult<WrapRecord | undefined>(
@@ -872,7 +919,7 @@ async function readWrappingKey(database: IDBDatabase): Promise<CryptoKey | null>
     );
     return existing?.key ?? null;
   } catch {
-    return null;
+    return undefined;
   }
 }
 
@@ -883,6 +930,9 @@ function readOrCreateWrappingKey(
   return (async () => {
     const existing = await readWrappingKey(database);
     if (existing) return existing;
+    // A key that could not be read is not a missing key: a new one would
+    // leave every record sealed under the old one unreadable for good.
+    if (existing === undefined) return null;
     try {
       const key = await cryptoApi.subtle.generateKey({ name: "AES-GCM", length: 256 }, false, [
         "encrypt",
@@ -899,11 +949,18 @@ function readOrCreateWrappingKey(
 }
 
 async function loadWebSecrets(): Promise<void> {
+  // No IndexedDB at all is the memory-only store, not a failure.
+  if (typeof indexedDB === "undefined") return;
   const database = await openWebDatabase();
-  if (!database) return;
-  const key = await wrappingKey(database);
-  if (!key) return;
-  for (const [name, value] of await decryptAll(database, key)) {
+  const key = database ? await wrappingKey(database) : null;
+  const values = database && key ? await decryptAll(database, key) : null;
+  if (values === null) {
+    // The store is there but could not be read: nothing in it counts as
+    // absent until it can be (`getSecretStrict`, ADR-100).
+    webStoreFailed = true;
+    return;
+  }
+  for (const [name, value] of values) {
     if (!hostedLeavesAlone(name)) memory.set(name, value);
   }
 }
@@ -913,7 +970,11 @@ async function loadWebSecrets(): Promise<void> {
  * fails to decrypt is skipped (and so stays where it is); a store that cannot
  * be read yields nothing.
  */
-async function decryptAll(database: IDBDatabase, key: CryptoKey): Promise<Map<string, string>> {
+/** Every record `key` can open, or `null` when the store could not be read. */
+async function decryptAll(
+  database: IDBDatabase,
+  key: CryptoKey,
+): Promise<Map<string, string> | null> {
   const values = new Map<string, string>();
   try {
     const transaction = database.transaction(RECORD_STORE, "readonly");
@@ -938,7 +999,9 @@ async function decryptAll(database: IDBDatabase, key: CryptoKey): Promise<Map<st
       }
     }
   } catch {
-    // An unavailable database degrades to memory for this page load.
+    // An unavailable database degrades to memory for this page load; the
+    // caller knows it read nothing.
+    return null;
   }
   return values;
 }
@@ -975,7 +1038,7 @@ async function moveLegacyWebSecrets(live: () => boolean): Promise<void> {
     try {
       const key = await readWrappingKey(legacy);
       // Without its key nothing can be read; the records stay.
-      const records = key ? await decryptAll(legacy, key) : new Map<string, string>();
+      const records = (key ? await decryptAll(legacy, key) : null) ?? new Map<string, string>();
       // Legacy names whose value is safely elsewhere, or that were cleared.
       const done = new Set(cleared);
       for (const [oldName, value] of records) {

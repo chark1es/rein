@@ -6,7 +6,9 @@
 //! device record and both tokens) is larger than that, so on Windows every
 //! write of it failed, quietly, and each start found no session: the app was
 //! signed out whenever it reopened. macOS and Linux keychains hold it in one
-//! entry.
+//! entry today, but the Linux kernel keyring (one of `keyring`'s stores)
+//! caps a key near 32 KiB and other stores vary, so every platform has a
+//! conservative per-entry limit and the same split path (`Limits`).
 //!
 //! A value that fits in one entry is stored there as before, so nothing
 //! already saved moves. A larger one is split into chunk entries and the
@@ -35,6 +37,14 @@ pub const WINDOWS_ENTRY_UNITS: usize = 1280;
 /// UTF-16 units each chunk holds on Windows, below the cap for margin.
 pub const WINDOWS_CHUNK_UNITS: usize = 1200;
 
+/// UTF-16 units one entry may hold on macOS and Linux: far below any of
+/// their stores' caps, and above what rein saves today, so a session stays
+/// one entry there while anything larger still has a way in.
+pub const OTHER_ENTRY_UNITS: usize = 8 * 1024;
+
+/// UTF-16 units each chunk holds on macOS and Linux.
+pub const OTHER_CHUNK_UNITS: usize = 4 * 1024;
+
 /// How large one entry may be on this platform, in UTF-16 units, and how
 /// large each chunk is when a value is split.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -55,8 +65,8 @@ impl Limits {
             }
         } else {
             Self {
-                entry_units: usize::MAX,
-                chunk_units: WINDOWS_CHUNK_UNITS,
+                entry_units: OTHER_ENTRY_UNITS,
+                chunk_units: OTHER_CHUNK_UNITS,
             }
         }
     }
@@ -396,14 +406,38 @@ mod tests {
     }
 
     #[test]
-    fn other_platforms_keep_one_entry() {
+    fn other_platforms_keep_a_session_whole_and_split_what_is_larger() {
         let slots = FakeSlots::default();
         let limits = Limits {
-            entry_units: usize::MAX,
-            chunk_units: WINDOWS_CHUNK_UNITS,
+            entry_units: OTHER_ENTRY_UNITS,
+            chunk_units: OTHER_CHUNK_UNITS,
         };
         write(&slots, "k", &session("x"), limits).unwrap();
         assert_eq!(slots.entries.borrow().len(), 1);
         assert_eq!(read(&slots, "k").unwrap(), Some(session("x")));
+
+        // A value past the limit takes the same split path as on Windows.
+        let large = "z".repeat(OTHER_ENTRY_UNITS + 1);
+        write(&slots, "k", &large, limits).unwrap();
+        assert_eq!(read(&slots, "k").unwrap(), Some(large));
+        assert!(
+            slots
+                .entries
+                .borrow()
+                .values()
+                .all(|stored| utf16_units(stored) <= OTHER_ENTRY_UNITS)
+        );
+        assert_eq!(
+            slots.entries.borrow().len(),
+            1 + 3,
+            "a head and three chunks"
+        );
+    }
+
+    #[test]
+    fn every_platform_has_a_limit() {
+        let limits = Limits::for_this_platform();
+        assert!(limits.entry_units <= OTHER_ENTRY_UNITS);
+        assert!(limits.chunk_units <= limits.entry_units);
     }
 }

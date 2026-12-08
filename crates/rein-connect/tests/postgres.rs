@@ -7297,3 +7297,155 @@ async fn a_refresh_names_the_device_until_a_person_renames_it() {
     let listed = listed_device(&state, &daemon, &daemon.device.id.to_string()).await;
     assert_eq!(listed["name"], "daemon device", "{listed}");
 }
+
+fn refresh_reporting(token: &str, extra: serde_json::Value) -> Request<Body> {
+    let mut body = serde_json::json!({"refresh_token": token});
+    for (key, value) in extra.as_object().unwrap() {
+        body[key] = value.clone();
+    }
+    request(Method::POST, "/v1/auth/refresh", None, Some(body))
+}
+
+#[tokio::test]
+#[ignore = "requires REIN_TEST_DATABASE_URL (use ./scripts/test-connect.sh)"]
+async fn a_computer_signed_in_before_is_grouped_with_its_app_on_the_apps_next_refresh() {
+    let state = test_state().await;
+    let subject = Uuid::now_v7().to_string();
+    // Enrolled before ADR-100: nothing links the two.
+    let daemon = actor_with_subject(&state, ConnectDeviceKind::Daemon, Some("pc"), &subject).await;
+    let desktop = actor_with_subject(&state, ConnectDeviceKind::Desktop, None, &subject).await;
+    let phone = actor_with_subject(&state, ConnectDeviceKind::Mobile, None, &subject).await;
+    let machine_id = daemon
+        .device
+        .machine_id
+        .expect("a daemon has a machine")
+        .to_string();
+    let app = listed_device(&state, &phone, &desktop.device.id.to_string()).await;
+    assert!(app.get("host_machine_id").is_none(), "{app}");
+
+    // The app's next refresh reports what its local daemon said it is.
+    let (status, tokens) = send(
+        &state,
+        refresh_reporting(
+            &desktop.refresh,
+            serde_json::json!({"host_machine_id": machine_id}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{tokens}");
+    let app = listed_device(&state, &phone, &desktop.device.id.to_string()).await;
+    assert_eq!(app["host_machine_id"], machine_id, "{app}");
+
+    // Another account's machine, garbage, or a phone reporting one: nothing.
+    let other = actor(&state, ConnectDeviceKind::Daemon, Some("theirs")).await;
+    let theirs = other.device.machine_id.unwrap().to_string();
+    let token = tokens["refresh_token"].as_str().unwrap().to_owned();
+    let (status, _) = send(
+        &state,
+        refresh_reporting(&token, serde_json::json!({"host_machine_id": theirs})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let app = listed_device(&state, &phone, &desktop.device.id.to_string()).await;
+    assert_eq!(app["host_machine_id"], machine_id, "{app}");
+    let (status, _) = send(
+        &state,
+        refresh_reporting(
+            &phone.refresh,
+            serde_json::json!({"host_machine_id": machine_id}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let listed = listed_device(&state, &phone, &phone.device.id.to_string()).await;
+    assert!(listed.get("host_machine_id").is_none(), "{listed}");
+    let (status, _) = send(
+        &state,
+        refresh_reporting(
+            &daemon.refresh,
+            serde_json::json!({"host_machine_id": "not-a-uuid"}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+}
+
+#[tokio::test]
+#[ignore = "requires REIN_TEST_DATABASE_URL (use ./scripts/test-connect.sh)"]
+async fn names_people_gave_before_the_upgrade_survive_and_made_up_ones_are_replaced() {
+    let state = test_state().await;
+    let subject = Uuid::now_v7().to_string();
+    let renamed = actor_with_subject(&state, ConnectDeviceKind::Mobile, None, &subject).await;
+    let automatic = actor_with_subject(&state, ConnectDeviceKind::Desktop, None, &subject).await;
+    let older = actor_with_subject(&state, ConnectDeviceKind::Web, None, &subject).await;
+    // As a relay before 0013 left them: no mark on any of them.
+    for (actor, name) in [
+        (&renamed, "Work phone"),
+        (&automatic, "rein · Edge"),
+        (&older, "h4rn · Chrome"),
+    ] {
+        sqlx::query("UPDATE devices SET name = $2, name_set_by_person = false WHERE id = $1")
+            .bind(actor.device.id)
+            .bind(name)
+            .execute(state.store.pool())
+            .await
+            .unwrap();
+    }
+    sqlx::raw_sql(include_str!(
+        "../migrations/0014_device_names_set_by_people.sql"
+    ))
+    .execute(state.store.pool())
+    .await
+    .unwrap();
+
+    for actor in [&renamed, &automatic, &older] {
+        let (status, body) = send(
+            &state,
+            refresh_reporting(
+                &actor.refresh,
+                serde_json::json!({"device_name": "Reported", "platform": "windows"}),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+    }
+    let name = |actor: &Actor| {
+        let state = &state;
+        let id = actor.device.id.to_string();
+        async move { listed_device(state, &renamed, &id).await["name"].clone() }
+    };
+    assert_eq!(name(&renamed).await, "Work phone");
+    assert_eq!(name(&automatic).await, "Reported");
+    assert_eq!(name(&older).await, "Reported");
+}
+
+#[tokio::test]
+#[ignore = "requires REIN_TEST_DATABASE_URL (use ./scripts/test-connect.sh)"]
+async fn a_daemon_without_admin_still_cannot_remove_or_rename_another_device() {
+    let state = test_state().await;
+    let subject = Uuid::now_v7().to_string();
+    let first =
+        actor_with_subject(&state, ConnectDeviceKind::Daemon, Some("first"), &subject).await;
+    let second =
+        actor_with_subject(&state, ConnectDeviceKind::Daemon, Some("second"), &subject).await;
+    // A daemon is a computer, not the person: removing devices is not an
+    // account action for it, and it holds no `admin` on another machine.
+    let path = format!("/v1/devices/{}", second.device.id);
+    let (status, body) = send(&state, request(Method::DELETE, &path, Some(&first), None)).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(body["code"], "scope_required");
+    let (status, body) = send(
+        &state,
+        request(
+            Method::PATCH,
+            &path,
+            Some(&first),
+            Some(serde_json::json!({"name": "taken over"})),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(body["code"], "scope_required");
+    let (status, _) = send(&state, request(Method::GET, "/v1/me", Some(&second), None)).await;
+    assert_eq!(status, StatusCode::OK, "the second computer is untouched");
+}

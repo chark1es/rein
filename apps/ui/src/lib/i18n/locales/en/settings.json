@@ -802,7 +802,8 @@
       "noSignInWindow": "This app cannot open a sign-in window.",
       "revokedDuringSignIn": "This device was removed from your account while you were signing in. It has a new key now, so sign in again.",
       "status": "rein-connect answered {{status}}.",
-      "sessionEnded": "Your rein-connect session ended. Sign in again to reach your computers."
+      "sessionEnded": "Your rein-connect session ended. Sign in again to reach your computers.",
+      "signInNotSaved": "rein couldn't save your sign-in on this device. You may be signed out when you restart rein."
     }
   },
   "localMachine": {

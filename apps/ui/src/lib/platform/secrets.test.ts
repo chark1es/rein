@@ -3,11 +3,13 @@ import { type FakeIndexedDb, fakeIndexedDb } from "@/test/indexedDb";
 import {
   deleteSecret,
   getSecretStrict,
+  onSecretNotSaved,
   peekSecret,
   prepareSecrets,
   resetSecretStoreForTests,
   SecretUnreadableError,
   setLegacyDatabaseTimeoutForTests,
+  setSaveRetryForTests,
   setSecret,
 } from "./secrets";
 
@@ -625,5 +627,130 @@ describe("a native store that fails to answer (ADR-100)", () => {
     failing.clear();
     await vi.runAllTimersAsync();
     await expect(read).resolves.toBe("saved-session");
+  });
+});
+
+describe("the browser's secret database when it can't be opened (ADR-100)", () => {
+  /** IndexedDB whose opens fail while `failing.on` is set. */
+  function flakyIndexedDb(idb: FakeIndexedDb, failing: { on: boolean }): IDBFactory {
+    const real = idb.factory;
+    return new Proxy(real, {
+      get(target, property, receiver) {
+        if (property !== "open") return Reflect.get(target, property, receiver);
+        return (name: string, version?: number) => {
+          if (!failing.on) return target.open(name, version);
+          const request = {
+            onsuccess: null,
+            onerror: null as (() => void) | null,
+            onblocked: null,
+            onupgradeneeded: null,
+            result: undefined,
+            error: new DOMException("The operation failed", "UnknownError"),
+          };
+          setTimeout(() => request.onerror?.(), 0);
+          return request as unknown as IDBOpenDBRequest;
+        };
+      },
+    });
+  }
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it("never reads a key as missing while the database is out of reach", async () => {
+    const idb = fakeIndexedDb();
+    const failing = { on: false };
+    vi.stubGlobal("indexedDB", flakyIndexedDb(idb, failing));
+    stubWindow();
+    await setSecret("rein.secure.identity", "the-device-key");
+
+    // A new page load whose database open fails.
+    resetSecretStoreForTests();
+    failing.on = true;
+    await prepareSecrets();
+    expect(peekSecret("rein.secure.identity")).toBeNull();
+    vi.useFakeTimers();
+    const read = getSecretStrict("rein.secure.identity").catch((error: unknown) => error);
+    await vi.runAllTimersAsync();
+    // Not "none": that would make a new device key and a new device.
+    expect(await read).toBeInstanceOf(SecretUnreadableError);
+
+    // Once it opens, the key is there as it was.
+    failing.on = false;
+    const again = getSecretStrict("rein.secure.identity");
+    await vi.runAllTimersAsync();
+    await expect(again).resolves.toBe("the-device-key");
+  });
+
+  it("answers none for a key a readable database doesn't hold", async () => {
+    const idb = fakeIndexedDb();
+    vi.stubGlobal("indexedDB", idb.factory);
+    stubWindow();
+    await expect(getSecretStrict("rein.secure.identity")).resolves.toBeNull();
+  });
+
+  it("keeps the memory-only store where there is no IndexedDB at all", async () => {
+    stubWindow();
+    await expect(getSecretStrict("rein.secure.identity")).resolves.toBeNull();
+  });
+});
+
+describe("a write the store refuses (ADR-100)", () => {
+  it("is tried again, and said out loud when every try fails", async () => {
+    const keychain = stubDesktopKeychain({}, true);
+    setSaveRetryForTests([0, 0]);
+    const notSaved: string[] = [];
+    onSecretNotSaved((key) => notSaved.push(key));
+
+    await setSecret("rein.remote.credentials", "rotated-session");
+    await vi.waitFor(() => expect(notSaved).toEqual(["rein.remote.credentials"]));
+    expect(keychain.has("rein/rein.remote.credentials")).toBe(false);
+  });
+
+  it("lands on a later try when the store comes back", async () => {
+    const refuse = { on: true };
+    const keychain = new Map<string, string>();
+    stubWindow({
+      __TAURI_INTERNALS__: {
+        invoke: async (command: string, args: Record<string, string>) => {
+          const id = `${args.service}/${args.account}`;
+          if (command === "keychain_get") return keychain.get(id) ?? null;
+          if (command === "keychain_set") {
+            if (refuse.on) {
+              refuse.on = false;
+              throw new Error("the keychain is locked");
+            }
+            keychain.set(id, args.secret ?? "");
+            return null;
+          }
+          return null;
+        },
+      },
+      navigator: { userAgent: "Mozilla/5.0 (Windows NT 10.0)" },
+      location: { href: "tauri://localhost/" },
+      history: { replaceState: () => undefined },
+    });
+    setSaveRetryForTests([0, 0]);
+    const notSaved: string[] = [];
+    onSecretNotSaved((key) => notSaved.push(key));
+
+    await setSecret("rein.remote.credentials", "rotated-session");
+    await vi.waitFor(() =>
+      expect(keychain.get("rein/rein.remote.credentials")).toBe("rotated-session"),
+    );
+    expect(notSaved).toEqual([]);
+  });
+
+  it("is not retried over a newer write", async () => {
+    const keychain = stubDesktopKeychain({}, true);
+    setSaveRetryForTests([0, 0]);
+    const notSaved: string[] = [];
+    onSecretNotSaved((key) => notSaved.push(key));
+    await setSecret("rein.remote.credentials", "first");
+    await deleteSecret("rein.remote.credentials");
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(notSaved).toEqual([]);
+    expect(keychain.size).toBe(0);
   });
 });

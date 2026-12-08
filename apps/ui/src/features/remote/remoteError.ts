@@ -22,6 +22,8 @@ export type RemoteError =
   | { kind: "deviceRemoved" }
   /** rein-connect refused this device's session for good (ADR-100). */
   | { kind: "sessionEnded" }
+  /** The secure storage refused to save the session, after retries (ADR-100). */
+  | { kind: "signInNotSaved" }
   /** The relay refused to remove a device for want of a scope (an older relay). */
   | { kind: "removeDeviceRefused" }
   | { kind: "noNoiseKey"; params: { name: string } }
@@ -59,6 +61,8 @@ export function remoteErrorText(error: RemoteError): string {
       return i18n.t("settings:connect.errors.deviceRemoved");
     case "sessionEnded":
       return i18n.t("settings:connect.errors.sessionEnded");
+    case "signInNotSaved":
+      return i18n.t("settings:connect.errors.signInNotSaved");
     case "removeDeviceRefused":
       return i18n.t("settings:devices.errors.removeRefused");
     case "noNoiseKey":

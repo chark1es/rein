@@ -1384,6 +1384,13 @@ async fn refresh(
         )
         .await
         .ok();
+    if let Some(machine_id) = request.host_machine_id.as_deref() {
+        state
+            .store
+            .report_host_machine(issued.session.device_id, machine_id)
+            .await
+            .ok();
+    }
     state
         .store
         .audit(

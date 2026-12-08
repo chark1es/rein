@@ -1194,6 +1194,32 @@ impl Store {
         Ok(())
     }
 
+    /// Records the computer a desktop app's own local daemon says it is
+    /// signed in as (ADR-100), reported on a token refresh, so an app and a
+    /// computer that signed in before ADR-100 are grouped without a new
+    /// sign-in. Only for a live `desktop` device, and only for a machine of
+    /// the same account whose daemon is live; anything else changes nothing.
+    /// It grants nothing: rein-connect can't see where the app runs, so a
+    /// wrong report only groups the app with that computer, and removing
+    /// that computer removes the app too.
+    pub async fn report_host_machine(&self, device_id: Uuid, machine_id: &str) -> Result<()> {
+        let Ok(machine_id) = Uuid::parse_str(machine_id.trim()) else {
+            return Ok(());
+        };
+        sqlx::query(
+            "UPDATE devices d SET host_machine_id = m.id
+             FROM machines m JOIN devices daemon ON daemon.id = m.daemon_device_id
+             WHERE d.id = $1 AND d.kind = 'desktop' AND d.revoked_at IS NULL
+             AND m.id = $2 AND m.user_id = d.user_id AND daemon.revoked_at IS NULL
+             AND d.host_machine_id IS DISTINCT FROM m.id",
+        )
+        .bind(device_id)
+        .bind(machine_id)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
     /// Registers or rotates one install's push token.
     ///
     /// A token names one install on the push provider's side, so a token seen

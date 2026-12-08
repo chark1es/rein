@@ -23,11 +23,17 @@ vi.mock("@/lib/client/secure", () => ({
 
 vi.mock("@/lib/client/wasm", () => ({ loadTransportWasm: async () => undefined }));
 
-import { resetSecretStoreForTests, SecretUnreadableError } from "@/lib/platform/secrets";
+import {
+  onSecretNotSaved,
+  resetSecretStoreForTests,
+  SecretUnreadableError,
+  setSaveRetryForTests,
+} from "@/lib/platform/secrets";
 import {
   ConnectClient,
   type RemoteCredentials,
   readCredentials,
+  setLocalComputerMachine,
   writeCredentials,
 } from "./connect";
 import { resetDeviceLabelForTests } from "./deviceName";
@@ -76,6 +82,7 @@ function stubDesktop(
   keychain: Map<string, string>,
   events: Event[],
   failReads = new Set<string>(),
+  refuseWrites = { on: false },
 ) {
   const invoke = async (command: string, args: Record<string, string> = {}) => {
     const id = `${args.service}/${args.account}`;
@@ -85,6 +92,7 @@ function stubDesktop(
       return keychain.get(id) ?? null;
     }
     if (command === "keychain_set") {
+      if (refuseWrites.on) throw new Error("the keychain refused the write");
       events.push({ kind: "keychain_set", account: args.account ?? "", value: args.secret ?? "" });
       keychain.set(id, args.secret ?? "");
       return null;
@@ -128,6 +136,7 @@ function relay(events: Event[], bodies: unknown[] = []) {
 beforeEach(() => {
   resetSecretStoreForTests();
   resetDeviceLabelForTests();
+  setLocalComputerMachine(null);
 });
 
 afterEach(() => {
@@ -194,6 +203,52 @@ describe("the desktop's rein-connect session across a restart", () => {
     const later = readCredentials();
     await vi.runAllTimersAsync();
     expect((await later)?.tokens.refresh_token).toBe(token("refresh", "kept"));
+  });
+});
+
+describe("a rotation the keychain refuses to save", () => {
+  it("is tried again, then said out loud; a restart finds the session before it", async () => {
+    const keychain = new Map<string, string>();
+    const events: Event[] = [];
+    const refuse = { on: false };
+    stubDesktop(keychain, events, new Set(), refuse);
+    await writeCredentials(credentials("first", 0));
+    setSaveRetryForTests([0, 0]);
+    const notSaved: string[] = [];
+    onSecretNotSaved((key) => notSaved.push(key));
+    vi.stubGlobal("fetch", relay(events));
+
+    // The keychain refuses every save of the rotated session.
+    refuse.on = true;
+    await new ConnectClient(credentials("first", 0)).me();
+    await vi.waitFor(() => expect(notSaved).toEqual(["rein.remote.credentials"]));
+
+    // This is the behaviour the warning is about: the app restarts with the
+    // session from before the rotation, whose refresh token rein-connect
+    // already retired, so it will have to sign in again.
+    resetSecretStoreForTests();
+    refuse.on = false;
+    expect((await readCredentials())?.tokens.refresh_token).toBe(token("refresh", "first"));
+  });
+});
+
+describe("a desktop app and the computer it runs on", () => {
+  it("reports the machine its own daemon is signed in as on refresh", async () => {
+    const keychain = new Map<string, string>();
+    const events: Event[] = [];
+    stubDesktop(keychain, events);
+    const bodies: unknown[] = [];
+    vi.stubGlobal("fetch", relay(events, bodies));
+    setLocalComputerMachine("machine-1");
+
+    await new ConnectClient(credentials("first", 0)).me();
+    expect(bodies[0]).toMatchObject({ host_machine_id: "machine-1" });
+
+    // A phone runs on no computer of the account.
+    const phone = credentials("phone", 0);
+    phone.device = { ...phone.device, kind: "mobile" };
+    await new ConnectClient(phone).me();
+    expect(bodies[1]).not.toHaveProperty("host_machine_id");
   });
 });
 

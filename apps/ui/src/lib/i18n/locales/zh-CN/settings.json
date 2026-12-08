@@ -792,7 +792,8 @@
       "noSignInWindow": "此应用无法打开登录窗口。",
       "revokedDuringSignIn": "登录期间，此设备已从你的账户中移除。它现在已换用新的密钥，请重新登录。",
       "status": "rein-connect 返回了 {{status}}。",
-      "sessionEnded": "你的 rein-connect 会话已结束。请重新登录以访问你的电脑。"
+      "sessionEnded": "你的 rein-connect 会话已结束。请重新登录以访问你的电脑。",
+      "signInNotSaved": "rein 无法在此设备上保存你的登录信息。重新启动 rein 后，你可能需要重新登录。"
     }
   },
   "localMachine": {

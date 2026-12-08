@@ -1198,6 +1198,14 @@ pub struct RefreshRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub platform: Option<String>,
+    /// The machine a desktop app's own local daemon says it is signed in as
+    /// (its hello's `daemon_machine_id`), so a computer that signed in
+    /// before ADR-100 is grouped with its app without signing in again.
+    /// rein-connect records it only for a `desktop` device and only for a
+    /// machine of the same account; it grants nothing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub host_machine_id: Option<String>,
 }
 
 /// Body of `POST /v1/auth/logout`.
@@ -1424,6 +1432,7 @@ mod tests {
             serde_json::from_value(serde_json::json!({"refresh_token": "r"})).unwrap();
         assert_eq!(older.device_name, None);
         assert_eq!(older.platform, None);
+        assert_eq!(older.host_machine_id, None);
         assert_eq!(
             serde_json::to_value(&older).unwrap(),
             serde_json::json!({"refresh_token": "r"})

@@ -156,3 +156,15 @@ describe("a session at start", () => {
     expect(getRemoteState().error).toEqual({ kind: "sessionEnded" });
   });
 });
+
+describe("a sign-in the secure storage refused to save", () => {
+  it("is said where the account shows, and once as a toast", async () => {
+    const { noteSignInNotSaved } = await import("./remoteStore");
+    signedInPhone({});
+    noteSignInNotSaved();
+    noteSignInNotSaved();
+    expect(getRemoteState().error).toEqual({ kind: "signInNotSaved" });
+    expect(host.toasts.filter((toast) => toast.variant === "error")).toHaveLength(1);
+    expect(host.toasts.at(-1)?.title).toMatch(/signed out when you restart/);
+  });
+});

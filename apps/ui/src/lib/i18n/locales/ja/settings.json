@@ -792,7 +792,8 @@
       "noSignInWindow": "このアプリではサインイン用のウィンドウを開けません。",
       "revokedDuringSignIn": "サインイン中にこのデバイスがアカウントから削除されました。新しいキーに切り替えたので、もう一度サインインしてください。",
       "status": "rein-connect が {{status}} を返しました。",
-      "sessionEnded": "rein-connect のセッションが終了しました。コンピューターにアクセスするには、もう一度サインインしてください。"
+      "sessionEnded": "rein-connect のセッションが終了しました。コンピューターにアクセスするには、もう一度サインインしてください。",
+      "signInNotSaved": "このデバイスにサインイン情報を保存できませんでした。rein を再起動するとサインアウトされる可能性があります。"
     }
   },
   "localMachine": {

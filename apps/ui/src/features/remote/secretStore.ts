@@ -36,6 +36,9 @@ export function readSecretFresh(key: string): Promise<string | null> {
   return readPlatformSecretFresh(PREFIX + key);
 }
 
+/** The platform store's name for the saved rein-connect session. */
+export const CREDENTIALS_SECRET = `${PREFIX}credentials`;
+
 /** Stores one connect secret. */
 export function setSecret(key: string, value: string): Promise<void> {
   return setPlatformSecret(PREFIX + key, value);
