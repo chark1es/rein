@@ -535,6 +535,7 @@ mod tests {
             overflowed: Arc::new(AtomicBool::new(false)),
             notify: Arc::new(Notify::new()),
             replay_gate: Arc::default(),
+            thread_watch: Arc::default(),
             setup_client: crate::harness_setup::SetupClient::new(),
         };
 
@@ -694,6 +695,7 @@ mod tests {
             overflowed: Arc::new(AtomicBool::new(false)),
             notify: Arc::new(Notify::new()),
             replay_gate: Arc::default(),
+            thread_watch: Arc::default(),
             setup_client: crate::harness_setup::SetupClient::new(),
         };
 

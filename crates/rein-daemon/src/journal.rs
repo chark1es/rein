@@ -894,6 +894,74 @@ pub struct GlobalGap {
     pub events: u64,
     /// Their stored text, in bytes.
     pub bytes: u64,
+    /// The count stopped at [`FollowedThreads::max_scanned`] rows before it
+    /// reached the end of the stretch, so the stretch is longer than any
+    /// replay (ADR-114).
+    pub cut_short: bool,
+}
+
+/// The `type` tags of the events a connection may leave out for threads it
+/// does not follow (ADR-114): a thread's transcript detail.
+pub const TRANSCRIPT_DETAIL_TYPES: [&str; 4] =
+    ["message_delta", "tool_call", "item_completed", "plan"];
+
+/// The thread whose transcript detail `event` is, for the event kinds a
+/// connection may leave out ([`TRANSCRIPT_DETAIL_TYPES`]); `None` for every
+/// event that always goes to every connection.
+pub fn transcript_detail_of(event: &Event) -> Option<&ThreadId> {
+    match event {
+        Event::MessageDelta { thread_id, .. }
+        | Event::ItemCompleted { thread_id, .. }
+        | Event::ToolCall { thread_id, .. }
+        | Event::Plan { thread_id, .. } => Some(thread_id),
+        _ => None,
+    }
+}
+
+/// The part of the global journal one connection receives (ADR-114): every
+/// row except the transcript detail of threads outside `threads`.
+#[derive(Clone, Copy, Debug)]
+pub struct FollowedThreads<'a> {
+    /// Threads whose transcript detail the connection receives.
+    pub threads: &'a HashSet<ThreadId>,
+    /// The most journal rows a gap count reads, followed or not. Rows that
+    /// are left out still cost a read, so the count stops here and calls the
+    /// stretch [`GlobalGap::cut_short`] instead of walking hours of another
+    /// thread's tokens.
+    pub max_scanned: u64,
+}
+
+impl FollowedThreads<'_> {
+    /// Whether the connection receives `event`.
+    pub fn receives(&self, event: &Event) -> bool {
+        transcript_detail_of(event).is_none_or(|thread_id| self.threads.contains(thread_id))
+    }
+}
+
+/// The SQL condition matching rows a [`FollowedThreads`] receives. Its one
+/// parameter is the followed thread ids as a JSON array.
+fn followed_rows_sql() -> String {
+    let types = TRANSCRIPT_DETAIL_TYPES
+        .iter()
+        .map(|kind| format!("'{kind}'"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!(
+        "(json_extract(event_json, '$.type') NOT IN ({types})
+          OR json_extract(event_json, '$.thread_id') IN (SELECT value FROM json_each(?)))"
+    )
+}
+
+/// The followed thread ids as the JSON array [`followed_rows_sql`] reads.
+fn followed_json(followed: &FollowedThreads<'_>) -> String {
+    serde_json::to_string(
+        &followed
+            .threads
+            .iter()
+            .map(ThreadId::as_str)
+            .collect::<Vec<_>>(),
+    )
+    .unwrap_or_else(|_| "[]".to_owned())
 }
 
 /// At most one bounded page of a thread's projected events.
@@ -1134,20 +1202,35 @@ pub trait Journal: Send + Sync {
     /// instead of streaming a gap longer than the replay cap (ADR-094). The
     /// count stops one past the cap, so a gap of millions costs no more than
     /// one just over it; the byte total covers only the rows counted.
+    ///
+    /// With `followed`, only the rows that connection receives are counted,
+    /// and the walk stops after [`FollowedThreads::max_scanned`] rows of any
+    /// kind ([`GlobalGap::cut_short`]).
     async fn global_gap(
         &self,
         after: u64,
         through: u64,
         max_events: u64,
+        followed: Option<FollowedThreads<'_>>,
     ) -> Result<GlobalGap, JournalError> {
         let events = self.read_wire_since_global(after).await?;
         let mut gap = GlobalGap::default();
         let limit = usize::try_from(max_events.saturating_add(1)).unwrap_or(usize::MAX);
-        for event in events
-            .iter()
-            .filter(|event| event.seq <= through)
-            .take(limit)
-        {
+        let mut scanned = 0_u64;
+        for event in events.iter().filter(|event| event.seq <= through) {
+            if gap.events as usize >= limit {
+                break;
+            }
+            if let Some(followed) = &followed {
+                if scanned >= followed.max_scanned {
+                    gap.cut_short = true;
+                    break;
+                }
+                scanned += 1;
+                if !followed.receives(&event.event) {
+                    continue;
+                }
+            }
             gap.events += 1;
             gap.bytes += serde_json::to_string(&event.event)
                 .map(|text| text.len() as u64)
@@ -1162,17 +1245,22 @@ pub trait Journal: Send + Sync {
     /// The subscribe replay walks the gap in these pages after it released the
     /// append lock: rows at or below a head read under that lock never change
     /// order, so the pages need no lock to be a gap-free prefix.
+    ///
+    /// With `followed`, rows that connection does not receive are left out
+    /// and do not count toward `limit`.
     async fn read_wire_global_page(
         &self,
         after: u64,
         through: u64,
         limit: usize,
+        followed: Option<FollowedThreads<'_>>,
     ) -> Result<Vec<WireEvent>, JournalError> {
         Ok(self
             .read_wire_since_global(after)
             .await?
             .into_iter()
             .filter(|event| event.seq <= through)
+            .filter(|event| followed.is_none_or(|followed| followed.receives(&event.event)))
             .take(limit)
             .collect())
     }
@@ -3005,7 +3093,40 @@ impl Journal for SqliteJournal {
         after: u64,
         through: u64,
         max_events: u64,
+        followed: Option<FollowedThreads<'_>>,
     ) -> Result<GlobalGap, JournalError> {
+        if let Some(followed) = followed {
+            // Every row is read, followed or not, up to one past the scan cap;
+            // only the followed ones are counted. A stretch past the scan cap
+            // is too long to replay whatever it holds.
+            let sql = format!(
+                "SELECT COUNT(*) AS scanned,
+                        COALESCE(SUM(CASE WHEN followed THEN 1 ELSE 0 END), 0) AS events,
+                        COALESCE(SUM(CASE WHEN followed THEN size ELSE 0 END), 0) AS bytes
+                   FROM (SELECT LENGTH(CAST(event_json AS BLOB)) AS size,
+                                {} AS followed
+                           FROM daemon_wire_events
+                          WHERE seq > ? AND seq <= ?
+                          ORDER BY seq ASC
+                          LIMIT ?)",
+                followed_rows_sql()
+            );
+            let row = sqlx::query(&sql)
+                .bind(followed_json(&followed))
+                .bind(after as i64)
+                .bind(through as i64)
+                .bind(i64::try_from(followed.max_scanned.saturating_add(1)).unwrap_or(i64::MAX))
+                .fetch_one(&self.pool)
+                .await?;
+            let scanned: i64 = row.try_get("scanned")?;
+            let events: i64 = row.try_get("events")?;
+            let bytes: i64 = row.try_get("bytes")?;
+            return Ok(GlobalGap {
+                events: events.max(0) as u64,
+                bytes: bytes.max(0) as u64,
+                cut_short: scanned.max(0) as u64 > followed.max_scanned,
+            });
+        }
         // The inner LIMIT walks the primary key from `after` and stops one row
         // past the cap, so the scan is bounded whatever the gap.
         let row = sqlx::query(
@@ -3026,6 +3147,7 @@ impl Journal for SqliteJournal {
         Ok(GlobalGap {
             events: events.max(0) as u64,
             bytes: bytes.max(0) as u64,
+            cut_short: false,
         })
     }
 
@@ -3034,16 +3156,36 @@ impl Journal for SqliteJournal {
         after: u64,
         through: u64,
         limit: usize,
+        followed: Option<FollowedThreads<'_>>,
     ) -> Result<Vec<WireEvent>, JournalError> {
-        let rows = sqlx::query(
-            "SELECT seq, thread_id, event_json FROM daemon_wire_events
-              WHERE seq > ? AND seq <= ? ORDER BY seq ASC LIMIT ?",
-        )
-        .bind(after as i64)
-        .bind(through as i64)
-        .bind(i64::try_from(limit).unwrap_or(i64::MAX))
-        .fetch_all(&self.pool)
-        .await?;
+        let rows = match followed {
+            None => {
+                sqlx::query(
+                    "SELECT seq, thread_id, event_json FROM daemon_wire_events
+                      WHERE seq > ? AND seq <= ? ORDER BY seq ASC LIMIT ?",
+                )
+                .bind(after as i64)
+                .bind(through as i64)
+                .bind(i64::try_from(limit).unwrap_or(i64::MAX))
+                .fetch_all(&self.pool)
+                .await?
+            }
+            Some(followed) => {
+                let sql = format!(
+                    "SELECT seq, thread_id, event_json FROM daemon_wire_events
+                      WHERE seq > ? AND seq <= ? AND {}
+                      ORDER BY seq ASC LIMIT ?",
+                    followed_rows_sql()
+                );
+                sqlx::query(&sql)
+                    .bind(after as i64)
+                    .bind(through as i64)
+                    .bind(followed_json(&followed))
+                    .bind(i64::try_from(limit).unwrap_or(i64::MAX))
+                    .fetch_all(&self.pool)
+                    .await?
+            }
+        };
         let mut events = Vec::with_capacity(rows.len());
         for row in rows {
             let seq: i64 = row.try_get("seq")?;
@@ -4919,18 +5061,21 @@ mod tests {
         let head = journal.head().await.unwrap();
         assert_eq!(head, 10);
 
-        let page = journal.read_wire_global_page(2, 8, 3).await.unwrap();
+        let page = journal.read_wire_global_page(2, 8, 3, None).await.unwrap();
         assert_eq!(
             page.iter().map(|event| event.seq).collect::<Vec<_>>(),
             [3, 4, 5]
         );
-        let tail = journal.read_wire_global_page(5, 8, 100).await.unwrap();
+        let tail = journal
+            .read_wire_global_page(5, 8, 100, None)
+            .await
+            .unwrap();
         assert_eq!(
             tail.iter().map(|event| event.seq).collect::<Vec<_>>(),
             [6, 7, 8]
         );
 
-        let gap = journal.global_gap(2, 8, 100).await.unwrap();
+        let gap = journal.global_gap(2, 8, 100, None).await.unwrap();
         assert_eq!(gap.events, 6);
         let stored: u64 = journal
             .read_wire_since_global(2)
@@ -4942,11 +5087,11 @@ mod tests {
             .sum();
         assert_eq!(gap.bytes, stored);
         assert_eq!(
-            journal.global_gap(10, 10, 100).await.unwrap(),
+            journal.global_gap(10, 10, 100, None).await.unwrap(),
             GlobalGap::default()
         );
         // A cap of 3 counts four rows (one past it) and no more.
-        let capped = journal.global_gap(0, 10, 3).await.unwrap();
+        let capped = journal.global_gap(0, 10, 3, None).await.unwrap();
         assert_eq!(capped.events, 4);
         let first_four: u64 = journal
             .read_wire_since_global(0)
@@ -4957,6 +5102,214 @@ mod tests {
             .map(|event| serde_json::to_string(&event.event).unwrap().len() as u64)
             .sum();
         assert_eq!(capped.bytes, first_four);
+    }
+
+    /// ADR-114: a connection that follows some threads replays, and counts
+    /// toward the replay cap, only what its live stream would carry.
+    #[tokio::test]
+    async fn a_followed_gap_and_page_leave_out_other_threads_detail() {
+        let journal = SqliteJournal::in_memory().await.expect("journal");
+        let followed = ThreadId::new("th_followed");
+        let other = ThreadId::new("th_other");
+        let turn = TurnId::new("turn");
+        let delta = |thread: &ThreadId| Event::MessageDelta {
+            thread_id: thread.clone(),
+            turn_id: turn.clone(),
+            item_id: "item".into(),
+            text: "token".into(),
+        };
+        let completed = |thread: &ThreadId| Event::ItemCompleted {
+            thread_id: thread.clone(),
+            turn_id: turn.clone(),
+            item: Item::Message {
+                item_id: "item".into(),
+                role: rein_protocol::MessageRole::Assistant,
+                text: "token".into(),
+                attachments: Vec::new(),
+            },
+            at: None,
+        };
+        let plan = |thread: &ThreadId| Event::Plan {
+            thread_id: thread.clone(),
+            turn_id: turn.clone(),
+            entries: Vec::new(),
+        };
+        let started = |thread: &ThreadId| Event::TurnStarted {
+            thread_id: thread.clone(),
+            turn_id: turn.clone(),
+            started_at: Utc::now(),
+            harness: None,
+        };
+        // 1: other's start (always sent), 2-4: other's detail, 5: followed's
+        // delta, 6: followed's item, 7: other's plan.
+        journal
+            .append_wire(
+                &other,
+                &[
+                    started(&other),
+                    delta(&other),
+                    delta(&other),
+                    completed(&other),
+                ],
+            )
+            .await
+            .unwrap();
+        journal
+            .append_wire(&followed, &[delta(&followed), completed(&followed)])
+            .await
+            .unwrap();
+        journal.append_wire(&other, &[plan(&other)]).await.unwrap();
+        let head = journal.head().await.unwrap();
+        assert_eq!(head, 7);
+
+        let threads = HashSet::from([followed.clone()]);
+        let view = FollowedThreads {
+            threads: &threads,
+            max_scanned: 100,
+        };
+        let seqs = |page: Vec<WireEvent>| page.iter().map(|event| event.seq).collect::<Vec<_>>();
+        assert_eq!(
+            seqs(
+                journal
+                    .read_wire_global_page(0, head, 100, Some(view))
+                    .await
+                    .unwrap()
+            ),
+            [1, 5, 6]
+        );
+        // A page holds `limit` received rows; the next one starts after the
+        // last of them and skips what is left out on the way.
+        assert_eq!(
+            seqs(
+                journal
+                    .read_wire_global_page(0, head, 2, Some(view))
+                    .await
+                    .unwrap()
+            ),
+            [1, 5]
+        );
+        assert_eq!(
+            seqs(
+                journal
+                    .read_wire_global_page(5, head, 2, Some(view))
+                    .await
+                    .unwrap()
+            ),
+            [6]
+        );
+
+        let gap = journal.global_gap(0, head, 100, Some(view)).await.unwrap();
+        assert_eq!(gap.events, 3);
+        assert!(!gap.cut_short);
+        let received: u64 = journal
+            .read_wire_global_page(0, head, 100, Some(view))
+            .await
+            .unwrap()
+            .iter()
+            .map(|event| serde_json::to_string(&event.event).unwrap().len() as u64)
+            .sum();
+        assert_eq!(gap.bytes, received);
+        // Every row costs a read: past the scan cap the stretch is cut short.
+        let short = journal
+            .global_gap(
+                0,
+                head,
+                100,
+                Some(FollowedThreads {
+                    threads: &threads,
+                    max_scanned: 6,
+                }),
+            )
+            .await
+            .unwrap();
+        assert!(short.cut_short);
+        let exact = journal
+            .global_gap(
+                0,
+                head,
+                100,
+                Some(FollowedThreads {
+                    threads: &threads,
+                    max_scanned: 7,
+                }),
+            )
+            .await
+            .unwrap();
+        assert!(!exact.cut_short);
+    }
+
+    /// The SQL filter names the same events [`transcript_detail_of`] does.
+    #[test]
+    fn transcript_detail_types_are_the_events_left_out() {
+        let thread = ThreadId::new("th");
+        let turn = TurnId::new("turn");
+        let detail = [
+            Event::MessageDelta {
+                thread_id: thread.clone(),
+                turn_id: turn.clone(),
+                item_id: "item".into(),
+                text: "token".into(),
+            },
+            Event::ItemCompleted {
+                thread_id: thread.clone(),
+                turn_id: turn.clone(),
+                item: Item::Message {
+                    item_id: "item".into(),
+                    role: rein_protocol::MessageRole::Assistant,
+                    text: "token".into(),
+                    attachments: Vec::new(),
+                },
+                at: None,
+            },
+            Event::ToolCall {
+                thread_id: thread.clone(),
+                turn_id: turn.clone(),
+                tool_call: rein_protocol::ToolCall {
+                    tool_call_id: "call".into(),
+                    name: "Bash".into(),
+                    status: rein_protocol::ToolCallStatus::Running,
+                    summary: "ls".into(),
+                    input: None,
+                    output: None,
+                    started_at: Utc::now(),
+                    completed_at: None,
+                    stats: None,
+                },
+            },
+            Event::Plan {
+                thread_id: thread.clone(),
+                turn_id: turn.clone(),
+                entries: Vec::new(),
+            },
+        ];
+        // Each kind the live filter leaves out is in the SQL list, and the
+        // list names nothing else: a kind renamed or added on one side only
+        // fails here.
+        let mut left_out = Vec::new();
+        for event in &detail {
+            let kind = serde_json::to_value(event).unwrap()["type"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            assert!(TRANSCRIPT_DETAIL_TYPES.contains(&kind.as_str()), "{kind}");
+            assert_eq!(transcript_detail_of(event), Some(&thread));
+            left_out.push(kind);
+        }
+        left_out.sort();
+        let mut listed: Vec<String> = TRANSCRIPT_DETAIL_TYPES
+            .iter()
+            .map(|kind| (*kind).to_owned())
+            .collect();
+        listed.sort();
+        assert_eq!(left_out, listed);
+        let started = Event::TurnStarted {
+            thread_id: thread.clone(),
+            turn_id: turn,
+            started_at: Utc::now(),
+            harness: None,
+        };
+        assert!(transcript_detail_of(&started).is_none());
+        assert!(!TRANSCRIPT_DETAIL_TYPES.contains(&"turn_started"));
     }
 
     #[tokio::test]
