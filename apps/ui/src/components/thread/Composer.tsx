@@ -12,6 +12,7 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } fr
 import { useTranslation } from "react-i18next";
 
 import { AttachmentTray } from "@/features/attachments/AttachmentTray";
+import { DictationButton } from "@/features/voice/DictationButton";
 import { threadTrayKey } from "@/features/attachments/persistence";
 import { FILE_ACCEPT } from "@/features/attachments/picker";
 import { useAttachmentDrafts, useAttachShortcut } from "@/features/attachments/use-attachments";
@@ -1032,6 +1033,16 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
           >
             <PlusIcon className="q-icon s22" strokeWidth={1.5} aria-hidden />
           </button>
+          <DictationButton
+            target={ref}
+            onChange={(value) => {
+              update(value);
+              requestAnimationFrame(autosize);
+            }}
+            disabled={!writable}
+            active={!newThreadOpen}
+            size={20}
+          />
           <div className="in">
             {editBar}
             {inputBlock}
@@ -1149,6 +1160,15 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
           >
             <AtSignIcon className="q-icon" strokeWidth={1.5} aria-hidden />
           </button>
+          <DictationButton
+            target={ref}
+            onChange={(value) => {
+              update(value);
+              requestAnimationFrame(autosize);
+            }}
+            disabled={!writable}
+            active={!newThreadOpen}
+          />
           <span className="grow" />
 
           <ThreadControls summary={summary} />

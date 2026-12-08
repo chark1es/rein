@@ -136,6 +136,32 @@
       "stalled": "El daemon dejó de confirmar {{name}} al {{percent}}.",
       "gone": "Ya no está en el ordenador.",
       "goneHint": "Quítalo y vuelve a adjuntar el archivo."
+    },
+    "annotate": {
+      "open": "Dibujar en {{name}}",
+      "title": "Dibujar en la imagen",
+      "tools": "Herramienta de dibujo",
+      "tool": {
+        "pen": "Lápiz",
+        "arrow": "Flecha",
+        "rect": "Recuadro",
+        "text": "Texto"
+      },
+      "color": "Color",
+      "colors": {
+        "red": "Rojo",
+        "amber": "Ámbar",
+        "green": "Verde",
+        "blue": "Azul",
+        "white": "Blanco"
+      },
+      "undo": "Deshacer",
+      "redo": "Rehacer",
+      "restore": "Restaurar original",
+      "textLabel": "Texto de la etiqueta",
+      "textPlaceholder": "Escribe una etiqueta y pulsa Intro",
+      "surface": "Superficie de dibujo de {{name}}",
+      "saveFailed": "No se pudo guardar el dibujo. Inténtalo de nuevo o cancela."
     }
   },
   "queue": {
@@ -207,5 +233,17 @@
     "noFavoritesHere": "Todavía no hay favoritos aquí.",
     "loadingModels": "Leyendo los modelos de {{provider}}",
     "useProvider": "Usar {{provider}}"
+  },
+  "dictation": {
+    "start": "Dictar",
+    "stop": "Detener y transcribir",
+    "transcribing": "Transcribiendo…",
+    "listening": "Escuchando",
+    "escDiscards": "Esc descarta",
+    "failed": "No se pudo transcribir",
+    "micDenied": "rein no puede usar el micrófono. Permítelo en la configuración del navegador o del sistema.",
+    "serviceDown": "El servicio de voz de este navegador no respondió. Elige El host en Ajustes → Voz.",
+    "unavailable": "El dictado no está configurado en este dispositivo",
+    "openSettings": "Ajustes de voz"
   }
 }

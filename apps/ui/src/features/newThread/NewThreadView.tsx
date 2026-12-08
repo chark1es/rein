@@ -19,6 +19,7 @@ import { SegmentedControl, SegmentedControlItem } from "@/components/ui/segmente
 import { Switch } from "@/components/ui/switch";
 import { Tip } from "@/components/ui/tooltip";
 import { AttachmentTray } from "@/features/attachments/AttachmentTray";
+import { DictationButton } from "@/features/voice/DictationButton";
 import { newThreadTrayKey } from "@/features/attachments/persistence";
 import { FILE_ACCEPT } from "@/features/attachments/picker";
 import {
@@ -1291,6 +1292,15 @@ export function NewThreadView() {
                     <PaperclipIcon className="q-icon" strokeWidth={1.5} aria-hidden />
                   </button>
                 </Tip>
+                <DictationButton
+                  target={textareaRef}
+                  onChange={(value) => {
+                    setPrompt(value);
+                    draftSession().setText(value);
+                  }}
+                  disabled={offline || !boundHost}
+                  active={open}
+                />
                 {isPhone ? null : <span className="grow" />}
                 {controls}
                 <button

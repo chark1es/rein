@@ -133,6 +133,32 @@
       "stalled": "The daemon stopped acknowledging {{name}} at {{percent}}.",
       "gone": "It is no longer on the computer.",
       "goneHint": "Remove it and attach the file again."
+    },
+    "annotate": {
+      "open": "Draw on {{name}}",
+      "title": "Draw on image",
+      "tools": "Drawing tool",
+      "tool": {
+        "pen": "Pen",
+        "arrow": "Arrow",
+        "rect": "Box",
+        "text": "Text"
+      },
+      "color": "Color",
+      "colors": {
+        "red": "Red",
+        "amber": "Amber",
+        "green": "Green",
+        "blue": "Blue",
+        "white": "White"
+      },
+      "undo": "Undo",
+      "redo": "Redo",
+      "restore": "Restore original",
+      "textLabel": "Label text",
+      "textPlaceholder": "Type a label, then Enter",
+      "surface": "Drawing surface for {{name}}",
+      "saveFailed": "The drawing couldn't be saved. Try again or cancel."
     }
   },
   "queue": {
@@ -204,5 +230,17 @@
     "noFavoritesHere": "No favorites here yet.",
     "loadingModels": "Reading {{provider}} models",
     "useProvider": "Use {{provider}}"
+  },
+  "dictation": {
+    "start": "Dictate",
+    "stop": "Stop and transcribe",
+    "transcribing": "Transcribing…",
+    "listening": "Listening",
+    "escDiscards": "Esc discards",
+    "failed": "Couldn't transcribe",
+    "micDenied": "rein can't use the microphone. Allow it in your browser or system settings.",
+    "serviceDown": "This browser's speech service didn't answer. Pick The host in Settings → Voice.",
+    "unavailable": "Dictation isn't set up on this device",
+    "openSettings": "Voice settings"
   }
 }

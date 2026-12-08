@@ -1,3 +1,4 @@
+import { VoiceSettings } from "@/features/voice/VoiceSettings";
 import type * as React from "react";
 import { useEffect, useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
@@ -990,6 +991,7 @@ const FORMS: Record<string, () => React.ReactNode> = {
   appearance: AppearanceForm,
   notifications: NotificationsForm,
   chat: ChatForm,
+  voice: VoiceSettings,
   shortcuts: ShortcutsForm,
   account: LiveAccountForm,
   labs: GuestSettingsForm,
