@@ -8,10 +8,10 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use rein_protocol::connect::{
-    AccountDeleteRequest, AuditEntry, AuditPage, ConnectDevice, ConnectErrorBody,
-    ConnectMeResponse, ConnectSessionTokens, ConnectUser, DeviceGrantApproveRequest,
-    DeviceGrantLookupRequest, DeviceGrantLookupResponse, DeviceApproval, AccountSettingsRequest,
-    DeviceGrantApproveResponse, DeviceGrantPollResponse, DeviceGrantStartResponse,
+    AccountDeleteRequest, AccountSettingsRequest, AuditEntry, AuditPage, ConnectDevice,
+    ConnectErrorBody, ConnectMeResponse, ConnectSessionTokens, ConnectUser, DeviceApproval,
+    DeviceGrantApproveRequest, DeviceGrantApproveResponse, DeviceGrantLookupRequest,
+    DeviceGrantLookupResponse, DeviceGrantPollResponse, DeviceGrantStartResponse,
     DeviceRenameRequest, LoginCompleteRequest, LoginCompleteResponse, LoginStartRequest,
     LoginStartResponse, LogoutRequest, MachineHost, MachineHostEnabledUpdate, MachineHostInput,
     MachineHostsUpdate, MachineSummary, PairingClaimRequest, PairingClaimResponse,

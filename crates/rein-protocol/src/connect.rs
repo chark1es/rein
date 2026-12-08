@@ -550,7 +550,7 @@ pub struct ConnectMeResponse {
     /// Devices of the account waiting for approval (ADR-117), the caller's
     /// own included. Absent from older relays.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    #[ts(optional)]
+    #[ts(as = "Option<Vec<DeviceApproval>>", optional)]
     pub waiting: Vec<DeviceApproval>,
     /// Whether the account asks for new devices to be approved by an
     /// existing one (ADR-117). Absent (false) from older relays.

@@ -135,11 +135,15 @@ pub fn new_sign_in_data(sign_in: &crate::store::NewSignIn) -> BTreeMap<String, S
     let (title, body) = match &sign_in.approval_code {
         Some(code) => (
             "A new device is waiting for approval".to_string(),
-            format!("{name} wants to join your rein account. Code {code}. Approve or remove it in rein."),
+            format!(
+                "{name} wants to join your rein account. Code {code}. Approve or remove it in rein."
+            ),
         ),
         None => (
             "New sign-in to your rein account".to_string(),
-            format!("{name} signed in. If it wasn't you, remove it in rein under Settings → Devices."),
+            format!(
+                "{name} signed in. If it wasn't you, remove it in rein under Settings → Devices."
+            ),
         ),
     };
     let mut data = BTreeMap::from([
@@ -941,7 +945,10 @@ mod new_sign_in_tests {
         let data = new_sign_in_data(&sign_in(&format!("evil\n{}", "x".repeat(200)), None));
         assert!(!data["device_name"].contains('\n'));
         assert_eq!(data["device_name"].chars().count(), 64);
-        assert_eq!(new_sign_in_data(&sign_in("  ", None))["device_name"], "A new device");
+        assert_eq!(
+            new_sign_in_data(&sign_in("  ", None))["device_name"],
+            "A new device"
+        );
     }
 }
 

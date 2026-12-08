@@ -5935,7 +5935,11 @@ async fn a_phone_approves_a_headless_computer_by_the_code_it_printed() {
     assert_eq!(polled["status"], "approved", "{polled}");
 
     // An approved, unknown or expired code is not found, alike.
-    let (status, body) = send(&state, by_code("/v1/auth/device/lookup", &phone, &user_code)).await;
+    let (status, body) = send(
+        &state,
+        by_code("/v1/auth/device/lookup", &phone, &user_code),
+    )
+    .await;
     assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
     assert_eq!(body["code"], "grant_not_found", "{body}");
     let (status, body) = send(
@@ -5953,8 +5957,11 @@ async fn a_phone_approves_a_headless_computer_by_the_code_it_printed() {
     .execute(state.store.pool())
     .await
     .unwrap();
-    let (status, body) =
-        send(&state, by_code("/v1/auth/device/lookup", &phone, &expired_code)).await;
+    let (status, body) = send(
+        &state,
+        by_code("/v1/auth/device/lookup", &phone, &expired_code),
+    )
+    .await;
     assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
 
     // A computer may not look one up either.
@@ -6033,7 +6040,8 @@ async fn a_new_device_waits_for_approval_when_the_account_asks() {
     let state = test_state().await;
     let subject = Uuid::now_v7().to_string();
     let desktop = another_device(&state, ConnectDeviceKind::Desktop, &subject).await;
-    let computer = actor_with_subject(&state, ConnectDeviceKind::Daemon, Some("box"), &subject).await;
+    let computer =
+        actor_with_subject(&state, ConnectDeviceKind::Daemon, Some("box"), &subject).await;
     let _ = computer;
 
     // The setting is off by default and any app turns it on.
@@ -6062,8 +6070,11 @@ async fn a_new_device_waits_for_approval_when_the_account_asks() {
     assert_eq!(waiting[0]["device_id"], phone.device.id.to_string());
     let code = waiting[0]["code"].as_str().unwrap().to_owned();
     assert_eq!(code.len(), 6);
-    let (status, body) =
-        send(&state, request(Method::GET, "/v1/machines", Some(&phone), None)).await;
+    let (status, body) = send(
+        &state,
+        request(Method::GET, "/v1/machines", Some(&phone), None),
+    )
+    .await;
     assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
     assert_eq!(body["code"], "device_approval_pending", "{body}");
     // No computer of the account vouches for it.
@@ -6078,16 +6089,25 @@ async fn a_new_device_waits_for_approval_when_the_account_asks() {
     let (_, seen) = send(&state, request(Method::GET, "/v1/me", Some(&desktop), None)).await;
     assert_eq!(seen["waiting"][0]["code"], code, "{seen}");
     let approve_path = format!("/v1/devices/{}/approve", phone.device.id);
-    let (status, _) =
-        send(&state, request(Method::POST, &approve_path, Some(&phone), None)).await;
+    let (status, _) = send(
+        &state,
+        request(Method::POST, &approve_path, Some(&phone), None),
+    )
+    .await;
     assert_eq!(status, StatusCode::FORBIDDEN);
 
     // The desktop approves it: it is in, and linked like any other device.
-    let (status, body) =
-        send(&state, request(Method::POST, &approve_path, Some(&desktop), None)).await;
+    let (status, body) = send(
+        &state,
+        request(Method::POST, &approve_path, Some(&desktop), None),
+    )
+    .await;
     assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
-    let (status, body) =
-        send(&state, request(Method::GET, "/v1/machines", Some(&phone), None)).await;
+    let (status, body) = send(
+        &state,
+        request(Method::GET, "/v1/machines", Some(&phone), None),
+    )
+    .await;
     assert_eq!(status, StatusCode::OK, "{body}");
     let links: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM machine_devices WHERE device_id = $1 AND origin = 'account'",
@@ -6098,8 +6118,11 @@ async fn a_new_device_waits_for_approval_when_the_account_asks() {
     .unwrap();
     assert_eq!(links, 1);
     // Approving again finds nothing waiting.
-    let (status, body) =
-        send(&state, request(Method::POST, &approve_path, Some(&desktop), None)).await;
+    let (status, body) = send(
+        &state,
+        request(Method::POST, &approve_path, Some(&desktop), None),
+    )
+    .await;
     assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
 
     // A device nobody approves in time is removed at its next request.

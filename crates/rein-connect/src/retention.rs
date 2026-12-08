@@ -51,7 +51,10 @@ pub async fn sweep(store: &Store, config: &Config, now: DateTime<Utc>) -> Result
     // linked to a computer, so no daemon has anything to drop.
     let lapsed = store.remove_lapsed_approvals().await?;
     if !lapsed.is_empty() {
-        tracing::info!(count = lapsed.len(), "removed devices nobody approved in time");
+        tracing::info!(
+            count = lapsed.len(),
+            "removed devices nobody approved in time"
+        );
     }
     store
         .sweep_expired(
