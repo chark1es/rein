@@ -304,7 +304,7 @@ pub struct Authed {
     /// Scopes the device holds right now, read from the database rather than
     /// the token so a re-pairing or revocation takes effect immediately.
     pub scopes: Vec<PairScope>,
-    /// Set while the device waits for another device's approval (ADR-117).
+    /// Set while the device waits for another device's approval (ADR-121).
     pub approval: Option<crate::store::PendingApproval>,
 }
 
@@ -473,7 +473,7 @@ impl FromRequestParts<AppState> for Authed {
                 "this proof was already used",
             ));
         }
-        // A device waiting for approval (ADR-117) may only read its own
+        // A device waiting for approval (ADR-121) may only read its own
         // account, to learn when it is let in, and sign out.
         if approval.is_some() && !allowed_while_waiting(&parts.method, parts.uri.path()) {
             return Err(approval_pending_error());
@@ -748,7 +748,7 @@ async fn auth_complete(
     Ok(Json(finish_login(&state, &flow, login).await?))
 }
 
-/// Tells the account's other phones when a new device signs in (ADR-117),
+/// Tells the account's other phones when a new device signs in (ADR-121),
 /// for as long as the relay runs.
 pub fn spawn_sign_in_alerts(
     store: Store,
@@ -1262,7 +1262,7 @@ async fn device_approve(
     // checks before the grant is read included. (A rate-limited request is
     // not: writing a row for each would undo the limit.)
     let approval = async {
-        // Any app the person signed in to may approve a computer (ADR-117):
+        // Any app the person signed in to may approve a computer (ADR-121):
         // the desktop for its own computer (ADR-096), and the phone, browser
         // or desktop for a headless one by its code. A computer may not.
         require_app_device(&authed)?;
@@ -1382,7 +1382,7 @@ fn no_grant_with_code() -> AppError {
 }
 
 /// Names the computer waiting with a code, so the approving app can show
-/// what it is about to let in (ADR-117).
+/// what it is about to let in (ADR-121).
 async fn device_lookup(
     State(state): State<AppState>,
     authed: Authed,
@@ -1611,7 +1611,7 @@ async fn me(State(state): State<AppState>, authed: Authed) -> Result<Json<Connec
 }
 
 /// `POST /v1/devices/{id}/approve`: lets a device waiting for approval in
-/// (ADR-117). Any app of the account that is not itself waiting may.
+/// (ADR-121). Any app of the account that is not itself waiting may.
 async fn approve_waiting_device(
     State(state): State<AppState>,
     authed: Authed,
@@ -1639,7 +1639,7 @@ async fn approve_waiting_device(
     Ok(StatusCode::NO_CONTENT)
 }
 
-/// `PUT /v1/account/settings`: the account's approval setting (ADR-117).
+/// `PUT /v1/account/settings`: the account's approval setting (ADR-121).
 async fn put_account_settings(
     State(state): State<AppState>,
     authed: Authed,

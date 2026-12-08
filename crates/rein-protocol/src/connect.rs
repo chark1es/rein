@@ -547,20 +547,20 @@ pub struct ConnectMeResponse {
     pub user: ConnectUser,
     /// The caller's devices.
     pub devices: Vec<ConnectDevice>,
-    /// Devices of the account waiting for approval (ADR-117), the caller's
+    /// Devices of the account waiting for approval (ADR-121), the caller's
     /// own included. Absent from older relays.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[ts(as = "Option<Vec<DeviceApproval>>", optional)]
     pub waiting: Vec<DeviceApproval>,
     /// Whether the account asks for new devices to be approved by an
-    /// existing one (ADR-117). Absent (false) from older relays.
+    /// existing one (ADR-121). Absent (false) from older relays.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     #[ts(as = "Option<bool>", optional)]
     pub require_device_approval: bool,
 }
 
 /// A device waiting for another device of the account to approve it
-/// (ADR-117).
+/// (ADR-121).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct DeviceApproval {
     /// The waiting device.
@@ -573,7 +573,7 @@ pub struct DeviceApproval {
     pub expires_at: DateTime<Utc>,
 }
 
-/// `PUT /v1/account/settings` (ADR-117).
+/// `PUT /v1/account/settings` (ADR-121).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct AccountSettingsRequest {
     /// Ask for new devices to be approved by an existing one.
@@ -1158,13 +1158,13 @@ pub struct DeviceGrantStartResponse {
 /// A signed-in desktop approves the device grant its own computer's daemon
 /// started, so signing in on the desktop also makes the computer reachable
 /// without a second trip through the browser, and lets any signed-in app
-/// approve a headless computer by the code it printed (ADR-117). Only a
+/// approve a headless computer by the code it printed (ADR-121). Only a
 /// pending `daemon` grant whose code matches can be approved.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct DeviceGrantApproveRequest {
     /// Connect-side grant id from the daemon's `device/start`. The desktop
     /// app approving its own computer names it (ADR-096). Omitted when a
-    /// person approves a computer by the code it printed (ADR-117): the
+    /// person approves a computer by the code it printed (ADR-121): the
     /// relay finds the pending computer sign-in with that code.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
@@ -1175,14 +1175,14 @@ pub struct DeviceGrantApproveRequest {
 }
 
 /// `POST /v1/auth/device/lookup`: which computer is waiting with this code
-/// (ADR-117). Any signed-in app of the account may ask, before it approves.
+/// (ADR-121). Any signed-in app of the account may ask, before it approves.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct DeviceGrantLookupRequest {
     /// The code the computer printed.
     pub user_code: String,
 }
 
-/// The computer waiting for approval with a code (ADR-117).
+/// The computer waiting for approval with a code (ADR-121).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct DeviceGrantLookupResponse {
     /// Connect-side grant id, passed back to approve.

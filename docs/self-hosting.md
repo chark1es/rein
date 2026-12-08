@@ -423,7 +423,7 @@ approved there and expires on its own; the daemon collects its tokens from
 
 On a headless host, or to sign in without the app, one command installs the
 daemon and signs it in to this deployment; approve it from any device signed in
-to the account, or finish the OIDC device grant in a browser (ADR-117):
+to the account, or finish the OIDC device grant in a browser (ADR-121):
 
 ```bash
 curl -fsSL https://rein.spwnd.dev/install.sh | sh -s -- --connect https://connect.example.com

@@ -1683,7 +1683,7 @@ async fn upgrade_inner(
             "this proof was already used",
         ));
     }
-    // A device waiting for approval (ADR-117) reaches no computer.
+    // A device waiting for approval (ADR-121) reaches no computer.
     if approval.is_some() {
         return Err(crate::api::approval_pending_error());
     }

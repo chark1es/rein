@@ -6,14 +6,14 @@
  * A signed-in desktop approves the device grant its own computer's daemon
  * started, so signing in on the desktop also makes the computer reachable
  * without a second trip through the browser, and lets any signed-in app
- * approve a headless computer by the code it printed (ADR-117). Only a
+ * approve a headless computer by the code it printed (ADR-121). Only a
  * pending `daemon` grant whose code matches can be approved.
  */
 export type DeviceGrantApproveRequest = { 
 /**
  * Connect-side grant id from the daemon's `device/start`. The desktop
  * app approving its own computer names it (ADR-096). Omitted when a
- * person approves a computer by the code it printed (ADR-117): the
+ * person approves a computer by the code it printed (ADR-121): the
  * relay finds the pending computer sign-in with that code.
  */
 grant_id?: string, 

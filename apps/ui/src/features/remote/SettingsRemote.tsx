@@ -1317,7 +1317,7 @@ function PairedDevicesGroup() {
 // Account
 // ---------------------------------------------------------------------------
 
-/** The account's "Require approval for new devices" (ADR-117). */
+/** The account's "Require approval for new devices" (ADR-121). */
 function RequireApprovalField() {
   const { t } = useTranslation(["settings", "common"]);
   const on = useRemote((state) => state.requireDeviceApproval);

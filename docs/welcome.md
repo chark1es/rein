@@ -113,7 +113,7 @@ finish the code in a browser, `reind service install`.
 
 ## A computer without the desktop app
 
-On a server, a second machine or anything headless (ADR-117):
+On a server, a second machine or anything headless (ADR-121):
 
 ```sh
 curl -fsSL https://rein.spwnd.dev/install.sh | sh

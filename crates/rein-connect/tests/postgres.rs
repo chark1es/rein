@@ -5635,7 +5635,7 @@ async fn approving_a_grant_refuses_every_case_it_must() {
     assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
     assert_eq!(body["code"], "grant_not_found", "{body}");
 
-    // Any app may approve (ADR-117), but a computer may not approve another.
+    // Any app may approve (ADR-121), but a computer may not approve another.
     let daemon = actor(&state, ConnectDeviceKind::Daemon, Some("other")).await;
     let (status, body) = send(&state, approve(&daemon, grant_id, &user_code)).await;
     assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
@@ -5884,7 +5884,7 @@ async fn every_refused_approval_is_audited() {
 
 // ---------------------------------------------------------------------------
 // A headless computer approved from any device; new-device alerts and
-// approval (ADR-117)
+// approval (ADR-121)
 // ---------------------------------------------------------------------------
 
 fn by_code(path: &str, actor: &Actor, user_code: &str) -> Request<Body> {

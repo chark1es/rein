@@ -23,7 +23,7 @@ function device(id: string, createdAt: string, extra: Partial<ConnectDevice> = {
 
 const T0 = Date.parse("2026-12-08T10:00:00Z");
 
-describe("new devices on the account (ADR-117)", () => {
+describe("new devices on the account (ADR-121)", () => {
   it("shows devices that signed in after this app last looked, never itself", () => {
     const devices = [
       device("old", "2026-12-08T09:00:00Z"),
@@ -55,7 +55,7 @@ describe("new devices on the account (ADR-117)", () => {
   });
 });
 
-describe("approving a computer by its code (ADR-117)", () => {
+describe("approving a computer by its code (ADR-121)", () => {
   it("reads the code from the link and keeps only what a code holds", () => {
     expect(codeFromSearch("?code=g795-s6kt")).toBe("G795-S6KT");
     expect(codeFromSearch("?code=AB%26x%3D1")).toBe("ABX1");

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Tests apps/site/public/install.sh (ADR-117) against a fake release served
+# Tests apps/site/public/install.sh (ADR-121) against a fake release served
 # from a local folder: a good archive installs, a tampered one installs
 # nothing, and arguments after `--` reach `reind up`.
 set -euo pipefail

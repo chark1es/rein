@@ -2,7 +2,7 @@
 
 /**
  * A device waiting for another device of the account to approve it
- * (ADR-117).
+ * (ADR-121).
  */
 export type DeviceApproval = { 
 /**

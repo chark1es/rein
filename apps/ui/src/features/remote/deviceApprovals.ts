@@ -1,5 +1,5 @@
 /**
- * New-device alerts and approvals in the app (ADR-117).
+ * New-device alerts and approvals in the app (ADR-121).
  *
  * Every app of an account learns, from `/v1/me`, which devices signed in
  * since it last looked and which are waiting for approval. The phone's push

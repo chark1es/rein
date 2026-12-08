@@ -245,7 +245,7 @@ pub const DEFAULT_CONNECT_URL: &str = match option_env!("REIN_DEFAULT_CONNECT_UR
     None => "https://rein.spwnd.dev",
 };
 
-/// The link a signed-in app opens to approve this computer (ADR-117): the
+/// The link a signed-in app opens to approve this computer (ADR-121): the
 /// web app on the same relay, which any phone can open.
 pub fn approve_link(connect: &str, user_code: &str) -> String {
     let base = connect.trim_end_matches('/');
@@ -256,7 +256,7 @@ pub fn approve_link(connect: &str, user_code: &str) -> String {
     format!("{base}/app/approve?code={code}")
 }
 
-/// Signs this computer in and installs the service, in one step (ADR-117).
+/// Signs this computer in and installs the service, in one step (ADR-121).
 async fn up(
     config: &Config,
     connect: &str,

@@ -129,7 +129,7 @@ fn alert_device_name(name: &str) -> String {
     }
 }
 
-/// The push payload for a new sign-in (ADR-117).
+/// The push payload for a new sign-in (ADR-121).
 pub fn new_sign_in_data(sign_in: &crate::store::NewSignIn) -> BTreeMap<String, String> {
     let name = alert_device_name(&sign_in.name);
     let (title, body) = match &sign_in.approval_code {
@@ -838,7 +838,7 @@ impl AlertService {
         }
     }
 
-    /// Tells the account's other phones that a device signed in (ADR-117).
+    /// Tells the account's other phones that a device signed in (ADR-121).
     ///
     /// The English title and body are what every phone shows today; the
     /// other fields let a later phone word it in its own language. Nothing

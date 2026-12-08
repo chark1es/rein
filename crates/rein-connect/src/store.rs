@@ -475,11 +475,11 @@ pub struct Authenticated {
     pub device: DeviceRow,
     /// Session row.
     pub session: SessionRow,
-    /// The device is waiting for another device's approval (ADR-117).
+    /// The device is waiting for another device's approval (ADR-121).
     pub approval: Option<PendingApproval>,
 }
 
-/// Who approves a computer's sign-in (ADR-096, ADR-117).
+/// Who approves a computer's sign-in (ADR-096, ADR-121).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct GrantApprover {
     /// The approving account.
@@ -491,7 +491,7 @@ pub struct GrantApprover {
     pub on_this_computer: bool,
 }
 
-/// A device waiting for approval from an existing device (ADR-117).
+/// A device waiting for approval from an existing device (ADR-121).
 #[derive(Clone, Debug, PartialEq, Eq, sqlx::FromRow)]
 pub struct PendingApproval {
     /// The waiting device.
@@ -502,11 +502,11 @@ pub struct PendingApproval {
     pub expires_at: DateTime<Utc>,
 }
 
-/// How long a new device may wait for approval (ADR-117).
+/// How long a new device may wait for approval (ADR-121).
 pub const DEVICE_APPROVAL_TTL_MINUTES: i64 = 10;
 
 /// A device that signed in to an account that already had devices
-/// (ADR-117), for the alert the account's other devices get.
+/// (ADR-121), for the alert the account's other devices get.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NewSignIn {
     /// The account.
@@ -955,7 +955,7 @@ impl Store {
         let _ = provider_id;
 
         // An account that already has devices hears about a new one, and may
-        // ask for it to be approved first (ADR-117). A key it already knows
+        // ask for it to be approved first (ADR-121). A key it already knows
         // signing in again is not new.
         let known: bool =
             sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM devices WHERE proof_public_key = $1)")
@@ -1037,7 +1037,7 @@ impl Store {
         .await?)
     }
 
-    /// Lets a waiting device in (ADR-117). Fails with `approval_not_found`
+    /// Lets a waiting device in (ADR-121). Fails with `approval_not_found`
     /// when the device is not waiting (already approved, removed, expired, or
     /// another account's).
     pub async fn approve_waiting_device(&self, user_id: Uuid, device_id: Uuid) -> Result<()> {
@@ -1064,7 +1064,7 @@ impl Store {
         Ok(())
     }
 
-    /// Whether the account asks for new devices to be approved (ADR-117).
+    /// Whether the account asks for new devices to be approved (ADR-121).
     pub async fn require_device_approval(&self, user_id: Uuid) -> Result<bool> {
         Ok(
             sqlx::query_scalar("SELECT require_device_approval FROM users WHERE id = $1")
@@ -1107,7 +1107,7 @@ impl Store {
     }
 
     /// The pending, unexpired computer sign-in whose code is `user_code`
-    /// (ADR-117), compared as [`user_codes_match`] does: ignoring case,
+    /// (ADR-121), compared as [`user_codes_match`] does: ignoring case,
     /// dashes and spaces.
     pub async fn pending_daemon_grant_by_code(
         &self,
@@ -1264,7 +1264,7 @@ impl Store {
         .await?;
         // Only the desktop app approving its own computer's sign-in (ADR-096)
         // says where it runs. A phone approving a headless computer by its
-        // code (ADR-117) runs somewhere else.
+        // code (ADR-121) runs somewhere else.
         if approver_on_this_computer {
             set_host_machine_in(&mut tx, user_id, approver_device_id, &device).await?;
         }
@@ -2931,7 +2931,7 @@ impl Store {
             && waiting.expires_at <= Utc::now()
         {
             // Nobody approved it in time: it is removed, as a person
-            // removing it would (ADR-117).
+            // removing it would (ADR-121).
             self.revoke_device(user_id, device_id).await?;
             sqlx::query("DELETE FROM device_approvals WHERE device_id = $1")
                 .bind(device_id)

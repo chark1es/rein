@@ -140,7 +140,7 @@ function ShellLayout() {
   const drafting = useApp((state) => state.ui.newThreadOpen);
   const isPhone = useIsPhone();
   const noComputer = useApp((state) => state.noComputer);
-  // A device waiting for approval sees only its code (ADR-117).
+  // A device waiting for approval sees only its code (ADR-121).
   const ownWait = useOwnWait();
   // The relay can hand this daemon a shared call at any time, so the approval
   // stream must run before the owner visits the MCP screen.

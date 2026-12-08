@@ -1,5 +1,5 @@
 /**
- * Approving a headless computer from any app of the account (ADR-117).
+ * Approving a headless computer from any app of the account (ADR-121).
  *
  * `reind up` prints a code and a link to `<relay>/app/approve?code=…`. A
  * signed-in phone, browser or desktop looks the code up, shows which computer

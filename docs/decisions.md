@@ -7734,7 +7734,7 @@ hashed chunks from two builds. A channel per release or staged rollouts: one sta
 per fingerprint is enough for now. Updating the desktop or hosted web app this way: both already
 update themselves.
 
-## ADR-117: A headless computer in one command, approved from any device; new-device alerts and approval
+## ADR-121: A headless computer in one command, approved from any device; new-device alerts and approval
 
 **Status:** Accepted. Amends ADR-096 (who may approve a computer's sign-in) and ADR-097 (which
 devices an account vouches for).

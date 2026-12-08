@@ -47,7 +47,7 @@ impl Cutoffs {
 /// Runs one sweep now.
 pub async fn sweep(store: &Store, config: &Config, now: DateTime<Utc>) -> Result<SweepCounts> {
     let cut = Cutoffs::at(now, config);
-    // A device nobody approved in time is removed (ADR-117). It was never
+    // A device nobody approved in time is removed (ADR-121). It was never
     // linked to a computer, so no daemon has anything to drop.
     let lapsed = store.remove_lapsed_approvals().await?;
     if !lapsed.is_empty() {

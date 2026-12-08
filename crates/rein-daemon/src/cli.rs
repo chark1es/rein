@@ -86,7 +86,7 @@ pub enum Command {
         name: Option<String>,
     },
     /// Set this computer up in one step: sign it in to rein-connect and run
-    /// reind as a background service (ADR-117).
+    /// reind as a background service (ADR-121).
     ///
     /// Prints a link and code you approve from any device signed in to your
     /// rein account (or in a browser), waits for it, then installs the

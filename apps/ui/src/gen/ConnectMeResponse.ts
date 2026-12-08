@@ -16,12 +16,12 @@ user: ConnectUser,
  */
 devices: Array<ConnectDevice>, 
 /**
- * Devices of the account waiting for approval (ADR-117), the caller's
+ * Devices of the account waiting for approval (ADR-121), the caller's
  * own included. Absent from older relays.
  */
 waiting?: Array<DeviceApproval>, 
 /**
  * Whether the account asks for new devices to be approved by an
- * existing one (ADR-117). Absent (false) from older relays.
+ * existing one (ADR-121). Absent (false) from older relays.
  */
 require_device_approval?: boolean, };

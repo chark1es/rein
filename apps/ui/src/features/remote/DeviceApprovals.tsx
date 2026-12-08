@@ -1,6 +1,6 @@
 /**
  * The new-device notice on the account's apps, and the waiting screen on a
- * device that needs approval (ADR-117).
+ * device that needs approval (ADR-121).
  */
 import { ShieldAlertIcon } from "lucide-react";
 import { useEffect, useState } from "react";

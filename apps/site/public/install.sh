@@ -7,7 +7,7 @@
 # Everything after `--` goes to `reind up`. It downloads the latest release's
 # daemon archive from GitHub, checks it against the release's .sha256 file,
 # installs `reind` into ~/.local/bin (no sudo), and then `reind up` installs the
-# background service and signs this computer in (ADR-117).
+# background service and signs this computer in (ADR-121).
 #
 # Environment:
 #   REIN_VERSION      install this version (for example 2.4.0) instead of the latest

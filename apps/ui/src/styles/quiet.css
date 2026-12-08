@@ -10903,7 +10903,7 @@ button.q-upd-notes {
   flex: none;
 }
 
-/* New-device alerts and approvals (ADR-117). The notice sits above the app
+/* New-device alerts and approvals (ADR-121). The notice sits above the app
    like the offline banner; the waiting screen replaces it. */
 .q-device-notice {
   display: grid;

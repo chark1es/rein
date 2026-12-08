@@ -43,7 +43,7 @@ const grant = {
   expires_at: new Date(Date.now() + 5 * 60_000).toISOString(),
 };
 
-describe("approving a computer from the link `reind up` printed (ADR-117)", () => {
+describe("approving a computer from the link `reind up` printed (ADR-121)", () => {
   it("looks the link's code up, shows the computer, and approves it", async () => {
     client.lookupDeviceGrant.mockResolvedValue(grant);
     client.approveDeviceGrantByCode.mockResolvedValue({

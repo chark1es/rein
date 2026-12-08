@@ -1,5 +1,5 @@
 /**
- * Approve a computer (ADR-117): the page `reind up`'s link opens. A person
+ * Approve a computer (ADR-121): the page `reind up`'s link opens. A person
  * signed in to their account on a phone, browser or desktop checks which
  * computer is waiting with the code it printed, and lets it in.
  */

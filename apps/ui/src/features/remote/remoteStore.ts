@@ -179,9 +179,9 @@ export type RemoteState = {
   user: ConnectUser | null;
   device: ConnectDevice | null;
   devices: ConnectDevice[];
-  /** Devices of the account waiting for approval, this one included (ADR-117). */
+  /** Devices of the account waiting for approval, this one included (ADR-121). */
   waiting: DeviceApproval[];
-  /** The account asks for new devices to be approved (ADR-117). */
+  /** The account asks for new devices to be approved (ADR-121). */
   requireDeviceApproval: boolean;
   machines: MachineSummary[];
   /** The machines this device is linked to (or runs), for presence rows. */
@@ -1107,7 +1107,7 @@ export async function refresh(): Promise<boolean> {
     const waiting = me.waiting ?? [];
     const requireDeviceApproval = me.require_device_approval === true;
     if (waiting.some((entry) => entry.device_id === client.device.id)) {
-      // This device waits for approval (ADR-117): the relay refuses
+      // This device waits for approval (ADR-121): the relay refuses
       // everything but `/v1/me` until another device lets it in.
       void rest.catch(() => undefined);
       noteReadSettled();
@@ -3027,7 +3027,7 @@ export async function revokeDevice(id: string): Promise<boolean> {
   }
 }
 
-/** Lets a device waiting for approval in (ADR-117). */
+/** Lets a device waiting for approval in (ADR-121). */
 export async function approveWaitingDevice(id: string): Promise<boolean> {
   if (mockFixtures) return true;
   const client = await loadConnectClient();
@@ -3049,7 +3049,7 @@ export async function approveWaitingDevice(id: string): Promise<boolean> {
   }
 }
 
-/** The account's "require approval for new devices" (ADR-117). */
+/** The account's "require approval for new devices" (ADR-121). */
 export async function setRequireDeviceApproval(on: boolean): Promise<boolean> {
   const before = getRemoteState().requireDeviceApproval;
   patch({ requireDeviceApproval: on });

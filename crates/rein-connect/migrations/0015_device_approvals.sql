@@ -1,4 +1,4 @@
--- New devices may wait for approval from an existing one (ADR-117).
+-- New devices may wait for approval from an existing one (ADR-121).
 --
 -- `require_device_approval` is the account's setting, off by default. While it
 -- is on, a device that signs in to an account that already has devices gets a

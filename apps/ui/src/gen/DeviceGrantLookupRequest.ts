@@ -2,7 +2,7 @@
 
 /**
  * `POST /v1/auth/device/lookup`: which computer is waiting with this code
- * (ADR-117). Any signed-in app of the account may ask, before it approves.
+ * (ADR-121). Any signed-in app of the account may ask, before it approves.
  */
 export type DeviceGrantLookupRequest = { 
 /**
