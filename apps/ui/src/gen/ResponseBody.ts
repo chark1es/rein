@@ -308,7 +308,23 @@ thread_search?: boolean,
  * A client connected to several computers does not wait on, or warn
  * about, one that is often offline while another is up.
  */
-always_on?: boolean, } | { "type": "host_update", 
+always_on?: boolean, 
+/**
+ * Whether the daemon understands `WatchThreads` and sends
+ * `watermark` frames (ADR-114). An older daemon omits it (`false`)
+ * and sends every thread's events, as a client that never asks gets.
+ */
+thread_watch?: boolean, 
+/**
+ * A random id this daemon process chose when it started (ADR-114).
+ *
+ * A restart re-reads some thread fields from disk (a branch, a linked
+ * worktree) without journaling a summary, so a client keeps the
+ * thread list it holds across a reconnect only when this is the id
+ * it read that list from. An older daemon omits it, and the client
+ * reads the list again, as it always did.
+ */
+daemon_boot_id?: string, } | { "type": "host_update", 
 /**
  * Why the request was refused; absent when it was accepted.
  */

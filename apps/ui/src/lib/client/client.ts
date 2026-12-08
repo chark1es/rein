@@ -942,6 +942,15 @@ export class ReinClient {
    * (`hello.connect_sign_in`, ADR-096).
    */
   private connectSignInSupported = false;
+  /**
+   * Whether the daemon filters other threads' transcript detail on request
+   * (`hello.thread_watch`, ADR-114).
+   */
+  private threadWatchSupported = false;
+  /** A watermark that arrived while a subscribe replay was held. */
+  private heldWatermark = 0;
+  /** The threads a subscribe names as followed (`followThreads`, ADR-114). */
+  private followedThreads: (() => readonly string[]) | null = null;
   /** Whether the daemon answers the thread extras (`hello.thread_extras`, ADR-112). */
   private threadExtrasSupported = false;
   private snapshot: ConnectionSnapshot;
@@ -1132,6 +1141,26 @@ export class ReinClient {
   replayReady(info: ReadyInfo): void {
     const replay: ReadyInfo = { ...info, reconnected: false, snapshotRequired: false };
     for (const listener of [...this.readyListeners]) listener(replay);
+  }
+
+  /**
+   * Whether the daemon last reached can leave out the transcript detail of
+   * threads this client does not follow (`watch_threads`, ADR-114). `false`
+   * before the first hello and for an older daemon, which sends everything.
+   */
+  get threadWatch(): boolean {
+    return this.threadWatchSupported;
+  }
+
+  /**
+   * Names the threads every subscribe on this client follows (ADR-114). Each
+   * reconnect's subscribe carries the set read at that moment, so the
+   * daemon's replay of the gap leaves out other threads' transcript detail,
+   * exactly as its live stream does once the set is known. Sent only to a
+   * daemon that reports `thread_watch`.
+   */
+  followThreads(provider: () => readonly string[]): void {
+    this.followedThreads = provider;
   }
 
   /**
@@ -1353,6 +1382,7 @@ export class ReinClient {
         // stopped.
         this.replaying = true;
         this.replayBuffer = [];
+        this.heldWatermark = 0;
         void this.performHello();
       },
       onMessage: (data) => {
@@ -1415,6 +1445,7 @@ export class ReinClient {
       this.threadSearchSupported = hello.thread_search ?? false;
       this.clientMessageIdsSupported = hello.client_message_ids ?? false;
       this.connectSignInSupported = hello.connect_sign_in ?? false;
+      this.threadWatchSupported = hello.thread_watch ?? false;
       this.threadExtrasSupported = hello.thread_extras ?? false;
 
       const reconnected = this.everReady;
@@ -1435,6 +1466,7 @@ export class ReinClient {
       // The cursor the daemon accepted and replayed from on this socket; null
       // for a live-edge start, a refused or timed-out subscribe, or a skip.
       let resumedFrom: number | null = null;
+      let followedThreads: string[] | null = null;
       this.attemptBeforeOnline = this.attempt;
       this.onlineAt = Date.now();
       this.attempt = 0;
@@ -1470,12 +1502,19 @@ export class ReinClient {
             resumeFrom = saved.seq;
           }
         }
+        // The set goes with the subscribe, so the replay of the gap is
+        // filtered like the live stream (ADR-114); the daemon applies it
+        // before replaying, whatever happens to the answer.
+        if (this.threadWatchSupported && this.followedThreads) {
+          followedThreads = [...this.followedThreads()].sort();
+        }
         const answer = await this.request(
           {
             type: "subscribe",
             topics: ["all"],
             since_seq: resumeFrom > 0 ? resumeFrom : null,
             accepts_snapshot: true,
+            ...(followedThreads ? { thread_ids: followedThreads } : {}),
           },
           { timeoutMs: 6_000 },
         );
@@ -1521,6 +1560,8 @@ export class ReinClient {
         journalId,
         snapshotRequired: this.snapshotRequired || journalChanged,
         resumedFrom: journalChanged ? null : resumedFrom,
+        followedThreads,
+        daemonBootId: hello.daemon_boot_id ?? null,
       };
       for (const listener of this.readyListeners) listener(ready);
     } catch (error) {
@@ -1789,6 +1830,16 @@ export class ReinClient {
       return;
     }
 
+    // The daemon left out transcript detail of threads this client does not
+    // follow; the cursor moves past it so a resume does not ask for it
+    // (ADR-114). Held during a replay: moving `lastSeq` then would drop the
+    // replayed frames below it.
+    if (frame.kind === "watermark") {
+      if (this.replaying) this.heldWatermark = Math.max(this.heldWatermark, frame.seq);
+      else this.lastSeq = Math.max(this.lastSeq, frame.seq);
+      return;
+    }
+
     if (frame.kind === "event") {
       if (isTransientEvent(frame.event)) {
         // File-watch hints and streamed search batches reuse the current
@@ -1855,6 +1906,8 @@ export class ReinClient {
     if (replayThrough !== null) {
       this.ackSeq = Math.max(this.ackSeq, replayThrough);
     }
+    this.lastSeq = Math.max(this.lastSeq, this.heldWatermark);
+    this.heldWatermark = 0;
   }
 
   /** Closes the replay window with the subscribe answer's boundary. */
@@ -1906,6 +1959,7 @@ export class ReinClient {
     // the same range with a boundary instead of this client guessing at their
     // provenance.
     this.replayBuffer = [];
+    this.heldWatermark = 0;
     this.subscribeId = null;
     this.subscribeSince = null;
     // A transport that knows why it closed names a kind, so a request still

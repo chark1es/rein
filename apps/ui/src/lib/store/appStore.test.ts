@@ -17,6 +17,8 @@ const fake = vi.hoisted(() => {
     start: () => undefined,
     stop: () => undefined,
     seedCursor: () => undefined,
+    // The threads each subscribe names (ADR-114); these tests do not read it.
+    followThreads: () => undefined,
     cursor: () => ({ journalId: null, seq: 0 }),
     // Whether the daemon deduplicates a resent message (ADR-093).
     clientMessageIds: true,

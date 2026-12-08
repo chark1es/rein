@@ -404,6 +404,36 @@ client decides when a path is dead). A health probe is an authenticated control
 record, so it counts: a session with no application traffic keeps its path open
 for as long as the client keeps probing every 250 ms.
 
+### Following only the threads on a device (ADR-114)
+
+Every connection used to receive every thread's events, so a phone showing one thread decoded
+every token of every other thread through the relay. A daemon whose `hello` reports
+`thread_watch` accepts `watch_threads { thread_ids }`: from then on, that connection gets
+`message_delta`, `tool_call`, `item_completed` and `plan` only for the named threads. Everything
+else still reaches it for every thread: summaries, turn starts and ends, approvals, limits, errors,
+guest requests and subagents, which the list, alerts and panels read.
+
+The client names exactly the threads whose logs it holds in memory. Every subscribe carries that
+set as `thread_ids`, so the replay of a gap is filtered like the live stream: the replay leaves
+out other threads' transcript detail, and the `snapshot_required` check counts only the rows the
+connection receives. The count reads at most 50,000 journal rows; a longer gap still asks for a
+reload. Later changes go out as `watch_threads`, before the `get_thread` that loads a new log; the
+daemon applies a connection's requests in order, so nothing written after the read is missed.
+
+A left-out live event still moves the connection's cursor: the daemon sends a `watermark { seq }`
+frame in its place, at most once every 250 ms counted from the last one it sent, and the client
+resumes from the highest sequence an event or a watermark carried. Only the last fraction of a
+second can trail, and the filtered resume replays that. A thread this device just started is read
+once more after it is named, because its first tokens may have been left out, and any thread
+opened later is read from scratch with `get_thread`. An older daemon is never sent the set, and an
+older client that sends none gets every thread's events, replay included.
+
+On a warm resume (the subscribe replayed the gap onto the daemon's own list already on screen),
+the client keeps its thread list instead of reading every summary again; the replay carried every
+change. A cold start, a skipped gap (`snapshot_required`), another computer, or a daemon that
+restarted since the list was read (`hello.daemon_boot_id` changed; a restart re-reads a thread's
+branch and worktree without journaling them) still reads it.
+
 ## Remote access glue
 
 `reind` owns the host side of remote access. Connect supplies identity,

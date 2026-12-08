@@ -189,6 +189,7 @@ impl Client {
             topics: vec![Topic::Mcp, Topic::Threads],
             since_seq: None,
             accepts_snapshot: false,
+            thread_ids: None,
         })
         .await;
     }

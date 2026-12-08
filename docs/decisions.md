@@ -7522,6 +7522,74 @@ count bounds memory directly); highlighting a streaming block on every token wit
 per turn (a larger change of the stream's layout, left for later: a turn with hundreds of tool
 calls is still one unvirtualised row).
 
+### The wire: follow only the threads on a device; keep the list on a warm resume
+
+**Context.** The rendering half above stops the screen from redrawing for other threads'
+tokens, but they still crossed the wire: the UI subscribed with `topics: ["all"]` and `Topic` has
+no per-thread scope, so a phone on the relay received and decoded every token of every thread.
+T3 splits a summaries-only "shell" stream from per-thread streams held while a view is mounted.
+Separately, every connect read the whole `ListThreads` again (up to 1,000 summaries), even when
+the subscribe had just replayed every change since the list was read (ADR-094).
+
+**Decision (wire).**
+
+- `WatchThreads { thread_ids }` (scope `view`, answered with `Ack`) replaces a connection's
+  followed set; `hello.thread_watch` advertises it. With a set, the journal forwarder leaves out
+  `message_delta`, `tool_call`, `item_completed` and `plan` of other threads. These are the bulk of
+  a live turn and are read only by an open thread's log. Every other event still goes to every
+  connection.
+- `Subscribe` takes the same set as an optional `thread_ids`, applied before its replay. The
+  client sends it there on every connect to a `thread_watch` daemon (read from `state.logs` at that
+  moment), so the set is in force from the first replayed row; it is not sent ahead of the
+  subscribe as a separate request. `None` keeps the connection's set (every thread on a new one).
+- In place of a left-out live event the forwarder sends `ServerFrame::Watermark { seq }`, at most
+  once per 250 ms per connection, timed from the last watermark it actually queued (one dropped
+  because the replay already passed its sequence does not start the window). The client moves its resume cursor to it, or holds it while a
+  subscribe replay is buffered so the replayed frames below it are not dropped. Without it a
+  phone looking at an idle thread would keep its cursor far behind and turn every resume into a
+  long replay or a `snapshot_required` reload.
+- The client's set is the keys of `state.logs`: the open thread, recently opened ones and
+  read-ahead ones. It therefore follows the bounded-logs rule above: a log dropped by the
+  16-log cap or the read-ahead trim leaves the set, and a pinned one (`logPinned`) stays. It is synced on every store change, so `loadThread` (which adds the log before
+  its first `get_thread`) names the thread first, and the daemon handles a connection's requests
+  in order. A thread this device starts is shown from an optimistic log that moves to the real id
+  with the first summary; with filtering on, it is read once more from 0 (`loadThread` fresh),
+  since tokens written before the set named it may have been left out.
+- The subscribe replay is filtered the same way. With a set, the replay pages leave out other
+  threads' transcript detail, and the `snapshot_required` check counts only the rows the
+  connection receives: its threads' rows and every always-sent kind. Counting skipped rows still
+  costs a read, so the count stops after 50,000 journal rows of any kind and answers
+  `snapshot_required` for a longer stretch. `replay_through` still names the head, so the
+  client's cursor moves past what was skipped. A phone waking after a minute of sleep while
+  another thread streamed is replayed that thread's summaries and turn ends, not its tokens, and
+  keeps its warm logs instead of rebuilding them. A thread it opens later is read from scratch
+  with `get_thread`, as before.
+- A warm resume (`resumedFrom` set, no `snapshot_required`, the list on screen is this daemon's own
+  from this connection's predecessor, and `hello.daemon_boot_id` is the one that list was read
+  under) keeps the list and only re-reads queue rows. No request deletes a thread, and every
+  summary change is journaled (including the ticker's), so the replay carried all of them. A
+  restart is the exception: its restore re-reads a thread's branch and linked worktree from disk
+  and reapplies migrations without journaling a summary, so a new boot id reads the list again.
+  We chose the boot id over journaling a summary at restore because it covers every field a
+  restore can touch, now and later, and costs one list read per daemon restart. An older daemon
+  sends no boot id, and its list is read on every connect, as before.
+- Older peers both ways: an older daemon never reports `thread_watch`, so it is never sent
+  `thread_ids` or `watch_threads`; an older client sends neither, so a new daemon sends it
+  everything, replay included.
+- Budgets: a daemon test that a connection following no thread receives none of another thread's
+  transcript detail, gets a watermark, and ends with its cursor past the detail; one that a
+  connection following thread A resumes after thread B streamed past the replay cap with none of
+  B's detail and no `snapshot_required`; and one that an idle resume at the head costs one answer
+  under 200 bytes (T3's budget).
+
+Rejected (wire): per-thread `Topic` values (topics are a closed enum checked per forwarder, and the set
+changes with navigation); an unfiltered subscribe replay (the first version: a phone that slept
+through another thread's turn was replayed every token of it, and a long one hit the replay cap
+and rebuilt every open log); compressing frames
+(ADR-101: the transport is end-to-end encrypted with a fixed frame budget, compression before
+encryption leaks lengths, and leaving bytes out wins more); capping tool input on the wire (the
+expanded tool card shows it, so that needs a fetch-on-expand path first).
+
 ## ADR-117: Turns a restart cuts short continue afterwards
 
 **Status:** Accepted

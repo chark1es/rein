@@ -65,6 +65,11 @@ const fake = vi.hoisted(() => {
       },
       isBackground: () => client.background,
       clientMessageIds: true,
+      threadWatch: true,
+      follow: null as (() => readonly string[]) | null,
+      followThreads(provider: () => readonly string[]) {
+        client.follow = provider;
+      },
     };
     made.push(client);
     return client;
@@ -74,6 +79,12 @@ const fake = vi.hoisted(() => {
     (name: string): Answer =>
     (body) => {
       if (body.type === "list_threads") return { type: "threads", threads: lists[name] ?? [] };
+      if (body.type === "get_thread") {
+        const summary = (lists[name] ?? []).find(
+          (row) => (row as { thread_id: string }).thread_id === body.thread_id,
+        );
+        if (summary) return { type: "thread", summary, events: [], next_seq: 0, more: false };
+      }
       return { type: "ok" };
     };
   return { made, makeClient, lists, answerFor };
@@ -183,6 +194,8 @@ function ready(
     snapshotRequired: false,
     resumedFrom: null,
     alwaysOn,
+    followedThreads: null,
+    daemonBootId: null,
   };
 }
 
@@ -609,6 +622,222 @@ describe("every computer at once (ADR-115)", () => {
       machine: LAPTOP,
       threadId: "t_9",
     });
+  });
+});
+
+describe("each computer streams only its own open threads (ADR-114, ADR-115)", () => {
+  const BOX = "machine:m_box";
+
+  /** Every set a client sent with `watch_threads`, in order. */
+  function watches(name: string): string[][] {
+    return clientNamed(name)
+      .requests.filter((body) => body.type === "watch_threads")
+      .map((body) => body.thread_ids as string[]);
+  }
+
+  function lastWatch(name: string): string[] | undefined {
+    return watches(name).at(-1);
+  }
+
+  /** What the next subscribe on this client would name. */
+  function subscribeSet(name: string): readonly string[] {
+    const follow = clientNamed(name).follow as (() => readonly string[]) | null;
+    if (!follow) throw new Error(`${name} names no follow set`);
+    return follow();
+  }
+
+  function listCount(name: string): number {
+    return clientNamed(name).requests.filter((body) => body.type === "list_threads").length;
+  }
+
+  /** A handshake, whose subscribe named the set the client follows then, as the real one does. */
+  function connect(name: string, info: ReadInfoPatch, hostId: string, machineId: string | null) {
+    const app = clientNamed(name);
+    for (const listener of app.handlers.status) listener(online());
+    const followedThreads = [...subscribeSet(name)].sort();
+    for (const listener of app.handlers.ready)
+      listener({ ...ready(hostId, machineId), followedThreads, ...info });
+  }
+
+  type ReadInfoPatch = Partial<ReadyInfo>;
+
+  beforeEach(async () => {
+    window.localStorage.clear();
+    window.history.replaceState(null, "", "/");
+    fake.made.length = 0;
+    vi.resetModules();
+    store = await import("./appStore");
+    fake.lists.local = [thread("t_1", "host_desk", "On the desktop")];
+    fake.lists.laptop = [
+      thread("t_1", "host_laptop", "Laptop one"),
+      thread("t_2", "host_laptop", "Laptop two"),
+    ];
+    fake.lists.box = [thread("t_5", "host_box", "On the box")];
+    store.startConnection();
+    connect("local", { journalId: "j_desk", daemonBootId: "boot_desk" }, "host_desk", "m_desk");
+    await settle();
+    store.keepMachine(
+      LAPTOP,
+      { name: "Laptop" },
+      () => fake.makeClient("laptop", fake.answerFor("laptop")) as unknown as ReinClient,
+    );
+    connect("laptop", { journalId: "j_laptop", daemonBootId: "boot_l1" }, "host_laptop", "m_laptop");
+    store.keepMachine(
+      BOX,
+      { name: "Box" },
+      () => fake.makeClient("box", fake.answerFor("box")) as unknown as ReinClient,
+    );
+    connect("box", { journalId: "j_box", daemonBootId: "boot_box" }, "host_box", "m_box");
+    await settle();
+  });
+
+  it("has each computer follow only the threads open for it", async () => {
+    store.openThread("t_1");
+    await settle();
+    expect(lastWatch("local")).toEqual(["t_1"]);
+
+    // The laptop's own t_2, opened from the merged list: it comes to the
+    // front, and the desktop keeps following the log it still holds.
+    store.openThread(scopedThreadId(LAPTOP, "t_2"));
+    await settle();
+    expect(store.getState().focus).toBe(LAPTOP);
+    expect(lastWatch("laptop")).toEqual(["t_2"]);
+    expect(lastWatch("local")).toEqual(["t_1"]);
+    // The same id on the other computer is never named to the wrong one.
+    expect(watches("local").flat()).not.toContain("t_2");
+    expect(watches("laptop").flat()).not.toContain("t_1");
+    // And a reconnect's subscribe names each computer's own set.
+    expect(subscribeSet("local")).toEqual(["t_1"]);
+    expect(subscribeSet("laptop")).toEqual(["t_2"]);
+    expect(subscribeSet("box")).toEqual([]);
+  });
+
+  it("checks both computers' sets again when the front changes", async () => {
+    store.openThread("t_1");
+    await settle();
+    store.focusMachine(LAPTOP);
+    await settle();
+    // The desktop's held log went to the back with it: still followed there.
+    expect(store.getState().elsewhere.local?.logs.t_1).toBeDefined();
+    expect(subscribeSet("local")).toEqual(["t_1"]);
+    expect(subscribeSet("laptop")).toEqual([]);
+
+    // The desktop's copy changes while it is in the back: only it is told.
+    const laptopSent = watches("laptop").length;
+    store.patchMachine("local", () => ({ logs: {} }));
+    await settle();
+    expect(lastWatch("local")).toEqual([]);
+    expect(watches("laptop")).toHaveLength(laptopSent);
+
+    // Opening on the laptop, now in front, tells the laptop alone.
+    store.openThread("t_1");
+    await settle();
+    expect(lastWatch("laptop")).toEqual(["t_1"]);
+    expect(lastWatch("local")).toEqual([]);
+
+    // And back: each keeps its own set, sent to its own daemon.
+    store.focusMachine("local");
+    store.ensureThread("t_1");
+    await settle();
+    expect(lastWatch("local")).toEqual(["t_1"]);
+    expect(lastWatch("laptop")).toEqual(["t_1"]);
+  });
+
+  it("follows nothing on a computer in the back whose threads nobody has open", async () => {
+    // Its subscribe named the empty set: summaries and the kinds always sent
+    // are all it streams, and opening threads elsewhere never changes that.
+    expect(subscribeSet("box")).toEqual([]);
+    store.openThread("t_1");
+    store.openThread(scopedThreadId(LAPTOP, "t_2"));
+    await settle();
+    expect(watches("box").flat()).toEqual([]);
+    expect(subscribeSet("box")).toEqual([]);
+  });
+
+  it("tells a computer that followed every thread to follow none", async () => {
+    // A hello that named no set (the connection followed every thread).
+    const box = clientNamed("box");
+    for (const listener of box.handlers.ready)
+      listener({ ...ready("host_box", "m_box"), journalId: "j_box", followedThreads: null });
+    await settle();
+    expect(lastWatch("box")).toEqual([]);
+  });
+
+  it("sends a daemon its own ids, never a merged-list id", async () => {
+    store.openThread(scopedThreadId(LAPTOP, "t_2"));
+    await settle();
+    // A scoped id held by mistake names nothing on this daemon.
+    const state = store.getState();
+    const log = state.logs.t_2;
+    if (!log) throw new Error("no log for t_2");
+    store.store.setState({
+      ...state,
+      logs: { ...state.logs, [scopedThreadId(BOX, "t_5")]: log },
+    });
+    await settle();
+    for (const name of ["local", "laptop", "box"]) {
+      for (const set of watches(name)) for (const id of set) expect(id).not.toContain("@@");
+      for (const id of subscribeSet(name)) expect(id).not.toContain("@@");
+    }
+    expect(lastWatch("laptop")).toEqual(["t_2"]);
+  });
+
+  it("keeps a background computer's list across its own restart only for the same run", async () => {
+    expect(listCount("laptop")).toBe(1);
+    const frontLists = listCount("local");
+
+    // A quick reconnect to the same daemon run: its list is kept.
+    connect(
+      "laptop",
+      { reconnected: true, resumedFrom: 40, journalId: "j_laptop", daemonBootId: "boot_l1" },
+      "host_laptop",
+      "m_laptop",
+    );
+    await settle();
+    expect(listCount("laptop")).toBe(1);
+    expect(store.getState().elsewhere[LAPTOP]?.threads.t_2?.title).toBe("Laptop two");
+
+    // The laptop's daemon restarted: its list is read again.
+    connect(
+      "laptop",
+      { reconnected: true, resumedFrom: 41, journalId: "j_laptop", daemonBootId: "boot_l2" },
+      "host_laptop",
+      "m_laptop",
+    );
+    await settle();
+    expect(listCount("laptop")).toBe(2);
+    // That list is the new run's own, so the next resume keeps it.
+    connect(
+      "laptop",
+      { reconnected: true, resumedFrom: 42, journalId: "j_laptop", daemonBootId: "boot_l2" },
+      "host_laptop",
+      "m_laptop",
+    );
+    await settle();
+    expect(listCount("laptop")).toBe(2);
+
+    // None of that touched the desktop's list, or its own warm resume.
+    expect(listCount("local")).toBe(frontLists);
+    connect(
+      "local",
+      { reconnected: true, resumedFrom: 9, journalId: "j_desk", daemonBootId: "boot_desk" },
+      "host_desk",
+      "m_desk",
+    );
+    await settle();
+    expect(listCount("local")).toBe(frontLists);
+
+    // Brought to the front, the laptop keeps its marks: a resume to the
+    // same run keeps its list there too.
+    store.focusMachine(LAPTOP);
+    connect(
+      "laptop",
+      { reconnected: true, resumedFrom: 43, journalId: "j_laptop", daemonBootId: "boot_l2" },
+      "host_laptop",
+      "m_laptop",
+    );
+    await settle();
+    expect(listCount("laptop")).toBe(2);
   });
 });
 

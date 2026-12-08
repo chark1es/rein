@@ -180,6 +180,7 @@ mod tests {
             overflowed: Arc::new(AtomicBool::new(false)),
             notify: Arc::new(Notify::new()),
             replay_gate: Arc::default(),
+            thread_watch: Arc::default(),
             setup_client: client,
         };
         (connection, rx)

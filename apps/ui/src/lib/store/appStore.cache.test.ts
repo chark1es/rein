@@ -36,7 +36,14 @@ const fake = vi.hoisted(() => {
   };
   const active: { current: { machineId: string } | null } = { current: { machineId: "m_1" } };
   const pinned: { current: string | null } = { current: null };
+  /** What the store names for each subscribe (`followThreads`, ADR-114). */
+  const followed: { provider: (() => readonly string[]) | null } = { provider: null };
   const client = {
+    /** `hello.thread_watch` of the daemon reached (ADR-114). */
+    threadWatch: false,
+    followThreads: (provider: () => readonly string[]) => {
+      followed.provider = provider;
+    },
     request,
     onStatus: (listener: (snapshot: unknown) => void) => {
       handlers.status = listener;
@@ -52,7 +59,7 @@ const fake = vi.hoisted(() => {
     seedCursor: (seed: Promise<unknown>) => seeds.push(seed),
     cursor: () => ({ ...cursor }),
   };
-  return { handlers, answers, request, seeds, cursor, config, active, pinned, client };
+  return { handlers, answers, request, seeds, cursor, config, active, pinned, client, followed };
 });
 
 vi.mock("@/lib/client/config", () => ({
@@ -121,6 +128,8 @@ function ready(overrides: Partial<ReadyInfo> = {}): ReadyInfo {
     snapshotRequired: false,
     // The daemon accepted the saved cursor (40) and replayed after it.
     resumedFrom: 40,
+    followedThreads: null,
+    daemonBootId: "boot_a",
     ...overrides,
   };
 }
@@ -217,6 +226,8 @@ beforeEach(() => {
   fake.config.pairing = null;
   fake.active.current = { machineId: "m_1" };
   fake.pinned.current = null;
+  fake.client.threadWatch = false;
+  fake.answers.set("watch_threads", () => ({ type: "ack" }));
   fake.answers.set("list_threads", () => ({
     type: "threads",
     threads: [summary("t1", "Live one"), summary("t3", "Live three")],
@@ -1139,5 +1150,215 @@ describe("reading ahead (ADR-101, round 1)", () => {
     expect(sent("get_thread")).toEqual([
       { type: "get_thread", thread_id: "t3", since_seq: 47, skip_summaries: true },
     ]);
+  });
+});
+
+describe("following only the threads on this device (ADR-114)", () => {
+  /** Request types in the order they were sent. */
+  function order(): string[] {
+    return fake.request.mock.calls.map(([body]) => String((body as { type: string }).type));
+  }
+
+  it("names a thread to the daemon before reading it, and only the threads it holds", async () => {
+    fake.client.threadWatch = true;
+    const app = await boot(new ThreadCache(memoryBackend()));
+    connect(ready({ resumedFrom: null }));
+    await flush();
+
+    app.openThread("t1");
+    await flush();
+    const types = order();
+    const read = types.indexOf("get_thread");
+    const watch = types.lastIndexOf("watch_threads", read);
+    expect(watch).toBeGreaterThanOrEqual(0);
+    expect(watch).toBeLessThan(read);
+    expect(sent("watch_threads").at(-1)).toEqual({ type: "watch_threads", thread_ids: ["t1"] });
+
+    // Nothing changed: nothing is sent again.
+    const before = sent("watch_threads").length;
+    app.setQuery("x");
+    await flush();
+    expect(sent("watch_threads")).toHaveLength(before);
+  });
+
+  it("asks nothing of a daemon that does not filter", async () => {
+    const app = await boot(new ThreadCache(memoryBackend()));
+    connect(ready({ resumedFrom: null }));
+    await flush();
+    app.openThread("t1");
+    await flush();
+    expect(sent("watch_threads")).toEqual([]);
+  });
+
+  it("keeps the list on a warm resume, and reads it after a skipped gap", async () => {
+    const app = await boot(new ThreadCache(memoryBackend()));
+    connect(ready({ resumedFrom: null }));
+    await flush();
+    expect(sent("list_threads")).toHaveLength(1);
+
+    // The subscribe replayed every summary change since the cursor.
+    connect(ready({ reconnected: true, resumedFrom: 52 }));
+    await flush();
+    expect(sent("list_threads")).toHaveLength(1);
+    expect(app.getState().lastSyncAt).not.toBeNull();
+
+    connect(ready({ reconnected: true, resumedFrom: null, snapshotRequired: true }));
+    await flush();
+    expect(sent("list_threads")).toHaveLength(2);
+  });
+
+  it("reads the list again after the daemon restarted, or from one that names no boot", async () => {
+    const app = await boot(new ThreadCache(memoryBackend()));
+    connect(ready({ resumedFrom: null }));
+    await flush();
+    expect(sent("list_threads")).toHaveLength(1);
+
+    // The same journal and a replayed gap, but a new daemon run: its restore
+    // re-read fields (a branch, a linked worktree) it never journaled.
+    connect(ready({ reconnected: true, resumedFrom: 52, daemonBootId: "boot_b" }));
+    await flush();
+    expect(sent("list_threads")).toHaveLength(2);
+
+    // That list is the new run's own, so a resume onto it keeps it.
+    connect(ready({ reconnected: true, resumedFrom: 60, daemonBootId: "boot_b" }));
+    await flush();
+    expect(sent("list_threads")).toHaveLength(2);
+
+    // An older daemon names no boot: it is read every time, as before.
+    connect(ready({ reconnected: true, resumedFrom: 70, daemonBootId: null }));
+    await flush();
+    connect(ready({ reconnected: true, resumedFrom: 80, daemonBootId: null }));
+    await flush();
+    expect(sent("list_threads")).toHaveLength(4);
+    expect(app.getState().loadingThreads).toBe(false);
+  });
+
+  it("names the threads it holds for the subscribe, and adopts what it sent", async () => {
+    fake.client.threadWatch = true;
+    const app = await boot(new ThreadCache(memoryBackend()));
+    connect(ready({ resumedFrom: null, followedThreads: [] }));
+    await flush();
+    app.openThread("t1");
+    await flush();
+    // The client reads the set when it subscribes, so a reconnect's replay is
+    // filtered from its first row.
+    expect(fake.followed.provider?.()).toEqual(["t1"]);
+    const before = sent("watch_threads").length;
+
+    // The reconnect's subscribe carried the set: it is not sent again.
+    connect(ready({ reconnected: true, resumedFrom: 52, followedThreads: ["t1"] }));
+    await flush();
+    expect(sent("watch_threads")).toHaveLength(before);
+
+    // A subscribe that named an older set is brought up to date at once.
+    connect(ready({ reconnected: true, resumedFrom: 53, followedThreads: [] }));
+    await flush();
+    expect(sent("watch_threads").at(-1)).toEqual({ type: "watch_threads", thread_ids: ["t1"] });
+  });
+
+  it("reads a thread it just started once more when the daemon filters", async () => {
+    fake.client.threadWatch = true;
+    const app = await boot(new ThreadCache(memoryBackend()));
+    connect(ready({ resumedFrom: null }));
+    await flush();
+    app.store.setState({
+      ...app.getState(),
+      threads: { ...app.getState().threads, tmp_1: summary("tmp_1", "Plan it") },
+      logs: { ...app.getState().logs, tmp_1: { ...createThreadLog(), loaded: true } },
+      pendingCreates: [{ tempId: "tmp_1", prompt: "Plan it", at: Date.now() }],
+    });
+    // Opened under its temporary id, as a start does (ADR-114 bounded logs).
+    app.openThread("tmp_1");
+    await flush();
+    fake.request.mockClear();
+
+    app.enqueueEventForTests({
+      seq: 60,
+      event: { type: "thread_upserted", ...summary("t_new", "Plan it") } as Event,
+    });
+    app.flushEvents();
+    await flush();
+    expect(sent("get_thread")).toEqual([
+      { type: "get_thread", thread_id: "t_new", since_seq: 0, skip_summaries: true },
+    ]);
+    const types = order();
+    expect(types.indexOf("watch_threads")).toBeLessThan(types.indexOf("get_thread"));
+    // The real id takes the temporary one's place in both the opened order
+    // and the followed set; the temporary id is never followed again.
+    expect([...app.openedThreadsForTests()]).toEqual(["t_new"]);
+    expect(sent("watch_threads").at(-1)).toEqual({ type: "watch_threads", thread_ids: ["t_new"] });
+  });
+
+  it("reads a thread it just started once more when the start's reply comes first", async () => {
+    fake.client.threadWatch = true;
+    fake.answers.set("create_thread", () => ({
+      type: "thread_created",
+      thread_id: "t_new",
+      summary: summary("t_new", "Plan it"),
+    }));
+    const app = await boot(new ThreadCache(memoryBackend()));
+    connect(ready({ resumedFrom: null }));
+    await flush();
+    fake.request.mockClear();
+
+    await app.startThread({
+      host: "host_a",
+      harness: "codex",
+      workspacePath: "/w",
+      model: "gpt",
+      prompt: "Plan it",
+      startId: "start_1",
+    } as Parameters<AppStore["startThread"]>[0]);
+    await flush();
+    expect(sent("get_thread")).toEqual([
+      { type: "get_thread", thread_id: "t_new", since_seq: 0, skip_summaries: true },
+    ]);
+    const types = order();
+    expect(types.lastIndexOf("watch_threads", types.indexOf("get_thread"))).toBeGreaterThan(
+      types.indexOf("create_thread"),
+    );
+    expect(sent("watch_threads").at(-1)).toEqual({ type: "watch_threads", thread_ids: ["t_new"] });
+    expect([...app.openedThreadsForTests()]).toEqual(["t_new"]);
+  });
+
+  it("stops following a thread whose log the cap dropped, but never a pinned one", async () => {
+    fake.client.threadWatch = true;
+    const ids = Array.from({ length: 27 }, (_, index) => `w${index}`);
+    const needsYou = { ...summary("w0"), needs_attention: true } as ThreadSummary;
+    fake.answers.set("list_threads", () => ({
+      type: "threads",
+      threads: ids.map((id) => (id === "w0" ? needsYou : summary(id))),
+    }));
+    fake.answers.set("get_thread", (body) => {
+      const threadId = String(body.thread_id);
+      const answer = page(threadId, [{ seq: 41, event: started(threadId, "u1") }], 42);
+      return threadId === "w0" ? { ...answer, summary: needsYou } : answer;
+    });
+    const app = await boot(new ThreadCache(memoryBackend()));
+    connect(ready({ resumedFrom: null }));
+    await flush();
+
+    for (const id of ids.slice(0, 20)) {
+      app.openThread(id);
+      await flush();
+    }
+    const followed = sent("watch_threads").at(-1)?.thread_ids as string[];
+    // The set is exactly the logs held: the cap's drops leave it, the thread
+    // that needs the person stays however old.
+    expect(followed).toEqual(Object.keys(app.getState().logs).sort());
+    expect(followed).toHaveLength(app.OPEN_LOGS_MAX);
+    expect(followed).toContain("w0");
+    expect(followed).not.toContain("w1");
+
+    // A read-ahead log trimmed by its own cap leaves the set too.
+    for (const id of ids.slice(20)) {
+      app.prefetchThread(id);
+      await flush();
+    }
+    const after = sent("watch_threads").at(-1)?.thread_ids as string[];
+    expect(after).toEqual(Object.keys(app.getState().logs).sort());
+    expect(after).toHaveLength(app.OPEN_LOGS_MAX + app.WARM_PREFETCH_MAX);
+    expect(after).not.toContain("w20");
+    expect(after).toContain("w26");
   });
 });

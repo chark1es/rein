@@ -1506,6 +1506,129 @@ describe("ReinClient", () => {
     expect(subscribe?.body).toMatchObject({ type: "subscribe", since_seq: 5 });
   });
 
+  it("resumes past the detail the daemon left out, named by a watermark (ADR-114)", async () => {
+    const { client, events, transports } = harness();
+
+    client.start();
+    await settle();
+
+    transports[0]?.emit(5, { type: "agent_state_changed", thread_id: "t1", state: "thinking" });
+    transports[0]?.frame({ kind: "watermark", seq: 9 });
+    expect(events.map((envelope) => envelope.seq)).toEqual([5]);
+    expect(client.cursor().seq).toBe(9);
+    // An event at or below the watermark is one this client already passed.
+    transports[0]?.emit(8, { type: "agent_state_changed", thread_id: "t1", state: "idle" });
+    expect(events).toHaveLength(1);
+    transports[0]?.drop();
+
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    await settle();
+
+    const subscribe = transports[1]?.sent.find((frame) => frame.body.type === "subscribe");
+    expect(subscribe?.body).toMatchObject({ type: "subscribe", since_seq: 9 });
+  });
+
+  it("holds a watermark that arrives during a replay until the replay is delivered", async () => {
+    vi.useFakeTimers();
+    try {
+      let answerSubscribe: Reply | null = null;
+      const { client, events, transports } = harness(
+        () =>
+          new FakeTransport((frame, reply) => {
+            if (frame.body.type !== "subscribe") return false;
+            answerSubscribe = reply;
+            return true;
+          }),
+      );
+      client.start();
+      await vi.advanceTimersByTimeAsync(1);
+      const transport = transports[0];
+      if (!transport) throw new Error("transport was not created");
+      transport.emit(4, { type: "agent_state_changed", thread_id: "t1", state: "thinking" });
+      transport.frame({ kind: "watermark", seq: 6 });
+      (answerSubscribe as Reply | null)?.({ type: "subscribed", replay_through: 4 });
+      await settle();
+
+      // The frame held for the replay is delivered, not dropped below the mark.
+      expect(events.map((envelope) => envelope.seq)).toEqual([4]);
+      expect(client.cursor().seq).toBe(6);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("reports whether the daemon filters other threads' detail", async () => {
+    const transport = new FakeTransport((frame, reply) => {
+      if (frame.body.type !== "hello") return false;
+      reply({
+        type: "hello",
+        protocol_version: 1,
+        server_version: "test",
+        device_id: "dev_test",
+        daemon_machine_id: null,
+        local_host: "host_test",
+        hosts: [],
+        daemon_timezone: "",
+        thread_watch: true,
+      });
+      return true;
+    });
+    const { client } = harness(() => transport);
+    expect(client.threadWatch).toBe(false);
+    client.start();
+    await settle();
+    expect(client.threadWatch).toBe(true);
+  });
+
+  it("names the followed threads with the subscribe itself, so the replay is filtered (ADR-114)", async () => {
+    const hello = (threadWatch: boolean) =>
+      new FakeTransport((frame, reply) => {
+        if (frame.body.type !== "hello") return false;
+        reply({
+          type: "hello",
+          protocol_version: 1,
+          server_version: "test",
+          device_id: "dev_test",
+          daemon_machine_id: null,
+          local_host: "host_test",
+          hosts: [],
+          daemon_timezone: "",
+          thread_watch: threadWatch,
+          daemon_boot_id: "boot_1",
+        });
+        return true;
+      });
+    const following = hello(true);
+    const { client } = harness(() => following);
+    let followed = ["t2", "t1"];
+    client.followThreads(() => followed);
+    const ready = new Promise<ReadyInfo>((resolve) => client.onReady(resolve));
+    client.start();
+    await settle();
+    const info = await ready;
+
+    const types = following.sent.map((frame) => frame.body.type);
+    // Nothing is sent between the hello and the subscribe that could race it:
+    // the set rides on the subscribe.
+    expect(types.slice(0, 2)).toEqual(["hello", "subscribe"]);
+    const subscribe = following.sent.find((frame) => frame.body.type === "subscribe");
+    expect(subscribe?.body).toMatchObject({ type: "subscribe", thread_ids: ["t1", "t2"] });
+    expect(info.followedThreads).toEqual(["t1", "t2"]);
+    expect(info.daemonBootId).toBe("boot_1");
+    followed = [];
+
+    // A daemon that does not filter is never sent the field.
+    const older = hello(false);
+    const other = harness(() => older);
+    other.client.followThreads(() => ["t1"]);
+    const olderReady = new Promise<ReadyInfo>((resolve) => other.client.onReady(resolve));
+    other.client.start();
+    await settle();
+    const olderSubscribe = older.sent.find((frame) => frame.body.type === "subscribe");
+    expect(olderSubscribe?.body).not.toHaveProperty("thread_ids");
+    expect((await olderReady).followedThreads).toBeNull();
+  });
+
   it("resumes a first connect from the head its reply acknowledged", async () => {
     vi.useFakeTimers();
     try {

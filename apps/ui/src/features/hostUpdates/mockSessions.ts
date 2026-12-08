@@ -68,6 +68,8 @@ function mockSession(machineId: string): HostSession {
     journalId: null,
     snapshotRequired: false,
     resumedFrom: null,
+    followedThreads: null,
+    daemonBootId: null,
   });
   const emit = (requestId: string, state: HostUpdateStage, at: number) => {
     timers.push(

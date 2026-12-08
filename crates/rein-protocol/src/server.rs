@@ -49,6 +49,18 @@ pub enum ServerFrame {
         /// The event itself.
         event: Event,
     },
+    /// The connection's cursor moved past journal events it left out
+    /// (ADR-114).
+    ///
+    /// Sent only to a connection that named the threads it follows
+    /// ([`crate::ClientRequest::WatchThreads`]), and at most a few times a
+    /// second: a client resumes from it as from an event's `seq`, so a
+    /// reconnect does not replay detail it chose not to receive.
+    Watermark {
+        /// Highest daemon-global sequence the connection has passed.
+        #[ts(type = "number")]
+        seq: u64,
+    },
     /// An ephemeral terminal notice, outside the durable thread event log.
     ///
     /// Terminal exit carries no durable sequence: the terminal id is scoped to
@@ -327,6 +339,22 @@ pub enum ResponseBody {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional)]
         always_on: Option<bool>,
+        /// Whether the daemon understands `WatchThreads` and sends
+        /// `watermark` frames (ADR-114). An older daemon omits it (`false`)
+        /// and sends every thread's events, as a client that never asks gets.
+        #[serde(default)]
+        #[ts(as = "Option<bool>", optional)]
+        thread_watch: bool,
+        /// A random id this daemon process chose when it started (ADR-114).
+        ///
+        /// A restart re-reads some thread fields from disk (a branch, a linked
+        /// worktree) without journaling a summary, so a client keeps the
+        /// thread list it holds across a reconnect only when this is the id
+        /// it read that list from. An older daemon omits it, and the client
+        /// reads the list again, as it always did.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(as = "Option<String>", optional)]
+        daemon_boot_id: Option<String>,
     },
     /// Answer to `PrepareHostUpdate`, `CommitHostUpdate` and
     /// `CancelHostUpdate`: accepted, or why not.
