@@ -681,7 +681,12 @@ describe("each computer streams only its own open threads (ADR-114, ADR-115)", (
       { name: "Laptop" },
       () => fake.makeClient("laptop", fake.answerFor("laptop")) as unknown as ReinClient,
     );
-    connect("laptop", { journalId: "j_laptop", daemonBootId: "boot_l1" }, "host_laptop", "m_laptop");
+    connect(
+      "laptop",
+      { journalId: "j_laptop", daemonBootId: "boot_l1" },
+      "host_laptop",
+      "m_laptop",
+    );
     store.keepMachine(
       BOX,
       { name: "Box" },
