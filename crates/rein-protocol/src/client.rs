@@ -107,6 +107,18 @@ pub enum ClientRequest {
         /// Last sequence number the client has already applied.
         #[ts(type = "number")]
         since_seq: u64,
+        /// Leave `thread_upserted` events out of the replay.
+        ///
+        /// Each one is a whole [`crate::ThreadSummary`], written on every
+        /// change to the thread, and the answer already carries the current
+        /// summary. A client that folds only the transcript asks for this to
+        /// cut most of the bytes a long thread sends (ADR-101). `next_seq`
+        /// still moves past the events left out. A daemon that predates the
+        /// field ignores it and sends them, so a client must still accept
+        /// them.
+        #[serde(default)]
+        #[ts(as = "Option<bool>", optional)]
+        skip_summaries: bool,
     },
     /// Create a thread and enqueue its first turn.
     CreateThread {

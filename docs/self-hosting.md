@@ -439,7 +439,15 @@ cannot scan. It is single use and expires with the QR. Claiming by code is
 rate limited per user and per IP (`REIN_CONNECT_RATE_PAIRING_CODE_PER_HOUR`,
 default `10`). Pairings carry scopes (`view`, `approve`, `terminal`, `files`,
 `admin`); only a device holding `admin` *on that machine* can create or revoke its pairings
-or revoke a device linked to it (admin on one machine does not carry to another).
+(admin on one machine does not carry to another). Renaming and removing the account's devices is
+an account action (ADR-100): any app signed in to the account (desktop, phone or browser) may do it
+with its own session, whatever its scopes; a daemon still needs `admin` over the device. Removing a
+computer's daemon also removes the desktop app that signed it in (`devices.host_machine_id`,
+migration `0013_device_computers.sql`), and device lists show the two as one computer. A token
+refresh may carry the app's current `device_name` and `platform`; the relay takes them unless a
+person renamed the device (`devices.name_set_by_person`; migration `0014` marks names people gave
+before the upgrade). A desktop app's refresh also carries the machine its own daemon is signed in
+as, so an app and its computer are grouped from the app's next refresh after the upgrade.
 Devices signed in to one account reach that account's computers with no
 pairing at all (ADR-097). The relay links every signed-in phone, desktop app
 and browser to every computer of the account whose daemon says it admits them

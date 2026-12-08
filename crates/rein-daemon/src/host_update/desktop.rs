@@ -98,6 +98,35 @@ pub fn decode(line: &str) -> Option<FromShell> {
     serde_json::from_str(line).ok()
 }
 
+/// The control channel's stdin, moved off the process's standard input at
+/// startup (ADR-099).
+static CONTROL_INPUT: Mutex<Option<std::fs::File>> = Mutex::new(None);
+
+/// Keeps the stdin [`crate::process_tree::take_stdin`] took for the channel's
+/// reader. When it could not be taken, the reader falls back to this
+/// process's stdin, and children spawned without an explicit stdin share it.
+pub fn keep_control_input(taken: std::io::Result<std::fs::File>) {
+    match taken {
+        Ok(file) => {
+            *CONTROL_INPUT
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(file);
+        }
+        // Tracing is not up yet; stderr reaches the desktop app's log.
+        Err(error) => eprintln!(
+            "reind: could not move the control channel off stdin ({error}); \
+             children may share it"
+        ),
+    }
+}
+
+fn take_control_input() -> Option<std::fs::File> {
+    CONTROL_INPUT
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .take()
+}
+
 #[derive(Clone, Debug, Default)]
 struct Attached {
     attached: bool,
@@ -124,6 +153,9 @@ impl DesktopChannel {
     }
 
     /// The channel on this process's stdin and stdout.
+    ///
+    /// Reads the stdin that [`keep_control_input`] kept, so no child shares
+    /// it; this process's own stdin only when that could not be taken.
     pub fn spawn_stdio() -> Arc<Self> {
         let channel = Self::new(Box::new(|message| {
             let line = encode(message);
@@ -136,9 +168,13 @@ impl DesktopChannel {
         // this daemon to exit after SIGTERM, so a pool thread here would hold
         // the graceful exit until the app gave up. Nothing waits for this one.
         let reader = Arc::clone(&channel);
+        let input = take_control_input();
         let spawned = std::thread::Builder::new()
             .name("rein-control".to_owned())
-            .spawn(move || reader.read_blocking(std::io::stdin().lock()));
+            .spawn(move || match input {
+                Some(input) => reader.read_blocking(std::io::BufReader::new(input)),
+                None => reader.read_blocking(std::io::stdin().lock()),
+            });
         if let Err(error) = spawned {
             tracing::warn!(%error, "could not read the desktop app's control channel");
         }

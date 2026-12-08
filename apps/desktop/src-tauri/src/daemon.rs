@@ -22,6 +22,7 @@ use crate::leftovers;
 use crate::lifecycle::{self, NotStarted, Quitting, Settle, SpawnAttempts, SpawnGate};
 use crate::platform;
 use crate::shutdown::{self, StopOutcome, StopReport, StopTarget, UpdateStopError};
+use crate::takeover::{self, Takeover};
 
 /// The local daemon's loopback port (`reind serve` default).
 pub const LOCAL_PORT: u16 = 47800;
@@ -76,6 +77,9 @@ pub struct DaemonState {
     spawn_gate: SpawnGate,
     spawn_attempts: Mutex<SpawnAttempts>,
     local_token: Mutex<Option<String>>,
+    /// Set once this launch has looked at a daemon it did not start
+    /// (`takeover`, ADR-099).
+    takeover_checked: AtomicBool,
 }
 
 /// The daemon process this shell spawned.
@@ -479,6 +483,7 @@ pub async fn bootstrap(app: AppHandle) {
 /// down held the data directory) is started again after a short backoff, a
 /// bounded number of times ([`SpawnAttempts`]).
 async fn ensure_local(app: &AppHandle) -> bool {
+    take_over_leftovers(app).await;
     loop {
         if is_healthy(LOCAL_PORT) {
             return true;
@@ -518,6 +523,230 @@ async fn ensure_local(app: &AppHandle) -> bool {
             }
         }
     }
+}
+
+/// How long the takeover may read `/healthz`: it lists every thread.
+const TAKEOVER_HEALTH_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// How often a busy leftover is asked whether its turns finished.
+const TAKEOVER_IDLE_POLL: Duration = Duration::from_secs(15);
+
+/// Once per launch, before the first start: a daemon that runs this
+/// install's bundled binary but that this launch did not start is replaced
+/// by this app's own, like T3 Code does with a backend an earlier desktop
+/// left (ADR-099). Never while turns run: then it waits for them in the
+/// background and uses the old daemon meanwhile.
+async fn take_over_leftovers(app: &AppHandle) {
+    if app
+        .state::<DaemonState>()
+        .takeover_checked
+        .swap(true, Ordering::SeqCst)
+    {
+        return;
+    }
+    let handle = app.clone();
+    let deferred = tauri::async_runtime::spawn_blocking(move || check_takeover(&handle))
+        .await
+        .ok()
+        .flatten();
+    if let Some(silent_polls) = deferred {
+        let handle = app.clone();
+        tauri::async_runtime::spawn(replace_when_idle(handle, silent_polls));
+    }
+}
+
+/// Decides about the daemon that holds the port, and replaces it now when
+/// that is the decision. `Some(silent polls so far)` when the replacement
+/// waits: for running turns, or for a silent leftover to answer.
+fn check_takeover(app: &AppHandle) -> Option<u32> {
+    if !app.state::<Quitting>().may_spawn_sidecar() {
+        return None;
+    }
+    let health = read_health(LOCAL_PORT, TAKEOVER_HEALTH_TIMEOUT);
+    if health.is_none() && !port_held(LOCAL_PORT) {
+        // Nothing holds the port: the normal start runs this app's own.
+        return None;
+    }
+    let identity = bundled_identity()?;
+    // Found by executable, so a leftover that does not answer still counts.
+    let leftovers = match find_leftovers(app, &identity) {
+        Ok(leftovers) => leftovers,
+        Err(error) => {
+            diagnostics::warn(&format!(
+                "could not look for a reind left by an earlier launch ({error}); \
+                 using the daemon on the local port as it is"
+            ));
+            return None;
+        }
+    };
+    let version = app.package_info().version.to_string();
+    let theirs = health
+        .as_ref()
+        .and_then(|health| health.version.clone())
+        .unwrap_or_else(|| "of an unknown version".to_owned());
+    match takeover::decide(health.as_ref(), leftovers.len(), &version) {
+        Takeover::Keep if health.is_none() => {
+            diagnostics::warn(
+                "a daemon holds the local port but does not answer, and it is not this \
+                 install's; it is left running",
+            );
+            None
+        }
+        Takeover::Keep => None,
+        Takeover::Foreign { version: theirs } => {
+            diagnostics::warn(&format!(
+                "the daemon on the local port is reind {} from another install, not this \
+                 app's {version}; it is left running",
+                theirs.as_deref().unwrap_or("of an unknown version")
+            ));
+            None
+        }
+        Takeover::Replace => {
+            diagnostics::info(&format!(
+                "replacing reind {theirs} left by an earlier launch with this app's {version}"
+            ));
+            stop_leftovers(&identity, &leftovers);
+            None
+        }
+        Takeover::ReplaceWhenIdle {
+            active_turns: Some(active_turns),
+        } => {
+            diagnostics::info(&format!(
+                "reind {theirs} left by an earlier launch runs {active_turns} turn(s); it \
+                 is replaced with this app's {version} once they finish"
+            ));
+            Some(0)
+        }
+        Takeover::ReplaceWhenIdle { active_turns: None } => {
+            diagnostics::info(&format!(
+                "reind left by an earlier launch holds the local port but does not answer; \
+                 it is replaced with this app's {version} if it stays silent"
+            ));
+            Some(1)
+        }
+    }
+}
+
+/// Waits until the leftover daemon runs no turn, then replaces it and starts
+/// this app's own. Gives up when a quit or an install begins: both stop it.
+///
+/// `silent_polls` counts the checks in a row it did not answer so far.
+///
+/// Boxed: it ends in [`ensure_local`], which can start it again.
+fn replace_when_idle(
+    app: AppHandle,
+    mut silent_polls: u32,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> {
+    Box::pin(async move {
+        loop {
+            tokio::time::sleep(TAKEOVER_IDLE_POLL).await;
+            if !app.state::<Quitting>().may_spawn_sidecar() {
+                return;
+            }
+            let (health, held) = tauri::async_runtime::spawn_blocking(|| {
+                let health = read_health(LOCAL_PORT, TAKEOVER_HEALTH_TIMEOUT);
+                let held = health.is_some() || port_held(LOCAL_PORT);
+                (health, held)
+            })
+            .await
+            .unwrap_or((None, true));
+            silent_polls = if health.is_some() {
+                0
+            } else {
+                silent_polls + 1
+            };
+            if takeover::may_replace(health.as_ref(), held, silent_polls) {
+                break;
+            }
+        }
+        let handle = app.clone();
+        let _ = tauri::async_runtime::spawn_blocking(move || {
+            if !handle.state::<Quitting>().may_spawn_sidecar() {
+                return;
+            }
+            let Some(identity) = bundled_identity() else {
+                return;
+            };
+            match find_leftovers(&handle, &identity) {
+                Ok(leftovers) => stop_leftovers(&identity, &leftovers),
+                Err(error) => diagnostics::warn(&format!(
+                    "could not look for the earlier launch's reind again ({error}); \
+                     leaving it running"
+                )),
+            }
+        })
+        .await;
+        diagnostics::info(
+            "the earlier launch's reind is idle or no longer answers; starting this app's own",
+        );
+        ensure_local(&app).await;
+    })
+}
+
+/// This install's bundled daemon, when it is there (not in a dev run that
+/// falls back to `reind` on `PATH`).
+fn bundled_identity() -> Option<leftovers::Identity> {
+    leftovers::bundled_sidecar_path()
+        .filter(|binary| binary.exists())
+        .map(|binary| leftovers::Identity::for_binary(&binary))
+}
+
+/// The processes running this install's bundled binary that this launch did
+/// not start; `Err` when the process list could not be read in time, which
+/// the caller reports rather than taking for "none".
+fn find_leftovers(app: &AppHandle, identity: &leftovers::Identity) -> Result<Vec<u32>, String> {
+    let own = lock(&app.state::<DaemonState>().sidecar)
+        .as_ref()
+        .map(|sidecar| sidecar.pid);
+    let deadline = Instant::now() + shutdown::UPDATE_STOP_BUDGET;
+    let finder = identity.clone();
+    match shutdown::within(deadline, move || finder.find()) {
+        Some(Ok(pids)) => Ok(pids.into_iter().filter(|pid| Some(*pid) != own).collect()),
+        Some(Err(error)) => Err(error),
+        None => Err("the process list did not answer in time".to_owned()),
+    }
+}
+
+/// Whether anything accepts a connection on a loopback port, answering or
+/// not.
+fn port_held(port: u16) -> bool {
+    let address = SocketAddr::from(([127, 0, 0, 1], port));
+    TcpStream::connect_timeout(&address, HEALTH_TIMEOUT).is_ok()
+}
+
+/// Stops each leftover, gracefully where the platform allows, and waits for
+/// the port to be free.
+fn stop_leftovers(identity: &leftovers::Identity, pids: &[u32]) {
+    let deadline = Instant::now() + shutdown::UPDATE_STOP_BUDGET;
+    for &pid in pids {
+        let Some(mut target) = shutdown::PidTarget::new(pid, identity.clone()) else {
+            continue;
+        };
+        let report = shutdown::stop_and_wait(&mut target, &|| false, deadline, shutdown::STOP_POLL);
+        log_stop(
+            &format!("reind left by an earlier launch (pid {pid})"),
+            report,
+        );
+    }
+    if !shutdown::wait_for_port_release(&local_port_answers, deadline, shutdown::STOP_POLL) {
+        diagnostics::warn("the local port still answers after stopping the earlier reind");
+    }
+}
+
+/// What `/healthz` on a loopback port reports, each step bounded by
+/// `timeout`.
+fn read_health(port: u16, timeout: Duration) -> Option<takeover::Health> {
+    let address = SocketAddr::from(([127, 0, 0, 1], port));
+    let mut stream = TcpStream::connect_timeout(&address, timeout).ok()?;
+    let _ = stream.set_read_timeout(Some(timeout));
+    let _ = stream.set_write_timeout(Some(timeout));
+    let request =
+        format!("GET /healthz HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n");
+    stream.write_all(request.as_bytes()).ok()?;
+    // The answer is a few hundred bytes; cap it anyway.
+    let mut response = Vec::new();
+    let _ = stream.take(64 * 1024).read_to_end(&mut response);
+    takeover::parse_health(&String::from_utf8_lossy(&response))
 }
 
 /// What a launch attempt did.

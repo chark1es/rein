@@ -336,17 +336,21 @@ const EMPTY_FILE: &str = "/dev/null";
 const EMPTY_FILE: &str = "NUL";
 
 fn command(dir: &Path) -> Command {
-    let mut command = Command::new(program());
-    sanitize(&mut command);
+    let mut command = git_command();
     command.arg("-C").arg(dir);
     command
 }
 
 /// A `git` command that ignores inherited repository-location variables, for
 /// callers outside this module (thread and subagent worktrees).
+///
+/// Its stdin is empty unless the caller pipes one: git must never inherit
+/// the daemon's own stdin, which is the desktop app's control channel
+/// (ADR-099).
 pub(crate) fn git_command() -> Command {
     let mut command = Command::new(program());
     sanitize(&mut command);
+    command.stdin(Stdio::null());
     command
 }
 
@@ -530,10 +534,17 @@ fn run_raw_command_with_input(
     limit: Duration,
 ) -> Result<(ExitStatus, Vec<u8>, Vec<u8>), String> {
     command.stdout(Stdio::piped()).stderr(Stdio::piped());
-    if input.is_some() {
-        command.stdin(Stdio::piped());
-    }
-    let mut child = spawn(command).map_err(|error| format!("could not run git: {error}"))?;
+    // Never the daemon's own stdin (ADR-099).
+    command.stdin(if input.is_some() {
+        Stdio::piped()
+    } else {
+        Stdio::null()
+    });
+    // Its own process group or job: on Windows `git` is a launcher that
+    // starts the real git, and a timeout must end both.
+    let mut tree = crate::process_tree::ChildTree::spawn(command, spawn)
+        .map_err(|error| format!("could not run git: {error}"))?;
+    let child = tree.child();
     let writer = match (input, child.stdin.take()) {
         (Some(bytes), Some(mut pipe)) => {
             let bytes = bytes.to_vec();
@@ -551,18 +562,16 @@ fn run_raw_command_with_input(
     let deadline = Instant::now() + limit;
     let mut timed_out = false;
     let status = loop {
-        match child.try_wait() {
+        match tree.try_wait() {
             Ok(Some(status)) => break Some(status),
             Ok(None) if Instant::now() >= deadline => {
-                let _ = child.kill();
-                let _ = child.wait();
+                tree.kill();
                 timed_out = true;
                 break None;
             }
             Ok(None) => std::thread::sleep(POLL_INTERVAL),
             Err(error) => {
-                let _ = child.kill();
-                let _ = child.wait();
+                tree.kill();
                 return Err(format!("could not run git: {error}"));
             }
         }

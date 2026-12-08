@@ -646,7 +646,8 @@
       "revoke": "{{name}} は再びサインインするまでアカウントにアクセスできなくなります。",
       "disconnect": "{{name}} はアカウントから外れます。再びサインインするまで、そのスレッドはここに表示されません。",
       "signOut": "再びサインインするまで、このデバイスからホストに接続できなくなります。",
-      "signOutDesktop": "再びサインインするまで、このアプリからホストに接続できなくなります。このコンピューターには引き続きほかのデバイスから接続できます。"
+      "signOutDesktop": "再びサインインするまで、このアプリからホストに接続できなくなります。このコンピューターには引き続きほかのデバイスから接続できます。",
+      "removeComputer": "{{name}} は、そこにある rein アプリとともにアカウントから外れます。再びサインインするまで、ほかのデバイスからアクセスできません。"
     },
     "signOut": "サインアウト",
     "scopes": {
@@ -702,6 +703,17 @@
       "renameFailed": "デバイスの名前を変更できませんでした。",
       "revoked": "デバイスを取り消しました。次のリクエストから失敗します。",
       "revokeFailed": "デバイスを取り消せませんでした。"
+    },
+    "errors": {
+      "removeRefused": "この rein-connect は古いため、ここからデバイスを管理できません。コンピューターの rein アプリを使うか、rein-connect を更新してください。"
+    },
+    "includesApp": "rein アプリを含む",
+    "autoName": {
+      "browser": "ブラウザー",
+      "browserOn": "{{system}} の {{browser}}",
+      "androidPhone": "Android スマートフォン",
+      "windowsPc": "Windows PC",
+      "computer": "コンピューター"
     }
   },
   "account": {
@@ -780,7 +792,9 @@
       "expired": "コードの有効期限が切れました。",
       "noSignInWindow": "このアプリではサインイン用のウィンドウを開けません。",
       "revokedDuringSignIn": "サインイン中にこのデバイスがアカウントから削除されました。新しいキーに切り替えたので、もう一度サインインしてください。",
-      "status": "rein-connect が {{status}} を返しました。"
+      "status": "rein-connect が {{status}} を返しました。",
+      "sessionEnded": "rein-connect のセッションが終了しました。コンピューターにアクセスするには、もう一度サインインしてください。",
+      "signInNotSaved": "このデバイスにサインイン情報を保存できませんでした。rein を再起動するとサインアウトされる可能性があります。"
     }
   },
   "localMachine": {

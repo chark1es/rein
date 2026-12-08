@@ -875,6 +875,74 @@ async fn creates_streams_and_moves_between_active_pinned_and_settled() {
 }
 
 #[tokio::test]
+async fn a_local_replay_can_leave_summaries_out_and_ends_on_the_same_cursor() {
+    // The loopback socket has no frame limit, so `GetThread` answers in one
+    // piece through the manager's unpaged read (ADR-101).
+    let daemon = boot().await;
+    let host = host_id_for(&daemon).await;
+    let mut client = Client::connect(&daemon).await;
+    client.hello().await;
+    let summary = create_with_host(&mut client, host, "lean replay", HarnessKind::ClaudeCode).await;
+    loop {
+        let (_, event) = client.next_event().await;
+        if matches!(event, Event::TurnCompleted { .. }) {
+            break;
+        }
+    }
+
+    let (full, full_next, full_more) = replay_once(&mut client, &summary.thread_id, false).await;
+    let (lean, lean_next, lean_more) = replay_once(&mut client, &summary.thread_id, true).await;
+    assert!(!full_more && !lean_more, "a local replay is one answer");
+    assert!(
+        full.iter()
+            .any(|entry| matches!(entry.event, Event::ThreadUpserted(_))),
+        "the ordinary replay carries summaries"
+    );
+    assert!(
+        !lean
+            .iter()
+            .any(|entry| matches!(entry.event, Event::ThreadUpserted(_))),
+        "the lean replay carries none"
+    );
+    let transcript: Vec<_> = full
+        .into_iter()
+        .filter(|entry| !matches!(entry.event, Event::ThreadUpserted(_)))
+        .collect();
+    assert_eq!(lean, transcript, "the same transcript, in order");
+    assert_eq!(
+        lean_next, full_next,
+        "the cursor moves past the summaries left out"
+    );
+
+    daemon.stop().await;
+}
+
+/// One whole `GetThread` from the start: its events, cursor and `more`.
+async fn replay_once(
+    client: &mut Client,
+    thread_id: &rein_protocol::ThreadId,
+    skip_summaries: bool,
+) -> (Vec<rein_protocol::SeqEvent>, u64, bool) {
+    match client
+        .request(ClientRequest::GetThread {
+            thread_id: thread_id.clone(),
+            since_seq: 0,
+            skip_summaries,
+        })
+        .await
+        .expect("get thread")
+    {
+        ResponseBody::Thread {
+            events,
+            next_seq,
+            more,
+            ..
+        } => (events, next_seq, more),
+        other => panic!("unexpected get response: {other:?}"),
+    }
+}
+
+#[tokio::test]
 async fn reconnecting_with_since_seq_replays_without_gaps() {
     let daemon = boot().await;
     let host = host_id_for(&daemon).await;
@@ -910,6 +978,7 @@ async fn reconnecting_with_since_seq_replays_without_gaps() {
         .request(ClientRequest::GetThread {
             thread_id: thread_id.clone(),
             since_seq: 0,
+            skip_summaries: false,
         })
         .await
         .expect("get thread");
@@ -946,6 +1015,7 @@ async fn reconnecting_with_since_seq_replays_without_gaps() {
         .request(ClientRequest::GetThread {
             thread_id: thread_id.clone(),
             since_seq: last_seq,
+            skip_summaries: false,
         })
         .await
         .expect("get thread tail");
@@ -1009,6 +1079,7 @@ async fn a_large_plain_replay_arrives_in_one_response() {
         .request(ClientRequest::GetThread {
             thread_id: thread_id.clone(),
             since_seq: 0,
+            skip_summaries: false,
         })
         .await
         .expect("get thread");
@@ -1261,6 +1332,7 @@ async fn fork_thread_returns_the_new_thread_with_its_lineage() {
         .request(ClientRequest::GetThread {
             thread_id: thread_id.clone(),
             since_seq: 0,
+            skip_summaries: false,
         })
         .await
         .expect("read the source")
@@ -1307,6 +1379,7 @@ async fn fork_thread_returns_the_new_thread_with_its_lineage() {
         .request(ClientRequest::GetThread {
             thread_id: thread_id.clone(),
             since_seq: 0,
+            skip_summaries: false,
         })
         .await
         .expect("read the source again");
@@ -1552,6 +1625,7 @@ async fn get_thread_reports_not_found_and_binary_frames_are_rejected() {
         .request(ClientRequest::GetThread {
             thread_id: ThreadId::new("th_missing"),
             since_seq: 0,
+            skip_summaries: false,
         })
         .await
         .expect_err("missing thread");
@@ -2008,6 +2082,7 @@ async fn restored_threads_replay_after_a_daemon_restart() {
         .request(ClientRequest::GetThread {
             thread_id,
             since_seq: 0,
+            skip_summaries: false,
         })
         .await
         .expect("replay after restart");
@@ -3842,6 +3917,7 @@ async fn thread_summary(client: &mut Client, thread_id: &ThreadId) -> rein_proto
         .request(ClientRequest::GetThread {
             thread_id: thread_id.clone(),
             since_seq: 0,
+            skip_summaries: false,
         })
         .await
         .expect("get thread")
@@ -4228,6 +4304,7 @@ async fn send_message_acknowledges_before_a_slow_harness_write() {
         .request(ClientRequest::GetThread {
             thread_id: thread_id.clone(),
             since_seq: 0,
+            skip_summaries: false,
         })
         .await
         .expect("get thread");
@@ -4533,6 +4610,7 @@ async fn a_slow_proxy_does_not_freeze_the_thread_it_resumes() {
         observer.request(ClientRequest::GetThread {
             thread_id: thread_id.clone(),
             since_seq: 0,
+            skip_summaries: false,
         }),
     )
     .await
@@ -6591,6 +6669,131 @@ async fn git_actions_answer_on_the_wire_and_never_block_the_socket() {
     daemon.stop().await;
 }
 
+/// Worktree requests (list, clear, settings save) and a git status stuck in
+/// git answer from their own task: the thread list on the same socket never
+/// waits for them (ADR-099). Before, a wedged
+/// git held the receive loop for the listing's whole git budget, the app's
+/// thread list timed out, and it said it could not reach the daemon.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_wedged_worktree_listing_never_holds_the_thread_list() {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let daemon = boot().await;
+    let host = host_id_for(&daemon).await;
+    let mut client = Client::connect(&daemon).await;
+    client.hello().await;
+
+    let repo = git_repo();
+    let summary = create_in_workspace(
+        &mut client,
+        host.clone(),
+        repo.path().to_str().unwrap(),
+        "Look around",
+        HarnessKind::ClaudeCode,
+        "fake-model",
+    )
+    .await;
+    client.wait_for_turn_completed().await;
+    // A registered project, so saving the worktree settings runs git in it.
+    client
+        .request(ClientRequest::AddProject {
+            host,
+            source: rein_protocol::ProjectSource::Existing {
+                path: repo.path().to_string_lossy().into_owned(),
+            },
+            name: None,
+        })
+        .await
+        .expect("register the project");
+    let elsewhere = tempfile::tempdir().expect("a worktree location");
+
+    // `HEAD` becomes a FIFO: every git that looks at this repository now
+    // waits in `open` for a writer, like a git that never starts.
+    let head = repo.path().join(".git/HEAD");
+    let saved = std::fs::read(&head).expect("read HEAD");
+    std::fs::remove_file(&head).expect("remove HEAD");
+    let made = std::process::Command::new("mkfifo")
+        .arg(&head)
+        .status()
+        .expect("run mkfifo");
+    assert!(made.success(), "mkfifo failed");
+
+    let listing = client.send(ClientRequest::ListWorktrees).await;
+    let status = client
+        .send(ClientRequest::GitStatus {
+            thread_id: summary.thread_id.clone(),
+        })
+        .await;
+    // Settings' Clear all: it lists every entry first, through git.
+    let clear = client
+        .send(ClientRequest::ClearWorktrees {
+            paths: None,
+            force: false,
+            bulk: true,
+        })
+        .await;
+    let save = client
+        .send(ClientRequest::SetWorktreeSettings {
+            settings: rein_protocol::WorktreeSettings {
+                location: Some(elsewhere.path().to_string_lossy().into_owned()),
+                ..rein_protocol::WorktreeSettings::default()
+            },
+        })
+        .await;
+    let threads = client
+        .send(ClientRequest::ListThreads {
+            filter: ThreadFilter::default(),
+        })
+        .await;
+    let first_reply = loop {
+        if let ServerFrame::Response { id, .. } = client.read_frame().await {
+            break id;
+        }
+    };
+    assert_eq!(
+        first_reply, threads,
+        "the thread list must not wait for worktree or git status requests stuck in git"
+    );
+
+    // Unwedge: a regular HEAD for every later git, then release the ones
+    // still waiting on the FIFO (opening it to write lets their open finish;
+    // they read an empty file and fail).
+    let fifo = repo.path().join(".git/HEAD.fifo");
+    std::fs::rename(&head, &fifo).expect("move the FIFO aside");
+    std::fs::write(&head, &saved).expect("restore HEAD");
+    let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop = Arc::clone(&done);
+    let release = std::thread::spawn(move || {
+        while !stop.load(std::sync::atomic::Ordering::SeqCst) {
+            // Succeeds only while a reader waits; closing it at once gives
+            // that reader end-of-file.
+            let _ = std::fs::OpenOptions::new()
+                .write(true)
+                .custom_flags(libc::O_NONBLOCK)
+                .open(&fifo);
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    });
+    let mut answers = client
+        .responses(&[listing, status, clear, save])
+        .await
+        .into_iter();
+    let listed = answers.next().unwrap().expect("the listing answers");
+    assert!(
+        matches!(listed, ResponseBody::Worktrees { .. }),
+        "unexpected ListWorktrees response: {listed:?}"
+    );
+    // The others may report the broken HEAD they read; they only have to
+    // answer.
+    for _ in 0..3 {
+        let _ = answers.next().unwrap();
+    }
+    done.store(true, std::sync::atomic::Ordering::SeqCst);
+    let _ = release.join();
+    daemon.stop().await;
+}
+
 /// A PR opened the way the Git actions dialog opens one is linked to its
 /// thread, so the header badge and the PR page find it afterwards.
 #[tokio::test]
@@ -7653,6 +7856,7 @@ async fn user_items_named(client: &mut Client, thread_id: &ThreadId, item_id: &s
         .request(ClientRequest::GetThread {
             thread_id: thread_id.clone(),
             since_seq: 0,
+            skip_summaries: false,
         })
         .await
         .expect("get thread");

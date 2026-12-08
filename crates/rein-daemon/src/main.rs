@@ -39,5 +39,14 @@ async fn async_main() -> anyhow::Result<()> {
     config.data_dir = rein_daemon::config::resolve_data_dir(explicit_data_dir.as_deref());
     init_tracing(&config.log_level);
     rein_daemon::legacy::log_startup_notices();
-    rein_daemon::run(config, command).await
+    let result = rein_daemon::run(config, command).await;
+    // A git still waiting leads its own process group or job, out of the
+    // desktop app's reach: end it on the way out, and start none after this
+    // (ADR-099). Here rather than in the daemon's own shutdown because the
+    // registry is process-wide, and tests run several daemons in one process.
+    let ended = rein_daemon::process_tree::end_running_trees();
+    if ended > 0 {
+        tracing::info!(ended, "ended child processes still running at exit");
+    }
+    result
 }

@@ -23,8 +23,10 @@
 mod commands;
 mod control;
 mod daemon;
+mod device_info;
 mod diagnostics;
 mod install_mode;
+mod keychain;
 mod leftovers;
 mod legacy;
 mod lifecycle;
@@ -35,6 +37,7 @@ mod remote_updates;
 mod settings;
 mod shutdown;
 mod stall;
+mod takeover;
 mod tray;
 mod update_machine;
 mod updates;
@@ -195,6 +198,7 @@ pub fn run() {
             commands::keychain_get,
             commands::keychain_set,
             commands::keychain_delete,
+            commands::device_info,
             settings::shell_settings,
             settings::shell_set_keep_in_tray,
             tray::shell_quit,

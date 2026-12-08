@@ -646,7 +646,8 @@
       "revoke": "{{name}} 将失去对你账户的访问权限，直到再次登录。",
       "disconnect": "{{name}} 将离开你的账户。在它再次登录之前，其对话不会显示在这里。",
       "signOut": "在你再次登录之前，此设备将无法连接你的主机。",
-      "signOutDesktop": "在你再次登录之前，此应用将无法连接你的主机。其他设备仍可连接这台电脑。"
+      "signOutDesktop": "在你再次登录之前，此应用将无法连接你的主机。其他设备仍可连接这台电脑。",
+      "removeComputer": "{{name}} 将连同其上的 rein 应用一起离开你的账户。在它重新登录之前，你的其他设备无法访问它。"
     },
     "signOut": "退出登录",
     "scopes": {
@@ -702,6 +703,17 @@
       "renameFailed": "无法重命名设备。",
       "revoked": "设备已撤销。它的下一个请求将失败。",
       "revokeFailed": "无法撤销设备。"
+    },
+    "errors": {
+      "removeRefused": "此 rein-connect 版本过旧，无法在这里管理设备。请在电脑上的 rein 应用中操作，或更新 rein-connect。"
+    },
+    "includesApp": "包含 rein 应用",
+    "autoName": {
+      "browser": "浏览器",
+      "browserOn": "{{system}} 上的 {{browser}}",
+      "androidPhone": "Android 手机",
+      "windowsPc": "Windows 电脑",
+      "computer": "电脑"
     }
   },
   "account": {
@@ -780,7 +792,9 @@
       "expired": "该授权码已过期。",
       "noSignInWindow": "此应用无法打开登录窗口。",
       "revokedDuringSignIn": "登录期间，此设备已从你的账户中移除。它现在已换用新的密钥，请重新登录。",
-      "status": "rein-connect 返回了 {{status}}。"
+      "status": "rein-connect 返回了 {{status}}。",
+      "sessionEnded": "你的 rein-connect 会话已结束。请重新登录以访问你的电脑。",
+      "signInNotSaved": "rein 无法在此设备上保存你的登录信息。重新启动 rein 后，你可能需要重新登录。"
     }
   },
   "localMachine": {
