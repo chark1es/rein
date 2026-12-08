@@ -793,6 +793,7 @@ describe("idempotent starts (ADR-062)", () => {
       type: "get_thread",
       thread_id: "th_unread",
       since_seq: 0,
+      skip_summaries: true,
     });
     await vi.waitFor(() => expect(getState().logs.th_unread?.loaded).toBe(true));
     expect(getState().logs.th_unread?.nextSeq).toBe(9);
