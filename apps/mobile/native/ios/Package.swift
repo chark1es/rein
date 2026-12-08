@@ -12,8 +12,13 @@ import PackageDescription
 
 let package = Package(
   name: "rein-secret-store",
+  // Nothing here builds for macOS (UIKit, Tauri's iOS API), but SwiftPM
+  // still checks the macOS floor against every dependency's: `rein-widgets`
+  // runs its tests on the macOS host and declares macOS 13, as
+  // `rein-alert-words` does, so this package must claim at least as much.
   platforms: [
-    .iOS(.v16)
+    .iOS(.v16),
+    .macOS(.v13),
   ],
   products: [
     .library(
