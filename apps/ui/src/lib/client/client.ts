@@ -344,6 +344,22 @@ type ResponseOfRest<T extends ClientRequest["type"]> = T extends "hello" | "list
                                                                                                                       }
                                                                                                                     >
                                                                                                                   : T extends
+                                                                                                                      | "get_dictation_settings"
+                                                                                                                      | "set_dictation_settings"
+                                                                                                                  ? Extract<
+                                                                                                                      ResponseBody,
+                                                                                                                      {
+                                                                                                                        type: "dictation_settings";
+                                                                                                                      }
+                                                                                                                    >
+                                                                                                                  : T extends "transcribe_audio"
+                                                                                                                    ? Extract<
+                                                                                                                        ResponseBody,
+                                                                                                                        {
+                                                                                                                          type: "transcription";
+                                                                                                                        }
+                                                                                                                      >
+                                                                                                                    : T extends
                                                                                                                         | "get_guest_sharing"
                                                                                                                         | "share_thread_with_guest"
                                                                                                                     ? Extract<

@@ -8,6 +8,7 @@ import type { AutoResumePolicy } from "./AutoResumePolicy";
 import type { BlobRange } from "./BlobRange";
 import type { DeviceId } from "./DeviceId";
 import type { DeviceInfo } from "./DeviceInfo";
+import type { DictationSettings } from "./DictationSettings";
 import type { DiffAgainst } from "./DiffAgainst";
 import type { ForgeAgentTarget } from "./ForgeAgentTarget";
 import type { ForgeCredentialSource } from "./ForgeCredentialSource";
@@ -1958,7 +1959,19 @@ model: string | null, } | { "type": "get_text_generation_settings" } | { "type":
 /**
  * New settings.
  */
-settings: TextGenerationSettingsUpdate, } | { "type": "rename_thread", 
+settings: TextGenerationSettingsUpdate, } | { "type": "get_dictation_settings" } | { "type": "set_dictation_settings", 
+/**
+ * New settings.
+ */
+settings: DictationSettings, } | { "type": "transcribe_audio", 
+/**
+ * Content address of the uploaded recording.
+ */
+blob: AttachmentId, } | { "type": "discard_recording", 
+/**
+ * Content address of the uploaded recording.
+ */
+blob: AttachmentId, } | { "type": "rename_thread", 
 /**
  * Thread to rename.
  */

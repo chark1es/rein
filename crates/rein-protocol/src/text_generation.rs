@@ -281,3 +281,35 @@ impl SourceControlModelSetting {
         }
     }
 }
+
+/// Longest transcription model id or language tag the daemon accepts.
+pub const MAX_DICTATION_FIELD_CHARS: usize = 200;
+
+/// Dictation on the host: which text generator turns a recording into text.
+///
+/// The recording goes to the generator's OpenAI-compatible
+/// `/audio/transcriptions` endpoint with the key stored on this host, so a
+/// key never reaches the device that recorded. With no generator picked,
+/// host dictation is off and a client offers only its own speech engine.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct DictationSettings {
+    /// OpenAI-compatible generator that transcribes; `None` turns host
+    /// dictation off.
+    #[serde(default)]
+    pub generator_id: Option<TextGeneratorId>,
+    /// Transcription model id, which differs from the generator's chat
+    /// model. Required with a generator: rein never guesses one.
+    #[serde(default)]
+    pub model: Option<String>,
+    /// Spoken language as an ISO-639-1 code (`en`, `ja`); `None` lets the
+    /// model detect it.
+    #[serde(default)]
+    pub language: Option<String>,
+}
+
+impl DictationSettings {
+    /// Whether a generator is picked, so the host can transcribe.
+    pub fn enabled(&self) -> bool {
+        self.generator_id.is_some()
+    }
+}

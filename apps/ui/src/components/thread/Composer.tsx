@@ -18,6 +18,7 @@ import { useAttachmentDrafts, useAttachShortcut } from "@/features/attachments/u
 import { useWorkspaceFiles } from "@/features/composer/workspaceFiles";
 import { sendAsSideChat } from "@/features/sideChats/composerSideChat";
 import { useThreadExtras } from "@/features/threads/extras";
+import { DictationButton } from "@/features/voice/DictationButton";
 import type { QueuedMessage, ThreadSummary } from "@/gen";
 import { useIsPhone } from "@/hooks/use-media-query";
 import { isTurnRunning } from "@/lib/agent";
@@ -1042,6 +1043,17 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
           >
             <PlusIcon className="q-icon s22" strokeWidth={1.5} aria-hidden />
           </button>
+          <DictationButton
+            scope={`${summary.host}/${summary.thread_id}`}
+            target={ref}
+            onChange={(value) => {
+              update(value);
+              requestAnimationFrame(autosize);
+            }}
+            disabled={!writable}
+            active={!newThreadOpen}
+            size={20}
+          />
           <div className="in">
             {editBar}
             {inputBlock}
@@ -1159,6 +1171,16 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
           >
             <AtSignIcon className="q-icon" strokeWidth={1.5} aria-hidden />
           </button>
+          <DictationButton
+            scope={`${summary.host}/${summary.thread_id}`}
+            target={ref}
+            onChange={(value) => {
+              update(value);
+              requestAnimationFrame(autosize);
+            }}
+            disabled={!writable}
+            active={!newThreadOpen}
+          />
           <span className="grow" />
 
           <ThreadControls summary={summary} />

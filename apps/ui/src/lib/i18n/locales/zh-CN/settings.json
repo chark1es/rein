@@ -34,7 +34,8 @@
       "labs": "Labs",
       "account": "账户与中继",
       "access": "共享与访问",
-      "memory": "记忆"
+      "memory": "记忆",
+      "voice": "语音"
     },
     "addMcp": "添加 MCP 服务器",
     "mcpServers": "MCP 服务器",
@@ -1477,5 +1478,40 @@
     "branch": "分支",
     "pullRequest": "拉取请求与检查",
     "provider": "切换后之前使用的提供方"
+  },
+  "voice": {
+    "title": "语音",
+    "lead": "使用麦克风按钮或其快捷键向输入框口述。文字会插入到草稿的光标处；在你发送之前不会发送任何内容。",
+    "deviceGroup": "在此设备上",
+    "engine": "转写方式",
+    "engines": {
+      "auto": "自动",
+      "browser": "此浏览器",
+      "host": "主机",
+      "off": "关闭"
+    },
+    "status": {
+      "browser": "正在使用此浏览器的语音识别，音频由浏览器厂商处理。仅保存在此设备上。",
+      "host": "在此录音，并由主机通过 {{generator}} 转写。文字返回后音频即被删除。",
+      "off": "此设备上的语音输入已关闭；麦克风按钮已隐藏。",
+      "browserUnsupported": "此浏览器或应用没有可用的语音识别。请选择“主机”，或使用 Chrome、Edge 或 Safari。",
+      "hostNotSetUp": "主机尚未设置用于语音输入的生成器。请在下方选择一个以显示麦克风按钮。",
+      "recorderUnsupported": "此应用无法在这里录音，因此主机无法为其转写。",
+      "nothing": "这里还没有可以将语音转为文字的方式。请在下方为主机设置生成器。"
+    },
+    "shortcut": "快捷键",
+    "escHint": "再按一次即停止。按 Esc 放弃录音，切换对话也会放弃。",
+    "hostGroup": "在主机上",
+    "hostLead": "主机使用其存储的密钥，将录音发送到兼容 OpenAI 的文本生成器的 /audio/transcriptions 端点；密钥不会离开主机。可在 设置 → 提供方 中添加生成器。",
+    "generator": "生成器",
+    "generatorNone": "无（关闭主机语音输入）",
+    "noGenerators": "此主机上还没有兼容 OpenAI 的文本生成器。",
+    "model": "转写模型",
+    "modelHint": "提供商的语音转文字模型 ID，而不是聊天模型。",
+    "needsModel": "请填写转写模型后再保存。",
+    "language": "语言",
+    "languageHint": "两个字母的代码，例如 en 或 ja。留空则自动检测语言。",
+    "offline": "连接到主机以查看和更改其语音输入设置。",
+    "loadFailed": "无法读取主机的语音输入设置。"
   }
 }

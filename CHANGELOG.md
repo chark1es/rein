@@ -25,6 +25,19 @@ All notable changes to rein are recorded here. The format follows
 - **Richer thread rows.** A row shows its linked pull request with its checks, and the providers a
   thread used before a switch as a small stack behind its harness logo. **Settings → Threads →
   Thread rows** chooses what line two shows.
+- **Draw on an image before you send it.** Click an image in the composer's tray to mark it up
+  with a pen, arrows, boxes and text, in a few calm colors, with undo and redo. Save swaps the
+  attachment for the drawn-on PNG; the original stays with it until you send, so you can keep
+  editing or restore it. A drawing too large to send keeps the editor open with your marks instead
+  of breaking the attachment. Works with touch on the phone.
+- **Dictate into the composer.** A microphone button (and `⌘⌥V` / `Ctrl+Alt+V`; `Esc` discards)
+  puts what you say into the draft at the cursor. In a browser it can use the browser's own speech
+  recognition; anywhere, the computer can transcribe it with an OpenAI-compatible text generator
+  you pick in Settings → Voice, using the key it already stores, and it deletes the recording as
+  soon as the text is back. Switching threads, or Esc, throws a recording away, releases the
+  microphone and deletes anything already uploaded; a missing microphone or a recording that stops
+  by itself says so instead of adding nothing. The button stays hidden until one of them works. The desktop and phone
+  apps now ask for the microphone the first time you press it (ADR-111, [docs/voice.md](docs/voice.md)).
 
 ### Changed
 

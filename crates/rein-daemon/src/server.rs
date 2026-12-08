@@ -1190,7 +1190,7 @@ impl Connection {
         let tx = self.tx.clone();
         let frame_limit = self.frame_limit();
         tokio::spawn(async move {
-            let result = handlers::text_generation::test_off_loop(&state, &origin, request).await;
+            let result = handlers::text_generation::off_loop(&state, &origin, request).await;
             let frame = match result {
                 Ok(body) => response_frame(id, body, frame_limit),
                 Err(error) => error_frame(id, error),
@@ -1751,10 +1751,10 @@ impl Connection {
             return Some(error_frame(id, error));
         }
 
-        // A provider Test can take tens of seconds. Run it in its own task so
+        // A provider Test or a transcription can take tens of seconds. Run it in its own task so
         // this connection keeps answering everything else, and send the framed
         // reply when it finishes.
-        if matches!(&body, ClientRequest::TestTextGenerator { .. }) {
+        if handlers::text_generation::runs_off_loop(&body) {
             self.spawn_text_generator_test(id, body);
             return None;
         }

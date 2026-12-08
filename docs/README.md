@@ -41,6 +41,7 @@ in the [root README](../README.md).
 - [guest-links.md](guest-links.md): let one teammate follow one thread in a browser.
 - [scheduled-tasks.md](scheduled-tasks.md): run prompts on a schedule or from a webhook.
 - [text-generation.md](text-generation.md): thread titles written by a model.
+- [voice.md](voice.md): dictate into the composer, in the browser or transcribed on the host.
 - [html-preview.md](html-preview.md): the sandboxed Preview tab for HTML an agent wrote.
 - [notifications.md](notifications.md): desktop and browser notifications, and when they stay
   quiet.
