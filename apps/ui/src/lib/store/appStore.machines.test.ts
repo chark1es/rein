@@ -935,7 +935,10 @@ describe("each computer streams only its own open threads (ADR-114, ADR-115)", (
       for (const listener of laptop.handlers.event)
         listener({
           seq: 60,
-          event: { type: "thread_upserted", ...thread("t_2", "host_laptop", "Another on the laptop") },
+          event: {
+            type: "thread_upserted",
+            ...thread("t_2", "host_laptop", "Another on the laptop"),
+          },
         } as EventEnvelope);
       store.flushEvents();
       await settle();
