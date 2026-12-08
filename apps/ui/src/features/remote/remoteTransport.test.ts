@@ -7,6 +7,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
  */
 
 vi.mock("@/lib/store/appStore", () => ({
+  keepMachine: () => undefined,
+  focusMachine: () => false,
+  releaseMachine: () => undefined,
   pushToast: vi.fn(),
   restartConnection: vi.fn(),
   navigate: vi.fn(),

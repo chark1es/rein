@@ -27,6 +27,9 @@ function revokedError(): Error & { code: string; hint: null } {
 }
 
 vi.mock("@/lib/store/appStore", () => ({
+  keepMachine: () => undefined,
+  focusMachine: () => false,
+  releaseMachine: () => undefined,
   pushToast: vi.fn(),
   navigate: vi.fn(),
   getState: () => ({ connection: { status: "offline" } }),

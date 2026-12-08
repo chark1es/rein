@@ -15,6 +15,9 @@ const host = vi.hoisted(() => ({
 }));
 
 vi.mock("@/lib/store/appStore", () => ({
+  keepMachine: () => undefined,
+  focusMachine: () => false,
+  releaseMachine: () => undefined,
   pushToast: (toast: { title?: string }) => host.toasts.push(toast),
   restartConnection: () => {
     host.restarts += 1;

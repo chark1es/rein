@@ -9,12 +9,23 @@ type Handlers = {
   ready: Array<(info: ReadyInfo) => void>;
 };
 
+type Body = { type: string; [key: string]: unknown };
+type FakeClient = {
+  name: string;
+  handlers: Handlers;
+  requests: Body[];
+  background: boolean;
+  started: number;
+  stopped: number;
+  [key: string]: unknown;
+};
+
 const fake = vi.hoisted(() => {
-  type Answer = (body: { type: string; [key: string]: unknown }) => unknown;
-  const made: Array<ReturnType<typeof makeClient>> = [];
-  function makeClient(name: string, answer: Answer) {
+  type Answer = (body: Body) => unknown;
+  const made: FakeClient[] = [];
+  function makeClient(name: string, answer: Answer): FakeClient {
     const handlers: Handlers = { status: [], event: [], ready: [] };
-    const requests: Array<{ type: string; [key: string]: unknown }> = [];
+    const requests: Body[] = [];
     const client = {
       name,
       handlers,
@@ -22,7 +33,7 @@ const fake = vi.hoisted(() => {
       background: false,
       started: 0,
       stopped: 0,
-      request: vi.fn(async (body: { type: string; [key: string]: unknown }) => {
+      request: vi.fn(async (body: Body) => {
         requests.push(body);
         return answer(body);
       }),

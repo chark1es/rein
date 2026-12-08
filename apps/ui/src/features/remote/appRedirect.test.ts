@@ -22,6 +22,9 @@ const relay = vi.hoisted(() => ({
 }));
 
 vi.mock("@/lib/store/appStore", () => ({
+  keepMachine: () => undefined,
+  focusMachine: () => false,
+  releaseMachine: () => undefined,
   pushToast: vi.fn(),
   navigate: vi.fn(),
   getState: () => ({ connection: { status: "offline" } }),

@@ -6,6 +6,7 @@ import { peekSecret } from "@/lib/platform/secrets";
 import { ReinClient } from "./client";
 import { clientProto, ReinRequestError } from "./errors";
 import { createSecureTransportFactory, hasStoredSecurity } from "./secure";
+import type { MockComputer } from "./mockComputer";
 import type { ClientOptions, Transport, TransportFactory } from "./types";
 
 export const DEFAULT_WS_URL = "ws://127.0.0.1:47800/ws";
@@ -142,7 +143,10 @@ function readDaemonUrl(value: string | null): string | null {
  * is part of the app's own assets, so loading it is not a network request on
  * the phone or desktop apps.
  */
-function lazyMockTransport(scenario: string, attempt: number): Transport {
+/** The dev mock daemon as the computer it stands for with `?computers=1`. */
+const MOCK_LOCAL_COMPUTER: MockComputer = { host: "atlas", machineId: "mock-machine-atlas" };
+
+function lazyMockTransport(scenario: string, attempt: number, computer?: MockComputer): Transport {
   let inner: Transport | null = null;
   let closed = false;
   return {
@@ -151,7 +155,7 @@ function lazyMockTransport(scenario: string, attempt: number): Transport {
       void import("./mock").then(
         ({ createMockTransport }) => {
           if (closed) return;
-          inner = createMockTransport(scenario, attempt);
+          inner = createMockTransport(scenario, attempt, computer);
           inner.connect(handlers);
         },
         () => {
@@ -174,48 +178,74 @@ function lazyMockTransport(scenario: string, attempt: number): Transport {
 
 export function createClientFromEnv(): ReinClient {
   const config = readBootConfig();
-
   // Demo mode wins over every saved pairing or machine: nothing in it may
   // reach a daemon or a relay.
-  if (isDemoMode()) {
-    return new ReinClient({
-      url: DEFAULT_WS_URL,
-      token: "mock",
-      transportLabel: "mock",
-      transportFactory: (context) => lazyMockTransport(DEMO_SCENARIO, context.attempt),
-      requestTimeoutMs: 10_000,
-      reconnect: { baseMs: 300, maxMs: 4_000, jitter: 0.2, maxAttempts: 8 },
-    });
+  if (!isDemoMode() && config.remote) {
+    const active = readActiveRemote();
+    if (active) {
+      if (MOCK_ALLOWED && config.mock) {
+        return mockComputersOn()
+          ? createMockComputerClient({
+              host: active.machineName,
+              machineId: active.machineId,
+              online: active.online,
+            })
+          : createLocalClient(config);
+      }
+      return createMachineClient(active.machineId);
+    }
   }
-
-  if (MOCK_ALLOWED && config.mock) {
-    const transportFactory: TransportFactory = (context) =>
-      lazyMockTransport(config.scenario, context.attempt);
-    const options: ClientOptions = {
-      url: config.daemonUrl ?? DEFAULT_WS_URL,
-      token: "mock",
-      transportLabel: "mock",
-      transportFactory,
-      requestTimeoutMs: 10_000,
-      // The visual regression scenarios need a deterministic stop: `offline`
-      // drops the socket and gives up, `error` reconnects once and fails the
-      // reload so the partial-failure banner is rendered.
-      reconnect:
-        config.scenario === "offline"
-          ? { baseMs: 100, maxMs: 100, jitter: 0, maxAttempts: 0 }
-          : config.scenario === "error"
-            ? { baseMs: 120, maxMs: 120, jitter: 0, maxAttempts: 8 }
-            : { baseMs: 300, maxMs: 4_000, jitter: 0.2, maxAttempts: 8 },
-    };
-    return new ReinClient(options);
-  }
-
-  if (config.remote) {
-    const machineId = readActiveRemote()?.machineId;
-    if (machineId) return createMachineClient(machineId);
-  }
-
   return createLocalClient(config);
+}
+
+/**
+ * The dev mock account keeps its computers connected separately only with
+ * `?computers=1` (ADR-115): its daemon then stands for atlas alone, and orion
+ * and buildbox are computers of their own. Without it the mock is one daemon
+ * with every host, as the visual tests expect.
+ */
+function mockComputersOn(): boolean {
+  if (typeof window === "undefined") return false;
+  return new URLSearchParams(window.location.search).get("computers") === "1";
+}
+
+/**
+ * Dev only: one mock computer of the dev account (`?mock=1&computers=1`),
+ * answering for `host` alone; an offline one never answers.
+ */
+export function createMockComputerClient(computer: MockComputer & { online: boolean }): ReinClient {
+  return new ReinClient({
+    url: DEFAULT_WS_URL,
+    token: "mock",
+    transportLabel: "mock",
+    transportFactory: (context) =>
+      computer.online
+        ? lazyMockTransport("default", context.attempt, computer)
+        : unreachableTransport(),
+    requestTimeoutMs: 10_000,
+    reconnect: { baseMs: 300, maxMs: 4_000, jitter: 0.2, maxAttempts: 2 },
+  });
+}
+
+/** A computer that is asleep: the dial fails, as a real one's would. */
+function unreachableTransport(): Transport {
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  return {
+    kind: "mock",
+    connect(handlers) {
+      timer = setTimeout(() => {
+        timer = null;
+        handlers.onError({ kind: "noAnswer" });
+        handlers.onClose({ code: 1006, reason: "", wasClean: false });
+      }, 400);
+    },
+    send() {
+      throw new ReinRequestError(clientProto("internal", "socketClosed"));
+    },
+    close() {
+      if (timer) clearTimeout(timer);
+    },
+  };
 }
 
 /**
@@ -242,6 +272,40 @@ export function createMachineClient(machineId: string): ReinClient {
  * other computers.
  */
 export function createLocalClient(config: BootConfig = readBootConfig()): ReinClient {
+  if (isDemoMode()) {
+    return new ReinClient({
+      url: DEFAULT_WS_URL,
+      token: "mock",
+      transportLabel: "mock",
+      transportFactory: (context) => lazyMockTransport(DEMO_SCENARIO, context.attempt),
+      requestTimeoutMs: 10_000,
+      reconnect: { baseMs: 300, maxMs: 4_000, jitter: 0.2, maxAttempts: 8 },
+    });
+  }
+
+  if (MOCK_ALLOWED && config.mock) {
+    const computer = mockComputersOn() ? MOCK_LOCAL_COMPUTER : undefined;
+    const transportFactory: TransportFactory = (context) =>
+      lazyMockTransport(config.scenario, context.attempt, computer);
+    const options: ClientOptions = {
+      url: config.daemonUrl ?? DEFAULT_WS_URL,
+      token: "mock",
+      transportLabel: "mock",
+      transportFactory,
+      requestTimeoutMs: 10_000,
+      // The visual regression scenarios need a deterministic stop: `offline`
+      // drops the socket and gives up, `error` reconnects once and fails the
+      // reload so the partial-failure banner is rendered.
+      reconnect:
+        config.scenario === "offline"
+          ? { baseMs: 100, maxMs: 100, jitter: 0, maxAttempts: 0 }
+          : config.scenario === "error"
+            ? { baseMs: 120, maxMs: 120, jitter: 0, maxAttempts: 8 }
+            : { baseMs: 300, maxMs: 4_000, jitter: 0.2, maxAttempts: 8 },
+    };
+    return new ReinClient(options);
+  }
+
   if (config.localSecure) {
     return new ReinClient({
       url: config.daemonUrl ?? DEFAULT_WS_URL,

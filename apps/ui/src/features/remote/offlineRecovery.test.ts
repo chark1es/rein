@@ -5,6 +5,13 @@ const host = vi.hoisted(() => ({
 }));
 
 vi.mock("@/lib/store/appStore", () => ({
+  keepMachine: () => undefined,
+  focusMachine: () => false,
+  // With nothing else connected, the computer in front going restarts on
+  // this device's own way in (ADR-115).
+  releaseMachine: () => {
+    host.restarts += 1;
+  },
   pushToast: vi.fn(),
   navigate: vi.fn(),
   getState: () => ({ connection: { status: "offline" } }),
@@ -17,6 +24,7 @@ import { readBootConfig } from "@/lib/client/config";
 
 import { type ActiveRemote, readActiveRemote, writeActiveRemote } from "./active";
 import { forgetMachine, getRemoteState, remoteStore } from "./remoteStore";
+import { isRemovedHere } from "./removedMachines";
 
 const ACTIVE: ActiveRemote = {
   connectUrl: "https://connect.example",
@@ -79,6 +87,8 @@ describe("forgetMachine offline", () => {
     expect(getRemoteState().active).toBeNull();
     expect(getRemoteState().activeMachineId).toBeNull();
     expect(host.restarts).toBe(1);
+    // Removed on this device: the account's other devices keep it.
+    expect(isRemovedHere(ACTIVE.machineId)).toBe(true);
     const boot = readBootConfig();
     expect(boot.remote).toBe(false);
     // No stored secure pairing is left behind, so the rebuilt client dials the

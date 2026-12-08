@@ -6,6 +6,7 @@ import { startDevicePush } from "@/features/notifications/devicePush";
 import { startNotifications } from "@/features/notifications/runtime";
 import { watchDirectPairLinks } from "@/features/remote/addComputer";
 import { startComputerSignIn } from "@/features/remote/computerSignIn";
+import { startMachineSync } from "@/features/remote/machineSync";
 import { initializeRemote } from "@/features/remote/remoteStore";
 import { initializeSubagents } from "@/features/subagents/subagentStore";
 import { startUsageWatch } from "@/features/usage/usageStore";
@@ -25,6 +26,8 @@ export function App() {
     // picker first opens.
     startModelWatch();
     initializeRemote();
+    // Every enabled computer on the account stays connected (ADR-115).
+    startMachineSync();
     // Signing in on the desktop also makes this computer reachable (ADR-096).
     startComputerSignIn();
     initializeSubagents();

@@ -31,7 +31,7 @@ import { replaceRoute } from "@/lib/router";
 import { navigate, pushToast } from "@/lib/store/appStore";
 import { forgetSavedTarget } from "@/lib/store/cache/instance";
 import { formatShortCode, isCompleteShortCode } from "./pairingScopes";
-import { forgetMachine, pairByCode, pairMachine, parseConnectPairing } from "./remoteStore";
+import { pairByCode, pairMachine, parseConnectPairing, restartOnOwnWayIn } from "./remoteStore";
 
 const DIRECT_PAIRING_KEY = "rein.secure.pairing-uri";
 
@@ -123,9 +123,9 @@ export async function adoptDirectPairing(raw: string): Promise<void> {
   const replaced = pinnedDaemonKey();
   if (replaced !== null) await forgetSavedTarget(`paired:${replaced}`);
   await setSecret(DIRECT_PAIRING_KEY, link.raw);
-  // Clears the machine in use and rebuilds the client, which now reads the
-  // stored pairing and selects Noise.
-  forgetMachine();
+  // The pairing comes to the front on a client rebuilt to read it, which
+  // selects Noise; the account's computers stay connected (ADR-115).
+  restartOnOwnWayIn();
   handOffHome();
 }
 
@@ -162,7 +162,7 @@ export async function adoptDaemon(daemon: string, token: string): Promise<void> 
   await forgetDirectPairing();
   // That rebuilds the client; the commit then reloads if the address or token
   // changed, from home.
-  forgetMachine();
+  restartOnOwnWayIn();
   replaceRoute({ kind: "inbox" });
   await commitPairing(pairing);
   // Nothing changed, so nothing reloads: go home on this page.
