@@ -479,6 +479,18 @@ pub struct Authenticated {
     pub approval: Option<PendingApproval>,
 }
 
+/// Who approves a computer's sign-in (ADR-096, ADR-117).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GrantApprover {
+    /// The approving account.
+    pub user_id: Uuid,
+    /// The approving app device.
+    pub device_id: Uuid,
+    /// The desktop app approving the daemon it reaches over loopback, so it
+    /// runs on that computer (ADR-100's `host_machine_id`).
+    pub on_this_computer: bool,
+}
+
 /// A device waiting for approval from an existing device (ADR-117).
 #[derive(Clone, Debug, PartialEq, Eq, sqlx::FromRow)]
 pub struct PendingApproval {
@@ -1137,10 +1149,13 @@ impl Store {
         envelope: &Envelope,
         grant_id: Uuid,
         user_code: &str,
-        user_id: Uuid,
-        approver_device_id: Uuid,
-        approver_on_this_computer: bool,
+        approver: GrantApprover,
     ) -> Result<DeviceRow> {
+        let GrantApprover {
+            user_id,
+            device_id: approver_device_id,
+            on_this_computer: approver_on_this_computer,
+        } = approver;
         let mut tx = self.pool.begin().await?;
         let grant = sqlx::query_as::<_, DeviceGrantRow>(
             "SELECT id, provider_id, device_code, user_code, verification_uri,

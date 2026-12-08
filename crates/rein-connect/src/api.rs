@@ -1293,9 +1293,11 @@ async fn device_approve(
                 &state.envelope,
                 grant_id,
                 &request.user_code,
-                authed.user.id,
-                authed.device.id,
-                on_this_computer,
+                crate::store::GrantApprover {
+                    user_id: authed.user.id,
+                    device_id: authed.device.id,
+                    on_this_computer,
+                },
             )
             .await
     };

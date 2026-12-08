@@ -2779,6 +2779,7 @@ mod tests {
             device,
             session,
             scopes: Vec::new(),
+            approval: None,
         }
     }
 
