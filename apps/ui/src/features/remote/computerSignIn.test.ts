@@ -531,3 +531,26 @@ describe("automatic computer sign-in", () => {
     expect(runner.run).toHaveBeenCalledTimes(2);
   });
 });
+
+describe("the machine this desktop's own daemon is signed in as (ADR-100)", () => {
+  it("is passed on only while the app talks to its own daemon", async () => {
+    const { watchLocalComputerMachine } = await import("./computerSignIn");
+    const reported = vi.fn();
+    const listeners: ((ready: { daemonMachineId: string | null }) => void)[] = [];
+    let attached = true;
+    const stop = watchLocalComputerMachine({
+      onReady: (listener) => {
+        listeners.push(listener);
+        return () => undefined;
+      },
+      attached: () => attached,
+      report: reported,
+    });
+    for (const ready of listeners) ready({ daemonMachineId: "machine-1" });
+    expect(reported).toHaveBeenLastCalledWith("machine-1");
+    attached = false;
+    for (const ready of listeners) ready({ daemonMachineId: "machine-2" });
+    expect(reported).toHaveBeenLastCalledWith(null);
+    stop();
+  });
+});

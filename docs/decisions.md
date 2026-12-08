@@ -6053,7 +6053,8 @@ serves both installers.
 
 ## ADR-096: Signing in on the desktop also signs in this computer
 
-**Status:** Accepted. Amended by ADR-097 (the phone needs no pairing afterwards).
+**Status:** Accepted. Amended by ADR-097 (the phone needs no pairing afterwards) and ADR-100
+(removing the computer removes the app on it).
 
 A person signed in to rein-connect on their Windows desktop app and on their Android phone, and the
 phone still had no computer to open. Signing the desktop app in registers only the app, as a
@@ -6177,7 +6178,8 @@ little gain).
 ## ADR-097: Devices signed in to one account reach its computers without a code
 
 **Status:** Accepted. Amends ADR-030, ADR-042, ADR-083 and ADR-096 for devices of one account on
-one rein-connect.
+one rein-connect. Amended by ADR-100: renaming and removing the account's devices is an
+account action any signed-in app may take, without `admin`.
 
 A person signed in to rein-connect on their phone and on their computer still had to pair the two:
 a QR or typed code, then a code comparison on both screens (ADR-042, ADR-083), and after ADR-096 a
@@ -6693,6 +6695,160 @@ launcher's child is already orphaned); a kill-on-close job (ends `gc --auto` aft
 run); `PROC_THREAD_ATTRIBUTE_JOB_LIST` (needs an unstable standard-library API); asking before
 replacing a leftover (no turn is ever stopped, so there is nothing to ask); restarting another
 install's daemon.
+
+## ADR-100: Sessions survive a restart; one computer is one device; any app of the account removes devices
+
+**Status:** Accepted. Amends ADR-016 (secret storage), ADR-096 (what removing a computer does) and
+ADR-097 (who may remove devices).
+
+Three things went wrong for one person on 2.3.0. The desktop app came back signed out of
+rein-connect every time it was reopened, and the phone came back as a new device. One PC showed in
+Devices twice (`desktop "rein · Edge"` and `daemon "STUDIO-PC"`), the phone as `rein · Chrome`.
+And removing a device from the phone said to pair the device again.
+
+**Why the desktop reopened signed out.** Windows Credential Manager holds at most 2560 bytes in an
+entry, and the `keyring` crate writes a password there as UTF-16: 1280 characters. The saved
+rein-connect session (account, device record and both tokens) is larger. Every write of it failed,
+`writeSlot` swallowed the error, and the page kept the session in memory, so the app looked signed
+in and refreshed its token every ten minutes all day. On the next start the keychain had nothing
+and the app showed itself signed out; signing in again made a new session for the same device key,
+which is small enough to fit. macOS and Linux keychains hold the session in one entry, but their
+stores vary (the Linux kernel keyring caps a key near 32 KiB), so every platform gets a
+conservative per-entry limit: 1,280 UTF-16 units on Windows, 8,192 elsewhere.
+
+- `keychain_set` now splits a value that doesn't fit one entry into chunk entries and writes a small
+  head in the caller's entry, `rein-chunked:v1:<set>:<count>`. Chunks go first and the head last,
+  so the head is the commit point: a write cut short (the app quit, the keychain refused a chunk)
+  leaves the old value whole. Two chunk sets alternate, so a write never overwrites the chunks the
+  current head names. `keychain_get` joins them; a head whose chunks are missing is an error, never
+  "no secret". A value that fits stays one entry, so nothing saved before moves; a plain value that
+  happens to start with the head's prefix is chunked too, so reading is never ambiguous. The logic
+  is pure (`keychain.rs`) and tested against a keychain with Windows' cap.
+- A refused write is no longer silent. The secret store tries again in the background (after 1,
+  4 and 15 seconds, unless a newer write or a delete superseded it). If every try fails it says
+  so: for the saved session, the account shows "rein couldn't save your sign-in on this device.
+  You may be signed out when you restart rein." where Settings shows the account's state (in
+  place of "Can't reach …"), and a toast says it once. The warning holds through later account
+  reads until a save of the session lands, and never replaces an error that ended the session
+  (`sessionEnded`, `deviceRemoved`). The page keeps working
+  on the session it holds; what it can't do is keep it across a restart, whose refresh token
+  rein-connect already retired, so the next start signs in again.
+
+**Why the phone became a new device.** We could not prove which of these hit the phone; each is
+fixed:
+
+- The Android store deleted an entry on *any* read error, so a Keystore that was busy or not ready
+  at start cost the phone its device key and its session at once. It now drops only what can never
+  be decrypted (a GCM tag failure, a damaged record, a master key that is gone) and rejects
+  everything else, keeping the entry. It also no longer makes a master key while reading.
+- Writes used `apply()`, which writes later; a process killed before then lost them. Writes and
+  deletes now `commit()` before they resolve, and a failed commit rejects.
+- Two first writes could each make a master key; making it is synchronized.
+- In the view, a failed read looked like a missing entry. `ensureDeviceIdentity` then made a new
+  key and saved it over the old one (a new device on rein-connect), and start-up read a missing
+  session as signed out. The store now tells them apart: `getSecretStrict` retries a native read
+  that failed and then throws `SecretUnreadableError` instead of answering "none". The device key
+  and the saved session use it; start-up asks again a few times and then shows an error, never
+  "signed out", and never replaces the key. The browser's store is the same: a secret database
+  it couldn't open or read at start is not an empty one, and strict reads ask it again and throw
+  rather than answer "none". Reading the browser store's wrapping key failing is no longer taken
+  as "no key" either: a new one would leave every record sealed under the old one unreadable. A
+  page with no IndexedDB at all (the demo's opaque origin) keeps secrets in memory by design. A
+  wrapping key that could not be read is not remembered either, so a strict read later in the same
+  page recovers once the database answers.
+
+**What signs a device out.** Only rein-connect refusing the refresh token for good (`invalid_grant`:
+expired, rotated away, revoked) or revoking the device (`device_revoked`). A start with no network,
+a 5xx or a rate limit keeps the session. A refresh is saved before anything uses the new token. In
+the browser, every tab of the app shares one saved session: a refresh runs under a Web Lock
+(`rein.connect.refresh`), first re-reads the saved session past the page's cache, and takes a token
+another tab already rotated instead of presenting the rotated-away one (which would revoke the whole
+session after the 30-second grace, ADR-011). The desktop and phone run one page each.
+
+**One computer, one entry.** rein-connect records the computer a desktop app runs on as
+`devices.host_machine_id` (migration `0013_device_computers.sql`) and lists it on the app's device
+(`ConnectDevice.host_machine_id`). It learns it two ways:
+
+- When a desktop app approves a computer's sign-in (ADR-096). The app only does that for the daemon
+  it reaches over loopback, but rein-connect can't see where the app runs, so this is the app's
+  word, not something the relay checks.
+- On the app's token refresh, which carries `host_machine_id`: the machine the app's own local
+  daemon says it is signed in as (its hello's `daemon_machine_id`, read from the daemon's stored
+  session), sent only while the app talks to its own daemon over loopback. This groups an app and a
+  computer that signed in before ADR-100, with no new sign-in.
+
+Either way rein-connect records it only for a live `desktop` device and only for a machine of the
+same account whose daemon is live. It grants nothing and no access check reads it: a wrong report
+groups the app with another of the person's own computers, and removing that computer then removes
+the app too, which is the worst it can do. Every list of
+the account's devices (Settings → Devices and the count in the Settings sidebar) groups the app into
+its computer's entry: one row, named after the computer, "Includes the rein app", last seen when
+either was. An app whose computer is not listed (revoked, or an older relay that sends no
+`host_machine_id`) stays a row of its own.
+
+The rule for removing it:
+
+- *Removing a computer* (its daemon device) removes the desktop apps on it too, in the same
+  transaction (`revoke_computer`), each audited. Both of the computer's credentials go: the person
+  removed the PC. The app on it is told it was removed, as for any revocation, and signs in again
+  with a new key.
+- *On that computer*, the row's action is still **Sign out**, and revokes only the app's own device,
+  so the computer stays reachable from the person's other devices (ADR-096). `reind logout`, or
+  removing the computer from another device, is how the computer leaves.
+
+**Names.** A device is named after what it is, not after the WebView's browser engine (which is how a
+Windows desktop on WebView2 became "rein · Edge"). The shells answer a `device_info` command: the
+desktop gives the host name without its domain (the name its daemon gives the machine) and the
+platform it was built for; Android gives the maker's market name, else the model led by the maker
+unless the model already says it or the maker is Google ("Pixel 9", "Samsung SM-S921U"); iOS
+gives "iPhone" or "iPad" (Apple keeps marketing names out of the system). Tauri apps never read the
+user agent for this. The browser has no shell to ask, so it is named after the browser and the
+system it runs on, in the app's language: "Chrome on Windows", "Safari on iPhone". A shell that
+can't answer falls back to the platform's plain name ("Windows PC", "Android phone").
+
+The name goes out at sign-in, as before, and now with every token refresh (`RefreshRequest`'s
+optional `device_name` and `platform`), so devices named before this get the new name within ten
+minutes, with no new sign-in. rein-connect takes a reported name unless a person renamed the device
+(`devices.name_set_by_person`, set by a rename); after that only another rename changes it, at a
+refresh or a sign-in. A rename before this left no mark, so migration
+`0014_device_names_set_by_people.sql` marks every app device whose name is not one an app made up
+(`rein · …`, 1.x's `h4rn · …`) as named by a person, and every computer's daemon whose name differs
+from its machine's (a daemon registers under its machine's name, so the difference is a rename);
+only the made-up names are replaced, by a refresh or by the next `reind login`. A blank or over-long name changes nothing, and a daemon's name (its machine's)
+never changes this way. Older clients and daemons send no name, and older relays ignore it.
+
+**Removing devices is an account action.** Since ADR-097 a phone reaches the account's computers
+with `view`, `approve`, `terminal` and `files`, never `admin`, and both ways it tried to remove a
+device needed `admin`: rein-connect's `DELETE /v1/devices/{id}` (`require_admin_over_device`) and,
+on the computer, the pairing-confirmation poll (`pairing_confirmations`, every two seconds while
+Settings was open). The relay's refusal carried the hint "Pair the device again and enable that
+permission", which the app showed. Now:
+
+- rein-connect lets any app the person signed in to (`desktop`, `mobile`, `web`) rename and remove
+  the account's devices with its own session (`require_account_device_action`), whatever pairing
+  scopes it holds. The store only ever reads or changes devices of the caller's account, so another
+  account's device does not exist for it (404 `device_not_found`). A daemon is a computer, not the
+  person: it still needs `admin` over the device. This is the same trust as account deletion, which
+  any signed-in app may already do (ADR-068), and as the account itself, which ADR-097 made the
+  trust root for adding devices. A daemon without `admin` over another device is still refused,
+  with `scope_required`. Revocation goes through the relay's account path: the device's
+  sessions are revoked and each affected daemon gets a fresh device list (ADR-097's publication).
+- The app removes account devices through rein-connect on the desktop, phone and browser alike.
+  Devices paired directly with a computer, with no account (`reind pair --direct`), are removed on
+  that computer through its daemon, where `admin` is legitimately needed; that list is shown only
+  for this computer's own daemon, as before. The pairing-confirmation poll now runs only there too.
+- A relay from before this answers `scope_required`; the app says that this rein-connect is too old
+  to manage devices from here and to use the app on the computer or update rein-connect. It never
+  tells a signed-in person to pair again.
+
+Rejected: shortening the saved session to fit 1280 characters (the access token alone is most of
+it, and an avatar URL or a longer device record would break it again); storing it in a file next to
+the keychain (a secret outside the OS store, ADR-038); a longer refresh grace to absorb a lost
+write (it would let a stolen rotated-away token in; the write now lands or the old value stays);
+`admin` on account links (it would let any account device re-home computers and create pairings,
+not just manage the account's device list); merging the app's and the daemon's credentials into
+one device (they hold different keys on purpose, ADR-096); parsing the WebView's user agent for the
+apps' names (it names the engine, not the device).
 
 ## ADR-102: One motion system, and navigation that never waits on it
 
