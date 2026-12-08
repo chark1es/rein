@@ -2,6 +2,8 @@ import type * as React from "react";
 import { useEffect, useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { ChipSelect } from "@/components/common/ChipSelect";
+import { PhoneSettingsIndex } from "@/components/pages/PhoneSettingsIndex";
+import { PhoneSettingsBack } from "@/components/shell/PhoneNav";
 import { ShortcutCaps } from "@/components/ui/kbd";
 import { SegmentedControl, SegmentedControlItem } from "@/components/ui/segmented-control";
 import { LoadingState, Skeleton, SwitchSkeleton } from "@/components/ui/skeleton";
@@ -61,6 +63,7 @@ import {
 import { AboutSettings } from "@/features/updates/AboutSettings";
 import { AutoResumeSettings } from "@/features/usage/AutoResumeSettings";
 import { WorktreeSettings } from "@/features/worktrees/WorktreeSettings";
+import { useIsPhone } from "@/hooks/use-media-query";
 import {
   setFollowUpBehavior,
   setMultilineEnter,
@@ -993,14 +996,28 @@ const FORMS: Record<string, () => React.ReactNode> = {
   memory: MemorySettingsForm,
 };
 
-/** Static settings surfaces, ported from the approved prototype. */
-export function SettingsPage({ section }: { section: string }) {
+/**
+ * Static settings surfaces, ported from the approved prototype. With no
+ * section, a phone lists the sections and a wider screen shows Hosts &
+ * devices beside the sidebar's list.
+ */
+export function SettingsPage({ section }: { section?: string | undefined }) {
   const { t } = useTranslation(["settings", "common"]);
-  const key = FORMS[section] ? section : "hosts";
+  const isPhone = useIsPhone();
+  if (isPhone && !section) return <PhoneSettingsIndex />;
+  const key = section && FORMS[section] ? section : "hosts";
   const Form = FORMS[key] ?? (() => <LiveHostsForm />);
 
   return (
     <main className="q-main" aria-label={t("page.label")}>
+      {/* Hosts & devices is a phone tab of its own; every other page opens from the Settings list. */}
+      {isPhone && key !== "hosts" ? (
+        <div className="q-ph-nav">
+          <PhoneSettingsBack />
+          <span className="ttl" />
+          <span />
+        </div>
+      ) : null}
       <div className="q-page">
         <Form />
       </div>

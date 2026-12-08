@@ -25,6 +25,16 @@ const SURFACES: Record<string, string> = {
 /** The Add a computer screen (ADR-083): rein-connect, a QR, or a link or code. */
 export const ADD_COMPUTER_ROUTE: Route = { kind: "placeholder", surface: "add", path: "/add" };
 
+/**
+ * Settings with no section. A phone shows the list of sections here; a wider
+ * screen has that list in the sidebar and shows Hosts & devices.
+ */
+export const SETTINGS_ROUTE: Route = {
+  kind: "placeholder",
+  surface: "settings",
+  path: "/settings",
+};
+
 export function parseRoute(pathname: string): Route {
   const path = pathname.replace(/\/+$/, "") || "/";
   if (path === "/") return { kind: "inbox" };
@@ -34,8 +44,10 @@ export function parseRoute(pathname: string): Route {
   if (thread?.[1]) return { kind: "thread", threadId: decodeURIComponent(thread[1]) };
   const key = path.slice(1).split("/")[0] ?? "";
   if (key === "settings") {
-    const section = path.slice(1).split("/")[1] ?? "hosts";
-    return { kind: "placeholder", surface: "settings", path: `/settings/${section}` };
+    const section = path.slice(1).split("/")[1];
+    return section
+      ? { kind: "placeholder", surface: "settings", path: `/settings/${section}` }
+      : { ...SETTINGS_ROUTE };
   }
   return { kind: "placeholder", surface: SURFACES[key] ?? "rein", path };
 }

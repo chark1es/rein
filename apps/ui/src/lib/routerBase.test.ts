@@ -116,3 +116,21 @@ describe("a thread's address (Copy link)", () => {
     });
   });
 });
+
+describe("settings routes", () => {
+  it("keeps bare /settings as the list of sections and a section as itself", async () => {
+    const router = await routerAt("/");
+    expect(router.parseRoute("/settings")).toEqual(router.SETTINGS_ROUTE);
+    expect(router.parseRoute("/settings/")).toEqual(router.SETTINGS_ROUTE);
+    expect(router.parseRoute("/settings/hosts")).toEqual({
+      kind: "placeholder",
+      surface: "settings",
+      path: "/settings/hosts",
+    });
+    expect(router.parseRoute("/settings/general/extra")).toEqual({
+      kind: "placeholder",
+      surface: "settings",
+      path: "/settings/general",
+    });
+  });
+});

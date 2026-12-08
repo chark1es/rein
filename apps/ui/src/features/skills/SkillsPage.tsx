@@ -16,7 +16,7 @@ import { Trans, useTranslation } from "react-i18next";
 
 import { ChipSelect } from "@/components/common/ChipSelect";
 import { LibraryErrorBanner } from "@/components/pages/LibraryErrorBanner";
-import { PhoneLargeTitle, PhoneNavButton } from "@/components/shell/PhoneNav";
+import { PhoneLargeTitle, PhoneNavButton, PhoneSettingsBack } from "@/components/shell/PhoneNav";
 import { Button } from "@/components/ui/button";
 import { Menu, MenuCheckboxItem, MenuContent, MenuGroup, MenuTrigger } from "@/components/ui/menu";
 import { LoadingState, Skeleton } from "@/components/ui/skeleton";
@@ -465,6 +465,7 @@ export function SkillsPage() {
         {isPhone ? (
           <PhoneLargeTitle
             title={t("settings:nav.skills")}
+            back={<PhoneSettingsBack />}
             summary={
               loading && !inventory ? (
                 <SummarySkeleton width={150} />

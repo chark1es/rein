@@ -1,6 +1,7 @@
 import {
   BookMarkedIcon,
   ChartNoAxesColumnIcon,
+  ChevronLeftIcon,
   GitPullRequestIcon,
   InboxIcon,
   ServerIcon,
@@ -14,7 +15,7 @@ import { useMemoryOn } from "@/features/memory/store";
 import { useNow } from "@/hooks/use-now";
 import { formatNumber } from "@/lib/i18n";
 import { needsAttention } from "@/lib/inbox";
-import type { Route } from "@/lib/router";
+import { type Route, SETTINGS_ROUTE } from "@/lib/router";
 import { navigate, useApp } from "@/lib/store/appStore";
 
 /**
@@ -52,7 +53,7 @@ const TABS = [
     key: "settings",
     labelKey: "footer.settings",
     icon: SettingsIcon,
-    route: { kind: "placeholder", surface: "settings", path: "/settings/hosts" } as Route,
+    route: SETTINGS_ROUTE,
   },
 ] as const;
 
@@ -114,16 +115,19 @@ export function PhoneLargeTitle({
   summary,
   children,
   actions,
+  back,
 }: {
   title: string;
   summary?: React.ReactNode;
   children?: React.ReactNode;
   actions?: React.ReactNode;
+  /** A back control for the nav bar's leading slot, such as `PhoneSettingsBack`. */
+  back?: React.ReactNode;
 }) {
   return (
     <>
       <div className="q-ph-nav">
-        <span className="w-11" />
+        {back ?? <span className="w-11" />}
         <span className="ttl" />
         <span className="q-ph-nav-actions">{actions}</span>
       </div>
@@ -131,6 +135,25 @@ export function PhoneLargeTitle({
       {summary ? <p className="q-ph-sub">{summary}</p> : null}
       {children}
     </>
+  );
+}
+
+/**
+ * The nav bar's back control on a screen opened from the phone's Settings
+ * list: a chevron and "Settings", returning to that list.
+ */
+export function PhoneSettingsBack() {
+  const { t } = useTranslation("settings");
+  return (
+    <button
+      type="button"
+      className="navbtn"
+      aria-label={t("nav.backToSettings")}
+      onClick={() => navigate(SETTINGS_ROUTE)}
+    >
+      <ChevronLeftIcon className="q-icon s22" strokeWidth={1.5} aria-hidden />
+      <span>{t("page.label")}</span>
+    </button>
   );
 }
 
