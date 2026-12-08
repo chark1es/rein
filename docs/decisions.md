@@ -8073,3 +8073,40 @@ sign its computer in (ADR-096) until it is let in; the approval starts that sign
 Rejected: a desktop-only approval (a headless host has no desktop); a seven-day request bound to
 an email (approval-card spam); alerting on every sign-in of a known key (refreshes and re-sign-ins
 would cry wolf); hiding a waiting device's code (it is a comparison aid, not a secret).
+
+## ADR-122: One control scale on the phone
+
+**Status:** Accepted (2026-12-08).
+
+**Problem.** The phone had four button sizes and two field sizes. Plain `.q-btn` was the desktop's
+28 px with 13 px text, `.q-btn.sm` 34 px, `.lg` 44 px, and `<Button>` a 44 px pill with 16 px
+text, so one Settings page mixed 28 px buttons with 44 px selects and a few screens hand-rolled
+44 px buttons. `.q-input` stayed 28 px with 13 px text, and iOS zooms the whole page when a field
+under 16 px takes focus. Screens ran past 360 px in places the desktop never shows.
+
+**Decision.**
+
+- **Buttons.** On a phone (`max-width: 639px`, the same breakpoint as `useIsPhone()`) every content
+  button is 34 px tall with 14 px text and an 8 px radius: primary, secondary, ghost and danger
+  `.q-btn`, and `<Button>` at its default and `sm` sizes. A screen's one main action is the 44 px
+  `.lg` (full width where it stands alone, as "Pair this phone" does); sheet and dialog footers
+  keep 44 px. Inline text actions (`.q-inline-start`, `.q-inline-end`), badges, the harness switch,
+  message actions and key chips keep their compact size. Every button keeps its 44 px invisible
+  hit area. The phone rule sits right after the base `.q-btn` rules, so a later rule for a
+  deliberately compact control still wins.
+- **Fields.** Text inputs and textareas, mono ones included, use 16 px text, and single-line fields
+  are 44 px tall, matching the Select triggers. A button in the same row as a field takes the
+  field's 44 px. The viewport keeps pinch zoom: no `maximum-scale` or `user-scalable=no`.
+- **Lists of stats.** A table shown as cards on a phone gives every stat a third of the card, so a
+  column sits at the same x in every row, and puts the row's actions on one trailing,
+  right-aligned line after the stats.
+- **Pushed screens** (a back button in the nav bar) use the 20/600 title 16 px under the nav, as a
+  thread and every Settings page do; large titles stay on top-level tabs.
+- **Where it lives.** The phone pass is `apps/ui/src/styles/phone.css`, imported last; every rule
+  in it is inside the phone media query, so the desktop never reads it. `phone.test.ts` pins that
+  and the scale.
+
+**Rejected.** Blocking zoom in the viewport (it breaks pinch zoom on Android and for people who
+need it); 44 px for every phone button (settings rows and header rows like "Machines · Update all
+· Refresh" stop fitting at 360 px); a separate phone component set (the phone renders the same
+React UI as the desktop).
