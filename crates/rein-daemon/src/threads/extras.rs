@@ -139,16 +139,17 @@ impl ThreadManager {
         tokio::spawn(async move {
             // The model call runs in a task of its own, so a backend that
             // panics ends as a failure here and the flag is still cleared.
-            let generated = tokio::spawn(async move {
-                service.thread_title(&prompt, &workspace, harness).await
-            })
-            .await
-            .unwrap_or_else(|error| {
-                tracing::warn!(%error, "the title model stopped");
-                Err(TextGenerationError::Local(
-                    "the title model stopped unexpectedly".into(),
-                ))
-            });
+            let generated =
+                tokio::spawn(
+                    async move { service.thread_title(&prompt, &workspace, harness).await },
+                )
+                .await
+                .unwrap_or_else(|error| {
+                    tracing::warn!(%error, "the title model stopped");
+                    Err(TextGenerationError::Local(
+                        "the title model stopped unexpectedly".into(),
+                    ))
+                });
             inner.finish_title_regeneration(&id, epoch, generated).await
         })
         .await
@@ -230,7 +231,10 @@ impl ThreadManager {
                 };
                 return Err(ManagerError::Refused {
                     message: format!("{kind} of this thread is busy: {reason}"),
-                    hint: Some(format!("{kind} moves with its thread. Open \"{}\" to see it.", record.meta.title)),
+                    hint: Some(format!(
+                        "{kind} moves with its thread. Open \"{}\" to see it.",
+                        record.meta.title
+                    )),
                 });
             }
         }
@@ -442,7 +446,8 @@ impl Inner {
         let mut owners = vec![thread_id.clone()];
         while let Some(owner) = owners.pop() {
             for (id, link, handle) in &links {
-                if *link == owner && !family.iter().any(|(known, _)| known == id) && id != thread_id {
+                if *link == owner && !family.iter().any(|(known, _)| known == id) && id != thread_id
+                {
                     family.push((id.clone(), handle.clone()));
                     owners.push(id.clone());
                 }
@@ -639,7 +644,10 @@ mod tests {
     #[test]
     fn windows_folders_compare_without_case() {
         assert!(same_folder("C:\\Work\\App", "c:/work/app/"));
-        assert!(same_folder("\\\\server\\Share\\App\\", "\\\\SERVER\\share\\app"));
+        assert!(same_folder(
+            "\\\\server\\Share\\App\\",
+            "\\\\SERVER\\share\\app"
+        ));
         assert!(!same_folder("C:\\Work\\App", "C:\\Work\\Api"));
         // A Unix path keeps its case: two folders can differ only by it.
         assert!(!same_folder("/work/App", "/work/app"));

@@ -407,8 +407,8 @@ impl Drop for WorktreeRollback {
 }
 
 mod extras;
-pub(crate) use extras::same_folder;
 pub use extras::MAX_SIDE_QUESTION_CHARS;
+pub(crate) use extras::same_folder;
 
 /// Test-only: makes the workspace conversion fail for a chosen workspace, so a
 /// test can exercise a checkout whose path cannot be carried as UTF-8 without

@@ -303,9 +303,15 @@ async fn side_chats_move_with_their_thread_and_a_busy_one_refuses() {
         .move_thread_to_project(&created.thread_id, &target_path)
         .await
         .expect("move");
-    let moved = manager.thread_meta(&side.thread_id).await.expect("side meta");
+    let moved = manager
+        .thread_meta(&side.thread_id)
+        .await
+        .expect("side meta");
     assert_eq!(moved.workspace_path, target_path, "the side chat moved too");
-    assert!(moved.handoff_pending, "its next turn hears its conversation");
+    assert!(
+        moved.handoff_pending,
+        "its next turn hears its conversation"
+    );
     let wire = manager
         .inner
         .journal
@@ -313,8 +319,9 @@ async fn side_chats_move_with_their_thread_and_a_busy_one_refuses() {
         .await
         .expect("journal");
     assert!(
-        wire.iter()
-            .any(|entry| matches!(&entry.event, Event::ThreadMoved { to, .. } if *to == target_path)),
+        wire.iter().any(
+            |entry| matches!(&entry.event, Event::ThreadMoved { to, .. } if *to == target_path)
+        ),
         "the side chat's transcript gets the divider too"
     );
 
@@ -351,7 +358,11 @@ async fn a_side_chat_is_nested_under_its_thread_and_asks_its_question() {
     let created = finished_thread(&manager, &host, workspace.path(), "first").await;
 
     let side = manager
-        .start_side_chat(&created.thread_id, Some(&created.turn_id), "  why is CI red?  ")
+        .start_side_chat(
+            &created.thread_id,
+            Some(&created.turn_id),
+            "  why is CI red?  ",
+        )
         .await
         .expect("side chat");
     assert_eq!(side.summary.side_chat_of.as_ref(), Some(&created.thread_id));
@@ -511,11 +522,7 @@ async fn a_pull_request_chip_republishes_only_when_it_changes() {
     manager
         .set_thread_pull_request(id, Some(brief(7, Some(ForgePrState::Open))))
         .await;
-    assert_eq!(
-        upserts(&mut events, id),
-        1,
-        "a new link publishes the row"
-    );
+    assert_eq!(upserts(&mut events, id), 1, "a new link publishes the row");
     assert_eq!(
         shown(manager.thread_summary(id).await.expect("summary")),
         Some(brief(7, Some(ForgePrState::Open)))
@@ -524,11 +531,17 @@ async fn a_pull_request_chip_republishes_only_when_it_changes() {
     manager
         .set_thread_pull_request(id, Some(brief(7, Some(ForgePrState::Open))))
         .await;
-    assert_eq!(upserts(&mut events, id), 0, "the same read publishes nothing");
+    assert_eq!(
+        upserts(&mut events, id),
+        0,
+        "the same read publishes nothing"
+    );
 
     // A brief with no read (a re-link, an unlink of another PR) keeps what
     // the earlier read of the same PR said, and so changes nothing.
-    manager.set_thread_pull_request(id, Some(brief(7, None))).await;
+    manager
+        .set_thread_pull_request(id, Some(brief(7, None)))
+        .await;
     assert_eq!(upserts(&mut events, id), 0);
     assert_eq!(
         shown(manager.thread_summary(id).await.expect("summary")),
@@ -542,7 +555,9 @@ async fn a_pull_request_chip_republishes_only_when_it_changes() {
     assert_eq!(upserts(&mut events, id), 1, "a changed state republishes");
 
     // A read-less brief of another PR does not borrow #7's state.
-    manager.set_thread_pull_request(id, Some(brief(8, None))).await;
+    manager
+        .set_thread_pull_request(id, Some(brief(8, None)))
+        .await;
     assert_eq!(upserts(&mut events, id), 1);
     assert_eq!(
         shown(manager.thread_summary(id).await.expect("summary")),
@@ -551,7 +566,10 @@ async fn a_pull_request_chip_republishes_only_when_it_changes() {
 
     manager.set_thread_pull_request(id, None).await;
     assert_eq!(upserts(&mut events, id), 1);
-    assert_eq!(shown(manager.thread_summary(id).await.expect("summary")), None);
+    assert_eq!(
+        shown(manager.thread_summary(id).await.expect("summary")),
+        None
+    );
     manager.shutdown().await;
 }
 
