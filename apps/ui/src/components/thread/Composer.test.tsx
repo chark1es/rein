@@ -2129,6 +2129,36 @@ describe("follow-up behaviour and queued messages", () => {
     );
   });
 
+  it("sends and opens the next thread with Cmd/Ctrl+Shift+Enter when Enter is multiline", async () => {
+    setMultilineEnter(true);
+    mock.sendMessage.mockResolvedValue("sent");
+    renderComposer({ agent_state: "idle" });
+    const input = textarea();
+
+    // Cmd/Ctrl+Enter is the plain send here: it stays on the thread.
+    fireEvent.change(input, { target: { value: "one\ntwo" } });
+    fireEvent.keyDown(input, { key: "Enter", metaKey: true });
+    await waitFor(() => expect(input.value).toBe(""));
+    expect(mock.sendMessage).toHaveBeenCalledTimes(1);
+    expect(flow.planSendAndNext).not.toHaveBeenCalled();
+    expect(flow.advance).not.toHaveBeenCalled();
+
+    // Adding Shift, with no turn running, sends and moves on.
+    fireEvent.change(input, { target: { value: "three" } });
+    fireEvent.keyDown(input, { key: "Enter", metaKey: true, shiftKey: true });
+    await waitFor(() => expect(flow.advance).toHaveBeenCalledTimes(1));
+    expect(flow.planSendAndNext).toHaveBeenCalledWith(THREAD);
+    expect(mock.sendMessage).toHaveBeenLastCalledWith(
+      THREAD,
+      "three",
+      [],
+      expect.objectContaining({ steer: false }),
+    );
+    expect(mock.sendMessage.mock.invocationCallOrder[1]).toBeLessThan(
+      flow.advance.mock.invocationCallOrder[0] ?? 0,
+    );
+  });
+
   it("edits the newest queued message with Option+Up and Cancel restores the draft", () => {
     render(showQueued({}, [queuedMessage("qm_one", "queued words")]));
     const input = textarea();
