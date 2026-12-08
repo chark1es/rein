@@ -145,6 +145,17 @@ impl ProbeChild {
             .map(|stdout| BufReader::new(stdout).lines())
     }
 
+    /// Takes the child's stdin, for a caller that writes to it while it
+    /// waits for the child to exit.
+    pub(crate) fn take_stdin(&mut self) -> Option<tokio::process::ChildStdin> {
+        self.child.stdin.take()
+    }
+
+    /// Waits for the child to exit.
+    pub(crate) async fn wait(&mut self) -> std::io::Result<std::process::ExitStatus> {
+        self.child.wait().await
+    }
+
     pub(crate) async fn write_line(&mut self, value: &Value) -> std::io::Result<()> {
         let stdin = self
             .child

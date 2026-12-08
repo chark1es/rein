@@ -95,6 +95,13 @@ pub enum ServerFrame {
         /// One output line or the final result.
         event: crate::HarnessUpdateEvent,
     },
+    /// Progress of a harness install or sign-in (ADR-116), outside the
+    /// durable log. A reconnecting client re-reads the state with
+    /// [`crate::ClientRequest::GetHarnessSetup`]; frames are not replayed.
+    HarnessSetupEvent {
+        /// One step's start, output, prompt or result.
+        event: crate::HarnessSetupEvent,
+    },
     /// Progress of an update of this machine, outside the durable log
     /// (ADR-095). Not replayed; the client that asked follows it live and
     /// proves the install by reconnecting.
@@ -1079,6 +1086,11 @@ pub enum ResponseBody {
     HarnessVersions {
         /// One row per harness, in stable order.
         harnesses: Vec<crate::HarnessVersionInfo>,
+    },
+    /// Each harness and how far it is set up (ADR-116).
+    HarnessSetup {
+        /// One row per harness, in stable order.
+        harnesses: Vec<crate::HarnessSetupInfo>,
     },
     /// Local ACP agents configured on this daemon.
     AcpAgents {
