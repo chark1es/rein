@@ -7021,7 +7021,9 @@ does not open it and does not close the draft, which empties at once and keeps i
 harness, workspace mode and branch. The start keeps its client start id (ADR-062); it is not saved
 as the slot's pending start, so the slot is free for the next draft. A refusal is a toast and puts
 the text, files and chips back if nothing new was typed; otherwise they go onto that slot's stash
-(under its text if the stash is full), so a refused prompt is never dropped. The chord does nothing
+(under its text if the stash is full), so a refused prompt this window hears is never dropped. A
+reload before the answer loses only that answer: a thread that started shows in the sidebar, but a
+refusal is not put back (a deliberate limit, so the slot stays free). The chord does nothing
 in a thread's composer. Starting a recalled prompt (Start or the background chord) sends the text
 on screen and leaves the slot's stored draft alone, as a thread's composer does.
 

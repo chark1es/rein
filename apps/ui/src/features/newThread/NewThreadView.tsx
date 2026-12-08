@@ -993,10 +993,12 @@ export function NewThreadView() {
   /**
    * T3's "start in background": the thread starts while the draft is cleared
    * for the next task, keeping the project, host, harness, workspace mode and
-   * branch. The start keeps its client start id (ADR-062), so a lost answer
-   * is asked again rather than starting twice; it is not saved with the slot,
-   * which stays free for the next draft. A refusal puts the text, files and
-   * chips back into an empty draft.
+   * branch. The start keeps its client start id (ADR-062), so while this
+   * window is open a lost answer is asked again (by `startThread`) rather than
+   * starting twice. It is not saved with the slot, which stays free for the
+   * next draft: after a reload before the answer, a thread that started still
+   * shows in the sidebar, but a refusal is not put back. A refusal this window
+   * hears puts the text, files and chips back into an empty draft.
    */
   const startInBackground = async (
     input: PendingDraftStart["input"],
