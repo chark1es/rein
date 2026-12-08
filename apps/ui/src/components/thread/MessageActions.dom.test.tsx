@@ -7,8 +7,8 @@ import { installPopupStubs } from "@/test/popups";
 import {
   MessageCopyButton,
   MessageShareButton,
-  ThreadCite,
   PRESS_RELEASE_MS,
+  ThreadCite,
   TOUCH_SETTLE_MS,
 } from "./MessageActions";
 

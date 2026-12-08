@@ -103,7 +103,11 @@ describe("the image viewer", () => {
   it("keeps both copies of an image a message carries twice", () => {
     const error = vi.spyOn(console, "error").mockImplementation(() => {});
     try {
-      const twice = [images[0] as Attachment, { ...(images[0] as Attachment) }, images[1] as Attachment];
+      const twice = [
+        images[0] as Attachment,
+        { ...(images[0] as Attachment) },
+        images[1] as Attachment,
+      ];
       render(<MessageAttachments attachments={twice} />);
       expect(screen.getAllByRole("button", { name: /one\.png/ })).toHaveLength(2);
       fireEvent.click(screen.getAllByRole("button", { name: /one\.png/ })[1] as HTMLElement);
@@ -113,9 +117,7 @@ describe("the image viewer", () => {
       fireEvent.click(within(viewer).getByRole("button", { name: "Previous image" }));
       expect(within(viewer).getByText("1 of 3")).toBeTruthy();
       expect(viewer.querySelectorAll(".q-viewer-slide")).toHaveLength(2);
-      const duplicateKeys = error.mock.calls.filter((call) =>
-        String(call[0]).includes("same key"),
-      );
+      const duplicateKeys = error.mock.calls.filter((call) => String(call[0]).includes("same key"));
       expect(duplicateKeys).toEqual([]);
     } finally {
       error.mockRestore();
