@@ -371,6 +371,23 @@ mod tests {
         if std::env::var_os(CHILD_ENV).is_none() {
             return;
         }
+        // Before stdin is taken: the git helper names an empty stdin itself.
+        let dir = tempfile::tempdir().expect("dir");
+        let fake = dir.path().join("git");
+        std::fs::write(&fake, format!("#!/bin/sh\n{PROBE}\n")).expect("fake git");
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755))
+                .expect("chmod");
+        }
+        crate::worktrees::git::GIT_PROGRAM.with(|slot| *slot.borrow_mut() = Some(fake));
+        let answer = crate::worktrees::git::run_with_timeout(
+            dir.path(),
+            ["rev-parse", "--git-dir"],
+            Duration::from_secs(10),
+        );
+        crate::worktrees::git::GIT_PROGRAM.with(|slot| *slot.borrow_mut() = None);
+        println!("git-helper {}", answer.unwrap_or_else(|error| error));
         // SAFETY: the test harness runs this one test on its own; the
         // harness thread that started it is not spawning anything.
         let control = unsafe { take_stdin() }.expect("take stdin");
@@ -424,6 +441,7 @@ mod tests {
             b"{\"type\":\"hello\"}\n",
             Duration::from_secs(30),
         );
+        assert!(output.contains("git-helper eof"), "{output}");
         assert!(output.contains("inherited eof"), "{output}");
         assert!(output.contains("tree eof"), "{output}");
         assert!(output.contains("control {\"type\":\"hello\"}"), "{output}");
