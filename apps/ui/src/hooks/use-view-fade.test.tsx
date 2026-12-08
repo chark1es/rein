@@ -46,6 +46,56 @@ describe("useViewFade", () => {
   });
 });
 
+function ThreadLike({ view }: { view: string }) {
+  const ref = useRef<HTMLDivElement>(null);
+  useViewFade(ref, view);
+  return (
+    <div ref={ref}>
+      <main>
+        <header data-view-keep="">{view}</header>
+        <div data-testid="body">stream</div>
+        <div data-testid="dock">composer</div>
+      </main>
+    </div>
+  );
+}
+
+describe("useViewFade on a view with a header", () => {
+  it("keeps the header visible and fades only the rest", () => {
+    const targets: Element[] = [];
+    HTMLElement.prototype.animate = function (this: HTMLElement) {
+      targets.push(this);
+      return { cancel: vi.fn() } as unknown as Animation;
+    } as unknown as HTMLElement["animate"];
+    const { rerender, getByTestId } = render(<ThreadLike view="a" />);
+    rerender(<ThreadLike view="b" />);
+    expect(targets).toEqual([getByTestId("body"), getByTestId("dock")]);
+    expect(targets.some((target) => target.tagName === "HEADER")).toBe(false);
+  });
+
+  it("cancels a fade still running when the view changes again, or goes away", () => {
+    const cancels: ReturnType<typeof vi.fn>[] = [];
+    HTMLElement.prototype.animate = (() => {
+      const cancel = vi.fn();
+      cancels.push(cancel);
+      return { cancel } as unknown as Animation;
+    }) as unknown as HTMLElement["animate"];
+    const { rerender, unmount } = render(<ThreadLike view="a" />);
+    rerender(<ThreadLike view="b" />);
+    expect(cancels).toHaveLength(2);
+    // Back (or a second open) mid-transition: the first fade ends at once
+    // rather than stacking under the next one.
+    rerender(<ThreadLike view="a" />);
+    expect(cancels).toHaveLength(4);
+    expect(cancels[0]).toHaveBeenCalledTimes(1);
+    expect(cancels[1]).toHaveBeenCalledTimes(1);
+    expect(cancels[2]).not.toHaveBeenCalled();
+    unmount();
+    expect(cancels[2]).toHaveBeenCalledTimes(1);
+    expect(cancels[3]).toHaveBeenCalledTimes(1);
+  });
+});
+
 describe("viewKey", () => {
   it("changes with the settings section but not with a selection inside a page", () => {
     const settings = (path: string) =>

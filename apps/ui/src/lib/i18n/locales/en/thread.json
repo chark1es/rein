@@ -52,6 +52,8 @@
     "waitingFor": "Waiting for {{harness}} on {{host}}…",
     "waitingNote": "The thread exists on the daemon. Nothing has streamed yet; the first token will replace this outline.",
     "loadFailed": "This thread couldn’t be loaded",
+    "drawFailed": "This thread couldn’t be shown",
+    "drawFailedBody": "Something went wrong drawing it on this device: {{message}} The thread itself is fine on its host.",
     "stillActive": "{{message}} The run may still be active on its host.",
     "notFound": "It may have been settled, or the daemon restarted. The run may still be active on its host.",
     "nothingLost": "The run may still be active there; nothing on this device was lost.",

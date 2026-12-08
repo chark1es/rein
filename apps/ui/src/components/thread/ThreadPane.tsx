@@ -45,7 +45,7 @@ import { ThreadStream, ThreadStreamSkeleton } from "./ThreadStream";
  */
 function HeaderSkeleton() {
   return (
-    <header className="q-th-head">
+    <header className="q-th-head" data-view-keep="">
       <div className="q-th-titles q-skel-wait">
         <Skeleton height={12} className="mb-2 w-60" />
         <Skeleton height={10} className="w-90 max-w-full" />
@@ -175,54 +175,78 @@ export function ThreadPane({ threadId }: { threadId: string }) {
     return () => window.removeEventListener("rein:open-panel", handler);
   }, [isPhone]);
 
+  // The phone's panel sheet sits beside the pane. Every state below returns
+  // the same shape (the pane, then the sheet or nothing), so the pane's
+  // <main> is never remounted as a thread goes from loading to loaded: a
+  // remount mid-open would drop the view's fade and redraw it from nothing.
+  const sheet =
+    isPhone && phonePanel && summary ? (
+      <PhonePanelSheet
+        thread={summary}
+        initialTab={phonePanel}
+        onClose={() => setPhonePanel(null)}
+        onReview={() => setApprovalSheetOpen(true)}
+      />
+    ) : null;
+
   if (!summary && !log && !threadError) {
     return (
-      // Not `aria-busy` itself: the stream's hidden status sits inside it.
-      <main className="q-main" aria-label={t("pane.loading")}>
-        <HeaderSkeleton />
-        <ThreadStreamSkeleton />
-        <div className="q-dock">
-          <div className="q-col q-skel-wait" aria-hidden>
-            <Skeleton shape="block" height={84} style={{ borderRadius: 12, opacity: 0.6 }} />
+      <>
+        {/* Not `aria-busy` itself: the stream's hidden status sits inside it. */}
+        <main className="q-main" aria-label={t("pane.loading")}>
+          <HeaderSkeleton />
+          <ThreadStreamSkeleton />
+          <div className="q-dock">
+            <div className="q-col q-skel-wait" aria-hidden>
+              <Skeleton shape="block" height={84} style={{ borderRadius: 12, opacity: 0.6 }} />
+            </div>
           </div>
-        </div>
-      </main>
+        </main>
+        {sheet}
+      </>
     );
   }
 
   if (!summary) {
     return (
-      <main className="q-main" aria-label={t("header.thread")}>
-        <div className="q-center-empty">
-          <div className="q-empty w-fit max-w-115" style={{ padding: 0 }}>
-            <span className="q-danger">
-              <CircleAlertIcon className="q-icon s22" strokeWidth={1.5} aria-hidden />
-            </span>
-            <h3 style={{ fontSize: 16, lineHeight: "24px", marginTop: 10 }}>
-              {t("pane.loadFailed")}
-            </h3>
-            <p className="m-0">
-              {threadError
-                ? t("pane.stillActive", { message: threadError.message })
-                : t("pane.notFound")}
-            </p>
-            <div className="flex gap-2">
-              <button type="button" className="q-btn primary" onClick={() => retryThread(threadId)}>
-                <RefreshCwIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
-                {t("common:retry")}
-              </button>
-              <button
-                type="button"
-                className="q-btn secondary"
-                onClick={() => navigate({ kind: "hosts" })}
-              >
-                <ServerIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
-                {t("pane.openHost")}
-              </button>
+      <>
+        <main className="q-main" aria-label={t("header.thread")}>
+          <div className="q-center-empty">
+            <div className="q-empty w-fit max-w-115" style={{ padding: 0 }}>
+              <span className="q-danger">
+                <CircleAlertIcon className="q-icon s22" strokeWidth={1.5} aria-hidden />
+              </span>
+              <h3 style={{ fontSize: 16, lineHeight: "24px", marginTop: 10 }}>
+                {t("pane.loadFailed")}
+              </h3>
+              <p className="m-0">
+                {threadError
+                  ? t("pane.stillActive", { message: threadError.message })
+                  : t("pane.notFound")}
+              </p>
+              <div className="flex gap-2">
+                <button
+                  type="button"
+                  className="q-btn primary"
+                  onClick={() => retryThread(threadId)}
+                >
+                  <RefreshCwIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
+                  {t("common:retry")}
+                </button>
+                <button
+                  type="button"
+                  className="q-btn secondary"
+                  onClick={() => navigate({ kind: "hosts" })}
+                >
+                  <ServerIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
+                  {t("pane.openHost")}
+                </button>
+              </div>
             </div>
           </div>
-        </div>
-      </main>
+        </main>
+        {sheet}
+      </>
     );
   }
 
@@ -473,21 +497,10 @@ export function ThreadPane({ threadId }: { threadId: string }) {
     </main>
   );
 
-  if (isPhone) {
-    return (
-      <>
-        {main}
-        {phonePanel ? (
-          <PhonePanelSheet
-            thread={summary}
-            initialTab={phonePanel}
-            onClose={() => setPhonePanel(null)}
-            onReview={() => setApprovalSheetOpen(true)}
-          />
-        ) : null}
-      </>
-    );
-  }
-
-  return main;
+  return (
+    <>
+      {main}
+      {sheet}
+    </>
+  );
 }
