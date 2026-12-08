@@ -2934,6 +2934,7 @@ mod tests {
             scopes,
             account_trusted: false,
             link_expires_at: None,
+            host_machine_id: None,
         }
     }
 

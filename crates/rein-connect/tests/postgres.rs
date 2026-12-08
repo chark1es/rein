@@ -833,11 +833,9 @@ async fn short_code_pairing_grants_exactly_the_chosen_scopes() {
     assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
     assert_eq!(body["code"], "scope_required");
 
-    // Nor can it revoke another device, though it may revoke itself.
-    let other = format!("/v1/devices/{}", daemon.device.id);
-    let (status, body) = send(&state, request(Method::DELETE, &other, Some(&phone), None)).await;
-    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
-    assert_eq!(body["code"], "scope_required");
+    // Removing the account's devices is an account action, not a pairing
+    // scope (ADR-100): `an_app_signed_in_to_the_account_removes_its_devices`
+    // covers it.
 
     // The Devices list reports the scopes each device holds.
     let (status, me) = send(&state, request(Method::GET, "/v1/me", Some(&daemon), None)).await;
@@ -1055,7 +1053,8 @@ async fn admin_on_one_machine_does_not_mint_pairings_for_another() {
     assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
     assert_eq!(body["code"], "scope_required");
 
-    // Nor may it revoke beta's pending pairing, or beta's daemon.
+    // Nor may it revoke beta's pending pairing. (Removing beta's daemon is
+    // an account action, which any app of the account may take: ADR-100.)
     let (status, created) = send(&state, pair(&beta, beta_id, serde_json::json!(["view"]))).await;
     assert_eq!(status, StatusCode::OK, "{created}");
     let beta_pairing = created["pairing"]["id"].as_str().unwrap().to_string();
@@ -1070,18 +1069,6 @@ async fn admin_on_one_machine_does_not_mint_pairings_for_another() {
     )
     .await;
     assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
-    let (status, body) = send(
-        &state,
-        request(
-            Method::DELETE,
-            &format!("/v1/devices/{}", beta.device.id),
-            Some(&phone),
-            None,
-        ),
-    )
-    .await;
-    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
-    assert_eq!(body["code"], "scope_required");
 
     // Its admin on alpha does cover alpha's pairing.
     let (status, body) = send(
@@ -6336,7 +6323,8 @@ async fn account_links_never_take_admin_or_touch_a_pairings_scopes() {
     let desktop = actor_with_subject(&state, ConnectDeviceKind::Desktop, None, &subject).await;
 
     // The phone's account link carries the default scopes: it can work on
-    // the computer but not mint pairings or revoke devices.
+    // the computer but not mint pairings (removing devices is an account action,
+    // ADR-100).
     assert_eq!(
         state.store.token_scopes(phone.device.id).await.unwrap(),
         default_scopes()
@@ -7077,4 +7065,235 @@ async fn an_account_link_carries_its_sessions_expiry_and_a_rotation_moves_it() {
     .await;
     assert_eq!(listed(&devices), None);
     let _ = stop.send(());
+}
+
+// ---------------------------------------------------------------------------
+// One computer is one entry; the account's apps manage its devices (ADR-100)
+// ---------------------------------------------------------------------------
+
+/// The listed device with `id`, from `/v1/me` as `actor` sees it.
+async fn listed_device(state: &AppState, actor: &Actor, id: &str) -> serde_json::Value {
+    let (status, me) = send(state, request(Method::GET, "/v1/me", Some(actor), None)).await;
+    assert_eq!(status, StatusCode::OK, "{me}");
+    me["devices"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|device| device["id"] == id)
+        .cloned()
+        .unwrap_or_else(|| panic!("device {id} is not listed: {me}"))
+}
+
+#[tokio::test]
+#[ignore = "requires REIN_TEST_DATABASE_URL (use ./scripts/test-connect.sh)"]
+async fn an_app_signed_in_to_the_account_removes_its_devices() {
+    let state = test_state().await;
+    let subject = Uuid::now_v7().to_string();
+    let desktop = actor_with_subject(&state, ConnectDeviceKind::Desktop, None, &subject).await;
+    let phone = actor_with_subject(&state, ConnectDeviceKind::Mobile, None, &subject).await;
+
+    // The desktop signs its own computer in (ADR-096); that makes the app
+    // part of the computer in the device list.
+    let (grant_id, user_code) = pending_grant(&state, ConnectDeviceKind::Daemon, None).await;
+    let (status, body) = send(&state, approve(&desktop, grant_id, &user_code)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let daemon_id = body["device"]["id"].as_str().unwrap().to_owned();
+    let machine_id = body["device"]["machine_id"].as_str().unwrap().to_owned();
+    let app = listed_device(&state, &phone, &desktop.device.id.to_string()).await;
+    assert_eq!(app["host_machine_id"], machine_id, "{app}");
+    let daemon = listed_device(&state, &phone, &daemon_id).await;
+    assert!(daemon.get("host_machine_id").is_none(), "{daemon}");
+    let other = listed_device(&state, &phone, &phone.device.id.to_string()).await;
+    assert!(other.get("host_machine_id").is_none(), "{other}");
+
+    // Someone else's app can't touch this account's devices: the device is
+    // not theirs, so it does not exist for them.
+    let stranger = actor(&state, ConnectDeviceKind::Mobile, None).await;
+    for target in [&daemon_id, &desktop.device.id.to_string()] {
+        let path = format!("/v1/devices/{target}");
+        let (status, body) = send(
+            &state,
+            request(Method::DELETE, &path, Some(&stranger), None),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+        assert_eq!(body["code"], "device_not_found");
+        let (status, body) = send(
+            &state,
+            request(
+                Method::PATCH,
+                &path,
+                Some(&stranger),
+                Some(serde_json::json!({"name": "mine now"})),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    }
+
+    // The phone holds no `admin` anywhere (an unpaired phone, plus account
+    // links that never carry it), yet renaming and removing the account's
+    // devices are account actions it may take.
+    assert!(
+        !state
+            .store
+            .token_scopes(phone.device.id)
+            .await
+            .unwrap()
+            .contains(&"admin".to_string())
+    );
+    let path = format!("/v1/devices/{daemon_id}");
+    let (status, body) = send(
+        &state,
+        request(
+            Method::PATCH,
+            &path,
+            Some(&phone),
+            Some(serde_json::json!({"name": "Studio PC"})),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["name"], "Studio PC");
+
+    // Removing the computer removes the app that runs on it too: both of
+    // the computer's credentials, one request.
+    let (status, body) = send(&state, request(Method::DELETE, &path, Some(&phone), None)).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    let daemon = listed_device(&state, &phone, &daemon_id).await;
+    assert!(daemon["revoked_at"].is_string(), "{daemon}");
+    let app = listed_device(&state, &phone, &desktop.device.id.to_string()).await;
+    assert!(app["revoked_at"].is_string(), "{app}");
+    let (status, body) = send(&state, request(Method::GET, "/v1/me", Some(&desktop), None)).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+    assert_eq!(body["code"], "device_revoked");
+    // The phone itself is untouched.
+    let (status, _) = send(&state, request(Method::GET, "/v1/me", Some(&phone), None)).await;
+    assert_eq!(status, StatusCode::OK);
+    let audited: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM audit_log WHERE action = 'device.revoked' AND actor_device_id = $1",
+    )
+    .bind(phone.device.id)
+    .fetch_one(state.store.pool())
+    .await
+    .unwrap();
+    assert_eq!(audited, 2, "one row for each credential");
+}
+
+#[tokio::test]
+#[ignore = "requires REIN_TEST_DATABASE_URL (use ./scripts/test-connect.sh)"]
+async fn signing_the_desktop_app_out_leaves_its_computer_signed_in() {
+    let state = test_state().await;
+    let subject = Uuid::now_v7().to_string();
+    let desktop = actor_with_subject(&state, ConnectDeviceKind::Desktop, None, &subject).await;
+    let phone = actor_with_subject(&state, ConnectDeviceKind::Mobile, None, &subject).await;
+    let (grant_id, user_code) = pending_grant(&state, ConnectDeviceKind::Daemon, None).await;
+    let (status, body) = send(&state, approve(&desktop, grant_id, &user_code)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let daemon_id = body["device"]["id"].as_str().unwrap().to_owned();
+
+    // Removing only the app (its own row) leaves the computer (ADR-096).
+    let path = format!("/v1/devices/{}", desktop.device.id);
+    let (status, body) = send(&state, request(Method::DELETE, &path, Some(&desktop), None)).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    let daemon = listed_device(&state, &phone, &daemon_id).await;
+    assert!(daemon["revoked_at"].is_null(), "{daemon}");
+}
+
+#[tokio::test]
+#[ignore = "requires REIN_TEST_DATABASE_URL (use ./scripts/test-connect.sh)"]
+async fn a_refresh_names_the_device_until_a_person_renames_it() {
+    let state = test_state().await;
+    let subject = Uuid::now_v7().to_string();
+    let phone = actor_with_subject(&state, ConnectDeviceKind::Mobile, None, &subject).await;
+    let id = phone.device.id.to_string();
+    let refresh = |token: &str, name: Option<&str>, platform: Option<&str>| {
+        let mut body = serde_json::json!({"refresh_token": token});
+        if let Some(name) = name {
+            body["device_name"] = name.into();
+        }
+        if let Some(platform) = platform {
+            body["platform"] = platform.into();
+        }
+        request(Method::POST, "/v1/auth/refresh", None, Some(body))
+    };
+
+    // A device signed in under an older name ("rein · Chrome") takes the
+    // name its app reports now, with no new sign-in.
+    let (status, tokens) = send(
+        &state,
+        refresh(&phone.refresh, Some("  Pixel 9 "), Some("android")),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{tokens}");
+    let listed = listed_device(&state, &phone, &id).await;
+    assert_eq!(listed["name"], "Pixel 9", "{listed}");
+    assert_eq!(listed["platform"], "android", "{listed}");
+
+    // A refresh that reports nothing, or a blank or over-long name, changes
+    // nothing.
+    let token = tokens["refresh_token"].as_str().unwrap().to_owned();
+    let (status, tokens) = send(&state, refresh(&token, Some(" "), None)).await;
+    assert_eq!(status, StatusCode::OK, "{tokens}");
+    let token = tokens["refresh_token"].as_str().unwrap().to_owned();
+    let long = "x".repeat(121);
+    let (status, tokens) = send(&state, refresh(&token, Some(&long), None)).await;
+    assert_eq!(status, StatusCode::OK, "{tokens}");
+    assert_eq!(listed_device(&state, &phone, &id).await["name"], "Pixel 9");
+
+    // Once a person names it, that name stays, through refreshes and a new
+    // sign-in with the same key alike.
+    let path = format!("/v1/devices/{id}");
+    let (status, body) = send(
+        &state,
+        request(
+            Method::PATCH,
+            &path,
+            Some(&phone),
+            Some(serde_json::json!({"name": "Work phone"})),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let token = tokens["refresh_token"].as_str().unwrap().to_owned();
+    let (status, tokens) = send(&state, refresh(&token, Some("Pixel 10"), Some("android"))).await;
+    assert_eq!(status, StatusCode::OK, "{tokens}");
+    assert_eq!(
+        listed_device(&state, &phone, &id).await["name"],
+        "Work phone"
+    );
+    let proof = SigningKey::from_bytes(&phone.seed)
+        .verifying_key()
+        .as_bytes()
+        .to_vec();
+    let (_, again) = state
+        .store
+        .complete_login(
+            "test",
+            "https://idp.test",
+            &subject,
+            None,
+            true,
+            None,
+            None,
+            serde_json::json!({"sub": subject}),
+            rein_connect::store::NewDevice {
+                kind: ConnectDeviceKind::Mobile,
+                name: "Pixel 10".to_string(),
+                proof_public_key: proof,
+                noise_static_public_key: None,
+                platform: Some("android".to_string()),
+                machine_name: None,
+            },
+        )
+        .await
+        .unwrap_or_else(|error| panic!("sign in again: {error:?}"));
+    assert_eq!(again.name, "Work phone");
+
+    // A daemon's name is its machine's: a refresh never renames it.
+    let daemon = actor(&state, ConnectDeviceKind::Daemon, Some("atlas")).await;
+    let (status, _) = send(&state, refresh(&daemon.refresh, Some("phone"), None)).await;
+    assert_eq!(status, StatusCode::OK);
+    let listed = listed_device(&state, &daemon, &daemon.device.id.to_string()).await;
+    assert_eq!(listed["name"], "daemon device", "{listed}");
 }

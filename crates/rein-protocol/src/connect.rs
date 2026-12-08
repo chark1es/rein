@@ -503,6 +503,13 @@ pub struct ConnectDevice {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub link_expires_at: Option<DateTime<Utc>>,
+    /// The computer this client app runs on (ADR-100): set on a desktop app
+    /// that approved its own computer's sign-in (ADR-096), so device lists
+    /// show the app and that computer's daemon as one computer. It grants
+    /// nothing. Absent from older relays and on every other device.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub host_machine_id: Option<String>,
 }
 
 /// A user account.
@@ -1179,6 +1186,18 @@ pub struct DeviceGrantPollResponse {
 pub struct RefreshRequest {
     /// Current refresh token.
     pub refresh_token: String,
+    /// The name the app reports for this device now (ADR-100): the
+    /// computer's host name, the phone's model, or "Chrome on Windows".
+    /// rein-connect takes it unless a person renamed the device. Older
+    /// clients and daemons send none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub device_name: Option<String>,
+    /// The platform the app reports now (`windows`, `android`, ...), taken
+    /// with the name. Older clients and daemons send none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub platform: Option<String>,
 }
 
 /// Body of `POST /v1/auth/logout`.
@@ -1370,6 +1389,45 @@ mod tests {
         assert_eq!(json["link_expires_at"], "2027-01-06T00:00:00Z");
         let back: ConnectDevice = serde_json::from_value(json).unwrap();
         assert_eq!(back.link_expires_at, Some(expires));
+    }
+
+    #[test]
+    fn a_device_from_an_older_relay_has_no_host_and_a_refresh_names_nothing() {
+        let device: ConnectDevice = serde_json::from_value(serde_json::json!({
+            "id": "d1",
+            "kind": "desktop",
+            "name": "DAPHOKINGPC",
+            "machine_id": null,
+            "proof_public_key": "p",
+            "noise_static_public_key": "n",
+            "platform": "windows",
+            "created_at": "2026-12-07T00:00:00Z",
+            "last_seen": null,
+            "revoked_at": null,
+        }))
+        .expect("an older device record still parses");
+        assert_eq!(device.host_machine_id, None);
+        let json = serde_json::to_value(&device).unwrap();
+        assert!(json.get("host_machine_id").is_none(), "{json}");
+        let hosted = ConnectDevice {
+            host_machine_id: Some("m1".to_string()),
+            ..device
+        };
+        assert_eq!(
+            serde_json::to_value(&hosted).unwrap()["host_machine_id"],
+            "m1"
+        );
+
+        // An older client or daemon sends only the token, and nothing else
+        // goes out when there is no name to report.
+        let older: RefreshRequest =
+            serde_json::from_value(serde_json::json!({"refresh_token": "r"})).unwrap();
+        assert_eq!(older.device_name, None);
+        assert_eq!(older.platform, None);
+        assert_eq!(
+            serde_json::to_value(&older).unwrap(),
+            serde_json::json!({"refresh_token": "r"})
+        );
     }
 
     #[test]

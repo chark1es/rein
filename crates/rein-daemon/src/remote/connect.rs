@@ -995,6 +995,9 @@ impl ConnectClient {
             .post(format!("{base}/v1/auth/refresh"))
             .json(&rein_protocol::RefreshRequest {
                 refresh_token: credentials.refresh_token.clone(),
+                // A daemon's name is its machine's, set when it signs in.
+                device_name: None,
+                platform: None,
             })
             .send()
             .await

@@ -7,4 +7,16 @@ export type RefreshRequest = {
 /**
  * Current refresh token.
  */
-refresh_token: string, };
+refresh_token: string, 
+/**
+ * The name the app reports for this device now (ADR-100): the
+ * computer's host name, the phone's model, or "Chrome on Windows".
+ * rein-connect takes it unless a person renamed the device. Older
+ * clients and daemons send none.
+ */
+device_name?: string, 
+/**
+ * The platform the app reports now (`windows`, `android`, ...), taken
+ * with the name. Older clients and daemons send none.
+ */
+platform?: string, };
