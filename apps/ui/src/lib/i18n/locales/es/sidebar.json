@@ -66,7 +66,8 @@
     "dot": {
       "online": "en línea",
       "unreachable": "inaccesible",
-      "offline": "sin conexión"
+      "offline": "sin conexión",
+      "asleep": "en reposo"
     },
     "path": {
       "tailscale": "Tailscale",
@@ -101,7 +102,8 @@
     },
     "errors": {
       "noNoiseKey": "{{name}} aún no ha publicado su clave de conexión. Vuelve a ejecutar {{command}} en esa máquina."
-    }
+    },
+    "removeHere": "Quitar {{name}} de este dispositivo"
   },
   "snoozed": {
     "wakesIn": "vuelve en {{age}}",
@@ -179,7 +181,8 @@
     "pinned": "Fijado",
     "settleTitle": "Resolver {{title}}",
     "unsettleTitle": "Reabrir {{title}}",
-    "wakeTitle": "Reactivar {{title}}"
+    "wakeTitle": "Reactivar {{title}}",
+    "onMachine": "En {{name}}"
   },
   "phoneNav": {
     "label": "Principal",
@@ -296,5 +299,8 @@
     "reconnectingUnnamed": "Reconectando con tu ordenador",
     "unreachable": "No se puede acceder a {{name}}",
     "unreachableUnnamed": "No se puede acceder a tu ordenador"
+  },
+  "machines": {
+    "thisComputer": "Este equipo"
   }
 }

@@ -56,7 +56,8 @@
     "dot": {
       "online": "オンライン",
       "unreachable": "到達不能",
-      "offline": "オフライン"
+      "offline": "オフライン",
+      "asleep": "スリープ中"
     },
     "path": {
       "tailscale": "Tailscale",
@@ -91,7 +92,8 @@
     },
     "errors": {
       "noNoiseKey": "{{name}} はまだ接続用の鍵を公開していません。そのマシンで {{command}} をもう一度実行してください。"
-    }
+    },
+    "removeHere": "このデバイスから {{name}} を削除"
   },
   "snoozed": {
     "wakesIn": "{{age}}後に再表示",
@@ -169,7 +171,8 @@
     "pinned": "ピン留め",
     "settleTitle": "{{title}} を整理",
     "unsettleTitle": "{{title}} の整理を解除",
-    "wakeTitle": "{{title}} のスヌーズを解除"
+    "wakeTitle": "{{title}} のスヌーズを解除",
+    "onMachine": "{{name}} 上"
   },
   "phoneNav": {
     "label": "メイン",
@@ -278,5 +281,8 @@
     "reconnectingUnnamed": "コンピューターに再接続中",
     "unreachable": "{{name}} に接続できません",
     "unreachableUnnamed": "コンピューターに接続できません"
+  },
+  "machines": {
+    "thisComputer": "このコンピューター"
   }
 }

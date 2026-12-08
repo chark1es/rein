@@ -125,7 +125,8 @@
       "addProjectHint": "フォルダーを開くか、リポジトリをクローン",
       "current": "現在",
       "onHost": "{{host}} の {{path}}",
-      "choose": "選択"
+      "choose": "選択",
+      "computer": "コンピューター"
     },
     "hero": {
       "chat": "何に取り組みましょうか？",

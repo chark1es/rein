@@ -593,7 +593,12 @@
         "timeout": "このコンピューターのサインインが完了しませんでした。",
         "noProvider": "この rein-connect には、コンピューターが使えるサインイン方法がありません。"
       }
-    }
+    },
+    "removedHere": "このデバイスで削除済み",
+    "addBack": "元に戻す",
+    "removeHere": "このデバイスから削除",
+    "thisComputer": "このコンピューター",
+    "asleep": "スリープ中"
   },
   "network": {
     "title": "このコンピューター",

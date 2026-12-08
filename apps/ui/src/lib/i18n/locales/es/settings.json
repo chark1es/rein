@@ -611,7 +611,12 @@
         "timeout": "Este equipo no terminó de iniciar sesión.",
         "noProvider": "Este rein-connect no tiene un inicio de sesión que pueda usar un equipo."
       }
-    }
+    },
+    "removedHere": "Quitado en este dispositivo",
+    "addBack": "Volver a añadir",
+    "removeHere": "Quitar de este dispositivo",
+    "thisComputer": "Este equipo",
+    "asleep": "En reposo"
   },
   "network": {
     "title": "Este equipo",

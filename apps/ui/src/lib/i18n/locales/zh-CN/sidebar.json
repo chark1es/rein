@@ -56,7 +56,8 @@
     "dot": {
       "online": "在线",
       "unreachable": "无法连接",
-      "offline": "离线"
+      "offline": "离线",
+      "asleep": "休眠中"
     },
     "path": {
       "tailscale": "Tailscale",
@@ -91,7 +92,8 @@
     },
     "errors": {
       "noNoiseKey": "{{name}} 尚未发布其连接密钥。请在该机器上重新运行 {{command}}。"
-    }
+    },
+    "removeHere": "从此设备移除 {{name}}"
   },
   "snoozed": {
     "wakesIn": "{{age}}后提醒",
@@ -169,7 +171,8 @@
     "pinned": "已置顶",
     "settleTitle": "了结 {{title}}",
     "unsettleTitle": "取消了结 {{title}}",
-    "wakeTitle": "取消 {{title}} 的稍后提醒"
+    "wakeTitle": "取消 {{title}} 的稍后提醒",
+    "onMachine": "在 {{name}} 上"
   },
   "phoneNav": {
     "label": "主导航",
@@ -278,5 +281,8 @@
     "reconnectingUnnamed": "正在重新连接你的电脑",
     "unreachable": "无法访问 {{name}}",
     "unreachableUnnamed": "无法访问你的电脑"
+  },
+  "machines": {
+    "thisComputer": "这台电脑"
   }
 }
