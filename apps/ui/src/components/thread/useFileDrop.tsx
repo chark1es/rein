@@ -5,16 +5,23 @@
  */
 import { type DragEvent, useState } from "react";
 
+/** Whether a drag carries files; text, links and app drags are left to the browser. */
+function carriesFiles(event: DragEvent<HTMLElement>): boolean {
+  return Array.from(event.dataTransfer?.types ?? []).includes("Files");
+}
+
 export function useFileDrop(enabled: boolean, addFiles: (files: File[]) => void) {
   const [dragging, setDragging] = useState(false);
   const handlers = {
     onDragEnter: (event: DragEvent<HTMLElement>) => {
-      if (!enabled || !event.dataTransfer.types.includes("Files")) return;
+      if (!enabled || !carriesFiles(event)) return;
       event.preventDefault();
       setDragging(true);
     },
     onDragOver: (event: DragEvent<HTMLElement>) => {
-      if (!enabled) return;
+      // Only a file drag is taken here: claiming text would stop the textarea
+      // from receiving dragged text and swallow it on drop.
+      if (!enabled || !carriesFiles(event)) return;
       event.preventDefault();
       event.dataTransfer.dropEffect = "copy";
     },
@@ -23,8 +30,10 @@ export function useFileDrop(enabled: boolean, addFiles: (files: File[]) => void)
       setDragging(false);
     },
     onDrop: (event: DragEvent<HTMLElement>) => {
-      event.preventDefault();
       setDragging(false);
+      if (!carriesFiles(event)) return;
+      // A file dropped here never opens in the window, even while attaching is off.
+      event.preventDefault();
       if (!enabled) return;
       const files = Array.from(event.dataTransfer.files);
       if (files.length > 0) addFiles(files);
