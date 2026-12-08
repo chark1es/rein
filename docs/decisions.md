@@ -7408,3 +7408,82 @@ Rejected: interrupting each harness over its protocol before stopping it (the pu
 the turn and promote the queue while the daemon shuts down; SIGTERM already lets each CLI save its
 conversation); sending the original prompt again (it repeats work the turn already did); a lifecycle
 event for the opt-out (an older daemon could not read the log back).
+
+## ADR-120: The phone updates its interface over the air from signed bundles
+
+**Status:** Accepted (2026-12-08). Details and the runbook: [`docs/mobile-ota.md`](mobile-ota.md).
+
+**Problem.** An interface fix for the phone waited for App Store and Play review, even though the
+interface is the same web bundle the desktop and hosted web app run. The phone app is Tauri v2,
+so expo-updates and EAS Update do not apply, and Tauri's updater plugin is desktop only.
+
+**Decision.**
+
+- **Only the web interface updates over the air.** Native code, Rust, plugins, capabilities and
+  permissions ship through the stores. The desktop keeps its own updater (ADR-095).
+- **Served by the app's own asset provider.** `apps/mobile/src-tauri/src/ota/assets.rs` replaces
+  the context's embedded assets through `Context::set_assets` and keeps them as the fallback. It
+  serves the active downloaded bundle from app data, so the origin, IPC, capabilities and CSP are
+  unchanged. The choice is per bundle, never per file. `Assets::setup` picks the bundle; Tauri runs
+  it after the config's windows exist, so the main window is now created in the setup hook
+  (`"create": false`) and the first page is never served before the choice.
+- **CSP hashes.** The built-in bundle's hashes are computed at compile time from its own HTML, so
+  the provider returns none for a downloaded bundle, and staging refuses HTML with an inline
+  `<script>`, which would need one. Inline styles stay allowed: the phone's policy has `style-src
+  'unsafe-inline'`, and no nonce is added for a downloaded bundle to switch it off. Vite writes no
+  inline script (a test reads `apps/ui/index.html`), and the per-file `.js` hashes Tauri adds are
+  covered by `script-src 'self'` anyway. The publish script runs the same rule in JavaScript
+  (`packaging/scripts/ota-html-check.mjs`); both are tested against one case file.
+- **A runtime fingerprint, like Expo's runtimeVersion.** `scripts/ota-fingerprint.mjs` hashes the
+  tracked native surface (the shell crate without icons, `apps/mobile/native`, the mobile
+  `package.json` and the two scripts that shape the native projects), ignoring the app version so
+  a release bump alone does not cut older store builds off. Release builds compile it in with the
+  updater key and the built-in bundle's id; without all three a build never checks. A phone takes
+  only a bundle for its own fingerprint.
+- **Hosting.** One rolling GitHub pre-release per fingerprint, `ota-<first 16 hex>`, holding
+  `bundle.tar.gz`, `manifest.json` and `manifest.json.sig`, replaced on each publish, never a draft
+  and never `latest` (checked after upload). The desktop updater, `reind update` and the site
+  follow `releases/latest` or a `v` tag, which never resolve to a pre-release.
+- **Signing.** The existing minisign updater key signs the exact manifest bytes. The phone checks
+  the signature before reading any field, then the fingerprint, then that the id
+  (`<commit time>-<commit>`) is newer than the built-in, active and staged bundles and not blocked,
+  which stops rollback to an older signed bundle. The archive is capped at 50 MB and checked for
+  size and SHA-256 while it streams. Unpacking refuses absolute paths, `..`, links and devices,
+  works in a scratch folder, requires `index.html`, and renames into `bundles/<id>`. The key and
+  signature parsers are copied from `rein-daemon`'s `update.rs`: the phone crate is its own
+  workspace and must not depend on the daemon.
+- **Apply and roll back like expo-updates.** A download is staged as `pending` and promoted on the
+  next cold start. A promoted bundle is confirmed once the app shell renders (`ota_mark_healthy`
+  from `App`'s first effect). A start that finds it unconfirmed blocks it for good and goes back to
+  the previous confirmed bundle or the built-in one; a bundle whose folder is gone is only rolled
+  back, never blocked. A new fingerprint drops everything; a
+  built-in bundle at least as new wins; only active, previous and pending stay on disk. State is
+  one JSON file replaced atomically.
+- **Restart to update reloads the page.** `ota_apply_now` promotes the staged bundle, switches the
+  provider's folder and reloads the WebView. A reload is safe because the provider swaps its
+  folder under a lock and the old page is gone a moment later; the only exposure is a lazy chunk
+  the old page asks for in between, which the reload replaces. The process is not restarted:
+  iOS does not allow an app to quit itself.
+- **HTTP client: `ureq` 3 with rustls on `ring` and `webpki-roots`.** Blocking, so it runs on a
+  plain thread with no async runtime; no OpenSSL; no platform verifier, which on Android needs
+  JNI set-up. `ring` already builds in the Android and iOS jobs. The daemon's `reqwest` with
+  aws-lc-rs (the process-wide provider rein-daemon's `tls` module installs, #159) would add `aws-lc-sys`'s CMake/NDK build to the
+  phone for no gain; Tauri's own `reqwest` has no TLS feature enabled. `ureq` 3.6 pulls aws-lc-rs,
+  so the lock file stays on 3.5.2.
+- **Commands are not capability-gated.** `ota_status`, `ota_check`, `ota_apply_now` and
+  `ota_mark_healthy` are app commands like `secret_*` and `push_*`. Neither shell declares an app
+  manifest, so app commands are allowed to the app's own window; listing four of them in
+  capabilities would mean moving all of the shell's commands to an app manifest at once, which is
+  out of scope here.
+- **Publishing.** `packaging/scripts/ota-publish.sh` builds, signs, verifies the signature against
+  `REIN_UPDATER_PUBKEY` when set (a node minisign verifier, so the runner needs no Rust), and
+  uploads. A stable `v*` tag
+  publishes after the release is published; an rc tag never does. `ota.yml` publishes main on
+  demand and needs the `release` environment to allow `main` (one owner setting, documented).
+
+**Rejected.** expo-updates or CodePush: not available to a Tauri app. Swapping the WebView's URL
+to a `file://` or custom-scheme copy: it would change the origin, so storage, IPC scope and CSP
+would all differ from the built-in interface. Per-file fallback to embedded assets: it mixes
+hashed chunks from two builds. A channel per release or staged rollouts: one stable rolling tag
+per fingerprint is enough for now. Updating the desktop or hosted web app this way: both already
+update themselves.

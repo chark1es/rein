@@ -67,6 +67,7 @@
     "daemonVersion": "守护进程版本",
     "updates": "更新",
     "mobileUpdates": "移动端通过 App Store 和 Google Play 更新。",
+    "mobileUpdatesOta": "应用通过 App Store 和 Google Play 更新，界面也会自行更新。",
     "webUpdates": "网页版会在其主机提供新版本时更新。",
     "available": "rein {{version}} 已可用",
     "upToDate": "已是最新版本",
@@ -81,7 +82,20 @@
     "checkAutomaticallyLabel": "自动检查更新",
     "ready": "rein {{version}} 已下载，可以安装",
     "disabled": "此版本无法自行更新。",
-    "retryDownload": "重新下载"
+    "retryDownload": "重新下载",
+    "ota": {
+      "interface": "界面",
+      "builtIn": "内置",
+      "update": "更新 {{id}}（{{date}}）",
+      "updateNoDate": "更新 {{id}}",
+      "ready": "更新已下载。重启后即可使用。",
+      "restart": "重启",
+      "restarting": "正在重启…",
+      "rolledBack": "有一个更新未能启动，已恢复为之前的界面。",
+      "failed": "无法检查更新。",
+      "checked": "{{when}}检查过",
+      "checkedJustNow": "刚刚检查过"
+    }
   },
   "appearance": {
     "title": "外观",

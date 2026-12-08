@@ -1,0 +1,24 @@
+{
+  "about": "Shared cases for the inline-script rule (ADR-120). The phone (apps/mobile/src-tauri/src/ota/archive.rs `inline_script`) and the publish check (packaging/scripts/ota-html-check.mjs) must give the same answer for every case; both test suites read this file.",
+  "cases": [
+    { "html": "<!doctype html><html><head><script type=\"module\" crossorigin src=\"/assets/index.js\"></script></head></html>", "refused": null },
+    { "html": "<script src=\"%BASE_URL%theme-boot.js\"></script>", "refused": null },
+    { "html": "<script>alert(1)</script>", "refused": "has an inline <script>" },
+    { "html": "<SCRIPT type=module>x</SCRIPT>", "refused": "has an inline <script>" },
+    { "html": "<script src=a.js>x</script>", "refused": "has an inline <script>" },
+    { "html": "<script src=a.js>\n\t </script>", "refused": null },
+    { "html": "<script\nsrc=a.js></script>", "refused": null },
+    { "html": "<script/src=a.js></script>", "refused": null },
+    { "html": "<script src=a.js></script><script>1</script>", "refused": "has an inline <script>" },
+    { "html": "<script src=a.js", "refused": "has an unterminated <script> tag" },
+    { "html": "<script src=a.js>", "refused": null },
+    { "html": "<script src=a.js>body without a close", "refused": "has an inline <script>" },
+    { "html": "<!-- <script>commented</script> -->", "refused": "has an inline <script>" },
+    { "html": "<scripts></scripts><script-x>1</script-x>", "refused": null },
+    { "html": "<style>p{color:red}</style><div style=\"x\"></div>", "refused": null },
+    { "html": "<link rel=stylesheet href=a.css>", "refused": null },
+    { "html": "<script data-src=x>1</script>", "refused": "has an inline <script>" },
+    { "html": "<script data-src=x></script>", "refused": null },
+    { "html": "<p>éé <script>1</script></p>", "refused": "has an inline <script>" }
+  ]
+}

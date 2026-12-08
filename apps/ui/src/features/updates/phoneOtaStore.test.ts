@@ -1,0 +1,182 @@
+// @vitest-environment jsdom
+
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+
+import { setLocalePreference } from "@/lib/i18n";
+import {
+  OTA_STAGED_EVENT,
+  type OtaBridge,
+  type OtaStatus,
+  phoneOtaBridge,
+  shortBundleId,
+} from "@/lib/platform/phoneOta";
+import { pushToast } from "@/lib/toast";
+
+vi.mock("@/lib/toast", () => ({ pushToast: vi.fn() }));
+
+import {
+  applyPhoneOta,
+  checkPhoneOta,
+  resetPhoneOtaForTests,
+  startPhoneOta,
+  usePhoneOta,
+} from "./phoneOtaStore";
+
+function otaStatus(overrides: Partial<OtaStatus> = {}): OtaStatus {
+  return {
+    enabled: true,
+    appVersion: "2.3.0",
+    fingerprint: "f".repeat(64),
+    source: "embedded",
+    activeId: null,
+    activeCreatedAt: null,
+    pending: null,
+    lastCheckAt: null,
+    lastError: null,
+    checking: false,
+    rolledBack: null,
+    ...overrides,
+  };
+}
+
+const staged = (id: string) => ({ id, createdAt: 1_800_000_000, uiVersion: "2.3.0" });
+
+function fakeBridge(status: () => OtaStatus): OtaBridge & {
+  markHealthy: ReturnType<typeof vi.fn>;
+  applyNow: ReturnType<typeof vi.fn>;
+} {
+  return {
+    status: vi.fn(async () => status()),
+    check: vi.fn(async () => ({ outcome: "staged" as const, status: status() })),
+    applyNow: vi.fn(async () => undefined),
+    markHealthy: vi.fn(async () => undefined),
+  };
+}
+
+const flush = () => new Promise((resolve) => setTimeout(resolve, 0));
+
+beforeEach(async () => {
+  resetPhoneOtaForTests();
+  window.localStorage.clear();
+  vi.mocked(pushToast).mockClear();
+  await setLocalePreference("en");
+});
+
+afterEach(() => {
+  resetPhoneOtaForTests();
+});
+
+describe("phone interface updates", () => {
+  it("confirms the running interface as soon as the app has rendered", async () => {
+    const bridge = fakeBridge(() => otaStatus());
+    await startPhoneOta(bridge);
+    expect(bridge.markHealthy).toHaveBeenCalledTimes(1);
+    // Starting again (a re-render, StrictMode) does not repeat it.
+    await startPhoneOta(bridge);
+    expect(bridge.markHealthy).toHaveBeenCalledTimes(1);
+  });
+
+  it("announces each staged update once, also across reloads", async () => {
+    let current = otaStatus({ pending: staged("1800000000-abcdef123456") });
+    const bridge = fakeBridge(() => current);
+    await startPhoneOta(bridge);
+    expect(pushToast).toHaveBeenCalledTimes(1);
+    expect(vi.mocked(pushToast).mock.calls[0]?.[0]).toMatchObject({
+      title: "An update is ready",
+      action: { label: "Restart" },
+    });
+
+    // The shell announces the same staging again: no second toast.
+    window.dispatchEvent(new CustomEvent(OTA_STAGED_EVENT, { detail: current.pending?.id }));
+    await flush();
+    expect(pushToast).toHaveBeenCalledTimes(1);
+
+    // A reload of the page: the stored id keeps it quiet.
+    resetPhoneOtaForTests();
+    await startPhoneOta(fakeBridge(() => current));
+    expect(pushToast).toHaveBeenCalledTimes(1);
+
+    // A newer staged update is news.
+    current = otaStatus({ pending: staged("1900000000-123456abcdef") });
+    window.dispatchEvent(new CustomEvent(OTA_STAGED_EVENT, { detail: current.pending?.id }));
+    await flush();
+    expect(pushToast).toHaveBeenCalledTimes(2);
+  });
+
+  it("announces an update staged before the page listened, from its first read", async () => {
+    // The shell staged it and raised its event while the page was still
+    // booting: nobody heard the event.
+    window.dispatchEvent(new CustomEvent(OTA_STAGED_EVENT, { detail: "1800000000-abcdef123456" }));
+    const bridge = fakeBridge(() => otaStatus({ pending: staged("1800000000-abcdef123456") }));
+    await startPhoneOta(bridge);
+    expect(pushToast).toHaveBeenCalledTimes(1);
+  });
+
+  it("announces an update staged between listening and the first read once", async () => {
+    let current = otaStatus();
+    const bridge = fakeBridge(() => current);
+    // Staging completes while the app confirms its interface: after the
+    // listener is in place, before the status is read.
+    bridge.markHealthy.mockImplementationOnce(async () => {
+      current = otaStatus({ pending: staged("1800000000-abcdef123456") });
+      window.dispatchEvent(new CustomEvent(OTA_STAGED_EVENT, { detail: current.pending?.id }));
+    });
+    await startPhoneOta(bridge);
+    await flush();
+    expect(pushToast).toHaveBeenCalledTimes(1);
+  });
+
+  it("announces once even when storage is unavailable", async () => {
+    const getItem = vi.spyOn(Storage.prototype, "getItem").mockImplementation(() => {
+      throw new Error("blocked");
+    });
+    const setItem = vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => {
+      throw new Error("blocked");
+    });
+    try {
+      const current = otaStatus({ pending: staged("1800000000-abcdef123456") });
+      await startPhoneOta(fakeBridge(() => current));
+      window.dispatchEvent(new CustomEvent(OTA_STAGED_EVENT, { detail: current.pending?.id }));
+      await flush();
+      expect(pushToast).toHaveBeenCalledTimes(1);
+    } finally {
+      getItem.mockRestore();
+      setItem.mockRestore();
+    }
+  });
+
+  it("does not toast an update found by a check the person started in About", async () => {
+    let current = otaStatus();
+    const bridge = fakeBridge(() => current);
+    await startPhoneOta(bridge);
+    current = otaStatus({ pending: staged("1800000000-abcdef123456") });
+    await checkPhoneOta();
+    expect(pushToast).not.toHaveBeenCalled();
+  });
+
+  it("restarts into the staged update, and says so when it cannot", async () => {
+    const bridge = fakeBridge(() => otaStatus({ pending: staged("1800000000-abcdef123456") }));
+    window.localStorage.setItem("rein.ota.announced", "1800000000-abcdef123456");
+    await startPhoneOta(bridge);
+    await applyPhoneOta();
+    expect(bridge.applyNow).toHaveBeenCalledTimes(1);
+
+    bridge.applyNow.mockRejectedValueOnce(new Error("no interface update is ready"));
+    resetPhoneOtaForTests();
+    await startPhoneOta(bridge);
+    await applyPhoneOta();
+    expect(pushToast).toHaveBeenCalledWith(
+      expect.objectContaining({ variant: "error", title: "Couldn't restart into the update." }),
+    );
+  });
+
+  it("has no bridge off the phone", () => {
+    expect(phoneOtaBridge()).toBeNull();
+    expect(typeof usePhoneOta).toBe("function");
+  });
+
+  it("shortens a bundle id to its commit", () => {
+    expect(shortBundleId("1800000000-abcdef123456")).toBe("abcdef1");
+    expect(shortBundleId("odd")).toBe("odd");
+  });
+});

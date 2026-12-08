@@ -223,8 +223,10 @@ running, and one at another version is noted in the app's log.
   point at
   `https://github.com/chark1es/rein/releases/latest/download/latest.json`, which
   `tauri-action` uploads when `includeUpdaterJson` is on.
-- **Web and mobile** show no notice. Mobile updates come from the App Store and
-  Google Play.
+- **Web and mobile** show no notice. Mobile app updates come from the App Store
+  and Google Play; the phone's interface also updates over the air from signed
+  bundles that a stable tag publishes after the release (the `ota` job), see
+  [mobile-ota.md](mobile-ota.md).
 
 ### Daemon self-update
 
