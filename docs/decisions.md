@@ -7090,3 +7090,50 @@ Rejected: closing the old socket at 150 ms and re-dialing it (a slow but live so
 thrown away); a second `SecureTransport` beside the first (two sessions for one device, and
 `ReinClient` would have to choose); arming the race on every focus event (a window switch on a
 desktop is not a resume, and costs a socket each time).
+
+## ADR-114 (continued): Follow only the threads on a device; keep the list on a warm resume
+
+**Status:** Accepted
+
+**Context.** The rendering half of ADR-114 stops the screen from redrawing for other threads'
+tokens, but they still crossed the wire: the UI subscribed with `topics: ["all"]` and `Topic` has
+no per-thread scope, so a phone on the relay received and decoded every token of every thread.
+T3 splits a summaries-only "shell" stream from per-thread streams held while a view is mounted.
+Separately, every connect read the whole `ListThreads` again (up to 1,000 summaries), even when
+the subscribe had just replayed every change since the list was read (ADR-094).
+
+**Decision.**
+
+- `WatchThreads { thread_ids }` (scope `view`, answered with `Ack`) replaces a connection's
+  followed set; `hello.thread_watch` advertises it. With a set, the journal forwarder leaves out
+  `message_delta`, `tool_call`, `item_completed` and `plan` of other threads. These are the bulk of
+  a live turn and are read only by an open thread's log. Every other event still goes to every
+  connection.
+- In place of a left-out event the forwarder sends `ServerFrame::Watermark { seq }`, at most once
+  per 250 ms per connection. The client moves its resume cursor to it, or holds it while a
+  subscribe replay is buffered so the replayed frames below it are not dropped. Without it a
+  phone looking at an idle thread would keep its cursor far behind and turn every resume into a
+  long replay or a `snapshot_required` reload.
+- The client's set is the keys of `state.logs`: the open thread, recently opened ones and
+  read-ahead ones. It is synced on every store change, so `loadThread` (which adds the log before
+  its first `get_thread`) names the thread first, and the daemon handles a connection's requests
+  in order. A thread this device starts is shown from an optimistic log that moves to the real id
+  with the first summary; with filtering on, it is read once more from 0 (`loadThread` fresh),
+  since tokens written before the set named it may have been left out.
+- The subscribe replay is not filtered: a resume replays at most the trailing fraction of a second
+  of detail, and a new connection follows every thread until it names its set.
+- A warm resume (`resumedFrom` set, no `snapshot_required`, the list on screen is this daemon's own
+  from this connection's predecessor) keeps the list and only re-reads queue rows. No request
+  deletes a thread, and every summary change is journaled (including the ticker's), so the replay
+  carried all of them.
+- Budgets: a daemon test that a connection following no thread receives none of another thread's
+  transcript detail, gets a watermark, and ends with its cursor past the detail; and one that an
+  idle resume at the head costs one answer under 200 bytes (T3's budget).
+
+Rejected: per-thread `Topic` values (topics are a closed enum checked per forwarder, and the set
+changes with navigation); filtering the subscribe replay too (the cursor already passes skipped
+detail, so the gain is small and the replay path is the riskiest to change); compressing frames
+(ADR-101: the transport is end-to-end encrypted with a fixed frame budget, compression before
+encryption leaks lengths, and leaving bytes out wins more); capping tool input on the wire (the
+expanded tool card shows it, so that needs a fetch-on-expand path first).
+

@@ -404,6 +404,28 @@ client decides when a path is dead). A health probe is an authenticated control
 record, so it counts: a session with no application traffic keeps its path open
 for as long as the client keeps probing every 250 ms.
 
+### Following only the threads on a device (ADR-114)
+
+Every connection used to receive every thread's events, so a phone showing one thread decoded
+every token of every other thread through the relay. A daemon whose `hello` reports
+`thread_watch` accepts `watch_threads { thread_ids }`: from then on, that connection gets
+`message_delta`, `tool_call`, `item_completed` and `plan` only for the named threads. Everything
+else still reaches it for every thread: summaries, turn starts and ends, approvals, limits, errors,
+guest requests and subagents, which the list, alerts and panels read.
+
+The client names exactly the threads whose logs it holds in memory, and the set is sent before
+the `get_thread` that loads a new one; the daemon applies a connection's requests in order, so
+nothing written after the read is missed. A left-out event still moves the connection's cursor:
+the daemon sends a `watermark { seq }` frame in its place, at most once every 250 ms, and the
+client resumes from the highest sequence an event or a watermark carried. Only the last fraction
+of a second can trail, and a resume replays that. A new connection follows every thread until the
+client names its set, and a thread this device just started is read once more after it is named,
+because its first tokens may have been left out. An older daemon is never asked.
+
+On a warm resume (the subscribe replayed the gap onto the daemon's own list already on screen),
+the client keeps its thread list instead of reading every summary again; the replay carried every
+change. A cold start, a skipped gap (`snapshot_required`) or another computer still reads it.
+
 ## Remote access glue
 
 `reind` owns the host side of remote access. Connect supplies identity,

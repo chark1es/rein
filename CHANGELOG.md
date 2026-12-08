@@ -23,6 +23,12 @@ All notable changes to rein are recorded here. The format follows
 
 ### Changed
 
+- **Your phone stops downloading threads you are not looking at.** With a daemon from this release,
+  the phone, the web app and the desktop receive the live text and tool calls only of the threads
+  they hold open (the one on screen, recent ones and ones read ahead). Every other thread still
+  updates its row, alerts and approvals, but its tokens stay on the computer. Reconnecting after
+  a short drop keeps the thread list instead of downloading it again. An older daemon keeps
+  sending everything, as before ([docs/transport.md](docs/transport.md), ADR-114).
 - **The docs are current and have an index.** [docs/README.md](docs/README.md) lists every guide by
   what it is for. Point-in-time material whose work has shipped is gone: the UI review rounds, the
   UI audit and its screenshots (about 29 MB), the rejected editorial prototype, and the 2026-11-12
