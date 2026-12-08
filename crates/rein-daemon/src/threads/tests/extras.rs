@@ -211,12 +211,35 @@ async fn a_move_runs_the_next_turn_in_the_project_with_a_handoff() {
     let manager = open_test_manager(FakeHarness::new(), host.clone()).await;
     let created = finished_thread(&manager, &host, workspace.path(), "first").await;
     let target_path = target.path().display().to_string();
+    // A fork of a worktree thread is grouped under the checkout it came from.
+    let old_project = "/code/old-project".to_owned();
+    mark_grouped_under(&manager, &created.thread_id, &old_project).await;
+    let before = manager
+        .thread_summary(&created.thread_id)
+        .await
+        .expect("summary");
+    assert_eq!(before.project_path.as_deref(), Some(old_project.as_str()));
 
     let summary = manager
         .move_thread_to_project(&created.thread_id, &target_path)
         .await
         .expect("move");
     assert_eq!(summary.workspace_path, target_path);
+    assert_eq!(
+        summary.project_path, None,
+        "the moved thread belongs to its new project, not the one it came from"
+    );
+    let meta = manager.thread_meta(&created.thread_id).await.expect("meta");
+    assert!(
+        meta.imported
+            .as_ref()
+            .is_some_and(|imported| imported.project_path.is_none())
+    );
+    assert!(
+        meta.forked_from
+            .as_ref()
+            .is_some_and(|forked| forked.project_path.is_none())
+    );
     let meta = manager.thread_meta(&created.thread_id).await.expect("meta");
     assert_eq!(meta.workspace_path, target_path);
     assert!(
@@ -252,6 +275,27 @@ async fn a_move_runs_the_next_turn_in_the_project_with_a_handoff() {
         "{again:?}"
     );
     manager.shutdown().await;
+}
+
+/// Gives a thread the saved grouping an import and a fork carry, naming
+/// `project` as the checkout it belongs to.
+async fn mark_grouped_under(manager: &ThreadManager, thread_id: &ThreadId, project: &str) {
+    let handle = manager.inner.handle(thread_id).await.expect("handle");
+    let mut record = handle.lock().await;
+    record.meta.imported = Some(crate::journal::ImportedOrigin {
+        source: rein_protocol::ImportSource::ClaudeCode,
+        source_path: "/saved/session.jsonl".into(),
+        session_id: None,
+        project_path: Some(project.to_owned()),
+        native_resume: false,
+    });
+    record.meta.forked_from = Some(crate::journal::ForkOrigin {
+        thread_id: ThreadId::new("thr_source"),
+        turn_id: TurnId::new("turn_source"),
+        project_path: Some(project.to_owned()),
+        native_fork: false,
+        provider_turn_id: None,
+    });
 }
 
 /// Waits for the side chat's own turn (not a copied one) to settle.
@@ -346,6 +390,30 @@ async fn only_a_chat_becomes_a_project() {
     assert!(
         matches!(refusal, ManagerError::InvalidRequest(_)),
         "{refusal:?}"
+    );
+    manager.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_chat_turned_into_a_project_is_grouped_under_its_own_folder() {
+    let folder = tempfile::tempdir().expect("chat folder");
+    let host = HostId::new("host_extras");
+    let manager = open_test_manager(FakeHarness::new(), host.clone()).await;
+    let mut events = manager.subscribe();
+    let mut request = new_thread(host.clone(), folder.path(), "first");
+    request.chat = true;
+    let created = manager.create_thread(request).await.expect("create");
+    assert_eq!(next_turn_status(&mut events).await, TurnStatus::Completed);
+    mark_grouped_under(&manager, &created.thread_id, "/code/old-project").await;
+
+    let summary = manager
+        .turn_chat_into_project(&created.thread_id)
+        .await
+        .expect("turn into a project");
+    assert!(!summary.chat);
+    assert_eq!(
+        summary.project_path, None,
+        "the chat's folder is the project now"
     );
     manager.shutdown().await;
 }

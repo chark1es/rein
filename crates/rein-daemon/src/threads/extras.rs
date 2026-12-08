@@ -289,11 +289,18 @@ impl ThreadManager {
                 "only a chat can become a project".into(),
             ));
         }
+        let previous_imported = record.meta.imported.clone();
+        let previous_forked = record.meta.forked_from.clone();
         record.meta.chat = false;
+        // The chat's folder is the project now, whatever an import or a fork
+        // once grouped it under.
+        clear_saved_project(&mut record.meta);
         match self.inner.emit(&mut record, Vec::new(), Vec::new()).await {
             Ok((summary, _)) => Ok(summary),
             Err(error) => {
                 record.meta.chat = true;
+                record.meta.imported = previous_imported;
+                record.meta.forked_from = previous_forked;
                 Err(error)
             }
         }
@@ -493,6 +500,9 @@ impl Inner {
         if let Some(forked) = record.meta.forked_from.as_mut() {
             forked.native_fork = false;
         }
+        // An import's or a fork's saved grouping named the project it came
+        // from; the thread now runs in the new project's own folder.
+        clear_saved_project(&mut record.meta);
         // A late write from the session being left names the old
         // generation and is refused.
         record.meta.switch_generation = record.meta.switch_generation.saturating_add(1);
@@ -566,6 +576,20 @@ impl Inner {
                 })
             }
         }
+    }
+}
+
+/// Forgets the project an import or a fork was grouped under.
+///
+/// That grouping (`project_path`) is only kept while it differs from the
+/// folder the thread runs in; once the thread runs in a project's own folder,
+/// the folder is the project, and its summary, rows and alerts follow it.
+fn clear_saved_project(meta: &mut crate::journal::ThreadMeta) {
+    if let Some(imported) = meta.imported.as_mut() {
+        imported.project_path = None;
+    }
+    if let Some(forked) = meta.forked_from.as_mut() {
+        forked.project_path = None;
     }
 }
 
