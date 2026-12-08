@@ -1503,5 +1503,13 @@
     "confirmMachine_other": "{{name}} ({{count, number}} en curso)",
     "confirmMachineUnknown": "{{name}}",
     "confirmAction": "Actualizar y reiniciar"
+  },
+  "threadRows": {
+    "title": "Filas de hilos",
+    "lead": "Lo que muestra cada fila de la barra lateral bajo su título, en este dispositivo. El estado siempre se muestra.",
+    "project": "Proyecto",
+    "branch": "Rama",
+    "pullRequest": "Pull request y comprobaciones",
+    "provider": "Proveedores anteriores tras un cambio"
   }
 }

@@ -90,7 +90,7 @@ import {
 export type Theme = "light" | "dark" | "system";
 
 export type UiView = "thread" | "ide";
-export type PanelTab = "changes" | "files" | "subagents" | "preview";
+export type PanelTab = "changes" | "files" | "subagents" | "preview" | "side-chat";
 
 export type ThreadFilterState = {
   host: HostId | null;
@@ -2978,6 +2978,18 @@ export async function rewindThread(
 }
 
 /** Marks one restored prompt as adopted by its composer. */
+/**
+ * Adds `text` below a thread's draft, through the same hand-off a rewind uses:
+ * its composer adopts it once, focused with the caret after it. "Quote in
+ * composer" puts a quoted selection there this way (ADR-110).
+ */
+export function appendToComposer(threadId: ThreadId, text: string): void {
+  composerRestoreToken += 1;
+  setUi({
+    composerRestore: { threadId, token: composerRestoreToken, prompt: text, attachments: [] },
+  });
+}
+
 export function consumeComposerRestore(token: number): void {
   const state = getState();
   if (state.ui.composerRestore?.token !== token) return;

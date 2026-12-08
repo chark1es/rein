@@ -9,11 +9,14 @@ import {
   CircleDotIcon,
   Code2Icon,
   FileDiffIcon,
+  FolderInputIcon,
+  FolderPlusIcon,
   GitForkIcon,
   GitPullRequestIcon,
   KeyboardIcon,
   LibraryIcon,
   LinkIcon,
+  MessageCircleQuestionIcon,
   PanelLeftIcon,
   PanelRightIcon,
   PinIcon,
@@ -27,6 +30,7 @@ import {
   Share2Icon,
   ShieldCheckIcon,
   SmartphoneIcon,
+  SparklesIcon,
   SquareIcon,
   SunMoonIcon,
   TerminalIcon,
@@ -55,6 +59,13 @@ import { openCustomSnooze } from "@/features/threads/customSnooze";
 import { useSnoozePresets } from "@/features/threads/lifecycleSettings";
 import { glyphForThread, isTurnRunning } from "@/lib/agent";
 import { harnessLabel } from "@/lib/entities";
+import { openSideChatAsk } from "@/features/sideChats/sideChatStore";
+import {
+  openMoveThread,
+  regenerateTitle,
+  turnChatIntoProject,
+  useThreadExtras,
+} from "@/features/threads/extras";
 import { latestForkableTurn } from "@/lib/fork";
 import { hostEnabled } from "@/lib/host-switch";
 import { type englishResources, formatList, i18n } from "@/lib/i18n";
@@ -91,7 +102,7 @@ import {
   wakeThread,
 } from "@/lib/store/appStore";
 import type { StreamTurn } from "@/lib/store/projection";
-import { threadMenuModel } from "@/lib/threadMenu";
+import { settleRefused, threadMenuModel } from "@/lib/threadMenu";
 
 const NO_TURNS: StreamTurn[] = [];
 
@@ -218,6 +229,7 @@ export function CommandPalette() {
     currentId ? (state.logs[currentId]?.turns ?? NO_TURNS) : NO_TURNS,
   );
   const forkTurn = latestForkableTurn(currentTurns);
+  const threadExtras = useThreadExtras();
   const lifecycle = useApp((state) => threadLifecycleSupported(state));
   const now = Date.now();
   const currentMenu = current ? threadMenuModel(current, { now, lifecycle }) : null;
@@ -344,6 +356,55 @@ export function CommandPalette() {
             if (forkTurn) close(() => void forkThread(current.thread_id, forkTurn));
           },
         }),
+        // Thread extras (ADR-112), on a daemon that answers them.
+        ...(threadExtras
+          ? [
+              paletteRow({
+                key: "regenerateTitle",
+                row: item("regenerateTitle"),
+                synonyms: "regenerate rename title name write again",
+                icon: <SparklesIcon aria-hidden />,
+                disabled: current.title_generating === true,
+                onSelect: () => close(() => void regenerateTitle(current.thread_id)),
+              }),
+              ...(current.side_chat_of == null
+                ? [
+                    paletteRow({
+                      key: "sideChat",
+                      row: item("sideChat"),
+                      synonyms: "side chat btw question aside",
+                      opensDialog: true,
+                      icon: <MessageCircleQuestionIcon aria-hidden />,
+                      onSelect: () => close(() => openSideChatAsk(current.thread_id)),
+                    }),
+                  ]
+                : []),
+              ...(current.side_chat_of == null && current.parent_thread_id == null
+                ? [
+                    paletteRow({
+                      key: "moveToProject",
+                      row: item("moveToProject"),
+                      synonyms: "move project folder relocate",
+                      opensDialog: true,
+                      icon: <FolderInputIcon aria-hidden />,
+                      disabled: settleRefused(current),
+                      onSelect: () => close(() => openMoveThread(current.thread_id)),
+                    }),
+                  ]
+                : []),
+              ...(current.chat
+                ? [
+                    paletteRow({
+                      key: "turnIntoProject",
+                      row: item("turnIntoProject"),
+                      synonyms: "turn chat into project promote folder",
+                      icon: <FolderPlusIcon aria-hidden />,
+                      onSelect: () => close(() => void turnChatIntoProject(current.thread_id)),
+                    }),
+                  ]
+                : []),
+            ]
+          : []),
         ...(currentMenu?.share
           ? [
               paletteRow({

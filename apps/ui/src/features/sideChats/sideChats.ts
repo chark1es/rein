@@ -1,0 +1,89 @@
+/**
+ * Side chats (ADR-112): a quick question about a thread, asked in a fork that
+ * stays nested under it. These helpers are pure so the rules are tested
+ * without rendering a panel.
+ */
+import type { ThreadSummary } from "@/gen";
+import { forkableTurn } from "@/lib/fork";
+import type { StreamTurn } from "@/lib/store/projection";
+
+/** The commands that start a side chat from a thread's composer (T3's `/side`, `/btw`). */
+export const SIDE_CHAT_COMMANDS = ["btw", "side"] as const;
+
+/**
+ * The question in `/btw <question>` or `/side <question>`, or `null` when the
+ * text is not one of those commands. A bare command (no question) is `""`.
+ */
+export function parseSideChatCommand(text: string): string | null {
+  const match = /^\/(btw|side)(?:\s+([\s\S]*))?$/i.exec(text.trimStart());
+  if (!match) return null;
+  return (match[2] ?? "").trim();
+}
+
+/** A thread's side chats, newest first. */
+export function sideChatsOf(
+  threads: Readonly<Record<string, ThreadSummary>>,
+  parentId: string,
+): ThreadSummary[] {
+  return Object.values(threads)
+    .filter((thread) => thread.side_chat_of === parentId)
+    .sort((a, b) => createdAt(b) - createdAt(a));
+}
+
+function createdAt(thread: ThreadSummary): number {
+  return Date.parse(thread.created_at ?? thread.last_activity) || 0;
+}
+
+/** Whether a thread is a side chat (never a top-level row). */
+export function isSideChat(thread: Pick<ThreadSummary, "side_chat_of">): boolean {
+  return thread.side_chat_of != null;
+}
+
+/**
+ * The newest finished turn of a thread, which a side chat can start from
+ * while a later turn is still running. `null` when nothing has finished yet.
+ */
+export function latestFinishedTurn(turns: StreamTurn[]): string | null {
+  const ordered = turns
+    .map((turn, index) => {
+      const cueIndex = turn.forkTurnId
+        ? index
+        : turns.findIndex((candidate) => candidate.forkTurnId === turn.id);
+      return { turn, position: cueIndex >= 0 ? cueIndex : index };
+    })
+    .sort(
+      (a, b) =>
+        b.position - a.position ||
+        Number(b.turn.id.startsWith("cue:")) - Number(a.turn.id.startsWith("cue:")),
+    );
+  for (const { turn } of ordered) {
+    const id = forkableTurn(turn, turns);
+    if (id) return id;
+  }
+  return null;
+}
+
+/**
+ * The side chat's own turns: everything after the parent history it copied.
+ * The copy keeps the parent's turn ids, so the turn it was forked at marks
+ * the end of the copy.
+ */
+export function sideChatTurns(turns: StreamTurn[], forkTurnId: string | null): StreamTurn[] {
+  if (!forkTurnId) return turns;
+  let end = -1;
+  turns.forEach((turn, index) => {
+    if (turn.id === forkTurnId || turn.forkTurnId === forkTurnId) end = index;
+  });
+  return turns.slice(end + 1);
+}
+
+/** The text a side-chat reply brings back to the parent's composer. */
+export function lastReplyText(turn: StreamTurn): string | null {
+  for (let index = turn.items.length - 1; index >= 0; index -= 1) {
+    const item = turn.items[index];
+    if (item?.kind === "message" && item.role === "assistant" && item.text.trim()) {
+      return item.text;
+    }
+  }
+  return null;
+}

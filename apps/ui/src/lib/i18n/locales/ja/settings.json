@@ -1455,5 +1455,13 @@
     "confirmMachine_other": "{{name}}（{{count, number}} 件実行中）",
     "confirmMachineUnknown": "{{name}}",
     "confirmAction": "アップデートして再起動"
+  },
+  "threadRows": {
+    "title": "スレッドの行",
+    "lead": "このデバイスで、サイドバーの各行がタイトルの下に表示する内容です。状態は常に表示されます。",
+    "project": "プロジェクト",
+    "branch": "ブランチ",
+    "pullRequest": "プルリクエストとチェック",
+    "provider": "切り替え前のプロバイダー"
   }
 }

@@ -55,6 +55,7 @@ import {
   ThreadSettings,
 } from "@/features/text-generation/TextGenerationSettings";
 import { SnoozeOptionsSettings } from "@/features/threads/SnoozeOptionsSettings";
+import { ThreadRowSettings } from "@/features/threads/ThreadRowSettings";
 import {
   AutoSettleSettings,
   NewThreadDefaults,
@@ -975,6 +976,7 @@ const FORMS: Record<string, () => React.ReactNode> = {
       <AutoSettleSettings />
       <SnoozeOptionsSettings />
       <SidebarThreadSettings />
+      <ThreadRowSettings />
     </ThreadSettings>
   ),
   // One page title (the proxy form owns it) and one column: text generators

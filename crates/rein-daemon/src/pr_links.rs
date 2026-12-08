@@ -24,6 +24,7 @@ use rein_protocol::{
     ForgeAccount, ForgeCheck, ForgeChecks, ForgeChecksState, ForgeCommentPage, ForgeMergeable,
     ForgePrState, ForgePrSummary, ForgePullRequest, ForgeRepoRef, ForgeReviewState, PrLinkedThread,
     ProtoError, ProtoErrorCode, RuntimeMode, SettledOverride, ThreadId, ThreadPullRequest,
+    ThreadPullRequestBrief,
 };
 use serde::{Deserialize, Serialize};
 use tokio::task::JoinHandle;
@@ -32,6 +33,22 @@ use crate::forge::ForgeServiceError;
 use crate::journal::{Journal, JournalError};
 use crate::mcp_server::OAuthStore;
 use crate::threads::ThreadManager;
+
+/// A row's view of one link (ADR-112): its number and repository, and the
+/// state `read` gave when there is one.
+fn pull_request_brief(
+    record: &PrLinkRecord,
+    read: Option<&ForgePrSummary>,
+    checks: Option<ForgeChecksState>,
+) -> ThreadPullRequestBrief {
+    ThreadPullRequestBrief {
+        number: record.number,
+        repo: record.repo.full_name(),
+        state: read.map(|summary| summary.state),
+        checks: read.map(|summary| checks.unwrap_or(summary.checks)),
+        web_url: read.map(|summary| summary.web_url.clone()),
+    }
+}
 
 /// How often a watched PR is polled.
 pub const WATCH_POLL_SECS: u64 = 120;
@@ -390,6 +407,12 @@ pub trait PrWakeSink: Send + Sync {
         message: String,
         grant: Option<WatchGrant>,
     ) -> Result<(), WakeError>;
+
+    /// The thread's newest linked PR and what the latest read said about it,
+    /// or `None` when it links none (ADR-112). A brief without a state keeps
+    /// the state an earlier read of the same PR gave. A sink without rows (a
+    /// test double) ignores it.
+    async fn pull_request_state(&self, _thread_id: &ThreadId, _brief: Option<ThreadPullRequestBrief>) {}
 }
 
 /// A thread held by [`PrWakeSink::hold_thread`] while its watches change.
@@ -438,6 +461,10 @@ impl PrWakeSink for ThreadWakeSink {
             .is_some_and(|summary| {
                 summary.lifecycle.settled_override != Some(SettledOverride::Settled)
             })
+    }
+
+    async fn pull_request_state(&self, thread_id: &ThreadId, brief: Option<ThreadPullRequestBrief>) {
+        self.manager.set_thread_pull_request(thread_id, brief).await;
     }
 
     async fn hold_thread(&self, thread_id: &ThreadId) -> ThreadHold {
@@ -753,6 +780,7 @@ impl PrLinkService {
         self.journal
             .set_pr_link_outcome(thread_id, repo, number, record.outcome.as_ref())
             .await?;
+        self.publish_thread(thread_id, Some(&pr.summary), None).await;
         Ok(self.thread_pull(record, Some(pr.summary), None))
     }
 
@@ -773,6 +801,7 @@ impl PrLinkService {
             outcome: None,
         };
         self.journal.upsert_pr_link(&record).await?;
+        self.publish_thread(thread_id, None, None).await;
         Ok(())
     }
 
@@ -805,7 +834,47 @@ impl PrLinkService {
         self.unwatch_unpersisted(thread_id, repo, number);
         self.persist_watches().await;
         self.forget_state_checks(repo, number).await;
+        self.publish_thread(thread_id, None, None).await;
         Ok(())
+    }
+
+    /// Publishes a thread's newest link to its row (ADR-112), with `read`'s
+    /// state when that read is of the newest link. `checks` overrides the
+    /// list endpoint's aggregate when a full checks read was made.
+    async fn publish_thread(
+        &self,
+        thread_id: &ThreadId,
+        read: Option<&ForgePrSummary>,
+        checks: Option<ForgeChecksState>,
+    ) {
+        let Ok(records) = self.journal.pr_links_for_thread(thread_id).await else {
+            return;
+        };
+        let brief = records
+            .iter()
+            .max_by_key(|record| record.linked_at)
+            .map(|record| {
+                let read = read.filter(|summary| {
+                    summary.repo == record.repo && summary.number == record.number
+                });
+                pull_request_brief(record, read, checks)
+            });
+        self.sink.pull_request_state(thread_id, brief).await;
+    }
+
+    /// Publishes one read of a PR to every thread that links it.
+    async fn publish_read(&self, summary: &ForgePrSummary, checks: Option<ForgeChecksState>) {
+        let Ok(rows) = self
+            .journal
+            .pr_links_for_pr(&summary.repo, summary.number)
+            .await
+        else {
+            return;
+        };
+        let threads: HashSet<ThreadId> = rows.into_iter().map(|row| row.thread_id).collect();
+        for thread_id in threads {
+            self.publish_thread(&thread_id, Some(summary), checks).await;
+        }
     }
 
     /// Drops the auto-settle read schedule of a PR no stored link uses any
@@ -873,6 +942,11 @@ impl PrLinkService {
                 Err(error) => (None, Some(error.message())),
             };
             pulls.push(self.thread_pull(record, summary, error));
+        }
+        for pull in &pulls {
+            if let Some(summary) = &pull.summary {
+                self.publish_read(summary, None).await;
+            }
         }
         Ok(pulls)
     }
@@ -1062,6 +1136,7 @@ impl PrLinkService {
                     let outcome = PrLinkOutcome::from_summary(&pr.summary, now);
                     self.store_outcome(&record.repo, record.number, outcome.as_ref())
                         .await;
+                    self.publish_read(&pr.summary, None).await;
                     let mut checks = self
                         .state_checks
                         .lock()
@@ -1545,6 +1620,8 @@ impl PrLinkService {
                     continue;
                 }
             };
+            self.publish_read(&snapshot.summary, Some(snapshot.checks.state))
+                .await;
 
             let threads: Vec<ThreadId> = {
                 let watches = self.lock_watches();

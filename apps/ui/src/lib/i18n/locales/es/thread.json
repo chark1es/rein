@@ -113,7 +113,9 @@
       "armedIn": "La reanudación automática está activada; se reanuda en {{time}}.",
       "off": "La reanudación automática está desactivada. Reanuda a mano.",
       "offAfter": "La reanudación automática está desactivada. Reanuda a mano dentro de {{time}}."
-    }
+    },
+    "moved": "Movido de {{from}} a {{to}}",
+    "movedDetail": "Los archivos se quedaron en {{from}}. Los turnos desde aquí se ejecutan en {{to}}."
   },
   "rewind": {
     "notLoaded": "El hilo aún no se ha cargado.",
@@ -245,7 +247,8 @@
     "subagents": "Subagentes",
     "needsYou": "te necesita",
     "close": "Cerrar panel",
-    "resize": "Cambiar el tamaño del panel"
+    "resize": "Cambiar el tamaño del panel",
+    "sideChat": "Chat lateral"
   },
   "changes": {
     "compare": "Comparar",
@@ -460,5 +463,21 @@
     "zenHint": "Solo tu mensaje y la respuesta final del agente cuando termina el turno. Las aprobaciones y los errores se siguen mostrando.",
     "label": "Llamadas a herramientas en este hilo",
     "followDevice": "Usar el ajuste del dispositivo ({{mode}})"
+  },
+  "sideChat": {
+    "pick": "Chat lateral",
+    "newQuestion": "Nueva pregunta aparte",
+    "none": "Aún no hay chats laterales",
+    "openAsThread": "Abrir como hilo",
+    "new": "Nuevo",
+    "unsupported": "Actualiza rein en el equipo de este hilo para hacer preguntas aparte.",
+    "noFinishedTurn": "Un chat lateral parte de un turno terminado. Pregunta cuando termine la primera respuesta.",
+    "lead": "Pregunta sobre este hilo sin añadirle nada. El chat lateral ve la conversación hasta ahora y usa el mismo agente; el hilo sigue trabajando.",
+    "ask": "Preguntar",
+    "askTitle": "Hacer una pregunta aparte",
+    "placeholder": "¿Qué quieres saber?",
+    "addToChat": "Añadir al chat",
+    "followUp": "Responder en el chat lateral",
+    "send": "Enviar"
   }
 }

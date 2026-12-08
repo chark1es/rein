@@ -1,0 +1,254 @@
+import { CornerDownLeftIcon, MessageSquarePlusIcon, QuoteIcon, SquareArrowOutUpRightIcon } from "lucide-react";
+import { type FormEvent, type KeyboardEvent, useEffect, useMemo, useRef, useState } from "react";
+import { useTranslation } from "react-i18next";
+
+import { AgentGlyph } from "@/components/agent/AgentGlyph";
+import { ChipSelect } from "@/components/common/ChipSelect";
+import { Markdown } from "@/components/thread/Markdown";
+import { Textarea } from "@/components/ui/textarea";
+import { Tip } from "@/components/ui/tooltip";
+import { citeIntoComposer } from "@/features/composer/cite";
+import { startSideChat, useThreadExtras } from "@/features/threads/extras";
+import type { ThreadSummary } from "@/gen";
+import { glyphForThread, isTurnRunning } from "@/lib/agent";
+import type { StreamTurn } from "@/lib/store/projection";
+import { ensureThread, openThread, sendMessage, useApp } from "@/lib/store/appStore";
+import { visibleTurnItems } from "@/lib/toolCallMode";
+import { lastReplyText, latestFinishedTurn, sideChatTurns, sideChatsOf } from "./sideChats";
+import { selectSideChat, useSelectedSideChat } from "./sideChatStore";
+
+const NO_TURNS: StreamTurn[] = [];
+
+/**
+ * The right panel's Side chat tab: the thread's side chats, the selected
+ * one's question and answers, and a field to ask another (ADR-112).
+ */
+export function SideChatPanel({ thread }: { thread: ThreadSummary }) {
+  const { t } = useTranslation("thread");
+  const supported = useThreadExtras();
+  const threads = useApp((state) => state.threads);
+  const sideChats = useMemo(() => sideChatsOf(threads, thread.thread_id), [threads, thread.thread_id]);
+  const chosen = useSelectedSideChat(thread.thread_id);
+  // Until the person picks, the newest side chat shows; none shows the form.
+  const selectedId =
+    chosen === undefined
+      ? (sideChats[0]?.thread_id ?? null)
+      : chosen && threads[chosen]
+        ? chosen
+        : null;
+  const selected = selectedId ? threads[selectedId] : undefined;
+
+  const options = sideChats.map((side) => ({ value: side.thread_id, label: side.title }));
+
+  return (
+    <>
+      <div className="q-rp-bar">
+        {sideChats.length > 0 ? (
+          <ChipSelect<string>
+            size="chip"
+            label={t("sideChat.pick")}
+            value={selectedId ?? ""}
+            placeholder={t("sideChat.newQuestion")}
+            options={options}
+            onChange={(value) => selectSideChat(thread.thread_id, value)}
+            className="min-w-0"
+          />
+        ) : (
+          <span className="q-faint" style={{ fontSize: 12 }}>
+            {t("sideChat.none")}
+          </span>
+        )}
+        <span className="grow" />
+        {selected ? (
+          <Tip label={t("sideChat.openAsThread")}>
+            <button
+              type="button"
+              className="q-ibtn"
+              aria-label={t("sideChat.openAsThread")}
+              onClick={() => openThread(selected.thread_id)}
+            >
+              <SquareArrowOutUpRightIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
+            </button>
+          </Tip>
+        ) : null}
+        {selectedId ? (
+          <button
+            type="button"
+            className="q-btn ghost q-inline-end"
+            onClick={() => selectSideChat(thread.thread_id, null)}
+          >
+            <MessageSquarePlusIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
+            {t("sideChat.new")}
+          </button>
+        ) : null}
+      </div>
+      {selected ? (
+        <SideChatView parent={thread} side={selected} />
+      ) : (
+        <AskForm parent={thread} supported={supported} />
+      )}
+    </>
+  );
+}
+
+/** The form that asks a new side question about `parent`. */
+function AskForm({ parent, supported }: { parent: ThreadSummary; supported: boolean }) {
+  const { t } = useTranslation("thread");
+  const turns = useApp((state) => state.logs[parent.thread_id]?.turns ?? NO_TURNS);
+  const turnId = latestFinishedTurn(turns);
+  const [question, setQuestion] = useState("");
+  const [busy, setBusy] = useState(false);
+  const reason = !supported
+    ? t("sideChat.unsupported")
+    : !turnId
+      ? t("sideChat.noFinishedTurn")
+      : null;
+
+  const submit = async (event?: FormEvent) => {
+    event?.preventDefault();
+    if (!turnId || busy || !question.trim()) return;
+    setBusy(true);
+    const id = await startSideChat(parent.thread_id, turnId, question);
+    setBusy(false);
+    if (id) {
+      setQuestion("");
+      selectSideChat(parent.thread_id, id);
+    }
+  };
+
+  return (
+    <form className="q-rp-body q-scroll q-side-ask" onSubmit={(event) => void submit(event)}>
+      <p className="q-faint">{t("sideChat.lead")}</p>
+      <Textarea
+        aria-label={t("sideChat.ask")}
+        placeholder={t("sideChat.placeholder")}
+        value={question}
+        disabled={reason !== null || busy}
+        onChange={(event) => setQuestion(event.currentTarget.value)}
+        onKeyDown={(event: KeyboardEvent<HTMLTextAreaElement>) => {
+          if (event.key === "Enter" && (event.metaKey || event.ctrlKey)) {
+            event.preventDefault();
+            void submit();
+          }
+        }}
+      />
+      {reason ? <p className="q-faint">{reason}</p> : null}
+      <div className="q-side-actions">
+        <button
+          type="submit"
+          className="q-btn primary"
+          disabled={reason !== null || busy || !question.trim()}
+        >
+          {t("sideChat.ask")}
+        </button>
+      </div>
+    </form>
+  );
+}
+
+/** One side chat: its own turns (not the history it copied) and a follow-up field. */
+function SideChatView({ parent, side }: { parent: ThreadSummary; side: ThreadSummary }) {
+  const { t } = useTranslation("thread");
+  const turns = useApp((state) => state.logs[side.thread_id]?.turns ?? NO_TURNS);
+  const online = useApp((state) => state.hosts[side.host]?.online ?? false);
+  const own = sideChatTurns(turns, side.forked_from?.turn_id ?? null);
+  const [reply, setReply] = useState("");
+  const endRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    ensureThread(side.thread_id);
+  }, [side.thread_id]);
+
+  useEffect(() => {
+    endRef.current?.scrollIntoView?.({ block: "end" });
+  }, [own.length]);
+
+  const running = isTurnRunning(side);
+  const send = async () => {
+    const text = reply.trim();
+    if (!text) return;
+    setReply("");
+    const result = await sendMessage(side.thread_id, text);
+    if (result === "failed") setReply(text);
+  };
+
+  return (
+    <>
+      <div className="q-rp-body q-scroll q-side-chat">
+        {own.map((turn) => {
+          const items = visibleTurnItems(turn.items, "zen", turn.status);
+          const answer = turn.status !== "running" ? lastReplyText(turn) : null;
+          return (
+            <div key={turn.id} className="q-side-turn">
+              {items.map((item) =>
+                item.kind === "message" ? (
+                  item.role === "user" ? (
+                    <p key={item.itemId} className="q-side-q">
+                      {item.text}
+                    </p>
+                  ) : (
+                    <Markdown key={item.itemId} text={item.text} className="q-side-a" />
+                  )
+                ) : item.kind === "error" ? (
+                  <p key={item.itemId} className="q-side-err">
+                    {item.message}
+                  </p>
+                ) : null,
+              )}
+              {answer ? (
+                <div className="q-side-actions">
+                  <button
+                    type="button"
+                    className="q-btn ghost"
+                    onClick={() => citeIntoComposer(parent.thread_id, answer)}
+                  >
+                    <QuoteIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
+                    {t("sideChat.addToChat")}
+                  </button>
+                </div>
+              ) : null}
+            </div>
+          );
+        })}
+        {running ? (
+          <div className="q-live-line">
+            <AgentGlyph glyph={glyphForThread(side, online)} size={14} />
+            <span>{glyphForThread(side, online).label}</span>
+          </div>
+        ) : null}
+        <div ref={endRef} />
+      </div>
+      <form
+        className="q-side-reply"
+        onSubmit={(event) => {
+          event.preventDefault();
+          void send();
+        }}
+      >
+        <Textarea
+          aria-label={t("sideChat.followUp")}
+          placeholder={t("sideChat.followUp")}
+          value={reply}
+          className="min-h-10"
+          onChange={(event) => setReply(event.currentTarget.value)}
+          onKeyDown={(event: KeyboardEvent<HTMLTextAreaElement>) => {
+            if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) {
+              event.preventDefault();
+              void send();
+            }
+          }}
+        />
+        <Tip label={t("sideChat.send")}>
+          <button
+            type="submit"
+            className="q-ibtn"
+            aria-label={t("sideChat.send")}
+            disabled={!reply.trim()}
+          >
+            <CornerDownLeftIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
+          </button>
+        </Tip>
+      </form>
+    </>
+  );
+}

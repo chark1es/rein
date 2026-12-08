@@ -8,6 +8,7 @@ import { NoComputer } from "@/components/inbox/NoComputer";
 import { PhoneInbox } from "@/components/inbox/PhoneInbox";
 import { ThreadArrangementSheet } from "@/components/inbox/ThreadArrangementSheet";
 import { UnpinConfirmDialog } from "@/components/inbox/UnpinConfirmDialog";
+import { ThreadExtrasDialogs } from "@/features/threads/ThreadExtrasDialogs";
 import { IssuesPage } from "@/components/pages/IssuesPage";
 import { LibraryPage } from "@/components/pages/LibraryPage";
 import { PairingPage } from "@/components/pages/PairingPage";
@@ -200,6 +201,7 @@ function ShellLayout() {
         <UnpinConfirmDialog />
         <CustomSnoozeDialog />
         <ThreadArrangementSheet />
+        <ThreadExtrasDialogs />
       </div>
     );
   }
@@ -282,6 +284,7 @@ function ShellLayout() {
       <UnpinConfirmDialog />
       <CustomSnoozeDialog />
       <ThreadArrangementSheet />
+      <ThreadExtrasDialogs />
     </div>
   );
 }

@@ -107,7 +107,11 @@
       "autoSettleFollow": "此对话按设置自动了结",
       "snooze": "稍后提醒：{{choice}}",
       "snoozeCustom": "稍后提醒：自定义…",
-      "memory": "记忆"
+      "memory": "记忆",
+      "regenerateTitle": "重新生成标题",
+      "sideChat": "提一个旁支问题…",
+      "moveToProject": "移动到项目…",
+      "turnIntoProject": "将聊天转为项目"
     },
     "footer": {
       "move": "移动",

@@ -3515,6 +3515,10 @@ mod tests {
             chat: false,
             start_id: None,
             waits: Vec::new(),
+            title_generating: false,
+            previous_harnesses: Vec::new(),
+            side_chat_of: None,
+            pull_request: None,
         };
         assert!(guest_event(Event::ThreadUpserted(summary)).is_none());
         assert!(

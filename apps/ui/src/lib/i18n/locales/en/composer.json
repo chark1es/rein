@@ -74,6 +74,10 @@
     "newThread": {
       "label": "New thread",
       "hint": "Start one in {{project}}"
+    },
+    "sideChat": {
+      "label": "Ask a side question",
+      "hint": "Or send /btw and your question"
     }
   },
   "controls": {

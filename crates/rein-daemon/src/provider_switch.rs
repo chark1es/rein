@@ -631,3 +631,51 @@ mod tests {
         assert!(refusal(false, 0, false, false, 0, false).is_none());
     }
 }
+
+/// The harnesses a thread ran on before its current one, after a switch from
+/// `from` to `to` (ADR-112).
+///
+/// Oldest first and each named once: switching back to a harness moves it out
+/// of the list (it is current again), and the one left behind goes last.
+pub fn previous_harnesses_after(
+    before: &[HarnessKind],
+    from: HarnessKind,
+    to: HarnessKind,
+) -> Vec<HarnessKind> {
+    let mut previous: Vec<HarnessKind> = before
+        .iter()
+        .copied()
+        .filter(|harness| *harness != from && *harness != to)
+        .collect();
+    if from != to {
+        previous.push(from);
+    }
+    previous
+}
+
+#[cfg(test)]
+mod previous_harness_tests {
+    use super::*;
+
+    #[test]
+    fn a_switch_remembers_where_the_thread_came_from() {
+        assert_eq!(
+            previous_harnesses_after(&[], HarnessKind::ClaudeCode, HarnessKind::Codex),
+            vec![HarnessKind::ClaudeCode]
+        );
+    }
+
+    #[test]
+    fn switching_back_names_each_harness_once() {
+        let first = previous_harnesses_after(&[], HarnessKind::ClaudeCode, HarnessKind::Codex);
+        let back = previous_harnesses_after(&first, HarnessKind::Codex, HarnessKind::ClaudeCode);
+        assert_eq!(back, vec![HarnessKind::Codex]);
+        let again = previous_harnesses_after(&back, HarnessKind::ClaudeCode, HarnessKind::Codex);
+        assert_eq!(again, vec![HarnessKind::ClaudeCode]);
+    }
+
+    #[test]
+    fn a_switch_between_agents_of_one_kind_adds_nothing() {
+        assert!(previous_harnesses_after(&[], HarnessKind::Acp, HarnessKind::Acp).is_empty());
+    }
+}

@@ -29,6 +29,7 @@ import { forkThread } from "@/lib/store/appStore";
 import type {
   DelegatedItem,
   HarnessSwitchItem,
+  ThreadMovedItem,
   MessageItem,
   PlanItem,
   StreamTurn,
@@ -241,6 +242,22 @@ function HarnessSwitchLine({ item }: { item: HarnessSwitchItem }) {
   );
 }
 
+function folderName(path: string): string {
+  return path.split(/[\\/]/).filter(Boolean).pop() ?? path;
+}
+
+/** The divider where a thread moved to another project (ADR-112). */
+function ThreadMovedLine({ item }: { item: ThreadMovedItem }) {
+  const { t } = useTranslation("thread");
+  return (
+    <div className="q-switch-line" title={t("turn.movedDetail", { from: item.from, to: item.to })}>
+      <span className="q-switch-rule" aria-hidden />
+      <span>{t("turn.moved", { from: folderName(item.from), to: folderName(item.to) })}</span>
+      <span className="q-switch-rule" aria-hidden />
+    </div>
+  );
+}
+
 /** Where a turn's rows remember being opened: harnesses reuse call ids across threads. */
 const toolScope = (threadId: string, turnId: string) => `${threadId}/${turnId}`;
 
@@ -262,6 +279,8 @@ function Item({ item, threadId, turnId }: { item: TurnItem; threadId: string; tu
       return <ErrorItemView message={item.message} hint={item.hint} retryable={item.retryable} />;
     case "harness_switch":
       return <HarnessSwitchLine item={item} />;
+    case "thread_moved":
+      return <ThreadMovedLine item={item} />;
   }
 }
 

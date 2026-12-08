@@ -354,6 +354,10 @@
     "unsupportedVersion": {
       "message": "このアプリとデーモンに共通のプロトコルバージョンがありません。",
       "hint": "両方の rein を更新してから再接続してください。"
+    },
+    "threadExtrasUnsupported": {
+      "message": "このデーモンはまだスレッドに対するこの操作に対応していません。",
+      "hint": "タイトルの再生成、スレッドの移動、サイドチャットを使うには、そのマシンの rein を更新してください。"
     }
   },
   "notifications": {

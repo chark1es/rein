@@ -12,9 +12,9 @@ import type { PointerEvent as ReactPointerEvent } from "react";
 import { useTranslation } from "react-i18next";
 
 import { AgentGlyph } from "@/components/agent/AgentGlyph";
+import { RowHarnesses, RowPullRequest } from "@/components/inbox/RowExtras";
 import { ThreadMenuItems } from "@/components/inbox/ThreadMenu";
 import { snoozeWakeLabel } from "@/components/shell/snoozeWake";
-import { HarnessIcon } from "@/components/thread/HarnessIcon";
 import { Menu, MenuContent, MenuContextTrigger, MenuTrigger } from "@/components/ui/menu";
 import { Tip } from "@/components/ui/tooltip";
 import type { HostSummary, ThreadSection, ThreadSummary } from "@/gen";
@@ -34,6 +34,7 @@ import {
 } from "@/lib/store/appStore";
 import type { DropVerb } from "@/lib/threadDrop";
 import { threadMenuModel } from "@/lib/threadMenu";
+import { useThreadRowLayout } from "@/lib/threadRowLayout";
 import { cn } from "@/lib/utils";
 import { isWaiting, threadWaits, waitsDetail, waitsPhrase } from "@/lib/waits";
 
@@ -171,8 +172,10 @@ export function ThreadRow({
   const model = threadMenuModel(thread, { now, lifecycle });
   // The harness shows as its logo at the end of line 2, so its name no longer
   // crowds out the project and branch.
-  const meta = [context, showHost ? (host?.name ?? thread.host) : null].filter(Boolean).join(" · ");
-  const harness = harnessLabel(thread.harness);
+  const layout = useThreadRowLayout();
+  const meta = [layout.project ? context : null, showHost ? (host?.name ?? thread.host) : null]
+    .filter(Boolean)
+    .join(" · ");
 
   const shortcut = (command: CommandId) => (selected ? command : undefined);
   // No hover action while the daemon would refuse it (a running turn).
@@ -245,7 +248,11 @@ export function ThreadRow({
           </span>
           <span className="q-row-main">
             <span className="q-row-l1">
-              <span className="q-row-title" title={thread.title}>
+              <span
+                className={cn("q-row-title", thread.title_generating && "q-title-generating")}
+                title={thread.title}
+                aria-busy={thread.title_generating ? true : undefined}
+              >
                 {thread.title}
               </span>
               {thread.pinned ? (
@@ -260,7 +267,7 @@ export function ThreadRow({
             </span>
             <span className="q-row-l2">
               {meta ? <span className="q-row-meta">{meta}</span> : null}
-              {thread.branch ? (
+              {layout.branch && thread.branch ? (
                 <span className="q-row-branch" title={thread.branch}>
                   <GitBranchIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
                   <span className="q-mono">{thread.branch}</span>
@@ -283,9 +290,14 @@ export function ThreadRow({
                   {statusText}
                 </span>
               )}
-              <span className="q-row-harness" role="img" aria-label={harness} title={harness}>
-                <HarnessIcon harness={thread.harness} className="size-full" />
-              </span>
+              {layout.pullRequest && thread.pull_request ? (
+                <RowPullRequest brief={thread.pull_request} />
+              ) : null}
+              <RowHarnesses
+                harness={thread.harness}
+                previous={thread.previous_harnesses ?? []}
+                showHistory={layout.provider}
+              />
             </span>
           </span>
         </MenuContextTrigger>

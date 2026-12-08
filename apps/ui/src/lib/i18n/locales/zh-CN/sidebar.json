@@ -170,7 +170,22 @@
     "pinned": "已置顶",
     "settleTitle": "了结 {{title}}",
     "unsettleTitle": "取消了结 {{title}}",
-    "wakeTitle": "取消 {{title}} 的稍后提醒"
+    "wakeTitle": "取消 {{title}} 的稍后提醒",
+    "pr": {
+      "label": "{{repo}} 中的拉取请求 #{{number}}",
+      "state": {
+        "open": "开放",
+        "draft": "草稿",
+        "merged": "已合并",
+        "closed": "已关闭"
+      },
+      "checks": {
+        "passing": "检查通过",
+        "failing": "检查失败",
+        "pending": "检查进行中"
+      }
+    },
+    "harnessHistory": "{{harness}}，之前为 {{earlier}}"
   },
   "phoneNav": {
     "label": "主导航",
@@ -199,7 +214,11 @@
     "snoozeCustom": "自定义…",
     "moveUp": "上移",
     "moveDown": "下移",
-    "arrange": "排列对话…"
+    "arrange": "排列对话…",
+    "regenerateTitle": "重新生成标题",
+    "sideChat": "提一个旁支问题…",
+    "moveToProject": "移动到项目…",
+    "turnIntoProject": "转为项目"
   },
   "snooze": {
     "inMinutes_other": "{{count, number}} 分钟后",
@@ -278,5 +297,23 @@
     "reconnectingUnnamed": "正在重新连接你的电脑",
     "unreachable": "无法访问 {{name}}",
     "unreachableUnnamed": "无法访问你的电脑"
+  },
+  "extras": {
+    "regenerateFailed": "无法生成新标题",
+    "moved": "已移动到 {{project}}",
+    "movedNotice": "下一轮会在那里运行，并带着目前的对话开启新会话。文件保留在原处。",
+    "moveFailed": "无法移动会话",
+    "turnedIntoProject": "该聊天的文件夹现已成为项目",
+    "turnIntoProjectFailed": "无法将聊天转为项目",
+    "sideChatFailed": "无法开启旁聊",
+    "undo": "撤销",
+    "moveTitle": "移动到项目",
+    "moveDescription": "对话会移动到这台电脑上的另一个项目，下一轮将在该项目的文件夹中运行。",
+    "noOtherProjects": "这台电脑上还没有其他项目。请先在侧边栏添加一个。",
+    "moveTo": "项目",
+    "pickProject": "选择项目",
+    "moveNote": "文件保留在原处，包括该会话创建的工作树。下一轮会带着目前的对话在那里开启新会话。",
+    "moveChatNote": "聊天的文件夹会保留在原处。如果想把它作为项目继续使用，请改选“转为项目”。",
+    "move": "移动"
   }
 }

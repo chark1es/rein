@@ -406,6 +406,9 @@ impl Drop for WorktreeRollback {
     }
 }
 
+mod extras;
+pub use extras::MAX_SIDE_QUESTION_CHARS;
+
 /// Test-only: makes the workspace conversion fail for a chosen workspace, so a
 /// test can exercise a checkout whose path cannot be carried as UTF-8 without
 /// needing a real non-UTF-8 folder.
@@ -1605,6 +1608,14 @@ struct ThreadRecord {
     /// background work, the tasks the agent marked, and the waits last
     /// worked out for the summary.
     waits: crate::thread_waits::ThreadWaits,
+    /// The title model is writing a new title now (ADR-112). Memory only.
+    title_generating: bool,
+    /// Bumped by every manual rename, so a regenerated title that finishes
+    /// after one can tell it lost the race and is dropped.
+    rename_epoch: u64,
+    /// The newest linked pull request and its last read state (ADR-112).
+    /// Memory only: refreshed by every forge read of the link.
+    pull_request: Option<rein_protocol::ThreadPullRequestBrief>,
 }
 
 struct ActiveTurn {
@@ -3451,6 +3462,10 @@ impl ThreadRecord {
             active_turn_id: self.active.as_ref().map(|active| active.turn_id.clone()),
             steer: rein_harness::capabilities(self.meta.harness).steer,
             waits: self.waits.current().to_vec(),
+            title_generating: self.title_generating,
+            previous_harnesses: self.meta.previous_harnesses.clone(),
+            side_chat_of: self.meta.side_chat_of.clone(),
+            pull_request: self.pull_request.clone(),
         }
     }
 
@@ -6131,6 +6146,8 @@ impl ThreadManager {
             switch_generation: 0,
             chat: request.chat,
             start_id: request.start_id.clone(),
+            previous_harnesses: Vec::new(),
+            side_chat_of: None,
         };
         meta.worktree_identity =
             crate::worktrees::git::linked_identity(std::path::Path::new(&meta.workspace_path));
@@ -6184,6 +6201,9 @@ impl ThreadManager {
             restored_parked: false,
             closed: false,
             waits: crate::thread_waits::ThreadWaits::default(),
+            title_generating: false,
+            rename_epoch: 0,
+            pull_request: None,
         };
         let dispatch = record.begin_turn_for_work(
             now,
@@ -6363,6 +6383,8 @@ impl ThreadManager {
             switch_generation: 0,
             chat: false,
             start_id: None,
+            previous_harnesses: Vec::new(),
+            side_chat_of: None,
         };
         let mut state = ThreadState::new(created_at);
         state.last_activity = last_active;
@@ -6455,6 +6477,9 @@ impl ThreadManager {
             closed: false,
             switch_lock: Arc::new(Mutex::new(())),
             waits: crate::thread_waits::ThreadWaits::default(),
+            title_generating: false,
+            rename_epoch: 0,
+            pull_request: None,
         };
         let summary = record.summary(&self.inner.options.settings, now);
         wire.push(Event::ThreadUpserted(summary));
@@ -6506,6 +6531,18 @@ impl ThreadManager {
         &self,
         thread_id: &ThreadId,
         turn_id: &TurnId,
+    ) -> Result<ForkedThread, ManagerError> {
+        self.fork_thread_as(thread_id, turn_id, None).await
+    }
+
+    /// [`Self::fork_thread`], as a side chat titled `side_title` when given
+    /// (ADR-112): the copy is nested under its source instead of being listed
+    /// as a thread of its own.
+    async fn fork_thread_as(
+        &self,
+        thread_id: &ThreadId,
+        turn_id: &TurnId,
+        side_title: Option<String>,
     ) -> Result<ForkedThread, ManagerError> {
         let source = self.inner.handle(thread_id).await?;
         let (meta, active_turn) = {
@@ -6673,7 +6710,9 @@ impl ThreadManager {
             host: meta.host.clone(),
             harness: meta.harness,
             agent_id: meta.agent_id.clone(),
-            title: format!("{} (fork)", meta.title),
+            title: side_title
+                .clone()
+                .unwrap_or_else(|| format!("{} (fork)", meta.title)),
             title_source: TitleSource::Prompt,
             workspace_path: meta.workspace_path.clone(),
             model: meta.model.clone(),
@@ -6728,6 +6767,8 @@ impl ThreadManager {
             // A fork runs in its source's folder, so a chat's fork is a chat too.
             chat: meta.chat,
             start_id: None,
+            previous_harnesses: meta.previous_harnesses.clone(),
+            side_chat_of: side_title.is_some().then(|| meta.thread_id.clone()),
         };
         let mut state = ThreadState::new(created_at);
         state.last_activity = last_active;
@@ -6986,6 +7027,9 @@ impl ThreadManager {
             restored_parked: false,
             closed: false,
             waits: crate::thread_waits::ThreadWaits::default(),
+            title_generating: false,
+            rename_epoch: 0,
+            pull_request: None,
         };
         let summary = record.summary(&self.inner.options.settings, self.now());
         // The tick snapshots handles without the emit lock, so a handle that is
@@ -7081,6 +7125,8 @@ impl ThreadManager {
         let mut record = handle.lock().await;
         record.meta.title = title.to_owned();
         record.meta.title_source = TitleSource::Renamed;
+        // A regenerated title still being written lost to this name.
+        record.rename_epoch = record.rename_epoch.wrapping_add(1);
         let (summary, _) = self.inner.emit(&mut record, Vec::new(), Vec::new()).await?;
         Ok(summary)
     }
@@ -10655,6 +10701,12 @@ impl ThreadManager {
             // that refuses the write leaves the thread on its old harness with
             // its session intact instead of half-switched in memory.
             let previous = record.clone_for_switch();
+            record.meta.previous_harnesses =
+                crate::provider_switch::previous_harnesses_after(
+                    &record.meta.previous_harnesses,
+                    from,
+                    plan.harness,
+                );
             record.meta.harness = plan.harness;
             record.meta.agent_id = plan.agent_id.clone();
             record.meta.model = plan.model.clone();
@@ -11581,7 +11633,9 @@ impl ThreadManager {
             if snoozed && !filter.include_snoozed {
                 continue;
             }
-            if !filter.include_children && summary.parent_thread_id.is_some() {
+            if !filter.include_children
+                && (summary.parent_thread_id.is_some() || summary.side_chat_of.is_some())
+            {
                 continue;
             }
             if !filter.tabs.is_empty() && !filter.tabs.contains(&summary.tab) {
@@ -13426,6 +13480,9 @@ impl Inner {
                 restored_parked: false,
                 closed: false,
                 waits: crate::thread_waits::ThreadWaits::default(),
+                title_generating: false,
+                rename_epoch: 0,
+                pull_request: None,
             };
 
             // A claim written before a steer outlived the daemon. One the
@@ -20715,6 +20772,7 @@ fn expand_home(path: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    mod extras;
     mod lifecycle;
 
     use rein_harness::FakeHarness;

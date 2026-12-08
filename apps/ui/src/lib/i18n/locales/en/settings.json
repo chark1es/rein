@@ -1479,5 +1479,13 @@
     "confirmMachine_other": "{{name}} ({{count, number}} running)",
     "confirmMachineUnknown": "{{name}}",
     "confirmAction": "Update and restart"
+  },
+  "threadRows": {
+    "title": "Thread rows",
+    "lead": "What each sidebar row shows under its title, on this device. The status always shows.",
+    "project": "Project",
+    "branch": "Branch",
+    "pullRequest": "Pull request and checks",
+    "provider": "Earlier providers after a switch"
   }
 }

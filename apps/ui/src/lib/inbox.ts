@@ -246,6 +246,8 @@ export function partitionThreads(
 ): InboxPartition {
   const parts: InboxPartition = { pinned: [], active: [], working: [], snoozed: [], settled: [] };
   for (const thread of threads) {
+    // A side chat lives under its thread, never as a row of its own (ADR-112).
+    if (thread.side_chat_of != null) continue;
     parts[threadSection(thread, options.now, options.workingSection)].push(thread);
   }
   return {

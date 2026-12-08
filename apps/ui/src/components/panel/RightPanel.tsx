@@ -4,6 +4,8 @@ import { useTranslation } from "react-i18next";
 import { Tabs, TabsCount, TabsList, TabsPanel, TabsTab } from "@/components/ui/tabs";
 import { Tip } from "@/components/ui/tooltip";
 import { PreviewPanel } from "@/features/preview/PreviewPanel";
+import { SideChatPanel } from "@/features/sideChats/SideChatPanel";
+import { sideChatsOf } from "@/features/sideChats/sideChats";
 import { SubagentsPanel } from "@/features/subagents/SubagentsPanel";
 import { useSubagentCount } from "@/features/subagents/subagentStore";
 import type { ThreadSummary } from "@/gen";
@@ -18,7 +20,7 @@ function workspaceName(path: string): string {
   return path.split("/").filter(Boolean).at(-1) ?? path;
 }
 
-/** The one right panel: Changes, Files, Preview and Subagents for the active thread. */
+/** The one right panel: Changes, Files, Preview, Subagents and Side chat for the active thread. */
 export function RightPanel({ thread, ide = false }: { thread: ThreadSummary; ide?: boolean }) {
   const { t } = useTranslation("thread");
   const tab = useApp((state) => state.ui.layout.panelTab);
@@ -27,6 +29,9 @@ export function RightPanel({ thread, ide = false }: { thread: ThreadSummary; ide
   const changeCount = changes.changes?.files.length ?? 0;
   const subagents = useSubagentCount(thread.thread_id);
   const subagentTotal = subagents.total;
+  const sideChatCount = useApp(
+    (state) => sideChatsOf(state.threads, thread.thread_id).length,
+  );
   const preview = useApp((state) => state.ui.preview);
   const previewPath = preview?.threadId === thread.thread_id ? preview.path : null;
 
@@ -65,6 +70,14 @@ export function RightPanel({ thread, ide = false }: { thread: ThreadSummary; ide
                 <span className="q-pip" role="img" aria-label={t("panel.needsYou")} />
               ) : null}
             </TabsTab>
+            {/* Side chats (ADR-112) get a tab once the thread has one, or while
+                the person is asking the first. */}
+            {sideChatCount > 0 || tab === "side-chat" ? (
+              <TabsTab value="side-chat" className="shrink" title={t("panel.sideChat")}>
+                <span className="min-w-0 truncate">{t("panel.sideChat")}</span>
+                {sideChatCount > 0 ? <TabsCount>{formatNumber(sideChatCount)}</TabsCount> : null}
+              </TabsTab>
+            ) : null}
           </TabsList>
           <Tip label={t("panel.close")} command="panel.toggle">
             <button
@@ -102,6 +115,9 @@ export function RightPanel({ thread, ide = false }: { thread: ThreadSummary; ide
         </TabsPanel>
         <TabsPanel value="subagents">
           <SubagentsPanel thread={thread} />
+        </TabsPanel>
+        <TabsPanel value="side-chat">
+          <SideChatPanel thread={thread} />
         </TabsPanel>
       </Tabs>
     </aside>

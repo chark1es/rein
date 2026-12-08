@@ -55,6 +55,8 @@ import {
   useApp,
 } from "@/lib/store/appStore";
 import { cn } from "@/lib/utils";
+import { sendAsSideChat } from "@/features/sideChats/composerSideChat";
+import { useThreadExtras } from "@/features/threads/extras";
 import { ComposerMenu, type ComposerMenuRow } from "./ComposerMenu";
 import { ThreadControls } from "./ThreadControls";
 
@@ -216,6 +218,7 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
   // The labels are read from the catalogue when the list is built, so a
   // language switch must rebuild it.
   const language = useActiveLocale();
+  const threadExtras = useThreadExtras();
   // biome-ignore lint/correctness/useExhaustiveDependencies: language changes the labels composerCommands reads.
   const commands = useMemo(
     () =>
@@ -224,8 +227,9 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
         view,
         phone: isPhone,
         openPhonePanel,
+        sideChats: threadExtras,
       }),
-    [summary, terminalOpen, view, isPhone, language],
+    [summary, terminalOpen, view, isPhone, language, threadExtras],
   );
   const workspaceTarget = useMemo(
     () => ({ host: summary.host, workspace: summary.workspace_path }),
@@ -442,6 +446,12 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
     if (editing) {
       await saveEdit();
       return;
+    }
+    // `/btw <question>` and `/side <question>` ask in a side chat (ADR-112).
+    if (attachments.attachments.length === 0) {
+      const side = await sendAsSideChat(summary, text, threadExtras);
+      if (side === "asked") update("");
+      if (side !== "none") return;
     }
     if (!text.trim() && attachments.attachments.length === 0) return;
     setMenu(null);

@@ -72,6 +72,10 @@
     "newThread": {
       "label": "新しいスレッド",
       "hint": "{{project}} で開始"
+    },
+    "sideChat": {
+      "label": "サイドで質問する",
+      "hint": "/btw に続けて質問を送っても使えます"
     }
   },
   "controls": {

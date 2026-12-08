@@ -72,6 +72,10 @@
     "newThread": {
       "label": "新建对话",
       "hint": "在 {{project}} 中开始新对话"
+    },
+    "sideChat": {
+      "label": "提一个旁支问题",
+      "hint": "也可以发送 /btw 加上你的问题"
     }
   },
   "controls": {

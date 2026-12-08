@@ -1455,5 +1455,13 @@
     "confirmMachine_other": "{{name}}（{{count, number}} 个正在运行）",
     "confirmMachineUnknown": "{{name}}",
     "confirmAction": "更新并重启"
+  },
+  "threadRows": {
+    "title": "会话行",
+    "lead": "此设备上侧边栏每一行在标题下方显示的内容。状态始终显示。",
+    "project": "项目",
+    "branch": "分支",
+    "pullRequest": "拉取请求与检查",
+    "provider": "切换后之前使用的提供方"
   }
 }

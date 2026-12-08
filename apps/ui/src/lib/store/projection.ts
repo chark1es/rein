@@ -88,7 +88,16 @@ export type HarnessSwitchItem = {
   to: HarnessKind;
 };
 
+/** A quiet line where the thread moved to another project's folder (ADR-112). */
+export type ThreadMovedItem = {
+  kind: "thread_moved";
+  itemId: string;
+  from: string;
+  to: string;
+};
+
 export type TurnItem =
+  | ThreadMovedItem
   | MessageItem
   | ToolItem
   | ApprovalItem
@@ -420,6 +429,28 @@ export function foldEvent(
       // chronological place and keeps both neighbouring turns intact; the
       // same event folded twice is not shown twice.
       if (log.turns.some((turn) => turn.id === id)) return log;
+      log.turns.push({
+        id,
+        startedAt: at,
+        status: "completed",
+        items: [item],
+        usage: null,
+        changes: null,
+        divider: true,
+      });
+      return log;
+    }
+
+    case "thread_moved": {
+      // A move happens between turns, like a provider switch: its own row.
+      const id = `moved:${event.to}:${at}`;
+      if (log.turns.some((turn) => turn.id === id)) return log;
+      const item: ThreadMovedItem = {
+        kind: "thread_moved",
+        itemId: id,
+        from: event.from,
+        to: event.to,
+      };
       log.turns.push({
         id,
         startedAt: at,

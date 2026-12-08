@@ -25,11 +25,13 @@ import {
   toggleView,
 } from "@/lib/store/appStore";
 import { canStopWaiting, isWaiting } from "@/lib/waits";
+import { openSideChatAsk } from "@/features/sideChats/sideChatStore";
 
 export type ComposerCommandIcon =
   | "changes"
   | "ide"
   | "new-thread"
+  | "side-chat"
   | "stop"
   | "subagents"
   | "terminal";
@@ -53,6 +55,8 @@ export function composerCommands(
     view: "thread" | "ide";
     /** On a phone, Changes and Subagents belong to the panel sheet. */
     phone?: boolean;
+    /** The daemon answers side chats (`hello.thread_extras`, ADR-112). */
+    sideChats?: boolean;
     openPhonePanel?: (tab: PhonePanelTab) => void;
   },
 ): ComposerCommand[] {
@@ -74,6 +78,21 @@ export function composerCommands(
       keywords: "interrupt cancel stop",
       icon: "stop",
       run: () => void interruptThread(summary.thread_id),
+    });
+  }
+
+  // `/btw` and `/side` ask a quick question in a side chat (ADR-112). Typing
+  // `/btw <question>` and sending starts it directly; choosing it here opens
+  // the ask dialog.
+  if (options.sideChats && summary.side_chat_of == null) {
+    commands.push({
+      id: "thread.sideChat",
+      label: i18n.t("composer:commands.sideChat.label"),
+      hint: i18n.t("composer:commands.sideChat.hint"),
+      keywords: "btw side question aside fork",
+      icon: "side-chat",
+      opensDialogOrSheet: true,
+      run: () => openSideChatAsk(summary.thread_id),
     });
   }
 

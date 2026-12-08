@@ -1,0 +1,466 @@
+//! Thread extras (ADR-112): regenerate a title, move a thread to another
+//! project, turn a chat into a project, side chats, and the linked pull
+//! request a row shows.
+//!
+//! Each is a small operation on one record; the rules that decide them live
+//! here so `threads.rs` keeps only the hooks.
+
+use super::*;
+
+/// Longest side-chat question, in characters.
+pub const MAX_SIDE_QUESTION_CHARS: usize = 20_000;
+/// Longest side-chat title, in characters, before an ellipsis.
+const SIDE_TITLE_CHARS: usize = 80;
+
+/// The title a side chat gets from its question: the first non-empty line,
+/// cut at [`SIDE_TITLE_CHARS`].
+pub(crate) fn side_chat_title(question: &str) -> String {
+    let line = question
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or_default();
+    if line.chars().count() <= SIDE_TITLE_CHARS {
+        return line.to_owned();
+    }
+    let cut: String = line.chars().take(SIDE_TITLE_CHARS - 1).collect();
+    format!("{}…", cut.trim_end())
+}
+
+/// Why a thread cannot move to another project right now, if it cannot.
+///
+/// The same in-flight work that refuses a provider switch refuses a move: the
+/// next turn starts a fresh session in the new folder, so nothing may still
+/// belong to the old one.
+pub(crate) fn move_refusal(
+    running: bool,
+    queued: usize,
+    parked: bool,
+    resume_armed: bool,
+    approvals: usize,
+    starting: bool,
+) -> Option<&'static str> {
+    if running || parked || starting {
+        Some("A turn is running. Move the thread once it ends.")
+    } else if queued > 0 {
+        Some("Messages are waiting in the queue. Send or remove them, then move the thread.")
+    } else if resume_armed {
+        Some(
+            "The thread will resume after a usage limit. Cancel the resume, then move the thread.",
+        )
+    } else if approvals > 0 {
+        Some("The agent is waiting for an answer. Answer it, then move the thread.")
+    } else {
+        None
+    }
+}
+
+impl ThreadRecord {
+    fn move_refusal(&self) -> Option<&'static str> {
+        move_refusal(
+            self.active.is_some(),
+            self.meta.queued.len(),
+            self.meta.parked.is_some(),
+            self.scheduled_limit.is_some() || self.resume_at.is_some(),
+            self.pending_approvals.len(),
+            matches!(self.session, SessionSlot::Starting(_)),
+        )
+    }
+}
+
+impl ThreadManager {
+    /// Writes a new title with the title model (**Regenerate title**).
+    ///
+    /// The summary says `title_generating` while the model works, so every
+    /// client can show it. The model sees what a first title sees: the
+    /// thread's first prompt and its folder name. A rename that lands while
+    /// it works wins, and the generated title is dropped. The work runs in
+    /// its own task, so a client that disconnects cannot leave the flag set.
+    pub async fn regenerate_thread_title(
+        &self,
+        thread_id: &ThreadId,
+    ) -> Result<ThreadSummary, ManagerError> {
+        let Some(service) = self.inner.text_generation.get().cloned() else {
+            return Err(ManagerError::Refused {
+                message: "No title model is set up on this computer.".into(),
+                hint: Some("Pick a title model in Settings → Threads.".into()),
+            });
+        };
+        if !service.titles_enabled().await {
+            return Err(ManagerError::Refused {
+                message: "The title model is Off.".into(),
+                hint: Some("Pick a title model in Settings → Threads, then try again.".into()),
+            });
+        }
+        let handle = self.inner.handle(thread_id).await?;
+        let prompt = self
+            .inner
+            .journaled_history(thread_id)
+            .await?
+            .into_iter()
+            .find(|entry| {
+                entry.message.role == MessageRole::User && !entry.message.text.trim().is_empty()
+            })
+            .map(|entry| entry.message.text);
+        let Some(prompt) = prompt else {
+            return Err(ManagerError::Refused {
+                message: "This thread has no message to write a title from yet.".into(),
+                hint: Some("Send a message first, or rename the thread yourself.".into()),
+            });
+        };
+        let (epoch, workspace, harness) = {
+            let mut record = handle.lock().await;
+            if record.closed {
+                return Err(ManagerError::NotFound(format!(
+                    "thread {thread_id} is closed"
+                )));
+            }
+            if record.title_generating {
+                return Err(ManagerError::Conflict(
+                    "A new title is already being written for this thread.".into(),
+                ));
+            }
+            record.title_generating = true;
+            if let Err(error) = self.inner.emit(&mut record, Vec::new(), Vec::new()).await {
+                record.title_generating = false;
+                return Err(error);
+            }
+            (
+                record.rename_epoch,
+                record.meta.workspace_path.clone(),
+                record.meta.harness,
+            )
+        };
+        let inner = Arc::clone(&self.inner);
+        let id = thread_id.clone();
+        tokio::spawn(async move {
+            let generated = service.thread_title(&prompt, &workspace, harness).await;
+            inner.finish_title_regeneration(&id, epoch, generated).await
+        })
+        .await
+        .map_err(|error| ManagerError::Internal(format!("the title job stopped: {error}")))?
+    }
+
+    /// Moves a thread to another project's folder on the same host.
+    ///
+    /// The conversation moves; files stay where they are. The thread stops
+    /// owning its old worktree or chat folder (both are left on disk, and a
+    /// worktree is only ever removed when named), the provider session ends,
+    /// and the next turn starts a fresh one in `project_path` with a bounded
+    /// handoff of the conversation, exactly as after a provider switch. A
+    /// `ThreadMoved` divider tells every client what happened.
+    pub async fn move_thread_to_project(
+        &self,
+        thread_id: &ThreadId,
+        project_path: &str,
+    ) -> Result<ThreadSummary, ManagerError> {
+        let handle = self.inner.handle(thread_id).await?;
+        // The settings and switch gates keep a Send, a setting change or a
+        // provider switch from interleaving with the move.
+        let settings_lock = handle.lock().await.settings_lock.clone();
+        let _settings = settings_lock.lock().await;
+        let switch_lock = handle.lock().await.switch_lock.clone();
+        let _switch = switch_lock.lock().await;
+        let now = self.now();
+        let (summary, detached, retired) = {
+            let mut record = handle.lock().await;
+            if record.closed {
+                return Err(ManagerError::NotFound(format!(
+                    "thread {thread_id} is closed"
+                )));
+            }
+            if record.meta.parent_thread_id.is_some() || record.meta.side_chat_of.is_some() {
+                return Err(ManagerError::Refused {
+                    message: "A subagent or side chat moves with the thread it belongs to.".into(),
+                    hint: Some("Move the parent thread instead.".into()),
+                });
+            }
+            let from = record.meta.workspace_path.clone();
+            if same_folder(&from, project_path) {
+                return Err(ManagerError::InvalidRequest(
+                    "the thread already runs in that project".into(),
+                ));
+            }
+            if let Some(message) = record.move_refusal() {
+                return Err(ManagerError::Refused {
+                    message: message.into(),
+                    hint: None,
+                });
+            }
+            let previous = record.clone_for_switch();
+            let previous_linked = record.linked_worktree;
+            let previous_branch = record.branch.clone();
+            record.meta.workspace_path = project_path.to_owned();
+            // The thread no longer owns the checkout or chat folder it leaves.
+            record.meta.chat = false;
+            record.meta.worktree = None;
+            record.meta.worktree_identity = None;
+            record.linked_worktree =
+                crate::worktrees::git::is_linked_worktree(std::path::Path::new(project_path));
+            record.branch = None;
+            // The provider's conversation lives with the old folder; the next
+            // session starts fresh there and receives the history instead.
+            record.meta.resume_id = None;
+            record.meta.agent_fingerprint = None;
+            record.meta.handoff_pending = true;
+            if matches!(
+                record.meta.pending_rewind,
+                Some(rein_protocol::PendingRewind::Native { .. })
+            ) {
+                record.meta.pending_rewind = Some(rein_protocol::PendingRewind::Handoff);
+            }
+            if let Some(imported) = record.meta.imported.as_mut() {
+                imported.native_resume = false;
+            }
+            if let Some(forked) = record.meta.forked_from.as_mut() {
+                forked.native_fork = false;
+            }
+            // A late write from the session being left names the old
+            // generation and is refused.
+            record.meta.switch_generation = record.meta.switch_generation.saturating_add(1);
+            record.session_settings = None;
+            record.session_model = None;
+            record.context_window = None;
+            record.meta.context = None;
+            let wire = vec![Event::ThreadMoved {
+                thread_id: thread_id.clone(),
+                from,
+                to: project_path.to_owned(),
+            }];
+            let summary = match self.inner.emit(&mut record, Vec::new(), wire).await {
+                Ok((summary, _)) => summary,
+                Err(error) => {
+                    previous.restore(&mut record);
+                    record.linked_worktree = previous_linked;
+                    record.branch = previous_branch;
+                    return Err(error);
+                }
+            };
+            let generation = match &record.session {
+                SessionSlot::Live { generation, .. } => Some(*generation),
+                SessionSlot::None | SessionSlot::Starting(_) => None,
+            };
+            let detached = generation.and_then(|generation| record.detach_session(generation));
+            let retired: Vec<SharedSession> = std::mem::take(&mut record.dying_sessions)
+                .into_values()
+                .map(|dying| dying.session)
+                .collect();
+            (summary, detached, retired)
+        };
+        tracing::info!(%thread_id, at = %now, "thread moved to another project");
+        // Both gates are held through these shutdowns, so no next session can
+        // start beside one being ended.
+        if let Some(session) = detached
+            && let Err(error) = session.lock().await.shutdown().await
+        {
+            tracing::warn!(%thread_id, %error, "harness shutdown during a thread move failed");
+        }
+        for session in retired {
+            if let Err(error) = session.lock().await.shutdown().await {
+                tracing::warn!(%thread_id, %error, "a dying session could not be shut down during a thread move");
+            }
+        }
+        Ok(summary)
+    }
+
+    /// Stops treating a chat as a chat: its folder has become a project.
+    ///
+    /// Nothing moves on disk and the session keeps running in the same
+    /// folder, so this is allowed while a turn runs.
+    pub async fn turn_chat_into_project(
+        &self,
+        thread_id: &ThreadId,
+    ) -> Result<ThreadSummary, ManagerError> {
+        let handle = self.inner.handle(thread_id).await?;
+        let mut record = handle.lock().await;
+        if record.closed {
+            return Err(ManagerError::NotFound(format!(
+                "thread {thread_id} is closed"
+            )));
+        }
+        if !record.meta.chat {
+            return Err(ManagerError::InvalidRequest(
+                "only a chat can become a project".into(),
+            ));
+        }
+        record.meta.chat = false;
+        match self.inner.emit(&mut record, Vec::new(), Vec::new()).await {
+            Ok((summary, _)) => Ok(summary),
+            Err(error) => {
+                record.meta.chat = true;
+                Err(error)
+            }
+        }
+    }
+
+    /// The folder a chat thread runs in, for registering it as a project.
+    pub async fn chat_folder(&self, thread_id: &ThreadId) -> Result<String, ManagerError> {
+        let handle = self.inner.handle(thread_id).await?;
+        let record = handle.lock().await;
+        if !record.meta.chat {
+            return Err(ManagerError::InvalidRequest(
+                "only a chat can become a project".into(),
+            ));
+        }
+        Ok(record.meta.workspace_path.clone())
+    }
+
+    /// Asks a side question: forks `thread_id` at `turn_id` into a side chat
+    /// nested under it and sends `question` there.
+    ///
+    /// The parent is only read and may keep working. A side chat of a side
+    /// chat is refused: ask in the thread itself.
+    pub async fn start_side_chat(
+        &self,
+        thread_id: &ThreadId,
+        turn_id: &TurnId,
+        question: &str,
+    ) -> Result<ForkedThread, ManagerError> {
+        let question = question.trim();
+        if question.is_empty() {
+            return Err(ManagerError::InvalidRequest(
+                "a side question cannot be empty".into(),
+            ));
+        }
+        if question.chars().count() > MAX_SIDE_QUESTION_CHARS {
+            return Err(ManagerError::InvalidRequest(format!(
+                "a side question is at most {MAX_SIDE_QUESTION_CHARS} characters"
+            )));
+        }
+        {
+            let handle = self.inner.handle(thread_id).await?;
+            let record = handle.lock().await;
+            if record.meta.side_chat_of.is_some() {
+                return Err(ManagerError::Refused {
+                    message: "A side chat cannot have side chats of its own.".into(),
+                    hint: Some("Ask the question here, or in the main thread.".into()),
+                });
+            }
+        }
+        let forked = self
+            .fork_thread_as(thread_id, turn_id, Some(side_chat_title(question)))
+            .await?;
+        self.send_message(&forked.thread_id, question.to_owned(), Vec::new())
+            .await?;
+        let summary = self
+            .thread_summary(&forked.thread_id)
+            .await
+            .unwrap_or(forked.summary);
+        Ok(ForkedThread {
+            thread_id: forked.thread_id,
+            summary,
+        })
+    }
+
+    /// Records the newest linked pull request's last read state, publishing
+    /// the row only when what it shows changed.
+    pub async fn set_thread_pull_request(
+        &self,
+        thread_id: &ThreadId,
+        brief: Option<rein_protocol::ThreadPullRequestBrief>,
+    ) {
+        let Ok(handle) = self.inner.handle(thread_id).await else {
+            return;
+        };
+        let mut record = handle.lock().await;
+        // A brief with no read keeps what an earlier read of the same PR said.
+        let brief = brief.map(|mut brief| {
+            if brief.state.is_none()
+                && let Some(known) = record.pull_request.as_ref()
+                && known.number == brief.number
+                && known.repo == brief.repo
+            {
+                brief.state = known.state;
+                brief.checks = known.checks;
+                brief.web_url = known.web_url.clone();
+            }
+            brief
+        });
+        if record.closed || record.pull_request == brief {
+            return;
+        }
+        let previous = std::mem::replace(&mut record.pull_request, brief);
+        if let Err(error) = self.inner.emit(&mut record, Vec::new(), Vec::new()).await {
+            tracing::warn!(%thread_id, %error, "could not publish a pull request's state");
+            record.pull_request = previous;
+        }
+    }
+}
+
+impl Inner {
+    /// Ends one regeneration: clears the flag and applies the title unless a
+    /// rename landed since it started.
+    async fn finish_title_regeneration(
+        &self,
+        thread_id: &ThreadId,
+        epoch: u64,
+        generated: Result<String, TextGenerationError>,
+    ) -> Result<ThreadSummary, ManagerError> {
+        let handle = self.handle(thread_id).await?;
+        let mut record = handle.lock().await;
+        record.title_generating = false;
+        let failure = match generated {
+            Ok(title) if record.rename_epoch == epoch => {
+                record.meta.title = title;
+                record.meta.title_source = TitleSource::Generated;
+                None
+            }
+            // The person renamed the thread meanwhile: their name stays.
+            Ok(_) => None,
+            Err(error) => Some(error),
+        };
+        let (summary, _) = self.emit(&mut record, Vec::new(), Vec::new()).await?;
+        match failure {
+            None => Ok(summary),
+            Some(TextGenerationError::Disabled) => Err(ManagerError::Refused {
+                message: "The title model is Off.".into(),
+                hint: Some("Pick a title model in Settings → Threads, then try again.".into()),
+            }),
+            Some(error) => {
+                let proto = error.into_proto();
+                Err(ManagerError::Refused {
+                    message: format!("No new title was written: {}", proto.message),
+                    hint: proto.hint,
+                })
+            }
+        }
+    }
+}
+
+/// Whether two folder strings name the same folder, ignoring a trailing
+/// separator.
+fn same_folder(left: &str, right: &str) -> bool {
+    let trim = |path: &str| path.trim_end_matches(['/', '\\']).to_owned();
+    trim(left) == trim(right)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_side_chat_is_titled_by_its_question() {
+        assert_eq!(side_chat_title("\n  why is CI red?\nmore"), "why is CI red?");
+        let long = "a".repeat(200);
+        let title = side_chat_title(&long);
+        assert_eq!(title.chars().count(), SIDE_TITLE_CHARS);
+        assert!(title.ends_with('…'));
+    }
+
+    #[test]
+    fn a_running_turn_refuses_a_move() {
+        assert!(move_refusal(true, 0, false, false, 0, false).is_some());
+        assert!(move_refusal(false, 1, false, false, 0, false).is_some());
+        assert!(move_refusal(false, 0, true, false, 0, false).is_some());
+        assert!(move_refusal(false, 0, false, true, 0, false).is_some());
+        assert!(move_refusal(false, 0, false, false, 1, false).is_some());
+        assert!(move_refusal(false, 0, false, false, 0, true).is_some());
+        assert!(move_refusal(false, 0, false, false, 0, false).is_none());
+    }
+
+    #[test]
+    fn folders_compare_without_a_trailing_separator() {
+        assert!(same_folder("/work/app/", "/work/app"));
+        assert!(!same_folder("/work/app", "/work/api"));
+    }
+}

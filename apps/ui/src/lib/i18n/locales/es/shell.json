@@ -358,6 +358,10 @@
     "unsupportedVersion": {
       "message": "Esta app y el daemon no comparten una versión del protocolo.",
       "hint": "Actualiza rein en ambos lados y vuelve a conectar."
+    },
+    "threadExtrasUnsupported": {
+      "message": "Este daemon todavía no puede hacer eso con los hilos.",
+      "hint": "Actualiza rein en esa máquina para regenerar títulos, mover hilos y abrir chats laterales."
     }
   },
   "notifications": {

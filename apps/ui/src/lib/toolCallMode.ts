@@ -221,6 +221,7 @@ export function visibleTurnItems(
           case "limit":
           case "error":
           case "harness_switch":
+          case "thread_moved":
             return true;
           case "tool":
           case "plan":

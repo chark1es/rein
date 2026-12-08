@@ -107,7 +107,11 @@
       "autoSettleFollow": "Resolver este hilo según los ajustes",
       "snooze": "Posponer: {{choice}}",
       "snoozeCustom": "Posponer: personalizado…",
-      "memory": "Memoria"
+      "memory": "Memoria",
+      "regenerateTitle": "Regenerar título",
+      "sideChat": "Hacer una pregunta aparte…",
+      "moveToProject": "Mover a proyecto…",
+      "turnIntoProject": "Convertir el chat en proyecto"
     },
     "footer": {
       "move": "Mover",
