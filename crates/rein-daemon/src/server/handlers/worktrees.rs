@@ -22,6 +22,30 @@ pub(super) fn matches(request: &ClientRequest) -> bool {
     )
 }
 
+/// Whether the request answers from its own task.
+///
+/// A listing runs git in every tracked checkout and may take up to its git
+/// budget on a slow or wedged one. On the connection's receive loop it held
+/// every later request on that socket, so the thread list timed out and the
+/// app said it could not reach the daemon (ADR-099). It only reads, so its
+/// answer may overtake later frames.
+pub(in crate::server) fn defers_reply(request: &ClientRequest) -> bool {
+    matches!(request, ClientRequest::ListWorktrees)
+}
+
+/// Answers one deferred request, off the connection's receive loop.
+pub(in crate::server) async fn handle_deferred(
+    state: &crate::server::AppState,
+    request: ClientRequest,
+) -> Result<ResponseBody, ProtoError> {
+    match request {
+        ClientRequest::ListWorktrees => Ok(ResponseBody::Worktrees {
+            worktrees: state.worktrees.list().await,
+        }),
+        other => Err(crate::server::not_implemented(&other)),
+    }
+}
+
 /// Handles one worktree request.
 pub(super) async fn handle(
     conn: &Connection,

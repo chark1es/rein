@@ -6591,6 +6591,88 @@ async fn git_actions_answer_on_the_wire_and_never_block_the_socket() {
     daemon.stop().await;
 }
 
+/// A worktree listing stuck in git answers from its own task: the thread
+/// list on the same socket never waits for it (ADR-099). Before, a wedged
+/// git held the receive loop for the listing's whole git budget, the app's
+/// thread list timed out, and it said it could not reach the daemon.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_wedged_worktree_listing_never_holds_the_thread_list() {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let daemon = boot().await;
+    let host = host_id_for(&daemon).await;
+    let mut client = Client::connect(&daemon).await;
+    client.hello().await;
+
+    let repo = git_repo();
+    create_in_workspace(
+        &mut client,
+        host,
+        repo.path().to_str().unwrap(),
+        "Look around",
+        HarnessKind::ClaudeCode,
+        "fake-model",
+    )
+    .await;
+    client.wait_for_turn_completed().await;
+
+    // `HEAD` becomes a FIFO: every git that looks at this repository now
+    // waits in `open` for a writer, like a git that never starts.
+    let head = repo.path().join(".git/HEAD");
+    let saved = std::fs::read(&head).expect("read HEAD");
+    std::fs::remove_file(&head).expect("remove HEAD");
+    let made = std::process::Command::new("mkfifo")
+        .arg(&head)
+        .status()
+        .expect("run mkfifo");
+    assert!(made.success(), "mkfifo failed");
+
+    let listing = client.send(ClientRequest::ListWorktrees).await;
+    let threads = client
+        .send(ClientRequest::ListThreads {
+            filter: ThreadFilter::default(),
+        })
+        .await;
+    let first_reply = loop {
+        if let ServerFrame::Response { id, .. } = client.read_frame().await {
+            break id;
+        }
+    };
+    assert_eq!(
+        first_reply, threads,
+        "the thread list must not wait for a worktree listing stuck in git"
+    );
+
+    // Unwedge: a regular HEAD for every later git, then release the ones
+    // still waiting on the FIFO (opening it to write lets their open finish;
+    // they read an empty file and fail).
+    let fifo = repo.path().join(".git/HEAD.fifo");
+    std::fs::rename(&head, &fifo).expect("move the FIFO aside");
+    std::fs::write(&head, &saved).expect("restore HEAD");
+    let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop = Arc::clone(&done);
+    let release = std::thread::spawn(move || {
+        while !stop.load(std::sync::atomic::Ordering::SeqCst) {
+            // Succeeds only while a reader waits; closing it at once gives
+            // that reader end-of-file.
+            let _ = std::fs::OpenOptions::new()
+                .write(true)
+                .custom_flags(libc::O_NONBLOCK)
+                .open(&fifo);
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    });
+    let listed = client.response(listing).await.expect("the listing answers");
+    assert!(
+        matches!(listed, ResponseBody::Worktrees { .. }),
+        "unexpected ListWorktrees response: {listed:?}"
+    );
+    done.store(true, std::sync::atomic::Ordering::SeqCst);
+    let _ = release.join();
+    daemon.stop().await;
+}
+
 /// A PR opened the way the Git actions dialog opens one is linked to its
 /// thread, so the header badge and the PR page find it afterwards.
 #[tokio::test]
