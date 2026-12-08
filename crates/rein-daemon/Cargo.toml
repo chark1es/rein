@@ -62,6 +62,7 @@ tokio.workspace = true
 tokio-tungstenite.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
+unicode-normalization.workspace = true
 url.workspace = true
 uuid.workspace = true
 zip.workspace = true

@@ -3,7 +3,8 @@
 //!
 //! The query language matches the client's (`apps/ui/src/lib/threadSearch.ts`):
 //! words must all appear, in any order; a `"quoted phrase"` must appear as
-//! written. Case is ignored.
+//! written. Case is ignored, and so are accents on Latin letters
+//! ("configuracion" finds "Configuración"), as the client's `fold` does.
 //!
 //! A search walks completed messages newest first, in pages, and stops once it
 //! has found `limit` threads or read [`MAX_SCANNED_MESSAGES`] messages. The
@@ -13,6 +14,8 @@
 use std::collections::{HashMap, HashSet};
 
 use rein_protocol::{MessageRole, ThreadId, ThreadSearchHit, ThreadSearchHitKind};
+use unicode_normalization::UnicodeNormalization;
+use unicode_normalization::char::is_combining_mark;
 
 use crate::journal::{Journal, JournalError, JournaledMessage};
 use crate::pr_links::PrLinkRecord;
@@ -41,7 +44,7 @@ impl SearchQuery {
     /// Splits `raw` into words and `"quoted phrases"`. An unclosed quote runs
     /// to the end; typographic double quotes count as quotes.
     pub fn parse(raw: &str) -> Self {
-        let text = raw.to_lowercase().replace(['“', '”', '„'], "\"");
+        let text = fold_marks(&raw.to_lowercase()).replace(['“', '”', '„'], "\"");
         let mut query = Self::default();
         for (index, part) in text.split('"').enumerate() {
             if index % 2 == 0 {
@@ -83,12 +86,73 @@ impl SearchQuery {
     }
 }
 
-/// Lowercase with whitespace runs collapsed to one space.
+/// Lowercase, accents dropped from Latin letters, whitespace runs collapsed
+/// to one space.
 fn fold(text: &str) -> String {
-    text.to_lowercase()
+    fold_marks(&text.to_lowercase())
         .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ")
+}
+
+/// Whether `c` is a letter of the Latin script (the blocks that hold them).
+/// Only these lose their accents: other scripts keep their marks, so a
+/// Japanese voiced kana (が) never matches its plain form (か).
+fn is_latin(c: char) -> bool {
+    matches!(
+        c,
+        'A'..='Z'
+            | 'a'..='z'
+            | '\u{00AA}'
+            | '\u{00BA}'
+            | '\u{00C0}'..='\u{00D6}'
+            | '\u{00D8}'..='\u{00F6}'
+            | '\u{00F8}'..='\u{024F}'
+            | '\u{0250}'..='\u{02AF}'
+            | '\u{1D00}'..='\u{1D7F}'
+            | '\u{1E00}'..='\u{1EFF}'
+            | '\u{2C60}'..='\u{2C7F}'
+            | '\u{A720}'..='\u{A7FF}'
+            | '\u{AB30}'..='\u{AB6F}'
+            | '\u{FF21}'..='\u{FF3A}'
+            | '\u{FF41}'..='\u{FF5A}'
+    )
+}
+
+/// `text` with the combining marks that follow a Latin letter removed, the
+/// way the client folds (`NFD`, drop marks after Latin letters, `NFC`).
+fn fold_marks(text: &str) -> String {
+    if text.is_ascii() {
+        return text.to_owned();
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut after_latin = false;
+    for c in text.nfd() {
+        if is_combining_mark(c) {
+            if !after_latin {
+                out.push(c);
+            }
+            continue;
+        }
+        after_latin = is_latin(c);
+        out.push(c);
+    }
+    out.nfc().collect()
+}
+
+/// One character folded for locating a match in a snippet: lowercase, and a
+/// Latin letter without its accent. Always one character, so positions in
+/// the folded text are positions in the original.
+fn fold_char(c: char) -> char {
+    let lower = c.to_lowercase().next().unwrap_or(c);
+    if lower.is_ascii() {
+        return lower;
+    }
+    let mut parts = std::iter::once(lower).nfd();
+    match parts.next() {
+        Some(base) if is_latin(base) && parts.all(is_combining_mark) => base,
+        _ => lower,
+    }
 }
 
 /// A short excerpt of `text` around the query's first term, on one line,
@@ -96,12 +160,9 @@ fn fold(text: &str) -> String {
 pub fn snippet(text: &str, query: &SearchQuery) -> String {
     let line = text.split_whitespace().collect::<Vec<_>>().join(" ");
     let chars: Vec<char> = line.chars().collect();
-    // Lowercasing can change a character's length in other scripts, so the
-    // match is located on characters, not bytes.
-    let lower: Vec<char> = chars
-        .iter()
-        .map(|c| c.to_lowercase().next().unwrap_or(*c))
-        .collect();
+    // Lowercasing and folding can change a character's length in other
+    // scripts, so the match is located on characters, not bytes.
+    let lower: Vec<char> = chars.iter().map(|c| fold_char(*c)).collect();
     let at = query
         .lead()
         .and_then(|lead| {
@@ -265,6 +326,22 @@ mod tests {
         let phrase = SearchQuery::parse(r#""login page""#);
         assert!(phrase.matches("the login\n  page"));
         assert!(!phrase.matches("page login"));
+    }
+
+    #[test]
+    fn ignores_accents_on_latin_letters_only() {
+        // ADR-110: the daemon folds like the client's `fold`.
+        let query = SearchQuery::parse("configuracion");
+        assert!(query.matches("Abre la Configuración del proyecto"));
+        assert!(SearchQuery::parse("Configuración").matches("la configuracion"));
+        assert!(SearchQuery::parse(r#""creme brulee""#).matches("Crème  Brûlée"));
+        // Other scripts keep their marks: が is not か.
+        assert!(!SearchQuery::parse("か").matches("が"));
+        assert!(SearchQuery::parse("が").matches("が"));
+        // The snippet finds the folded match, not the start of the text.
+        let text = format!("{} Configuración {}", "a ".repeat(100), "b ".repeat(100));
+        let cut = snippet(&text, &SearchQuery::parse("configuracion"));
+        assert!(cut.contains("Configuración"), "{cut}");
     }
 
     #[test]
