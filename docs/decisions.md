@@ -6599,3 +6599,62 @@ page on the origin reaches the real APIs); a CSP `<meta>` in the build (cannot c
 `frame-ancestors` or `sandbox`, and the relay already knows the path); a service worker for
 offline (nothing safe to cache); a camera QR decoder (a new dependency for a flow same-account
 computers no longer need).
+
+## ADR-110: Work through threads like an inbox: search, next, find, quote
+
+**Status:** Accepted (2026-12-07). Parity with T3 Code's thread flow
+(`docs/user/thread-sidebar.md`, `keybindings.md`, `keyboard-focus.md`).
+
+**Problem.** Finding an older thread meant leaving the palette for a filter that matched titles
+only (the palette listed five recent threads); nothing searched message text, branches or linked
+pull requests. Sending a reply or settling a thread left the person on it, so clearing a list took
+an extra step per thread. A long thread had no find (the stream is virtualized and tool output
+folded, so the browser's find misses most of it), replies had no Copy, and quoting a reply meant
+copying, pasting and typing `>` by hand.
+
+**Decision.**
+
+- **One search language.** `lib/threadSearch.ts` parses words (all must appear, any order) and
+  `"exact phrases"` (words together), ignoring case and Latin accents. Cmd+K and the list filter
+  use it over every thread's title, branch, project, host, model and harness. Recent searches are
+  kept per device in `localStorage` (eight, newest first), offered while the palette is empty and
+  remembered when a result is opened.
+- **Message text and pull requests on the daemon.** The client does not hold unloaded threads'
+  messages, so `SearchThreads { query, before_seq, limit }` asks the daemon, behind
+  `hello.thread_search`; an older daemon gives title-and-fields search only. The daemon walks
+  completed messages newest first through a partial index (`idx_daemon_wire_events_messages`, on
+  `seq` where the event is a completed message), matches in Rust with the same rules, keeps each
+  thread's newest match, and stops at `limit` threads (default 20, at most 50) or 5,000 messages,
+  answering with `next_before_seq` to continue. System messages and child threads are left out.
+  Linked pull requests match by `#123`, `123`, `owner/repo#123` or the repository name. A palette
+  row found by a message opens the thread with find on the query.
+- **Next thread.** `features/threads/flow.ts` plans the next thread from the list as rendered
+  (`renderedThreadOrder`, which already drives Cmd+Alt+Down) at the moment of the action, skipping
+  settled and snoozed threads, and checks again when the action lands. Settling the open thread
+  (every path) wraps from the bottom; Cmd+Enter in an idle thread does not wrap and opens a new
+  draft in the same project after the last thread. While a turn runs, Cmd+Enter keeps its old
+  meaning (the opposite of Enter). With Enter set to insert lines, the chord is Cmd+Shift+Enter.
+  The phone layout does not advance.
+- **Find in thread** matches the thread's data, not the DOM: each match names a stream row, an
+  item and the occurrence within it. The stream scrolls the row into view, then the bar marks
+  matches with the CSS Custom Highlight API (no DOM changes) and centres the current one. A match
+  in a tool call shows that call (open, and listed even with tool calls hidden) only while find is
+  on it.
+- **Copy and quote.** A Copy button on every message copies its Markdown source. Selecting text
+  in one reply or plan offers **Quote in composer**, which hands a `>` quote to the composer
+  through the existing rewind hand-off (`appendToComposer`): below the draft, caret after it.
+- **Keyboard.** Chords only, all rebindable: Find in thread `mod+f` (hosted web `mod+shift+f`),
+  Back and Forward `mod+alt+←/→` (hosted web `mod+alt+[` and `]`), focus areas `mod+f6` and
+  `mod+f7` (sidebar, conversation, composer, right panel; `mod+shift+f6` already leaves the
+  terminal), maximize the right panel `mod+alt+e`, which opens it first if closed. Arrow keys move
+  between sidebar rows without opening them.
+- **Files panel.** Each file row has a menu: Preview (HTML and Markdown), Copy path, Copy relative
+  path, Download. Markdown files render in the Preview tab with the thread's Markdown renderer.
+
+**Rejected.** An FTS5 index over message text: the bounded, index-backed scan answers within one
+page for typical journals, needs no trigger or backfill migration, and keeps CJK substring
+matches that a word tokenizer would miss; revisit if search on very large journals is slow.
+Highlighting by wrapping text in `<mark>`: it changes the Markdown DOM that React owns. Shift+F6
+for the reverse focus cycle: it collides with the terminal's exit chord. T3's multi-select panel
+tabs and Cmd+Shift+T to reopen a closed tab: rein's panel tabs are fixed (nothing closes), and the
+chord is browser-reserved.

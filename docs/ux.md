@@ -493,9 +493,14 @@ message per thread. The mobile build does not send notifications yet and says so
 | Go to pull requests | `⌘⇧P` | `Ctrl+Shift+P` | Navigate |
 | Go to usage | `⌘⇧U` | `Ctrl+Shift+U` | Navigate |
 | Go to MCP servers and skills | `⌘⇧M` | `Ctrl+Shift+M` | Navigate |
+| Back (the page visited before) | `⌘⌥←` | `Ctrl+Alt+←` | Navigate |
+| Forward | `⌘⌥→` | `Ctrl+Alt+→` | Navigate |
+| Focus next area (sidebar, conversation, composer, right panel) | `⌘F6` | `Ctrl+F6` | Navigate |
+| Focus previous area | `⌘F7` | `Ctrl+F7` | Navigate |
 | Next thread | `⌘⌥↓` | `Ctrl+Alt+↓` | Navigate |
 | Previous thread | `⌘⌥↑` | `Ctrl+Alt+↑` | Navigate |
 | Focus the composer | `⌘L` | `Ctrl+L` | Thread |
+| Find in thread | `⌘F` | `Ctrl+F` | Thread |
 | Thread permissions | `⌘⇧A` | `Ctrl+Shift+A` | Thread |
 | Approve pending action | `⌘↵` | `Ctrl+Enter` | Thread |
 | Deny pending action | `⌘⌫` | `Ctrl+Backspace` | Thread |
@@ -516,6 +521,32 @@ message per thread. The mobile build does not send notifications yet and says so
 | Show changes | `⌘⇧D` | `Ctrl+Shift+D` | Panels |
 | Show subagents | `⌘J` | `Ctrl+J` | Panels |
 | Find a file | `⌘P` | `Ctrl+P` | Panels |
+| Maximize or restore the right panel (opens it if closed) | `⌘⌥E` | `Ctrl+Alt+E` | Panels |
+
+In the hosted web app, where a browser keeps these chords, Back and Forward are `⌘⌥[` and `⌘⌥]`
+(`Ctrl+Alt+[`/`]`) and Find in thread is `⌘⇧F` (`Ctrl+Shift+F`). Focus previous area is `F7`
+rather than `⇧F6` because `⌘⇧F6` already takes focus out of the terminal.
+
+### Working through threads like an inbox (ADR-110)
+
+- **Send and go to next.** In a thread with no turn running, `⌘↵` (`Ctrl+Enter`) sends and opens
+  the next thread in the sidebar's order; after the last thread it opens a new draft in the same
+  project (or a new chat after a chat). When the send key is already `⌘↵` (Settings → **Enter inserts a new line**), add `⇧`. While a turn runs, `⌘↵` keeps its meaning: the opposite of `↵`
+  (queue instead of steer, or steer instead of queue).
+- **Settle and go to next.** Settling the thread on screen, by the shortcut, the thread menu, the
+  row's Settle action, a sweep or the palette, opens the next thread once the daemon has settled
+  it. Next means the rows after it as the sidebar shows them, then the rows above it, skipping
+  settled and snoozed threads; with nothing left it opens a new draft. A failed settle stays put.
+  The phone layout returns to its inbox as before.
+- **Find in thread.** `⌘F` in the conversation opens a find bar that searches every loaded
+  message, plan and tool call, including rows scrolled out of view and folded tool output (the
+  matching call opens while find is on it, even with tool calls hidden). `↵` and `⇧↵` step through
+  matches, `Esc` closes. The IDE's editor keeps its own `⌘F`.
+- **Copy and quote.** Every message has a Copy button (the Markdown source). Selecting text in a
+  reply or plan offers **Quote in composer**, which adds it below the draft as a `>` quote with
+  the caret after it.
+- **The sidebar by keyboard.** `↑` and `↓` move between thread rows without opening them; `↵`
+  opens one; `⇧F10` or the context-menu key opens its menu.
 
 The desktop app quits with `⌘Q` (the macOS app menu) or `Ctrl+Q` (Windows and Linux, which have no app menu). Quit is not a rebindable command: it belongs to the app, not the view, and a command someone binds to `Ctrl+Q` wins over it. Closing the window never quits.
 
@@ -528,8 +559,7 @@ The palette is grouped, fuzzy, and context-aware: commands that apply to the foc
 | Group | Command | Shortcut | Notes |
 |---|---|---|---|
 | Threads | New thread… | `⌘⇧N` | Opens the "New thread in…" project chooser |
-| Threads | Search threads… | `/` | Searches title, host, harness, branch, latest message |
-| Threads | Open thread: “Fix flaky auth” | — | Dynamic, recent threads |
+| Threads | Open thread: “Fix flaky auth” | — | At rest, the two most recent threads. Typing searches every thread by title, branch, project, host and model, and (on a daemon that reports `thread_search`) message text and linked pull requests; `"exact phrase"` keeps words together. Recent searches show while the box is empty (per device). A message match opens the thread with find on it. |
 | Threads | Snooze (the soonest option) / Wake thread | `⌘⌥S` | Wake while snoozed; Custom… when no options are set |
 | Threads | Settle thread / Un-settle thread | `⌘⇧S` | The daemon says why it refuses (a running turn, a waiting approval) |
 | Threads | Pin thread / Unpin thread | `⌘⌥P` | Unpin may ask first (per device) |
