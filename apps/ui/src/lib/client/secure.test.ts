@@ -784,6 +784,191 @@ describe("secure transport while every path is down", () => {
   });
 });
 
+describe("secure transport admission confirmed beside the dial (ADR-113)", () => {
+  const lan = { kind: "direct" as const, endpoint: "ws://192.168.1.20:47810/secure" };
+
+  it("dials before Connect answers, and stays when Connect says the machine is on", async () => {
+    await withSockets(async () => {
+      let confirm: (ok: boolean) => void = () => undefined;
+      const { transport, frames } = start({
+        remote: remote([lan], "test.confirm.on"),
+        admit: async () => true,
+        confirmAdmission: () =>
+          new Promise<boolean>((resolve) => {
+            confirm = resolve;
+          }),
+      });
+      await waitFor(() => FakeSocket.opened.length === 1);
+      confirm(true);
+      await flush();
+      expect(frames).toEqual([]);
+      transport.close();
+    });
+  });
+
+  it("leaves a machine Connect says was switched off while the optimistic dial is in flight", async () => {
+    await withSockets(async () => {
+      let confirm: (ok: boolean) => void = () => undefined;
+      const { frames, opened } = start({
+        remote: remote([lan], "test.confirm.off"),
+        admit: async () => true,
+        confirmAdmission: () =>
+          new Promise<boolean>((resolve) => {
+            confirm = resolve;
+          }),
+      });
+      await waitFor(() => FakeSocket.instances.length === 1);
+      const socket = FakeSocket.instances[0] as FakeSocket;
+      socket.accept();
+
+      confirm(false);
+      await waitFor(() => frames.length === 1);
+      expect(frames[0]).toMatchObject({ code: 4403, error: { kind: "relayHostDisabled" } });
+      expect(socket.readyState).toBe(FakeSocket.CLOSED);
+      expect(opened()).toBe(0);
+    });
+  });
+});
+
+describe("secure transport on resume (ADR-113)", () => {
+  const lan = { kind: "direct" as const, endpoint: "ws://192.168.1.20:47810/secure" };
+  const online = (states: string[]) =>
+    JSON.stringify({
+      session_id: "11".repeat(16),
+      state: "online",
+      active: lan,
+      candidates: states.map((state) => ({ ...lan, state, rtt_ms: null, encrypted: true })),
+      switched: false,
+      detail: null,
+    });
+
+  /** An established LAN session whose socket is open; fake timers on. */
+  async function established(key: string) {
+    vi.useFakeTimers();
+    const started = start({ remote: remote([lan], key) });
+    await waitFor(() => FakeSocket.instances.length === 1);
+    const core = cores[0] as FakeCore;
+    const old = FakeSocket.instances[0] as FakeSocket;
+    old.accept();
+    (core.callbacks.ticket as (token: string) => void)("22".repeat(32));
+    (core.callbacks.status as (json: string) => void)(online(["active"]));
+    await flush();
+    return { ...started, core, old };
+  }
+
+  const answer = (socket: FakeSocket) => socket.onmessage?.({ data: new ArrayBuffer(8) });
+  const added = (core: FakeCore) => core.calls.filter(([name]) => name === "add_path");
+
+  it("dials nothing more when the socket answers within 150 ms (140 ms)", async () => {
+    await withSockets(async () => {
+      try {
+        const { transport, core, old } = await established("test.resume.140");
+        transport.resume();
+        expect(core.calls.some(([name]) => name === "redial_now")).toBe(true);
+        await vi.advanceTimersByTimeAsync(140);
+        answer(old);
+        await vi.advanceTimersByTimeAsync(500);
+        expect(added(core)).toEqual([]);
+        expect(FakeSocket.instances).toHaveLength(1);
+        transport.close();
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+  });
+
+  it("dials a replacement at 150 ms and withdraws the old socket once the replacement carries the session", async () => {
+    await withSockets(async () => {
+      try {
+        const { transport, core, old, frames } = await established("test.resume.dead");
+        transport.resume();
+        await vi.advanceTimersByTimeAsync(149);
+        expect(added(core)).toEqual([]);
+        await vi.advanceTimersByTimeAsync(1);
+        expect(added(core)).toEqual([["add_path", "direct", lan.endpoint]]);
+        expect(FakeSocket.instances).toHaveLength(2);
+        const replacement = FakeSocket.instances[1] as FakeSocket;
+        expect(replacement.url).toBe(lan.endpoint);
+        replacement.accept();
+        expect(core.calls).toContainEqual(["path_open", 1, expect.any(Number)]);
+
+        // The engine moved the session to the replacement.
+        (core.callbacks.status as (json: string) => void)(online(["ready", "active"]));
+        await flush();
+        expect(core.calls).toContainEqual(["remove_path", 0, expect.any(Number)]);
+        expect(old.readyState).toBe(FakeSocket.CLOSED);
+        expect(replacement.readyState).toBe(FakeSocket.OPEN);
+        expect(frames).toEqual([]);
+        transport.close();
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+  });
+
+  it("withdraws the replacement when the old socket answers first (200 ms)", async () => {
+    await withSockets(async () => {
+      try {
+        const { transport, core, old } = await established("test.resume.200");
+        transport.resume();
+        await vi.advanceTimersByTimeAsync(150);
+        const replacement = FakeSocket.instances[1] as FakeSocket;
+        replacement.accept();
+        await vi.advanceTimersByTimeAsync(50);
+        answer(old);
+        // The replacement joined as a standby: the old socket answered its
+        // wake probe before the replacement was ready, so the engine kept it.
+        (core.callbacks.status as (json: string) => void)(online(["active", "ready"]));
+        await flush();
+        expect(core.calls).toContainEqual(["remove_path", 1, expect.any(Number)]);
+        expect(replacement.readyState).toBe(FakeSocket.CLOSED);
+        expect(old.readyState).toBe(FakeSocket.OPEN);
+        transport.close();
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+  });
+
+  it("keeps one session through a resume during an in-flight send, sending it once", async () => {
+    await withSockets(async () => {
+      try {
+        const { transport, core, frames } = await established("test.resume.send");
+        transport.send("in-flight");
+        transport.resume();
+        await vi.advanceTimersByTimeAsync(150);
+        (FakeSocket.instances[1] as FakeSocket).accept();
+        (core.callbacks.status as (json: string) => void)(online(["ready", "active"]));
+        await flush();
+        // The send was handed to the session once; moving it to the new
+        // socket is the session layer's job, never a second send.
+        expect(core.calls.filter(([name]) => name === "send")).toHaveLength(1);
+        expect(cores).toHaveLength(1);
+        expect(frames).toEqual([]);
+        transport.close();
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+  });
+
+  it("does not race before the session exists", async () => {
+    await withSockets(async () => {
+      vi.useFakeTimers();
+      try {
+        const { transport } = start({ remote: remote([lan], "test.resume.early") });
+        await waitFor(() => cores.length === 1);
+        transport.resume();
+        await vi.advanceTimersByTimeAsync(1_000);
+        expect(added(cores[0] as FakeCore)).toEqual([]);
+        transport.close();
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+  });
+});
+
 describe("secure transport when the daemon refuses the resume", () => {
   it("starts a fresh session at once, without closing, when nobody saw it open", async () => {
     await withSockets(async () => {

@@ -599,6 +599,13 @@ const LATENCY_REFRESH_MS = 15_000;
 const SESSION_EXPIRY_WINDOW_MS = 5_000;
 /** How long a wake probe (foreground, network change) waits for an answer. */
 const WAKE_PROBE_MS = 3_000;
+/**
+ * A page hidden at least this long counts as a resume from the background
+ * when it is shown again: its socket may have died without a close, so the
+ * transport races a replacement beside it (ADR-113). A shorter switch only
+ * probes. The phone shell's own resume event always counts.
+ */
+export const LONG_BACKGROUND_MS = 10_000;
 /** A frame this recent proves the link alive; a wake needs no probe then. */
 const WAKE_FRESH_MS = 1_000;
 /**
@@ -797,8 +804,12 @@ export class ReinClient {
   /** Retry as soon as the browser says the network or the app is back. */
   private wakeListenersInstalled = false;
   private readonly onWake = (): void => this.wake();
-  /** A network change or an app resume: the paths may be gone, re-dial them. */
+  /** A network change: the paths may be gone, re-dial them. */
   private readonly onNetworkWake = (): void => this.wake({ redial: true });
+  /** The phone app came back to the foreground (ADR-113). */
+  private readonly onAppResumed = (): void => this.wake({ redial: true, resume: true });
+  /** When the page was last hidden, for {@link LONG_BACKGROUND_MS}. */
+  private hiddenAt: number | null = null;
   /**
    * Numbers each socket attempt. Events carry the number of the socket they
    * came from, so one from a socket that was already replaced never
@@ -812,9 +823,15 @@ export class ReinClient {
   /** The transport reported `degraded`: it is re-dialing within its grace. */
   private transportDegraded = false;
   private readonly onVisibilityChange = (): void => {
-    if (typeof document !== "undefined" && document.visibilityState === "visible") {
-      this.wake();
+    if (typeof document === "undefined") return;
+    if (document.visibilityState !== "visible") {
+      this.hiddenAt ??= Date.now();
+      return;
     }
+    const hiddenFor = this.hiddenAt === null ? 0 : Date.now() - this.hiddenAt;
+    this.hiddenAt = null;
+    if (hiddenFor >= LONG_BACKGROUND_MS) this.wake({ redial: true, resume: true });
+    else this.wake();
   };
   private stopped = false;
   private fatal = false;
@@ -1853,17 +1870,22 @@ export class ReinClient {
    *
    * A closed socket retries at once with the backoff reset. A socket the
    * client believes is open may have died while the device slept, so it is
-   * asked something cheap; no answer within 3 s and it is replaced.
+   * asked something cheap; no answer within 3 s and it is replaced. After a
+   * resume from the background (`resume`), the transport also dials a
+   * replacement beside the socket when it has not answered within 150 ms,
+   * keeping the session, so a dead socket costs one connect rather than
+   * a probe timeout first (ADR-113).
    */
-  wake(options: { redial?: boolean } = {}): void {
+  wake(options: { redial?: boolean; resume?: boolean } = {}): void {
     if (this.stopped || this.fatal) return;
     if (this.socketOpen) {
       if (!this.handshaken) return;
       // A network change or an app resume re-dials even on a fresh socket:
       // the paths it used may belong to the network that just went away.
-      if (options.redial) this.transport?.redialNow?.();
+      if (options.resume && this.transport?.resume) this.transport.resume();
+      else if (options.redial || options.resume) this.transport?.redialNow?.();
       if (Date.now() - this.lastInboundAt < WAKE_FRESH_MS) return;
-      this.probeLink(WAKE_PROBE_MS, false, options.redial === true);
+      this.probeLink(WAKE_PROBE_MS, false, options.redial === true || options.resume === true);
       return;
     }
     this.retryImmediately();
@@ -1904,7 +1926,7 @@ export class ReinClient {
     if (hasWindow) {
       window.addEventListener("online", this.onNetworkWake);
       window.addEventListener("focus", this.onWake);
-      window.addEventListener(APP_RESUMED_EVENT, this.onNetworkWake);
+      window.addEventListener(APP_RESUMED_EVENT, this.onAppResumed);
       window.addEventListener(CREDENTIALS_CHANGED_EVENT, this.onCredentialsChanged);
     }
     if (hasDocument) {
@@ -1923,7 +1945,7 @@ export class ReinClient {
     if (typeof window !== "undefined") {
       window.removeEventListener("online", this.onNetworkWake);
       window.removeEventListener("focus", this.onWake);
-      window.removeEventListener(APP_RESUMED_EVENT, this.onNetworkWake);
+      window.removeEventListener(APP_RESUMED_EVENT, this.onAppResumed);
       window.removeEventListener(CREDENTIALS_CHANGED_EVENT, this.onCredentialsChanged);
     }
     if (typeof document !== "undefined") {
