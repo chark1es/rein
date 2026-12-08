@@ -59,5 +59,7 @@ while more than one is connected.
 ## Cost
 
 Computers in the background check their connection once a minute instead of every 10 seconds, so
-each one costs a sixth of the idle traffic of the computer in front. Their threads' live text is
-not drawn unless you open them.
+each one costs a sixth of the idle traffic of the computer in front. Each computer sends this
+device the live text of only the threads you have open on it, so one you are not reading sends
+just each turn's start and end and its thread list changes, never the words. A quick reconnect to
+a computer that has not restarted keeps its thread list instead of reading it again.

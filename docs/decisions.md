@@ -7549,7 +7549,8 @@ the subscribe had just replayed every change since the list was read (ADR-094).
   phone looking at an idle thread would keep its cursor far behind and turn every resume into a
   long replay or a `snapshot_required` reload.
 - The client's set is the keys of `state.logs`: the open thread, recently opened ones and
-  read-ahead ones. It therefore follows the bounded-logs rule above: a log dropped by the
+  read-ahead ones. With every computer connected at once (ADR-115) each computer's connection
+  follows the logs held for that computer, by its own ids. It therefore follows the bounded-logs rule above: a log dropped by the
   16-log cap or the read-ahead trim leaves the set, and a pinned one (`logPinned`) stays. It is synced on every store change, so `loadThread` (which adds the log before
   its first `get_thread`) names the thread first, and the daemon handles a connection's requests
   in order. A thread this device starts is shown from an optimistic log that moves to the real id
@@ -7793,19 +7794,42 @@ while more than one is connected; choosing one brings it to the front and lists 
 probes a quiet link every 60 s instead of every 10 s and never refreshes its shown latency
 (`ReinClient.setBackground`); brought to the front after a quiet longer than the front allows, it
 asks once, plainly, rather than calling the link dead. Measured over a quiet hour
-(`client.test.ts`): 360 frames for the computer in front, 60 for each one in the background, so
-three computers in the background cost half of a second front. A background computer's streamed
-tokens for threads nobody here has open change no state and draw nothing
-(`appStore.machines.test.ts`). The startup bundle grows by the registry's code only. To keep
+(`client.test.ts`, again after ADR-114's wire was merged in): 360 frames sent for the computer in
+front, 60 for each one in the background, so three computers in the background cost half of a
+second front; the thread watch adds none while nothing is opened or closed (`watch_threads` goes
+out only when a set changes, and a subscribe carries it). What a computer sends back is bounded the
+same way: one in the back that nobody has a thread open on follows no thread, so another thread's
+turn reaches this device as its turn start and end, its summaries and watermarks, never its
+tokens. In the daemon's budget test (`a_connection_that_follows_other_threads_gets_no_transcript_detail`)
+a turn reached such a connection as 7 events (a start, 5 summaries, an end), 1 watermark and 0
+bytes of transcript detail (the test harness's turn is short); a long stream adds at most 4
+watermarks a second. Tokens an older daemon still sends for a thread nobody here has open change
+no state and draw nothing (`appStore.machines.test.ts`). The startup bundle grows by the registry's code only. To keep
 room in the 900 KB budget, Settings and the Move to project / side question dialogs load when
 first opened (`lazyPanes.tsx`, as ADR-114's screens do): startup went from 899.7 KB to
 850.6 KB gzip.
 
-**Where it meets the per-thread subscriptions (#215).** Today every client subscribes to all
-topics, so a background computer still receives its threads' tokens, which the store discards
-unless a log for that thread is kept. With per-thread subscriptions a background client should
-subscribe to summaries only, and a computer leaving the front should either keep the subscriptions
-of its kept logs or mark them to catch up (`settleLoadingLogs` is the place).
+**Where it meets the per-thread subscriptions (ADR-114's wire).** Each computer's connection
+follows its own threads, and nothing else. Its set is the daemon's own ids of the logs held for
+that computer: the store's `logs` while it is in front, its copy's (`elsewhere[key].logs`)
+otherwise (`followedThreadIdsOf`). A merged-list id (`thread@@machine`) names nothing on a daemon
+and is never sent. Each client's `followThreads` reads that set when its subscribe goes out, so a
+reconnect of any computer, in front or not, is replayed only its own open threads' detail. The
+last set sent is kept per client (`watchedKeys`), and every store change checks every connected
+computer's set (`syncThreadWatch`) and sends `watch_threads` to the ones whose set changed. Logs
+move with their computer when another comes to the front, so a swap changes no set by itself;
+what is opened, read ahead or dropped afterwards changes only that computer's set. A computer in
+the back that nobody has a thread open on follows none: it streams summaries, turn starts and ends,
+approvals and alerts, and a watermark (at most one per 250 ms) in place of the tokens. A thread
+this device started whose log is adopted while its computer is in the back is read whole once
+that computer is in front, on its own connection (ADR-114's fresh read).
+
+The warm resume of ADR-114 is per computer too. The front keeps its marks (`listedHostKey`,
+`listedBootId`); each computer in the back keeps its own (`BackgroundMachine.listed`,
+`listedBoot`, and the host key of its last hello). A background reconnect with a replayed gap to
+the same daemon run keeps its list; a restarted daemon (a new boot id) or a skipped gap reads it
+again. A background reconnect never reads, keeps or drops the front's list, and its marks travel
+with it when it comes to the front (`adoptKeptSession`).
 
 **Seams for the next steps.** Pinning and renaming computers (`reind name`) extend `MachineInfo`
 and the order of `connectedMachines`; continuing a thread on another computer needs two connected
