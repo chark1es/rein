@@ -34,6 +34,7 @@ describe("Phone Settings list", () => {
       "Appearance",
       "Notifications",
       "Chat",
+      "Voice",
       "Shortcuts",
       "Threads",
       "Scheduled tasks",

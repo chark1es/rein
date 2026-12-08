@@ -38,7 +38,8 @@
       "labs": "Labs",
       "account": "Cuenta y relay",
       "access": "Compartir y acceso",
-      "memory": "Memoria"
+      "memory": "Memoria",
+      "voice": "Voz"
     },
     "addMcp": "Añadir servidor MCP",
     "mcpServers": "Servidores MCP",
@@ -1519,5 +1520,40 @@
     "confirmMachine_other": "{{name}} ({{count, number}} en curso)",
     "confirmMachineUnknown": "{{name}}",
     "confirmAction": "Actualizar y reiniciar"
+  },
+  "voice": {
+    "title": "Voz",
+    "lead": "Dicta en el editor con el botón del micrófono o su atajo. El texto entra en tu borrador en el cursor; no se envía nada hasta que lo envíes.",
+    "deviceGroup": "En este dispositivo",
+    "engine": "Transcribir con",
+    "engines": {
+      "auto": "Automático",
+      "browser": "Este navegador",
+      "host": "El host",
+      "off": "Desactivado"
+    },
+    "status": {
+      "browser": "Se usa el reconocimiento de voz de este navegador; el fabricante del navegador procesa el audio. Se guarda en este dispositivo.",
+      "host": "Se graba aquí y se transcribe en el host con {{generator}}. El audio se borra en cuanto vuelve el texto.",
+      "off": "El dictado está desactivado en este dispositivo; el botón del micrófono está oculto.",
+      "browserUnsupported": "Este navegador o aplicación no tiene un reconocimiento de voz que funcione. Elige El host, o usa Chrome, Edge o Safari.",
+      "hostNotSetUp": "El host aún no tiene un generador para el dictado. Elige uno abajo para mostrar el botón del micrófono.",
+      "recorderUnsupported": "Esta aplicación no puede grabar audio aquí, así que el host no puede transcribir.",
+      "nothing": "Aquí todavía nada puede convertir voz en texto. Configura un generador en el host abajo."
+    },
+    "shortcut": "Atajo",
+    "escHint": "Vuelve a pulsarlo para detener. Esc descarta una grabación, y cambiar de hilo también.",
+    "hostGroup": "En el host",
+    "hostLead": "El host envía las grabaciones al endpoint /audio/transcriptions de un generador de texto compatible con OpenAI, con la clave que guarda; la clave nunca sale del host. Añade generadores en Ajustes → Proveedores.",
+    "generator": "Generador",
+    "generatorNone": "Ninguno (dictado en el host desactivado)",
+    "noGenerators": "Este host todavía no tiene un generador de texto compatible con OpenAI.",
+    "model": "Modelo de transcripción",
+    "modelHint": "El id del modelo de voz a texto del proveedor, no su modelo de chat.",
+    "needsModel": "Indica el modelo de transcripción para guardar.",
+    "language": "Idioma",
+    "languageHint": "Un código de dos letras como en o ja. Déjalo vacío para detectar el idioma.",
+    "offline": "Conéctate al host para ver y cambiar sus ajustes de dictado.",
+    "loadFailed": "No se pudieron leer los ajustes de dictado del host."
   }
 }

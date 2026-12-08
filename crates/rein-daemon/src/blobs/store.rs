@@ -560,6 +560,61 @@ impl BlobStore {
         row_to_info(&row)
     }
 
+    /// Metadata and the whole content of one committed blob, for the daemon's
+    /// own use (a dictation recording it transcribes).
+    ///
+    /// A blob larger than `max` is refused from its recorded size, before a
+    /// byte of it is read into memory.
+    pub async fn read_at_most(
+        &self,
+        id: &AttachmentId,
+        max: u64,
+    ) -> Result<(BlobInfo, Vec<u8>), BlobError> {
+        let info = self.info(id).await?;
+        if info.size > max {
+            return Err(BlobError::TooLarge {
+                size: info.size,
+                max,
+            });
+        }
+        let path = self.blob_path(id);
+        let bytes = tokio::task::spawn_blocking(move || std::fs::read(path))
+            .await
+            .map_err(|error| BlobError::Io(std::io::Error::other(error)))??;
+        Ok((info, bytes))
+    }
+
+    /// Deletes a committed blob now if nothing uses it: no thread references
+    /// it and no send holds it. A dictation recording is gone once its text
+    /// is back, instead of waiting for the sweep. Returns whether it went.
+    pub async fn discard_if_unused(&self, id: &AttachmentId) -> Result<bool, BlobError> {
+        let mut transaction = self.pool.begin().await?;
+        let deleted = sqlx::query(
+            "DELETE FROM blobs WHERE id = ? AND refcount <= 0 \
+             AND NOT EXISTS (SELECT 1 FROM blob_holds WHERE blob_id = ?) \
+             AND NOT EXISTS (SELECT 1 FROM blob_thread_refs WHERE blob_id = ? AND refs > 0)",
+        )
+        .bind(id.as_str())
+        .bind(id.as_str())
+        .bind(id.as_str())
+        .execute(&mut *transaction)
+        .await?
+        .rows_affected()
+            > 0;
+        if deleted {
+            sqlx::query("DELETE FROM blob_thread_refs WHERE blob_id = ?")
+                .bind(id.as_str())
+                .execute(&mut *transaction)
+                .await?;
+        }
+        transaction.commit().await?;
+        if deleted {
+            let _ = std::fs::remove_file(self.blob_path(id));
+            let _ = std::fs::remove_file(self.thumbnail_path(id));
+        }
+        Ok(deleted)
+    }
+
     /// Metadata and bytes for a `GetBlob` response.
     pub async fn download(
         &self,
@@ -1230,6 +1285,76 @@ mod tests {
             sniff_mime(b"hello", None, "notes").unwrap(),
             "application/octet-stream"
         );
+    }
+
+    /// Commits a blob row and its file directly, as an upload would.
+    async fn committed(store: &BlobStore, id: &AttachmentId) -> PathBuf {
+        sqlx::query(
+            "INSERT INTO blobs (id, name, mime, size, created_at, refcount) \
+             VALUES (?, 'r.webm', 'audio/webm', 3, ?, 0)",
+        )
+        .bind(id.as_str())
+        .bind(Utc::now().to_rfc3339())
+        .execute(&store.pool)
+        .await
+        .unwrap();
+        let path = store.blob_path(id);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, b"abc").unwrap();
+        path
+    }
+
+    #[tokio::test]
+    async fn discard_if_unused_keeps_a_blob_that_a_thread_or_a_send_still_uses() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = BlobStore::open(
+            dir.path().join("blobs"),
+            dir.path().join("attachments"),
+            1 << 20,
+            Duration::ZERO,
+        )
+        .await
+        .unwrap();
+        let thread = ThreadId::new("th_discard");
+
+        // A message in a thread references it: kept until released.
+        let retained = AttachmentId::new("ab".to_owned() + &"1".repeat(62));
+        let path = committed(&store, &retained).await;
+        store.retain(&thread, &retained).await.unwrap();
+        assert!(!store.discard_if_unused(&retained).await.unwrap());
+        assert!(path.exists());
+        store.release(&thread, &retained).await.unwrap();
+        assert!(store.discard_if_unused(&retained).await.unwrap());
+        assert!(!path.exists());
+
+        // A send holds it before its append confirms: kept while held.
+        let held = AttachmentId::new("cd".to_owned() + &"2".repeat(62));
+        let path = committed(&store, &held).await;
+        sqlx::query("INSERT INTO blob_holds (holder, blob_id, thread_id) VALUES ('send-1', ?, ?)")
+            .bind(held.as_str())
+            .bind(thread.as_str())
+            .execute(&store.pool)
+            .await
+            .unwrap();
+        assert!(!store.discard_if_unused(&held).await.unwrap());
+        assert!(path.exists());
+        sqlx::query("DELETE FROM blob_holds WHERE holder = 'send-1'")
+            .execute(&store.pool)
+            .await
+            .unwrap();
+        assert!(store.discard_if_unused(&held).await.unwrap());
+        assert!(!path.exists());
+
+        // A positive refcount alone keeps it too.
+        let counted = AttachmentId::new("ef".to_owned() + &"3".repeat(62));
+        let path = committed(&store, &counted).await;
+        sqlx::query("UPDATE blobs SET refcount = 1 WHERE id = ?")
+            .bind(counted.as_str())
+            .execute(&store.pool)
+            .await
+            .unwrap();
+        assert!(!store.discard_if_unused(&counted).await.unwrap());
+        assert!(path.exists());
     }
 
     #[tokio::test]

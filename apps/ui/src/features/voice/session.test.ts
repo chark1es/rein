@@ -1,0 +1,263 @@
+// @vitest-environment jsdom
+
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+
+const mocks = vi.hoisted(() => ({
+  request: vi.fn(),
+  uploads: [] as Array<{
+    file: File;
+    cancelled: boolean;
+    resolve: (blob: { id: string } | null) => void;
+  }>,
+}));
+
+vi.mock("@/lib/store/appStore", () => ({
+  getClient: () => ({ request: mocks.request }),
+}));
+
+vi.mock("../attachments/upload", () => {
+  /** An upload the test finishes by hand. */
+  class FakeUploader {
+    private readonly record;
+    private readonly done: Promise<{ id: string } | null>;
+    constructor(_client: unknown, file: File) {
+      let resolve: (blob: { id: string } | null) => void = () => undefined;
+      this.done = new Promise((settle) => {
+        resolve = settle;
+      });
+      this.record = { file, cancelled: false, resolve };
+      mocks.uploads.push(this.record);
+    }
+    start() {
+      return this.done;
+    }
+    cancel() {
+      this.record.cancelled = true;
+    }
+    getSnapshot() {
+      return { failure: null };
+    }
+  }
+  return { AttachmentUploader: FakeUploader, describeUploadFailure: () => null };
+});
+
+import { type DictationCallbacks, microphoneFailure, startDictation } from "./session";
+
+class FakeTrack {
+  stopped = false;
+  stop() {
+    this.stopped = true;
+  }
+}
+
+/** A MediaRecorder the test drives: data, errors and stops on demand. */
+class FakeRecorder {
+  static last: FakeRecorder | null = null;
+  static isTypeSupported = () => true;
+  state: "inactive" | "recording" = "inactive";
+  mimeType = "audio/webm";
+  ondataavailable: ((event: { data: Blob }) => void) | null = null;
+  onstop: (() => void) | null = null;
+  onerror: (() => void) | null = null;
+  constructor(readonly stream: unknown) {
+    FakeRecorder.last = this;
+  }
+  start() {
+    this.state = "recording";
+  }
+  stop() {
+    if (this.state === "inactive") return;
+    this.state = "inactive";
+    this.ondataavailable?.({ data: new Blob(["audio"], { type: "audio/webm" }) });
+    this.onstop?.();
+  }
+}
+
+let tracks: FakeTrack[] = [];
+let getUserMedia: ReturnType<typeof vi.fn>;
+
+function callbacks() {
+  return {
+    onPhase: vi.fn(),
+    onText: vi.fn(),
+    onFailure: vi.fn(),
+  } satisfies DictationCallbacks;
+}
+
+/** Lets queued promise callbacks run. */
+async function settle() {
+  for (let index = 0; index < 5; index += 1) await Promise.resolve();
+}
+
+beforeEach(() => {
+  tracks = [new FakeTrack()];
+  getUserMedia = vi.fn(async () => ({ getTracks: () => tracks }));
+  Object.defineProperty(navigator, "mediaDevices", {
+    configurable: true,
+    value: { getUserMedia },
+  });
+  (globalThis as { MediaRecorder?: unknown }).MediaRecorder = FakeRecorder;
+  FakeRecorder.last = null;
+  mocks.request.mockReset();
+  mocks.request.mockResolvedValue({ type: "ack" });
+  mocks.uploads.length = 0;
+});
+
+afterEach(() => {
+  delete (globalThis as { MediaRecorder?: unknown }).MediaRecorder;
+});
+
+describe("a recording the host transcribes", () => {
+  it("tells the host to delete a recording discarded as its upload finished", async () => {
+    const out = callbacks();
+    const session = startDictation("host", "en", out);
+    await settle();
+    session.finish();
+    await settle();
+    expect(mocks.uploads).toHaveLength(1);
+
+    // Esc lands while the commit is on its way; the host still gets the blob.
+    session.discard();
+    mocks.uploads[0]?.resolve({ id: "blob-recording" });
+    await settle();
+
+    expect(mocks.request).toHaveBeenCalledWith({
+      type: "discard_recording",
+      blob: "blob-recording",
+    });
+    expect(mocks.request).not.toHaveBeenCalledWith(
+      expect.objectContaining({ type: "transcribe_audio" }),
+      expect.anything(),
+    );
+    expect(out.onText).not.toHaveBeenCalled();
+    expect(tracks[0]?.stopped).toBe(true);
+  });
+
+  it("transcribes with a wait a little longer than the host's own deadline", async () => {
+    mocks.request.mockResolvedValue({ type: "transcription", text: "ship it" });
+    const out = callbacks();
+    const session = startDictation("host", "en", out);
+    await settle();
+    session.finish();
+    await settle();
+    mocks.uploads[0]?.resolve({ id: "blob-recording" });
+    await settle();
+    expect(mocks.request).toHaveBeenCalledWith(
+      { type: "transcribe_audio", blob: "blob-recording" },
+      { timeoutMs: 130_000 },
+    );
+    expect(out.onText).toHaveBeenCalledWith("ship it");
+  });
+
+  it("ends with a message, sending nothing, when the recorder fails", async () => {
+    const out = callbacks();
+    startDictation("host", "en", out);
+    await settle();
+    FakeRecorder.last?.onerror?.();
+    await settle();
+    expect(out.onFailure).toHaveBeenCalledWith({ kind: "interrupted" });
+    expect(out.onText).not.toHaveBeenCalled();
+    expect(mocks.uploads).toHaveLength(0);
+    expect(tracks[0]?.stopped).toBe(true);
+    expect(FakeRecorder.last?.state).toBe("inactive");
+  });
+
+  it("fails with a message, releasing the microphone, when the recorder refuses to start", async () => {
+    const start = FakeRecorder.prototype.start;
+    FakeRecorder.prototype.start = () => {
+      throw new Error("NotSupportedError");
+    };
+    try {
+      const out = callbacks();
+      const session = startDictation("host", "en", out);
+      await settle();
+      expect(out.onFailure).toHaveBeenCalledWith({ kind: "service" });
+      expect(tracks[0]?.stopped).toBe(true);
+      // A stop afterwards has nothing to transcribe and sends nothing.
+      session.finish();
+      await settle();
+      expect(out.onText).not.toHaveBeenCalled();
+      expect(mocks.request).not.toHaveBeenCalled();
+    } finally {
+      FakeRecorder.prototype.start = start;
+    }
+  });
+
+  it("ends with a message when the recorder stops by itself", async () => {
+    const out = callbacks();
+    startDictation("host", "en", out);
+    await settle();
+    // The microphone went away: the recorder stops without being asked.
+    FakeRecorder.last?.stop();
+    await settle();
+    expect(out.onFailure).toHaveBeenCalledWith({ kind: "interrupted" });
+    expect(mocks.uploads).toHaveLength(0);
+    expect(tracks[0]?.stopped).toBe(true);
+  });
+
+  it("says there is no microphone instead of blaming permission", async () => {
+    getUserMedia.mockRejectedValueOnce(new DOMException("none", "NotFoundError"));
+    const out = callbacks();
+    startDictation("host", "en", out);
+    await settle();
+    expect(out.onFailure).toHaveBeenCalledWith({ kind: "noMicrophone" });
+
+    expect(microphoneFailure(new DOMException("no", "NotAllowedError"))).toEqual({
+      kind: "permission",
+    });
+  });
+
+  it("finishes empty when stopped before the microphone opened", async () => {
+    let open: (stream: unknown) => void = () => undefined;
+    getUserMedia.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          open = resolve;
+        }),
+    );
+    const out = callbacks();
+    const session = startDictation("host", "en", out);
+    session.finish();
+    open({ getTracks: () => tracks });
+    await settle();
+    expect(out.onText).toHaveBeenCalledWith("");
+    expect(tracks[0]?.stopped).toBe(true);
+  });
+});
+
+describe("the browser's speech engine", () => {
+  type Recognition = {
+    onerror: ((event: { error: string }) => void) | null;
+    onend: (() => void) | null;
+  };
+  let last: Recognition | null = null;
+
+  beforeEach(() => {
+    class FakeRecognition {
+      onresult = null;
+      onerror = null;
+      onend = null;
+      constructor() {
+        last = this as unknown as Recognition;
+      }
+      start() {}
+      stop() {}
+      abort() {}
+    }
+    (window as unknown as { webkitSpeechRecognition?: unknown }).webkitSpeechRecognition =
+      FakeRecognition;
+  });
+
+  afterEach(() => {
+    delete (window as unknown as { webkitSpeechRecognition?: unknown }).webkitSpeechRecognition;
+  });
+
+  it("reports a missing microphone, not an empty transcript", () => {
+    const out = callbacks();
+    startDictation("browser", "en", out);
+    last?.onerror?.({ error: "audio-capture" });
+    last?.onend?.();
+    expect(out.onFailure).toHaveBeenCalledWith({ kind: "noMicrophone" });
+    expect(out.onText).not.toHaveBeenCalled();
+  });
+});

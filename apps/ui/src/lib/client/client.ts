@@ -329,107 +329,123 @@ type ResponseOfRest<T extends ClientRequest["type"]> = T extends "hello" | "list
                                                                                                                     }
                                                                                                                   >
                                                                                                                 : T extends
-                                                                                                                      | "get_guest_sharing"
-                                                                                                                      | "share_thread_with_guest"
+                                                                                                                      | "get_dictation_settings"
+                                                                                                                      | "set_dictation_settings"
                                                                                                                   ? Extract<
                                                                                                                       ResponseBody,
                                                                                                                       {
-                                                                                                                        type: "guest_sharing";
+                                                                                                                        type: "dictation_settings";
                                                                                                                       }
                                                                                                                     >
-                                                                                                                  : T extends
-                                                                                                                        | "get_guest_settings"
-                                                                                                                        | "set_guest_settings"
+                                                                                                                  : T extends "transcribe_audio"
                                                                                                                     ? Extract<
                                                                                                                         ResponseBody,
                                                                                                                         {
-                                                                                                                          type: "guest_settings";
+                                                                                                                          type: "transcription";
                                                                                                                         }
                                                                                                                       >
-                                                                                                                    : T extends "rename_thread"
+                                                                                                                    : T extends
+                                                                                                                          | "get_guest_sharing"
+                                                                                                                          | "share_thread_with_guest"
                                                                                                                       ? Extract<
                                                                                                                           ResponseBody,
                                                                                                                           {
-                                                                                                                            type: "thread_renamed";
+                                                                                                                            type: "guest_sharing";
                                                                                                                           }
                                                                                                                         >
                                                                                                                       : T extends
-                                                                                                                            | "get_network_access"
-                                                                                                                            | "set_network_access"
+                                                                                                                            | "get_guest_settings"
+                                                                                                                            | "set_guest_settings"
                                                                                                                         ? Extract<
                                                                                                                             ResponseBody,
                                                                                                                             {
-                                                                                                                              type: "network_access";
+                                                                                                                              type: "guest_settings";
                                                                                                                             }
                                                                                                                           >
-                                                                                                                        : T extends
-                                                                                                                              | "list_direct_devices"
-                                                                                                                              | "revoke_direct_device"
+                                                                                                                        : T extends "rename_thread"
                                                                                                                           ? Extract<
                                                                                                                               ResponseBody,
                                                                                                                               {
-                                                                                                                                type: "direct_devices";
+                                                                                                                                type: "thread_renamed";
                                                                                                                               }
                                                                                                                             >
-                                                                                                                          : T extends "create_direct_pairing"
+                                                                                                                          : T extends
+                                                                                                                                | "get_network_access"
+                                                                                                                                | "set_network_access"
                                                                                                                             ? Extract<
                                                                                                                                 ResponseBody,
                                                                                                                                 {
-                                                                                                                                  type: "direct_pairing_offer";
+                                                                                                                                  type: "network_access";
                                                                                                                                 }
                                                                                                                               >
-                                                                                                                            : T extends "get_acp_agent"
+                                                                                                                            : T extends
+                                                                                                                                  | "list_direct_devices"
+                                                                                                                                  | "revoke_direct_device"
                                                                                                                               ? Extract<
                                                                                                                                   ResponseBody,
                                                                                                                                   {
-                                                                                                                                    type: "acp_agent_spec";
+                                                                                                                                    type: "direct_devices";
                                                                                                                                   }
                                                                                                                                 >
-                                                                                                                              : T extends "list_acp_agents"
+                                                                                                                              : T extends "create_direct_pairing"
                                                                                                                                 ? Extract<
                                                                                                                                     ResponseBody,
                                                                                                                                     {
-                                                                                                                                      type: "acp_agents";
+                                                                                                                                      type: "direct_pairing_offer";
                                                                                                                                     }
                                                                                                                                   >
-                                                                                                                                : T extends
-                                                                                                                                      | "add_acp_agent"
-                                                                                                                                      | "update_acp_agent"
+                                                                                                                                : T extends "get_acp_agent"
                                                                                                                                   ? Extract<
                                                                                                                                       ResponseBody,
                                                                                                                                       {
-                                                                                                                                        type: "acp_agent";
+                                                                                                                                        type: "acp_agent_spec";
                                                                                                                                       }
                                                                                                                                     >
-                                                                                                                                  : T extends "probe_acp_agent"
+                                                                                                                                  : T extends "list_acp_agents"
                                                                                                                                     ? Extract<
                                                                                                                                         ResponseBody,
                                                                                                                                         {
-                                                                                                                                          type: "acp_agent_probe";
+                                                                                                                                          type: "acp_agents";
                                                                                                                                         }
                                                                                                                                       >
                                                                                                                                     : T extends
-                                                                                                                                          | "queue_message"
-                                                                                                                                          | "get_thread_queue"
-                                                                                                                                      ? T extends "queue_message"
+                                                                                                                                          | "add_acp_agent"
+                                                                                                                                          | "update_acp_agent"
+                                                                                                                                      ? Extract<
+                                                                                                                                          ResponseBody,
+                                                                                                                                          {
+                                                                                                                                            type: "acp_agent";
+                                                                                                                                          }
+                                                                                                                                        >
+                                                                                                                                      : T extends "probe_acp_agent"
                                                                                                                                         ? Extract<
                                                                                                                                             ResponseBody,
                                                                                                                                             {
-                                                                                                                                              type: "queue_updated";
+                                                                                                                                              type: "acp_agent_probe";
                                                                                                                                             }
                                                                                                                                           >
-                                                                                                                                        : Extract<
-                                                                                                                                            ResponseBody,
-                                                                                                                                            {
-                                                                                                                                              type: "thread_queue";
-                                                                                                                                            }
-                                                                                                                                          >
-                                                                                                                                      : Extract<
-                                                                                                                                          ResponseBody,
-                                                                                                                                          {
-                                                                                                                                            type: "ack";
-                                                                                                                                          }
-                                                                                                                                        >;
+                                                                                                                                        : T extends
+                                                                                                                                              | "queue_message"
+                                                                                                                                              | "get_thread_queue"
+                                                                                                                                          ? T extends "queue_message"
+                                                                                                                                            ? Extract<
+                                                                                                                                                ResponseBody,
+                                                                                                                                                {
+                                                                                                                                                  type: "queue_updated";
+                                                                                                                                                }
+                                                                                                                                              >
+                                                                                                                                            : Extract<
+                                                                                                                                                ResponseBody,
+                                                                                                                                                {
+                                                                                                                                                  type: "thread_queue";
+                                                                                                                                                }
+                                                                                                                                              >
+                                                                                                                                          : Extract<
+                                                                                                                                              ResponseBody,
+                                                                                                                                              {
+                                                                                                                                                type: "ack";
+                                                                                                                                              }
+                                                                                                                                            >;
 
 export type ResponseOf<T extends ClientRequest["type"]> = T extends "memory"
   ? Extract<

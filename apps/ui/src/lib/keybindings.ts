@@ -50,6 +50,7 @@ export type CommandId =
   | "panel.subagents"
   | "panel.files"
   | "composer.attach"
+  | "composer.dictate"
   | "thread.steerQueuedMessage"
   | "thread.editQueuedMessage";
 
@@ -366,6 +367,14 @@ export const COMMANDS: readonly CommandSpec[] = [
     group: "Thread",
     binding: "mod+u",
     webBinding: "mod+shift+'",
+    inInputs: true,
+  },
+  {
+    // T3 Code's dictation chord is Cmd+Shift+D, which rein gives the Changes
+    // panel; V for voice is free in every browser and OS rein runs on.
+    id: "composer.dictate",
+    group: "Thread",
+    binding: "mod+alt+v",
     inInputs: true,
   },
   {

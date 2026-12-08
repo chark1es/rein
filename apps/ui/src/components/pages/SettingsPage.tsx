@@ -62,6 +62,7 @@ import {
 } from "@/features/threads/ThreadSettings";
 import { AboutSettings } from "@/features/updates/AboutSettings";
 import { AutoResumeSettings } from "@/features/usage/AutoResumeSettings";
+import { VoiceSettings } from "@/features/voice/VoiceSettings";
 import { WorktreeSettings } from "@/features/worktrees/WorktreeSettings";
 import { useIsPhone } from "@/hooks/use-media-query";
 import {
@@ -990,6 +991,7 @@ const FORMS: Record<string, () => React.ReactNode> = {
   appearance: AppearanceForm,
   notifications: NotificationsForm,
   chat: ChatForm,
+  voice: VoiceSettings,
   shortcuts: ShortcutsForm,
   account: LiveAccountForm,
   labs: GuestSettingsForm,
