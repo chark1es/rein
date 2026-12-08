@@ -41,7 +41,7 @@ function device(id: string, kind: ConnectDevice["kind"], extra: Partial<ConnectD
 }
 
 const phone = device("phone", "mobile");
-const computer = device("daemon", "daemon", { name: "DAPHOKINGPC", machine_id: "machine-1" });
+const computer = device("daemon", "daemon", { name: "STUDIO-PC", machine_id: "machine-1" });
 const app = device("app", "desktop", { host_machine_id: "machine-1" });
 
 function relayError(code: string, status: number, hint: string | null = null) {

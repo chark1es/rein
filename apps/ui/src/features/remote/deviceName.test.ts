@@ -64,10 +64,10 @@ describe("an app's device name", () => {
   }
 
   it("comes from the shell, never from the WebView's engine", async () => {
-    // WebView2 on Windows says Edge; the computer is DAPHOKINGPC.
-    const invoke = vi.fn(async () => ({ name: "DAPHOKINGPC", platform: "windows" }));
+    // WebView2 on Windows says Edge; the computer is STUDIO-PC.
+    const invoke = vi.fn(async () => ({ name: "STUDIO-PC", platform: "windows" }));
     stubShell(invoke, UA.edgeWindows);
-    await expect(deviceLabel()).resolves.toEqual({ name: "DAPHOKINGPC", platform: "windows" });
+    await expect(deviceLabel()).resolves.toEqual({ name: "STUDIO-PC", platform: "windows" });
     expect(invoke).toHaveBeenCalledWith("device_info");
 
     // Android's WebView says Chrome; the phone is a Pixel 9.

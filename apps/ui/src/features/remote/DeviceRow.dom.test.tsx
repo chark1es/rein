@@ -140,14 +140,14 @@ describe("DeviceRow for a computer with the rein app on it (ADR-100)", () => {
     ...laptop,
     id: "daemon_1",
     kind: "daemon",
-    name: "DAPHOKINGPC",
+    name: "STUDIO-PC",
     machine_id: "machine_1",
     platform: "windows",
   };
   const app: ConnectDevice = {
     ...laptop,
     id: "app_1",
-    name: "DAPHOKINGPC",
+    name: "STUDIO-PC",
     platform: "windows",
     host_machine_id: "machine_1",
   };
@@ -168,7 +168,7 @@ describe("DeviceRow for a computer with the rein app on it (ADR-100)", () => {
         </tbody>
       </table>,
     );
-    expect(screen.getByText("DAPHOKINGPC")).toBeTruthy();
+    expect(screen.getByText("STUDIO-PC")).toBeTruthy();
     expect(screen.getByText("Includes the rein app")).toBeTruthy();
     expect(screen.getByText("Computer")).toBeTruthy();
     expect(screen.queryByText("Daemon")).toBeNull();
@@ -176,7 +176,7 @@ describe("DeviceRow for a computer with the rein app on it (ADR-100)", () => {
     fireEvent.click(screen.getByRole("button", { name: "Revoke" }));
     expect(
       screen.getByText(
-        "DAPHOKINGPC leaves your account, along with the rein app on it. Your other devices can't reach it until it signs in again.",
+        "STUDIO-PC leaves your account, along with the rein app on it. Your other devices can't reach it until it signs in again.",
       ),
     ).toBeTruthy();
     const dialog = screen.getByRole("alertdialog");

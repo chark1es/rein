@@ -2,7 +2,7 @@
  * What this device is called on rein-connect (ADR-100).
  *
  * The desktop and phone apps ask their own shell (`device_info`): the
- * computer's host name ("DAPHOKINGPC"), the phone's model ("Pixel 9"),
+ * computer's host name ("STUDIO-PC"), the phone's model ("Pixel 9"),
  * "iPhone". Their WebView's user agent says only which browser engine the
  * shell embeds (Edge's WebView2 on Windows, Chrome's on Android), which is
  * how a desktop came to be called "rein · Edge", so it is never read for

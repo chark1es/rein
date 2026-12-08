@@ -276,7 +276,7 @@ mod tests {
             "s".repeat(86)
         );
         format!(
-            r#"{{"connectUrl":"https://rein.spwnd.dev","user":{{"id":"0193","email":"person@example.test","avatar_url":"https://avatars.example.test/{}"}},"device":{{"id":"0194","name":"DAPHOKINGPC","proof_public_key":"{}","scopes":["view","approve","terminal","files","admin"]}},"tokens":{{"access_token":"{jwt}","refresh_token":"{refresh}","expires_in":600,"token_type":"Bearer"}},"expires_at":1}}"#,
+            r#"{{"connectUrl":"https://rein.spwnd.dev","user":{{"id":"0193","email":"person@example.test","avatar_url":"https://avatars.example.test/{}"}},"device":{{"id":"0194","name":"STUDIO-PC","proof_public_key":"{}","scopes":["view","approve","terminal","files","admin"]}},"tokens":{{"access_token":"{jwt}","refresh_token":"{refresh}","expires_in":600,"token_type":"Bearer"}},"expires_at":1}}"#,
             "a".repeat(120),
             "k".repeat(43),
         )

@@ -79,7 +79,7 @@ function stubDesktop(
 ) {
   const invoke = async (command: string, args: Record<string, string> = {}) => {
     const id = `${args.service}/${args.account}`;
-    if (command === "device_info") return { name: "DAPHOKINGPC", platform: "windows" };
+    if (command === "device_info") return { name: "STUDIO-PC", platform: "windows" };
     if (command === "keychain_get") {
       if (failReads.has(args.account ?? "")) throw new Error("the keychain is busy");
       return keychain.get(id) ?? null;
@@ -150,7 +150,7 @@ describe("the desktop's rein-connect session across a restart", () => {
     // The refresh names this computer by its host name, not "Edge".
     expect(bodies[0]).toEqual({
       refresh_token: token("refresh", "first"),
-      device_name: "DAPHOKINGPC",
+      device_name: "STUDIO-PC",
       platform: "windows",
     });
     // The rotation reached the keychain before anything used the new token.

@@ -1396,7 +1396,7 @@ mod tests {
         let device: ConnectDevice = serde_json::from_value(serde_json::json!({
             "id": "d1",
             "kind": "desktop",
-            "name": "DAPHOKINGPC",
+            "name": "STUDIO-PC",
             "machine_id": null,
             "proof_public_key": "p",
             "noise_static_public_key": "n",

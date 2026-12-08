@@ -6611,7 +6611,7 @@ ADR-097 (who may remove devices).
 
 Three things went wrong for one person on 2.3.0. The desktop app came back signed out of
 rein-connect every time it was reopened, and the phone came back as a new device. One PC showed in
-Devices twice (`desktop "rein · Edge"` and `daemon "DAPHOKINGPC"`), the phone as `rein · Chrome`.
+Devices twice (`desktop "rein · Edge"` and `daemon "STUDIO-PC"`), the phone as `rein · Chrome`.
 And removing a device from the phone said to pair the device again.
 
 **Why the desktop reopened signed out.** Windows Credential Manager holds at most 2560 bytes in an

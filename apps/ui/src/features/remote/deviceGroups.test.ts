@@ -27,12 +27,12 @@ function device(id: string, kind: ConnectDevice["kind"], extra: Partial<ConnectD
 
 // One PC: the daemon it signed in (ADR-096) and the desktop app on it.
 const daemon = device("daemon", "daemon", {
-  name: "DAPHOKINGPC",
+  name: "STUDIO-PC",
   machine_id: "machine-1",
   last_seen: "2026-12-08T03:00:00Z",
 });
 const app = device("app", "desktop", {
-  name: "DAPHOKINGPC",
+  name: "STUDIO-PC",
   host_machine_id: "machine-1",
   last_seen: "2026-12-08T04:11:48.5Z",
 });

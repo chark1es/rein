@@ -79,8 +79,8 @@ mod tests {
     #[test]
     fn a_host_name_loses_its_domain() {
         assert_eq!(
-            clean_host_name("DAPHOKINGPC").as_deref(),
-            Some("DAPHOKINGPC")
+            clean_host_name("STUDIO-PC").as_deref(),
+            Some("STUDIO-PC")
         );
         assert_eq!(
             clean_host_name("Charless-MacBook-Pro.local\n").as_deref(),

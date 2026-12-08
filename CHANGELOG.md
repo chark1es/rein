@@ -27,7 +27,7 @@ All notable changes to rein are recorded here. The format follows
   instead of rotating it against each other.
 - **One computer is one device, with a real name.** A PC signed in through the desktop app showed up
   twice in Devices (the app and the computer). It is now one row, "Includes the rein app", counted
-  once. Devices are named after what they are: the computer's name ("DAPHOKINGPC"), the phone's
+  once. Devices are named after what they are: the computer's name ("STUDIO-PC"), the phone's
   model ("Pixel 9"), or the browser and system ("Chrome on Windows"), never "rein · Edge". Devices
   signed in under the old names get the new ones on their own within minutes, unless you renamed
   them. Removing a computer removes the rein app on it too; signing the app out on that computer
