@@ -44,7 +44,6 @@
 //! parsing. Session/protocol mapping lives in [`crate::acp`].
 
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 use async_trait::async_trait;
 use rein_protocol::{HarnessKind, RuntimeMode};

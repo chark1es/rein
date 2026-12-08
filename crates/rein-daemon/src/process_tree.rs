@@ -23,6 +23,9 @@ use std::process::{Child, Command};
 use std::sync::Arc;
 use std::sync::Mutex;
 
+#[cfg(windows)]
+use rein_harness::process_job::Job;
+
 /// Takes this process's standard input and leaves an empty one in its place.
 ///
 /// Returns the original input as a file that no child inherits. Every child
@@ -59,7 +62,7 @@ struct Killer {
     #[cfg(unix)]
     group: libc::pid_t,
     #[cfg(windows)]
-    job: Option<Arc<imp::Job>>,
+    job: Option<Arc<Job>>,
 }
 
 impl Killer {
@@ -150,7 +153,7 @@ pub(crate) struct ChildTree {
     registry: &'static Registry,
     id: Option<u64>,
     #[cfg(windows)]
-    job: Option<Arc<imp::Job>>,
+    job: Option<Arc<Job>>,
 }
 
 impl ChildTree {
@@ -192,7 +195,26 @@ impl ChildTree {
         };
         #[cfg(windows)]
         let mut tree = {
-            let (child, job) = imp::spawn_in_job(command, &mut spawn)?;
+            use std::os::windows::io::AsRawHandle;
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            // Not kill-on-close: a child that finished normally may leave a
+            // detached helper behind on purpose (`git gc --auto`). A timeout
+            // or the daemon's exit ends them ([`end_running_trees`]); a
+            // normal finish does not.
+            let (child, job) = rein_harness::process_job::spawn_in_job(
+                false,
+                CREATE_NO_WINDOW,
+                &mut |flags| {
+                    command.creation_flags(flags);
+                    spawn(command)
+                },
+                &|child: &Child| Some((child.as_raw_handle(), child.id())),
+                &mut |child: &mut Child| {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                },
+            )?;
             Self {
                 child,
                 registry,
@@ -320,23 +342,12 @@ mod imp {
     use std::fs::{File, OpenOptions};
     use std::io;
     use std::os::windows::io::{AsRawHandle, FromRawHandle, IntoRawHandle, RawHandle};
-    use std::os::windows::process::CommandExt;
-    use std::process::{Child, Command};
 
     use windows_sys::Win32::Foundation::{
         CloseHandle, DUPLICATE_SAME_ACCESS, DuplicateHandle, HANDLE, INVALID_HANDLE_VALUE,
     };
     use windows_sys::Win32::System::Console::{GetStdHandle, STD_INPUT_HANDLE, SetStdHandle};
-    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
-        CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
-    };
-    use windows_sys::Win32::System::JobObjects::{
-        AssignProcessToJobObject, CreateJobObjectW, TerminateJobObject,
-    };
-    use windows_sys::Win32::System::Threading::{
-        CREATE_NO_WINDOW, CREATE_SUSPENDED, GetCurrentProcess, OpenThread, ResumeThread,
-        THREAD_SUSPEND_RESUME,
-    };
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
     pub(super) unsafe fn take_stdin() -> io::Result<File> {
         // SAFETY: plain Win32 calls on this process's own handles; the
@@ -375,114 +386,6 @@ mod imp {
             // pipe, even as a stray handle.
             CloseHandle(current);
             Ok(private)
-        }
-    }
-
-    /// A job object that holds one child and everything it starts.
-    ///
-    /// Not kill-on-close: a child that finished normally may leave a detached
-    /// helper behind on purpose (`git gc --auto`). A timeout or the daemon's
-    /// exit ends them ([`super::end_running_trees`]); a normal finish does
-    /// not.
-    pub(super) struct Job(HANDLE);
-
-    // SAFETY: a job handle is a kernel handle, usable from any thread.
-    unsafe impl Send for Job {}
-    // SAFETY: as above; TerminateJobObject is thread-safe.
-    unsafe impl Sync for Job {}
-
-    impl Job {
-        pub(super) fn terminate(&self) {
-            // SAFETY: a valid job handle this value owns.
-            unsafe { TerminateJobObject(self.0, 1) };
-        }
-    }
-
-    impl Drop for Job {
-        fn drop(&mut self) {
-            // SAFETY: closed once, here.
-            unsafe { CloseHandle(self.0) };
-        }
-    }
-
-    /// How many times a resume that found no thread is tried.
-    const RESUME_ATTEMPTS: u32 = 3;
-
-    /// Spawns `command` suspended, puts it into a new job, then resumes it.
-    ///
-    /// Standard Rust cannot create a process straight into a job
-    /// (`PROC_THREAD_ATTRIBUTE_JOB_LIST` needs `raw_attribute`, which is not
-    /// stable), hence the suspended start. The job is `None` when it could
-    /// not be made or joined: the child then runs alone and a kill reaches it
-    /// alone, as before. A child that cannot be resumed never ran; it is
-    /// ended and spawned again without a job, so the call still works.
-    pub(super) fn spawn_in_job(
-        command: &mut Command,
-        spawn: &mut impl FnMut(&mut Command) -> io::Result<Child>,
-    ) -> io::Result<(Child, Option<Job>)> {
-        command.creation_flags(CREATE_SUSPENDED | CREATE_NO_WINDOW);
-        let mut child = spawn(command)?;
-        // SAFETY: Win32 calls on handles owned by `child` and the new job.
-        let joined = unsafe {
-            let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
-            let job = (!job.is_null()).then(|| Job(job));
-            job.filter(|job| AssignProcessToJobObject(job.0, child.as_raw_handle() as HANDLE) != 0)
-        };
-        let mut resumed = resume(child.id());
-        for attempt in 1..RESUME_ATTEMPTS {
-            if resumed.is_ok() {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(10 * u64::from(attempt)));
-            resumed = resume(child.id());
-        }
-        if let Err(error) = resumed {
-            tracing::warn!(%error, "could not start a child in its own job; running it without one");
-            if let Some(job) = &joined {
-                job.terminate();
-            }
-            let _ = child.kill();
-            let _ = child.wait();
-            command.creation_flags(CREATE_NO_WINDOW);
-            return Ok((spawn(command)?, None));
-        }
-        Ok((child, joined))
-    }
-
-    /// Resumes the one thread of a process created suspended.
-    ///
-    /// Standard Rust does not hand out a child's main thread handle yet, so
-    /// the thread is found by its owner in a snapshot. A process created
-    /// suspended has exactly that one thread until it runs.
-    fn resume(pid: u32) -> io::Result<()> {
-        // SAFETY: a thread snapshot read into a zeroed, sized entry; every
-        // handle opened here is closed here.
-        unsafe {
-            let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
-            if snapshot == INVALID_HANDLE_VALUE {
-                return Err(io::Error::last_os_error());
-            }
-            let mut entry: THREADENTRY32 = std::mem::zeroed();
-            entry.dwSize = std::mem::size_of::<THREADENTRY32>() as u32;
-            let mut resumed = 0;
-            let mut more = Thread32First(snapshot, &mut entry) != 0;
-            while more {
-                if entry.th32OwnerProcessID == pid {
-                    let thread = OpenThread(THREAD_SUSPEND_RESUME, 0, entry.th32ThreadID);
-                    if !thread.is_null() {
-                        if ResumeThread(thread) != u32::MAX {
-                            resumed += 1;
-                        }
-                        CloseHandle(thread);
-                    }
-                }
-                more = Thread32Next(snapshot, &mut entry) != 0;
-            }
-            CloseHandle(snapshot);
-            if resumed == 0 {
-                return Err(io::Error::other("could not resume the new process"));
-            }
-            Ok(())
         }
     }
 }

@@ -32,7 +32,7 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
 use tokio::process::ChildStdout;
 use tokio::sync::mpsc;
 
-use crate::models::{ProbeChild, command_for, kill_tree, probe_dir, stderr_summary};
+use crate::models::{ProbeChild, command_for, probe_dir, spawn_tree, stderr_summary};
 use crate::versions::{UpdateLine, run_version};
 
 /// How long a sign-in may wait for the person before it is stopped.
@@ -284,25 +284,6 @@ pub async fn signed_in(kind: HarnessKind, program: &Path) -> Option<bool> {
     }
 }
 
-/// Kills a child's process group when dropped, unless it already exited.
-struct GroupGuard {
-    pid: Option<u32>,
-}
-
-impl GroupGuard {
-    fn exited(&mut self) {
-        self.pid = None;
-    }
-}
-
-impl Drop for GroupGuard {
-    fn drop(&mut self) {
-        if let Some(pid) = self.pid {
-            kill_tree(pid);
-        }
-    }
-}
-
 /// Runs an install command, reporting each output line. Returns its exit
 /// code. Dropping the future (a cancel) kills the command with everything it
 /// started.
@@ -317,24 +298,8 @@ pub async fn run_install(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        process.process_group(0);
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        process.creation_flags(CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW);
-    }
-    let mut process = tokio::process::Command::from(process);
-    process.kill_on_drop(true);
-    let mut child = process
-        .spawn()
-        .map_err(|_| format!("{} could not be started.", command.program))?;
-    let mut guard = GroupGuard { pid: child.id() };
+    let (mut child, mut guard) =
+        spawn_tree(process).map_err(|_| format!("{} could not be started.", command.program))?;
     let mut stdout = child.stdout.take().map(|out| BufReader::new(out).lines());
     let mut stderr = child.stderr.take().map(|err| BufReader::new(err).lines());
     let send = |stream, text: String| {
@@ -899,6 +864,50 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         panic!("the installer's child outlived the cancel");
+    }
+
+    /// Whether `pid` is gone, waiting up to a second for the kernel.
+    #[cfg(unix)]
+    async fn gone(pid: i32) -> bool {
+        for _ in 0..50 {
+            // SAFETY: signal 0 only checks whether the process exists.
+            if unsafe { libc::kill(pid, 0) } != 0 {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        false
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_cancelled_sign_in_kills_what_the_cli_started() {
+        let dir = tempfile::tempdir().expect("dir");
+        let cli = dir.path().join("claude");
+        let marker = dir.path().join("pid");
+        std::fs::write(
+            &cli,
+            format!(
+                "#!/bin/sh\nsleep 30 & echo $! > '{}'\nwait\n",
+                marker.display()
+            ),
+        )
+        .expect("write");
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        let (updates, _seen) = mpsc::unbounded_channel();
+        let (_codes, received) = mpsc::unbounded_channel();
+        let run = tokio::time::timeout(
+            Duration::from_millis(500),
+            sign_in(HarnessKind::ClaudeCode, &cli, false, updates, received),
+        );
+        assert!(run.await.is_err(), "the sign-in should still be running");
+        let pid: i32 = std::fs::read_to_string(&marker)
+            .expect("the CLI wrote its child's pid")
+            .trim()
+            .parse()
+            .expect("a pid");
+        assert!(gone(pid).await, "the CLI's child outlived the cancel");
     }
 
     #[cfg(unix)]
