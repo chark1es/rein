@@ -535,6 +535,7 @@ mod tests {
             overflowed: Arc::new(AtomicBool::new(false)),
             notify: Arc::new(Notify::new()),
             replay_gate: Arc::default(),
+            setup_client: crate::harness_setup::SetupClient::new(),
         };
 
         // Drop the handler while the claim is in flight, the way a closed
@@ -693,6 +694,7 @@ mod tests {
             overflowed: Arc::new(AtomicBool::new(false)),
             notify: Arc::new(Notify::new()),
             replay_gate: Arc::default(),
+            setup_client: crate::harness_setup::SetupClient::new(),
         };
 
         let error = handle(

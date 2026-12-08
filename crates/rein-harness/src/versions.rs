@@ -258,39 +258,159 @@ fn version_parts(version: &str) -> Option<(u64, u64, u64)> {
     Some((major, minor, patch))
 }
 
-/// Where to look for a harness CLI, in the order a shell would.
+/// What the CLI search reads from the environment.
+///
+/// Read once per detection by [`SearchEnv::from_env`]; tests build it by hand
+/// so they never depend on the machine running them.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct SearchEnv {
+    /// Whether the paths are Windows ones.
+    pub windows: bool,
+    /// `PATH`, as the daemon was started with it.
+    pub path: Option<std::ffi::OsString>,
+    /// `$HOME` (Git Bash sets it on Windows too).
+    pub home: Option<PathBuf>,
+    /// `%USERPROFILE%`.
+    pub user_profile: Option<PathBuf>,
+    /// `%LOCALAPPDATA%`.
+    pub local_app_data: Option<PathBuf>,
+    /// `%APPDATA%`.
+    pub app_data: Option<PathBuf>,
+}
+
+impl SearchEnv {
+    /// This process's environment.
+    pub(crate) fn from_env() -> Self {
+        let dir = |key: &str| {
+            std::env::var_os(key)
+                .filter(|value| !value.is_empty())
+                .map(PathBuf::from)
+        };
+        Self {
+            windows: cfg!(windows),
+            path: std::env::var_os("PATH"),
+            home: dir("HOME"),
+            user_profile: dir("USERPROFILE"),
+            local_app_data: dir("LOCALAPPDATA"),
+            app_data: dir("APPDATA"),
+        }
+    }
+
+    /// The person's home folders: `%USERPROFILE%` first on Windows (`$HOME`
+    /// there is Git Bash's idea of it), `$HOME` first elsewhere.
+    fn homes(&self) -> Vec<&PathBuf> {
+        let order = if self.windows {
+            [&self.user_profile, &self.home]
+        } else {
+            [&self.home, &self.user_profile]
+        };
+        order.into_iter().flatten().collect()
+    }
+
+    /// `%LOCALAPPDATA%`, else `%USERPROFILE%\AppData\Local`.
+    fn local_app_data(&self) -> Option<PathBuf> {
+        self.local_app_data.clone().or_else(|| {
+            self.homes()
+                .first()
+                .map(|home| home.join("AppData").join("Local"))
+        })
+    }
+}
+
+/// Where `kind`'s vendor installer (the command
+/// [`crate::setup::install_command`] runs) puts its CLI.
+///
+/// None of these installers changes the `PATH` of a daemon that is already
+/// running, so a CLI the Welcome page just installed is only found if these
+/// folders are searched by name (T3 Code's `vendorCliInstallDirectories`).
+pub(crate) fn vendor_install_dirs(kind: HarnessKind, env: &SearchEnv) -> Vec<PathBuf> {
+    let homes = env.homes();
+    let under_homes = |parts: &[&str]| -> Vec<PathBuf> {
+        homes
+            .iter()
+            .map(|home| {
+                parts
+                    .iter()
+                    .fold((*home).clone(), |dir, part| dir.join(part))
+            })
+            .collect()
+    };
+    match (kind, env.windows) {
+        // claude.ai/install.sh and install.ps1 link `claude` into ~/.local/bin.
+        (HarnessKind::ClaudeCode, _) => under_homes(&[".local", "bin"]),
+        // chatgpt.com/codex/install.ps1.
+        (HarnessKind::Codex, true) => env
+            .local_app_data()
+            .map(|base| {
+                base.join("Programs")
+                    .join("OpenAI")
+                    .join("Codex")
+                    .join("bin")
+            })
+            .into_iter()
+            .collect(),
+        // antigravity.google/cli/install.ps1.
+        (HarnessKind::Antigravity, true) => env
+            .local_app_data()
+            .map(|base| base.join("agy").join("bin"))
+            .into_iter()
+            .collect(),
+        (HarnessKind::Codex | HarnessKind::Antigravity, false) => under_homes(&[".local", "bin"]),
+        // opencode.ai/install puts it in ~/.opencode/bin; on Windows it is
+        // `npm install -g`, found in %APPDATA%\npm below.
+        (HarnessKind::Opencode, false) => under_homes(&[".opencode", "bin"]),
+        (HarnessKind::Opencode, true) | (HarnessKind::Acp, _) => Vec::new(),
+    }
+}
+
+/// Where to look for `kind`'s CLI, in the order a shell would.
+pub(crate) fn install_search_dirs(kind: HarnessKind, home_suffixes: &[&str]) -> Vec<PathBuf> {
+    search_dirs(kind, home_suffixes, &SearchEnv::from_env())
+}
+
+/// Where to look for `kind`'s CLI given `env`.
 ///
 /// `PATH` first and in its own order, so the copy rein finds is the copy the
-/// person runs; then the per-user install locations under the home directory
-/// (`home_suffixes`, which name each CLI's own installer directory) for a
-/// daemon whose `PATH` is minimal; then the system and Homebrew prefixes.
-pub(crate) fn install_search_dirs(home_suffixes: &[&str]) -> Vec<PathBuf> {
+/// person runs; then where `kind`'s vendor installer puts it
+/// ([`vendor_install_dirs`]), which a daemon started before the install has
+/// not got on its `PATH`; then the per-user install locations under the home
+/// directory (`home_suffixes`, which name each CLI's own installer directory)
+/// for a daemon whose `PATH` is minimal; then the npm and system prefixes.
+pub(crate) fn search_dirs(
+    kind: HarnessKind,
+    home_suffixes: &[&str],
+    env: &SearchEnv,
+) -> Vec<PathBuf> {
     let mut dirs: Vec<PathBuf> = Vec::new();
     let mut push = |dir: PathBuf| {
         if !dir.as_os_str().is_empty() && !dirs.contains(&dir) {
             dirs.push(dir);
         }
     };
-    if let Some(path) = std::env::var_os("PATH") {
-        for entry in std::env::split_paths(&path) {
+    if let Some(path) = &env.path {
+        for entry in std::env::split_paths(path) {
             push(entry);
         }
     }
-    if let Some(home) = std::env::var_os("HOME")
-        .or_else(|| std::env::var_os("USERPROFILE"))
-        .map(PathBuf::from)
-    {
+    for dir in vendor_install_dirs(kind, env) {
+        push(dir);
+    }
+    for home in env.homes() {
         for suffix in home_suffixes {
-            push(home.join(suffix));
+            push(
+                suffix
+                    .split('/')
+                    .fold(home.clone(), |dir, part| dir.join(part)),
+            );
         }
     }
-    if cfg!(windows) {
-        for key in ["APPDATA", "LOCALAPPDATA", "USERPROFILE"] {
-            if let Some(base) = std::env::var_os(key) {
-                let base = PathBuf::from(base);
-                push(base.join("npm"));
-                push(base.join(".local").join("bin"));
-            }
+    if env.windows {
+        for base in [&env.app_data, &env.local_app_data, &env.user_profile]
+            .into_iter()
+            .flatten()
+        {
+            push(base.join("npm"));
+            push(base.join(".local").join("bin"));
         }
     } else {
         for prefix in [
@@ -767,6 +887,118 @@ impl UpdateRunner for ProcessUpdateRunner {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn windows_env(local_app_data: bool) -> SearchEnv {
+        let profile = PathBuf::from(r"C:\Users\me");
+        SearchEnv {
+            windows: true,
+            // A daemon started before the install: its PATH names none of
+            // the new folders.
+            path: Some(std::ffi::OsString::from("/system32")),
+            // Windows has no HOME unless Git Bash set it.
+            home: None,
+            local_app_data: local_app_data.then(|| profile.join("AppData").join("Local")),
+            app_data: Some(profile.join("AppData").join("Roaming")),
+            user_profile: Some(profile),
+        }
+    }
+
+    #[test]
+    fn a_cli_the_vendor_installer_just_put_in_place_is_searched_for_on_windows() {
+        let env = windows_env(true);
+        let local = PathBuf::from(r"C:\Users\me").join("AppData").join("Local");
+        let codex = search_dirs(HarnessKind::Codex, &[".local/bin"], &env);
+        assert!(
+            codex.contains(
+                &local
+                    .join("Programs")
+                    .join("OpenAI")
+                    .join("Codex")
+                    .join("bin")
+            ),
+            "{codex:?}"
+        );
+        let agy = search_dirs(HarnessKind::Antigravity, &[".local/bin"], &env);
+        assert!(agy.contains(&local.join("agy").join("bin")), "{agy:?}");
+        // Claude's installer uses %USERPROFILE%\.local\bin, with HOME unset.
+        let claude = search_dirs(HarnessKind::ClaudeCode, &[], &env);
+        assert!(
+            claude.contains(&PathBuf::from(r"C:\Users\me").join(".local").join("bin")),
+            "{claude:?}"
+        );
+        // OpenCode installs with npm there: %APPDATA%\npm.
+        let opencode = search_dirs(HarnessKind::Opencode, &[], &env);
+        assert!(
+            opencode.contains(
+                &PathBuf::from(r"C:\Users\me")
+                    .join("AppData")
+                    .join("Roaming")
+                    .join("npm")
+            ),
+            "{opencode:?}"
+        );
+        // PATH still comes first, so the copy the person runs wins.
+        assert_eq!(codex.first(), Some(&PathBuf::from("/system32")));
+    }
+
+    #[test]
+    fn without_localappdata_the_profile_s_local_folder_is_used() {
+        let env = windows_env(false);
+        let dirs = vendor_install_dirs(HarnessKind::Codex, &env);
+        assert_eq!(
+            dirs,
+            vec![
+                PathBuf::from(r"C:\Users\me")
+                    .join("AppData")
+                    .join("Local")
+                    .join("Programs")
+                    .join("OpenAI")
+                    .join("Codex")
+                    .join("bin")
+            ]
+        );
+    }
+
+    #[test]
+    fn on_macos_and_linux_the_installers_folders_are_searched_too() {
+        let env = SearchEnv {
+            windows: false,
+            path: Some(std::ffi::OsString::from("/usr/bin")),
+            home: Some(PathBuf::from("/home/me")),
+            ..SearchEnv::default()
+        };
+        for kind in [
+            HarnessKind::ClaudeCode,
+            HarnessKind::Codex,
+            HarnessKind::Antigravity,
+        ] {
+            assert_eq!(
+                vendor_install_dirs(kind, &env),
+                vec![PathBuf::from("/home/me/.local/bin")],
+                "{kind:?}"
+            );
+        }
+        assert_eq!(
+            vendor_install_dirs(HarnessKind::Opencode, &env),
+            vec![PathBuf::from("/home/me/.opencode/bin")]
+        );
+        let dirs = search_dirs(HarnessKind::Antigravity, &["bin"], &env);
+        assert_eq!(
+            dirs[..3],
+            [
+                PathBuf::from("/usr/bin"),
+                PathBuf::from("/home/me/.local/bin"),
+                PathBuf::from("/home/me/bin"),
+            ]
+        );
+        // Listed once, though PATH named it too.
+        assert_eq!(
+            dirs.iter()
+                .filter(|dir| dir.as_path() == Path::new("/usr/bin"))
+                .count(),
+            1
+        );
+    }
 
     #[test]
     fn a_version_probe_answers_its_output() {

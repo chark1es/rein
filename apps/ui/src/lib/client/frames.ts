@@ -1,6 +1,7 @@
 import type {
   AccountLimitsReport,
   HarnessModelCatalog,
+  HarnessSetupEvent,
   HarnessUpdateEvent,
   ImportEvent,
   ProjectCloneEvent,
@@ -77,6 +78,22 @@ export function onHarnessFrame(listener: HarnessListener): () => void {
 
 export function emitHarnessFrame(event: HarnessUpdateEvent): void {
   for (const listener of harnessListeners) listener(event);
+}
+
+type HarnessSetupListener = (event: HarnessSetupEvent) => void;
+
+const harnessSetupListeners = new Set<HarnessSetupListener>();
+
+/** Harness install and sign-in progress (ADR-116). */
+export function onHarnessSetupFrame(listener: HarnessSetupListener): () => void {
+  harnessSetupListeners.add(listener);
+  return () => {
+    harnessSetupListeners.delete(listener);
+  };
+}
+
+export function emitHarnessSetupFrame(event: HarnessSetupEvent): void {
+  for (const listener of harnessSetupListeners) listener(event);
 }
 
 export function onScheduleFrame(listener: ScheduleListener): () => void {

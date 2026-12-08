@@ -52,7 +52,10 @@
     "title": "General",
     "lead": "Cómo se inicia rein y dónde guarda su estado local.",
     "daemon": "Daemon",
-    "dataDirectory": "Directorio de datos"
+    "dataDirectory": "Directorio de datos",
+    "welcome": "Página de bienvenida",
+    "welcomeHint": "Vuelve a configurar agentes, tu teléfono y proyectos",
+    "welcomeOpen": "Abrir"
   },
   "startup": {
     "title": "Inicio",
@@ -174,7 +177,10 @@
       "senderUnknown": "No se pudo comprobar si este servidor de Connect puede enviar avisos."
     },
     "agentAlertsFailed": "No se pudieron cambiar los avisos de agentes",
-    "phoneAppOnly": "Los avisos en el teléfono solo están disponibles en la app de rein para teléfono."
+    "phoneAppOnly": "Los avisos en el teléfono solo están disponibles en la app de rein para teléfono.",
+    "liveActivity": "Mostrar agentes en la pantalla bloqueada",
+    "liveActivityHint": "Una actividad en vivo cuenta los agentes que te necesitan y los que trabajan, y nombra el primero. Se actualiza mientras rein está abierto o se abrió hace unos minutos; iOS la atenúa cuando es más antigua.",
+    "liveActivityBlocked": "Las actividades en vivo de rein están desactivadas en Ajustes de iOS → rein."
   },
   "chat": {
     "title": "Chat",
@@ -1587,5 +1593,22 @@
     "languageHint": "Un código de dos letras como en o ja. Déjalo vacío para detectar el idioma.",
     "offline": "Conéctate al host para ver y cambiar sus ajustes de dictado.",
     "loadFailed": "No se pudieron leer los ajustes de dictado del host."
+  },
+  "glance": {
+    "title": "Agentes",
+    "needsYou_one": "{{count, number}} te necesita",
+    "needsYou_many": "{{count, number}} te necesitan",
+    "needsYou_other": "{{count, number}} te necesitan",
+    "working_one": "{{count, number}} trabajando",
+    "working_many": "{{count, number}} trabajando",
+    "working_other": "{{count, number}} trabajando",
+    "empty": "Ningún agente en marcha",
+    "stale": "Abre rein para actualizar",
+    "untitled": "Hilo sin título",
+    "state": {
+      "approval": "Requiere aprobación",
+      "attention": "Te necesita",
+      "working": "Trabajando"
+    }
   }
 }

@@ -20,6 +20,7 @@ const SURFACES: Record<string, string> = {
   pairing: "pairing",
   memory: "memory",
   add: "add",
+  welcome: "welcome",
 };
 
 /** The Add a computer screen (ADR-083): rein-connect, a QR, or a link or code. */

@@ -24,6 +24,8 @@ in the [root README](../README.md).
 
 - [computers.md](computers.md): every computer on your account connected at once, one inbox,
   each computer's state, asleep laptops, and removing a computer on this device.
+- [welcome.md](welcome.md): the Welcome page: install and sign in to agents, get the phone app,
+  import projects.
 - [composer.md](composer.md): the reply box: drafts, model and permission controls, `@` files,
   `/` commands, the queue and the offline outbox.
 - [worktrees.md](worktrees.md): start a thread in its own git checkout, from origin or a local
@@ -53,8 +55,8 @@ in the [root README](../README.md).
 
 - [mobile.md](mobile.md): the Android and iOS app: how it starts, pairing, demo mode, and building
   and running it.
-- [mobile-notifications.md](mobile-notifications.md): phone alerts through Connect, and Android
-  Live Updates.
+- [mobile-notifications.md](mobile-notifications.md): phone alerts through Connect, Android
+  Live Updates, and the iPhone's widget and Live Activity.
 - [mobile-ota.md](mobile-ota.md): interface updates over the air for the phone app: what can ship
   without a store build, the fingerprint, publishing and rollback.
 - [transport.md](transport.md): the end-to-end encrypted, multipath connection between a device

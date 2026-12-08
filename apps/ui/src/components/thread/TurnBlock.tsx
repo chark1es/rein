@@ -42,10 +42,19 @@ import { useThreadToolCallMode, visibleTurnItems } from "@/lib/toolCallMode";
 import { stoppedNotice } from "@/lib/turn";
 import { cn } from "@/lib/utils";
 import { Markdown } from "./Markdown";
-import { MessageCopyButton } from "./MessageActions";
+import { MessageCopyButton, MessageShareButton } from "./MessageActions";
 import { ToolCard, ToolGroup } from "./ToolCard";
 
-function AssistantMessage({ item, streaming }: { item: MessageItem; streaming: boolean }) {
+function AssistantMessage({
+  item,
+  streaming,
+  shareTitle,
+}: {
+  item: MessageItem;
+  streaming: boolean;
+  /** Set on a finished turn's final reply, which may be shared (ADR-118). */
+  shareTitle?: string | undefined;
+}) {
   const text = useSmoothText(item.text, streaming);
   // `data-cite-source` lets a selection here be quoted into the composer;
   // `data-find-item` lets find in thread highlight inside it (ADR-110).
@@ -55,6 +64,9 @@ function AssistantMessage({ item, streaming }: { item: MessageItem; streaming: b
       {streaming ? null : (
         <div className="q-msg-foot">
           <MessageCopyButton text={item.text} />
+          {shareTitle !== undefined ? (
+            <MessageShareButton text={item.text} title={shareTitle || undefined} />
+          ) : null}
         </div>
       )}
     </div>
@@ -285,10 +297,20 @@ function ThreadMovedLine({ item }: { item: ThreadMovedItem }) {
 /** Where a turn's rows remember being opened: harnesses reuse call ids across threads. */
 const toolScope = (threadId: string, turnId: string) => `${threadId}/${turnId}`;
 
-function Item({ item, threadId, turnId }: { item: TurnItem; threadId: string; turnId: string }) {
+function Item({
+  item,
+  threadId,
+  turnId,
+  shareTitle,
+}: {
+  item: TurnItem;
+  threadId: string;
+  turnId: string;
+  shareTitle?: string | undefined;
+}) {
   switch (item.kind) {
     case "message":
-      return <AssistantMessage item={item} streaming={item.streaming} />;
+      return <AssistantMessage item={item} streaming={item.streaming} shareTitle={shareTitle} />;
     case "tool":
       return <ToolCard toolCall={item.toolCall} scope={toolScope(threadId, turnId)} />;
     case "approval":
@@ -354,6 +376,16 @@ function TurnBlockView({
   const stopped = stoppedNotice(turn.status);
   const failed = turn.status === "failed" || turn.status === "interrupted";
   const forkTurnId = forkableTurn(turn, turns);
+  // A finished turn's last words are its answer, the one reply worth sharing.
+  const finalReplyId =
+    turn.status === "running"
+      ? null
+      : ([...turn.items]
+          .reverse()
+          .find(
+            (item) =>
+              item.kind === "message" && item.role === "assistant" && item.text.trim() !== "",
+          )?.itemId ?? null);
   const turnHarness = turn.harness ?? summary.harness;
 
   if (turn.divider) {
@@ -447,7 +479,13 @@ function TurnBlockView({
           editDisabledReason={editDisabledReason}
         />
       ) : (
-        <Item key={`${turn.id}:${item.itemId}`} item={item} threadId={threadId} turnId={turn.id} />
+        <Item
+          key={`${turn.id}:${item.itemId}`}
+          item={item}
+          threadId={threadId}
+          turnId={turn.id}
+          shareTitle={item.itemId === finalReplyId ? summary.title : undefined}
+        />
       ),
     );
   }

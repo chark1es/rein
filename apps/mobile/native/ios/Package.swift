@@ -5,15 +5,20 @@
 // `src-tauri/build.rs` copies Tauri's iOS API package into `.tauri/tauri-api`
 // and calls `link_apple_library` once per product, so these packages are
 // compiled into the app's Rust static library exactly like a Tauri plugin's
-// native code. Both targets are static libraries with their own `init_plugin_*`
+// native code. Every target is a static library with its own `init_plugin_*`
 // entry point.
 
 import PackageDescription
 
 let package = Package(
   name: "rein-secret-store",
+  // Nothing here builds for macOS (UIKit, Tauri's iOS API), but SwiftPM
+  // still checks the macOS floor against every dependency's: `rein-widgets`
+  // runs its tests on the macOS host and declares macOS 13, as
+  // `rein-alert-words` does, so this package must claim at least as much.
   platforms: [
-    .iOS(.v16)
+    .iOS(.v16),
+    .macOS(.v13),
   ],
   products: [
     .library(
@@ -26,9 +31,21 @@ let package = Package(
       type: .static,
       targets: ["ReinPush"]
     ),
+    .library(
+      name: "rein-share",
+      type: .static,
+      targets: ["ReinShare"]
+    ),
+    .library(
+      name: "rein-glance",
+      type: .static,
+      targets: ["ReinGlancePlugin"]
+    ),
   ],
   dependencies: [
-    .package(name: "Tauri", path: "../.tauri/tauri-api")
+    .package(name: "Tauri", path: "../.tauri/tauri-api"),
+    // The snapshot model the widget extension shares (ADR-118).
+    .package(name: "rein-widgets", path: "../ios-widgets"),
   ],
   targets: [
     .target(
@@ -44,6 +61,21 @@ let package = Package(
         .byName(name: "Tauri")
       ],
       path: "Sources/ReinPush"
+    ),
+    .target(
+      name: "ReinShare",
+      dependencies: [
+        .byName(name: "Tauri")
+      ],
+      path: "Sources/ReinShare"
+    ),
+    .target(
+      name: "ReinGlancePlugin",
+      dependencies: [
+        .byName(name: "Tauri"),
+        .product(name: "ReinGlance", package: "rein-widgets"),
+      ],
+      path: "Sources/ReinGlancePlugin"
     ),
     .testTarget(
       name: "ReinPushTests",

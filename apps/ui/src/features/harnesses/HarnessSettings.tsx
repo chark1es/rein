@@ -86,7 +86,7 @@ function updateCommand(row: HarnessVersionInfo): string | null {
 }
 
 /** An update command with a Copy button that confirms for a moment. */
-function CopyCommand({ command }: { command: string }) {
+export function CopyCommand({ command }: { command: string }) {
   const { t } = useTranslation(["settings", "common"]);
   const [copied, setCopied] = useState(false);
   useEffect(() => {

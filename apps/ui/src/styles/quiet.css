@@ -2173,6 +2173,144 @@ button.q-att-edit:focus-visible .q-att-edit-badge {
   outline: 2px solid var(--ring);
   outline-offset: 1px;
 }
+/* On touch it sits under the selection, clear of the system's own menu above
+   it, and is big enough for a thumb (ADR-118). */
+.q-cite[data-touch] {
+  height: 40px;
+  padding: 0 14px;
+  border-radius: 10px;
+  font-size: 14px;
+}
+.q-cite:active {
+  background: var(--hover);
+}
+/* Message actions take a thumb on touch: the icon stays small, the target grows. */
+@media (pointer: coarse) {
+  .q-msg-foot {
+    height: 36px;
+    gap: 4px;
+    margin: -4px 0 4px -10px;
+  }
+  .q-msg-foot .q-msg-act {
+    width: 36px;
+    height: 36px;
+    border-radius: 8px;
+  }
+}
+
+/* The image viewer (ADR-118): the photo on a dark ground in either theme, as
+   a phone's own viewer shows it. */
+.q-viewer {
+  --viewer-ground: oklch(0.13 0.005 260);
+  --viewer-fg: oklch(0.96 0 0);
+  --viewer-fg-2: oklch(0.78 0.005 260);
+  --viewer-hover: oklch(1 0 0 / 0.1);
+  position: fixed;
+  inset: 0;
+  width: 100%;
+  max-width: none;
+  height: 100%;
+  max-height: none;
+  margin: 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
+  color: var(--viewer-fg);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+.q-viewer-ground {
+  position: absolute;
+  inset: 0;
+  background: var(--viewer-ground);
+  opacity: var(--viewer-fade, 1);
+  pointer-events: none;
+}
+.q-viewer-bar,
+.q-viewer-pager {
+  position: relative;
+  z-index: 1;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 0 max(8px, env(safe-area-inset-right, 0px)) 0 max(8px, env(safe-area-inset-left, 0px));
+  opacity: var(--viewer-fade, 1);
+}
+.q-viewer-bar {
+  min-height: 56px;
+  padding-top: env(safe-area-inset-top, 0px);
+}
+.q-viewer-pager {
+  justify-content: center;
+  gap: 16px;
+  min-height: 56px;
+  padding-bottom: env(safe-area-inset-bottom, 0px);
+  color: var(--viewer-fg-2);
+  font-size: 13px;
+}
+.q-viewer-btn {
+  display: inline-grid;
+  place-items: center;
+  width: 44px;
+  height: 44px;
+  flex-shrink: 0;
+  border-radius: 10px;
+  color: var(--viewer-fg);
+  transition: background-color var(--duration-micro) var(--ease-enter);
+}
+.q-viewer-btn:disabled {
+  opacity: 0.35;
+}
+.q-viewer-btn:focus-visible {
+  outline: 2px solid var(--viewer-fg);
+  outline-offset: -2px;
+}
+@media (hover: hover) {
+  .q-viewer-btn:not(:disabled):hover {
+    background: var(--viewer-hover);
+  }
+}
+.q-viewer-btn:not(:disabled):active {
+  background: var(--viewer-hover);
+}
+.q-viewer-stage {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  overflow: hidden;
+  touch-action: none;
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-touch-callout: none;
+}
+.q-viewer-slide {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+.q-viewer-img {
+  max-width: 100%;
+  max-height: 100%;
+  object-fit: contain;
+  transform-origin: center;
+  will-change: transform;
+}
+.q-viewer-stage[data-animate],
+.q-viewer-slide[data-animate],
+.q-viewer-img[data-animate] {
+  transition: transform var(--duration-popup) var(--ease-enter);
+}
+@media (prefers-reduced-motion: reduce) {
+  .q-viewer-stage[data-animate],
+  .q-viewer-slide[data-animate],
+  .q-viewer-img[data-animate] {
+    transition: none;
+  }
+}
 .q-ag-head b {
   color: var(--fg-2);
   font-weight: 500;
@@ -10480,6 +10618,180 @@ button.q-upd-notes {
     padding: 0 14px;
     font-size: 13px;
   }
+}
+
+/* The Welcome page (ADR-116): agents, the phone, projects. One column of
+   settings-style rows; a running step opens its detail under its row. */
+.q-welcome .q-group {
+  margin-bottom: 36px;
+}
+.q-welcome-agent {
+  border-bottom: 1px solid var(--line);
+}
+.q-welcome-agent:first-child {
+  border-top: 1px solid var(--line);
+}
+.q-welcome .q-welcome-agent > .q-field,
+.q-welcome .q-welcome-agent > .q-field:first-of-type {
+  border: 0;
+}
+.q-welcome-ok {
+  display: inline-flex;
+  color: var(--ok);
+}
+.q-welcome-detail {
+  display: grid;
+  gap: 8px;
+  padding: 0 0 14px;
+  min-width: 0;
+}
+.q-welcome-runs {
+  margin: 0;
+  font-size: 12px;
+  line-height: 16px;
+  color: var(--fg-2);
+}
+.q-welcome-runs > code {
+  font-size: 12px;
+  color: var(--fg);
+  overflow-wrap: anywhere;
+}
+.q-welcome-log {
+  margin: 0;
+  padding: 8px 10px;
+  max-height: calc(6 * 18px + 16px);
+  overflow: hidden;
+  border-radius: 6px;
+  background: var(--bg-sunk);
+  font-size: 12px;
+  line-height: 18px;
+  color: var(--fg-2);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.q-welcome-prompt {
+  display: grid;
+  gap: 10px;
+  padding: 12px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--bg-raised);
+}
+.q-welcome-code {
+  display: grid;
+  gap: 4px;
+}
+.q-welcome-code-row {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.q-welcome-code-row > code {
+  font-size: 20px;
+  line-height: 28px;
+  font-weight: 500;
+  letter-spacing: 0.04em;
+  font-variant-numeric: tabular-nums;
+}
+.q-welcome-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+}
+.q-welcome-paste {
+  display: grid;
+  gap: 6px;
+}
+.q-welcome-paste-row {
+  display: flex;
+  gap: 8px;
+}
+.q-welcome .q-welcome-paste-row > .q-input {
+  flex: 1;
+  min-width: 0;
+  font-size: 12px;
+}
+.q-welcome-note {
+  font-size: 12px;
+  color: var(--fg-2);
+}
+.q-welcome-error {
+  margin: 0;
+  font-size: 12px;
+  line-height: 16px;
+  color: var(--danger);
+  overflow-wrap: anywhere;
+}
+.q-welcome-phone {
+  display: flex;
+  align-items: center;
+  gap: 20px;
+  padding: 12px 0 16px;
+}
+.q-welcome .q-welcome-phone > svg {
+  flex: none;
+  border-radius: 8px;
+}
+.q-welcome-phone-text {
+  display: grid;
+  gap: 8px;
+  min-width: 0;
+  font-size: 13px;
+  line-height: 18px;
+  color: var(--fg-2);
+}
+.q-welcome .q-welcome-phone-text p {
+  margin: 0;
+}
+.q-welcome .q-welcome-phone-text strong {
+  font-weight: 500;
+  color: var(--fg);
+}
+.q-welcome .q-welcome-phone-text .q-icon {
+  vertical-align: -2px;
+  color: var(--fg-3);
+}
+.q-welcome .q-welcome-phone-text .q-link {
+  overflow-wrap: anywhere;
+  text-align: start;
+}
+.q-welcome-account {
+  display: grid;
+  gap: 8px;
+}
+.q-welcome .q-welcome-account > .q-group {
+  margin: 0;
+}
+.q-welcome-foot {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+  padding-top: 8px;
+}
+@media (max-width: 639px) {
+  .q-welcome-phone {
+    flex-direction: column;
+    align-items: flex-start;
+  }
+  .q-welcome-foot .q-btn,
+  .q-welcome-actions .q-btn.primary {
+    min-height: 44px;
+  }
+  .q-welcome-foot .q-btn {
+    width: 100%;
+    justify-content: center;
+  }
+}
+/* On a phone the person is holding the screen the QR would be on. */
+@media (max-width: 639px) {
+  .q-welcome .q-welcome-phone > svg {
+    display: none;
+  }
+}
+.q-welcome-account > .q-welcome-runs + .q-group {
+  margin-top: 8px;
 }
 
 /* ---------------------------------------------------------------------------

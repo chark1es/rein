@@ -2,8 +2,20 @@
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { getState, store } from "@/lib/store/appStore";
+import { pushToast } from "@/lib/toast";
 import { installPopupStubs } from "@/test/popups";
-import { MessageCopyButton, ThreadCite } from "./MessageActions";
+import {
+  MessageCopyButton,
+  MessageShareButton,
+  PRESS_RELEASE_MS,
+  ThreadCite,
+  TOUCH_SETTLE_MS,
+} from "./MessageActions";
+
+vi.mock("@/lib/toast", async (actual) => ({
+  ...(await actual<typeof import("@/lib/toast")>()),
+  pushToast: vi.fn(),
+}));
 
 beforeAll(() => installPopupStubs());
 
@@ -32,6 +44,69 @@ describe("MessageCopyButton", () => {
     fireEvent.click(screen.getByRole("button", { name: "Copy message" }));
     await act(async () => undefined);
     expect(screen.getByRole("button", { name: "Copy message" })).toBeTruthy();
+  });
+});
+
+describe("MessageShareButton", () => {
+  const original = window.matchMedia;
+  /** A browser on a touch-first device (no hover), with or without Web Share. */
+  function touchBrowser(share?: (data: unknown) => Promise<void>): void {
+    window.matchMedia = ((query: string) => ({
+      matches: query.includes("hover: none"),
+      media: query,
+      addEventListener: () => undefined,
+      removeEventListener: () => undefined,
+    })) as unknown as typeof window.matchMedia;
+    vi.stubGlobal("navigator", { ...navigator, userAgent: "Mozilla/5.0 (Linux)", share });
+  }
+
+  afterEach(() => {
+    window.matchMedia = original;
+    vi.mocked(pushToast).mockClear();
+  });
+
+  it("offers nothing on a computer", () => {
+    vi.stubGlobal("navigator", { ...navigator, share: vi.fn() });
+    render(<MessageShareButton text="done" title="Fix it" />);
+    expect(screen.queryByRole("button", { name: "Share reply" })).toBeNull();
+  });
+
+  it("offers nothing where the browser cannot share", () => {
+    touchBrowser(undefined);
+    render(<MessageShareButton text="done" />);
+    expect(screen.queryByRole("button", { name: "Share reply" })).toBeNull();
+  });
+
+  it("hands the reply and the thread's title to the share sheet", async () => {
+    const share = vi.fn(async () => undefined);
+    touchBrowser(share);
+    render(<MessageShareButton text={"**Done.** Tests pass."} title="Fix the login test" />);
+    fireEvent.click(screen.getByRole("button", { name: "Share reply" }));
+    await act(async () => undefined);
+    expect(share).toHaveBeenCalledWith({
+      title: "Fix the login test",
+      text: "**Done.** Tests pass.",
+    });
+    expect(pushToast).not.toHaveBeenCalled();
+  });
+
+  it("stays quiet when the person closes the sheet, and says so when it fails", async () => {
+    const share = vi.fn(async () => {
+      throw new DOMException("closed", "AbortError");
+    });
+    touchBrowser(share);
+    render(<MessageShareButton text="done" />);
+    fireEvent.click(screen.getByRole("button", { name: "Share reply" }));
+    await act(async () => undefined);
+    expect(pushToast).not.toHaveBeenCalled();
+    share.mockImplementationOnce(async () => {
+      throw new DOMException("no", "NotAllowedError");
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Share reply" }));
+    await act(async () => undefined);
+    expect(pushToast).toHaveBeenCalledWith(
+      expect.objectContaining({ variant: "error", title: expect.stringContaining("share sheet") }),
+    );
   });
 });
 
@@ -81,6 +156,137 @@ describe("ThreadCite", () => {
     });
     expect(window.getSelection()?.isCollapsed ?? true).toBe(true);
     expect(screen.queryByRole("button", { name: "Quote in composer" })).toBeNull();
+  });
+
+  /** A finger's long-press selection: no mouseup, only selection changes. */
+  function touchSelect(id: string, start: number, end: number): void {
+    document.dispatchEvent(
+      Object.assign(new Event("pointerdown", { bubbles: true }), { pointerType: "touch" }),
+    );
+    const text = pane.querySelector(`#${id}`)?.firstChild as Text;
+    const range = document.createRange();
+    range.setStart(text, start);
+    range.setEnd(text, end);
+    const selection = window.getSelection();
+    selection?.removeAllRanges();
+    selection?.addRange(range);
+    document.dispatchEvent(new Event("selectionchange"));
+  }
+
+  describe("on touch", () => {
+    beforeEach(() => vi.useFakeTimers());
+    afterEach(() => vi.useRealTimers());
+
+    it("waits for the handles to stop, then offers a thumb-sized Quote under them", () => {
+      render(<ThreadCite threadId="th_1" container={pane} />);
+      touchSelect("reply", 4, 9);
+      // Still moving: nothing yet.
+      act(() => vi.advanceTimersByTime(TOUCH_SETTLE_MS - 50));
+      expect(screen.queryByRole("button", { name: "Quote in composer" })).toBeNull();
+      // The handle moved on: the wait starts again.
+      touchSelect("reply", 4, 18);
+      act(() => vi.advanceTimersByTime(TOUCH_SETTLE_MS - 50));
+      expect(screen.queryByRole("button", { name: "Quote in composer" })).toBeNull();
+      act(() => vi.advanceTimersByTime(60));
+      const quote = screen.getByRole("button", { name: "Quote in composer" });
+      expect(quote.hasAttribute("data-touch")).toBe(true);
+      // Below the selection's handles, not on the system menu above it.
+      expect(Number.parseFloat(quote.style.top)).toBeGreaterThanOrEqual(36 + 30);
+    });
+
+    it("keeps the action when the tap on it clears the selection first", () => {
+      render(<ThreadCite threadId="th_1" container={pane} />);
+      touchSelect("reply", 4, 18);
+      act(() => vi.advanceTimersByTime(TOUCH_SETTLE_MS));
+      const quote = screen.getByRole("button", { name: "Quote in composer" });
+      fireEvent.pointerDown(quote);
+      act(() => {
+        window.getSelection()?.removeAllRanges();
+        document.dispatchEvent(new Event("selectionchange"));
+      });
+      fireEvent.click(screen.getByRole("button", { name: "Quote in composer" }));
+      expect(getState().ui.composerRestore).toMatchObject({
+        threadId: "th_1",
+        prompt: "> cache is cold\n\n",
+      });
+      expect(screen.queryByRole("button", { name: "Quote in composer" })).toBeNull();
+    });
+
+    it("lets go of a press that ends off the action, so it never quotes a stale selection", () => {
+      render(<ThreadCite threadId="th_1" container={pane} />);
+      touchSelect("reply", 4, 18);
+      act(() => vi.advanceTimersByTime(TOUCH_SETTLE_MS));
+      const quote = screen.getByRole("button", { name: "Quote in composer" });
+      // The finger lands on Quote, the tap clears the selection, and the
+      // finger slides off and lifts elsewhere: no click follows.
+      fireEvent.pointerDown(quote);
+      act(() => {
+        window.getSelection()?.removeAllRanges();
+        document.dispatchEvent(new Event("selectionchange"));
+      });
+      fireEvent.pointerLeave(quote);
+      fireEvent.pointerUp(quote);
+      act(() => vi.advanceTimersByTime(PRESS_RELEASE_MS));
+      expect(screen.queryByRole("button", { name: "Quote in composer" })).toBeNull();
+    });
+
+    it("hides after a press that ended without a click once the selection goes", () => {
+      render(<ThreadCite threadId="th_1" container={pane} />);
+      touchSelect("reply", 4, 18);
+      act(() => vi.advanceTimersByTime(TOUCH_SETTLE_MS));
+      const quote = screen.getByRole("button", { name: "Quote in composer" });
+      fireEvent.pointerDown(quote);
+      fireEvent.lostPointerCapture(quote);
+      act(() => vi.advanceTimersByTime(PRESS_RELEASE_MS));
+      // The selection is still there, so the action stays for now...
+      expect(screen.getByRole("button", { name: "Quote in composer" })).toBeTruthy();
+      // ...and goes with it, as it would had it never been pressed.
+      act(() => {
+        window.getSelection()?.removeAllRanges();
+        document.dispatchEvent(new Event("selectionchange"));
+      });
+      expect(screen.queryByRole("button", { name: "Quote in composer" })).toBeNull();
+    });
+
+    it("still quotes when the click comes just after the finger lifts", () => {
+      render(<ThreadCite threadId="th_1" container={pane} />);
+      touchSelect("reply", 4, 18);
+      act(() => vi.advanceTimersByTime(TOUCH_SETTLE_MS));
+      const quote = screen.getByRole("button", { name: "Quote in composer" });
+      fireEvent.pointerDown(quote);
+      act(() => {
+        window.getSelection()?.removeAllRanges();
+        document.dispatchEvent(new Event("selectionchange"));
+      });
+      fireEvent.pointerUp(quote);
+      fireEvent.pointerLeave(quote);
+      fireEvent.click(screen.getByRole("button", { name: "Quote in composer" }));
+      expect(getState().ui.composerRestore).toMatchObject({ prompt: "> cache is cold\n\n" });
+    });
+
+    it("comes back under the selection once a scroll settles", () => {
+      render(<ThreadCite threadId="th_1" container={pane} />);
+      touchSelect("reply", 4, 18);
+      act(() => vi.advanceTimersByTime(TOUCH_SETTLE_MS));
+      expect(screen.getByRole("button", { name: "Quote in composer" })).toBeTruthy();
+      act(() => {
+        pane.dispatchEvent(new Event("scroll"));
+      });
+      expect(screen.queryByRole("button", { name: "Quote in composer" })).toBeNull();
+      act(() => vi.advanceTimersByTime(TOUCH_SETTLE_MS));
+      expect(screen.getByRole("button", { name: "Quote in composer" })).toBeTruthy();
+    });
+
+    it("hides when the selection goes away", () => {
+      render(<ThreadCite threadId="th_1" container={pane} />);
+      touchSelect("reply", 4, 18);
+      act(() => vi.advanceTimersByTime(TOUCH_SETTLE_MS));
+      act(() => {
+        window.getSelection()?.removeAllRanges();
+        document.dispatchEvent(new Event("selectionchange"));
+      });
+      expect(screen.queryByRole("button", { name: "Quote in composer" })).toBeNull();
+    });
   });
 
   it("offers nothing for the person's own messages", async () => {

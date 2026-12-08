@@ -210,7 +210,11 @@
     "loadFailed": "No se pudo cargar el archivo.",
     "cancelled": "Se canceló la descarga.",
     "stalled": "El daemon dejó de enviar el archivo.",
-    "notSavedOffline": "No se guardó sin conexión"
+    "notSavedOffline": "No se guardó sin conexión",
+    "viewerHint": "Pellizca o toca dos veces para ampliar. Desliza a los lados para ver las otras imágenes, o hacia abajo para cerrar.",
+    "position": "{{index, number}} de {{count, number}}",
+    "previous": "Imagen anterior",
+    "next": "Imagen siguiente"
   },
   "fork": {
     "open": "Abrir {{title}}",
@@ -496,7 +500,9 @@
   "message": {
     "copy": "Copiar mensaje",
     "copied": "Copiado",
-    "quote": "Citar en el editor"
+    "quote": "Citar en el editor",
+    "share": "Compartir respuesta",
+    "shareFailed": "No se pudo abrir el menú para compartir. Copia la respuesta en su lugar."
   },
   "find": {
     "label": "Buscar en el hilo",

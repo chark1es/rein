@@ -48,7 +48,10 @@
     "title": "一般",
     "lead": "rein の起動方法と、ローカルの状態を保存する場所です。",
     "daemon": "デーモン",
-    "dataDirectory": "データディレクトリ"
+    "dataDirectory": "データディレクトリ",
+    "welcome": "ようこそページ",
+    "welcomeHint": "エージェント、スマートフォン、プロジェクトをもう一度設定します",
+    "welcomeOpen": "開く"
   },
   "startup": {
     "title": "起動",
@@ -170,7 +173,10 @@
       "senderUnknown": "この Connect サーバーが通知を送信できるか確認できませんでした。"
     },
     "agentAlertsFailed": "エージェントの通知を変更できませんでした",
-    "phoneAppOnly": "スマートフォンへの通知は rein のスマートフォンアプリでのみ使えます。"
+    "phoneAppOnly": "スマートフォンへの通知は rein のスマートフォンアプリでのみ使えます。",
+    "liveActivity": "ロック画面にエージェントを表示",
+    "liveActivityHint": "ライブアクティビティが対応待ちと実行中のエージェントの数を示し、先頭のものを表示します。rein を開いている間、または数分以内に開いた場合に更新され、古くなると iOS が淡色表示にします。",
+    "liveActivityBlocked": "iOS の設定 → rein で rein のライブアクティビティがオフになっています。"
   },
   "chat": {
     "title": "チャット",
@@ -1539,5 +1545,18 @@
     "languageHint": "en や ja などの 2 文字のコード。空欄なら言語を自動検出します。",
     "offline": "ホストに接続すると音声入力の設定を確認・変更できます。",
     "loadFailed": "ホストの音声入力の設定を読み込めませんでした。"
+  },
+  "glance": {
+    "title": "エージェント",
+    "needsYou_other": "{{count, number}} 件が対応待ち",
+    "working_other": "{{count, number}} 件が実行中",
+    "empty": "実行中のエージェントはありません",
+    "stale": "rein を開いて更新",
+    "untitled": "無題のスレッド",
+    "state": {
+      "approval": "承認待ち",
+      "attention": "対応待ち",
+      "working": "実行中"
+    }
   }
 }

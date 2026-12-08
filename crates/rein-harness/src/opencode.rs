@@ -249,7 +249,8 @@ impl Harness for OpenCodeHarness {
         let base_url = format!("http://127.0.0.1:{port}");
         let stderr_ring = StderrRing::new();
 
-        let mut command = std::process::Command::new(&install.path);
+        // An npm install is `opencode.cmd` on Windows.
+        let mut command = crate::models::command_for(&install.path);
         command
             .arg("serve")
             .arg("--hostname")
@@ -1376,13 +1377,16 @@ fn random_password() -> String {
 }
 
 fn candidate_dirs() -> Vec<PathBuf> {
-    crate::versions::install_search_dirs(&[
-        ".local/bin",
-        ".opencode/bin",
-        ".bun/bin",
-        ".npm-global/bin",
-        "bin",
-    ])
+    crate::versions::install_search_dirs(
+        HarnessKind::Opencode,
+        &[
+            ".local/bin",
+            ".opencode/bin",
+            ".bun/bin",
+            ".npm-global/bin",
+            "bin",
+        ],
+    )
 }
 
 fn candidate_names() -> Vec<&'static str> {

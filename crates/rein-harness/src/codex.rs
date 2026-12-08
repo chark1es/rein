@@ -1739,9 +1739,10 @@ pub fn build_turn_input(text: &str, attachments: &[AttachmentRef]) -> Vec<Value>
 
 /// Detects a `codex` installation on this host.
 ///
-/// Search order: every `PATH` entry, then the common per-user install
-/// locations (`~/.local/bin`, `~/.bun/bin`, `~/.npm-global/bin`, and on Windows
-/// `%APPDATA%\npm`). The first candidate that answers `codex --version` wins.
+/// Search order: every `PATH` entry, then where Codex's own installer puts it
+/// (`~/.local/bin`, `%LOCALAPPDATA%\Programs\OpenAI\Codex\bin` on Windows), then
+/// the common per-user install locations (`~/.bun/bin`, `~/.npm-global/bin`,
+/// and on Windows `%APPDATA%\npm`). The first candidate that answers `codex --version` wins.
 pub fn detect_codex() -> Option<HarnessInstall> {
     detect_codex_install().install()
 }
@@ -1758,7 +1759,10 @@ pub fn detect_codex_install() -> crate::Detection {
 }
 
 fn candidate_dirs() -> Vec<PathBuf> {
-    crate::versions::install_search_dirs(&[".local/bin", ".bun/bin", ".npm-global/bin", "bin"])
+    crate::versions::install_search_dirs(
+        HarnessKind::Codex,
+        &[".local/bin", ".bun/bin", ".npm-global/bin", "bin"],
+    )
 }
 
 fn candidate_names() -> Vec<&'static str> {
