@@ -54,7 +54,11 @@ function DeviceGroup() {
             }}
           >
             {PREFERENCES.map((value) => (
-              <SegmentedControlItem key={value} value={value} className="phone:min-w-0 phone:flex-1">
+              <SegmentedControlItem
+                key={value}
+                value={value}
+                className="phone:min-w-0 phone:flex-1"
+              >
                 {t(`voice.engines.${value}`)}
               </SegmentedControlItem>
             ))}

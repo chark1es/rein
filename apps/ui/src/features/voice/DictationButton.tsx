@@ -55,10 +55,11 @@ function reportFailure(failure: DictationFailure): void {
     pushToast({ variant: "error", title: t("failed"), description: t("serviceDown") });
     return;
   }
+  const description = [failure.message, failure.hint].filter(Boolean).join(" ");
   pushToast({
     variant: "error",
     title: t("failed"),
-    description: [failure.message, failure.hint].filter(Boolean).join(" ") || undefined,
+    ...(description ? { description } : {}),
     action: { label: t("openSettings"), onClick: openVoiceSettings },
   });
 }

@@ -19,7 +19,6 @@ import { SegmentedControl, SegmentedControlItem } from "@/components/ui/segmente
 import { Switch } from "@/components/ui/switch";
 import { Tip } from "@/components/ui/tooltip";
 import { AttachmentTray } from "@/features/attachments/AttachmentTray";
-import { DictationButton } from "@/features/voice/DictationButton";
 import { newThreadTrayKey } from "@/features/attachments/persistence";
 import { FILE_ACCEPT } from "@/features/attachments/picker";
 import {
@@ -54,6 +53,7 @@ import {
 import { shortPath, useProjects } from "@/features/projects/store";
 import { useProxy, useProxyCatalog } from "@/features/proxy/proxyStore";
 import { useThreadSettings } from "@/features/threads/settings";
+import { DictationButton } from "@/features/voice/DictationButton";
 import type { HarnessKind, HostId, ProtoError, RuntimeMode } from "@/gen";
 import { useIsPhone } from "@/hooks/use-media-query";
 import { DEFAULT_NEW_THREAD_WORKSPACE, drafts } from "@/lib/drafts";

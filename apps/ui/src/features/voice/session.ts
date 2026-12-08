@@ -1,7 +1,7 @@
 import { toProtoError } from "@/lib/client/errors";
 import { getClient } from "@/lib/store/appStore";
 
-import { AttachmentUploader } from "../attachments/upload";
+import { AttachmentUploader, describeUploadFailure } from "../attachments/upload";
 import {
   type DictationEngine,
   markBrowserSpeechBroken,
@@ -87,7 +87,11 @@ function startBrowserSession(language: string, callbacks: DictationCallbacks): D
   const finals: string[] = [];
   let interim = "";
   let timer: ReturnType<typeof setTimeout> | null = null;
-  const words = () => [...finals, interim].map((part) => part.trim()).filter(Boolean).join(" ");
+  const words = () =>
+    [...finals, interim]
+      .map((part) => part.trim())
+      .filter(Boolean)
+      .join(" ");
 
   recognition.onresult = (event) => {
     interim = "";
@@ -143,7 +147,12 @@ export function recordingMimeType(
   isTypeSupported: (type: string) => boolean = (type) =>
     typeof MediaRecorder !== "undefined" && MediaRecorder.isTypeSupported(type),
 ): string | null {
-  for (const type of ["audio/webm;codecs=opus", "audio/webm", "audio/mp4", "audio/ogg;codecs=opus"]) {
+  for (const type of [
+    "audio/webm;codecs=opus",
+    "audio/webm",
+    "audio/mp4",
+    "audio/ogg;codecs=opus",
+  ]) {
     if (isTypeSupported(type)) return type;
   }
   return null;
@@ -180,7 +189,12 @@ function startHostSession(callbacks: DictationCallbacks): DictationSession {
       if (out.over) return;
       if (!blob) {
         const failure = uploader.getSnapshot().failure;
-        out.fail({ kind: "host", message: failure?.message ?? "", hint: failure?.hint ?? null });
+        const described = failure ? describeUploadFailure(failure, file.name) : null;
+        out.fail({
+          kind: "host",
+          message: described?.message ?? "",
+          hint: described?.hint ?? null,
+        });
         return;
       }
       const response = await client.request(

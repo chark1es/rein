@@ -6,6 +6,10 @@
     <!-- Android 16 promotes an ongoing Live Update to the status bar only
          with this permission; the person can still turn it off. -->
     <uses-permission android:name="android.permission.POST_PROMOTED_NOTIFICATIONS" />
+    <!-- Dictation records in the webview; Android asks the first time the
+         microphone button is pressed (wry requests it at runtime). -->
+    <uses-permission android:name="android.permission.RECORD_AUDIO" />
+    <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
 
     <!-- AndroidTV support -->
     <uses-feature android:name="android.software.leanback" android:required="false" />

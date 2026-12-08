@@ -25,6 +25,7 @@ import { cn } from "@/lib/utils";
 
 import {
   ANNOTATION_COLORS,
+  type AnnotationColorId,
   type AnnotationTool,
   addMark,
   arrowPath,
@@ -193,7 +194,13 @@ export function ImageAnnotator({
   const save = async () => {
     if (saving) return;
     const pending = textDraft
-      ? ({ kind: "text", color, size: textDraft.size, at: textDraft.at, text: textDraft.value } as Mark)
+      ? ({
+          kind: "text",
+          color,
+          size: textDraft.size,
+          at: textDraft.at,
+          text: textDraft.value,
+        } as Mark)
       : null;
     const final = pending && isMeaningful(pending) ? [...marks, pending] : marks;
     setTextDraft(null);
@@ -225,7 +232,7 @@ export function ImageAnnotator({
     else undo();
   };
 
-  const colorName = (id: string) => t(`composer:attachments.annotate.colors.${id}`);
+  const colorName = (id: AnnotationColorId) => t(`composer:attachments.annotate.colors.${id}`);
 
   return (
     <Dialog
@@ -265,17 +272,15 @@ export function ImageAnnotator({
                 </SegmentedControlItem>
               ))}
             </SegmentedControl>
-            <div
-              role="radiogroup"
+            <fieldset
               aria-label={t("composer:attachments.annotate.color")}
-              className="flex items-center gap-0.5"
+              className="m-0 flex min-w-0 items-center gap-0.5 border-0 p-0"
             >
               {ANNOTATION_COLORS.map((swatch) => (
                 <button
                   key={swatch.id}
                   type="button"
-                  role="radio"
-                  aria-checked={color === swatch.value}
+                  aria-pressed={color === swatch.value}
                   aria-label={colorName(swatch.id)}
                   title={colorName(swatch.id)}
                   onClick={() => setColor(swatch.value)}
@@ -290,7 +295,7 @@ export function ImageAnnotator({
                   />
                 </button>
               ))}
-            </div>
+            </fieldset>
             <span className="grow" />
             <Tip label={t("composer:attachments.annotate.undo")}>
               <button
@@ -367,7 +372,6 @@ export function ImageAnnotator({
               ) : null}
               {textDraft && natural ? (
                 <input
-                  // biome-ignore lint/a11y/noAutofocus: the label is typed the moment its spot is picked.
                   autoFocus
                   aria-label={t("composer:attachments.annotate.textLabel")}
                   placeholder={t("composer:attachments.annotate.textPlaceholder")}

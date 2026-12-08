@@ -1,4 +1,3 @@
-import { VoiceSettings } from "@/features/voice/VoiceSettings";
 import type * as React from "react";
 import { useEffect, useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
@@ -63,6 +62,7 @@ import {
 } from "@/features/threads/ThreadSettings";
 import { AboutSettings } from "@/features/updates/AboutSettings";
 import { AutoResumeSettings } from "@/features/usage/AutoResumeSettings";
+import { VoiceSettings } from "@/features/voice/VoiceSettings";
 import { WorktreeSettings } from "@/features/worktrees/WorktreeSettings";
 import { useIsPhone } from "@/hooks/use-media-query";
 import {

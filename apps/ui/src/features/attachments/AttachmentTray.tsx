@@ -112,17 +112,17 @@ function Chip({ task, onRemove }: { task: AttachmentDraft; onRemove: () => void 
           </button>
         </Tip>
       ) : (
-      <span className="q-att-ic" aria-hidden>
-        {task.previewUrl ? (
-          <img src={task.previewUrl} alt="" />
-        ) : task.restored?.mime.startsWith("image/") && task.thumbnail !== false && !failed ? (
-          <RestoredThumbnail id={task.restored.id} />
-        ) : failed ? (
-          <CircleAlertIcon className="q-icon s14" strokeWidth={1.5} />
-        ) : (
-          <FileTextIcon className="q-icon s14" strokeWidth={1.5} />
-        )}
-      </span>
+        <span className="q-att-ic" aria-hidden>
+          {task.previewUrl ? (
+            <img src={task.previewUrl} alt="" />
+          ) : task.restored?.mime.startsWith("image/") && task.thumbnail !== false && !failed ? (
+            <RestoredThumbnail id={task.restored.id} />
+          ) : failed ? (
+            <CircleAlertIcon className="q-icon s14" strokeWidth={1.5} />
+          ) : (
+            <FileTextIcon className="q-icon s14" strokeWidth={1.5} />
+          )}
+        </span>
       )}
       {editing ? (
         <ImageAnnotator

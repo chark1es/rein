@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  Merged into the generated Info.plist by Tauri (it reads Info.plist beside
+  tauri.conf.json). macOS asks before the webview may use the microphone and
+  shows this line; without it the request is refused.
+-->
+<plist version="1.0">
+<dict>
+    <!-- Dictation records here and the host transcribes it (Settings → Voice). -->
+    <key>NSMicrophoneUsageDescription</key>
+    <string>rein records your voice only while you dictate into a message.</string>
+</dict>
+</plist>
