@@ -24,7 +24,6 @@ use rein_protocol::{
     HarnessSignInMethod, HarnessSignInPrompt, ProtoError, ProtoErrorCode,
 };
 use tokio::sync::{broadcast, mpsc};
-use tokio::task::AbortHandle;
 
 use crate::harnesses::{HarnessCatalog, all_harness_kinds};
 
@@ -135,7 +134,7 @@ impl SetupChanged for NoSetupChanged {
 struct Running {
     id: u64,
     step: HarnessSetupStep,
-    task: Option<AbortHandle>,
+    task: Option<tokio::task::AbortHandle>,
     codes: Option<mpsc::UnboundedSender<String>>,
     prompt: Option<HarnessSignInPrompt>,
 }
@@ -286,12 +285,29 @@ impl HarnessSetupService {
         }
     }
 
-    /// Records the task of run `id`, unless it already ended.
-    fn attach(&self, kind: HarnessKind, id: u64, task: AbortHandle) {
+    /// Announces run `id` and starts its task, unless a cancel already
+    /// ended the run while it was being checked; then nothing starts.
+    ///
+    /// The check, the event, the spawn and recording the task's abort handle
+    /// happen under one lock, so a cancel lands either before (and nothing
+    /// runs) or after (and aborts the task): there is no moment when the step
+    /// is visible and cancellable but its command would still start.
+    fn launch(
+        &self,
+        kind: HarnessKind,
+        id: u64,
+        started: HarnessSetupEvent,
+        codes: Option<mpsc::UnboundedSender<String>>,
+        task: impl std::future::Future<Output = ()> + Send + 'static,
+    ) -> bool {
         let mut running = self.running();
-        if let Some(run) = running.get_mut(&kind).filter(|run| run.id == id) {
-            run.task = Some(task);
-        }
+        let Some(run) = running.get_mut(&kind).filter(|run| run.id == id) else {
+            return false;
+        };
+        self.send(started);
+        run.codes = codes;
+        run.task = Some(tokio::spawn(task).abort_handle());
+        true
     }
 
     /// Ends run `id` with one `finished` event, unless a cancel already did.
@@ -344,13 +360,13 @@ impl HarnessSetupService {
                 "Sign in to it, or update it in Settings → Harnesses.",
             ));
         }
-        self.send(HarnessSetupEvent::Started {
+        let started = HarnessSetupEvent::Started {
             harness: kind,
             step: HarnessSetupStep::Install,
             command: command.display.clone(),
-        });
+        };
         let service = Arc::clone(self);
-        let task = tokio::spawn(async move {
+        let task = async move {
             let sender = service.events.clone();
             let result = service
                 .runner
@@ -364,8 +380,9 @@ impl HarnessSetupService {
                 })
                 .await;
             service.changed.changed(kind).await;
-            // Released before the re-read, so it reports the harness's
-            // sign-in rather than "installing".
+            // The harness as it is once this step ends (`running: None`, and
+            // its sign-in asked), not as "installing": the step is released
+            // by `finish` below, which sends this.
             let info = {
                 let found = service.detect(kind).await;
                 let signed_in = match &found.path {
@@ -412,8 +429,9 @@ impl HarnessSetupService {
                 message,
                 Some(info),
             );
-        });
-        self.attach(kind, id, task.abort_handle());
+        };
+        // A cancel while detection ran already ended the step.
+        self.launch(kind, id, started, None, task);
         Ok(())
     }
 
@@ -444,19 +462,13 @@ impl HarnessSetupService {
             ));
         };
         let (codes, received) = mpsc::unbounded_channel();
-        {
-            let mut running = self.running();
-            if let Some(run) = running.get_mut(&kind).filter(|run| run.id == id) {
-                run.codes = Some(codes);
-            }
-        }
-        self.send(HarnessSetupEvent::Started {
+        let started = HarnessSetupEvent::Started {
             harness: kind,
             step: HarnessSetupStep::SignIn,
             command: sign_in_display(kind).to_owned(),
-        });
+        };
         let service = Arc::clone(self);
-        let task = tokio::spawn(async move {
+        let task = async move {
             let (updates, mut progress) = mpsc::unbounded_channel();
             let forward = async {
                 while let Some(update) = progress.recv().await {
@@ -523,8 +535,9 @@ impl HarnessSetupService {
                 message,
                 Some(info),
             );
-        });
-        self.attach(kind, id, task.abort_handle());
+        };
+        // A cancel while detection ran already ended the step.
+        self.launch(kind, id, started, Some(codes), task);
         Ok(())
     }
 
@@ -622,6 +635,24 @@ mod tests {
     struct Switchable {
         kind: HarnessKind,
         installed: Arc<AtomicBool>,
+        gate: Option<Arc<Gate>>,
+    }
+
+    /// Holds the first detection until the test lets it go.
+    struct Gate {
+        entered: StdMutex<Option<std::sync::mpsc::Sender<()>>>,
+        release: StdMutex<Option<std::sync::mpsc::Receiver<()>>>,
+    }
+
+    impl Gate {
+        fn pass(&self) {
+            let entered = self.entered.lock().expect("gate").take();
+            let release = self.release.lock().expect("gate").take();
+            if let (Some(entered), Some(release)) = (entered, release) {
+                let _ = entered.send(());
+                let _ = release.recv();
+            }
+        }
     }
 
     #[async_trait]
@@ -631,6 +662,9 @@ mod tests {
         }
 
         fn detect(&self) -> Option<HarnessInstall> {
+            if let Some(gate) = &self.gate {
+                gate.pass();
+            }
             self.installed
                 .load(Ordering::SeqCst)
                 .then(|| HarnessInstall {
@@ -727,15 +761,30 @@ mod tests {
         Arc<FakeRunner>,
         broadcast::Receiver<HarnessSetupEvent>,
     ) {
+        setup_gated(installed, exit, hang, None)
+    }
+
+    fn setup_gated(
+        installed: bool,
+        exit: i32,
+        hang: bool,
+        gate: Option<Arc<Gate>>,
+    ) -> (
+        Arc<HarnessSetupService>,
+        Arc<FakeRunner>,
+        broadcast::Receiver<HarnessSetupEvent>,
+    ) {
         let flag = Arc::new(AtomicBool::new(installed));
         let catalog = StaticHarnessCatalog::new()
             .and(Arc::new(Switchable {
                 kind: HarnessKind::ClaudeCode,
                 installed: Arc::clone(&flag),
+                gate: gate.clone(),
             }))
             .and(Arc::new(Switchable {
                 kind: HarnessKind::Opencode,
                 installed: Arc::new(AtomicBool::new(true)),
+                gate: None,
             }));
         let runner = Arc::new(FakeRunner {
             installed: flag,
@@ -881,6 +930,68 @@ mod tests {
         assert!(events.try_recv().is_err());
         assert!(service.cancel(HarnessKind::ClaudeCode).is_err());
         assert_eq!(service.info(HarnessKind::ClaudeCode).await.running, None);
+    }
+
+    /// Starts `step` with Claude Code's detection held, cancels while it is
+    /// held, then lets it finish.
+    async fn cancel_during_detection(step: HarnessSetupStep) {
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let gate = Arc::new(Gate {
+            entered: StdMutex::new(Some(entered_tx)),
+            release: StdMutex::new(Some(release_rx)),
+        });
+        // Installed for a sign-in, missing for an install.
+        let installed = step == HarnessSetupStep::SignIn;
+        let (service, runner, mut events) = setup_gated(installed, 0, false, Some(gate));
+        let start = tokio::spawn({
+            let service = Arc::clone(&service);
+            async move {
+                match step {
+                    HarnessSetupStep::Install => {
+                        service.start_install(HarnessKind::ClaudeCode).await
+                    }
+                    HarnessSetupStep::SignIn => {
+                        service.start_sign_in(HarnessKind::ClaudeCode, false).await
+                    }
+                }
+            }
+        });
+        tokio::task::spawn_blocking(move || entered_rx.recv())
+            .await
+            .expect("joined")
+            .expect("detection started");
+        // The step is visible, so the page offers Cancel.
+        service.cancel(HarnessKind::ClaudeCode).expect("cancelled");
+        release_tx.send(()).expect("release");
+        start.await.expect("joined").expect("no error");
+        let HarnessSetupEvent::Finished { outcome, .. } = next(&mut events).await else {
+            panic!("only the cancel's finished event");
+        };
+        assert_eq!(outcome, HarnessSetupOutcome::Cancelled);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(
+            events.try_recv().is_err(),
+            "nothing started after the cancel"
+        );
+        assert!(runner.commands.lock().expect("commands").is_empty());
+        assert!(
+            service
+                .submit_code(HarnessKind::ClaudeCode, "good".into())
+                .is_err()
+        );
+        assert!(!runner.signed_in.load(Ordering::SeqCst));
+        assert_eq!(service.info(HarnessKind::ClaudeCode).await.running, None);
+    }
+
+    #[tokio::test]
+    async fn a_cancel_while_the_install_is_being_checked_stops_it_starting() {
+        cancel_during_detection(HarnessSetupStep::Install).await;
+    }
+
+    #[tokio::test]
+    async fn a_cancel_while_the_sign_in_is_being_checked_stops_it_starting() {
+        cancel_during_detection(HarnessSetupStep::SignIn).await;
     }
 
     #[tokio::test]
