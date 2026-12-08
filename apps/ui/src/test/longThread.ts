@@ -1,4 +1,4 @@
-import type { Event, ThreadSummary } from "@/gen";
+import type { Event } from "@/gen";
 
 /**
  * A long thread's journal as the daemon replays it: per turn, a prompt, a
@@ -90,16 +90,4 @@ export function longThreadEvents(
     });
   }
   return out;
-}
-
-/** A plain summary for a fixture thread. */
-export function fixtureSummary(
-  threadId: string,
-  patch: Partial<ThreadSummary> = {},
-): ThreadSummary {
-  return {
-    thread_id: threadId,
-    title: `Thread ${threadId}`,
-    ...patch,
-  } as ThreadSummary;
 }
