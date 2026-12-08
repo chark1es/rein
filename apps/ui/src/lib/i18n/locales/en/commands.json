@@ -81,6 +81,8 @@
     "description": "Search threads, run a command, or move around rein.",
     "placeholder": "Search threads, hosts, files, or commands",
     "empty": "No commands match that. Try a thread title, a host name, or a command.",
+    "searchOlder": "Search older messages",
+    "searchedNewest": "Only the newest messages were searched",
     "groups": {
       "thisThread": "This thread",
       "threads": "Threads",

@@ -4,6 +4,7 @@ import { threadSummary as thread } from "@/test/threadSummary";
 import { matchesQuery } from "./inbox";
 import {
   clearSearchHistory,
+  findTextForHit,
   parseSearchQuery,
   readSearchHistory,
   rememberQuery,
@@ -90,6 +91,24 @@ describe("searchThreads", () => {
       thread({ thread_id: "c", title: "Bug child", parent_thread_id: "b" }),
     ];
     expect(searchThreads(threads, "bug").map((item) => item.thread_id)).toEqual(["b", "a"]);
+  });
+});
+
+describe("findTextForHit", () => {
+  it("drops quote syntax so find opens on a literal match", () => {
+    expect(findTextForHit('"login page"', "…the Login page is broken…")).toBe("login page");
+    expect(findTextForHit("“login page”", "the login page")).toBe("login page");
+  });
+
+  it("uses the words as typed when they occur together", () => {
+    expect(findTextForHit("login page", "fix the login page now")).toBe("login page");
+  });
+
+  it("falls back to the first term present when the words are apart", () => {
+    // Words in any order match the search, but find wants one literal string.
+    expect(findTextForHit("page login", "the login form, then the next page")).toBe("page");
+    expect(findTextForHit('deploy "staging box"', "on the staging box today")).toBe("staging box");
+    expect(findTextForHit("Configuracion", "Abre la Configuración")).toBe("configuracion");
   });
 });
 

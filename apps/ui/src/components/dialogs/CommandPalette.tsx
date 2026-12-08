@@ -103,6 +103,7 @@ import {
 import type { StreamTurn } from "@/lib/store/projection";
 import { threadMenuModel } from "@/lib/threadMenu";
 import {
+  findTextForHit,
   readSearchHistory,
   rememberSearch,
   searchThreads,
@@ -568,31 +569,52 @@ export function CommandPalette() {
       }),
     ],
   });
-  if (messageHits.length > 0) {
+  const messageRows = (): PaletteRow[] =>
+    messageHits.flatMap((hit): PaletteRow[] => {
+      const thread = threads[hit.thread_id];
+      if (!thread) return [];
+      const pull = hit.kind === "pull_request";
+      return [
+        {
+          key: `message:${hit.thread_id}`,
+          value: `${thread.title} ${hit.snippet}`,
+          preRanked: true,
+          label: (
+            <>
+              {thread.title}
+              <span className="ms-2 text-muted-foreground">{hit.snippet}</span>
+            </>
+          ),
+          icon: pull ? <GitPullRequestIcon aria-hidden /> : <MessageSquareTextIcon aria-hidden />,
+          // A message match opens find on it, as T3 does, with a term
+          // find can match in that message.
+          onSelect: () =>
+            openFound(hit.thread_id, pull ? undefined : findTextForHit(query, hit.snippet)),
+        },
+      ];
+    });
+  if (messageHits.length > 0 || messages.more) {
     groups.push({
       key: "messages",
       heading: t("palette.groups.inMessages"),
-      rows: messageHits.flatMap((hit): PaletteRow[] => {
-        const thread = threads[hit.thread_id];
-        if (!thread) return [];
-        const pull = hit.kind === "pull_request";
-        return [
-          {
-            key: `message:${hit.thread_id}`,
-            value: `${thread.title} ${hit.snippet}`,
-            preRanked: true,
-            label: (
-              <>
-                {thread.title}
-                <span className="ms-2 text-muted-foreground">{hit.snippet}</span>
-              </>
-            ),
-            icon: pull ? <GitPullRequestIcon aria-hidden /> : <MessageSquareTextIcon aria-hidden />,
-            // A message match opens find on it, as T3 does.
-            onSelect: () => openFound(hit.thread_id, pull ? undefined : query.trim()),
-          },
-        ];
-      }),
+      rows: [
+        ...messageRows(),
+        ...(messages.more
+          ? [
+              {
+                key: "messages:older",
+                value: query,
+                preRanked: true,
+                label: t("palette.searchOlder"),
+                icon: <HistoryIcon aria-hidden />,
+                trailing: t("palette.searchedNewest"),
+                disabled: messages.loading,
+                // Stays open: the older matches join this list.
+                onSelect: messages.searchOlder,
+              } satisfies PaletteRow,
+            ]
+          : []),
+      ],
     });
   }
   groups.push({

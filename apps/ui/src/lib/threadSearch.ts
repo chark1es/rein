@@ -60,6 +60,24 @@ export function textMatches(haystack: string, query: SearchQuery): boolean {
   );
 }
 
+/**
+ * The text find-in-thread opens with for a message hit (ADR-110). Find looks
+ * for one literal string, so quote marks and word order are dropped: the
+ * query's words as typed (quotes stripped) when they appear together in the
+ * matching message, else its first phrase or word that does, else its first
+ * term. `snippet` is the daemon's excerpt, which holds the match.
+ */
+export function findTextForHit(raw: string, snippet: string): string {
+  const query = parseSearchQuery(raw);
+  const typed = fold(raw)
+    .replace(/[“”„"]/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  const haystack = fold(snippet).replace(/\s+/g, " ");
+  const candidates = [typed, ...query.phrases, ...query.words].filter(Boolean);
+  return candidates.find((term) => haystack.includes(term)) ?? candidates[0] ?? "";
+}
+
 /** The last folder of a path, either separator. */
 export function folderName(path: string): string {
   return path.split(/[\\/]/).filter(Boolean).pop() ?? path;

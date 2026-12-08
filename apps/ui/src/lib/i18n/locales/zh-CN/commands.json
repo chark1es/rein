@@ -81,6 +81,8 @@
     "description": "搜索对话、运行命令，或在 rein 中跳转。",
     "placeholder": "搜索对话、主机、文件或命令",
     "empty": "没有匹配的命令。试试对话标题、主机名或命令。",
+    "searchOlder": "搜索更早的消息",
+    "searchedNewest": "仅搜索了最新的消息",
     "groups": {
       "thisThread": "当前对话",
       "threads": "对话",

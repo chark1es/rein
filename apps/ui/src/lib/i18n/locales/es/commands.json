@@ -81,6 +81,8 @@
     "description": "Busca hilos, ejecuta un comando o muévete por rein.",
     "placeholder": "Busca hilos, hosts, archivos o comandos",
     "empty": "Ningún comando coincide. Prueba con el título de un hilo, el nombre de un host o un comando.",
+    "searchOlder": "Buscar en mensajes más antiguos",
+    "searchedNewest": "Solo se buscó en los mensajes más recientes",
     "groups": {
       "thisThread": "Este hilo",
       "threads": "Hilos",

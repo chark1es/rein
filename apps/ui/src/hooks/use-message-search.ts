@@ -1,45 +1,159 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import type { ThreadSearchHit } from "@/gen";
 import { getClient } from "@/lib/store/appStore";
 import { isEmptyQuery, parseSearchQuery } from "@/lib/threadSearch";
 
 /** How long typing must pause before the daemon is asked. */
 export const MESSAGE_SEARCH_DELAY_MS = 180;
+/** Threads the palette wants from a message search. */
+export const MESSAGE_SEARCH_LIMIT = 20;
+/**
+ * Daemon answers one search follows on its own. Each answer reads at most a
+ * bounded slice of the journal (5,000 messages), so a match only in older
+ * messages needs the cursor followed; past this many, the person asks for
+ * more with "Search older messages".
+ */
+export const MESSAGE_SEARCH_PAGES = 4;
 
-export type MessageSearch = { hits: ThreadSearchHit[]; loading: boolean };
+export type MessageSearch = {
+  /** The trimmed query these hits answer; hits for any other query are stale. */
+  query: string;
+  hits: ThreadSearchHit[];
+  loading: boolean;
+  /** Older messages were not searched yet: `searchOlder` continues. */
+  more: boolean;
+  /** Reads the next pages of older messages for the same query. */
+  searchOlder: () => void;
+};
 
-const NONE: MessageSearch = { hits: [], loading: false };
+type Request = (request: {
+  type: "search_threads";
+  query: string;
+  limit: number;
+  before_seq?: number;
+}) => Promise<{ hits: ThreadSearchHit[]; next_before_seq?: number }>;
+
+/**
+ * Asks the daemon page after page, following `next_before_seq`, until
+ * `want` threads are found, the journal is exhausted, `pages` answers were
+ * read, or `live()` turns false (the query changed or the palette closed).
+ * A thread already in `seen` (from an earlier page or call) is listed once.
+ */
+export async function collectMessageHits(
+  request: Request,
+  query: string,
+  options: {
+    before?: number | undefined;
+    seen?: ReadonlySet<string>;
+    want?: number;
+    pages?: number;
+    live?: () => boolean;
+  } = {},
+): Promise<{ hits: ThreadSearchHit[]; next: number | undefined }> {
+  const want = options.want ?? MESSAGE_SEARCH_LIMIT;
+  const pages = options.pages ?? MESSAGE_SEARCH_PAGES;
+  const live = options.live ?? (() => true);
+  const seen = new Set(options.seen);
+  const hits: ThreadSearchHit[] = [];
+  let next = options.before;
+  for (let page = 0; page < pages; page += 1) {
+    const response = await request({
+      type: "search_threads",
+      query,
+      limit: MESSAGE_SEARCH_LIMIT,
+      ...(next !== undefined ? { before_seq: next } : {}),
+    });
+    for (const hit of response.hits) {
+      if (seen.has(hit.thread_id)) continue;
+      seen.add(hit.thread_id);
+      hits.push(hit);
+    }
+    next = response.next_before_seq ?? undefined;
+    if (next === undefined || hits.length >= want || !live()) break;
+  }
+  return { hits, next };
+}
+
+type State = Omit<MessageSearch, "searchOlder"> & { next: number | undefined };
+
+const NONE: State = { query: "", hits: [], loading: false, more: false, next: undefined };
 
 /**
  * Message text and linked pull requests matching `query`, from the daemon's
  * `search_threads` (ADR-110). A daemon that predates it, or a failed read,
  * gives no hits: the palette still lists threads matched by their own
  * fields, so nothing is claimed that was not searched.
+ *
+ * Hits belong to one query: when the query changes they are dropped at once,
+ * never shown under the new one. The daemon's cursor is followed for
+ * [`MESSAGE_SEARCH_PAGES`] answers; `more` says older messages remain.
  */
 export function useMessageSearch(query: string, enabled: boolean): MessageSearch {
-  const [result, setResult] = useState<MessageSearch>(NONE);
+  const trimmed = query.trim();
+  const [state, setState] = useState<State>(NONE);
+  // Bumped on every new query and on close, so an answer for an earlier one
+  // is dropped and its page loop stops.
+  const generation = useRef(0);
+  const stateRef = useRef(state);
+  stateRef.current = state;
+
   useEffect(() => {
-    const trimmed = query.trim();
+    generation.current += 1;
+    const mine = generation.current;
     if (!enabled || isEmptyQuery(parseSearchQuery(trimmed))) {
-      setResult(NONE);
+      setState(NONE);
       return;
     }
-    let live = true;
-    setResult((current) => ({ hits: current.hits, loading: true }));
+    const live = () => generation.current === mine;
+    setState({ query: trimmed, hits: [], loading: true, more: false, next: undefined });
     const timer = setTimeout(() => {
-      getClient()
-        .request({ type: "search_threads", query: trimmed, limit: 20 })
-        .then((response) => {
-          if (live) setResult({ hits: response.hits, loading: false });
+      collectMessageHits((request) => getClient().request(request), trimmed, { live })
+        .then(({ hits, next }) => {
+          if (live()) {
+            setState({ query: trimmed, hits, loading: false, more: next !== undefined, next });
+          }
         })
         .catch(() => {
-          if (live) setResult(NONE);
+          if (live()) setState({ ...NONE, query: trimmed });
         });
     }, MESSAGE_SEARCH_DELAY_MS);
     return () => {
-      live = false;
+      generation.current += 1;
       clearTimeout(timer);
     };
-  }, [query, enabled]);
-  return result;
+  }, [trimmed, enabled]);
+
+  const searchOlder = useCallback(() => {
+    const current = stateRef.current;
+    if (current.loading || current.next === undefined) return;
+    const mine = generation.current;
+    const live = () => generation.current === mine;
+    setState({ ...current, loading: true });
+    collectMessageHits((request) => getClient().request(request), current.query, {
+      before: current.next,
+      seen: new Set(current.hits.map((hit) => hit.thread_id)),
+      live,
+    })
+      .then(({ hits, next }) => {
+        if (!live()) return;
+        setState({
+          query: current.query,
+          hits: [...current.hits, ...hits],
+          loading: false,
+          more: next !== undefined,
+          next,
+        });
+      })
+      .catch(() => {
+        if (live()) setState({ ...current, loading: false });
+      });
+  }, []);
+
+  const { next: _next, ...result } = state;
+  if (!enabled || isEmptyQuery(parseSearchQuery(trimmed))) {
+    return { ...NONE, query: trimmed, searchOlder };
+  }
+  // A render can run before the effect clears an earlier query's hits.
+  if (result.query !== trimmed) return { ...NONE, query: trimmed, loading: true, searchOlder };
+  return { ...result, searchOlder };
 }
