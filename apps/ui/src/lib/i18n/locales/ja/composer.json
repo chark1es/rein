@@ -232,7 +232,7 @@
   "stash": {
     "stashed": "退避中",
     "restoreTitle": "退避したプロンプトを戻す",
-    "stashedCount": "退避中 · {{count}}",
-    "full": "ここにはすでに {{count}} 件のプロンプトを退避しています。新しく退避する前に 1 件戻してください。"
+    "stashedCount": "退避中 · {{count, number}}",
+    "full": "ここにはすでに {{count, number}} 件のプロンプトを退避しています。新しく退避する前に 1 件戻してください。"
   }
 }

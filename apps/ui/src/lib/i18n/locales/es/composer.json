@@ -238,7 +238,7 @@
   "stash": {
     "stashed": "Guardado aparte",
     "restoreTitle": "Recuperar el prompt guardado aparte",
-    "stashedCount": "Guardados aparte · {{count}}",
-    "full": "Ya hay {{count}} prompts guardados aparte aquí. Recupera uno antes de guardar otro."
+    "stashedCount": "Guardados aparte · {{count, number}}",
+    "full": "Ya hay {{count, number}} prompts guardados aparte aquí. Recupera uno antes de guardar otro."
   }
 }

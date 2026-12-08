@@ -232,7 +232,7 @@
   "stash": {
     "stashed": "已暂存",
     "restoreTitle": "取回暂存的提示",
-    "stashedCount": "已暂存 · {{count}}",
-    "full": "这里已暂存 {{count}} 条提示。请先取回一条，再暂存新的。"
+    "stashedCount": "已暂存 · {{count, number}}",
+    "full": "这里已暂存 {{count, number}} 条提示。请先取回一条，再暂存新的。"
   }
 }
