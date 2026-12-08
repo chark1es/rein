@@ -5717,6 +5717,47 @@ async fn approving_grants_is_rate_limited_per_account() {
     assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{body}");
 }
 
+#[tokio::test]
+#[ignore = "requires REIN_TEST_DATABASE_URL (use ./scripts/test-connect.sh)"]
+async fn guessing_computer_codes_is_rate_limited_per_address_too() {
+    let state = test_state_with(|config| {
+        config.rate_limits.auth_per_minute = 3;
+        config.trust_forwarded_for = true;
+    })
+    .await;
+    // Two accounts, as one guesser would make, behind one address.
+    let first = actor(&state, ConnectDeviceKind::Mobile, None).await;
+    let second = actor(&state, ConnectDeviceKind::Mobile, None).await;
+    let lookup = |actor: &Actor, address: &str| {
+        let mut request = by_code("/v1/auth/device/lookup", actor, &fresh_user_code());
+        request
+            .headers_mut()
+            .insert("x-forwarded-for", address.parse().unwrap());
+        request
+    };
+    let address = "203.0.113.7";
+    for _ in 0..2 {
+        let (status, body) = send(&state, lookup(&first, address)).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    }
+    let (status, body) = send(&state, lookup(&second, address)).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    // The second account has budget left; the address has none.
+    let (status, body) = send(&state, lookup(&second, address)).await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{body}");
+    // Approving by code spends the same budget.
+    let mut approve = by_code("/v1/auth/device/approve", &second, &fresh_user_code());
+    approve
+        .headers_mut()
+        .insert("x-forwarded-for", address.parse().unwrap());
+    let (status, body) = send(&state, approve).await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{body}");
+    // Another address is not held back by this one (the first account
+    // still has one ask left of its own).
+    let (status, body) = send(&state, lookup(&first, "198.51.100.4")).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+}
+
 /// A provider token endpoint that says it has received a poll, then holds
 /// its answer until the test lets it go.
 struct HeldTokenAnswer {

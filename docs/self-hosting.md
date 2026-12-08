@@ -411,12 +411,23 @@ It describes the hosted service at rein.spwnd.dev, so most self-hosted relays le
 Signing in on the desktop app signs that computer's daemon in too (ADR-096): the
 daemon starts a device grant and the app approves it with its own session
 through `POST /v1/auth/device/approve` (`{ grant_id, user_code }`, authenticated
-and DPoP-signed like every `/v1` call). The relay accepts it only from a
-`desktop` device, for a pending, unexpired `daemon` grant whose code matches and
-whose key is not revoked, and registers the daemon and its machine under the
-caller's account. It is rate limited per account by
-`REIN_CONNECT_RATE_AUTH_PER_MINUTE` and audited (`auth.device_approved`,
-`auth.device_approve_refused`). The provider-side grant it started is never
+and DPoP-signed like every `/v1` call). The relay accepts it from any app
+device of the account (`desktop`, `mobile` or `web`; ADR-121), for a pending,
+unexpired `daemon` grant whose code matches and whose key is not revoked, and
+registers the daemon and its machine under the caller's account. Approving, and
+looking a computer up by its code (`POST /v1/auth/device/lookup`), share one
+budget of `REIN_CONNECT_RATE_AUTH_PER_MINUTE` per account and, beside it, the
+same number per client address, so accounts made by one guesser share their
+address's budget. Approvals are audited (`auth.device_approved`,
+`auth.device_approve_refused`).
+
+A code typed into the app can match a waiting computer of any account, so the
+codes your identity provider issues for its device grant must be hard to guess:
+**at least 40 bits of entropy**, such as eight characters from a 32-letter
+alphabet (what OrbitID issues) or ten random digits. A provider with six-digit
+codes (about 20 bits) is not safe for this: within the rate limits, many
+addresses together could hit some waiting computer's code. A computer approved
+by its code also sends the account's other phones the new sign-in alert. The provider-side grant it started is never
 approved there and expires on its own; the daemon collects its tokens from
 `/v1/auth/device/poll` as usual. No migration is needed. An older relay answers
 404 and the app falls back to showing the command below.

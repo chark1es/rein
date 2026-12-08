@@ -1250,14 +1250,10 @@ async fn finish_grant(
 async fn device_approve(
     State(state): State<AppState>,
     authed: Authed,
+    client: ClientIp,
     Json(request): Json<DeviceGrantApproveRequest>,
 ) -> Result<Json<DeviceGrantApproveResponse>> {
-    state.rate.check(
-        "device_approve",
-        &authed.user.id.to_string(),
-        state.config.rate_limits.auth_per_minute,
-        Duration::from_secs(60),
-    )?;
+    check_computer_code_budget(&state, &authed, &client)?;
     // Every refusal past the rate limit is audited against the caller, the
     // checks before the grant is read included. (A rate-limited request is
     // not: writing a row for each would undo the limit.)
@@ -1381,20 +1377,34 @@ fn no_grant_with_code() -> AppError {
     )
 }
 
+/// The budget for asking about computer sign-in codes (ADR-121), shared by
+/// looking one up and approving one. A code names a pending computer of any
+/// account, so guessing is limited per account and, beside it, per address:
+/// many accounts made by one guesser share the address's budget.
+fn check_computer_code_budget(state: &AppState, authed: &Authed, client: &ClientIp) -> Result<()> {
+    let limit = state.config.rate_limits.auth_per_minute;
+    state.rate.check(
+        "device_approve",
+        &authed.user.id.to_string(),
+        limit,
+        Duration::from_secs(60),
+    )?;
+    state
+        .rate
+        .check("device_approve_ip", &client.0, limit, Duration::from_secs(60))?;
+    Ok(())
+}
+
 /// Names the computer waiting with a code, so the approving app can show
 /// what it is about to let in (ADR-121).
 async fn device_lookup(
     State(state): State<AppState>,
     authed: Authed,
+    client: ClientIp,
     Json(request): Json<DeviceGrantLookupRequest>,
 ) -> Result<Json<DeviceGrantLookupResponse>> {
     // The same budget as approving: a code is only guessable by asking.
-    state.rate.check(
-        "device_approve",
-        &authed.user.id.to_string(),
-        state.config.rate_limits.auth_per_minute,
-        Duration::from_secs(60),
-    )?;
+    check_computer_code_budget(&state, &authed, &client)?;
     require_app_device(&authed)?;
     let grant = state
         .store
