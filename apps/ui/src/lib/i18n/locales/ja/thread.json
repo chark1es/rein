@@ -202,7 +202,7 @@
     "stalled": "デーモンがファイルの送信を停止しました。",
     "notSavedOffline": "オフライン用に保存されていません",
     "viewerHint": "ピンチまたはダブルタップで拡大します。左右にスワイプすると他の画像、下にスワイプすると閉じます。",
-    "position": "{{index}} / {{count}}",
+    "position": "{{index, number}} / {{count, number}}",
     "previous": "前の画像",
     "next": "次の画像"
   },

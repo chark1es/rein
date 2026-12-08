@@ -206,7 +206,7 @@
     "stalled": "The daemon stopped sending the file.",
     "notSavedOffline": "Not saved offline",
     "viewerHint": "Pinch or double-tap to zoom. Swipe sideways for the other images, or down to close.",
-    "position": "{{index}} of {{count}}",
+    "position": "{{index, number}} of {{count, number}}",
     "previous": "Previous image",
     "next": "Next image"
   },
