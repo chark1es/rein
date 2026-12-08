@@ -886,12 +886,11 @@ async fn a_local_replay_can_leave_summaries_out_and_ends_on_the_same_cursor() {
     let mut client = Client::connect(&daemon).await;
     client.hello().await;
     let summary = create_with_host(&mut client, host, "lean replay", HarnessKind::ClaudeCode).await;
-    loop {
-        let (_, event) = client.next_event().await;
-        if matches!(event, Event::TurnCompleted { .. }) {
-            break;
-        }
-    }
+    client.wait_for_turn_completed().await;
+    // The ticker moves the finished thread to Done a moment later and journals
+    // that summary. Waiting for it keeps the journal still between the two
+    // reads below, which must see the same rows.
+    client.wait_for_tab(ThreadTab::Done).await;
 
     let (full, full_next, full_more) = replay_once(&mut client, &summary.thread_id, false).await;
     let (lean, lean_next, lean_more) = replay_once(&mut client, &summary.thread_id, true).await;
