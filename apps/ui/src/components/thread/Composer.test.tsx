@@ -556,6 +556,20 @@ describe("Composer drafts and history", () => {
     await waitFor(() => expect(input.value).toBe(""));
   });
 
+  it("offers Send and takes Enter alike for a chips-only reply while offline", async () => {
+    mock.state.connection.status = "offline";
+    mock.sendMessage.mockResolvedValue("queued");
+    writeReferences(referencesKey("thread", HOST, THREAD), [
+      { kind: "thread", threadId: "thr_other", host: HOST, title: "Billing retries" },
+    ]);
+    renderComposer();
+    // The button and Enter follow one rule: a chip is text, so it can wait.
+    expect(screen.getByRole("button", { name: "Send reply" }).hasAttribute("disabled")).toBe(false);
+    fireEvent.keyDown(textarea(), { key: "Enter" });
+    await waitFor(() => expect(mock.sendMessage).toHaveBeenCalledTimes(1));
+    expect(mock.sendMessage.mock.calls[0]?.[1]).toContain("Billing retries");
+  });
+
   it("clears the stored draft once the outbox holds the reply, so a reload has one copy", async () => {
     mock.state.connection.status = "offline";
     mock.sendMessage.mockResolvedValue("queued");

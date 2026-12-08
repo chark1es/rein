@@ -68,6 +68,25 @@ import { useComposerEditor } from "./useComposerEditor";
 import { FileDropOverlay, useFileDrop } from "./useFileDrop";
 
 /** Takes the chips a send carried out of a draft; one added meanwhile stays. */
+/**
+ * Whether the composer holds something to send: the send button and Enter (or
+ * the send chord) both ask this. Without a live daemon only text can wait in
+ * the outbox; chips count, since they go as plain lines of text.
+ */
+export function hasSendable(input: {
+  writable: boolean;
+  editing: boolean;
+  text: string;
+  attachments: number;
+  references: number;
+}): boolean {
+  const words = input.text.trim().length > 0;
+  // Editing a queued message saves its text; chips are not part of an edit.
+  const chips = !input.editing && input.references > 0;
+  if (!input.writable) return !input.editing && input.attachments === 0 && (words || chips);
+  return words || input.attachments > 0 || chips;
+}
+
 function removeSentReferences(key: string, sent: readonly ComposerReference[]): void {
   if (sent.length === 0) return;
   const sentKeys = new Set(sent.map(referenceKey));
@@ -382,15 +401,21 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
     });
   }, [composerRestore, summary.host, summary.thread_id, attachments.restore, update]);
 
+  // One rule for the send button and for Enter (or the send chord).
+  const sendable = hasSendable({
+    writable,
+    editing: editing !== null,
+    text,
+    attachments: attachments.attachments.length,
+    references: references.length,
+  });
+
   const submit = async (opposite = false) => {
-    if (!typable || sending || attachments.blockedReason) return;
-    // Without a live daemon only a plain text reply can wait in the outbox.
-    if (!writable && (editing || attachments.attachments.length > 0)) return;
+    if (!typable || sending || attachments.blockedReason || !sendable) return;
     if (editing) {
       await saveEdit();
       return;
     }
-    if (!text.trim() && attachments.attachments.length === 0 && references.length === 0) return;
     editor.closeMenu(false);
     // Send exactly what is on screen, and remember the revision it was loaded
     // or written under. A newer draft written elsewhere while this send waits
@@ -608,15 +633,7 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
     endEdit(false);
   }, [queued, editing, endEdit]);
 
-  const canSend =
-    typable &&
-    !sending &&
-    !attachments.blockedReason &&
-    (writable
-      ? text.trim().length > 0 ||
-        attachments.attachments.length > 0 ||
-        (!editing && references.length > 0)
-      : !editing && attachments.attachments.length === 0 && text.trim().length > 0);
+  const canSend = typable && !sending && !attachments.blockedReason && sendable;
 
   const replyTo = isPhone
     ? t("replyTo", { harness: harnessLabel(summary.harness) })
