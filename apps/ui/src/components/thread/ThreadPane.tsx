@@ -424,8 +424,9 @@ export function ThreadPane({ threadId }: { threadId: string }) {
       ) : (
         <ThreadStream
           // One stream per thread: its scroll place and "at the end" state
-          // never carry into another thread (ADR-114).
-          key={threadId}
+          // never carry into another thread (ADR-114). Prefixed: the terminal
+          // beside it is keyed by the same id.
+          key={`stream:${threadId}`}
           threadId={threadId}
           summary={summary}
           turns={turns}
