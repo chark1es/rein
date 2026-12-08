@@ -65,6 +65,7 @@ import { cn } from "@/lib/utils";
 import { composerMessage } from "./composerMessage";
 import { ThreadControls } from "./ThreadControls";
 import { useComposerEditor } from "./useComposerEditor";
+import { FileDropOverlay, useFileDrop } from "./useFileDrop";
 
 /** Takes the chips a send carried out of a draft; one added meanwhile stays. */
 function removeSentReferences(key: string, sent: readonly ComposerReference[]): void {
@@ -84,7 +85,6 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
   const hostName = useApp((state) => state.hosts[summary.host]?.name ?? summary.host);
   const [text, setText] = useState(() => readThreadDraft(summary.host, summary.thread_id));
   const [sending, setSending] = useState(false);
-  const [dragging, setDragging] = useState(false);
   /**
    * The queued message open for editing, with the text it replaced.
    *
@@ -214,6 +214,7 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
     enabled: writable,
     disabledReason,
   });
+  const fileDrop = useFileDrop(writable, attachments.addFiles);
   const setReferences = useCallback(
     (next: ComposerReference[]) => writeReferences(draftRefsKey, next),
     [draftRefsKey],
@@ -823,27 +824,7 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
           if (event.currentTarget.contains(event.relatedTarget as Node | null)) return;
           editor.closeMenu(false);
         }}
-        onDragEnter={(event) => {
-          if (!writable || !event.dataTransfer.types.includes("Files")) return;
-          event.preventDefault();
-          setDragging(true);
-        }}
-        onDragOver={(event) => {
-          if (!writable) return;
-          event.preventDefault();
-          event.dataTransfer.dropEffect = "copy";
-        }}
-        onDragLeave={(event) => {
-          if (event.currentTarget.contains(event.relatedTarget as Node | null)) return;
-          setDragging(false);
-        }}
-        onDrop={(event) => {
-          event.preventDefault();
-          setDragging(false);
-          if (!writable) return;
-          const files = Array.from(event.dataTransfer.files);
-          if (files.length > 0) attachments.addFiles(files);
-        }}
+        {...fileDrop.handlers}
       >
         <AttachmentTray
           tasks={attachments.tasks}
@@ -855,24 +836,7 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
 
         {inputBlock}
 
-        {dragging ? (
-          <div
-            style={{
-              position: "absolute",
-              inset: 0,
-              zIndex: 10,
-              display: "flex",
-              alignItems: "center",
-              justifyContent: "center",
-              borderRadius: 12,
-              background: "var(--bg-raised)",
-            }}
-          >
-            <p className="q-badge you" style={{ height: 26, padding: "0 10px" }}>
-              {t("attach.drop")}
-            </p>
-          </div>
-        ) : null}
+        {fileDrop.dragging ? <FileDropOverlay label={t("attach.drop")} /> : null}
 
         {hiddenInput}
 

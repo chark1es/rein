@@ -2492,6 +2492,26 @@ describe("NewThreadView drafts", () => {
       expect(textarea().value).toBe("first task");
     });
 
+    it("attaches files dropped on the draft", async () => {
+      const before = mock.attachments.addFiles;
+      const added = vi.fn();
+      mock.attachments.addFiles = added;
+      try {
+        await ready();
+        const box = screen.getByRole("group", { name: "New thread message" });
+        const file = new File(["hello"], "notes.txt", { type: "text/plain" });
+        const dataTransfer = { types: ["Files"], files: [file], dropEffect: "none" };
+        fireEvent.dragEnter(box, { dataTransfer });
+        expect(screen.getByText("Drop files to attach")).toBeTruthy();
+        fireEvent.dragOver(box, { dataTransfer });
+        fireEvent.drop(box, { dataTransfer });
+        expect(added).toHaveBeenCalledWith([file]);
+        expect(screen.queryByText("Drop files to attach")).toBeNull();
+      } finally {
+        mock.attachments.addFiles = before;
+      }
+    });
+
     it("stashes the draft with Cmd/Ctrl+S and brings it back", async () => {
       await ready();
       fireEvent.change(textarea(), { target: { value: "later" } });

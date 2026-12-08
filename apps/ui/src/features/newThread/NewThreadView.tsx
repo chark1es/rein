@@ -25,6 +25,7 @@ import { CompactPicker } from "@/components/thread/CompactPicker";
 import { composerMessage } from "@/components/thread/composerMessage";
 import { PermissionPicker } from "@/components/thread/PermissionPicker";
 import { useComposerEditor } from "@/components/thread/useComposerEditor";
+import { FileDropOverlay, useFileDrop } from "@/components/thread/useFileDrop";
 import { Button } from "@/components/ui/button";
 import { ENTER, Kbd, MOD, ShortcutCaps } from "@/components/ui/kbd";
 import { SegmentedControl, SegmentedControlItem } from "@/components/ui/segmented-control";
@@ -631,6 +632,8 @@ export function NewThreadView() {
   });
 
   useAttachShortcut(attachments.openPicker, open && !offline && Boolean(boundHost));
+  // Files dragged onto the draft attach, as in a thread's composer.
+  const fileDrop = useFileDrop(!offline && Boolean(boundHost), attachments.addFiles);
 
   const multiline = useMultilineEnter();
   const rootRef = useRef<HTMLFieldSetElement | null>(null);
@@ -1539,12 +1542,14 @@ export function NewThreadView() {
                 if (event.currentTarget.contains(event.relatedTarget as Node | null)) return;
                 editor.closeMenu(false);
               }}
+              {...fileDrop.handlers}
             >
               <AttachmentTray
                 tasks={attachments.tasks}
                 onRemove={attachments.remove}
                 onRetry={attachments.retry}
               />
+              {fileDrop.dragging ? <FileDropOverlay label={t("composer:attach.drop")} /> : null}
               <input
                 ref={attachments.inputRef}
                 type="file"
