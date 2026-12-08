@@ -16,6 +16,12 @@ All notable changes to rein are recorded here. The format follows
   computer on just this device, and add it back, under Settings → Hosts. New threads start on the
   computer you last used. Computers in the background cost a sixth of the idle traffic of the one
   in front. See [docs/computers.md](docs/computers.md) (ADR-115).
+- **The phone app updates its interface without a store update.** A fix to rein's screens no
+  longer waits for App Store or Play review: the phone downloads a signed newer interface in the
+  background and uses it from the next start, or at once with **Restart** in the "An update is
+  ready" notice. Settings → About shows which interface is running and has **Check for updates**.
+  An update that fails to start is rolled back on the next launch and never tried again. Native
+  changes still come through the stores (ADR-120, [docs/mobile-ota.md](docs/mobile-ota.md)).
 - **Running threads survive updates, crashes and reboots.** A turn rein cut short by a restart now
   continues on its own once rein is back, in the same conversation, where the agent can resume it
   (Claude Code, Codex, OpenCode, Antigravity, and ACP agents that can load a session). The others,

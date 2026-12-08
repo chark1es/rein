@@ -372,6 +372,10 @@ Hosts) → Relay → `demo.example.com` → Use.
   `apps/mobile/src-tauri/icons/ios/` through `scripts/mobile-ios-icons.sh`, run after every
   `tauri ios init`. Every icon is generated from the SVGs in `design/brand/`.
 
+- **Interface updates.** A release build downloads signed newer builds of the web interface and
+  runs them from the next start, with the built-in interface as the fallback; a debug build never
+  checks. See [mobile-ota.md](mobile-ota.md).
+
 ## Agent alerts
 
 Phone alerts when an agent finishes, fails, needs approval, asks a question or

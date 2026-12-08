@@ -1,0 +1,76 @@
+name: Phone interface update
+
+# Publishes main's web interface as an over-the-air update for phones
+# (ADR-120, docs/mobile-ota.md): built, signed with the updater key and
+# uploaded to the rolling `ota-<fingerprint>` pre-release for main's runtime
+# fingerprint. Phones on a store build with that fingerprint download it in
+# the background and run it from their next start; any other phone ignores it.
+#
+# Run it from main only. The signing key lives in the `release` environment,
+# whose deployment rule must allow the `main` branch as well as `v*` tags
+# (docs/mobile-ota.md, "Publishing").
+
+on:
+  workflow_dispatch:
+    inputs:
+      notes:
+        description: Release notes kept in the manifest (optional)
+        required: false
+        default: ""
+
+concurrency:
+  group: ota
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  publish:
+    name: Publish the phone interface update
+    if: github.ref == 'refs/heads/main'
+    environment: release
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: write
+    env:
+      TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+      TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+      # The key the store builds compile in; the publish script refuses a
+      # signature that does not verify against it.
+      REIN_UPDATER_PUBKEY: ${{ secrets.REIN_UPDATER_PUBKEY || secrets.H4RN_UPDATER_PUBKEY }}
+    steps:
+      - name: Require the signing key
+        run: |
+          if [[ -z "${TAURI_SIGNING_PRIVATE_KEY}" ]]; then
+            echo "TAURI_SIGNING_PRIVATE_KEY is unset in the release environment; nothing can be signed." >&2
+            exit 1
+          fi
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.4
+      - run: bun install --frozen-lockfile
+      # The same command the phone build runs before embedding the interface.
+      - name: Build the interface
+        run: bun run --cwd apps/ui build
+      - name: Sign the bundle
+        env:
+          NOTES: ${{ inputs.notes }}
+        run: |
+          bash packaging/scripts/ota-publish.sh build \
+            --dist apps/ui/dist --out "${RUNNER_TEMP}/ota" --notes "${NOTES}"
+      - name: Upload to the rolling pre-release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: bash packaging/scripts/ota-publish.sh upload --out "${RUNNER_TEMP}/ota"
+      - name: Summary
+        run: |
+          {
+            echo "### Phone interface update"
+            echo
+            echo '```json'
+            cat "${RUNNER_TEMP}/ota/manifest.json"
+            echo '```'
+          } >>"$GITHUB_STEP_SUMMARY"
