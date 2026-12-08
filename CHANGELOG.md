@@ -14,7 +14,8 @@ All notable changes to rein are recorded here. The format follows
   no reload. Each computer shows its own state in the hosts menu and Settings → Hosts; a laptop
   that is usually asleep reads **asleep** instead of offline and never holds the app up. Remove a
   computer on just this device, and add it back, under Settings → Hosts. New threads start on the
-  computer you last used. Computers in the background cost a sixth of the idle traffic of the one
+  computer you last used while it is online. Replies, approvals, queued messages and the thread
+  menu's extras always go to the thread's own computer, even after you open a thread on another. Computers in the background cost a sixth of the idle traffic of the one
   in front. See [docs/computers.md](docs/computers.md) (ADR-115).
 - **Regenerate a thread's title.** **Regenerate title** in the thread menu or the palette asks the
   title model again; the title shimmers in the sidebar while it writes, and a rename you make

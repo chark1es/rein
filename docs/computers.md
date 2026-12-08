@@ -21,8 +21,11 @@ The sidebar, and the phone's inbox, show every connected computer's threads toge
 than one computer is connected, each row's second line starts with the computer's face and name.
 Open any thread and it is there: its computer's connection is already up and its list is already
 loaded, so only that thread's messages are read, once. Settle, pin, snooze and wake work on any
-row, whichever computer it is on. Notifications, the unread count in the window title and the
-phone's Inbox badge count every computer.
+row, whichever computer it is on, and so do Regenerate title, Move to project, Turn into project
+and side chats. A reply you send goes to its thread's computer even if you open a thread on
+another one before it is delivered, and a reply waiting for a computer that is out of reach waits
+on that thread, never marked Not sent because another computer is in front. Notifications, the
+unread count in the window title and the phone's Inbox badge count every computer.
 
 Dragging threads to reorder them is off while threads from more than one computer are listed; use
 the row menu's **Move up** / **Move down** or pin a thread instead.
@@ -47,8 +50,8 @@ in the same row connects to it again. Signing out forgets the list.
 
 ## New threads
 
-A new thread starts on the computer your last new thread started on, or on this computer when
-that one is not connected. Starting from an open thread keeps you on that thread's computer. The
+A new thread starts on the computer your last new thread started on while it is online, else on
+this computer, else on one of your computers that is online. Starting from an open thread keeps you on that thread's computer. The
 new-thread chooser has a **Computer** picker at the bottom while more than one is connected.
 
 ## Cost

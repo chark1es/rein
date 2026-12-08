@@ -7566,9 +7566,31 @@ computer is in front (`everyThreadScoped`, `onAnyMachineEvent`), so a thread tha
 on another computer is announced and its notification opens it there. Scroll places (ADR-114) are
 kept per computer and host.
 
+**Anything tied to a thread goes to, and is written on, that thread's own computer.** The computer
+in front can change at any moment (a send-and-next does it at once), so nothing that names a
+thread may reach a daemon through `getClient()` or write the store's top-level fields on its own.
+`threadTarget(id)` resolves a merged-list id to its computer, the daemon's own id and that
+computer's client; `patchMachine(key, …)` writes a computer's fields wherever they are now (at the
+top while it is in front, in `elsewhere` otherwise). The outbox (ADR-093) records each reply's
+computer, sends through that computer's client, waits on that computer's connection, checks that
+client's hello, and marks the row on that computer's log; a held reply's stored copy names its
+computer too (a copy from before reads as the computer in front at the start, and the hello check
+keeps it from any other daemon), and a reply restored for a computer that connects later shows on
+its log once it is kept. In-flight marks (`pendingActions`), approval cards, queue rows, rewind
+plans, forks and thread starts follow the same rule, as do the thread extras of ADR-112: Regenerate
+title, Move to project (the picker lists that computer's own projects), Turn into project and side
+chats, whose `side_chat_of` is scoped in the merged list like `parent_thread_id`. A side chat a
+notification names opens on its own computer. The MCP hub's approvals (and the needs-you count they
+make) are the computer in front's: they go the moment another comes to the front, so an answer
+never reaches the wrong daemon. The phone's Live Update reconcile reads every connected computer's
+list. Keyboard thread commands act on a selected row of any computer, and a guest link is shared
+after its thread's computer comes to the front.
+
 **Status per computer.** The sidebar's hosts menu and Settings → Hosts show each computer's own
 state from its own connection: path, round trip, online, and **asleep** for one that is often
-offline (below). The footer reads offline only when no computer answers. Picking a computer in the
+offline (below). The footer reads offline only when no computer answers. With two or more
+computers listed, the menu drops its one connection line under the rows: each row already says its
+own path, and the line read as the last row's detail. Picking a computer in the
 menu brings it to the front.
 
 **Often offline (T3's rule, `apps/server/src/cloud/alwaysOn.ts`).** The daemon marks every
@@ -7582,8 +7604,8 @@ start, if the computer in front is one of those and another computer answers fir
 answers comes to the front, unless the person is reading one of the sleeping computer's threads.
 Nothing waits on it either way: every computer connects in the background.
 
-**New threads.** A new thread starts on the computer the last one started on, else on this
-device's own daemon (`defaultNewThreadMachine`). From an open thread it starts beside it, on that
+**New threads.** A new thread starts on the computer the last one started on while it is online,
+else on this device's own daemon, else on one that is online (`defaultNewThreadMachine`). From an open thread it starts beside it, on that
 thread's computer, so nothing on screen goes away. The new-thread chooser has a **Computer** picker
 while more than one is connected; choosing one brings it to the front and lists its projects.
 
