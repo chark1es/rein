@@ -141,8 +141,10 @@ button {
     border-radius: 4px;
   }
 
-  .stream-prose details > summary:hover {
-    color: var(--fg);
+  @media (hover: hover) {
+    .stream-prose details > summary:hover {
+      color: var(--fg);
+    }
   }
 
   .stream-prose details > summary:focus-visible {
@@ -289,11 +291,21 @@ button {
   color: var(--fg-3);
 }
 
-[data-sonner-toaster]
-  [data-sonner-toast]
-  [data-close-button][data-close-button][data-close-button]:hover {
-  background: var(--accent-surface);
-  color: var(--fg);
+@media (hover: hover) {
+  [data-sonner-toaster]
+    [data-sonner-toast]
+    [data-close-button][data-close-button][data-close-button]:hover {
+    background: var(--accent-surface);
+    color: var(--fg);
+  }
+}
+@media (hover: none) {
+  [data-sonner-toaster]
+    [data-sonner-toast]
+    [data-close-button][data-close-button][data-close-button]:active {
+    background: var(--accent-surface);
+    color: var(--fg);
+  }
 }
 
 @keyframes rein-pop-in {

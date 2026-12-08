@@ -5,6 +5,17 @@ All notable changes to rein are recorded here. The format follows
 
 ## Unreleased
 
+### Changed
+
+- **The docs are current and have an index.** [docs/README.md](docs/README.md) lists every guide by
+  what it is for. Point-in-time material whose work has shipped is gone: the UI review rounds, the
+  UI audit and its screenshots (about 29 MB), the rejected editorial prototype, and the 2026-11-12
+  research snapshots no code or doc relied on. `PRODUCT.md`, `DESIGN.md`, the root README and
+  `docs/ux.md` no longer describe the old Working / Done / Settled tabs, single-key shortcuts or
+  routes that are gone; `docs/ux.md` is a third of its old length, and its HTML preview,
+  notification and composer sections moved to their own pages. CI now fails on a Markdown link to a
+  missing file or heading (`scripts/check-doc-links.mjs`).
+
 ### Fixed
 
 - **"Couldn't reach the daemon" on Windows.** The desktop app's daemon could stop answering a few
@@ -14,21 +25,42 @@ All notable changes to rein are recorded here. The format follows
   the daemon starts shares its stdin any more; a `git` that runs out of time is ended along with
   the real `git.exe` that Git for Windows' launcher starts, and any still running when the daemon
   exits; and listing or clearing worktrees, saving their settings or reading a thread's git status
-  no longer holds the thread list behind it. After updating, the stuck `git`
-  processes go away when the app restarts the daemon; if any are left, they can be ended in Task
-  Manager.
+  no longer holds the thread list behind it. After updating, the stuck `git` processes go away
+  when the app restarts the daemon; if any are left, they can be ended in Task Manager.
 - **After an update the app always runs its own daemon.** A daemon left running by an earlier
   launch of the app (after a crash, or an update that could not stop it) kept being used, at its
   old version and without the app's control channel. Like T3 Code, the app now replaces it when it
-  starts, even if it stopped answering: at once when no turn runs, otherwise as soon as the last
-  one finishes. A daemon from
-  another install is left alone.
+  starts: at once when no turn runs, otherwise as soon as the last one finishes, or once it has
+  stopped answering for a minute. A daemon from another install is left alone.
+- **Smoother, calmer motion on desktop and phone.** One set of timings and one fast-start curve
+  everywhere, and nothing makes you wait on an animation (ADR-102). Picking a thread, switching
+  views and changing phone tabs happen at once instead of fading in. Phone sheets now rise when they
+  open (several popped in), and no closing sheet, dialog, menu or picker swallows your next tap. The
+  palette opens as quickly as a menu. Bars and tab indicators slide instead of animating their size, and the
+  waiting-subagent dot no longer pulses forever.
+- **No flash of the wrong theme.** When rein's theme differs from your system's, the app no longer
+  paints the other one for a moment while it starts, and the phone's status bar matches it.
+- **Nothing jumps as it loads.** On the phone, "Connecting to …" sits in the top bar, so the inbox
+  no longer jumps up once the connection is made. On the desktop the linked-PR badge no longer
+  pushes the thread's status and buttons sideways when it appears.
+- **Taps feel native on the phone.** No grey box flashes over what you tap; buttons, rows and chips
+  show a pressed state instead, and nothing you tap stays highlighted afterwards.
+- **Connecting is faster when the app starts and when the phone comes back.** On start the app
+  dials your last computer at once instead of waiting for rein-connect to list your machines first,
+  which saved a round trip on every LAN or tailnet connect and up to 6 s when rein-connect was slow.
+  A computer switched off on another device meanwhile is still left as soon as rein-connect says so.
+  When the phone app (or a tab hidden for 10 s or more) comes back, a socket that died in the
+  background is replaced after 150 ms instead of about 1.5 s: a new socket is opened beside it and
+  whichever answers first carries on, with nothing sent twice (ADR-113).
 
 - **The phone's Settings tab opens Settings.** On a phone the Settings and Hosts tabs both opened
   Hosts & devices, and no other Settings page could be reached. Settings now opens a grouped list
   of every Settings page, in the desktop sidebar's order, with MCP servers and Skills under Tools;
   Hosts & devices stays on its own tab. Each page opened from the list has a **‹ Settings** back
   control.
+- **Thread rows show the harness as its logo.** Line 2 of a thread row spelled out the harness
+  ("Claude Code"), which crowded the project and branch into ellipses. It now ends with the
+  harness's logo in its own colours; hovering it, or a screen reader, still gives the name.
 
 ## 2.3.0 — 2026-12-07
 
@@ -4119,7 +4151,7 @@ protocol, with the desktop, mobile and browser clients as pure views over it. v1
   static web serving, CORS and per-IP rate limits.
 - **OIDC login**: authorization code + S256 PKCE via `openidconnect` with a stored nonce,
   device authorization grant for daemons, `userinfo` fallback for thin ID tokens, refresh and
-  revocation, and the OrbitID quirks documented in `docs/research.md` §9.
+  revocation, and the OrbitID quirks documented in `docs/research.md` §9 (now §7 of `docs/research/orbitid.md`).
 - **Sessions and devices**: h4rn-signed EdDSA access tokens plus rotating refresh tokens
   bound to the device's Ed25519 key through DPoP-style proofs with a per-request nonce; refresh
   rotation is single-flight per family with a 30-second idempotent successor window and

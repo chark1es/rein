@@ -120,14 +120,14 @@ The switch itself is one durable decision. The thread row and the divider are
 written in one transaction, and only then is the old session ended; a journal
 that refuses the write leaves the thread on its old harness with its session
 intact. An approval whose session is gone is dropped rather than blocking every
-later switch, and is resolved on every client so no cue or phone sheet stays up
+later switch, and is resolved on every client so no approval card or phone sheet stays up
 for an answer no session can take. The fallback from a dead native resume (an
 imported conversation whose harness exited before it found the session) writes
 only its own fields and only on the switch it read, so a Stop and a switch that
-land while that write waits are not undone by it. Each cue has a daemon-minted client id, and
+land while that write waits are not undone by it. Each approval has a daemon-minted client id, and
 the harness's own request id stays private to its session: two agents can both
 ask approval `7` without either answer reaching the other's question, and an
-answer for a retired cue is refused instead of resolving a newer one.
+answer for a retired approval is refused instead of resolving a newer one.
 
 ## Known limits
 

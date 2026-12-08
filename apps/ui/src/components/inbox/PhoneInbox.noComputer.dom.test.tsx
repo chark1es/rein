@@ -65,6 +65,8 @@ describe("the phone home with no computer (ADR-083)", () => {
     });
     render(<PhoneInbox />);
     expect(screen.getByRole("status").textContent).toBe("Can't reach atlas, retrying");
+    // A problem sits under the title, where there is room for its action.
+    expect(screen.getByRole("status").closest(".q-ph-nav")).toBeNull();
     expect(screen.queryByRole("heading", { name: "No computer connected" })).toBeNull();
   });
 
@@ -104,5 +106,8 @@ describe("the phone home with no computer (ADR-083)", () => {
     expect(screen.getByRole("status").textContent).toBe(
       "Connecting to atlas, showing saved threads from 13:58",
     );
+    // In the nav bar, whose height is fixed: connecting a moment later does
+    // not move the list under the reader's thumb.
+    expect(screen.getByRole("status").closest(".q-ph-nav")).not.toBeNull();
   });
 });

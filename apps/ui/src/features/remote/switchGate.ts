@@ -3,10 +3,12 @@
  * (ADR-057).
  *
  * The app reconnects to the machine it last used as soon as it starts, before
- * the remote store has read Connect's machine list. A machine switched off on
- * another device while this one was closed must not be dialed in that window:
- * a LAN or tailnet path would reach it without Connect's refusal. So the
- * transport asks here first, and the answer waits for the first machine read.
+ * the remote store has read Connect's machine list. It dials on the last
+ * answer this device saw ({@link machineAdmittedNow}) without waiting, and
+ * hears Connect's own answer beside the dial ({@link machineAdmitted}): a
+ * machine switched off on another device while this one was closed is left
+ * as soon as the first machine read says so (ADR-113), the same clean
+ * disconnect as a switch seen while connected (ADR-057).
  *
  * When Connect cannot be reached, the last answer this device saw stands: the
  * machines it last knew to be off stay off, and any other machine may be
@@ -82,6 +84,11 @@ export function noteMachineSwitch(machineId: string, enabled: boolean): void {
 export function noteReadSettled(): void {
   settled = true;
   settle();
+}
+
+/** Whether this device may dial `machineId` by the last answer it saw, now. */
+export function machineAdmittedNow(machineId: string): boolean {
+  return !off.has(machineId);
 }
 
 /** Whether this device may dial `machineId`, once the first read is in. */
