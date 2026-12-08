@@ -3,6 +3,16 @@
 All notable changes to rein are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses semantic versioning.
 
+## Unreleased
+
+### Fixed
+
+- **The phone's Settings tab opens Settings.** On a phone the Settings and Hosts tabs both opened
+  Hosts & devices, and no other Settings page could be reached. Settings now opens a grouped list
+  of every Settings page, in the desktop sidebar's order, with MCP servers and Skills under Tools;
+  Hosts & devices stays on its own tab. Each page opened from the list has a **‹ Settings** back
+  control.
+
 ## 2.3.0 — 2026-12-07
 
 rein runs in a browser. The relay serves the app at `/app/` (`https://rein.spwnd.dev/app/`): sign in

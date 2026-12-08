@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 
-import { act, cleanup, render, screen } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 const mock = vi.hoisted(() => ({
@@ -16,11 +16,13 @@ vi.mock("@/lib/store/appStore", () => ({
 }));
 
 import { setLocalePreference } from "@/lib/i18n";
+import { navigate } from "@/lib/store/appStore";
 
-import { PhoneNav } from "./PhoneNav";
+import { PhoneNav, phoneActive } from "./PhoneNav";
 
 afterEach(async () => {
   cleanup();
+  vi.mocked(navigate).mockClear();
   mock.state.threads = {};
   await act(() => setLocalePreference("system"));
   window.localStorage.clear();
@@ -60,5 +62,29 @@ describe("Phone tab bar", () => {
     };
     render(<PhoneNav />);
     expect(screen.getByRole("button", { current: "page" }).textContent).toBe("2Inbox");
+  });
+
+  it("opens Hosts and Settings on different screens", () => {
+    render(<PhoneNav />);
+    fireEvent.click(screen.getByRole("button", { name: "Hosts" }));
+    fireEvent.click(screen.getByRole("button", { name: "Settings" }));
+    const [hosts, settings] = vi.mocked(navigate).mock.calls.map(([route]) => route);
+    expect(hosts).toEqual({ kind: "placeholder", surface: "settings", path: "/settings/hosts" });
+    expect(settings).toEqual({ kind: "placeholder", surface: "settings", path: "/settings" });
+  });
+
+  it("lights only one of Hosts and Settings for each settings screen", () => {
+    const at = (surface: string, path: string) => ({ kind: "placeholder" as const, surface, path });
+    for (const [route, tab] of [
+      [at("settings", "/settings/hosts"), "pairing"],
+      [at("settings", "/settings"), "settings"],
+      [at("settings", "/settings/general"), "settings"],
+      [at("library", "/library/skills"), "settings"],
+    ] as const) {
+      expect([phoneActive(route, "pairing"), phoneActive(route, "settings")]).toEqual([
+        tab === "pairing",
+        tab === "settings",
+      ]);
+    }
   });
 });

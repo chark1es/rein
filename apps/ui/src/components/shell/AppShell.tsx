@@ -71,7 +71,7 @@ function Surface({ surface, path }: { surface: string; path: string }) {
     case "memory":
       return <MemoryPage path={path} />;
     case "settings":
-      return <SettingsPage section={path.split("/")[2] ?? "hosts"} />;
+      return <SettingsPage section={path.split("/")[2]} />;
     case "pairing":
       return <PairingPage />;
     case "add":

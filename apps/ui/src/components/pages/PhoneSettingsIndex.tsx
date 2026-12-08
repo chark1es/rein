@@ -1,0 +1,97 @@
+import { BlocksIcon, ChevronRightIcon, PlugIcon } from "lucide-react";
+import { useTranslation } from "react-i18next";
+
+import { PhoneLargeTitle } from "@/components/shell/PhoneNav";
+import { useMemory } from "@/features/memory/store";
+import type { Route } from "@/lib/router";
+import { SETTINGS_SECTIONS, type SettingsGroup, settingsPath } from "@/lib/settings";
+import { navigate } from "@/lib/store/appStore";
+
+type Row = { key: string; label: string; icon: typeof PlugIcon; route: Route };
+type Group = { key: string; heading: string | undefined; rows: Row[] };
+
+function sectionRoute(key: string): Route {
+  return { kind: "placeholder", surface: "settings", path: settingsPath(key) };
+}
+
+/**
+ * The phone's Settings tab: every Settings page in the desktop sidebar's
+ * order and groups, as a grouped list. Hosts & devices has its own tab, so it
+ * is not repeated here.
+ */
+export function PhoneSettingsIndex() {
+  const { t } = useTranslation("settings");
+  // Settings → Memory exists only on a daemon that has memory.
+  const memorySupported = useMemory((state) => state.supported === true);
+
+  const groups: Group[] = [];
+  const groupFor = (group: SettingsGroup | undefined): Group => {
+    const key = group ?? "main";
+    const found = groups.find((candidate) => candidate.key === key);
+    if (found) return found;
+    const entry: Group = { key, heading: group ? t(`nav.groups.${group}`) : undefined, rows: [] };
+    groups.push(entry);
+    return entry;
+  };
+  for (const item of SETTINGS_SECTIONS) {
+    if (item.key === "hosts" || (item.key === "memory" && !memorySupported)) continue;
+    groupFor(item.group).rows.push({
+      key: item.key,
+      label: t(`nav.sections.${item.key}`),
+      icon: item.icon,
+      route: sectionRoute(item.key),
+    });
+    // The sidebar lists Tools right after Providers; here they follow Machines.
+    if (item.key === "labs") {
+      groups.push({
+        key: "tools",
+        heading: t("nav.tools"),
+        rows: [
+          {
+            key: "mcp",
+            label: t("nav.mcpServers"),
+            icon: PlugIcon,
+            route: { kind: "placeholder", surface: "library", path: "/library" },
+          },
+          {
+            key: "skills",
+            label: t("nav.skills"),
+            icon: BlocksIcon,
+            route: { kind: "placeholder", surface: "library", path: "/library/skills" },
+          },
+        ],
+      });
+    }
+  }
+
+  return (
+    <main className="q-main" aria-label={t("page.label")}>
+      <PhoneLargeTitle title={t("page.label")} />
+      <div className="q-ph-body">
+        {groups.map((group) => (
+          <section key={group.key} aria-label={group.heading}>
+            {group.heading ? <h2 className="q-ph-gh">{group.heading}</h2> : null}
+            <div className="q-ph-group">
+              {group.rows.map((row) => (
+                <button
+                  key={row.key}
+                  type="button"
+                  className="q-ph-li"
+                  onClick={() => navigate(row.route)}
+                >
+                  <row.icon className="q-icon s22 shrink-0" strokeWidth={1.5} aria-hidden />
+                  <span className="min-w-0 grow">{row.label}</span>
+                  <ChevronRightIcon
+                    className="q-icon q-muted shrink-0"
+                    strokeWidth={1.5}
+                    aria-hidden
+                  />
+                </button>
+              ))}
+            </div>
+          </section>
+        ))}
+      </div>
+    </main>
+  );
+}

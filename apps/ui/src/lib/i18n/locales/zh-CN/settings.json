@@ -5,6 +5,7 @@
   "nav": {
     "back": "返回对话",
     "backTitle": "返回对话  Esc",
+    "backToSettings": "返回设置",
     "search": "搜索设置",
     "tools": "工具",
     "harnessUpdates": "有 harness 更新可用",

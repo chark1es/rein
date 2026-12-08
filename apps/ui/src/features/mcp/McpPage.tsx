@@ -19,7 +19,7 @@ import { useTranslation } from "react-i18next";
 import { EntityAvatar } from "@/components/agent/EntityAvatar";
 import { Popover } from "@/components/common/Popover";
 import { LibraryErrorBanner } from "@/components/pages/LibraryErrorBanner";
-import { PhoneLargeTitle, PhoneNavButton } from "@/components/shell/PhoneNav";
+import { PhoneLargeTitle, PhoneNavButton, PhoneSettingsBack } from "@/components/shell/PhoneNav";
 import { Button } from "@/components/ui/button";
 import { Menu, MenuContent, MenuItem, MenuSeparator, MenuTrigger } from "@/components/ui/menu";
 import { SegmentedControl, SegmentedControlItem } from "@/components/ui/segmented-control";
@@ -557,6 +557,7 @@ function ServerList({
       {isPhone ? (
         <PhoneLargeTitle
           title={t("settings:nav.mcpServers")}
+          back={<PhoneSettingsBack />}
           summary={t("mcp.summary", { count: servers.length })}
           actions={
             <>

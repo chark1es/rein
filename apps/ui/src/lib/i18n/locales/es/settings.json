@@ -5,6 +5,7 @@
   "nav": {
     "back": "Volver a los hilos",
     "backTitle": "Volver a los hilos  Esc",
+    "backToSettings": "Volver a Ajustes",
     "search": "Buscar en ajustes",
     "tools": "Herramientas",
     "harnessUpdates": "Hay actualizaciones de harness",

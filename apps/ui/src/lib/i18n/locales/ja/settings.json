@@ -5,6 +5,7 @@
   "nav": {
     "back": "スレッドに戻る",
     "backTitle": "スレッドに戻る  Esc",
+    "backToSettings": "設定に戻る",
     "search": "設定を検索",
     "tools": "ツール",
     "harnessUpdates": "harness のアップデートがあります",
