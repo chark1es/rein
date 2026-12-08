@@ -414,7 +414,8 @@ impl Client {
                 | ServerFrame::HostUpdateEvent { .. }
                 | ServerFrame::ScheduleEvent { .. }
                 | ServerFrame::ImportEvent { .. }
-                | ServerFrame::ProjectCloneEvent { .. } => {}
+                | ServerFrame::ProjectCloneEvent { .. }
+                | ServerFrame::Watermark { .. } => {}
             }
         }
     }
@@ -1200,6 +1201,131 @@ async fn hello_names_the_journal_every_connection_resumes_against() {
         journal_of(second.hello().await).as_deref(),
         Some(id.as_str())
     );
+
+    daemon.stop().await;
+}
+
+/// Wire budget (ADR-114): a connection that follows no thread gets another
+/// thread's turn as its start, end and summaries, never its transcript detail,
+/// and a watermark moves its cursor past what was left out.
+#[tokio::test]
+async fn a_connection_that_follows_other_threads_gets_no_transcript_detail() {
+    let daemon = boot().await;
+    let host = host_id_for(&daemon).await;
+
+    let mut quiet = Client::connect(&daemon).await;
+    match quiet.hello().await {
+        ResponseBody::Hello { thread_watch, .. } => assert!(thread_watch, "this daemon filters"),
+        other => panic!("unexpected hello: {other:?}"),
+    }
+    assert!(matches!(
+        quiet
+            .request(ClientRequest::WatchThreads {
+                thread_ids: Vec::new()
+            })
+            .await,
+        Ok(ResponseBody::Ack)
+    ));
+
+    let mut busy = Client::connect(&daemon).await;
+    busy.hello().await;
+    let summary = create_with_host(
+        &mut busy,
+        host,
+        "stream into another thread",
+        HarnessKind::ClaudeCode,
+    )
+    .await;
+    let (detail_seq, _) = busy
+        .wait_event(|event| matches!(event, Event::MessageDelta { .. }))
+        .await;
+    busy.wait_for_turn_completed().await;
+
+    // The client's cursor is the highest sequence any frame carried: an
+    // event's or a watermark's. Once the turn has ended it is past the detail
+    // that was left out, so a resume replays none of it.
+    let mut kinds = Vec::new();
+    let mut watermarks = 0_usize;
+    let mut cursor = 0_u64;
+    let mut detail_bytes = 0_usize;
+    tokio::time::timeout(EVENT_TIMEOUT, async {
+        loop {
+            let frame = quiet.read_frame().await;
+            match &frame {
+                ServerFrame::Event { seq, event } => {
+                    cursor = cursor.max(*seq);
+                    let kind = match event {
+                        Event::MessageDelta { .. }
+                        | Event::ItemCompleted { .. }
+                        | Event::ToolCall { .. }
+                        | Event::Plan { .. } => {
+                            detail_bytes += serde_json::to_string(&frame).unwrap().len();
+                            "detail"
+                        }
+                        Event::TurnStarted { .. } => "turn_started",
+                        Event::TurnCompleted { .. } => "turn_completed",
+                        Event::ThreadUpserted(_) => "summary",
+                        _ => "other",
+                    };
+                    kinds.push(kind);
+                    if kind == "turn_completed" {
+                        break;
+                    }
+                }
+                ServerFrame::Watermark { seq } => {
+                    watermarks += 1;
+                    cursor = cursor.max(*seq);
+                }
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("the quiet connection hears the turn end");
+
+    assert_eq!(detail_bytes, 0, "no transcript detail reached it: {kinds:?}");
+    assert!(kinds.contains(&"turn_started"), "{kinds:?}");
+    assert!(kinds.contains(&"summary"), "{kinds:?}");
+    assert!(watermarks >= 1, "a watermark stood in for the detail");
+    assert!(cursor > detail_seq, "the cursor passed the detail it never got");
+
+    // Following the thread brings its detail back, and `GetThread` still
+    // returns its whole transcript.
+    quiet
+        .request(ClientRequest::WatchThreads {
+            thread_ids: vec![summary.thread_id.clone()],
+        })
+        .await
+        .unwrap();
+    match quiet
+        .request(ClientRequest::GetThread {
+            thread_id: summary.thread_id.clone(),
+            since_seq: 0,
+            skip_summaries: true,
+        })
+        .await
+        .unwrap()
+    {
+        ResponseBody::Thread { events, .. } => assert!(
+            events
+                .iter()
+                .any(|event| matches!(event.event, Event::MessageDelta { .. }))
+        ),
+        other => panic!("unexpected thread: {other:?}"),
+    }
+    busy.request(ClientRequest::SendMessage {
+        thread_id: summary.thread_id.clone(),
+        text: "again".to_owned(),
+        attachments: Vec::new(),
+        steer: false,
+        turn_id: None,
+        client_message_id: None,
+    })
+    .await
+    .unwrap();
+    quiet
+        .wait_event(|event| matches!(event, Event::MessageDelta { .. }))
+        .await;
 
     daemon.stop().await;
 }

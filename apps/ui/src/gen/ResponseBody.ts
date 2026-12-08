@@ -272,7 +272,13 @@ self_update?: SelfUpdate,
  * the request and answers with an error the client cannot match to
  * it, so a client checks this before asking.
  */
-connect_sign_in?: boolean, } | { "type": "host_update", 
+connect_sign_in?: boolean, 
+/**
+ * Whether the daemon understands `WatchThreads` and sends
+ * `watermark` frames (ADR-114). An older daemon omits it (`false`)
+ * and sends every thread's events, as a client that never asks gets.
+ */
+thread_watch?: boolean, } | { "type": "host_update", 
 /**
  * Why the request was refused; absent when it was accepted.
  */

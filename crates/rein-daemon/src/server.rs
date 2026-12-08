@@ -52,6 +52,7 @@ use crate::threads::ThreadManager;
 
 mod forward;
 mod handlers;
+mod thread_watch;
 
 /// Capacity of one connection's outbound queue.
 pub const OUTBOUND_CAPACITY: usize = 128;
@@ -1108,6 +1109,8 @@ struct Connection {
     /// forwarder waits on it, so live events follow the replay on the wire
     /// without the replay holding the manager's append lock (ADR-094).
     replay_gate: Arc<tokio::sync::RwLock<()>>,
+    /// Threads whose transcript detail this connection receives (ADR-114).
+    thread_watch: Arc<thread_watch::ThreadWatch>,
 }
 
 impl Connection {
@@ -1545,19 +1548,17 @@ where
         overflowed: Arc::clone(&overflowed),
         notify: Arc::clone(&notify),
         replay_gate: Arc::new(tokio::sync::RwLock::new(())),
+        thread_watch: Arc::default(),
     };
+    let watch = Arc::clone(&connection.thread_watch);
     let journal_forward = tokio::spawn(forward::forward_loop(
         connection.state.manager.subscribe(),
         forward::ForwardContext::for_connection(&connection),
         forward::ForwardConfig::JOURNAL,
-        |event: crate::journal::WireEvent, _last| {
-            Some(forward::ForwardFrame::durable(
-                ServerFrame::Event {
-                    seq: event.seq,
-                    event: event.event,
-                },
-                event.seq,
-            ))
+        // Another thread's transcript detail becomes a watermark once the
+        // client names the threads it follows (ADR-114).
+        move |event: crate::journal::WireEvent, _last| {
+            watch.frame(event.seq, event.event, std::time::Instant::now())
         },
     ));
     let service_forwards = handlers::spawn_forwarders(&connection);
@@ -1897,6 +1898,7 @@ impl Connection {
                             ),
                             client_message_ids: true,
                             connect_sign_in: !self.origin.is_remote(),
+                            thread_watch: true,
                         })
                     }
                 }
@@ -2323,6 +2325,10 @@ impl Connection {
                         .write()
                         .unwrap_or_else(|poisoned| poisoned.into_inner()) = topics;
                     self.subscribe(since_seq, accepts_snapshot).await
+                }
+                ClientRequest::WatchThreads { thread_ids } => {
+                    self.thread_watch.set(thread_ids);
+                    Ok(ResponseBody::Ack)
                 }
                 ClientRequest::TerminalOpen {
                     thread_id,
@@ -4126,6 +4132,7 @@ mod tests {
             overflowed: Arc::new(AtomicBool::new(false)),
             notify: Arc::new(Notify::new()),
             replay_gate: Arc::default(),
+            thread_watch: Arc::default(),
         };
         (connection, rx)
     }

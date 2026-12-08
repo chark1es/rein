@@ -545,6 +545,21 @@ pub enum ClientRequest {
         #[ts(as = "Option<bool>", optional)]
         accepts_snapshot: bool,
     },
+    /// Names the threads whose transcript this connection follows (ADR-114).
+    ///
+    /// Until it is sent a connection receives every thread's events, as
+    /// before. Once it is, the daemon leaves out the transcript detail of
+    /// every other thread: `message_delta`, `tool_call`, `item_completed` and
+    /// `plan`. Summaries and every other event still arrive for all threads,
+    /// so lists, alerts and subagent panels are unchanged. The cursor moves
+    /// past what was left out through [`crate::ServerFrame::Watermark`]. Each
+    /// call replaces the set; a thread added later is read with
+    /// [`Self::GetThread`]. Only a daemon whose `hello` reports `thread_watch`
+    /// understands it.
+    WatchThreads {
+        /// Threads to follow in full.
+        thread_ids: Vec<ThreadId>,
+    },
     /// Start a chunked attachment upload (ADR-008).
     ///
     /// The daemon answers with a [`crate::UploadTicket`]; bytes follow as
@@ -2351,6 +2366,7 @@ impl ClientRequest {
             | Self::ListThreads { .. }
             | Self::GetThread { .. }
             | Self::Subscribe { .. }
+            | Self::WatchThreads { .. }
             | Self::GetBlob { .. }
             | Self::McpList
             | Self::SkillsList { .. }

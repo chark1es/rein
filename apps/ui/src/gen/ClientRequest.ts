@@ -490,7 +490,11 @@ since_seq: number | null,
  * `snapshot_required`. A client that omits this (an older one) gets
  * the whole gap replayed, as before.
  */
-accepts_snapshot?: boolean, } | { "type": "begin_upload", 
+accepts_snapshot?: boolean, } | { "type": "watch_threads", 
+/**
+ * Threads to follow in full.
+ */
+thread_ids: Array<ThreadId>, } | { "type": "begin_upload", 
 /**
  * Original file name; the daemon sanitizes it before storing.
  */
