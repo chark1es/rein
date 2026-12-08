@@ -13,6 +13,28 @@ All notable changes to rein are recorded here. The format follows
   ready" notice. Settings → About shows which interface is running and has **Check for updates**.
   An update that fails to start is rolled back on the next launch and never tried again. Native
   changes still come through the stores (ADR-120, [docs/mobile-ota.md](docs/mobile-ota.md)).
+- **The new thread's box is the full composer.** `↵` starts the thread (or `⌘↵`, if Enter makes a
+  new line in Settings → Chat), `@`, `/` and `#` work, `↑` recalls prompts from threads in the same
+  folder, and pasted or dropped files attach. **Start in background** (`⌘⌥↵` / `Ctrl+Alt+Enter`)
+  starts the thread without leaving the draft, which empties for the next task and keeps the
+  project, host, harness, workspace mode and branch. A start the computer refuses comes back into
+  the draft, or onto its stash if you already typed the next task.
+- **Your harness's commands and skills in the `/` menu.** Claude Code's own commands (`/compact`,
+  `/context`…), its custom commands and skills, Codex skills (`$name`) and an ACP agent's
+  advertised commands are listed with their descriptions, filtered as you type, beside rein's own
+  actions. A harness that reports none shows none.
+- **Mention threads, projects, models and pull requests.** `@` now also finds threads, projects
+  and models, and `#` finds the workspace's open pull requests. A thread or pull request becomes a
+  chip above the box (hover it for its card); pasting a rein thread link or dragging a thread from
+  the sidebar onto the composer does the same (the drop outline shows only on a composer that will
+  take it). Chips stay with the draft and are sent as plain lines the agent can read, so a reply
+  of chips alone can wait in the outbox while offline.
+- **Prompt stash.** `⌘S` / `Ctrl+S` puts the draft (text, files and chips) aside; press it again in
+  an empty composer to bring back the newest. Each draft keeps up to 20, so a second stash never
+  replaces the first. If the browser's storage is full, the stash is kept for this window; the box
+  only empties once the stash is safe.
+- **Picker shortcuts.** Model `⌘⌥M`, reasoning effort `⌘⇧E`, and for a new thread branch `⌘⇧G`,
+  local or new worktree `⌘⇧X` and host `⌘⌥⇧H`. All can be changed in Settings → Shortcuts.
 - **Cmd/Ctrl+K finds any thread, and what was said in it.** The palette searched only the five
   most recent threads. It now searches every thread by title, branch, project, host and model,
   and, on an updated daemon, the text of every message and linked pull requests (`#123`). Words
@@ -69,6 +91,10 @@ All notable changes to rein are recorded here. The format follows
 
 ### Fixed
 
+- **A prompt sent after a recalled one is not offered again.** With an earlier prompt recalled
+  with `↑`, opening a queued message to edit it and cancelling left the composer in recall mode,
+  so sending the restored draft kept it in the box and storage, ready to be sent twice. Any change
+  to the box other than `↑`/`↓` themselves now makes it the draft again.
 - **Opening a thread on the phone no longer leaves a black screen.** If a thread failed to draw,
   the whole app disappeared and left the dark background. The thread screen now shows its header,
   what went wrong and **Retry**. A thread whose list had not been given a size yet also drew nothing

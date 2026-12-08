@@ -1,6 +1,7 @@
 /**
- * Composer trigger detection and ranking for the `@` file picker and the `/`
- * command menu.
+ * Composer trigger detection and ranking for the `@` mention picker (files,
+ * threads, projects, models), the `/` command menu and the `#` pull request
+ * picker.
  *
  * Everything here is pure so the rules (word boundary, first-character `/`,
  * path-aware fuzzy matching, quoting, range replacement) can be tested without
@@ -9,7 +10,8 @@
 
 export type ComposerTrigger =
   | { kind: "file"; query: string; start: number; end: number }
-  | { kind: "command"; query: string; start: number; end: number };
+  | { kind: "command"; query: string; start: number; end: number }
+  | { kind: "pr"; query: string; start: number; end: number };
 
 const WHITESPACE = /\s/;
 /**
@@ -121,6 +123,19 @@ export function detectComposerTrigger(value: string, caretInput: number): Compos
   while (at >= 0 && !isWhitespace(value[at]) && value[at] !== "@") at -= 1;
   if (at >= 0 && value[at] === "@" && isWordBoundary(value, at)) {
     return { kind: "file", query: value.slice(at + 1, caret), start: at, end };
+  }
+
+  // `#` opens the pull request picker at the start of a word that follows
+  // whitespace (or starts the prompt), so `a#b` and a Markdown `##` heading's
+  // second mark are left alone.
+  let hash = caret - 1;
+  while (hash >= 0 && !isWhitespace(value[hash]) && value[hash] !== "#") hash -= 1;
+  if (
+    hash >= 0 &&
+    value[hash] === "#" &&
+    (hash === 0 || isWhitespace(value[hash - 1]) || value[hash - 1] === "(")
+  ) {
+    return { kind: "pr", query: value.slice(hash + 1, caret), start: hash, end };
   }
 
   if (value.startsWith("/") && caret > 0) {
@@ -389,6 +404,24 @@ export type CommandSearchItem = {
   hint?: string;
 };
 
+/**
+ * How well a command matches a query: its label counts most, then its
+ * keywords and hint. `null` when nothing matches.
+ */
+export function commandScore(item: CommandSearchItem, query: string): number | null {
+  const needle = query.trim();
+  if (needle.length === 0) return 0;
+  const labelScore = fuzzyScore(needle, item.label);
+  const keywordsScore = item.keywords ? fuzzyScore(needle, item.keywords) : null;
+  const hintScore = item.hint ? fuzzyScore(needle, item.hint) : null;
+  const best = Math.max(
+    labelScore === null ? Number.NEGATIVE_INFINITY : labelScore + 40,
+    keywordsScore ?? Number.NEGATIVE_INFINITY,
+    hintScore ?? Number.NEGATIVE_INFINITY,
+  );
+  return best === Number.NEGATIVE_INFINITY ? null : best;
+}
+
 /** Rank commands by label, then keywords and hint. */
 export function rankCommands<T extends CommandSearchItem>(
   commands: readonly T[],
@@ -398,16 +431,50 @@ export function rankCommands<T extends CommandSearchItem>(
   if (needle.length === 0) return [...commands];
   const scored: Array<{ item: T; score: number }> = [];
   for (const item of commands) {
-    const labelScore = fuzzyScore(needle, item.label);
-    const keywordsScore = item.keywords ? fuzzyScore(needle, item.keywords) : null;
-    const hintScore = item.hint ? fuzzyScore(needle, item.hint) : null;
-    const best = Math.max(
-      labelScore === null ? Number.NEGATIVE_INFINITY : labelScore + 40,
-      keywordsScore ?? Number.NEGATIVE_INFINITY,
-      hintScore ?? Number.NEGATIVE_INFINITY,
-    );
-    if (best !== Number.NEGATIVE_INFINITY) scored.push({ item, score: best });
+    const score = commandScore(item, needle);
+    if (score !== null) scored.push({ item, score });
   }
   scored.sort((left, right) => right.score - left.score);
   return scored.map((entry) => entry.item);
+}
+
+/** Something the `@` menu can mention besides a file: a thread, project or model. */
+export type EntitySearchItem = {
+  label: string;
+  /** Other words it is found by (its folder, harness, model id). */
+  keywords?: string;
+};
+
+/**
+ * Rank mentionable entities for a query, capped at `limit`.
+ *
+ * Unlike file paths, every word of the query must appear in the label or the
+ * keywords: a loose subsequence match would put unrelated thread titles above
+ * the file someone is typing a path for. An empty query keeps the given order
+ * (most recent first, as the caller lists them).
+ */
+export function rankEntities<T extends EntitySearchItem>(
+  items: readonly T[],
+  query: string,
+  limit: number,
+): T[] {
+  const terms = query.trim().toLowerCase().split(/\s+/).filter(Boolean);
+  if (terms.length === 0) return items.slice(0, limit);
+  const scored: Array<{ item: T; score: number; index: number }> = [];
+  items.forEach((item, index) => {
+    const label = item.label.toLowerCase();
+    const haystack = `${label} ${(item.keywords ?? "").toLowerCase()}`;
+    if (!terms.every((term) => haystack.includes(term))) return;
+    // Label matches first, then earlier and word-start matches.
+    let score = 0;
+    for (const term of terms) {
+      const at = label.indexOf(term);
+      if (at < 0) continue;
+      score += 100 - Math.min(at, 60);
+      if (at === 0 || isBoundary(label[at - 1]) || label[at - 1] === " ") score += 40;
+    }
+    scored.push({ item, score, index });
+  });
+  scored.sort((left, right) => right.score - left.score || left.index - right.index);
+  return scored.slice(0, limit).map((entry) => entry.item);
 }

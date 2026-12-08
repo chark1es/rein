@@ -1078,6 +1078,8 @@ pub struct AcpCommand {
     pub name: String,
     /// Human description.
     pub description: Option<String>,
+    /// What the command takes after its name (`input.hint`).
+    pub hint: Option<String>,
 }
 
 /// A `session/update` notification.
@@ -1263,6 +1265,7 @@ fn parse_command(value: &Value) -> AcpCommand {
     AcpCommand {
         name: string_field(value, &["name"]).unwrap_or_default(),
         description: string_field(value, &["description"]),
+        hint: field(value, &["input"]).and_then(|input| string_field(input, &["hint"])),
     }
 }
 
