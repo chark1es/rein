@@ -107,8 +107,8 @@ pub use harness::{
     HarnessUpdateEvent, HarnessUpdateMethod, HarnessVersionInfo,
 };
 pub use harness_setup::{
-    HarnessSetupEvent, HarnessSetupInfo, HarnessSetupOutcome, HarnessSetupStep, HarnessSignInMethod,
-    HarnessSignInPrompt,
+    HarnessSetupEvent, HarnessSetupInfo, HarnessSetupOutcome, HarnessSetupStep,
+    HarnessSignInMethod, HarnessSignInPrompt,
 };
 pub use host_update::{
     HostUpdateEvent, HostUpdateFailure, HostUpdateStage, SelfUpdate, SelfUpdateBlock,

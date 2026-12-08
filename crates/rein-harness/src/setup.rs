@@ -118,9 +118,15 @@ pub fn install_command(kind: HarnessKind, platform: Platform) -> Option<InstallC
         Platform::Posix => ("sh", vec!["-c".to_owned()]),
         Platform::Windows => (
             "powershell",
-            ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command"]
-                .map(str::to_owned)
-                .to_vec(),
+            [
+                "-NoProfile",
+                "-NonInteractive",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-Command",
+            ]
+            .map(str::to_owned)
+            .to_vec(),
         ),
     };
     args.push(display.clone());
@@ -150,7 +156,10 @@ pub fn sign_in_method(kind: HarnessKind) -> HarnessSignInMethod {
 /// `text` without terminal escape sequences or control characters, with a
 /// carriage-return-redrawn line reduced to what was drawn last.
 pub fn strip_ansi(text: &str) -> String {
-    let text = text.rsplit('\r').find(|part| !part.is_empty()).unwrap_or("");
+    let text = text
+        .rsplit('\r')
+        .find(|part| !part.is_empty())
+        .unwrap_or("");
     let mut out = String::with_capacity(text.len());
     let mut chars = text.chars().peekable();
     while let Some(ch) = chars.next() {
@@ -205,8 +214,7 @@ fn https_link(url: &str, domains: &[&str]) -> Option<String> {
         return None;
     }
     let parsed = reqwest::Url::parse(text).ok()?;
-    if parsed.scheme() != "https" || !parsed.username().is_empty() || parsed.password().is_some()
-    {
+    if parsed.scheme() != "https" || !parsed.username().is_empty() || parsed.password().is_some() {
         return None;
     }
     let host = parsed.host_str()?.to_ascii_lowercase();
@@ -405,10 +413,12 @@ impl BrowserCapture {
             .prefix("rein-sign-in-")
             .tempdir()
             .ok()?;
-        let quote = |path: PathBuf| format!("'{}'", path.display().to_string().replace('\'', r"'\''"));
+        let quote =
+            |path: PathBuf| format!("'{}'", path.display().to_string().replace('\'', r"'\''"));
         let partial = quote(dir.path().join("url.partial"));
         let done = quote(dir.path().join("url"));
-        let script = format!("#!/bin/sh\nprintf '%s\\n' \"$1\" > {partial} && mv {partial} {done}\n");
+        let script =
+            format!("#!/bin/sh\nprintf '%s\\n' \"$1\" > {partial} && mv {partial} {done}\n");
         let helper = dir.path().join("browser");
         std::fs::write(&helper, script).ok()?;
         std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o700)).ok()?;
@@ -537,9 +547,9 @@ async fn claude_sign_in(
         ));
     }
     match signed_in(HarnessKind::ClaudeCode, program).await {
-        Some(false) => Err(
-            "Claude Code did not report a signed-in account. Start sign-in again.".to_owned(),
-        ),
+        Some(false) => {
+            Err("Claude Code did not report a signed-in account. Start sign-in again.".to_owned())
+        }
         _ => Ok(()),
     }
 }
@@ -729,7 +739,10 @@ mod tests {
             sign_in_method(HarnessKind::ClaudeCode),
             HarnessSignInMethod::InApp
         );
-        assert_eq!(sign_in_method(HarnessKind::Codex), HarnessSignInMethod::InApp);
+        assert_eq!(
+            sign_in_method(HarnessKind::Codex),
+            HarnessSignInMethod::InApp
+        );
         assert!(matches!(
             sign_in_method(HarnessKind::Opencode),
             HarnessSignInMethod::Terminal { command } if command == "opencode auth login"
@@ -740,7 +753,10 @@ mod tests {
     fn escape_sequences_and_redraws_are_removed() {
         assert_eq!(strip_ansi("\u{1b}[1;32mDone\u{1b}[0m"), "Done");
         assert_eq!(strip_ansi("10%\r50%\r100%"), "100%");
-        assert_eq!(strip_ansi("\u{1b}]8;;https://x\u{7}link\u{1b}]8;;\u{7}"), "link");
+        assert_eq!(
+            strip_ansi("\u{1b}]8;;https://x\u{7}link\u{1b}]8;;\u{7}"),
+            "link"
+        );
         assert_eq!(strip_ansi("a\tb\u{7}"), "a\tb");
     }
 
@@ -804,7 +820,8 @@ mod tests {
                 "l2".into()
             ))
         );
-        let elsewhere = json!({"type": "chatgpt", "loginId": "l3", "authUrl": "https://evil.example/x"});
+        let elsewhere =
+            json!({"type": "chatgpt", "loginId": "l3", "authUrl": "https://evil.example/x"});
         assert_eq!(parse_codex_login_start(&elsewhere), None);
         let no_code = json!({"type": "chatgptDeviceCode", "loginId": "l4", "verificationUrl": "https://auth.openai.com/codex/device", "userCode": ""});
         assert_eq!(parse_codex_login_start(&no_code), None);
@@ -812,7 +829,10 @@ mod tests {
 
     #[test]
     fn a_refused_device_code_gets_its_own_sentence() {
-        assert!(codex_failure(Some("Device code login is not enabled for this workspace")).contains("security settings"));
+        assert!(
+            codex_failure(Some("Device code login is not enabled for this workspace"))
+                .contains("security settings")
+        );
         assert!(codex_failure(Some("something else")).starts_with("Codex could not finish"));
         assert!(codex_failure(None).starts_with("Codex could not finish"));
     }
@@ -831,7 +851,10 @@ mod tests {
         let command = InstallCommand {
             display: "echo one; echo two >&2; exit 3".into(),
             program: "sh".into(),
-            args: vec!["-c".into(), "printf '\\033[32mone\\033[0m\\n'; echo two >&2; exit 3".into()],
+            args: vec![
+                "-c".into(),
+                "printf '\\033[32mone\\033[0m\\n'; echo two >&2; exit 3".into(),
+            ],
         };
         let lines = std::sync::Mutex::new(Vec::new());
         let code = run_install(&command, &|line| lines.lock().unwrap().push(line))

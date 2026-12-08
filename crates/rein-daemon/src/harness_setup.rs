@@ -534,7 +534,11 @@ impl HarnessSetupService {
         let waiting = running
             .get(&kind)
             .filter(|run| run.step == HarnessSetupStep::SignIn)
-            .filter(|run| run.prompt.as_ref().is_some_and(|prompt| prompt.accepts_code))
+            .filter(|run| {
+                run.prompt
+                    .as_ref()
+                    .is_some_and(|prompt| prompt.accepts_code)
+            })
             .and_then(|run| run.codes.as_ref());
         match waiting {
             Some(codes) if codes.send(code).is_ok() => Ok(()),
@@ -781,7 +785,10 @@ mod tests {
         assert_eq!(claude.sign_in, HarnessSignInMethod::InApp);
         let opencode = &rows[1];
         assert!(opencode.installed);
-        assert!(matches!(opencode.sign_in, HarnessSignInMethod::Terminal { .. }));
+        assert!(matches!(
+            opencode.sign_in,
+            HarnessSignInMethod::Terminal { .. }
+        ));
     }
 
     #[tokio::test]

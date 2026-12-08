@@ -41,9 +41,9 @@ pub(super) async fn handle(
             .start_sign_in(harness, same_machine)
             .await
             .map(|()| ResponseBody::Ack),
-        ClientRequest::SubmitHarnessSignInCode { harness, code } => setup
-            .submit_code(harness, code)
-            .map(|()| ResponseBody::Ack),
+        ClientRequest::SubmitHarnessSignInCode { harness, code } => {
+            setup.submit_code(harness, code).map(|()| ResponseBody::Ack)
+        }
         ClientRequest::CancelHarnessSetup { harness } => {
             setup.cancel(harness).map(|()| ResponseBody::Ack)
         }

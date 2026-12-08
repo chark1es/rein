@@ -410,6 +410,7 @@ impl Client {
                 | ServerFrame::UsageEvent { .. }
                 | ServerFrame::AccountLimitsChanged { .. }
                 | ServerFrame::HarnessEvent { .. }
+                | ServerFrame::HarnessSetupEvent { .. }
                 | ServerFrame::HarnessModelsEvent { .. }
                 | ServerFrame::HostUpdateEvent { .. }
                 | ServerFrame::ScheduleEvent { .. }
