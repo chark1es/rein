@@ -6282,6 +6282,7 @@ impl ThreadManager {
             switch_generation: 0,
             chat: request.chat,
             start_id: request.start_id.clone(),
+            restart: Default::default(),
         };
         meta.worktree_identity =
             crate::worktrees::git::linked_identity(std::path::Path::new(&meta.workspace_path));
@@ -6514,6 +6515,7 @@ impl ThreadManager {
             switch_generation: 0,
             chat: false,
             start_id: None,
+            restart: Default::default(),
         };
         let mut state = ThreadState::new(created_at);
         state.last_activity = last_active;
@@ -6879,6 +6881,7 @@ impl ThreadManager {
             // A fork runs in its source's folder, so a chat's fork is a chat too.
             chat: meta.chat,
             start_id: None,
+            restart: Default::default(),
         };
         let mut state = ThreadState::new(created_at);
         state.last_activity = last_active;
@@ -21063,6 +21066,7 @@ fn expand_home(path: &str) -> String {
 #[cfg(test)]
 mod tests {
     mod lifecycle;
+    mod restart_resume;
 
     use rein_harness::FakeHarness;
 

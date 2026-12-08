@@ -623,6 +623,7 @@ mod tests {
             settle_on_merge: false,
             keep_pull_requests: true,
             snooze_presets: Some(rein_protocol::default_snooze_presets()),
+            continue_after_restart: true,
         };
         store.set(never.clone()).await.unwrap();
         assert!(
