@@ -1963,6 +1963,7 @@ impl Connection {
                 ClientRequest::GetThread {
                     thread_id,
                     since_seq,
+                    skip_summaries,
                 } => {
                     // A paired transport refuses a frame over 512 KiB and
                     // closes the session. A long replay therefore comes in
@@ -1978,7 +1979,13 @@ impl Connection {
                                 since_seq,
                                 THREAD_PAGE_EVENTS,
                                 THREAD_PAGE_BYTES,
+                                skip_summaries,
                             )
+                            .await
+                    } else if skip_summaries {
+                        self.state
+                            .manager
+                            .get_thread_transcript(&thread_id, since_seq)
                             .await
                     } else {
                         self.state.manager.get_thread(&thread_id, since_seq).await

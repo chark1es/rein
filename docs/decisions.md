@@ -6850,6 +6850,58 @@ not just manage the account's device list); merging the app's and the daemon's c
 one device (they hold different keys on purpose, ADR-096); parsing the WebView's user agent for the
 apps' names (it names the engine, not the device).
 
+## ADR-101: Opening a thread reads only its transcript, starts at once, and never draws a blank screen
+
+**Status:** Accepted
+
+**Context.** Opening a thread on the phone or the web app, through rein-connect, waited for the
+thread's whole replay. Measured on a real daemon journal (4 threads, 3.1 MB), 78% of the bytes were
+`thread_upserted` events: a whole `ThreadSummary` (about 1.8 KB) written on almost every change,
+1,393 of 2,524 events. The UI's fold ignores them (`foldEvent` returns early), and the
+`get_thread` answer already carries the current summary. The biggest thread replayed 2,618 KiB, which
+a paired session sends in 11 pages of at most 256 KiB, one round trip each, before the stream is
+drawn. On the client, a thread with a saved copy (ADR-094) read the copy from IndexedDB first and
+only then asked the daemon, so the two waits added up; opening sent `visit_thread` two or three
+times. On the phone, opening a thread sometimes left a black screen. That was not reproduced in
+Chromium at phone size, but two ways to get a blank screen were found in the code: nothing caught a
+failure to draw, so one unmounted the whole app and left the dark background, and the stream's
+virtualizer draws no rows at all while its scroller measures 0 tall.
+
+**Decision.**
+
+- `GetThread` takes `skip_summaries` (optional, default false). With it, the daemon leaves
+  `thread_upserted` out of the replay. On a paired session the page walk in SQLite skips them
+  without counting them against the page's byte or event budget, and stops only once it holds one
+  event it keeps, so a page carries as much transcript as before; `next_seq` still moves past the
+  summaries it left out. The type check is a lazy `CASE`, so an ordinary page parses nothing and a
+  row over 64 KiB (too large to be a summary) is never loaded to be tested. An older daemon ignores
+  the field and sends summaries, which the client already discards, so no feature detection is
+  needed. The real journal's biggest thread goes from 2,618 KiB in 11 pages to 546 KiB in 3.
+- Online, opening a thread with a saved copy starts the live read and the saved-copy lookup
+  together. The saved copy is drawn if it lands first, marked not caught up, while the read keeps
+  holding live events for its own merge; the live read replaces it whole. Offline is unchanged.
+- A touch or pen press held 50 ms, keyboard focus, or a mouse resting 120 ms on a thread row
+  starts the same read before the open lands. A mouse press (where a sidebar drag starts) and any
+  button but the primary one do not, and a scroll that cancels the touch reads nothing. At most 6
+  threads read ahead but never opened stay in memory (the oldest are dropped and read again if
+  opened), and none of them is written to the device's saved copy, so read-ahead never evicts a
+  thread the person opened. Loaded logs stay in memory and follow live events, so a thread opened
+  before is drawn at once.
+- One `visit_thread` per thread is in flight at a time.
+- The thread screen sits in an error boundary that draws its header, what failed and Retry instead
+  of unmounting the app; the raw error is behind Details and Copy diagnostics, as for a thread
+  that failed to load. A scroller that measures 0 tall is laid out for the viewport's height, so a
+  thread with turns never draws an empty stream. Separately, and not a blank-screen cause (the
+  remount still drew the header and a skeleton), the screen returns one root shape in every state,
+  so its `<main>` is not rebuilt between loading and loaded and does not flash.
+
+Rejected: tail-first loading (the newest turns first, older pages on scroll). A rewind cuts earlier
+turns, and a late event from a cut turn can land after the cut; folding from the middle needs the
+daemon to send the cut set, a larger protocol change than this needed once summaries were gone.
+Also rejected: dropping all but the latest `tool_call` event per call (the first event fixes the
+item's place in the turn), and compressing frames (the transport is end-to-end encrypted with a
+fixed frame budget; leaving bytes out wins more for less).
+
 ## ADR-102: One motion system, and navigation that never waits on it
 
 **Status:** Accepted

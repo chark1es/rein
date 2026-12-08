@@ -5465,7 +5465,7 @@ impl ThreadManager {
     /// The turn a thread's first prompt started, read from its first event.
     pub async fn first_turn_id(&self, thread_id: &ThreadId) -> Option<TurnId> {
         let page = self
-            .get_thread_page(thread_id, 0, 1, usize::MAX)
+            .get_thread_page(thread_id, 0, 1, usize::MAX, false)
             .await
             .ok()?;
         page.events.into_iter().find_map(|event| match event.event {
@@ -11370,39 +11370,63 @@ impl ThreadManager {
         })
     }
 
+    /// A thread projection and its events after `since_seq`, without the
+    /// whole-summary (`thread_upserted`) events.
+    ///
+    /// The snapshot's own summary is current, so a client that folds only the
+    /// transcript loses nothing. `next_seq` moves past the summaries left out.
+    pub async fn get_thread_transcript(
+        &self,
+        thread_id: &ThreadId,
+        since_seq: u64,
+    ) -> Result<ThreadSnapshot, ManagerError> {
+        let mut snapshot = self.get_thread(thread_id, since_seq).await?;
+        snapshot
+            .events
+            .retain(|event| !crate::journal::is_summary_event(&event.event));
+        Ok(snapshot)
+    }
+
     /// One bounded page of a thread's events after `since_seq`.
     ///
     /// Used when a paired transport cannot carry the whole replay in one
     /// frame: the page boundary is decided by the journal query, so each ask
-    /// reads one page rather than the rest of the thread.
+    /// reads one page rather than the rest of the thread. With
+    /// `skip_summaries` the page leaves out `thread_upserted` events, which
+    /// then cost nothing against its budget (ADR-101).
     pub async fn get_thread_page(
         &self,
         thread_id: &ThreadId,
         since_seq: u64,
         max_events: usize,
         max_bytes: usize,
+        skip_summaries: bool,
     ) -> Result<ThreadSnapshot, ManagerError> {
         let handle = self.inner.handle(thread_id).await?;
         let summary = {
             let record = handle.lock().await;
             record.summary(&self.inner.options.settings, self.now())
         };
-        let page = self
-            .inner
-            .journal
-            .read_wire_page(thread_id, since_seq, max_events, max_bytes)
-            .await
-            .map_err(|error| ManagerError::Internal(error.to_string()))?;
-        let next_seq = page
-            .events
-            .last()
-            .map(|event| event.seq)
-            .unwrap_or(since_seq);
+        let journal = &self.inner.journal;
+        let (events, through, more) = if skip_summaries {
+            let page = journal
+                .read_transcript_page(thread_id, since_seq, max_events, max_bytes)
+                .await
+                .map_err(|error| ManagerError::Internal(error.to_string()))?;
+            (page.events, page.through, page.more)
+        } else {
+            let page = journal
+                .read_wire_page(thread_id, since_seq, max_events, max_bytes)
+                .await
+                .map_err(|error| ManagerError::Internal(error.to_string()))?;
+            let through = page.events.last().map(|event| event.seq);
+            (page.events, through, page.more)
+        };
         Ok(ThreadSnapshot {
             summary,
-            events: page.events,
-            next_seq,
-            more: page.more,
+            events,
+            next_seq: through.unwrap_or(since_seq),
+            more,
         })
     }
 

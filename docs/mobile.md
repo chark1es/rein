@@ -47,6 +47,13 @@ the 50 most recently opened threads per computer, 2 MB each and 50 MB in all, an
 30 days, on sign-out or account deletion, and when the computer or pairing is removed or replaced
 (ADR-094).
 
+Opening a thread asks the computer for it at once, at the same time as the saved copy is looked
+up, and asks for the transcript only: the copies of the thread's summary that make up most of a
+long history are left out (`skip_summaries`, ADR-101). Pressing a thread in the list starts that
+read before the open lands, and a thread opened before stays in memory and follows live events,
+so it opens with no wait. If the thread screen fails to draw, it shows its header, what went
+wrong and **Retry** rather than a blank screen.
+
 `apps/ui/src/lib/platform/phoneStart.ts` makes that decision from the boot configuration, and
 `apps/ui/src/lib/platform/mobile.ts` runs before React to consume deep links and load the secret
 store. Both only act inside a Tauri mobile WebView (`__TAURI_INTERNALS__` plus a mobile

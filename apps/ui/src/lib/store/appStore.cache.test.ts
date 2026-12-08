@@ -783,3 +783,217 @@ describe("switching computers (round 3)", () => {
     expect(await cache.loadTarget("machine:m_1")).toBeNull();
   });
 });
+
+describe("opening a thread (ADR-101)", () => {
+  /** A `get_thread` answer the test releases by hand. */
+  function heldAnswer(): { release: () => void } {
+    let release: () => void = () => undefined;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    fake.answers.set("get_thread", async (body) => {
+      await gate;
+      return page(
+        String(body.thread_id),
+        [{ seq: 41, event: started(String(body.thread_id), "u2") }],
+        41,
+      );
+    });
+    return { release };
+  }
+
+  it("asks the daemon at once and draws the saved copy meanwhile, then the live one", async () => {
+    const app = await boot(await savedCache());
+    connect(ready());
+    await flush();
+    const answer = heldAnswer();
+    fake.request.mockClear();
+
+    app.openThread("t1");
+    // The read is on its way before the saved copy has been looked up: the
+    // two no longer wait on each other.
+    expect(sent("get_thread")).toEqual([
+      { type: "get_thread", thread_id: "t1", since_seq: 0, skip_summaries: true },
+    ]);
+    await flush();
+    expect(app.getState().logs.t1).toMatchObject({
+      loaded: true,
+      loading: true,
+      cached: true,
+      saved: true,
+    });
+    expect(app.getState().logs.t1?.turns.map((turn) => turn.id)).toEqual(["u1"]);
+
+    // A live event during the read is held for it, not folded into the copy.
+    live(app, { seq: 42, event: started("t1", "u3") } as EventEnvelope);
+    expect(app.getState().logs.t1?.turns.map((turn) => turn.id)).toEqual(["u1"]);
+
+    answer.release();
+    await flush();
+    const log = app.getState().logs.t1;
+    expect(log).toMatchObject({ loaded: true, loading: false, nextSeq: 42 });
+    expect(log?.cached).toBeUndefined();
+    expect(log?.saved).toBeUndefined();
+    expect(log?.turns.map((turn) => turn.id)).toEqual(["u2", "u3"]);
+    expect(sent("get_thread")).toHaveLength(1);
+  });
+
+  it("keeps the saved copy, marked stale, when the read fails", async () => {
+    const app = await boot(await savedCache());
+    connect(ready());
+    await flush();
+    fake.answers.set("get_thread", async () => {
+      await flush();
+      throw new Error("relay dropped");
+    });
+
+    app.openThread("t1");
+    await flush();
+    await flush();
+    const state = app.getState();
+    expect(state.logs.t1).toMatchObject({ loaded: true, loading: false, cached: true });
+    expect(state.logs.t1?.turns.map((turn) => turn.id)).toEqual(["u1"]);
+    expect(state.threadErrors.t1).toBeDefined();
+  });
+
+  it("sends one visit per open, however many parts of the screen ask", async () => {
+    const app = await boot(await savedCache());
+    connect(ready());
+    await flush();
+    let answered: () => void = () => undefined;
+    fake.answers.set(
+      "visit_thread",
+      () =>
+        new Promise((resolve) => {
+          answered = () => resolve({ type: "ack" });
+        }),
+    );
+    fake.request.mockClear();
+
+    app.openThread("t3");
+    // The open thread visits again while it still reads unread.
+    app.visitThread("t3");
+    app.visitThread("t3");
+    expect(sent("visit_thread")).toHaveLength(1);
+
+    answered();
+    await flush();
+    // A later open is a new visit.
+    app.visitThread("t3");
+    expect(sent("visit_thread")).toHaveLength(2);
+  });
+
+  it("starts reading a thread the person is about to open, once", async () => {
+    const app = await boot(await savedCache());
+    connect(ready());
+    await flush();
+    fake.request.mockClear();
+
+    app.prefetchThread("t3");
+    app.prefetchThread("t3");
+    await flush();
+    expect(sent("get_thread")).toEqual([
+      { type: "get_thread", thread_id: "t3", since_seq: 0, skip_summaries: true },
+    ]);
+    expect(app.getState().logs.t3).toMatchObject({ loaded: true, loading: false });
+    // Opening it now reads nothing more: it is already warm.
+    app.openThread("t3");
+    await flush();
+    expect(sent("get_thread")).toHaveLength(1);
+    expect(app.getState().ui.route).toEqual({ kind: "thread", threadId: "t3" });
+
+    // A thread this device does not list is not read on a hover.
+    app.prefetchThread("t_unknown");
+    await flush();
+    expect(sent("get_thread")).toHaveLength(1);
+  });
+});
+
+describe("reading ahead (ADR-101, round 1)", () => {
+  /** Lists `count` threads, `w0`…, beside the usual two. */
+  function listMany(count: number): string[] {
+    const ids = Array.from({ length: count }, (_, index) => `w${index}`);
+    fake.answers.set("list_threads", () => ({
+      type: "threads",
+      threads: [summary("t1", "Live one"), ...ids.map((id) => summary(id))],
+    }));
+    return ids;
+  }
+
+  it("keeps only the newest few threads read ahead and never opened", async () => {
+    const ids = listMany(10);
+    const app = await boot(new ThreadCache(memoryBackend()));
+    connect(ready());
+    await flush();
+
+    for (const id of ids) {
+      app.prefetchThread(id);
+      await flush();
+    }
+    const kept = ids.slice(-app.WARM_PREFETCH_MAX);
+    expect([...app.warmThreadsForTests()]).toEqual(kept);
+    expect(Object.keys(app.getState().logs).sort()).toEqual([...kept].sort());
+
+    // Opening one makes it the person's: it leaves the read-ahead set and
+    // is never trimmed as one.
+    app.openThread(kept[0] as string);
+    expect(app.warmThreadsForTests()).not.toContain(kept[0]);
+    app.prefetchThread("t1");
+    await flush();
+    expect(app.getState().logs[kept[0] as string]?.loaded).toBe(true);
+
+    // A trimmed thread is read again when it is opened.
+    fake.request.mockClear();
+    app.openThread("w0");
+    await flush();
+    expect(sent("get_thread")).toHaveLength(1);
+    expect(app.getState().logs.w0?.loaded).toBe(true);
+  });
+
+  it("does not write a thread read ahead to the saved copy until it is opened", async () => {
+    vi.useFakeTimers();
+    listMany(2);
+    const cache = new ThreadCache(memoryBackend());
+    const app = await boot(cache);
+    connect(ready());
+    await flush();
+
+    app.prefetchThread("w0");
+    await flush();
+    expect(app.getState().logs.w0?.loaded).toBe(true);
+    await vi.advanceTimersByTimeAsync(5_000);
+    await flush();
+    expect(await cache.loadLog("journal:jrn_a", "w0")).toBeNull();
+
+    app.openThread("w0");
+    // A change to the log after the open is saved like any opened thread's.
+    live(app, { seq: 50, event: started("w0", "u9") } as EventEnvelope);
+    await vi.advanceTimersByTimeAsync(5_000);
+    await flush();
+    expect((await cache.loadLog("journal:jrn_a", "w0"))?.nextSeq).toBe(50);
+  });
+
+  it("follows a page's next_seq past the last event it carried", async () => {
+    // The daemon left summaries out after the last transcript event; the
+    // cursor must still move past them, or the next read asks for them again.
+    fake.answers.set("get_thread", (body) =>
+      page(String(body.thread_id), [{ seq: 41, event: started(String(body.thread_id), "u2") }], 47),
+    );
+    const app = await boot(new ThreadCache(memoryBackend()));
+    connect(ready());
+    await flush();
+
+    app.openThread("t3");
+    await flush();
+    expect(app.getState().logs.t3).toMatchObject({ loaded: true, nextSeq: 47 });
+    expect(app.getState().threadSeqs.t3).toBeGreaterThanOrEqual(47);
+
+    // A gap read after a reconnect starts from that cursor, not from 41.
+    fake.request.mockClear();
+    app.retryThread("t3");
+    await flush();
+    expect(sent("get_thread")).toEqual([
+      { type: "get_thread", thread_id: "t3", since_seq: 47, skip_summaries: true },
+    ]);
+  });
+});
