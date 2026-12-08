@@ -82,6 +82,7 @@ import { type HeldStatus, readAllHeldReplies, removeHeldReply, saveHeldReply } f
 import {
   createThreadLog,
   foldEvent,
+  foldEvents,
   isRealTurn,
   type PendingMessage,
   type ThreadLog,
@@ -1857,12 +1858,10 @@ export async function loadThread(
         // the flag and sends them anyway (ADR-101).
         skip_summaries: true,
       });
-      for (const { seq, event } of page.events) {
-        if (seq <= log.nextSeq) continue;
-        log = foldEvent(log, event);
-        log = { ...log, nextSeq: seq };
-      }
-      log = { ...log, nextSeq: Math.max(log.nextSeq, page.next_seq) };
+      // One draft per page: each turn is copied once, however many of the
+      // page's events touch it (ADR-114).
+      log = foldEvents(log, page.events);
+      if (page.next_seq > log.nextSeq) log = { ...log, nextSeq: page.next_seq };
       pages += 1;
       if (!stillCurrent()) return;
       if (!page.more || pages > 10_000) {
@@ -1871,10 +1870,7 @@ export async function loadThread(
         // A fresh log keeps the sends this device still has in flight.
         if (fresh && onScreen) log = { ...log, pending: onScreen.pending };
         const held = [...(onScreen?.held ?? [])].sort((left, right) => left.seq - right.seq);
-        for (const { seq, event } of held) {
-          if (seq <= log.nextSeq) continue;
-          log = { ...foldEvent(log, event), nextSeq: seq };
-        }
+        log = foldEvents(log, held);
         // More arrived than were held: what the log has is right but may stop
         // short, so it reads the gap again from its own (confirmed) cursor.
         const overflowed = onScreen?.heldOverflow === true;
