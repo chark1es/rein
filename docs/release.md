@@ -207,8 +207,8 @@ When it starts, it looks at the daemon that holds the local port: one that
 runs this install's `reind` (also under a name `reind update` moved it aside
 to, such as `reind.old.exe`) but that this launch did not start, left by a
 crash or by an update that could not stop it, is stopped and replaced by a
-fresh one. That happens at once when no turn runs or when it does not answer,
-otherwise as soon as the last turn finishes. A daemon from another install
+fresh one. That happens at once when no turn runs, otherwise as soon as the
+last turn finishes, or once it has stopped answering for a minute. A daemon from another install
 (`reind` on `PATH`, a service) is not this app's to replace: it is left
 running, and one at another version is noted in the app's log.
 

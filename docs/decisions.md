@@ -6635,13 +6635,15 @@ daemon. On Unix the same inheritance would have let a child read the app's contr
   git detaches on purpose after a normal exit (`gc --auto`) keeps running.
 - Every tree is registered while it runs. A tree leads its own group or job, so the desktop app's
   stop (a signal to the daemon's group, or ending its job) no longer reaches it; when `reind`
-  exits, `main` ends every tree still registered and refuses new ones. The registry is
-  process-wide, so this runs in `main`, not in the daemon's own shutdown (tests run several
-  daemons in one process).
+  exits, `main` (and the restart-for-update exit, which skips `main`'s) ends every tree still
+  registered and refuses new ones. The registry is process-wide, so this runs there, not in the
+  daemon's own shutdown (tests run several daemons in one process). A tree leaves the registry
+  under its lock as its child is reaped, so a closing registry never signals a reused id.
 - `ListWorktrees`, `ClearWorktrees`, `SetWorktreeSettings` (which runs git in every project to
   check the location) and `GitStatus` answer from their own task, like commits and pushes already
   did. A settings save takes a ticket on the receive loop; a save that finishes after a later one
-  applied changes nothing, so the result is the same as saving in order.
+  applied changes nothing, so the result is the same as saving in order. Saves write one at a
+  time under their own lock, so taking a ticket never waits on a write's fsync.
 
 Tests: a re-run of the test binary plays the daemon, with its stdin a pipe the test holds open and
 a reader blocked on it; a probe through the git helper, a default spawn and a `ChildTree` must all
@@ -6658,18 +6660,22 @@ an earlier desktop left and starts its own. So before the first start of a launc
 `/healthz` (version, running turns) and counts the processes that run this install's bundled
 `reind` but were not started by this launch (`leftovers`, the identity check the update stop
 uses). The identity also matches the names `reind update` moves the binary aside to in the same
-folder (`reind.old.exe`, `reind.failed.exe`, `reind.previous.exe`; no extension on Unix): Windows
-renames a running executable instead of replacing it, so such a daemon reports the moved-aside
-name as its image, as Linux reports a replaced one with ` (deleted)`. The leftovers are found by
-executable, so a daemon that holds the port but does not answer `/healthz` is still looked for;
-a process list that cannot be read is logged and the takeover skipped, never taken for "none".
+folder (`reind.old.exe`, `reind.failed.exe`, `reind.previous.exe`; no extension on Unix). Which
+name a running daemon reports after such a rename depends on the system: Linux's
+`/proc/<pid>/exe` and macOS's `proc_pidpath` follow the file to its new name, while Windows'
+`QueryFullProcessImageNameW` usually keeps the path the process started from. Matching both is
+right either way, as matching a replaced Linux binary's ` (deleted)` link already was. Whether a
+manual installer run over a live `reind` leaves any other name is for the Windows device test.
+The leftovers are found by executable, so a daemon that holds the port but does not answer
+`/healthz` is still looked for; a process list that cannot be read is logged and the takeover
+skipped, never taken for "none".
 `takeover::decide`:
 
-- a leftover is stopped and this app's own daemon started: at once with no turn running or when
-  it does not answer, else in the background once the last turn finishes (polled every 15 s), so
-  a restart never stops a turn; the old daemon is used meanwhile. While waiting, a missed answer
-  is not taken for idle: only a free port, or four silent polls in a row with the port still held
-  (wedged), lets it go ahead. It is done once per launch, so a bundled binary that is itself old
+- a leftover is stopped and this app's own daemon started: at once with no turn running, else in
+  the background once the last turn finishes (polled every 15 s), so a restart never stops a
+  turn; the old daemon is used meanwhile. A missed answer is never taken for idle, at the first
+  check or later: only an idle answer, a free port, or four silent checks in a row with the port
+  still held (wedged) lets it go ahead. It is done once per launch, so a bundled binary that is itself old
   cannot cause a loop;
 - with no leftover, the daemon belongs to another install (`reind` on `PATH`, a service): it is
   kept, and a different version is logged. Stopping it would fight whatever manages it; it updates

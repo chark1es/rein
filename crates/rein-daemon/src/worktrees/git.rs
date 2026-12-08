@@ -562,7 +562,7 @@ fn run_raw_command_with_input(
     let deadline = Instant::now() + limit;
     let mut timed_out = false;
     let status = loop {
-        match tree.child().try_wait() {
+        match tree.try_wait() {
             Ok(Some(status)) => break Some(status),
             Ok(None) if Instant::now() >= deadline => {
                 tree.kill();

@@ -17,7 +17,10 @@ use rein_protocol::WorktreeSettings;
 pub struct WorktreeSettingsStore {
     path: PathBuf,
     value: Arc<RwLock<WorktreeSettings>>,
+    /// Only ever held for a moment: the receive loop takes a ticket here.
     order: Arc<Mutex<SaveOrder>>,
+    /// Held by one ordered save at a time, across its write and fsync.
+    writing: Arc<Mutex<()>>,
 }
 
 /// Keeps saves in the order they were asked for, though each checks the
@@ -75,6 +78,7 @@ impl WorktreeSettingsStore {
             path,
             value: Arc::new(RwLock::new(value)),
             order: Arc::default(),
+            writing: Arc::default(),
         })
     }
 
@@ -84,6 +88,7 @@ impl WorktreeSettingsStore {
             path: PathBuf::new(),
             value: Arc::new(RwLock::new(WorktreeSettings::default())),
             order: Arc::default(),
+            writing: Arc::default(),
         }
     }
 
@@ -97,10 +102,7 @@ impl WorktreeSettingsStore {
 
     /// A ticket for one save, taken when the request arrives.
     pub fn ticket(&self) -> u64 {
-        let mut order = self
-            .order
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut order = self.order();
         order.issued += 1;
         order.issued
     }
@@ -108,21 +110,31 @@ impl WorktreeSettingsStore {
     /// [`Self::set`] for the save that holds `ticket`. A save asked for
     /// later that already applied wins: this one changes nothing and returns
     /// the settings in force, so the result is the same as saving in order.
+    ///
+    /// Ordered saves run one at a time under their own lock, so the ticket
+    /// lock is never held across the write and its fsync: a save arriving
+    /// meanwhile takes its ticket at once.
     pub fn set_in_order(
         &self,
         ticket: u64,
         settings: WorktreeSettings,
     ) -> Result<WorktreeSettings, String> {
-        let mut order = self
-            .order
+        let _writing = self
+            .writing
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if ticket < order.applied {
+        if ticket < self.order().applied {
             return Ok(self.get());
         }
         let saved = self.set(settings)?;
-        order.applied = ticket;
+        self.order().applied = ticket;
         Ok(saved)
+    }
+
+    fn order(&self) -> std::sync::MutexGuard<'_, SaveOrder> {
+        self.order
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     /// Validates and saves new settings, returning what was saved.
@@ -287,6 +299,13 @@ mod tests {
         assert!(store.set_in_order(refused, prefix("bad..prefix")).is_err());
         store.set_in_order(valid, prefix("valid/")).expect("save");
         assert_eq!(store.get().branch_prefix, "valid/");
+
+        // A save that is writing never holds up the next ticket, which the
+        // connection's receive loop takes.
+        let writing = store.writing.lock().unwrap();
+        let next = store.ticket();
+        drop(writing);
+        assert!(next > refused);
     }
 
     #[test]

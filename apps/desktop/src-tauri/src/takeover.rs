@@ -38,8 +38,8 @@ pub enum Takeover {
     Replace,
     /// The same, once no turn runs; look again later.
     ReplaceWhenIdle {
-        /// Turns running now.
-        active_turns: u64,
+        /// Turns running now; `None` when it did not answer.
+        active_turns: Option<u64>,
     },
     /// Another install's daemon at another version: left alone.
     Foreign {
@@ -53,13 +53,15 @@ pub enum Takeover {
 /// run this install's bundled binary without this launch having started them
 /// (`leftovers`), and this app's own version.
 ///
-/// A leftover that does not answer is replaced at once: it cannot say whether
-/// a turn runs, and nothing it serves can be reached anyway, while it keeps
-/// this app's own daemon from binding the port.
+/// A leftover that does not answer waits like a busy one, with this silence
+/// counted as its first silent poll ([`may_replace`]): a slow but live one
+/// that answers later with turns running keeps them, and a wedged one is
+/// replaced once it stays silent, since it keeps this app's own daemon off the
+/// port.
 pub fn decide(health: Option<&Health>, leftovers: usize, app_version: &str) -> Takeover {
     if leftovers > 0 {
-        return match health.map_or(0, |health| health.active_turns) {
-            0 => Takeover::Replace,
+        return match health.map(|health| health.active_turns) {
+            Some(0) => Takeover::Replace,
             active_turns => Takeover::ReplaceWhenIdle { active_turns },
         };
     }
@@ -157,7 +159,9 @@ mod tests {
     fn a_busy_leftover_is_replaced_only_after_its_turns_finish() {
         assert_eq!(
             decide(Some(&health("2.2.0", 2)), 1, "2.3.0"),
-            Takeover::ReplaceWhenIdle { active_turns: 2 }
+            Takeover::ReplaceWhenIdle {
+                active_turns: Some(2)
+            }
         );
         assert!(!may_replace(Some(&health("2.2.0", 1)), true, 0));
         assert!(may_replace(Some(&health("2.2.0", 0)), true, 0));
@@ -172,10 +176,20 @@ mod tests {
     }
 
     #[test]
-    fn a_leftover_that_does_not_answer_is_still_replaced() {
-        // Found by its executable, not by asking it: a wedged or very busy
-        // leftover would otherwise keep this app's daemon off the port.
-        assert_eq!(decide(None, 1, "2.3.0"), Takeover::Replace);
+    fn a_leftover_that_does_not_answer_waits_then_is_replaced() {
+        // Found by its executable, not by asking it, so a silent leftover is
+        // still seen. It gets the same grace as a busy one: a slow but live
+        // daemon is not stopped mid-turn on one missed answer.
+        assert_eq!(
+            decide(None, 1, "2.3.0"),
+            Takeover::ReplaceWhenIdle { active_turns: None }
+        );
+        // This silence was the first silent poll; it goes once it stays
+        // silent, or at once when it answers idle or frees the port.
+        assert!(!may_replace(None, true, 1));
+        assert!(may_replace(None, true, SILENT_POLLS_BEFORE_REPLACE));
+        assert!(may_replace(Some(&health("2.2.0", 0)), true, 0));
+        assert!(may_replace(None, false, 2));
         // Another install's silent daemon is nothing this app can judge.
         assert_eq!(decide(None, 0, "2.3.0"), Takeover::Keep);
     }

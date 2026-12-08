@@ -40,9 +40,12 @@
 //!
 //! The bundled binary also counts under the names `reind update` gives it
 //! while it moves it aside in the same folder (`reind.old.exe`,
-//! `reind.failed.exe`, `reind.previous.exe`; no extension on Unix): Windows
-//! renames a running executable instead of replacing it, so a daemon that
-//! was running then reports the moved-aside name as its image (ADR-099).
+//! `reind.failed.exe`, `reind.previous.exe`; no extension on Unix). Which
+//! name a running daemon reports after such a rename depends on the system:
+//! Linux's `/proc/<pid>/exe` and macOS's `proc_pidpath` follow the file to
+//! its new name, while Windows' `QueryFullProcessImageNameW` usually keeps
+//! the path the process started from. Matching both names is right either
+//! way (ADR-099).
 
 use std::path::{Path, PathBuf};
 

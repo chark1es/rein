@@ -63,10 +63,13 @@ struct Killer {
 }
 
 impl Killer {
+    /// Called with the registry locked: an owner removes its entry under the
+    /// same lock when it reaps its child, so a registered group's leader is
+    /// never reaped yet and its id names no other process.
     fn kill(&self) {
         #[cfg(unix)]
         // SAFETY: killpg takes an integer group id: the tree's own group,
-        // registered while its leader is not yet reaped.
+        // whose leader is not reaped (see above).
         unsafe {
             libc::killpg(self.group, libc::SIGKILL)
         };
@@ -96,12 +99,11 @@ impl Registry {
 
     /// Ends every tree still running and refuses new ones from now on.
     pub(crate) fn close(&self) -> usize {
-        let killers: Vec<Killer> = {
-            let mut inner = self.lock();
-            inner.closed = true;
-            std::mem::take(&mut inner.live).into_values().collect()
-        };
-        for killer in &killers {
+        let mut inner = self.lock();
+        inner.closed = true;
+        let killers = std::mem::take(&mut inner.live);
+        // Under the lock, so no owner reaps a child in between.
+        for killer in killers.values() {
             killer.kill();
         }
         killers.len()
@@ -127,6 +129,9 @@ impl Registry {
         self.lock().live.remove(&id);
     }
 }
+
+/// How often [`ChildTree::wait`] looks again.
+const WAIT_POLL: std::time::Duration = std::time::Duration::from_millis(20);
 
 /// Every tree this daemon runs.
 static RUNNING: Registry = Registry::new();
@@ -221,13 +226,43 @@ impl ChildTree {
         Ok(tree)
     }
 
-    /// The child itself.
+    /// The child itself, for its pipes. Wait through [`Self::try_wait`] or
+    /// [`Self::wait`], never on the child: they leave the registry as they
+    /// reap it, so a closing registry never signals a reused id.
     pub(crate) fn child(&mut self) -> &mut Child {
         &mut self.child
     }
 
+    /// [`Child::try_wait`], leaving the registry when the child is reaped.
+    pub(crate) fn try_wait(&mut self) -> io::Result<Option<std::process::ExitStatus>> {
+        // Under the registry's lock: a close cannot signal the group between
+        // the reap and the removal. `try_wait` does not block.
+        let mut inner = self.registry.lock();
+        let status = self.child.try_wait()?;
+        if status.is_some()
+            && let Some(id) = self.id.take()
+        {
+            inner.live.remove(&id);
+        }
+        Ok(status)
+    }
+
+    /// Waits for the child to exit, leaving the registry as it is reaped.
+    pub(crate) fn wait(&mut self) -> io::Result<std::process::ExitStatus> {
+        loop {
+            if let Some(status) = self.try_wait()? {
+                return Ok(status);
+            }
+            std::thread::sleep(WAIT_POLL);
+        }
+    }
+
     /// Ends the child and every process it started, then reaps the child.
     pub(crate) fn kill(&mut self) {
+        // Leave the registry first, while the child is not reaped yet.
+        if let Some(id) = self.id.take() {
+            self.registry.remove(id);
+        }
         #[cfg(unix)]
         if let Ok(pid) = libc::pid_t::try_from(self.child.id())
             && pid > 0
@@ -344,7 +379,9 @@ mod imp {
     /// A job object that holds one child and everything it starts.
     ///
     /// Not kill-on-close: a child that finished normally may leave a detached
-    /// helper behind on purpose (`git gc --auto`). Only a timeout ends them.
+    /// helper behind on purpose (`git gc --auto`). A timeout or the daemon's
+    /// exit ends them ([`super::end_running_trees`]); a normal finish does
+    /// not.
     pub(super) struct Job(HANDLE);
 
     // SAFETY: a job handle is a kernel handle, usable from any thread.
@@ -588,7 +625,7 @@ mod tests {
             .expect("stdout")
             .read_to_string(&mut tree_out)
             .expect("read");
-        tree.child().wait().expect("wait");
+        tree.wait().expect("wait");
         println!("tree {}", tree_out.trim());
         println!("probes-done");
         let line = received
@@ -630,7 +667,7 @@ mod tests {
         let grandchild = wait_for_pid(&marker);
         assert_eq!(REGISTRY.close(), 1, "the running tree was ended");
         let deadline = Instant::now() + Duration::from_secs(10);
-        while tree.child().try_wait().expect("try_wait").is_none() {
+        while tree.try_wait().expect("try_wait").is_none() {
             assert!(Instant::now() < deadline, "the child survived the close");
             std::thread::sleep(Duration::from_millis(20));
         }
@@ -655,10 +692,12 @@ mod tests {
         )
         .expect("spawn");
         assert_eq!(REGISTRY.lock().live.len(), 1);
-        tree.child().wait().expect("wait");
-        drop(tree);
+        tree.wait().expect("wait");
+        // Gone as soon as it is reaped, before the tree is dropped: a close
+        // now must not signal a group id that may already be reused.
         assert!(REGISTRY.lock().live.is_empty());
         assert_eq!(REGISTRY.close(), 0);
+        drop(tree);
     }
 
     /// The pid a test script wrote to `marker`.

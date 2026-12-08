@@ -547,27 +547,27 @@ async fn take_over_leftovers(app: &AppHandle) {
     let handle = app.clone();
     let deferred = tauri::async_runtime::spawn_blocking(move || check_takeover(&handle))
         .await
-        .unwrap_or(false);
-    if deferred {
+        .ok()
+        .flatten();
+    if let Some(silent_polls) = deferred {
         let handle = app.clone();
-        tauri::async_runtime::spawn(replace_when_idle(handle));
+        tauri::async_runtime::spawn(replace_when_idle(handle, silent_polls));
     }
 }
 
-/// Decides about the daemon that answers, and replaces it now when that is
-/// the decision. True when the replacement waits for running turns.
-fn check_takeover(app: &AppHandle) -> bool {
+/// Decides about the daemon that holds the port, and replaces it now when
+/// that is the decision. `Some(silent polls so far)` when the replacement
+/// waits: for running turns, or for a silent leftover to answer.
+fn check_takeover(app: &AppHandle) -> Option<u32> {
     if !app.state::<Quitting>().may_spawn_sidecar() {
-        return false;
+        return None;
     }
     let health = read_health(LOCAL_PORT, TAKEOVER_HEALTH_TIMEOUT);
     if health.is_none() && !port_held(LOCAL_PORT) {
         // Nothing holds the port: the normal start runs this app's own.
-        return false;
+        return None;
     }
-    let Some(identity) = bundled_identity() else {
-        return false;
-    };
+    let identity = bundled_identity()?;
     // Found by executable, so a leftover that does not answer still counts.
     let leftovers = match find_leftovers(app, &identity) {
         Ok(leftovers) => leftovers,
@@ -576,7 +576,7 @@ fn check_takeover(app: &AppHandle) -> bool {
                 "could not look for a reind left by an earlier launch ({error}); \
                  using the daemon on the local port as it is"
             ));
-            return false;
+            return None;
         }
     };
     let version = app.package_info().version.to_string();
@@ -590,30 +590,39 @@ fn check_takeover(app: &AppHandle) -> bool {
                 "a daemon holds the local port but does not answer, and it is not this \
                  install's; it is left running",
             );
-            false
+            None
         }
-        Takeover::Keep => false,
+        Takeover::Keep => None,
         Takeover::Foreign { version: theirs } => {
             diagnostics::warn(&format!(
                 "the daemon on the local port is reind {} from another install, not this \
                  app's {version}; it is left running",
                 theirs.as_deref().unwrap_or("of an unknown version")
             ));
-            false
+            None
         }
         Takeover::Replace => {
             diagnostics::info(&format!(
                 "replacing reind {theirs} left by an earlier launch with this app's {version}"
             ));
             stop_leftovers(&identity, &leftovers);
-            false
+            None
         }
-        Takeover::ReplaceWhenIdle { active_turns } => {
+        Takeover::ReplaceWhenIdle {
+            active_turns: Some(active_turns),
+        } => {
             diagnostics::info(&format!(
                 "reind {theirs} left by an earlier launch runs {active_turns} turn(s); it \
                  is replaced with this app's {version} once they finish"
             ));
-            true
+            Some(0)
+        }
+        Takeover::ReplaceWhenIdle { active_turns: None } => {
+            diagnostics::info(&format!(
+                "reind left by an earlier launch holds the local port but does not answer; \
+                 it is replaced with this app's {version} if it stays silent"
+            ));
+            Some(1)
         }
     }
 }
@@ -621,12 +630,14 @@ fn check_takeover(app: &AppHandle) -> bool {
 /// Waits until the leftover daemon runs no turn, then replaces it and starts
 /// this app's own. Gives up when a quit or an install begins: both stop it.
 ///
+/// `silent_polls` counts the checks in a row it did not answer so far.
+///
 /// Boxed: it ends in [`ensure_local`], which can start it again.
 fn replace_when_idle(
     app: AppHandle,
+    mut silent_polls: u32,
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> {
     Box::pin(async move {
-        let mut silent_polls = 0;
         loop {
             tokio::time::sleep(TAKEOVER_IDLE_POLL).await;
             if !app.state::<Quitting>().may_spawn_sidecar() {
@@ -665,7 +676,9 @@ fn replace_when_idle(
             }
         })
         .await;
-        diagnostics::info("the earlier launch's reind is idle; starting this app's own");
+        diagnostics::info(
+            "the earlier launch's reind is idle or no longer answers; starting this app's own",
+        );
         ensure_local(&app).await;
     })
 }

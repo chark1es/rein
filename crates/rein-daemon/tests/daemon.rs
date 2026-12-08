@@ -6591,8 +6591,9 @@ async fn git_actions_answer_on_the_wire_and_never_block_the_socket() {
     daemon.stop().await;
 }
 
-/// A worktree listing or a git status stuck in git answers from its own task:
-/// the thread list on the same socket never waits for it (ADR-099). Before, a wedged
+/// Worktree requests (list, clear, settings save) and a git status stuck in
+/// git answer from their own task: the thread list on the same socket never
+/// waits for them (ADR-099). Before, a wedged
 /// git held the receive loop for the listing's whole git budget, the app's
 /// thread list timed out, and it said it could not reach the daemon.
 #[cfg(unix)]
@@ -6608,7 +6609,7 @@ async fn a_wedged_worktree_listing_never_holds_the_thread_list() {
     let repo = git_repo();
     let summary = create_in_workspace(
         &mut client,
-        host,
+        host.clone(),
         repo.path().to_str().unwrap(),
         "Look around",
         HarnessKind::ClaudeCode,
@@ -6616,6 +6617,18 @@ async fn a_wedged_worktree_listing_never_holds_the_thread_list() {
     )
     .await;
     client.wait_for_turn_completed().await;
+    // A registered project, so saving the worktree settings runs git in it.
+    client
+        .request(ClientRequest::AddProject {
+            host,
+            source: rein_protocol::ProjectSource::Existing {
+                path: repo.path().to_string_lossy().into_owned(),
+            },
+            name: None,
+        })
+        .await
+        .expect("register the project");
+    let elsewhere = tempfile::tempdir().expect("a worktree location");
 
     // `HEAD` becomes a FIFO: every git that looks at this repository now
     // waits in `open` for a writer, like a git that never starts.
@@ -6634,6 +6647,22 @@ async fn a_wedged_worktree_listing_never_holds_the_thread_list() {
             thread_id: summary.thread_id.clone(),
         })
         .await;
+    // Settings' Clear all: it lists every entry first, through git.
+    let clear = client
+        .send(ClientRequest::ClearWorktrees {
+            paths: None,
+            force: false,
+            bulk: true,
+        })
+        .await;
+    let save = client
+        .send(ClientRequest::SetWorktreeSettings {
+            settings: rein_protocol::WorktreeSettings {
+                location: Some(elsewhere.path().to_string_lossy().into_owned()),
+                ..rein_protocol::WorktreeSettings::default()
+            },
+        })
+        .await;
     let threads = client
         .send(ClientRequest::ListThreads {
             filter: ThreadFilter::default(),
@@ -6646,7 +6675,7 @@ async fn a_wedged_worktree_listing_never_holds_the_thread_list() {
     };
     assert_eq!(
         first_reply, threads,
-        "the thread list must not wait for a worktree listing or a git status stuck in git"
+        "the thread list must not wait for worktree or git status requests stuck in git"
     );
 
     // Unwedge: a regular HEAD for every later git, then release the ones
@@ -6668,14 +6697,20 @@ async fn a_wedged_worktree_listing_never_holds_the_thread_list() {
             std::thread::sleep(Duration::from_millis(20));
         }
     });
-    let mut answers = client.responses(&[listing, status]).await.into_iter();
+    let mut answers = client
+        .responses(&[listing, status, clear, save])
+        .await
+        .into_iter();
     let listed = answers.next().unwrap().expect("the listing answers");
     assert!(
         matches!(listed, ResponseBody::Worktrees { .. }),
         "unexpected ListWorktrees response: {listed:?}"
     );
-    // The status may report the broken HEAD it read; it only has to answer.
-    let _ = answers.next().unwrap();
+    // The others may report the broken HEAD they read; they only have to
+    // answer.
+    for _ in 0..3 {
+        let _ = answers.next().unwrap();
+    }
     done.store(true, std::sync::atomic::Ordering::SeqCst);
     let _ = release.join();
     daemon.stop().await;
