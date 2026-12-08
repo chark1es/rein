@@ -40,14 +40,19 @@ pub(crate) fn move_refusal(
     approvals: usize,
     starting: bool,
 ) -> Option<&'static str> {
-    if running || parked || starting {
+    // The order is the provider switch's: the reason the person meets first.
+    if running {
         Some("A turn is running. Move the thread once it ends.")
     } else if queued > 0 {
         Some("Messages are waiting in the queue. Send or remove them, then move the thread.")
+    } else if parked {
+        Some("A prompt is parked. Send or discard it, then move the thread.")
     } else if resume_armed {
         Some("The thread will resume after a usage limit. Cancel the resume, then move the thread.")
     } else if approvals > 0 {
         Some("The agent is waiting for an answer. Answer it, then move the thread.")
+    } else if starting {
+        Some("The agent's session is starting. Wait a moment, then move the thread.")
     } else {
         None
     }
@@ -446,6 +451,18 @@ mod tests {
         let title = side_chat_title(&long);
         assert_eq!(title.chars().count(), SIDE_TITLE_CHARS);
         assert!(title.ends_with('…'));
+    }
+
+    #[test]
+    fn each_refusal_names_its_own_reason() {
+        let running = move_refusal(true, 0, false, false, 0, false).expect("running");
+        let parked = move_refusal(false, 0, true, false, 0, false).expect("parked");
+        let starting = move_refusal(false, 0, false, false, 0, true).expect("starting");
+        assert!(running.contains("turn is running"), "{running}");
+        assert!(parked.contains("parked"), "{parked}");
+        assert!(!parked.contains("turn is running"), "{parked}");
+        assert!(starting.contains("starting"), "{starting}");
+        assert!(!starting.contains("turn is running"), "{starting}");
     }
 
     #[test]
