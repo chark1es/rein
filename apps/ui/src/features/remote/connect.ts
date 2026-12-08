@@ -10,6 +10,7 @@
 import { isDemoMode } from "@/features/demo/demoMode";
 import type {
   AccountDeleteRequest,
+  AccountSettingsRequest,
   ConnectDevice,
   ConnectDeviceKind,
   ConnectErrorBody,
@@ -712,6 +713,17 @@ export class ConnectClient {
   async approveDeviceGrantByCode(userCode: string): Promise<DeviceGrantApproveResponse> {
     const body: DeviceGrantApproveRequest = { user_code: userCode };
     return this.authorizedJson<DeviceGrantApproveResponse>("POST", "/v1/auth/device/approve", body);
+  }
+
+  /** Lets a device waiting for approval in (ADR-117). */
+  async approveWaitingDevice(id: string): Promise<void> {
+    await this.authorized("POST", `/v1/devices/${encodeURIComponent(id)}/approve`);
+  }
+
+  /** Turns the account's "require approval for new devices" on or off (ADR-117). */
+  async setRequireDeviceApproval(on: boolean): Promise<void> {
+    const body: AccountSettingsRequest = { require_device_approval: on };
+    await this.authorized("PUT", "/v1/account/settings", body);
   }
 
   async devices(): Promise<ConnectDevice[]> {

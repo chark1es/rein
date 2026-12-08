@@ -38,6 +38,11 @@ import { AddProjectDialog } from "@/features/projects/AddProjectDialog";
 import { loadProjects } from "@/features/projects/store";
 import { AddComputerPage } from "@/features/remote/AddComputerPage";
 import { ApproveComputerPage } from "@/features/remote/ApproveComputerPage";
+import {
+  NewDeviceNotice,
+  useOwnWait,
+  WaitingForApproval,
+} from "@/features/remote/DeviceApprovals";
 import { ThreadExtrasDialogs } from "@/features/threads/ThreadExtrasDialogs";
 import { AppUpdateRestartDialog } from "@/features/updates/SidebarUpdatePill";
 import { useFirstRunWelcome } from "@/features/welcome/useFirstRunWelcome";
@@ -139,6 +144,8 @@ function ShellLayout() {
   const drafting = useApp((state) => state.ui.newThreadOpen);
   const isPhone = useIsPhone();
   const noComputer = useApp((state) => state.noComputer);
+  // A device waiting for approval sees only its code (ADR-117).
+  const ownWait = useOwnWait();
   // The relay can hand this daemon a shared call at any time, so the approval
   // stream must run before the owner visits the MCP screen.
   useEffect(() => {
@@ -185,11 +192,14 @@ function ShellLayout() {
     return (
       <div className="q-app q-ph" style={{ flexDirection: "column", height: "100%", minHeight: 0 }}>
         <DemoBanner />
+        <NewDeviceNotice />
         {surface ? <OfflineBanner /> : null}
         <AppUpdateRestartDialog />
         <McpApprovalCard />
         <div className="q-ph-content flex min-h-0 flex-1 flex-col">
-          {drafting ? (
+          {ownWait ? (
+            <WaitingForApproval wait={ownWait} />
+          ) : drafting ? (
             <NewThreadView />
           ) : ide ? (
             <PhoneIdeNotice />
@@ -233,7 +243,9 @@ function ShellLayout() {
   // Cmd+Alt+E: the right panel fills the window in place of the conversation.
   const maximizedPanel = panelAt === "maximized" ? thread : null;
 
-  const main = drafting ? (
+  const main = ownWait ? (
+    <WaitingForApproval wait={ownWait} />
+  ) : drafting ? (
     <NewThreadView />
   ) : maximizedPanel ? (
     <main className="q-main q-rp-max">
@@ -276,6 +288,7 @@ function ShellLayout() {
         onWidth={setSidebarWidth}
       >
         <DemoBanner />
+        <NewDeviceNotice />
         <OfflineBanner beside={surface ? "surface" : "threads"} />
         <AppUpdateRestartDialog />
         <McpApprovalCard />
