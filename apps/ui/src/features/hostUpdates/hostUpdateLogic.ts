@@ -257,8 +257,16 @@ export function runActive(run: HostRun | undefined): boolean {
  * The machines whose running turns the person must agree to stop, with
  * their counts; empty when nothing runs. `null` counts (unknown) ask too.
  */
-export function machinesToConfirm(
-  counts: ReadonlyArray<{ machineId: string; name: string; running: number | null }>,
-): Array<{ machineId: string; name: string; running: number | null }> {
+export function machinesToConfirm<T extends { running: number | null }>(
+  counts: ReadonlyArray<T>,
+): T[] {
   return counts.filter((entry) => entry.running === null || entry.running > 0);
+}
+
+/**
+ * Whether the update question is only telling the person the running turns
+ * pause: every machine it names continues them after its restart (ADR-117).
+ */
+export function turnsContinue(machines: ReadonlyArray<{ continues?: boolean }>): boolean {
+  return machines.length > 0 && machines.every((machine) => machine.continues === true);
 }

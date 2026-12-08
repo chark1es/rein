@@ -22,6 +22,7 @@ import {
 import type { RuntimeMode } from "@/gen";
 import { errorWords } from "@/lib/client/errors";
 import {
+  restartContinueSupported,
   threadLifecycleSupported,
   threadPullRequestSettleSupported,
   useApp,
@@ -249,6 +250,54 @@ export function AutoSettleSettings() {
         </div>
       </div>
       <p className="q-field-note">{t("threads.autoSettle.note")}</p>
+    </div>
+  );
+}
+
+/**
+ * Settings → Threads → Restarts: T3 Code's "Continue threads after restarts"
+ * (ADR-117), a machine setting the daemon keeps beside auto-settle. On by
+ * default; a thread can opt out from its menu.
+ */
+export function RestartSettings() {
+  const { t } = useTranslation("settings");
+  const supported = useApp((state) => restartContinueSupported(state));
+  const connection = useApp((state) => state.connection.status);
+  const { settings, saving } = useLifecycleSettings();
+
+  useEffect(() => {
+    if (supported && connection === "online" && !settings) void loadLifecycleSettings();
+  }, [supported, connection, settings]);
+
+  if (!supported) {
+    return (
+      <div className="q-group">
+        <h2>{t("threads.restarts.title")}</h2>
+        <p className="q-field-note">{t("threads.restarts.updateDaemon")}</p>
+      </div>
+    );
+  }
+  // The auto-settle group above shows the loading and error states for the
+  // settings both groups share.
+  if (!settings) return null;
+  const enabled = settings.continue_after_restart !== false;
+  return (
+    <div className="q-group">
+      <h2>{t("threads.restarts.title")}</h2>
+      <div className="q-field">
+        <div className="lab">
+          <div className="t">{t("threads.restarts.continue")}</div>
+          <div className="s">{t("threads.restarts.continueHint")}</div>
+        </div>
+        <div className="ctl">
+          <Switch
+            checked={enabled}
+            aria-label={t("threads.restarts.continue")}
+            disabled={saving}
+            onCheckedChange={() => void saveLifecycleSettings({ continue_after_restart: !enabled })}
+          />
+        </div>
+      </div>
     </div>
   );
 }

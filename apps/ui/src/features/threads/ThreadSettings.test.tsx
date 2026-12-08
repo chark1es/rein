@@ -8,16 +8,25 @@ import type { ThreadLifecycleSettings } from "@/gen";
 const mock = vi.hoisted(() => ({
   request: vi.fn(),
   lifecycle: 2,
+  continueAfterRestart: null as boolean | null,
+  noted: [] as Array<boolean | undefined>,
 }));
 
 vi.mock("@/lib/store/appStore", () => ({
   getClient: () => ({ request: mock.request }),
   pushToast: vi.fn(),
+  noteContinueAfterRestart: (enabled: boolean | undefined) => mock.noted.push(enabled),
+  restartContinueSupported: (state: { continueAfterRestart: boolean | null }) =>
+    state.continueAfterRestart !== null,
   threadLifecycleSupported: (state: { threadLifecycle: number }) => state.threadLifecycle >= 2,
   threadPullRequestSettleSupported: (state: { threadLifecycle: number }) =>
     state.threadLifecycle >= 4,
   useApp: (selector: (state: unknown) => unknown) =>
-    selector({ connection: { status: "online" }, threadLifecycle: mock.lifecycle }),
+    selector({
+      connection: { status: "online" },
+      threadLifecycle: mock.lifecycle,
+      continueAfterRestart: mock.continueAfterRestart,
+    }),
 }));
 
 import {
@@ -25,7 +34,12 @@ import {
   resetLifecycleSettingsForTests,
 } from "@/features/threads/lifecycleSettings";
 import { coerceThreadSettings, getThreadSettings, setGroupByProject } from "./settings";
-import { AutoSettleSettings, GroupByProjectSetting, SidebarThreadSettings } from "./ThreadSettings";
+import {
+  AutoSettleSettings,
+  GroupByProjectSetting,
+  RestartSettings,
+  SidebarThreadSettings,
+} from "./ThreadSettings";
 
 let stored: ThreadLifecycleSettings;
 
@@ -33,6 +47,8 @@ beforeEach(() => {
   window.localStorage.clear();
   resetLifecycleSettingsForTests();
   mock.lifecycle = 2;
+  mock.continueAfterRestart = null;
+  mock.noted = [];
   stored = { auto_settle_after_days: 7, settle_on_merge: true, keep_pull_requests: false };
   mock.request.mockReset();
   mock.request.mockImplementation(
@@ -215,5 +231,29 @@ describe("per-device thread settings", () => {
     expect(clampAutoSettleDays(91)).toBeNull();
     expect(clampAutoSettleDays(2.4)).toBe(2);
     expect(clampAutoSettleDays(Number.NaN)).toBeNull();
+  });
+});
+
+describe("Settings → Threads → Restarts", () => {
+  it("asks for a newer daemon when the connected one cannot continue turns", () => {
+    render(<RestartSettings />);
+    expect(screen.queryByRole("switch")).toBeNull();
+    expect(
+      screen.getByText("Update rein on this computer to continue threads after restarts."),
+    ).toBeTruthy();
+  });
+
+  it("is on by default and saves turning it off on the daemon", async () => {
+    mock.continueAfterRestart = true;
+    render(<RestartSettings />);
+    const toggle = await screen.findByRole("switch", { name: "Continue threads after restarts" });
+    expect(toggle.getAttribute("aria-checked")).toBe("true");
+    await act(async () => {
+      fireEvent.click(toggle);
+    });
+    await waitFor(() => expect(sent().at(-1)?.continue_after_restart).toBe(false));
+    // The app's own copy of the answer follows, so an update asks the right
+    // question without a reconnect.
+    expect(mock.noted.at(-1)).toBe(false);
   });
 });
