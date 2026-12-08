@@ -2131,8 +2131,9 @@ export class ReinClient {
    * transport to re-dial its paths (`redialNow`, which keeps the session and
    * its resume grace) and probes once more; only when that also goes
    * unanswered, or the transport cannot re-dial, is the socket replaced.
-   * `redialBefore` re-dials first, for a network change or an app resume,
-   * where the old paths are probably gone already. A frame of any kind
+   * `redialBefore` re-dials first, for a network change, where the old
+   * paths are probably gone already. An app resume has already re-dialed
+   * through `transport.resume()` and passes `afterRedial` instead. A frame of any kind
    * since the probe went out proves the link, and a deadline that passed
    * while the device slept is retried, never judged (ADR-092).
    */

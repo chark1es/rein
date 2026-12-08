@@ -921,7 +921,7 @@ describe("secure transport on resume (ADR-113)", () => {
     });
   });
 
-  it("withdraws the replacement when the old socket answers first (200 ms)", async () => {
+  it("withdraws the replacement when the old socket answers before the replacement's Welcome", async () => {
     await withSockets(async () => {
       try {
         const { transport, core, old } = await established("test.resume.200");
@@ -931,13 +931,73 @@ describe("secure transport on resume (ADR-113)", () => {
         replacement.accept();
         await vi.advanceTimersByTimeAsync(50);
         answer(old);
-        // The replacement joined as a standby: the old socket answered its
-        // wake probe before the replacement was ready, so the engine kept it.
+        // The old socket answered its wake probe before the replacement
+        // finished its Welcome, so the engine kept it and the replacement
+        // joined as a standby. (Had the replacement's Welcome come first,
+        // the engine would have moved the session: see multipath.rs.)
         (core.callbacks.status as (json: string) => void)(online(["active", "ready"]));
         await flush();
         expect(core.calls).toContainEqual(["remove_path", 1, expect.any(Number)]);
         expect(replacement.readyState).toBe(FakeSocket.CLOSED);
         expect(old.readyState).toBe(FakeSocket.OPEN);
+        transport.close();
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+  });
+
+  it("waits for a status that lists every live path before settling a race", async () => {
+    await withSockets(async () => {
+      try {
+        const { transport, core } = await established("test.resume.partial");
+        transport.resume();
+        await vi.advanceTimersByTimeAsync(150);
+        (FakeSocket.instances[1] as FakeSocket).accept();
+        // One candidate for two live paths: positions name nothing yet.
+        (core.callbacks.status as (json: string) => void)(online(["ready"]));
+        await flush();
+        expect(core.calls.some(([name]) => name === "remove_path")).toBe(false);
+        (core.callbacks.status as (json: string) => void)(online(["active", "ready"]));
+        await flush();
+        expect(core.calls).toContainEqual(["remove_path", 1, expect.any(Number)]);
+        transport.close();
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+  });
+
+  it("withdraws the replacement when a third path takes the session mid-race", async () => {
+    await withSockets(async () => {
+      vi.useFakeTimers();
+      try {
+        const tailnet = { kind: "tailscale" as const, endpoint: "ws://100.64.0.9:47810/secure" };
+        const { transport } = start({ remote: remote([lan, tailnet], "test.resume.third") });
+        await waitFor(() => FakeSocket.instances.length === 2);
+        const core = cores[0] as FakeCore;
+        (FakeSocket.instances[0] as FakeSocket).accept();
+        (FakeSocket.instances[1] as FakeSocket).accept();
+        (core.callbacks.ticket as (token: string) => void)("22".repeat(32));
+        (core.callbacks.status as (json: string) => void)(online(["active", "ready"]));
+        await flush();
+
+        transport.resume();
+        await vi.advanceTimersByTimeAsync(150);
+        expect(added(core)).toHaveLength(1);
+        const replacement = FakeSocket.instances[2] as FakeSocket;
+        replacement.accept();
+        // The tailnet path took the session while both race sockets were
+        // only ready: the replacement was needed only beside the LAN path.
+        (core.callbacks.status as (json: string) => void)(online(["ready", "active", "ready"]));
+        await flush();
+        expect(core.calls).toContainEqual(["remove_path", 2, expect.any(Number)]);
+        expect(replacement.readyState).toBe(FakeSocket.CLOSED);
+
+        // The race is over, so a later resume races again.
+        transport.resume();
+        await vi.advanceTimersByTimeAsync(150);
+        expect(added(core)).toHaveLength(2);
         transport.close();
       } finally {
         vi.useRealTimers();

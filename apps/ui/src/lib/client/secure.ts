@@ -458,17 +458,25 @@ export class SecureTransport implements Transport {
       return;
     }
     const live = this.livePaths();
+    // Positions only name paths when the status lists one candidate per
+    // live path; anything else is mid-change, and the next status settles it.
+    if (states.length !== live.length) return;
     const stateOf = (index: number) => states[live.indexOf(index)];
     const replacement = stateOf(race.index);
     const old = stateOf(race.of);
     let loser: number | null = null;
     const gone = (state: string | undefined) => state === "failed" || state === "disabled";
+    const elsewhere = live.some(
+      (index, position) =>
+        index !== race.index && index !== race.of && states[position] === "active",
+    );
     // The replacement carries the session, or the old path died beside a
     // ready replacement: the old path goes.
     if (replacement === "active" || (replacement === "ready" && gone(old))) loser = race.of;
     // The old path answered first (the engine would have moved a session
-    // still waiting on it), or the replacement could not connect.
-    else if ((replacement === "ready" && old === "active") || gone(replacement)) {
+    // still waiting on it), the replacement could not connect, or another
+    // path took the session: the replacement was only needed beside `of`.
+    else if ((replacement === "ready" && old === "active") || gone(replacement) || elsewhere) {
       loser = race.index;
     }
     if (loser === null) return;
