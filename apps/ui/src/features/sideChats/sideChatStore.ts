@@ -4,7 +4,7 @@
  */
 import { useSyncExternalStore } from "react";
 
-import { openThread, setPanelTab } from "@/lib/store/appStore";
+import { getState, openThread, setPanelTab } from "@/lib/store/appStore";
 
 let selected: Readonly<Record<string, string | null>> = {};
 const listeners = new Set<() => void>();
@@ -37,6 +37,10 @@ export function useSelectedSideChat(parentId: string): string | null | undefined
  * Shows a side chat: in the right panel beside its thread on desktop, or as
  * its own screen on a phone, which has no room beside the thread (T3 opens
  * side chats full screen there too). `null` opens the ask form.
+ *
+ * The panel belongs to the open thread, so a side chat asked from another
+ * thread's menu or the palette opens that thread first; otherwise the panel
+ * would show the open thread's side chats and the new one would be nowhere.
  */
 export function showSideChat(parentId: string, sideChatId: string | null): void {
   selectSideChat(parentId, sideChatId);
@@ -46,6 +50,8 @@ export function showSideChat(parentId: string, sideChatId: string | null): void 
     openThread(sideChatId);
     return;
   }
+  const route = getState().ui.route;
+  if (route.kind !== "thread" || route.threadId !== parentId) openThread(parentId);
   setPanelTab("side-chat");
 }
 

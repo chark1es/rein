@@ -23,9 +23,10 @@ vi.mock("@/lib/store/appStore", async (importOriginal) => ({
   visitThread: vi.fn(),
 }));
 
+import { ThreadExtrasDialogs } from "@/features/threads/ThreadExtrasDialogs";
 import { sendAsSideChat } from "./composerSideChat";
 import { SideChatPanel } from "./SideChatPanel";
-import { selectSideChat, useSideChatAsk } from "./sideChatStore";
+import { openSideChatAsk, selectSideChat, selectedSideChat, useSideChatAsk } from "./sideChatStore";
 
 function summary(overrides: Partial<ThreadSummary> = {}): ThreadSummary {
   return {
@@ -282,5 +283,37 @@ describe("/btw in a thread's composer", () => {
     extras.startSideChat.mockResolvedValueOnce(null);
     seed([summary()], { parent: parentTurns });
     expect(await sendAsSideChat(summary(), "/btw why?", true)).toBe("kept");
+  });
+});
+
+describe("Ask a side question from another thread's menu", () => {
+  it("opens the parent thread with its Side chat tab on the new side chat", async () => {
+    const parent = summary();
+    const other = summary({ thread_id: "other", title: "Another thread" });
+    seed([parent, other], { parent: parentTurns, other: [] });
+    // The person is reading `other` and right-clicks `parent` in the sidebar.
+    const state = getState();
+    store.setState({
+      ...state,
+      ui: {
+        ...state.ui,
+        route: { kind: "thread", threadId: "other" },
+        selectedThreadId: "other",
+        layout: { ...state.ui.layout, panelOpen: false },
+      },
+    });
+    render(<ThreadExtrasDialogs />);
+    openSideChatAsk("parent");
+
+    fireEvent.change(await screen.findByRole("textbox", { name: "Ask" }), {
+      target: { value: "why is CI red?" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Ask" }));
+
+    await vi.waitFor(() => expect(getState().ui.route).toEqual({ kind: "thread", threadId: "parent" }));
+    expect(getState().ui.selectedThreadId).toBe("parent");
+    expect(getState().ui.layout.panelOpen).toBe(true);
+    expect(getState().ui.layout.panelTab).toBe("side-chat");
+    expect(selectedSideChat("parent")).toBe("side_new");
   });
 });
