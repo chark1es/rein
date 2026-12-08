@@ -13,8 +13,11 @@ Beside each is what it needs next.
 
 - **Install** runs the vendor's own installer on the computer. The exact command is shown under
   the row before you press anything, and the output streams in while it runs. **Cancel** stops it
-  and everything it started. None of the installers uses `sudo`; stdin is closed, so a script that
-  asked for a password would fail instead of waiting.
+  and everything it started, including a Cancel pressed while rein is still checking the agent
+  (then nothing starts). On macOS and Linux the installer leads its own process group; on Windows
+  it runs in a job object that ends with it, so `npm` or `node` started by the script stop too.
+  None of the installers uses `sudo`; stdin is closed, so a script that asked for a password
+  would fail instead of waiting.
 
   | Agent | macOS and Linux | Windows |
   |---|---|---|
@@ -22,6 +25,16 @@ Beside each is what it needs next.
   | Codex | `curl -fsSL https://chatgpt.com/codex/install.sh \| CODEX_NON_INTERACTIVE=1 sh` | `$env:CODEX_NON_INTERACTIVE='1'; irm https://chatgpt.com/codex/install.ps1 \| iex` |
   | OpenCode | `curl -fsSL https://opencode.ai/install \| bash` | `npm install -g opencode-ai` |
   | Antigravity | `curl -fsSL https://antigravity.google/cli/install.sh \| bash` | `irm https://antigravity.google/cli/install.ps1 \| iex` |
+
+  rein finds a freshly installed agent without a restart: besides its `PATH`, it looks where each
+  installer puts the CLI.
+
+  | Agent | macOS and Linux | Windows |
+  |---|---|---|
+  | Claude Code | `~/.local/bin` | `%USERPROFILE%\.local\bin` |
+  | Codex | `~/.local/bin` | `%LOCALAPPDATA%\Programs\OpenAI\Codex\bin` |
+  | OpenCode | `~/.opencode/bin` | `%APPDATA%\npm` |
+  | Antigravity | `~/.local/bin` | `%LOCALAPPDATA%\agy\bin` |
 
 - **Sign in** runs the agent's own sign-in.
   - *Claude Code* runs `claude auth login`. On the computer itself, **Open sign-in page** opens the
