@@ -69,7 +69,6 @@ import { ThreadControls } from "./ThreadControls";
 import { useComposerBox, useComposerEditor } from "./useComposerEditor";
 import { FileDropOverlay, useFileDrop } from "./useFileDrop";
 
-/** Takes the chips a send carried out of a draft; one added meanwhile stays. */
 /**
  * Whether the composer holds something to send: the send button and Enter (or
  * the send chord) both ask this. Without a live daemon only text can wait in
@@ -91,6 +90,7 @@ export function hasSendable(input: {
   return words || input.attachments > 0 || chips;
 }
 
+/** Takes the chips a send carried out of a draft; one added meanwhile stays. */
 function removeSentReferences(key: string, sent: readonly ComposerReference[]): void {
   if (sent.length === 0) return;
   const sentKeys = new Set(sent.map(referenceKey));
@@ -594,6 +594,9 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
         revision.current = stored.revision;
         return;
       }
+      // The changed text becomes the draft, so a recall opened over the
+      // message closes: a send must clear what it sent.
+      box.show(text);
       revision.current = writeThreadDraft(summary.host, summary.thread_id, text);
     },
     [editing, text, summary.host, summary.thread_id, box.show],

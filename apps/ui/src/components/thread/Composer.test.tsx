@@ -2436,6 +2436,39 @@ describe("follow-up behaviour and queued messages", () => {
     expect(readThreadDraft(HOST, THREAD)).toBe("changed while it started");
   });
 
+  it("closes a recall when the message starts and its changed text becomes the draft", async () => {
+    writeThreadDraft(HOST, THREAD, "");
+    flushDrafts();
+    mock.state.logs[THREAD] = log(["earlier prompt"]);
+    mock.sendMessage.mockResolvedValue("sent");
+    const view = render(showQueued({}, [queuedMessage("qm_one", "queued words")]));
+    const input = textarea();
+    input.setSelectionRange(0, 0);
+    fireEvent.keyDown(input, { key: "ArrowUp", altKey: true });
+    expect(input.value).toBe("queued words");
+    input.setSelectionRange(0, 0);
+    fireEvent.keyDown(input, { key: "ArrowUp" });
+    runAnimationFrames();
+    expect(input.value).toBe("earlier prompt");
+
+    // The message's turn starts while the recalled prompt is on screen.
+    view.rerender(showQueued({}, []));
+    expect(input.value).toBe("earlier prompt");
+
+    fireEvent.keyDown(input, { key: "Enter" });
+    await waitFor(() =>
+      expect(mock.sendMessage).toHaveBeenCalledWith(
+        THREAD,
+        "earlier prompt",
+        [],
+        expect.anything(),
+      ),
+    );
+    await waitFor(() => expect(input.value).toBe(""));
+    flushDrafts();
+    expect(readThreadDraft(HOST, THREAD)).toBe("");
+  });
+
   it("restores the draft when the message is removed mid-edit", () => {
     const view = render(showQueued({}, [queuedMessage("qm_one", "queued words")]));
     const input = textarea();
