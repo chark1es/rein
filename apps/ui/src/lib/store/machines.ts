@@ -153,6 +153,49 @@ export function mergeMachineRows(
   return { threads, hosts };
 }
 
+/** What `mergedRows` read last, by identity. */
+let lastMerge: {
+  threads: Record<string, ThreadSummary>;
+  hosts: Record<string, HostSummary>;
+  others: readonly MachineRows[];
+  result: { threads: Record<string, ThreadSummary>; hosts: Record<string, HostSummary> };
+} | null = null;
+
+/**
+ * Every connected computer's threads in one list (ADR-115), from the store's
+ * own fields: the computer in front under its own ids, the others scoped.
+ * The answer is kept while none of the lists or host maps it read changed,
+ * so a background computer's connection state moving does not rebuild it.
+ */
+export function mergedRows(state: {
+  threads: Record<string, ThreadSummary>;
+  hosts: Record<string, HostSummary>;
+  elsewhere: Record<MachineKey, { threads: Record<string, ThreadSummary>; hosts: Record<string, HostSummary> }>;
+}): { threads: Record<string, ThreadSummary>; hosts: Record<string, HostSummary> } {
+  const others: MachineRows[] = Object.entries(state.elsewhere).map(([key, slice]) => ({
+    key,
+    threads: slice.threads,
+    hosts: slice.hosts,
+  }));
+  if (
+    lastMerge !== null &&
+    lastMerge.threads === state.threads &&
+    lastMerge.hosts === state.hosts &&
+    lastMerge.others.length === others.length &&
+    lastMerge.others.every(
+      (other, index) =>
+        other.key === others[index]?.key &&
+        other.threads === others[index]?.threads &&
+        other.hosts === others[index]?.hosts,
+    )
+  ) {
+    return lastMerge.result;
+  }
+  const result = mergeMachineRows({ threads: state.threads, hosts: state.hosts }, others);
+  lastMerge = { threads: state.threads, hosts: state.hosts, others, result };
+  return result;
+}
+
 /**
  * The computer a merged-list row belongs to: its scope, or the one in front
  * for a plain id.
@@ -174,13 +217,15 @@ export type MachinePresence = "online" | "connecting" | "asleep" | "offline";
  * state, shown quietly, never as a problem (T3's `isExpectedOffline`).
  */
 export function machinePresence(
-  status: "connecting" | "online" | "offline",
+  status: "connecting" | "online" | "degraded" | "offline",
   alwaysOn: boolean | null,
   anotherOnline: boolean,
 ): MachinePresence {
-  if (status === "online") return "online";
+  // A degraded link keeps its session while it re-dials (ADR-091).
+  if (status === "online" || status === "degraded") return "online";
+  if (status === "connecting" && alwaysOn !== false) return "connecting";
   if (alwaysOn === false && anotherOnline) return "asleep";
-  return status;
+  return status === "connecting" ? "connecting" : "offline";
 }
 
 // ---------------------------------------------------------------------------

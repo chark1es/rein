@@ -1,5 +1,5 @@
 import { ArrowDownIcon, ArrowUpIcon, ChevronDownIcon } from "lucide-react";
-import { type ReactNode, useRef } from "react";
+import { type ReactNode, useMemo, useRef } from "react";
 import { useTranslation } from "react-i18next";
 
 import { type RowDrag, ThreadRow } from "@/components/inbox/ThreadRow";
@@ -8,6 +8,7 @@ import { settleManyAndAdvance } from "@/features/threads/flow";
 import { toggleSection, useThreadSettings } from "@/features/threads/settings";
 import { showMoreSettled, useSettledTailCount } from "@/features/threads/settledTail";
 import type { HostSummary, ThreadSection, ThreadSummary } from "@/gen";
+import { useRowMachine } from "@/hooks/use-inbox-input";
 import { projectName } from "@/lib/grouping";
 import { formatNumber, i18n } from "@/lib/i18n";
 import {
@@ -26,6 +27,7 @@ import {
   useApp,
   wakeThread,
 } from "@/lib/store/appStore";
+import { splitThreadId } from "@/lib/store/machines";
 import { buildListItems } from "@/lib/threadDrop";
 import { threadMenuModel } from "@/lib/threadMenu";
 import { cn } from "@/lib/utils";
@@ -66,6 +68,7 @@ export function ThreadRows({
   className,
   drag,
 }: RowsProps) {
+  const machineFor = useRowMachine();
   if (threads.length === 0) return null;
   return (
     <div className={className ? `q-rows ${className}` : "q-rows"}>
@@ -74,6 +77,7 @@ export function ThreadRows({
           key={thread.thread_id}
           thread={thread}
           host={hosts[thread.host]}
+          machine={machineFor(thread)}
           selected={selectedId === thread.thread_id}
           tabStop={selectedId === thread.thread_id}
           resumeAt={thread.resume_at ?? thread.limit?.reset_at ?? null}
@@ -87,6 +91,11 @@ export function ThreadRows({
       ))}
     </div>
   );
+}
+
+/** A row of a computer other than the one in front (ADR-115). */
+function isScopedRow(id: string): boolean {
+  return splitThreadId(id).machine !== null;
 }
 
 /** A folding section's heading: its name, a muted count and a chevron. */
@@ -210,7 +219,14 @@ export function ThreadSections({
   const hiddenSettled = open.settled ? Math.max(0, parts.settled.length - settledShown.length) : 0;
   const workingShown = shelfRows(parts.working, open.working, revealId);
   const snoozedShown = shelfRows(parts.snoozed, open.snoozed, revealId);
-  const dragEnabled = variant === "side" && !folders && arrange && !searching;
+  // Arranging writes order keys on one daemon; with another computer's rows
+  // in the list it would renumber threads that daemon does not have
+  // (ADR-115), so the list is arranged from the row menus there instead.
+  const mixed = useMemo(
+    () => Object.values(parts).some((rows) => rows.some((row) => isScopedRow(row.thread_id))),
+    [parts],
+  );
+  const dragEnabled = variant === "side" && !folders && arrange && !searching && !mixed;
   const ids = (rows: readonly ThreadSummary[]) => rows.map((row) => row.thread_id);
   // Cheap to build each render: a few markers and the rows already shown.
   const items = buildListItems({

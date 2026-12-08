@@ -15,12 +15,14 @@ import { AgentGlyph } from "@/components/agent/AgentGlyph";
 import { ThreadMenuItems } from "@/components/inbox/ThreadMenu";
 import { snoozeWakeLabel } from "@/components/shell/snoozeWake";
 import { HarnessIcon } from "@/components/thread/HarnessIcon";
+import { EntityAvatar } from "@/components/agent/EntityAvatar";
 import { Menu, MenuContent, MenuContextTrigger, MenuTrigger } from "@/components/ui/menu";
 import { Tip } from "@/components/ui/tooltip";
 import { settleAndAdvance } from "@/features/threads/flow";
 import type { HostSummary, ThreadSection, ThreadSummary } from "@/gen";
+import type { RowMachine } from "@/hooks/use-inbox-input";
 import { glyphForThread } from "@/lib/agent";
-import { harnessLabel } from "@/lib/entities";
+import { harnessLabel, machineSeed } from "@/lib/entities";
 import { moveRowFocus } from "@/lib/focusAreas";
 import { absoluteTime, tokensPerSecond } from "@/lib/format";
 import { formatAge, formatNumber } from "@/lib/i18n";
@@ -74,6 +76,11 @@ type ThreadRowProps = {
   context?: string | null;
   /** Show the host on line two (threads span more than one host). */
   showHost?: boolean;
+  /**
+   * The computer the thread runs on, while more than one is connected
+   * (ADR-115): it leads line two with its face and name.
+   */
+  machine?: RowMachine | null;
   onOpen: () => void;
   onFocus?: () => void;
   /**
@@ -198,6 +205,7 @@ export function ThreadRow({
   now,
   context = null,
   showHost = false,
+  machine = null,
   onOpen,
   onFocus,
   onIntent,
@@ -219,7 +227,15 @@ export function ThreadRow({
   const model = threadMenuModel(thread, { now, lifecycle });
   // The harness shows as its logo at the end of line 2, so its name no longer
   // crowds out the project and branch.
-  const meta = [context, showHost ? (host?.name ?? thread.host) : null].filter(Boolean).join(" · ");
+  // The computer names itself already; its host is said only when it is
+  // another one (a WSL distribution).
+  const hostName = showHost ? (host?.name ?? thread.host) : null;
+  const meta = [
+    context,
+    hostName && hostName.toLowerCase() !== machine?.name.toLowerCase() ? hostName : null,
+  ]
+    .filter(Boolean)
+    .join(" · ");
   const harness = harnessLabel(thread.harness);
 
   const shortcut = (command: CommandId) => (selected ? command : undefined);
@@ -318,6 +334,17 @@ export function ThreadRow({
               <span className="q-row-time q-num">{formatAge(thread.last_activity, now)}</span>
             </span>
             <span className="q-row-l2">
+              {machine ? (
+                <span className="q-row-machine" title={t("row.onMachine", { name: machine.name })}>
+                  <EntityAvatar
+                    seed={machineSeed(machine.key)}
+                    kind="machine"
+                    label={machine.name}
+                    size={12}
+                  />
+                  <span className="q-row-machine-name">{machine.name}</span>
+                </span>
+              ) : null}
               {meta ? <span className="q-row-meta">{meta}</span> : null}
               {thread.branch ? (
                 <span className="q-row-branch" title={thread.branch}>

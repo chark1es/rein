@@ -61,7 +61,8 @@
     "dot": {
       "online": "online",
       "unreachable": "unreachable",
-      "offline": "offline"
+      "offline": "offline",
+      "asleep": "asleep"
     },
     "path": {
       "tailscale": "Tailscale",
@@ -97,7 +98,8 @@
     },
     "errors": {
       "noNoiseKey": "{{name}} has not published its connection key yet. Run {{command}} on it again."
-    }
+    },
+    "removeHere": "Remove {{name}} from this device"
   },
   "snoozed": {
     "wakesIn": "wakes in {{age}}",
@@ -175,7 +177,8 @@
     "pinned": "Pinned",
     "settleTitle": "Settle {{title}}",
     "unsettleTitle": "Un-settle {{title}}",
-    "wakeTitle": "Wake {{title}}"
+    "wakeTitle": "Wake {{title}}",
+    "onMachine": "On {{name}}"
   },
   "phoneNav": {
     "label": "Main",
@@ -288,5 +291,8 @@
     "reconnectingUnnamed": "Reconnecting to your computer",
     "unreachable": "Can't reach {{name}}",
     "unreachableUnnamed": "Can't reach your computer"
+  },
+  "machines": {
+    "thisComputer": "This computer"
   }
 }

@@ -1140,6 +1140,34 @@ body {
   overflow: hidden;
   text-overflow: ellipsis;
 }
+/* The computer a thread runs on, while more than one is connected
+   (ADR-115): its face and name lead line 2, quietly, and give way to the
+   status before the project does. */
+.q-row-machine {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 40%;
+  font-size: 12px;
+  line-height: 16px;
+  color: var(--fg-2);
+}
+.q-row-machine-name {
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.q-row-machine + .q-row-meta {
+  margin-inline-start: -4px;
+}
+.q-row-machine + .q-row-meta::before {
+  content: "·";
+  margin-inline-end: 4px;
+  color: var(--fg-3);
+}
 .q-row-branch {
   display: flex;
   align-items: center;
@@ -1303,6 +1331,7 @@ body {
   }
 }
 .q-ph-pg .q-row-meta,
+.q-ph-pg .q-row-machine,
 .q-ph-pg .q-row-status,
 .q-ph-pg .q-pr-rows .q-row-l2,
 .q-ph-pg .q-pr-num {
@@ -6002,6 +6031,7 @@ dl.q-tool-io-in {
   }
   .q-row-time,
   .q-row-meta,
+  .q-row-machine,
   .q-row-status {
     font-size: 14px;
     line-height: 20px;
