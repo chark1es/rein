@@ -107,6 +107,7 @@ export function ThreadControls({ summary }: { summary: ThreadSummary }) {
   const threadValues = useMemo(() => Object.values(threads), [threads]);
   const threadSettings = useThreadSettings();
   const [permissionsOpen, setPermissionsOpen] = useState(false);
+  const newThreadOpen = useApp((state) => state.ui.newThreadOpen);
   const [pending, setPending] = useState<PendingSwitch | null>(null);
   // The composer is reused when another thread comes into view: a
   // confirmation the previous thread opened is dismissed, never carried over.
@@ -309,6 +310,9 @@ export function ThreadControls({ summary }: { summary: ThreadSummary }) {
   return (
     <div className="q-tctrls">
       <ModelSelector
+        // The thread's picker answers the chords unless a new-thread draft
+        // is open over it.
+        chordActive={!newThreadOpen}
         label={t("controls.model")}
         providers={providers}
         provider={providerKey}

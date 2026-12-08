@@ -151,6 +151,8 @@ export type * from "./GuestLink";
 export type * from "./GuestRequest";
 export type * from "./GuestSettings";
 export type * from "./GuestSharing";
+export type * from "./HarnessCommand";
+export type * from "./HarnessCommandKind";
 export type * from "./HarnessKind";
 export type * from "./HarnessModel";
 export type * from "./HarnessModelCatalog";

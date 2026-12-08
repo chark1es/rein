@@ -1667,6 +1667,21 @@ fn map_update(update: &AcpUpdate, shared: &Arc<Mutex<AcpShared>>) -> Vec<Harness
             }
             events
         }
+        AcpUpdate::AvailableCommands { commands } => {
+            let advertised: Vec<_> = commands
+                .iter()
+                .map(|command| {
+                    (
+                        command.name.clone(),
+                        command.description.clone(),
+                        command.hint.clone(),
+                    )
+                })
+                .collect();
+            vec![HarnessEvent::CommandsAdvertised {
+                commands: crate::commands::acp_commands(&advertised),
+            }]
+        }
         _ => Vec::new(),
     }
 }
