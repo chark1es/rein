@@ -2469,6 +2469,33 @@ describe("NewThreadView drafts", () => {
       expect(mock.pushToast).not.toHaveBeenCalled();
     });
 
+    it("closes a recall opened while a refused background start comes back into the empty draft", async () => {
+      earlierPrompt();
+      let finish: (ok: boolean) => void = () => undefined;
+      mock.createThread.mockImplementation(
+        () =>
+          new Promise<boolean>((resolve) => {
+            finish = resolve;
+          }),
+      );
+      await ready();
+      fireEvent.change(textarea(), { target: { value: "first task" } });
+      fireEvent.keyDown(textarea(), { key: "Enter", code: "Enter", ctrlKey: true, altKey: true });
+      await waitFor(() => expect(mock.createThread).toHaveBeenCalledTimes(1));
+      fireEvent.keyDown(textarea(), { key: "ArrowUp" });
+      expect(textarea().value).toBe("run the tests");
+
+      await act(async () => finish(false));
+      expect(textarea().value).toBe("first task");
+      // A retry starts the restored draft and clears it, so a second press
+      // cannot start the same thread again.
+      mock.createThread.mockResolvedValue(true);
+      fireEvent.keyDown(textarea(), { key: "Enter", code: "Enter", ctrlKey: true, altKey: true });
+      await waitFor(() => expect(mock.createThread).toHaveBeenCalledTimes(2));
+      expect(mock.createThread.mock.calls[1]?.[0]).toMatchObject({ prompt: "first task" });
+      await waitFor(() => expect(textarea().value).toBe(""));
+    });
+
     it("stashes a refused background start when the draft already has new text", async () => {
       let finish: (ok: boolean) => void = () => undefined;
       mock.createThread.mockImplementation(

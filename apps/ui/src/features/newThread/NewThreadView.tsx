@@ -1037,6 +1037,10 @@ export function NewThreadView() {
       !draft.keepDraft
     ) {
       session.setText(draft.text);
+      // A recall the person opened while the start was in flight is closed:
+      // the box now shows the slot's own text, and a retry must start it as
+      // the draft (cleared on success), not as a recall that keeps it.
+      resetEditorHistory();
       setPrompt(draft.text);
       attachments.restore(sent.attachments ?? []);
       writeReferences(refsKey, mergeReferences(sentReferences, readReferences(refsKey)));
