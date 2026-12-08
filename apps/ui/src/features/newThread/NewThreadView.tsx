@@ -96,7 +96,15 @@ import {
   readPendingDraftStart,
   writePendingDraftStart,
 } from "@/lib/pendingStarts";
-import { readStash, stashAction, stashKey, useStash, writeStash } from "@/lib/promptStash";
+import {
+  MAX_STASHES,
+  popStash,
+  pushStash,
+  readStashes,
+  stashAction,
+  stashKey,
+  useStashes,
+} from "@/lib/promptStash";
 import {
   closeNewThread,
   getState,
@@ -639,7 +647,7 @@ export function NewThreadView() {
     [draftRefsKey],
   );
   const draftStashKey = boundHost ? stashKey("new-thread", boundHost, workspace) : null;
-  const stash = useStash(draftStashKey);
+  const stashes = useStashes(draftStashKey);
   const filesTarget = useMemo(
     () => (!boundHost || chat ? null : { host: boundHost, workspace: workspacePath }),
     [boundHost, chat, workspacePath],
@@ -1031,27 +1039,33 @@ export function NewThreadView() {
     if (!draftStashKey || starting) return;
     const action = stashAction(
       { text: prompt, attachments: attachments.attachments, references },
-      readStash(draftStashKey),
+      readStashes(draftStashKey).length,
     );
     if (action === "none") return;
     if (action === "stash") {
       // Files still uploading or failed cannot be kept by reference.
       if (attachments.uploading || attachments.failed) return;
-      writeStash(draftStashKey, {
+      const kept = pushStash(draftStashKey, {
         text: prompt,
         attachments: attachments.attachments,
         references: [...references],
         at: Date.now(),
       });
+      // A full list refuses the stash and leaves the draft as it was.
+      if (!kept) {
+        pushToast({ variant: "error", title: t("composer:stash.full", { count: MAX_STASHES }) });
+        return;
+      }
+      editor.resetHistory();
       setPrompt("");
       draftSession().setText("");
       attachments.clear();
       setReferences([]);
       return;
     }
-    const saved = readStash(draftStashKey);
+    const saved = popStash(draftStashKey);
     if (!saved) return;
-    writeStash(draftStashKey, null);
+    editor.resetHistory();
     setPrompt(saved.text);
     draftSession().setText(saved.text);
     attachments.restore(saved.attachments);
@@ -1568,17 +1582,26 @@ export function NewThreadView() {
                 )}
                 {/* Composer tools (W2b's annotate and dictation buttons go here). */}
                 {isPhone ? null : <span className="grow" data-composer-tools="" />}
-                {stash ? (
+                {/* Brings back the newest, like the chord in an empty draft. */}
+                {stashes.length > 0 ? (
                   <button
                     type="button"
                     className="q-stash"
                     onClick={toggleStash}
-                    disabled={prompt.trim().length > 0 || attachments.attachments.length > 0}
+                    disabled={
+                      prompt.trim().length > 0 ||
+                      attachments.attachments.length > 0 ||
+                      references.length > 0
+                    }
                     title={titleWithShortcut(t("composer:stash.restoreTitle"), "composer.stash")}
                     aria-label={t("composer:stash.restoreTitle")}
                   >
                     <ArchiveRestoreIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
-                    {isPhone ? null : t("composer:stash.stashed")}
+                    {isPhone
+                      ? null
+                      : stashes.length > 1
+                        ? t("composer:stash.stashedCount", { count: stashes.length })
+                        : t("composer:stash.stashed")}
                   </button>
                 ) : null}
                 {controls}

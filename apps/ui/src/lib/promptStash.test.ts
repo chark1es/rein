@@ -3,15 +3,18 @@ import { beforeEach, describe, expect, it } from "vitest";
 
 import type { Attachment } from "@/gen";
 import {
-  parseStash,
-  readStash,
+  MAX_STASHES,
+  parseStashes,
+  popStash,
+  pushStash,
+  readStashes,
   resetStashMemory,
   stashAction,
   stashKey,
-  writeStash,
 } from "@/lib/promptStash";
 
 const file = { id: "blob_1", name: "a.png", mime: "image/png", size: 10 } as Attachment;
+const entry = (text: string, at = 1) => ({ text, attachments: [], references: [], at });
 
 describe("prompt stash", () => {
   beforeEach(() => {
@@ -27,34 +30,75 @@ describe("prompt stash", () => {
       references: [{ kind: "thread" as const, threadId: "thr_2", host: "h", title: "Other" }],
       at: 1,
     };
-    writeStash(key, stash);
+    expect(pushStash(key, stash)).toBe(true);
     resetStashMemory();
-    expect(readStash(key)).toEqual(stash);
-    writeStash(key, null);
+    expect(readStashes(key)).toEqual([stash]);
+    expect(popStash(key)).toEqual(stash);
     resetStashMemory();
-    expect(readStash(key)).toBeNull();
+    expect(readStashes(key)).toEqual([]);
+    expect(window.localStorage.getItem(key)).toBeNull();
   });
 
-  it("keeps one stash per draft", () => {
-    writeStash(stashKey("thread", "h", "a"), { text: "a", attachments: [], references: [], at: 1 });
-    expect(readStash(stashKey("thread", "h", "b"))).toBeNull();
-    expect(readStash(stashKey("new-thread", "h", "a"))).toBeNull();
+  it("keeps a second stash beside the first and brings back the newest first", () => {
+    const key = stashKey("thread", "h", "thr_1");
+    pushStash(key, entry("first", 1));
+    pushStash(key, entry("second", 2));
+    expect(readStashes(key).map((stash) => stash.text)).toEqual(["first", "second"]);
+    expect(popStash(key)?.text).toBe("second");
+    expect(popStash(key)?.text).toBe("first");
+    expect(popStash(key)).toBeNull();
+  });
+
+  it("refuses a stash past the limit instead of dropping the oldest", () => {
+    const key = stashKey("thread", "h", "thr_1");
+    for (let index = 0; index < MAX_STASHES; index += 1) {
+      expect(pushStash(key, entry(`prompt ${index}`))).toBe(true);
+    }
+    expect(pushStash(key, entry("one too many"))).toBe(false);
+    expect(readStashes(key)).toHaveLength(MAX_STASHES);
+    expect(readStashes(key)[0]?.text).toBe("prompt 0");
+  });
+
+  it("works from what storage holds now, so another tab's stash is kept", () => {
+    const key = stashKey("thread", "h", "thr_1");
+    pushStash(key, entry("this tab"));
+    // Another tab adds its own after this one read the list.
+    window.localStorage.setItem(
+      key,
+      JSON.stringify({ entries: [entry("this tab"), entry("other tab")] }),
+    );
+    pushStash(key, entry("this tab again"));
+    expect(readStashes(key).map((stash) => stash.text)).toEqual([
+      "this tab",
+      "other tab",
+      "this tab again",
+    ]);
+  });
+
+  it("keeps one list per draft", () => {
+    pushStash(stashKey("thread", "h", "a"), entry("a"));
+    expect(readStashes(stashKey("thread", "h", "b"))).toEqual([]);
+    expect(readStashes(stashKey("new-thread", "h", "a"))).toEqual([]);
   });
 
   it("stashes a composer with anything in it and restores into an empty one", () => {
-    const saved = { text: "x", attachments: [], references: [], at: 1 };
-    expect(stashAction({ text: "draft", attachments: [], references: [] }, null)).toBe("stash");
-    expect(stashAction({ text: " ", attachments: [file], references: [] }, saved)).toBe("stash");
-    expect(stashAction({ text: "  ", attachments: [], references: [] }, saved)).toBe("restore");
-    expect(stashAction({ text: "", attachments: [], references: [] }, null)).toBe("none");
+    expect(stashAction({ text: "draft", attachments: [], references: [] }, 0)).toBe("stash");
+    expect(stashAction({ text: " ", attachments: [file], references: [] }, 1)).toBe("stash");
+    expect(stashAction({ text: "  ", attachments: [], references: [] }, 2)).toBe("restore");
+    expect(stashAction({ text: "", attachments: [], references: [] }, 0)).toBe("none");
   });
 
-  it("reads an empty or malformed stash as none", () => {
-    expect(parseStash('{"text":"  ","attachments":[],"references":[]}')).toBeNull();
-    expect(parseStash('{"text":5}')).toBeNull();
-    expect(parseStash("{")).toBeNull();
+  it("reads empty or malformed entries as none, and a single stash as a list of one", () => {
+    expect(parseStashes('{"text":"  ","attachments":[],"references":[]}')).toEqual([]);
+    expect(parseStashes('{"text":5}')).toEqual([]);
+    expect(parseStashes("{")).toEqual([]);
     expect(
-      parseStash('{"text":"ok","attachments":[{"id":1}],"references":[{"kind":"x"}]}'),
-    ).toEqual({ text: "ok", attachments: [], references: [], at: 0 });
+      parseStashes('{"text":"ok","attachments":[{"id":1}],"references":[{"kind":"x"}]}'),
+    ).toEqual([{ text: "ok", attachments: [], references: [], at: 0 }]);
+    expect(
+      parseStashes(JSON.stringify({ entries: [entry("a"), { text: 3 }, entry("b")] })).map(
+        (stash) => stash.text,
+      ),
+    ).toEqual(["a", "b"]);
   });
 });

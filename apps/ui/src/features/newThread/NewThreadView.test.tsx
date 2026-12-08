@@ -2472,6 +2472,22 @@ describe("NewThreadView drafts", () => {
       expect(textarea().value).toBe("later");
     });
 
+    it("keeps a waiting stash when another prompt is stashed", async () => {
+      await ready();
+      const stash = () =>
+        fireEvent.keyDown(textarea(), { key: "s", code: "KeyS", ctrlKey: true });
+      fireEvent.change(textarea(), { target: { value: "first" } });
+      stash();
+      fireEvent.change(textarea(), { target: { value: "second" } });
+      stash();
+      expect(textarea().value).toBe("");
+      stash();
+      expect(textarea().value).toBe("second");
+      fireEvent.change(textarea(), { target: { value: "" } });
+      stash();
+      expect(textarea().value).toBe("first");
+    });
+
     it("toggles Local and New worktree with the workspace mode chord on a git project", async () => {
       mock.projects = [{ host: "host_a", path: DEFAULT_NEW_THREAD_WORKSPACE, git: true }];
       await ready();

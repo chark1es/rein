@@ -1,8 +1,9 @@
 /**
  * Prompt stash (T3 Code's): Cmd/Ctrl+S in a composer with text, files or
- * chips puts them aside; the same chord in an empty composer brings them
- * back. One stash per draft (a thread, or a new-thread slot), kept in this
- * device's storage so it survives a reload (ADR-111).
+ * chips puts them aside; the same chord in an empty composer brings the newest
+ * back. Each draft (a thread, or a new-thread slot) keeps a short list in this
+ * device's storage, so it survives a reload and a second stash never replaces
+ * the first (ADR-111).
  *
  * Files are kept by their committed upload, so stashing never re-uploads.
  * The daemon still sweeps uploads nobody sent after its retention window; a
@@ -21,9 +22,19 @@ export type PromptStash = {
   at: number;
 };
 
+/**
+ * How many prompts one draft keeps aside. A stash past this is refused (and
+ * the composer says so) rather than dropping the oldest.
+ */
+export const MAX_STASHES = 20;
+
 const PREFIX = "rein.prompt-stash.v1.";
+const NONE: readonly PromptStash[] = Object.freeze([]);
 const listeners = new Map<string, Set<() => void>>();
-const memory = new Map<string, PromptStash | null>();
+/** Used when the browser keeps no storage (a private window, a test). */
+const memory = new Map<string, string>();
+/** The last parse of each key, so a render sees the same array until it changes. */
+const parsed = new Map<string, { raw: string | null; value: readonly PromptStash[] }>();
 
 export function stashKey(scope: "thread" | "new-thread", host: string, target: string): string {
   return `${PREFIX}${scope}.${encodeURIComponent(host)}.${encodeURIComponent(target)}`;
@@ -48,25 +59,37 @@ function isAttachment(value: unknown): value is Attachment {
   );
 }
 
-/** Parses a stored stash; anything malformed reads as none. */
-export function parseStash(raw: string | null): PromptStash | null {
-  if (!raw) return null;
+function parseEntry(value: unknown): PromptStash | null {
+  if (!value || typeof value !== "object") return null;
+  const entry = value as Record<string, unknown>;
+  if (typeof entry.text !== "string") return null;
+  const stash: PromptStash = {
+    text: entry.text,
+    attachments: Array.isArray(entry.attachments) ? entry.attachments.filter(isAttachment) : [],
+    references: parseReferences(JSON.stringify(entry.references ?? [])),
+    at: typeof entry.at === "number" ? entry.at : 0,
+  };
+  return isEmptyStash(stash) ? null : stash;
+}
+
+/**
+ * Parses a stored list, oldest first; anything malformed reads as none. A
+ * single stash (how the first build stored it) reads as a list of one.
+ */
+export function parseStashes(raw: string | null): PromptStash[] {
+  if (!raw) return [];
   try {
-    const parsed = JSON.parse(raw) as Record<string, unknown>;
-    if (!parsed || typeof parsed !== "object" || typeof parsed.text !== "string") return null;
-    const attachments = Array.isArray(parsed.attachments)
-      ? parsed.attachments.filter(isAttachment)
-      : [];
-    const references = parseReferences(JSON.stringify(parsed.references ?? []));
-    const stash: PromptStash = {
-      text: parsed.text,
-      attachments,
-      references,
-      at: typeof parsed.at === "number" ? parsed.at : 0,
-    };
-    return isEmptyStash(stash) ? null : stash;
+    const value = JSON.parse(raw) as unknown;
+    const entries =
+      value && typeof value === "object" && Array.isArray((value as { entries?: unknown }).entries)
+        ? (value as { entries: unknown[] }).entries
+        : [value];
+    return entries
+      .map(parseEntry)
+      .filter((entry): entry is PromptStash => entry !== null)
+      .slice(-MAX_STASHES);
   } catch {
-    return null;
+    return [];
   }
 }
 
@@ -78,23 +101,64 @@ export function isEmptyStash(stash: Pick<PromptStash, "text" | "attachments" | "
   );
 }
 
-export function readStash(key: string): PromptStash | null {
-  if (memory.has(key)) return memory.get(key) ?? null;
-  const value = parseStash(storage()?.getItem(key) ?? null);
-  memory.set(key, value);
+function readRaw(key: string): string | null {
+  try {
+    const store = storage();
+    if (store) return store.getItem(key);
+  } catch {
+    // Fall back to this page's memory.
+  }
+  return memory.get(key) ?? null;
+}
+
+function writeRaw(key: string, raw: string | null): void {
+  if (raw === null) memory.delete(key);
+  else memory.set(key, raw);
+  try {
+    if (raw === null) storage()?.removeItem(key);
+    else storage()?.setItem(key, raw);
+  } catch {
+    // Storage full or blocked: the list still holds for this page.
+  }
+}
+
+/**
+ * The draft's stashed prompts, oldest first. Read from storage every time,
+ * so a push or a restore never works from a list another tab has changed.
+ */
+export function readStashes(key: string): readonly PromptStash[] {
+  const raw = readRaw(key);
+  const cached = parsed.get(key);
+  if (cached && cached.raw === raw) return cached.value;
+  const value = raw ? parseStashes(raw) : NONE;
+  parsed.set(key, { raw, value });
   return value;
 }
 
-export function writeStash(key: string, stash: PromptStash | null): void {
-  const value = stash && !isEmptyStash(stash) ? stash : null;
-  memory.set(key, value);
-  try {
-    if (value) storage()?.setItem(key, JSON.stringify(value));
-    else storage()?.removeItem(key);
-  } catch {
-    // Storage full or blocked: the stash still holds for this session.
-  }
+function write(key: string, entries: readonly PromptStash[]): void {
+  writeRaw(key, entries.length > 0 ? JSON.stringify({ entries }) : null);
   for (const listener of listeners.get(key) ?? []) listener();
+}
+
+/**
+ * Puts a prompt aside. Returns false, keeping everything as it was, when it is
+ * empty or the list is already full.
+ */
+export function pushStash(key: string, stash: PromptStash): boolean {
+  if (isEmptyStash(stash)) return false;
+  const entries = readStashes(key);
+  if (entries.length >= MAX_STASHES) return false;
+  write(key, [...entries, stash]);
+  return true;
+}
+
+/** Takes the newest stashed prompt out of the list. */
+export function popStash(key: string): PromptStash | null {
+  const entries = readStashes(key);
+  const newest = entries[entries.length - 1];
+  if (!newest) return null;
+  write(key, entries.slice(0, -1));
+  return newest;
 }
 
 function subscribe(key: string, listener: () => void): () => void {
@@ -109,12 +173,20 @@ function subscribe(key: string, listener: () => void): () => void {
   };
 }
 
-/** The stash for `key`, re-rendering when it changes. */
-export function useStash(key: string | null): PromptStash | null {
+// Another tab's stash or restore shows here too.
+if (typeof window !== "undefined") {
+  window.addEventListener("storage", (event) => {
+    if (!event.key?.startsWith(PREFIX)) return;
+    for (const listener of listeners.get(event.key) ?? []) listener();
+  });
+}
+
+/** The draft's stashed prompts, oldest first, re-rendering when they change. */
+export function useStashes(key: string | null): readonly PromptStash[] {
   return useSyncExternalStore(
     (listener) => (key ? subscribe(key, listener) : () => {}),
-    () => (key ? readStash(key) : null),
-    () => null,
+    () => (key ? readStashes(key) : NONE),
+    () => NONE,
   );
 }
 
@@ -122,19 +194,19 @@ export function useStash(key: string | null): PromptStash | null {
 export type StashAction = "stash" | "restore" | "none";
 
 /**
- * Stash when the composer has anything in it; restore when it is empty and a
- * stash exists. A composer with content and an older stash replaces the
- * stash (T3 keeps one per draft).
+ * Stash when the composer has anything in it (onto the list; nothing is
+ * replaced); restore the newest when it is empty and something is stashed.
  */
 export function stashAction(
   current: Pick<PromptStash, "text" | "attachments" | "references">,
-  stash: PromptStash | null,
+  stashed: number,
 ): StashAction {
   if (!isEmptyStash(current)) return "stash";
-  return stash ? "restore" : "none";
+  return stashed > 0 ? "restore" : "none";
 }
 
 /** Test hook. */
 export function resetStashMemory(): void {
   memory.clear();
+  parsed.clear();
 }

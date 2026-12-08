@@ -43,11 +43,20 @@ import { harnessLabel } from "@/lib/entities";
 import { useActiveLocale } from "@/lib/i18n";
 import { chordFromEvent, matchCommand, titleWithShortcut } from "@/lib/keybindings";
 import { openPhonePanel } from "@/lib/phonePanels";
-import { readStash, stashAction, stashKey, useStash, writeStash } from "@/lib/promptStash";
+import {
+  MAX_STASHES,
+  popStash,
+  pushStash,
+  readStashes,
+  stashAction,
+  stashKey,
+  useStashes,
+} from "@/lib/promptStash";
 import {
   consumeComposerRestore,
   editQueuedMessage,
   getState,
+  pushToast,
   sendMessage,
   setUi,
   useApp,
@@ -182,7 +191,7 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
     () => readReferences(draftRefsKey),
   );
   const draftStashKey = stashKey("thread", summary.host, summary.thread_id);
-  const stash = useStash(draftStashKey);
+  const stashes = useStashes(draftStashKey);
 
   const online = connection === "online";
   const writable = online && hostOnline;
@@ -613,27 +622,33 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
     if (editing || sending) return;
     const action = stashAction(
       { text, attachments: attachments.attachments, references },
-      readStash(draftStashKey),
+      readStashes(draftStashKey).length,
     );
     if (action === "none") return;
     if (action === "stash") {
       // Files still uploading or failed cannot be kept by reference.
       if (attachments.uploading || attachments.failed) return;
-      writeStash(draftStashKey, {
+      const kept = pushStash(draftStashKey, {
         text,
         attachments: attachments.attachments,
         references: [...references],
         at: Date.now(),
       });
+      // A full list refuses the stash and leaves the box as it was.
+      if (!kept) {
+        pushToast({ variant: "error", title: t("stash.full", { count: MAX_STASHES }) });
+        return;
+      }
+      editor.resetHistory();
       update("");
       attachments.clear();
       setReferences([]);
       requestAnimationFrame(autosize);
       return;
     }
-    const saved = readStash(draftStashKey);
+    const saved = popStash(draftStashKey);
     if (!saved) return;
-    writeStash(draftStashKey, null);
+    editor.resetHistory();
     update(saved.text);
     attachments.restore(saved.attachments);
     setReferences(saved.references);
@@ -667,18 +682,27 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
     </div>
   );
 
+  // The button does what the chord does in an empty box: bring back the
+  // newest. With text in the box the chord stashes instead, so the button
+  // waits until the box is empty.
   const stashButton =
-    stash && !editing ? (
+    stashes.length > 0 && !editing ? (
       <button
         type="button"
         className="q-stash"
         onClick={toggleStash}
-        disabled={text.trim().length > 0 || attachments.attachments.length > 0}
+        disabled={
+          text.trim().length > 0 || attachments.attachments.length > 0 || references.length > 0
+        }
         title={titleWithShortcut(t("stash.restoreTitle"), "composer.stash")}
         aria-label={t("stash.restoreTitle")}
       >
         <ArchiveRestoreIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
-        {isPhone ? null : t("stash.stashed")}
+        {isPhone
+          ? null
+          : stashes.length > 1
+            ? t("stash.stashedCount", { count: stashes.length })
+            : t("stash.stashed")}
       </button>
     ) : null;
 

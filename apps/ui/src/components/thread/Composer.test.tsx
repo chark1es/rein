@@ -90,6 +90,7 @@ const mock = vi.hoisted(() => {
     setPanelTab: vi.fn(),
     openNewThread: vi.fn(),
     consumeComposerRestore: vi.fn(),
+    pushToast: vi.fn(),
     restoreAttachments,
     discarded,
     prepare,
@@ -152,6 +153,7 @@ vi.mock("@/lib/store/appStore", () => ({
   setPanelTab: mock.setPanelTab,
   openNewThread: mock.openNewThread,
   consumeComposerRestore: mock.consumeComposerRestore,
+  pushToast: mock.pushToast,
   getClient: () => ({ request: mock.request }),
 }));
 
@@ -2524,6 +2526,28 @@ describe("Composer harness commands, references and stash (ADR-111)", () => {
 
     fireEvent.keyDown(input, { key: "s", code: "KeyS", ctrlKey: true });
     expect(input.value).toBe("half a thought");
+    expect(screen.queryByRole("button", { name: "Bring back the stashed prompt" })).toBeNull();
+  });
+
+  it("keeps a waiting stash when another prompt is stashed, and brings back the newest", async () => {
+    renderComposer();
+    const input = textarea();
+    const stash = () => fireEvent.keyDown(input, { key: "s", code: "KeyS", ctrlKey: true });
+    typeInto(input, "first thought");
+    stash();
+    typeInto(input, "second thought");
+    stash();
+    expect(input.value).toBe("");
+    expect(screen.getByRole("button", { name: "Bring back the stashed prompt" }).textContent).toBe(
+      "Stashed · 2",
+    );
+
+    // The button does what the chord does in an empty box.
+    fireEvent.click(screen.getByRole("button", { name: "Bring back the stashed prompt" }));
+    expect(input.value).toBe("second thought");
+    typeInto(input, "");
+    stash();
+    expect(input.value).toBe("first thought");
     expect(screen.queryByRole("button", { name: "Bring back the stashed prompt" })).toBeNull();
   });
 });
