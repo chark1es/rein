@@ -145,6 +145,26 @@ describe("the image viewer", () => {
     expect(viewer.querySelector("[data-animate]")).toBeNull();
   });
 
+  it("does not pair a tap on one image with a tap on the next into a zoom", () => {
+    const viewer = openViewer(/one\.png/);
+    const stage = viewer.querySelector(".q-viewer-stage") as HTMLElement;
+    const tap = () => {
+      const at = { pointerId: 1, pointerType: "touch", clientX: 0, clientY: 0 };
+      fireEvent.pointerDown(stage, at);
+      fireEvent.pointerUp(stage, at);
+    };
+    const openImage = () =>
+      viewer.querySelector<HTMLImageElement>(".q-viewer-slide:not([aria-hidden]) img");
+    tap();
+    fireEvent.click(within(viewer).getByRole("button", { name: "Next image" }));
+    expect(within(viewer).getByRole("heading", { name: "two.png" })).toBeTruthy();
+    tap();
+    expect(openImage()?.style.transform).toContain("scale(1)");
+    // Two taps on the same image still zoom it.
+    tap();
+    expect(openImage()?.style.transform).not.toContain("scale(1)");
+  });
+
   it("shows a lone image without a pager", () => {
     render(<MessageAttachments attachments={[images[0] as Attachment]} />);
     fireEvent.click(screen.getByRole("button", { name: /one\.png/ }));

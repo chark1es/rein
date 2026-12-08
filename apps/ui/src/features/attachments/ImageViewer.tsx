@@ -155,16 +155,22 @@ export function ImageViewer({
   const viewRef = useRef(view);
   viewRef.current = view;
 
-  // A new image starts fitted.
+  // A new image starts fitted, and a tap on the old one cannot pair with the
+  // first tap on it into a double-tap zoom. This covers a page the parent
+  // moves as well as one `go` moves.
   // biome-ignore lint/correctness/useExhaustiveDependencies: reset on a page change only.
   useEffect(() => {
     setView(IDENTITY);
+    lastTap.current = null;
   }, [index]);
 
   const go = useCallback(
     (step: -1 | 1) => {
       const next = index + step;
       if (next < 0 || next >= count) return;
+      // Forget the last tap now, before the effect above runs on the new
+      // index, so nothing in between can pair with it.
+      lastTap.current = null;
       setAnimate(true);
       setDrag({ dx: 0, dy: 0 });
       onIndexChange(next);
