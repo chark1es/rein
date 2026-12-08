@@ -249,7 +249,8 @@ impl Harness for OpenCodeHarness {
         let base_url = format!("http://127.0.0.1:{port}");
         let stderr_ring = StderrRing::new();
 
-        let mut command = std::process::Command::new(&install.path);
+        // An npm install is `opencode.cmd` on Windows.
+        let mut command = crate::models::command_for(&install.path);
         command
             .arg("serve")
             .arg("--hostname")

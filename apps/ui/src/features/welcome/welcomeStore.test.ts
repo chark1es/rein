@@ -114,8 +114,43 @@ describe("streamed progress", () => {
     expect(state.results.claude_code?.outcome).toBe("done");
   });
 
+  it("takes the row a cancel reports, so a CLI installed before the cancel shows as installed", () => {
+    resetWelcomeStoreForTests({ rows: [row({ installed: false, signed_in: undefined })] });
+    applyHarnessSetupEvent({
+      type: "started",
+      harness: "claude_code",
+      step: "install",
+      command: "curl -fsSL https://claude.ai/install.sh | bash",
+    });
+    applyHarnessSetupEvent({
+      type: "finished",
+      harness: "claude_code",
+      step: "install",
+      outcome: "cancelled",
+      message: "Stopped installing Claude Code.",
+      info: row({ signed_in: false }),
+    });
+    expect(harnessNeed(getWelcomeState().rows[0] ?? row())).toBe("sign_in");
+    expect(request).not.toHaveBeenCalled();
+  });
+
+  it("reads the list again when a finished step brings no row", async () => {
+    resetWelcomeStoreForTests({ rows: [row({ installed: false, running: "install" })] });
+    request.mockResolvedValueOnce({ type: "harness_setup", harnesses: [row()] });
+    applyHarnessSetupEvent({
+      type: "finished",
+      harness: "claude_code",
+      step: "install",
+      outcome: "cancelled",
+      message: "Stopped installing Claude Code.",
+    });
+    expect(request).toHaveBeenCalledWith({ type: "get_harness_setup" });
+    await vi.waitFor(() => expect(getWelcomeState().rows[0]?.installed).toBe(true));
+  });
+
   it("keeps a sign-in prompt on its row, and a cancel clears it", () => {
     resetWelcomeStoreForTests({ rows: [row({ signed_in: false })] });
+    request.mockResolvedValue({ type: "harness_setup", harnesses: [row({ signed_in: false })] });
     applyHarnessSetupEvent({
       type: "prompt",
       harness: "claude_code",

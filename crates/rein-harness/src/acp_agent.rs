@@ -254,8 +254,12 @@ fn command_fingerprint(agent: &AcpAgentSpec, workspace: &Path) -> String {
 /// relative entry would resolve against the wrong directory. No shell is
 /// involved and no glob or variable is expanded.
 ///
-/// On Windows `.bat` and `.cmd` are refused: they are scripts that only run
-/// through `cmd.exe`, and rein launches the executable directly.
+/// On Windows `.bat` and `.cmd` are refused for a command someone typed in:
+/// a script runs through `cmd.exe`, which reads its arguments again by its
+/// own rules (`%VAR%` expands, and the standard library refuses arguments it
+/// cannot quote for it), so a configured agent's arguments would not always
+/// arrive as written. Built-in harnesses found as `.cmd` shims are different:
+/// their arguments are rein's own and fit those rules.
 pub fn resolve_acp_command(command: &str) -> Option<PathBuf> {
     resolve_acp_command_in(command, std::env::var_os("PATH").as_deref())
 }

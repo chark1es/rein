@@ -400,21 +400,18 @@ pub(crate) fn kill_tree(pid: u32) {
 #[cfg(not(any(unix, windows)))]
 pub(crate) fn kill_tree(_pid: u32) {}
 
-/// The command that runs `program`, going through `cmd /C` for a Windows
-/// `.cmd`/`.bat` shim (npm installs CLIs that way).
+/// The command that runs a harness CLI found at `program`. Every spawn of
+/// one goes through here: probes, sign-ins and sessions.
+///
+/// On Windows the CLI is often a `.cmd` shim (npm, Antigravity), which only
+/// `cmd.exe` can run. The standard library already does that (Rust 1.77.2
+/// and later): for a `.cmd`/`.bat` program it starts
+/// `cmd.exe /e:ON /v:OFF /d /c "…"` with the whole line quoted for `cmd`, and
+/// refuses an argument it cannot pass through safely. An earlier hand-built
+/// `cmd /C <path> <args>` broke on a path with spaces next to a quoted or
+/// empty argument (Antigravity always passes `-p ""`): with more than two
+/// quotes on the line, `cmd` strips the first and the last.
 pub(crate) fn command_for(program: &Path) -> std::process::Command {
-    #[cfg(windows)]
-    {
-        let extension = program
-            .extension()
-            .and_then(|extension| extension.to_str())
-            .map(str::to_ascii_lowercase);
-        if matches!(extension.as_deref(), Some("cmd" | "bat")) {
-            let mut command = std::process::Command::new("cmd");
-            command.arg("/C").arg(program);
-            return command;
-        }
-    }
     std::process::Command::new(program)
 }
 
@@ -1389,6 +1386,36 @@ fn text(value: &Value, key: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A `.cmd` shim in a folder with a space in its name, as npm puts one
+    /// under `C:\Users\First Last\AppData\Roaming\npm`, that echoes its
+    /// first two arguments.
+    #[cfg(windows)]
+    fn windows_cmd_shim() -> (tempfile::TempDir, PathBuf) {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let folder = dir.path().join("First Last");
+        std::fs::create_dir(&folder).expect("folder");
+        let shim = folder.join("agent.cmd");
+        std::fs::write(&shim, "@echo off\r\necho [%~1] [%~2]\r\n").expect("shim");
+        (dir, shim)
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_cmd_shim_gets_its_arguments_through_a_path_with_spaces() {
+        let (_dir, shim) = windows_cmd_shim();
+        let output = command_for(&shim)
+            .args(["a b", ""])
+            .output()
+            .expect("the shim runs");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success(),
+            "{stdout} {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(stdout.trim(), "[a b] []");
+    }
 
     fn claude_reply(models: Value) -> Value {
         json!({

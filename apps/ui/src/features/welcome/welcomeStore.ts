@@ -168,8 +168,15 @@ export function applyHarnessSetupEvent(event: HarnessSetupEvent): void {
         },
         pending: { ...state.pending, [harness]: false },
       });
-      if (event.info) replaceRow(event.info);
-      else setRunning(harness, undefined);
+      if (event.info) {
+        replaceRow(event.info);
+      } else {
+        // An older daemon ends a cancel without the row. The step may have
+        // got further than the row says (an installer that finished just
+        // before the cancel), so read the list again rather than guess.
+        setRunning(harness, undefined);
+        void loadHarnessSetup();
+      }
       return;
     }
   }

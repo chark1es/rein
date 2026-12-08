@@ -81,7 +81,9 @@ pub(crate) fn spawn_agent(
     env: &std::collections::BTreeMap<String, String>,
     scrubbed: &[&str],
 ) -> std::io::Result<Child> {
-    let mut command = std::process::Command::new(program);
+    // Through the shared helper, so a `.cmd` agent (Antigravity's `agy.cmd`)
+    // starts on Windows the same way the probes start it.
+    let mut command = crate::models::command_for(program);
     command
         .args(args)
         .current_dir(cwd)
@@ -238,6 +240,36 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_cmd_shim_starts_as_an_agent_with_its_arguments() {
+        use tokio::io::AsyncReadExt;
+
+        let dir = tempfile::tempdir().expect("temp dir");
+        let folder = dir.path().join("First Last");
+        std::fs::create_dir(&folder).expect("folder");
+        let shim = folder.join("agy.cmd");
+        std::fs::write(&shim, "@echo off\r\necho [%~1] [%~2]\r\n").expect("shim");
+        let mut child = spawn_agent(
+            &shim,
+            &["--model".into(), String::new()],
+            dir.path(),
+            &std::collections::BTreeMap::new(),
+            &[],
+        )
+        .expect("a .cmd agent starts");
+        let mut stdout = String::new();
+        child
+            .stdout
+            .take()
+            .expect("stdout")
+            .read_to_string(&mut stdout)
+            .await
+            .expect("read");
+        assert!(child.wait().await.expect("exit").success());
+        assert_eq!(stdout.trim(), "[--model] []");
+    }
 
     #[test]
     fn the_stderr_ring_stays_bounded() {
