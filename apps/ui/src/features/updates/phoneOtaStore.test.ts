@@ -103,6 +103,48 @@ describe("phone interface updates", () => {
     expect(pushToast).toHaveBeenCalledTimes(2);
   });
 
+  it("announces an update staged before the page listened, from its first read", async () => {
+    // The shell staged it and raised its event while the page was still
+    // booting: nobody heard the event.
+    window.dispatchEvent(new CustomEvent(OTA_STAGED_EVENT, { detail: "1800000000-abcdef123456" }));
+    const bridge = fakeBridge(() => otaStatus({ pending: staged("1800000000-abcdef123456") }));
+    await startPhoneOta(bridge);
+    expect(pushToast).toHaveBeenCalledTimes(1);
+  });
+
+  it("announces an update staged between listening and the first read once", async () => {
+    let current = otaStatus();
+    const bridge = fakeBridge(() => current);
+    // Staging completes while the app confirms its interface: after the
+    // listener is in place, before the status is read.
+    bridge.markHealthy.mockImplementationOnce(async () => {
+      current = otaStatus({ pending: staged("1800000000-abcdef123456") });
+      window.dispatchEvent(new CustomEvent(OTA_STAGED_EVENT, { detail: current.pending?.id }));
+    });
+    await startPhoneOta(bridge);
+    await flush();
+    expect(pushToast).toHaveBeenCalledTimes(1);
+  });
+
+  it("announces once even when storage is unavailable", async () => {
+    const getItem = vi.spyOn(Storage.prototype, "getItem").mockImplementation(() => {
+      throw new Error("blocked");
+    });
+    const setItem = vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => {
+      throw new Error("blocked");
+    });
+    try {
+      const current = otaStatus({ pending: staged("1800000000-abcdef123456") });
+      await startPhoneOta(fakeBridge(() => current));
+      window.dispatchEvent(new CustomEvent(OTA_STAGED_EVENT, { detail: current.pending?.id }));
+      await flush();
+      expect(pushToast).toHaveBeenCalledTimes(1);
+    } finally {
+      getItem.mockRestore();
+      setItem.mockRestore();
+    }
+  });
+
   it("does not toast an update found by a check the person started in About", async () => {
     let current = otaStatus();
     const bridge = fakeBridge(() => current);

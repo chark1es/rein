@@ -39,6 +39,8 @@ const initialView: PhoneOtaView = { status: null, pending: null, outcome: null }
 let view = initialView;
 let bridge: OtaBridge | null = null;
 let started = false;
+/** Staged ids announced in this page, for when storage is unavailable. */
+const announcedHere = new Set<string>();
 const listeners = new Set<() => void>();
 
 function patch(next: Partial<PhoneOtaView>): void {
@@ -57,15 +59,17 @@ export function usePhoneOta<T>(selector: (value: PhoneOtaView) => T): T {
   );
 }
 
-function announcedId(): string | null {
+function wasAnnounced(id: string): boolean {
+  if (announcedHere.has(id)) return true;
   try {
-    return window.localStorage.getItem(ANNOUNCED_KEY);
+    return window.localStorage.getItem(ANNOUNCED_KEY) === id;
   } catch {
-    return null;
+    return false;
   }
 }
 
 function rememberAnnounced(id: string): void {
+  announcedHere.add(id);
   try {
     window.localStorage.setItem(ANNOUNCED_KEY, id);
   } catch {
@@ -77,11 +81,15 @@ function rememberAnnounced(id: string): void {
  * Takes a status from the shell. A staged update the person has not been told
  * about gets one toast, unless they are looking at the About row already
  * (`quiet`, after a check they started there).
+ *
+ * `pending` in a status is the one "staged" signal: the first read at boot,
+ * a read after the shell's event and the reply to a check all come through
+ * here, so it does not matter which of them sees the staging first.
  */
 function applyStatus(status: OtaStatus, quiet = false): void {
   patch({ status });
   const staged = status.enabled ? status.pending : null;
-  if (!staged || announcedId() === staged.id) return;
+  if (!staged || wasAnnounced(staged.id)) return;
   rememberAnnounced(staged.id);
   if (quiet) return;
   pushToast({
@@ -110,10 +118,17 @@ export async function startPhoneOta(api: OtaBridge | null = phoneOtaBridge()): P
   if (started || !api) return;
   started = true;
   bridge = api;
-  // The app shell has rendered: this interface works, keep it (ADR-120).
+  // Listen first, then read: a staging that lands before the listener exists
+  // is in the status read below, and one that lands after it raises the event.
+  // The shell never relies on the page having listened (ADR-120).
+  window.addEventListener(OTA_STAGED_EVENT, onStaged);
+  // The app shell has rendered: this interface works, keep it.
   await api.markHealthy().catch(() => undefined);
-  window.addEventListener(OTA_STAGED_EVENT, () => void refresh());
   await refresh();
+}
+
+function onStaged(): void {
+  void refresh();
 }
 
 /** "Check for updates": downloads a newer interface if one is published. */
@@ -146,6 +161,8 @@ export async function applyPhoneOta(): Promise<void> {
 }
 
 export function resetPhoneOtaForTests(): void {
+  window.removeEventListener(OTA_STAGED_EVENT, onStaged);
+  announcedHere.clear();
   view = initialView;
   bridge = null;
   started = false;

@@ -481,7 +481,9 @@ fn ota_mark_healthy(ota: tauri::State<'_, Arc<ota::Ota>>) {
 }
 
 /// An automatic check (launch, resume) on its own thread; a staged bundle is
-/// announced to the page with a DOM event.
+/// announced to the page with a DOM event. The event is only a nudge: a page
+/// that was not listening yet reads the same staging from `ota_status`, which
+/// it calls after it starts listening (`phoneOtaStore.ts`).
 fn spawn_automatic_ota_check<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
     use tauri::Manager as _;
     let Some(ota) = app.try_state::<Arc<ota::Ota>>().map(|ota| Arc::clone(&ota)) else {
