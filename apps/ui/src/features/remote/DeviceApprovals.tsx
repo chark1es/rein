@@ -101,7 +101,7 @@ export function NewDeviceNotice() {
     devices.find((device) => device.id === id)?.name ?? t("devices.approval.unnamed");
 
   return (
-    <div className="q-device-notice" role="region" aria-label={t("devices.approval.region")}>
+    <section className="q-device-notice" aria-label={t("devices.approval.region")}>
       {pending.map((entry) => (
         <div key={entry.device_id} className="q-device-notice-row">
           <ShieldAlertIcon className="q-icon s16" strokeWidth={1.5} aria-hidden />
@@ -157,6 +157,6 @@ export function NewDeviceNotice() {
           </span>
         </div>
       ))}
-    </div>
+    </section>
   );
 }

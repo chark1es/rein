@@ -21,9 +21,9 @@ import {
 } from "@/features/notifications/devicePush";
 import type {
   ConnectDevice,
-  DeviceApproval,
   ConnectDeviceKind,
   ConnectUser,
+  DeviceApproval,
   DeviceRegistration,
   MachineSummary,
   PairingInfo,

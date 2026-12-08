@@ -70,10 +70,10 @@ import {
   forgetMachine,
   type RemoteBusy,
   refresh,
-  setRequireDeviceApproval,
   renameDevice,
   revokeDevice,
   setHostEnabled,
+  setRequireDeviceApproval,
   shellKind,
   useRemote,
 } from "./remoteStore";

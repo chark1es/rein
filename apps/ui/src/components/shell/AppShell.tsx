@@ -38,11 +38,7 @@ import { AddProjectDialog } from "@/features/projects/AddProjectDialog";
 import { loadProjects } from "@/features/projects/store";
 import { AddComputerPage } from "@/features/remote/AddComputerPage";
 import { ApproveComputerPage } from "@/features/remote/ApproveComputerPage";
-import {
-  NewDeviceNotice,
-  useOwnWait,
-  WaitingForApproval,
-} from "@/features/remote/DeviceApprovals";
+import { NewDeviceNotice, useOwnWait, WaitingForApproval } from "@/features/remote/DeviceApprovals";
 import { ThreadExtrasDialogs } from "@/features/threads/ThreadExtrasDialogs";
 import { AppUpdateRestartDialog } from "@/features/updates/SidebarUpdatePill";
 import { useFirstRunWelcome } from "@/features/welcome/useFirstRunWelcome";

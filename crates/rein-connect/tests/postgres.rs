@@ -5635,15 +5635,11 @@ async fn approving_a_grant_refuses_every_case_it_must() {
     assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
     assert_eq!(body["code"], "grant_not_found", "{body}");
 
-    // Only a desktop may approve: not a phone, not a daemon.
-    let phone = actor(&state, ConnectDeviceKind::Mobile, None).await;
-    let (status, body) = send(&state, approve(&phone, grant_id, &user_code)).await;
-    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
-    assert_eq!(body["code"], "desktop_required", "{body}");
+    // Any app may approve (ADR-117), but a computer may not approve another.
     let daemon = actor(&state, ConnectDeviceKind::Daemon, Some("other")).await;
     let (status, body) = send(&state, approve(&daemon, grant_id, &user_code)).await;
     assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
-    assert_eq!(body["code"], "desktop_required", "{body}");
+    assert_eq!(body["code"], "app_required", "{body}");
 
     // Only a computer's grant: a viewer's sign-in is never approved this way.
     let (viewer_grant, viewer_code) = pending_grant(&state, ConnectDeviceKind::Desktop, None).await;
@@ -5858,11 +5854,17 @@ async fn every_refused_approval_is_audited() {
         }
     };
 
-    // Not a desktop: refused before the grant is read, and still audited.
-    let (status, body) = send(&state, approve(&phone, grant_id, &user_code)).await;
+    // Not an app: refused before the grant is read, and still audited.
+    let daemon = actor(&state, ConnectDeviceKind::Daemon, Some("refused")).await;
+    let (status, body) = send(&state, approve(&daemon, grant_id, &user_code)).await;
     assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
-    assert_eq!(body["code"], "desktop_required", "{body}");
-    assert_eq!(refusals(phone.device.id, "desktop_required").await, 1);
+    assert_eq!(body["code"], "app_required", "{body}");
+    assert_eq!(refusals(daemon.device.id, "app_required").await, 1);
+    // A phone of another account approves nothing it cannot name.
+    let (status, body) = send(&state, approve(&phone, grant_id, &fresh_user_code())).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(body["code"], "grant_code_mismatch", "{body}");
+    assert_eq!(refusals(phone.device.id, "grant_code_mismatch").await, 1);
 
     // A malformed grant id.
     let (status, body) = send(
@@ -5878,6 +5880,249 @@ async fn every_refused_approval_is_audited() {
     assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
     assert_eq!(body["code"], "grant_invalid", "{body}");
     assert_eq!(refusals(desktop.device.id, "grant_invalid").await, 1);
+}
+
+// ---------------------------------------------------------------------------
+// A headless computer approved from any device; new-device alerts and
+// approval (ADR-117)
+// ---------------------------------------------------------------------------
+
+fn by_code(path: &str, actor: &Actor, user_code: &str) -> Request<Body> {
+    request(
+        Method::POST,
+        path,
+        Some(actor),
+        Some(serde_json::json!({"user_code": user_code})),
+    )
+}
+
+#[tokio::test]
+#[ignore = "requires REIN_TEST_DATABASE_URL (use ./scripts/test-connect.sh)"]
+async fn a_phone_approves_a_headless_computer_by_the_code_it_printed() {
+    let state = test_state().await;
+    let phone = actor(&state, ConnectDeviceKind::Mobile, None).await;
+    let (grant_id, user_code) = pending_grant(&state, ConnectDeviceKind::Daemon, None).await;
+    let typed = user_code.to_lowercase().replace('-', " ");
+
+    // The phone learns which computer waits with that code.
+    let (status, found) = send(&state, by_code("/v1/auth/device/lookup", &phone, &typed)).await;
+    assert_eq!(status, StatusCode::OK, "{found}");
+    assert_eq!(found["grant_id"], grant_id.to_string(), "{found}");
+    assert_eq!(found["user_code"], user_code, "{found}");
+    assert_eq!(found["platform"], "windows", "{found}");
+    assert!(found["machine_name"].as_str().is_some(), "{found}");
+
+    // And approves it by the code alone.
+    let (status, body) = send(&state, by_code("/v1/auth/device/approve", &phone, &typed)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["device"]["kind"], "daemon", "{body}");
+    let machine_id = Uuid::parse_str(body["device"]["machine_id"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        state.store.machine(machine_id).await.unwrap().user_id,
+        phone.user.id
+    );
+    // The phone does not run on that computer (ADR-100's host link).
+    let host: Option<Uuid> =
+        sqlx::query_scalar("SELECT host_machine_id FROM devices WHERE id = $1")
+            .bind(phone.device.id)
+            .fetch_one(state.store.pool())
+            .await
+            .unwrap();
+    assert_eq!(host, None);
+    // The daemon's poll collects its tokens as usual.
+    let (status, polled) = send(&state, grant_poll(grant_id)).await;
+    assert_eq!(status, StatusCode::OK, "{polled}");
+    assert_eq!(polled["status"], "approved", "{polled}");
+
+    // An approved, unknown or expired code is not found, alike.
+    let (status, body) = send(&state, by_code("/v1/auth/device/lookup", &phone, &user_code)).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    assert_eq!(body["code"], "grant_not_found", "{body}");
+    let (status, body) = send(
+        &state,
+        by_code("/v1/auth/device/approve", &phone, &fresh_user_code()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    assert_eq!(body["code"], "grant_not_found", "{body}");
+    let (expired, expired_code) = pending_grant(&state, ConnectDeviceKind::Daemon, None).await;
+    sqlx::query(
+        "UPDATE device_authorizations SET expires_at = now() - interval '1 second' WHERE id = $1",
+    )
+    .bind(expired)
+    .execute(state.store.pool())
+    .await
+    .unwrap();
+    let (status, body) =
+        send(&state, by_code("/v1/auth/device/lookup", &phone, &expired_code)).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+
+    // A computer may not look one up either.
+    let daemon = actor(&state, ConnectDeviceKind::Daemon, Some("looker")).await;
+    let (_, code) = pending_grant(&state, ConnectDeviceKind::Daemon, None).await;
+    let (status, body) = send(&state, by_code("/v1/auth/device/lookup", &daemon, &code)).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(body["code"], "app_required", "{body}");
+}
+
+/// Signs another device in to `subject`'s account and gives it a session.
+async fn another_device(state: &AppState, kind: ConnectDeviceKind, subject: &str) -> Actor {
+    actor_with_subject(state, kind, None, subject).await
+}
+
+#[tokio::test]
+#[ignore = "requires REIN_TEST_DATABASE_URL (use ./scripts/test-connect.sh)"]
+async fn a_new_device_on_an_account_is_queued_for_an_alert_once() {
+    let state = test_state().await;
+    // A store of its own, so the relay's alert task does not drain the queue.
+    let store = rein_connect::store::Store::from_pool(state.store.pool().clone());
+    let subject = Uuid::now_v7().to_string();
+    let login = |proof: Vec<u8>, kind: ConnectDeviceKind| {
+        let store = store.clone();
+        let subject = subject.clone();
+        async move {
+            store
+                .complete_login(
+                    "test",
+                    "https://idp.test",
+                    &subject,
+                    None,
+                    true,
+                    None,
+                    None,
+                    serde_json::json!({}),
+                    rein_connect::store::NewDevice {
+                        kind,
+                        name: "Pixel 9".into(),
+                        proof_public_key: proof,
+                        noise_static_public_key: Some(random_bytes(32)),
+                        platform: Some("android".into()),
+                        machine_name: None,
+                    },
+                )
+                .await
+                .unwrap()
+        }
+    };
+    let pending = |store: rein_connect::store::Store| async move {
+        tokio::time::timeout(std::time::Duration::from_millis(200), async move {
+            store.new_sign_ins().next().await
+        })
+        .await
+        .ok()
+    };
+    // The account's first device alerts nobody.
+    let (_, _) = login(random_bytes(32), ConnectDeviceKind::Desktop).await;
+    assert_eq!(pending(store.clone()).await, None);
+    // A second device is news, once.
+    let phone_key = random_bytes(32);
+    let (user, phone) = login(phone_key.clone(), ConnectDeviceKind::Mobile).await;
+    let queued = pending(store.clone()).await.expect("an alert");
+    assert_eq!(queued.len(), 1);
+    assert_eq!(queued[0].user_id, user.id);
+    assert_eq!(queued[0].device_id, phone.id);
+    assert_eq!(queued[0].approval_code, None);
+    // The same key signing in again is not.
+    login(phone_key, ConnectDeviceKind::Mobile).await;
+    assert_eq!(pending(store.clone()).await, None);
+}
+
+#[tokio::test]
+#[ignore = "requires REIN_TEST_DATABASE_URL (use ./scripts/test-connect.sh)"]
+async fn a_new_device_waits_for_approval_when_the_account_asks() {
+    let state = test_state().await;
+    let subject = Uuid::now_v7().to_string();
+    let desktop = another_device(&state, ConnectDeviceKind::Desktop, &subject).await;
+    let computer = actor_with_subject(&state, ConnectDeviceKind::Daemon, Some("box"), &subject).await;
+    let _ = computer;
+
+    // The setting is off by default and any app turns it on.
+    let (status, me) = send(&state, request(Method::GET, "/v1/me", Some(&desktop), None)).await;
+    assert_eq!(status, StatusCode::OK, "{me}");
+    assert!(me.get("require_device_approval").is_none(), "{me}");
+    let (status, body) = send(
+        &state,
+        request(
+            Method::PUT,
+            "/v1/account/settings",
+            Some(&desktop),
+            Some(serde_json::json!({"require_device_approval": true})),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+
+    // A new phone signs in and waits: it may read its account, nothing else.
+    let phone = another_device(&state, ConnectDeviceKind::Mobile, &subject).await;
+    let (status, me) = send(&state, request(Method::GET, "/v1/me", Some(&phone), None)).await;
+    assert_eq!(status, StatusCode::OK, "{me}");
+    assert_eq!(me["require_device_approval"], true, "{me}");
+    let waiting = me["waiting"].as_array().expect("waiting").clone();
+    assert_eq!(waiting.len(), 1, "{me}");
+    assert_eq!(waiting[0]["device_id"], phone.device.id.to_string());
+    let code = waiting[0]["code"].as_str().unwrap().to_owned();
+    assert_eq!(code.len(), 6);
+    let (status, body) =
+        send(&state, request(Method::GET, "/v1/machines", Some(&phone), None)).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(body["code"], "device_approval_pending", "{body}");
+    // No computer of the account vouches for it.
+    let links: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM machine_devices WHERE device_id = $1")
+            .bind(phone.device.id)
+            .fetch_one(state.store.pool())
+            .await
+            .unwrap();
+    assert_eq!(links, 0);
+    // The desktop sees the same code, and a waiting device cannot approve.
+    let (_, seen) = send(&state, request(Method::GET, "/v1/me", Some(&desktop), None)).await;
+    assert_eq!(seen["waiting"][0]["code"], code, "{seen}");
+    let approve_path = format!("/v1/devices/{}/approve", phone.device.id);
+    let (status, _) =
+        send(&state, request(Method::POST, &approve_path, Some(&phone), None)).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    // The desktop approves it: it is in, and linked like any other device.
+    let (status, body) =
+        send(&state, request(Method::POST, &approve_path, Some(&desktop), None)).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    let (status, body) =
+        send(&state, request(Method::GET, "/v1/machines", Some(&phone), None)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let links: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM machine_devices WHERE device_id = $1 AND origin = 'account'",
+    )
+    .bind(phone.device.id)
+    .fetch_one(state.store.pool())
+    .await
+    .unwrap();
+    assert_eq!(links, 1);
+    // Approving again finds nothing waiting.
+    let (status, body) =
+        send(&state, request(Method::POST, &approve_path, Some(&desktop), None)).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+
+    // A device nobody approves in time is removed at its next request.
+    let late = another_device(&state, ConnectDeviceKind::Web, &subject).await;
+    sqlx::query(
+        "UPDATE device_approvals SET expires_at = now() - interval '1 second' WHERE device_id = $1",
+    )
+    .bind(late.device.id)
+    .execute(state.store.pool())
+    .await
+    .unwrap();
+    let (status, body) = send(&state, request(Method::GET, "/v1/me", Some(&late), None)).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+    assert_eq!(body["code"], "device_revoked", "{body}");
+    assert!(
+        state
+            .store
+            .device(late.device.id)
+            .await
+            .unwrap()
+            .revoked_at
+            .is_some()
+    );
 }
 
 // ---------------------------------------------------------------------------

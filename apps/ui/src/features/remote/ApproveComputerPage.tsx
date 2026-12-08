@@ -58,7 +58,6 @@ export function ApproveComputerPage() {
   };
 
   // A link that carried its code looks it up once the account is ready.
-  // biome-ignore lint/correctness/useExhaustiveDependencies: runs once per sign-in, with the code the link carried
   useEffect(() => {
     if (signedIn && code && step.kind === "enter" && failure === null) void find(code);
   }, [signedIn]);
@@ -197,7 +196,9 @@ function GrantCard({
       <p className="q-approve-note">{t("approve.consequence", { account })}</p>
       <p className="q-approve-warn">{t("approve.warning")}</p>
       {left > 0 ? (
-        <p className="q-approve-meta q-num">{t("approve.expires", { time: `${minutes}:${seconds}` })}</p>
+        <p className="q-approve-meta q-num">
+          {t("approve.expires", { time: `${minutes}:${seconds}` })}
+        </p>
       ) : (
         <p className="q-approve-error">{t("approve.errors.expired")}</p>
       )}
