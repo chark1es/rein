@@ -216,3 +216,19 @@
     margin-inline-start: -6px;
   }
 }
+
+@media (max-width: 639px) {
+  /* Pairing (DESIGN.md): the expiry line, then a full-width "Pair this
+     phone". The code check's two answers share the row at full height. */
+  .q-pair-foot > .q-btn.lg {
+    width: 100%;
+  }
+  .q-pair-foot.q-pair-foot-row {
+    display: flex;
+    gap: 12px;
+  }
+  .q-pair-foot.q-pair-foot-row > .q-btn.lg {
+    flex: 1;
+    width: auto;
+  }
+}

@@ -167,13 +167,17 @@ export function PairingPage() {
             {error ? <p className="q-pair-note q-danger">{remoteErrorText(error)}</p> : null}
           </div>
         </div>
-        <div className="q-pair-foot">
-          <button type="button" className="q-btn secondary" onClick={() => void rejectPairingSas()}>
+        <div className="q-pair-foot q-pair-foot-row">
+          <button
+            type="button"
+            className="q-btn secondary lg"
+            onClick={() => void rejectPairingSas()}
+          >
             {t("sas.differ")}
           </button>
           <button
             type="button"
-            className="q-btn primary"
+            className="q-btn primary lg"
             disabled={waiting}
             onClick={() => void confirmPairingSas()}
           >
@@ -307,7 +311,7 @@ export function PairingPage() {
         </div>
         <button
           type="button"
-          className="q-btn primary"
+          className="q-btn primary lg"
           disabled={
             claiming ||
             busy !== null ||
