@@ -11,7 +11,10 @@
 //!   a pairing link (`rein://connect?daemon=…&token=…`, `rein://pair?…`), open
 //!   a thread, and forward the OIDC callback;
 //! - QR scanning through the barcode-scanner plugin (called by the UI);
-//! - the Android back button, mapped onto WebView history in MainActivity.
+//! - the Android back button, mapped onto WebView history in MainActivity;
+//! - over-the-air interface updates (`ota`, ADR-120): a signed newer build of
+//!   the web interface is downloaded and served from the next start, with the
+//!   built-in one as the fallback.
 //!
 //! The daemon itself does not run on the phone; the app connects to a daemon on
 //! another host over ws/wss. `scripts/mobile-android.sh` wires up the emulator.
@@ -22,7 +25,10 @@ use tauri::Manager;
 use tauri::plugin::PluginHandle;
 
 mod device_info;
+mod ota;
 mod preview;
+
+use std::sync::Arc;
 
 #[cfg(target_os = "ios")]
 tauri::ios_plugin_binding!(init_plugin_rein_secret_store);
@@ -424,9 +430,91 @@ fn deep_link_current(app: tauri::AppHandle) -> Vec<String> {
     }
 }
 
+/// The interface update state: which bundle is running, what is staged and
+/// how the last check went (ADR-120).
+#[tauri::command]
+fn ota_status(ota: tauri::State<'_, Arc<ota::Ota>>) -> ota::OtaStatus {
+    ota.status()
+}
+
+/// What `ota_check` answers.
+#[derive(serde::Serialize)]
+struct OtaCheckResult {
+    outcome: ota::Outcome,
+    status: ota::OtaStatus,
+}
+
+/// Checks for a newer interface now and downloads it; it runs from the next
+/// start (or `ota_apply_now`). Runs off the main thread.
+#[tauri::command]
+async fn ota_check(ota: tauri::State<'_, Arc<ota::Ota>>) -> Result<OtaCheckResult, String> {
+    let ota = Arc::clone(&ota);
+    tauri::async_runtime::spawn_blocking(move || {
+        let outcome = ota.check(&ota.http(), false);
+        OtaCheckResult {
+            outcome,
+            status: ota.status(),
+        }
+    })
+    .await
+    .map_err(|error| error.to_string())
+}
+
+/// "Restart to update": serves the staged interface now and reloads the page.
+#[tauri::command]
+fn ota_apply_now(
+    app: tauri::AppHandle,
+    ota: tauri::State<'_, Arc<ota::Ota>>,
+) -> Result<(), String> {
+    use tauri::Manager as _;
+    ota.apply_now()?;
+    let window = app
+        .get_webview_window("main")
+        .ok_or_else(|| "the main window is gone".to_string())?;
+    window.reload().map_err(|error| error.to_string())
+}
+
+/// The interface drew its first screen; a new bundle is kept from now on.
+#[tauri::command]
+fn ota_mark_healthy(ota: tauri::State<'_, Arc<ota::Ota>>) {
+    ota.mark_healthy();
+}
+
+/// An automatic check (launch, resume) on its own thread; a staged bundle is
+/// announced to the page with a DOM event.
+fn spawn_automatic_ota_check<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
+    use tauri::Manager as _;
+    let Some(ota) = app.try_state::<Arc<ota::Ota>>().map(|ota| Arc::clone(&ota)) else {
+        return;
+    };
+    if !ota.enabled() {
+        return;
+    }
+    let app = app.clone();
+    std::thread::spawn(move || {
+        if ota.check(&ota.http(), true) == ota::Outcome::Staged
+            && let Some(window) = app.get_webview_window("main")
+            && let Some(pending) = ota.status().pending
+            && let Ok(detail) = serde_json::to_string(&pending.id)
+        {
+            let _ = window.eval(format!(
+                "window.dispatchEvent(new CustomEvent('{}', {{ detail: {detail} }}));",
+                ota::STAGED_EVENT
+            ));
+        }
+    });
+}
+
 /// Build and run the mobile shell.
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    // The interface comes from the active downloaded bundle, or the one built
+    // into the app (ADR-120). The provider wraps the embedded assets.
+    let ota = Arc::new(ota::Ota::new(ota::BuildConfig::from_build()));
+    let mut context = tauri::generate_context!();
+    let embedded = context.set_assets(Box::new(ota::assets::Unset));
+    context.set_assets(Box::new(ota::assets::OtaAssets::new(embedded, ota)));
+
     let builder = tauri::Builder::default()
         // A prepared preview gets its own origin, because a `srcdoc` frame
         // would inherit this window's `script-src 'self'` policy.
@@ -498,9 +586,31 @@ pub fn run() {
             deep_link_current,
             preview::preview_capabilities,
             preview::preview_prepare,
-            preview::preview_release
+            preview::preview_release,
+            ota_status,
+            ota_check,
+            ota_apply_now,
+            ota_mark_healthy
         ])
         .setup(|_app| {
+            // The window is created here rather than from the config
+            // (`"create": false`): the asset provider picks this launch's
+            // interface bundle in its own setup, which Tauri runs after the
+            // config's windows exist, and the first page must not be served
+            // before that choice.
+            {
+                let config = _app
+                    .config()
+                    .app
+                    .windows
+                    .iter()
+                    .find(|window| window.label == "main")
+                    .cloned()
+                    .ok_or("tauri.conf.json has no main window")?;
+                tauri::WebviewWindowBuilder::from_config(_app.handle(), &config)?.build()?;
+            }
+            spawn_automatic_ota_check(_app.handle());
+
             // Warm-start deep links are pushed into the WebView as a DOM event
             // (and a Tauri event for future listeners) instead of relying on
             // the UI importing the deep-link JS package.
@@ -535,15 +645,17 @@ pub fn run() {
     // slept (ADR-092). A DOM event needs no Tauri JS package in the UI.
     #[cfg(any(target_os = "android", target_os = "ios"))]
     let builder = builder.on_window_event(|window, event| {
-        if matches!(event, tauri::WindowEvent::Resumed)
-            && let Some(webview) = window.app_handle().get_webview_window(window.label())
-        {
-            let _ = webview.eval(APP_RESUMED_SCRIPT);
+        if matches!(event, tauri::WindowEvent::Resumed) {
+            if let Some(webview) = window.app_handle().get_webview_window(window.label()) {
+                let _ = webview.eval(APP_RESUMED_SCRIPT);
+            }
+            // At most once an hour (ADR-120).
+            spawn_automatic_ota_check(window.app_handle());
         }
     });
 
     builder
-        .run(tauri::generate_context!())
+        .run(context)
         .expect("error while running the rein mobile shell");
 }
 
