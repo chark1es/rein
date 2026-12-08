@@ -950,6 +950,32 @@ describe("reading ahead (ADR-101, round 1)", () => {
     expect(app.getState().logs.w0?.loaded).toBe(true);
   });
 
+  it("keeps the logs of the most recently opened threads only (ADR-114)", async () => {
+    const ids = listMany(20);
+    const app = await boot(new ThreadCache(memoryBackend()));
+    connect(ready());
+    await flush();
+
+    for (const id of ids) {
+      app.openThread(id);
+      await flush();
+    }
+    const logs = Object.keys(app.getState().logs);
+    expect(logs).toHaveLength(app.OPEN_LOGS_MAX);
+    // The least recently opened went first; the one on screen stays.
+    expect(logs).not.toContain("w0");
+    expect(logs).toContain(ids.at(-1));
+    expect([...app.openedThreadsForTests()]).toEqual(ids.slice(-app.OPEN_LOGS_MAX));
+
+    // A dropped thread is read again when it is opened.
+    fake.request.mockClear();
+    app.openThread("w0");
+    await flush();
+    expect(sent("get_thread")).toHaveLength(1);
+    expect(app.getState().logs.w0?.loaded).toBe(true);
+    expect(Object.keys(app.getState().logs)).toHaveLength(app.OPEN_LOGS_MAX);
+  });
+
   it("does not write a thread read ahead to the saved copy until it is opened", async () => {
     vi.useFakeTimers();
     listMany(2);

@@ -565,6 +565,7 @@ export function navigate(
   if (route.kind === "thread") {
     markOpened(route.threadId);
     void ensureThread(route.threadId);
+    trimOpened();
   }
 }
 
@@ -628,6 +629,53 @@ const warmOnly: ThreadId[] = [];
 function markOpened(threadId: ThreadId): void {
   const index = warmOnly.indexOf(threadId);
   if (index >= 0) warmOnly.splice(index, 1);
+  const opened = openedOrder.indexOf(threadId);
+  if (opened >= 0) openedOrder.splice(opened, 1);
+  openedOrder.push(threadId);
+}
+
+/**
+ * Most opened threads whose logs stay in memory and follow live events
+ * (ADR-114). Past it the least recently opened is dropped; opening it again
+ * draws the device's saved copy at once and reads the live log beside it,
+ * as any open does (ADR-101).
+ */
+export const OPEN_LOGS_MAX = 16;
+
+/** Threads the person opened, least recently first. */
+const openedOrder: ThreadId[] = [];
+
+/**
+ * Drops the least recently opened logs past {@link OPEN_LOGS_MAX}. The thread
+ * on screen or selected, a log still loading and one with messages not yet
+ * confirmed are kept; read-ahead logs have their own cap.
+ */
+function trimOpened(): void {
+  const state = getState();
+  const kept = Object.keys(state.logs).filter((threadId) => !warmOnly.includes(threadId));
+  if (kept.length <= OPEN_LOGS_MAX) return;
+  const route = state.ui.route;
+  const shown = route.kind === "thread" ? route.threadId : null;
+  // A log this app never marked opened (read for another reason) goes first.
+  const order = [...kept.filter((threadId) => !openedOrder.includes(threadId)), ...openedOrder];
+  const logs = { ...state.logs };
+  let count = kept.length;
+  for (const threadId of order) {
+    if (count <= OPEN_LOGS_MAX) break;
+    const log = logs[threadId];
+    if (!log || threadId === shown || threadId === state.ui.selectedThreadId) continue;
+    if (log.loading || log.pending.length > 0) continue;
+    delete logs[threadId];
+    const index = openedOrder.indexOf(threadId);
+    if (index >= 0) openedOrder.splice(index, 1);
+    count -= 1;
+  }
+  if (count < kept.length) setState({ ...state, logs });
+}
+
+/** The opened set, least recent first; for tests. */
+export function openedThreadsForTests(): readonly ThreadId[] {
+  return openedOrder;
 }
 
 /**
@@ -1398,6 +1446,7 @@ export function cacheTarget(): string | null {
  */
 function dropShownView(): void {
   warmOnly.length = 0;
+  openedOrder.length = 0;
   viewGeneration += 1;
   viewHostKey = null;
   lastLiveHostKey = null;
