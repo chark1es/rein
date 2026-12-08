@@ -187,6 +187,25 @@ vi.mock("@/hooks/use-media-query", () => ({
   useIsPhone: () => mock.state.ui.phone,
 }));
 
+// Dictation stands in as a button that adds spoken words after the box's text,
+// the way a finished transcript lands through the button's onChange.
+vi.mock("@/features/voice/DictationButton", () => ({
+  DictationButton: ({
+    target,
+    onChange,
+  }: {
+    target: { current: HTMLTextAreaElement | null };
+    onChange: (value: string) => void;
+  }) => (
+    <button
+      type="button"
+      aria-label="Test dictation"
+      onClick={() => onChange(`${target.current?.value ?? ""} spoken words`)}
+    />
+  ),
+}));
+
+import { quoteBlock } from "@/features/composer/cite";
 import { resetMenuSourceCaches } from "@/features/composer/menuSources";
 import {
   clearWorkspaceFilesCache,
@@ -2848,5 +2867,138 @@ describe("Composer harness commands, references and stash (ADR-119)", () => {
     stash();
     expect(input.value).toBe("first thought");
     expect(screen.queryByRole("button", { name: "Bring back the stashed prompt" })).toBeNull();
+  });
+});
+
+/**
+ * ArrowUp recall shows an earlier prompt without touching the stored draft, so
+ * a send in recall mode keeps that draft. Any other change to the box makes
+ * the box the draft again: if recall stayed open, the send would leave the
+ * sent words in storage and offer them again (ADR-119).
+ */
+describe("recall closes on every change that is not a recall step", () => {
+  beforeEach(() => {
+    mock.state.ui.composerRestore = null;
+  });
+
+  /** Types a draft, then recalls the thread's earlier prompt over it. */
+  const recallOverDraft = () => {
+    mock.state.logs[THREAD] = log(["earlier prompt"]);
+    mock.sendMessage.mockResolvedValue("sent");
+    const view = renderComposer();
+    const input = textarea();
+    fireEvent.change(input, { target: { value: "half typed" } });
+    input.setSelectionRange(0, 0);
+    fireEvent.keyDown(input, { key: "ArrowUp" });
+    runAnimationFrames();
+    expect(input.value).toBe("earlier prompt");
+    return { view, input };
+  };
+
+  /** Hands the box a prompt the way a rewind or a quote does. */
+  const handBack = (view: ReturnType<typeof renderComposer>, prompt: string, token: number) => {
+    mock.state.ui.composerRestore = { threadId: THREAD, token, prompt, attachments: [] };
+    view.rerender(
+      <WorkspaceFilesContext.Provider value={fileLister}>
+        <Composer summary={summary} />
+      </WorkspaceFilesContext.Provider>,
+    );
+    runAnimationFrames();
+    mock.state.ui.composerRestore = null;
+  };
+
+  /** Sends what is on screen and checks nothing is left to send again. */
+  const sendAndExpectNothingLeft = async (input: HTMLTextAreaElement, sent: string) => {
+    expect(input.value).toBe(sent);
+    fireEvent.click(screen.getByRole("button", { name: "Send reply" }));
+    await waitFor(() =>
+      expect(mock.sendMessage).toHaveBeenCalledWith(
+        THREAD,
+        sent,
+        [],
+        expect.objectContaining({ steer: false }),
+      ),
+    );
+    await waitFor(() => expect(input.value).toBe(""));
+    flushDrafts();
+    expect(readThreadDraft(HOST, THREAD)).toBe("");
+    // Opening the thread again offers nothing: the sent words are gone.
+    cleanup();
+    renderComposer();
+    expect(textarea().value).toBe("");
+  };
+
+  it("sends a rewound prompt adopted during a recall and clears the draft", async () => {
+    const { view, input } = recallOverDraft();
+    handBack(view, "the edited prompt", 41);
+    await sendAndExpectNothingLeft(input, "half typed\n\nthe edited prompt");
+  });
+
+  it("sends a quote added during a recall and clears the draft", async () => {
+    const { view, input } = recallOverDraft();
+    const quote = quoteBlock("a line from the reply");
+    handBack(view, quote, 42);
+    await sendAndExpectNothingLeft(input, `half typed\n\n${quote}`);
+  });
+
+  it("sends dictated words added during a recall and clears the draft", async () => {
+    const { input } = recallOverDraft();
+    fireEvent.click(screen.getAllByRole("button", { name: "Test dictation" })[0] as HTMLElement);
+    await sendAndExpectNothingLeft(input, "earlier prompt spoken words");
+  });
+
+  it("closes a recall when a queued message is opened and cancelled", async () => {
+    mock.state.logs[THREAD] = log(["earlier prompt"]);
+    mock.sendMessage.mockResolvedValue("queued");
+    mock.state.queues = {
+      [THREAD]: {
+        queued: [
+          {
+            message_id: "qm_one",
+            text: "queued words",
+            attachments: [],
+            queued_at: "2026-01-01T00:00:00.000Z",
+            steerable: false,
+            delivery_unknown: false,
+          },
+        ],
+        total: 1,
+        revision: 1,
+      },
+    };
+    const running: Partial<ThreadSummary> = {
+      agent_state: "thinking",
+      active_turn_id: "turn_running",
+      steer: false,
+      queued_count: 1,
+      queue_revision: 1,
+    };
+    renderComposer(running);
+    const input = textarea();
+    fireEvent.change(input, { target: { value: "half typed" } });
+    input.setSelectionRange(0, 0);
+    fireEvent.keyDown(input, { key: "ArrowUp" });
+    runAnimationFrames();
+    expect(input.value).toBe("earlier prompt");
+
+    input.setSelectionRange(0, 0);
+    fireEvent.keyDown(input, { key: "ArrowUp", altKey: true });
+    expect(input.value).toBe("queued words");
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    runAnimationFrames();
+    expect(input.value).toBe("half typed");
+
+    fireEvent.keyDown(input, { key: "Enter" });
+    await waitFor(() =>
+      expect(mock.sendMessage).toHaveBeenCalledWith(
+        THREAD,
+        "half typed",
+        [],
+        expect.objectContaining({ steer: false }),
+      ),
+    );
+    await waitFor(() => expect(input.value).toBe(""));
+    flushDrafts();
+    expect(readThreadDraft(HOST, THREAD)).toBe("");
   });
 });

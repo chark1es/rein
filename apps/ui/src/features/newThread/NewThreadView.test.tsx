@@ -144,6 +144,24 @@ vi.mock("@/hooks/use-media-query", () => ({
   useIsPhone: () => mock.phone,
 }));
 
+// Dictation stands in as a button that adds spoken words after the box's text,
+// the way a finished transcript lands through the button's onChange.
+vi.mock("@/features/voice/DictationButton", () => ({
+  DictationButton: ({
+    target,
+    onChange,
+  }: {
+    target: { current: HTMLTextAreaElement | null };
+    onChange: (value: string) => void;
+  }) => (
+    <button
+      type="button"
+      aria-label="Test dictation"
+      onClick={() => onChange(`${target.current?.value ?? ""} spoken words`)}
+    />
+  ),
+}));
+
 vi.mock("@/features/attachments/use-attachments", () => ({
   // One tray stands in for all of them; it remembers which key it is showing.
   useAttachmentDrafts: (key: string) => {
@@ -2494,6 +2512,27 @@ describe("NewThreadView drafts", () => {
       await waitFor(() => expect(mock.createThread).toHaveBeenCalledTimes(2));
       expect(mock.createThread.mock.calls[1]?.[0]).toMatchObject({ prompt: "first task" });
       await waitFor(() => expect(textarea().value).toBe(""));
+    });
+
+    it("starts dictated words added during a recall and clears the draft", async () => {
+      earlierPrompt();
+      mock.createThread.mockResolvedValue(true);
+      await ready();
+      fireEvent.change(textarea(), { target: { value: "half-written idea" } });
+      fireEvent.keyDown(textarea(), { key: "ArrowUp" });
+      expect(textarea().value).toBe("run the tests");
+      // The words land in the recalled prompt: the box is the draft again.
+      fireEvent.click(screen.getByRole("button", { name: "Test dictation" }));
+      expect(textarea().value).toBe("run the tests spoken words");
+      fireEvent.keyDown(textarea(), { key: "Enter" });
+      await waitFor(() => expect(mock.createThread).toHaveBeenCalledTimes(1));
+      expect(mock.createThread.mock.calls[0]?.[0]).toMatchObject({
+        prompt: "run the tests spoken words",
+      });
+      // Nothing is offered again: the box and the slot's draft are empty.
+      await waitFor(() => expect(textarea().value).toBe(""));
+      flushDrafts();
+      expect(readNewThreadDraft("host_a", DEFAULT_NEW_THREAD_WORKSPACE)).toBe("");
     });
 
     it("stashes a refused background start when the draft already has new text", async () => {
