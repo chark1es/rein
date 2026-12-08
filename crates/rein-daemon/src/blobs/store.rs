@@ -560,6 +560,48 @@ impl BlobStore {
         row_to_info(&row)
     }
 
+    /// Metadata and the whole content of one committed blob, for the daemon's
+    /// own use (a dictation recording it transcribes).
+    pub async fn read(&self, id: &AttachmentId) -> Result<(BlobInfo, Vec<u8>), BlobError> {
+        let info = self.info(id).await?;
+        let path = self.blob_path(id);
+        let bytes = tokio::task::spawn_blocking(move || std::fs::read(path))
+            .await
+            .map_err(|error| BlobError::Io(std::io::Error::other(error)))??;
+        Ok((info, bytes))
+    }
+
+    /// Deletes a committed blob now if nothing uses it: no thread references
+    /// it and no send holds it. A dictation recording is gone once its text
+    /// is back, instead of waiting for the sweep. Returns whether it went.
+    pub async fn discard_if_unused(&self, id: &AttachmentId) -> Result<bool, BlobError> {
+        let mut transaction = self.pool.begin().await?;
+        let deleted = sqlx::query(
+            "DELETE FROM blobs WHERE id = ? AND refcount <= 0 \
+             AND NOT EXISTS (SELECT 1 FROM blob_holds WHERE blob_id = ?) \
+             AND NOT EXISTS (SELECT 1 FROM blob_thread_refs WHERE blob_id = ? AND refs > 0)",
+        )
+        .bind(id.as_str())
+        .bind(id.as_str())
+        .bind(id.as_str())
+        .execute(&mut *transaction)
+        .await?
+        .rows_affected()
+            > 0;
+        if deleted {
+            sqlx::query("DELETE FROM blob_thread_refs WHERE blob_id = ?")
+                .bind(id.as_str())
+                .execute(&mut *transaction)
+                .await?;
+        }
+        transaction.commit().await?;
+        if deleted {
+            let _ = std::fs::remove_file(self.blob_path(id));
+            let _ = std::fs::remove_file(self.thumbnail_path(id));
+        }
+        Ok(deleted)
+    }
+
     /// Metadata and bytes for a `GetBlob` response.
     pub async fn download(
         &self,

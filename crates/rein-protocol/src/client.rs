@@ -2126,6 +2126,24 @@ pub enum ClientRequest {
         /// New settings.
         settings: crate::text_generation::TextGenerationSettingsUpdate,
     },
+    /// Read which text generator transcribes dictation on this host.
+    GetDictationSettings,
+    /// Pick the text generator and model that transcribe dictation. Needs
+    /// the `admin` scope.
+    SetDictationSettings {
+        /// New settings.
+        settings: crate::text_generation::DictationSettings,
+    },
+    /// Transcribe one recording with the host's dictation settings.
+    ///
+    /// The client uploads the audio first ([`Self::BeginUpload`]); the daemon
+    /// sends it to the configured endpoint with the key it stores, answers
+    /// [`crate::ResponseBody::Transcription`], and deletes the recording
+    /// unless something else already uses the same bytes.
+    TranscribeAudio {
+        /// Content address of the uploaded recording.
+        blob: AttachmentId,
+    },
     /// Rename a thread. A generated title never replaces this name.
     RenameThread {
         /// Thread to rename.
@@ -2367,6 +2385,7 @@ impl ClientRequest {
             | Self::ListDirectDevices
             | Self::ListTextGenerators
             | Self::GetTextGenerationSettings
+            | Self::GetDictationSettings
             | Self::GetGuestSharing { .. }
             | Self::GetGuestSettings
             | Self::GetAgentAlertSettings
@@ -2407,6 +2426,7 @@ impl ClientRequest {
             | Self::GitPush { .. }
             | Self::GenerateGitCommitMessage { .. }
             | Self::GeneratePullRequestText { .. }
+            | Self::TranscribeAudio { .. }
             | Self::ForgeRerunChecks { .. }
             | Self::ForgeReply { .. }
             | Self::ForgeComment { .. }
@@ -2513,6 +2533,7 @@ impl ClientRequest {
             | Self::RemoveTextGenerator { .. }
             | Self::TestTextGenerator { .. }
             | Self::SetTextGenerationSettings { .. }
+            | Self::SetDictationSettings { .. }
             | Self::ShareThreadWithGuest { .. }
             | Self::StopGuestSharing { .. }
             | Self::SetGuestSettings { .. }
