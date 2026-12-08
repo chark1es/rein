@@ -7409,14 +7409,14 @@ async fn names_people_gave_before_the_upgrade_survive_and_made_up_ones_are_repla
         .await;
         assert_eq!(status, StatusCode::OK, "{body}");
     }
-    let name = |actor: &Actor| {
-        let state = &state;
-        let id = actor.device.id.to_string();
-        async move { listed_device(state, &renamed, &id).await["name"].clone() }
-    };
-    assert_eq!(name(&renamed).await, "Work phone");
-    assert_eq!(name(&automatic).await, "Reported");
-    assert_eq!(name(&older).await, "Reported");
+    for (actor, expected) in [
+        (&renamed, "Work phone"),
+        (&automatic, "Reported"),
+        (&older, "Reported"),
+    ] {
+        let listed = listed_device(&state, &renamed, &actor.device.id.to_string()).await;
+        assert_eq!(listed["name"], expected, "{listed}");
+    }
 }
 
 #[tokio::test]
