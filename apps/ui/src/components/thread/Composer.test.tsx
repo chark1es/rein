@@ -27,6 +27,7 @@ const mock = vi.hoisted(() => {
   const restoreAttachments = vi.fn((attachments: typeof restoredAttachments) => {
     restoredAttachments.push(...attachments);
   });
+  const clearTray = vi.fn(() => undefined);
   /** Each tray `discard` records the tray it was bound to and the item ids. */
   const discarded: { threadId: string; keys: readonly string[] }[] = [];
   /**
@@ -74,6 +75,7 @@ const mock = vi.hoisted(() => {
   return {
     state,
     restoredAttachments,
+    clearTray,
     sendMessage:
       vi.fn<
         (
@@ -124,7 +126,7 @@ const mock = vi.hoisted(() => {
       onInputChange: () => undefined,
       remove: () => undefined,
       retry: () => undefined,
-      clear: () => undefined,
+      clear: clearTray,
       prepareSubmit: async () => {
         prepare.calls.push(threadId);
         const items = [...restoredAttachments];
@@ -189,7 +191,7 @@ import {
 } from "@/lib/composerReferences";
 import { draftStorageKey, flushDrafts, readThreadDraft, writeThreadDraft } from "@/lib/drafts";
 import { setLocalePreference } from "@/lib/i18n";
-import { resetStashMemory } from "@/lib/promptStash";
+import { readStashes, resetStashMemory, stashKey } from "@/lib/promptStash";
 import { Composer } from "./Composer";
 
 const HOST = "host_ui";
@@ -2689,6 +2691,37 @@ describe("Composer harness commands, references and stash (ADR-111)", () => {
     typeInto(input, "");
     fireEvent.keyDown(input, { key: "s", code: "KeyS", ctrlKey: true });
     expect(input.value).toBe("an earlier prompt");
+  });
+
+  it("stashes a recalled prompt alone and leaves the draft's files and chips", async () => {
+    mock.state.logs[THREAD] = log(["an earlier prompt"]);
+    mock.state.threads = { thr_other: { ...summary, thread_id: "thr_other", title: "Other" } };
+    mock.restoredAttachments.push({
+      id: "blob_draft",
+      name: "draft.png",
+      mime: "image/png",
+      size: 4,
+      local_path: "/tmp/draft.png",
+    });
+    renderComposer();
+    const input = textarea();
+    typeInto(input, "my draft");
+    fireEvent.paste(input, {
+      clipboardData: { files: [], getData: () => "https://relay.example/app/t/thr_other" },
+    });
+    expect(screen.getByRole("list", { name: /Referenced threads/ })).toBeTruthy();
+    input.setSelectionRange(0, 0);
+    fireEvent.keyDown(input, { key: "ArrowUp" });
+    expect(input.value).toBe("an earlier prompt");
+    mock.clearTray.mockClear();
+
+    fireEvent.keyDown(input, { key: "s", code: "KeyS", ctrlKey: true });
+
+    expect(input.value).toBe("my draft");
+    expect(mock.clearTray).not.toHaveBeenCalled();
+    expect(screen.getByRole("list", { name: /Referenced threads/ })).toBeTruthy();
+    const [stashed] = readStashes(stashKey("thread", HOST, THREAD));
+    expect(stashed).toMatchObject({ text: "an earlier prompt", attachments: [], references: [] });
   });
 
   it("keeps a waiting stash when another prompt is stashed, and brings back the newest", async () => {

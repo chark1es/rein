@@ -1086,12 +1086,16 @@ export function NewThreadView() {
     );
     if (action === "none") return;
     if (action === "stash") {
+      // A recalled prompt is on screen, not the draft: stash the recalled
+      // text alone. The tray and chips belong to the draft recall preserved
+      // in the slot, so they stay with it.
+      const recalled = editor.history.current.index >= 0;
       // Files still uploading or failed cannot be kept by reference.
-      if (attachments.uploading || attachments.failed) return;
+      if (!recalled && (attachments.uploading || attachments.failed)) return;
       const kept = pushStash(draftStashKey, {
         text: prompt,
-        attachments: attachments.attachments,
-        references: [...references],
+        attachments: recalled ? [] : attachments.attachments,
+        references: recalled ? [] : [...references],
         at: Date.now(),
       });
       // A full list, or a stash that can't be read back, leaves the draft as it was.
@@ -1105,17 +1109,17 @@ export function NewThreadView() {
         });
         return;
       }
-      // A recalled prompt was on screen, not the draft: the draft recall
-      // preserved in the slot comes back instead of being erased.
-      const recalled = editor.history.current.index >= 0;
       editor.resetHistory();
-      if (recalled) setPrompt(draftSession().snapshot().text);
-      else {
+      if (recalled) {
+        // The draft recall preserved in the slot comes back, with its files
+        // and chips untouched.
+        setPrompt(draftSession().snapshot().text);
+      } else {
         setPrompt("");
         draftSession().setText("");
+        attachments.clear();
+        setReferences([]);
       }
-      attachments.clear();
-      setReferences([]);
       return;
     }
     const saved = popStash(draftStashKey);

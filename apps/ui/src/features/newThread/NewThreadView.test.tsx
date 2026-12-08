@@ -2604,6 +2604,35 @@ describe("NewThreadView drafts", () => {
       expect(readNewThreadDraft("host_a", DEFAULT_NEW_THREAD_WORKSPACE)).toBe("half-written idea");
     });
 
+    it("stashes a recalled prompt alone and leaves the draft's files and chips", async () => {
+      earlierPrompt();
+      resetReferenceMemory();
+      const refsKey = referencesKey("new-thread", "host_a", DEFAULT_NEW_THREAD_WORKSPACE);
+      const chip = { kind: "thread" as const, threadId: "thr_a", host: "host_a", title: "Alpha" };
+      writeReferences(refsKey, [chip]);
+      const file = { id: "blob_draft", name: "draft.png", mime: "image/png", size: 4 };
+      const before = { files: mock.attachments.attachments, clear: mock.attachments.clear };
+      const clear = vi.fn();
+      mock.attachments.attachments = [file];
+      mock.attachments.clear = clear;
+      try {
+        await ready();
+        fireEvent.change(textarea(), { target: { value: "half-written idea" } });
+        fireEvent.keyDown(textarea(), { key: "ArrowUp" });
+        expect(textarea().value).toBe("run the tests");
+        fireEvent.keyDown(textarea(), { key: "s", code: "KeyS", ctrlKey: true });
+
+        expect(textarea().value).toBe("half-written idea");
+        expect(clear).not.toHaveBeenCalled();
+        expect(readReferences(refsKey)).toEqual([chip]);
+        const [stashed] = readStashes(stashKey("new-thread", "host_a", DEFAULT_NEW_THREAD_WORKSPACE));
+        expect(stashed).toMatchObject({ text: "run the tests", attachments: [], references: [] });
+      } finally {
+        mock.attachments.attachments = before.files;
+        mock.attachments.clear = before.clear;
+      }
+    });
+
     it("keeps a waiting stash when another prompt is stashed", async () => {
       await ready();
       const stash = () => fireEvent.keyDown(textarea(), { key: "s", code: "KeyS", ctrlKey: true });
