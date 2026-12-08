@@ -14,6 +14,7 @@ import * as React from "react";
 import { useTranslation } from "react-i18next";
 
 import { useIsPhone } from "@/hooks/use-media-query";
+import { useOpenAfterMount } from "@/hooks/use-open-after-mount";
 import { skipReducedSheetMotion } from "@/lib/sheet-motion";
 import { cn } from "@/lib/utils";
 
@@ -27,13 +28,17 @@ function useDialogSheet(): boolean {
 
 type DialogProps = DialogPrimitiveProps;
 
-/** A modal task. On the phone layout it presents as a bottom sheet. */
-function Dialog({ presentation, ...props }: DialogProps) {
+/**
+ * A modal task. On the phone layout it presents as a bottom sheet. One that
+ * is rendered already open still animates in (`useOpenAfterMount`).
+ */
+function Dialog({ presentation, open, defaultOpen, onOpenChange, ...props }: DialogProps) {
   const phone = useIsPhone();
   const sheet = presentation === "sheet" || (presentation !== "dialog" && phone);
+  const openProps = useOpenAfterMount({ open, defaultOpen, onOpenChange });
   return (
     <DialogSheetContext value={sheet}>
-      <DialogPrimitive presentation={sheet ? "sheet" : "dialog"} {...props} />
+      <DialogPrimitive presentation={sheet ? "sheet" : "dialog"} {...props} {...openProps} />
     </DialogSheetContext>
   );
 }
