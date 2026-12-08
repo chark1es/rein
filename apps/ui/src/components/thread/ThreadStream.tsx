@@ -1,4 +1,4 @@
-import { useVirtualizer } from "@tanstack/react-virtual";
+import { observeElementRect, useVirtualizer } from "@tanstack/react-virtual";
 import { CircleCheckIcon, RotateCcwIcon, XIcon } from "lucide-react";
 import { useEffect, useMemo, useRef } from "react";
 import { useTranslation } from "react-i18next";
@@ -16,6 +16,7 @@ import type { MessageItem, PendingMessage, StreamTurn } from "@/lib/store/projec
 import { isRealTurn } from "@/lib/store/projection";
 import { cn } from "@/lib/utils";
 import { QueuedTurn } from "./QueuedTurn";
+import { measuredOrViewport } from "./streamRect";
 import { TurnBlock } from "./TurnBlock";
 
 type Row =
@@ -152,6 +153,11 @@ export function ThreadReceipt({ summary, turns }: { summary: ThreadSummary; turn
   );
 }
 
+/** The window's height, or 0 where there is no window. */
+function viewportHeight(): number {
+  return typeof window === "undefined" ? 0 : window.innerHeight;
+}
+
 export function ThreadStream({
   threadId,
   summary,
@@ -221,6 +227,13 @@ export function ThreadStream({
     paddingStart: isPhone ? 8 : 28,
     paddingEnd: 20,
     getItemKey: (index) => rows[index]?.key ?? index,
+    // A scroller that measures 0 tall would get no rows at all (see
+    // `measuredOrViewport`); the thread is never drawn as an empty stream.
+    initialRect: measuredOrViewport({ width: 0, height: 0 }, viewportHeight()),
+    observeElementRect: (instance, callback) =>
+      observeElementRect(instance, (rect) =>
+        callback(measuredOrViewport(rect, viewportHeight())),
+      ),
   });
 
   const lastRow = rows[rows.length - 1];
