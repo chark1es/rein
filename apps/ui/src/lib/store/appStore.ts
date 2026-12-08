@@ -88,6 +88,7 @@ import {
   type PendingMessage,
   type ThreadLog,
 } from "./projection";
+import { forgetStreamPlaces } from "./streamPlaces";
 
 export type Theme = "light" | "dark" | "system";
 
@@ -1503,6 +1504,8 @@ export function cacheTarget(): string | null {
 function dropShownView(): void {
   warmOnly.length = 0;
   openedOrder.length = 0;
+  // A place belongs to a thread on the computer it was read from.
+  forgetStreamPlaces();
   viewGeneration += 1;
   viewHostKey = null;
   lastLiveHostKey = null;

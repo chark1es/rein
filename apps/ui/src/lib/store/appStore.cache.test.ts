@@ -293,6 +293,14 @@ describe("boot from saved threads", () => {
 
   it("drops the saved view when the person switches to another computer", async () => {
     const app = await boot(await savedCache(), "t1");
+    const places = await import("./streamPlaces");
+    places.rememberPlace("host_a", "t1", {
+      atBottom: false,
+      anchorKey: "u1",
+      anchorDelta: 0,
+      focusTurn: 0,
+      measurements: [],
+    });
     expect(app.getState().savedData).not.toBeNull();
     fake.active.current = { machineId: "m_2" };
     app.restartConnection();
@@ -303,6 +311,8 @@ describe("boot from saved threads", () => {
     expect(state.threads).toEqual({});
     expect(state.logs).toEqual({});
     expect(state.lastSyncAt).toBeNull();
+    // Where the reader left the old computer's threads goes with them.
+    expect(places.recallPlace("host_a", "t1")).toBeUndefined();
   });
 });
 

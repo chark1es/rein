@@ -23,9 +23,23 @@ vi.mock("@/hooks/use-media-query", () => ({
 vi.mock("@/features/attachments/MessageAttachments", () => ({ MessageAttachments: () => null }));
 vi.mock("@tanstack/react-virtual", () => ({
   observeElementRect: () => undefined,
-  useVirtualizer: ({ count }: { count: number }) => ({
+  useVirtualizer: ({
+    count,
+    getItemKey,
+    paddingStart,
+  }: {
+    count: number;
+    getItemKey: (index: number) => string | number;
+    paddingStart: number;
+  }) => ({
     getVirtualItems: () => Array.from({ length: count }, (_, index) => ({ index, key: index })),
     getTotalSize: () => count * 160,
+    // Every row unmeasured, at the 160 px estimate.
+    getVirtualItemForOffset: (offset: number) => {
+      if (count === 0) return undefined;
+      const index = Math.min(count - 1, Math.max(0, Math.floor((offset - paddingStart) / 160)));
+      return { index, key: getItemKey(index), start: paddingStart + index * 160, size: 160 };
+    },
     measureElement: () => undefined,
     scrollToIndex: virtual.scrollToIndex,
     scrollToOffset: virtual.scrollToOffset,
@@ -36,11 +50,12 @@ vi.mock("@tanstack/react-virtual", () => ({
   }),
 }));
 
-import { forgetStreamPlaces, ThreadStream } from "./ThreadStream";
+import { forgetStreamPlaces } from "@/lib/store/streamPlaces";
+import { ThreadStream } from "./ThreadStream";
 
-function turns(threadId: string, count: number): StreamTurn[] {
+function turns(threadId: string, count: number, from = 0): StreamTurn[] {
   return Array.from({ length: count }, (_, index) => ({
-    id: `${threadId}_turn_${index}`,
+    id: `${threadId}_turn_${from + index}`,
     startedAt: "2026-11-18T09:00:00Z",
     status: "completed" as const,
     items: [],
@@ -49,10 +64,10 @@ function turns(threadId: string, count: number): StreamTurn[] {
   }));
 }
 
-function summary(threadId: string): ThreadSummary {
+function summary(threadId: string, host = "host_1"): ThreadSummary {
   return {
     thread_id: threadId,
-    host: "host_1",
+    host,
     harness: "codex",
     // Working: the receipt under a finished thread is not what this tests.
     agent_state: "thinking",
@@ -64,13 +79,17 @@ function summary(threadId: string): ThreadSummary {
 
 const noop = () => {};
 
-function stream(threadId: string, count: number) {
+function stream(
+  threadId: string,
+  count: number,
+  { host = "host_1", from = 0, ids = threadId }: { host?: string; from?: number; ids?: string } = {},
+) {
   return (
     <ThreadStream
-      key={threadId}
+      key={`${host}:${threadId}`}
       threadId={threadId}
-      summary={summary(threadId)}
-      turns={turns(threadId, count)}
+      summary={summary(threadId, host)}
+      turns={turns(ids, count, from)}
       pending={[]}
       onReply={noop}
     />
@@ -81,6 +100,7 @@ afterEach(() => {
   cleanup();
   forgetStreamPlaces();
   vi.clearAllMocks();
+  virtual.offset = 0;
 });
 
 /** Scrolls the stream away from its end, as a reader going back up does. */
@@ -113,5 +133,43 @@ describe("ThreadStream place per thread (ADR-114)", () => {
     rerender(stream("a", 10));
     expect(virtual.scrollToOffset).toHaveBeenCalledWith(1_200);
     expect(virtual.scrollToIndex).not.toHaveBeenCalledWith(9, { align: "end" });
+  });
+
+  // Left 1,200 px down with 28 px of padding above the rows: 52 px into the
+  // eighth turn (index 7).
+  function leaveScrolledUp(container: HTMLElement, rerender: (ui: React.ReactElement) => void) {
+    scrollUp(container);
+    virtual.offset = 1_200;
+    rerender(stream("b", 6));
+    virtual.scrollToIndex.mockClear();
+    virtual.scrollToOffset.mockClear();
+  }
+
+  it("keeps the place on its turn when earlier turns left the log", () => {
+    const { container, rerender } = render(stream("a", 10));
+    leaveScrolledUp(container, rerender);
+
+    // Read again with only its newest seven turns: turn 7 is now the fifth row.
+    rerender(stream("a", 7, { from: 3 }));
+    expect(virtual.scrollToOffset).toHaveBeenCalledWith(28 + 4 * 160 + 52);
+  });
+
+  it("opens at its end when the turn it was left on is gone", () => {
+    const { container, rerender } = render(stream("a", 10));
+    leaveScrolledUp(container, rerender);
+
+    // Rebuilt with other turns (an edit cut them, or another log).
+    rerender(stream("a", 4, { ids: "other" }));
+    expect(virtual.scrollToOffset).not.toHaveBeenCalled();
+    expect(virtual.scrollToIndex).toHaveBeenCalledWith(3, { align: "end" });
+  });
+
+  it("keeps each computer's thread of the same id apart", () => {
+    const { container, rerender } = render(stream("a", 10));
+    leaveScrolledUp(container, rerender);
+
+    rerender(stream("a", 10, { host: "host_2" }));
+    expect(virtual.scrollToOffset).not.toHaveBeenCalled();
+    expect(virtual.scrollToIndex).toHaveBeenCalledWith(9, { align: "end" });
   });
 });
