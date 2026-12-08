@@ -5243,7 +5243,7 @@ mod tests {
     fn transcript_detail_types_are_the_events_left_out() {
         let thread = ThreadId::new("th");
         let turn = TurnId::new("turn");
-        for event in [
+        let detail = [
             Event::MessageDelta {
                 thread_id: thread.clone(),
                 turn_id: turn.clone(),
@@ -5261,19 +5261,47 @@ mod tests {
                 },
                 at: None,
             },
+            Event::ToolCall {
+                thread_id: thread.clone(),
+                turn_id: turn.clone(),
+                tool_call: rein_protocol::ToolCall {
+                    tool_call_id: "call".into(),
+                    name: "Bash".into(),
+                    status: rein_protocol::ToolCallStatus::Running,
+                    summary: "ls".into(),
+                    input: None,
+                    output: None,
+                    started_at: Utc::now(),
+                    completed_at: None,
+                    stats: None,
+                },
+            },
             Event::Plan {
                 thread_id: thread.clone(),
                 turn_id: turn.clone(),
                 entries: Vec::new(),
             },
-        ] {
-            let kind = serde_json::to_value(&event).unwrap()["type"]
+        ];
+        // Each kind the live filter leaves out is in the SQL list, and the
+        // list names nothing else: a kind renamed or added on one side only
+        // fails here.
+        let mut left_out = Vec::new();
+        for event in &detail {
+            let kind = serde_json::to_value(event).unwrap()["type"]
                 .as_str()
                 .unwrap()
                 .to_owned();
             assert!(TRANSCRIPT_DETAIL_TYPES.contains(&kind.as_str()), "{kind}");
-            assert_eq!(transcript_detail_of(&event), Some(&thread));
+            assert_eq!(transcript_detail_of(event), Some(&thread));
+            left_out.push(kind);
         }
+        left_out.sort();
+        let mut listed: Vec<String> = TRANSCRIPT_DETAIL_TYPES
+            .iter()
+            .map(|kind| (*kind).to_owned())
+            .collect();
+        listed.sort();
+        assert_eq!(left_out, listed);
         let started = Event::TurnStarted {
             thread_id: thread.clone(),
             turn_id: turn,
