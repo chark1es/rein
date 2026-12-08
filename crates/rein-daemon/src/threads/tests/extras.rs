@@ -427,7 +427,10 @@ async fn a_side_chat_started_while_a_move_reads_the_family_never_stays_behind() 
         // The side chat was still answering: the move saw it and refused.
         Err(error) => {
             assert!(error.to_string().contains("side chat"), "{error}");
-            assert_eq!(parent.workspace_path, workspace.path().display().to_string());
+            assert_eq!(
+                parent.workspace_path,
+                workspace.path().display().to_string()
+            );
         }
         Ok(_) => assert_eq!(parent.workspace_path, target_path),
     }

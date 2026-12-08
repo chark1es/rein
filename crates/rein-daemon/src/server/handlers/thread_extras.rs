@@ -417,7 +417,9 @@ mod tests {
         let (thread_id, folder) = finished(state, std::path::Path::new(""), true).await;
 
         // The thread cannot be written: the project this request added goes.
-        state.manager.fail_next_append("injected journal write failure");
+        state
+            .manager
+            .fail_next_append("injected journal write failure");
         turn_chat_into_project(state, &thread_id)
             .await
             .expect_err("the flip failed");
@@ -445,7 +447,9 @@ mod tests {
             )
             .await
             .expect("add the folder first");
-        state.manager.fail_next_append("injected journal write failure");
+        state
+            .manager
+            .fail_next_append("injected journal write failure");
         turn_chat_into_project(state, &thread_id)
             .await
             .expect_err("the flip failed again");
