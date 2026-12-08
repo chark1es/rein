@@ -1479,6 +1479,24 @@ describe("Composer @ file picker", () => {
     typeInto(input, "@zzz");
     expect(await screen.findByText("No files match “zzz”.")).toBeTruthy();
   });
+
+  it("uses the folder-less sentences in a chat thread, not the host's name", async () => {
+    stubWorkspaceFiles([]);
+    renderComposer({ workspace_path: "" });
+    const input = textarea();
+    typeInto(input, "@");
+    expect(
+      await screen.findByText("This chat has no project folder, so there are no files to mention."),
+    ).toBeTruthy();
+    expect(screen.queryByText(`No files in ${HOST}.`)).toBeNull();
+
+    typeInto(input, "#");
+    expect(
+      await screen.findByText(
+        "This chat has no project folder, so there are no pull requests to mention.",
+      ),
+    ).toBeTruthy();
+  });
 });
 
 describe("Composer / command menu", () => {

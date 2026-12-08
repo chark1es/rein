@@ -680,8 +680,11 @@ export function useComposerEditor(options: ComposerEditorOptions) {
             : menu.trigger.kind === "pr"
               ? pulls.error
               : null,
-        workspaceName:
-          workspace?.workspace.split("/").filter(Boolean).pop() ?? workspace?.host ?? "",
+        // A chat thread's workspace is "": no folder to name, so the menu
+        // uses its folder-less sentences rather than naming the host.
+        workspaceName: workspace?.workspace
+          ? (workspace.workspace.split("/").filter(Boolean).pop() ?? workspace.host)
+          : "",
         query: menu.trigger.query,
         indexedCount: fileIndex.files.length,
         truncated: menu.trigger.kind === "file" && fileIndex.truncated,
