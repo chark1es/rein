@@ -10921,7 +10921,7 @@ button.q-upd-notes {
   font-size: 13px;
   line-height: 18px;
 }
-.q-device-notice-row > .q-icon {
+.q-device-notice .q-device-notice-row > .q-icon {
   flex: none;
   color: var(--accent-tx);
 }
@@ -10949,7 +10949,7 @@ button.q-upd-notes {
   font-weight: 600;
   letter-spacing: -0.015em;
 }
-.q-approval-wait p {
+.q-main .q-approval-wait p {
   margin: 0;
   color: var(--fg-2);
 }
@@ -10993,7 +10993,7 @@ button.q-upd-notes {
   align-items: center;
   gap: 10px;
 }
-.q-approve-who > .q-icon {
+.q-approve .q-approve-who > .q-icon {
   color: var(--fg-3);
 }
 .q-approve-name {

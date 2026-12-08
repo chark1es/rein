@@ -71,7 +71,9 @@ describe("approving a computer from the link `reind up` printed (ADR-117)", () =
     await act(async () => {
       render(<ApproveComputerPage />);
     });
-    expect(screen.getByRole("alert").textContent).toContain("No computer is waiting with that code");
+    expect(screen.getByRole("alert").textContent).toContain(
+      "No computer is waiting with that code",
+    );
     expect(client.approveDeviceGrantByCode).not.toHaveBeenCalled();
   });
 
