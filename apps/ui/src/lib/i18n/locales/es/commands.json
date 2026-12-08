@@ -23,7 +23,8 @@
       "pin": "Fijar o desfijar el hilo",
       "steerQueuedMessage": "Dirigir el mensaje en cola más antiguo",
       "editQueuedMessage": "Editar el mensaje en cola más reciente",
-      "undo": "Deshacer la última acción del hilo"
+      "undo": "Deshacer la última acción del hilo",
+      "find": "Buscar en el hilo"
     },
     "settings": {
       "open": "Ajustes"
@@ -36,7 +37,9 @@
       "pulls": "Ir a los pull requests",
       "issues": "Ir a los issues",
       "usage": "Ir al uso",
-      "tools": "Ir a los servidores MCP y skills"
+      "tools": "Ir a los servidores MCP y skills",
+      "back": "Atrás",
+      "forward": "Adelante"
     },
     "approval": {
       "approve": "Aprobar la acción pendiente",
@@ -68,7 +71,8 @@
       "toggle": "Alternar panel derecho",
       "changes": "Mostrar cambios",
       "subagents": "Mostrar subagentes",
-      "files": "Buscar un archivo"
+      "files": "Buscar un archivo",
+      "maximize": "Maximizar el panel derecho"
     },
     "view": {
       "toggle": "Cambiar entre hilo e IDE"
@@ -77,12 +81,10 @@
       "toggle": "Alternar terminal",
       "focusControls": "Enfocar los controles de la terminal"
     },
-    "thread.find": "Buscar en el hilo",
-    "nav.back": "Atrás",
-    "nav.forward": "Adelante",
-    "focus.next": "Enfocar el área siguiente",
-    "focus.previous": "Enfocar el área anterior",
-    "panel.maximize": "Maximizar el panel derecho"
+    "focus": {
+      "next": "Enfocar el área siguiente",
+      "previous": "Enfocar el área anterior"
+    }
   },
   "palette": {
     "title": "Paleta de comandos",

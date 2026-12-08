@@ -23,7 +23,8 @@
       "pin": "Pin or unpin thread",
       "steerQueuedMessage": "Steer the oldest queued message",
       "editQueuedMessage": "Edit the newest queued message",
-      "undo": "Undo the last thread action"
+      "undo": "Undo the last thread action",
+      "find": "Find in thread"
     },
     "settings": {
       "open": "Settings"
@@ -36,7 +37,9 @@
       "pulls": "Go to pull requests",
       "issues": "Go to issues",
       "usage": "Go to usage",
-      "tools": "Go to MCP servers and skills"
+      "tools": "Go to MCP servers and skills",
+      "back": "Back",
+      "forward": "Forward"
     },
     "approval": {
       "approve": "Approve pending action",
@@ -68,7 +71,8 @@
       "toggle": "Toggle right panel",
       "changes": "Show changes",
       "subagents": "Show subagents",
-      "files": "Find a file"
+      "files": "Find a file",
+      "maximize": "Maximize right panel"
     },
     "view": {
       "toggle": "Switch thread and IDE"
@@ -77,12 +81,10 @@
       "toggle": "Toggle terminal",
       "focusControls": "Focus terminal controls"
     },
-    "thread.find": "Find in thread",
-    "nav.back": "Back",
-    "nav.forward": "Forward",
-    "focus.next": "Focus next area",
-    "focus.previous": "Focus previous area",
-    "panel.maximize": "Maximize right panel"
+    "focus": {
+      "next": "Focus next area",
+      "previous": "Focus previous area"
+    }
   },
   "palette": {
     "title": "Command palette",
