@@ -35,9 +35,9 @@ import { openSideChatAsk } from "@/features/sideChats/sideChatStore";
 import { openArrange } from "@/features/threads/arrange";
 import { openCustomSnooze } from "@/features/threads/customSnooze";
 import {
+  canTurnIntoProject,
   openMoveThread,
   regenerateTitle,
-  canTurnIntoProject,
   turnChatIntoProject,
   useThreadExtras,
 } from "@/features/threads/extras";

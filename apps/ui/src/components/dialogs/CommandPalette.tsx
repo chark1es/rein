@@ -58,9 +58,9 @@ import { useMemoryOn } from "@/features/memory/store";
 import { openSideChatAsk } from "@/features/sideChats/sideChatStore";
 import { openCustomSnooze } from "@/features/threads/customSnooze";
 import {
+  canTurnIntoProject,
   openMoveThread,
   regenerateTitle,
-  canTurnIntoProject,
   turnChatIntoProject,
   useThreadExtras,
 } from "@/features/threads/extras";
