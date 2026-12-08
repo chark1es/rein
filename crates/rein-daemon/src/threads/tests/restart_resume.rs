@@ -469,7 +469,7 @@ async fn the_conditions_that_wait_for_continue_block_the_automatic_pass() {
     let stopped = cut_short(HarnessKind::Codex, true, false).await;
     let (fake, prompts) = finishing_fake(HarnessKind::Codex, true).with_sent_prompts();
     let second = reopen(fake, &stopped, true).await;
-    let settings = second.inner.options.settings.clone();
+    let settings = second.inner.options.settings;
     let now = second.now();
     let handle = second
         .inner
