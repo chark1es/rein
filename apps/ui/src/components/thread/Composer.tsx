@@ -642,8 +642,12 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
         pushToast({ variant: "error", title: t("stash.full", { count: MAX_STASHES }) });
         return;
       }
+      // A recalled prompt was on screen, not the draft: the draft recall
+      // preserved in storage comes back instead of being erased.
+      const recalled = editor.history.current.index >= 0;
       editor.resetHistory();
-      update("");
+      if (recalled) setText(readThreadDraft(summary.host, summary.thread_id));
+      else update("");
       attachments.clear();
       setReferences([]);
       requestAnimationFrame(autosize);

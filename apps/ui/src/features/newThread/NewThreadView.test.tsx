@@ -2522,6 +2522,18 @@ describe("NewThreadView drafts", () => {
       expect(textarea().value).toBe("later");
     });
 
+    it("stashes a recalled prompt and keeps the saved draft", async () => {
+      earlierPrompt();
+      await ready();
+      fireEvent.change(textarea(), { target: { value: "half-written idea" } });
+      fireEvent.keyDown(textarea(), { key: "ArrowUp" });
+      expect(textarea().value).toBe("run the tests");
+      fireEvent.keyDown(textarea(), { key: "s", code: "KeyS", ctrlKey: true });
+      expect(textarea().value).toBe("half-written idea");
+      flushDrafts();
+      expect(readNewThreadDraft("host_a", DEFAULT_NEW_THREAD_WORKSPACE)).toBe("half-written idea");
+    });
+
     it("keeps a waiting stash when another prompt is stashed", async () => {
       await ready();
       const stash = () => fireEvent.keyDown(textarea(), { key: "s", code: "KeyS", ctrlKey: true });

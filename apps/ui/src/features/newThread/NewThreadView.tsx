@@ -1093,9 +1093,15 @@ export function NewThreadView() {
         pushToast({ variant: "error", title: t("composer:stash.full", { count: MAX_STASHES }) });
         return;
       }
+      // A recalled prompt was on screen, not the draft: the draft recall
+      // preserved in the slot comes back instead of being erased.
+      const recalled = editor.history.current.index >= 0;
       editor.resetHistory();
-      setPrompt("");
-      draftSession().setText("");
+      if (recalled) setPrompt(draftSession().snapshot().text);
+      else {
+        setPrompt("");
+        draftSession().setText("");
+      }
       attachments.clear();
       setReferences([]);
       return;

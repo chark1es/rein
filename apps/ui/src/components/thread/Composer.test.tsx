@@ -2563,6 +2563,23 @@ describe("Composer harness commands, references and stash (ADR-111)", () => {
     expect(screen.queryByRole("button", { name: "Bring back the stashed prompt" })).toBeNull();
   });
 
+  it("stashes a recalled prompt and keeps the draft recall preserved", async () => {
+    mock.state.logs[THREAD] = log(["an earlier prompt"]);
+    renderComposer();
+    const input = textarea();
+    typeInto(input, "my draft");
+    input.setSelectionRange(0, 0);
+    fireEvent.keyDown(input, { key: "ArrowUp" });
+    expect(input.value).toBe("an earlier prompt");
+    fireEvent.keyDown(input, { key: "s", code: "KeyS", ctrlKey: true });
+    expect(input.value).toBe("my draft");
+    flushDrafts();
+    expect(readThreadDraft(HOST, THREAD)).toBe("my draft");
+    typeInto(input, "");
+    fireEvent.keyDown(input, { key: "s", code: "KeyS", ctrlKey: true });
+    expect(input.value).toBe("an earlier prompt");
+  });
+
   it("keeps a waiting stash when another prompt is stashed, and brings back the newest", async () => {
     renderComposer();
     const input = textarea();
