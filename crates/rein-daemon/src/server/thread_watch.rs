@@ -57,7 +57,10 @@ impl ThreadWatch {
     /// a watermark in its place, or nothing (a watermark went out recently).
     pub(super) fn frame(&self, seq: u64, event: Event, now: Instant) -> Option<ForwardFrame> {
         if self.follows(&event) {
-            return Some(ForwardFrame::durable(ServerFrame::Event { seq, event }, seq));
+            return Some(ForwardFrame::durable(
+                ServerFrame::Event { seq, event },
+                seq,
+            ));
         }
         let mut last = self
             .last_watermark

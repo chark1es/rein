@@ -1283,11 +1283,17 @@ async fn a_connection_that_follows_other_threads_gets_no_transcript_detail() {
     .await
     .expect("the quiet connection hears the turn end");
 
-    assert_eq!(detail_bytes, 0, "no transcript detail reached it: {kinds:?}");
+    assert_eq!(
+        detail_bytes, 0,
+        "no transcript detail reached it: {kinds:?}"
+    );
     assert!(kinds.contains(&"turn_started"), "{kinds:?}");
     assert!(kinds.contains(&"summary"), "{kinds:?}");
     assert!(watermarks >= 1, "a watermark stood in for the detail");
-    assert!(cursor > detail_seq, "the cursor passed the detail it never got");
+    assert!(
+        cursor > detail_seq,
+        "the cursor passed the detail it never got"
+    );
 
     // Following the thread brings its detail back, and `GetThread` still
     // returns its whole transcript.
