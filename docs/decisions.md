@@ -6626,17 +6626,30 @@ daemon. On Unix the same inheritance would have let a child read the app's contr
 - The daemon's own helpers name an empty stdin anyway: the git builders (`git_command`, the
   bounded runner), the untracked-files listing, the supervisor's `kill`/`taskkill`.
 - A bounded git call runs as its own process tree (`process_tree::ChildTree`): its own process
-  group on Unix, its own job object on Windows, created suspended so nothing escapes before it
-  joins, then resumed. A timeout ends the whole tree. The job is not kill-on-close, so a helper git
-  detaches on purpose after a normal exit (`gc --auto`) keeps running.
-- `ListWorktrees` and `GitStatus` answer from their own task, like commits and pushes already did.
-  Both only read, so their answers may overtake later frames.
+  group on Unix, its own job object on Windows. Standard Rust cannot create a process straight
+  into a job (`PROC_THREAD_ATTRIBUTE_JOB_LIST` needs `CommandExt::raw_attribute`, not stable), so
+  the child is created suspended, joins the job, then its one thread is resumed (found in a thread
+  snapshot, since `main_thread_handle` is not stable either). A resume that fails is retried
+  twice; then the never-run child is ended and spawned again without a job, with a warning, so the
+  git call still works. A timeout ends the whole tree. The job is not kill-on-close, so a helper
+  git detaches on purpose after a normal exit (`gc --auto`) keeps running.
+- Every tree is registered while it runs. A tree leads its own group or job, so the desktop app's
+  stop (a signal to the daemon's group, or ending its job) no longer reaches it; when `reind`
+  exits, `main` ends every tree still registered and refuses new ones. The registry is
+  process-wide, so this runs in `main`, not in the daemon's own shutdown (tests run several
+  daemons in one process).
+- `ListWorktrees`, `ClearWorktrees`, `SetWorktreeSettings` (which runs git in every project to
+  check the location) and `GitStatus` answer from their own task, like commits and pushes already
+  did. A settings save takes a ticket on the receive loop; a save that finishes after a later one
+  applied changes nothing, so the result is the same as saving in order.
 
 Tests: a re-run of the test binary plays the daemon, with its stdin a pipe the test holds open and
 a reader blocked on it; a probe through the git helper, a default spawn and a `ChildTree` must all
 see end-of-file at once, and the reader must still get the next control line. Without the fix the
-stand-in hangs. A killed tree takes a grandchild with it. An integration test makes `.git/HEAD` a
-FIFO so every git on that repository blocks, and the thread list must answer first.
+stand-in hangs. A killed tree takes a grandchild with it, and closing the registry ends a running
+tree and refuses the next. An integration test makes `.git/HEAD` a FIFO so every git on that
+repository blocks; with a worktree listing and a git status of that checkout in flight, the thread
+list must answer first.
 
 **The update.** The install side already did what T3 Code does: stop the backend, verify, install
 silently, relaunch, restart the backend if the install failed. The gap was the start: the shell
@@ -6644,18 +6657,26 @@ used whatever answered on port 47800. T3 Code never reuses a backend it did not 
 an earlier desktop left and starts its own. So before the first start of a launch the shell reads
 `/healthz` (version, running turns) and counts the processes that run this install's bundled
 `reind` but were not started by this launch (`leftovers`, the identity check the update stop
-uses). `takeover::decide`:
+uses). The identity also matches the names `reind update` moves the binary aside to in the same
+folder (`reind.old.exe`, `reind.failed.exe`, `reind.previous.exe`; no extension on Unix): Windows
+renames a running executable instead of replacing it, so such a daemon reports the moved-aside
+name as its image, as Linux reports a replaced one with ` (deleted)`. The leftovers are found by
+executable, so a daemon that holds the port but does not answer `/healthz` is still looked for;
+a process list that cannot be read is logged and the takeover skipped, never taken for "none".
+`takeover::decide`:
 
-- a leftover is stopped and this app's own daemon started: at once with no turn running, else in
-  the background once the last turn finishes (polled every 15 s), so a restart never stops a turn;
-  the old daemon is used meanwhile. It is done once per launch, so a bundled binary that is itself
-  old cannot cause a loop;
+- a leftover is stopped and this app's own daemon started: at once with no turn running or when
+  it does not answer, else in the background once the last turn finishes (polled every 15 s), so
+  a restart never stops a turn; the old daemon is used meanwhile. While waiting, a missed answer
+  is not taken for idle: only a free port, or four silent polls in a row with the port still held
+  (wedged), lets it go ahead. It is done once per launch, so a bundled binary that is itself old
+  cannot cause a loop;
 - with no leftover, the daemon belongs to another install (`reind` on `PATH`, a service): it is
   kept, and a different version is logged. Stopping it would fight whatever manages it; it updates
   itself through its own updater (ADR-095).
 
 **Rejected:** killing a child's tree by walking descendants after the fact (racy, and the
 launcher's child is already orphaned); a kill-on-close job (ends `gc --auto` after every normal
-run); asking before replacing a leftover (no turn is ever stopped, so there is nothing to ask);
+run); `PROC_THREAD_ATTRIBUTE_JOB_LIST` (needs an unstable standard-library API); asking before replacing a leftover (no turn is ever stopped, so there is nothing to ask);
 restarting another install's daemon.
 
