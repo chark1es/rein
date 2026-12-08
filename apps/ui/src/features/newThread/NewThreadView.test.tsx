@@ -2586,6 +2586,37 @@ describe("NewThreadView drafts", () => {
       );
     });
 
+    it("closes a recall opened while a refused background start lands under a full stash", async () => {
+      earlierPrompt();
+      const key = stashKey("new-thread", "host_a", DEFAULT_NEW_THREAD_WORKSPACE);
+      for (let index = 0; index < MAX_STASHES; index += 1) {
+        pushStash(key, { text: `kept ${index}`, attachments: [], references: [], at: index });
+      }
+      let finish: (ok: boolean) => void = () => undefined;
+      mock.createThread.mockImplementation(
+        () =>
+          new Promise<boolean>((resolve) => {
+            finish = resolve;
+          }),
+      );
+      await ready();
+      fireEvent.change(textarea(), { target: { value: "first task" } });
+      fireEvent.keyDown(textarea(), { key: "Enter", code: "Enter", ctrlKey: true, altKey: true });
+      await waitFor(() => expect(mock.createThread).toHaveBeenCalledTimes(1));
+      fireEvent.change(textarea(), { target: { value: "next idea" } });
+      fireEvent.keyDown(textarea(), { key: "ArrowUp" });
+      expect(textarea().value).toBe("run the tests");
+
+      await act(async () => finish(false));
+      expect(textarea().value).toBe("next idea\n\nfirst task");
+      // Typing now edits the merged draft, never a recall that replaces it.
+      fireEvent.change(textarea(), { target: { value: "next idea\n\nfirst task, again" } });
+      flushDrafts();
+      expect(readNewThreadDraft("host_a", DEFAULT_NEW_THREAD_WORKSPACE)).toBe(
+        "next idea\n\nfirst task, again",
+      );
+    });
+
     it("attaches files dropped on the draft", async () => {
       const before = mock.attachments.addFiles;
       const added = vi.fn();

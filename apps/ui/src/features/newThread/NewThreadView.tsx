@@ -1063,10 +1063,11 @@ export function NewThreadView() {
     if (session && snapshot?.host === draft.host && snapshot.workspace === draft.slotWorkspace) {
       session.setText(merged);
       // The toast says the prompt is under the draft, so the box shows it,
-      // after a recalled start too. A recall the person opened since stays
-      // on screen; leaving it brings back the merged draft, not the old one.
-      if (editorHistory.current.index >= 0) editorHistory.current.draft = merged;
-      else setPrompt(merged);
+      // after a recalled start too. A recall the person opened since is
+      // closed: typing over it would replace the slot's text, and with it the
+      // refused prompt the toast just promised was kept.
+      resetEditorHistory();
+      setPrompt(merged);
       attachments.restore(sent.attachments ?? []);
     } else {
       drafts.writeNewThreadDraft(draft.host, draft.slotWorkspace, merged);
