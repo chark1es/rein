@@ -114,9 +114,11 @@ All notable changes to rein are recorded here. The format follows
 - **Your phone stops downloading threads you are not looking at.** With a daemon from this release,
   the phone, the web app and the desktop receive the live text and tool calls only of the threads
   they hold open (the one on screen, recent ones and ones read ahead). Every other thread still
-  updates its row, alerts and approvals, but its tokens stay on the computer. Reconnecting after
-  a short drop keeps the thread list instead of downloading it again. An older daemon keeps
-  sending everything, as before ([docs/transport.md](docs/transport.md), ADR-114).
+  updates its row, alerts and approvals, but its tokens stay on the computer, both live and when
+  the phone catches up after sleep, so waking up no longer downloads another thread's whole turn
+  or reloads every open thread. Reconnecting to the same running computer keeps the thread list
+  instead of downloading it again; after the computer restarts, the list is read fresh. An older
+  daemon keeps sending everything, as before ([docs/transport.md](docs/transport.md), ADR-114).
 - **Long threads and streaming replies stay fast.** Opening a long thread folds its history about
   18 times faster (a 400-turn thread: 1.1 s to 63 ms on a desktop), and a streamed token now
   redraws only the turn it lands in: the sidebar, the thread list and the other turns stay still.
