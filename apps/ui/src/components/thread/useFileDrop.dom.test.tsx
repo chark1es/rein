@@ -19,7 +19,9 @@ function claimed(
   element: HTMLElement,
   dataTransfer: { types: string[]; files: File[] },
 ): boolean {
-  const event = createEvent[kind](element, { dataTransfer: { ...dataTransfer, dropEffect: "none" } });
+  const event = createEvent[kind](element, {
+    dataTransfer: { ...dataTransfer, dropEffect: "none" },
+  });
   fireEvent(element, event);
   return event.defaultPrevented;
 }

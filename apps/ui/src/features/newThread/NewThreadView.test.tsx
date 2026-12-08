@@ -2680,7 +2680,9 @@ describe("NewThreadView drafts", () => {
         expect(textarea().value).toBe("half-written idea");
         expect(clear).not.toHaveBeenCalled();
         expect(readReferences(refsKey)).toEqual([chip]);
-        const [stashed] = readStashes(stashKey("new-thread", "host_a", DEFAULT_NEW_THREAD_WORKSPACE));
+        const [stashed] = readStashes(
+          stashKey("new-thread", "host_a", DEFAULT_NEW_THREAD_WORKSPACE),
+        );
         expect(stashed).toMatchObject({ text: "run the tests", attachments: [], references: [] });
       } finally {
         mock.attachments.attachments = before.files;
