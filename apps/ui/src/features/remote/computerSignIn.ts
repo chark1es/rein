@@ -34,8 +34,8 @@ import { isUnsupported, loadRelayStatus, type RelayLinkSignIn } from "./RelayLin
 import { RemoteFailure } from "./remoteError";
 import {
   connectProviders,
-  refreshMachines,
   type RemoteState,
+  refreshMachines,
   remoteStore,
   shellKind,
   useRemote,
