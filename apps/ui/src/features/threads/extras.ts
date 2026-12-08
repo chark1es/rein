@@ -10,7 +10,7 @@ import type { ThreadId, ThreadSummary } from "@/gen";
 import { toProtoError } from "@/lib/client/errors";
 import { i18n } from "@/lib/i18n";
 import { joinSentences } from "@/lib/i18n/sentences";
-import { getClient, getState, setState, useApp } from "@/lib/store/appStore";
+import { getClient, getState, store, useApp } from "@/lib/store/appStore";
 import { pushToast } from "@/lib/toast";
 
 /**
@@ -41,7 +41,7 @@ function failed(title: string, error: unknown): void {
 
 function upsert(summary: ThreadSummary): void {
   const state = getState();
-  setState({ ...state, threads: { ...state.threads, [summary.thread_id]: summary } });
+  store.setState({ ...state, threads: { ...state.threads, [summary.thread_id]: summary } });
 }
 
 /**

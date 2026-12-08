@@ -10701,12 +10701,11 @@ impl ThreadManager {
             // that refuses the write leaves the thread on its old harness with
             // its session intact instead of half-switched in memory.
             let previous = record.clone_for_switch();
-            record.meta.previous_harnesses =
-                crate::provider_switch::previous_harnesses_after(
-                    &record.meta.previous_harnesses,
-                    from,
-                    plan.harness,
-                );
+            record.meta.previous_harnesses = crate::provider_switch::previous_harnesses_after(
+                &record.meta.previous_harnesses,
+                from,
+                plan.harness,
+            );
             record.meta.harness = plan.harness;
             record.meta.agent_id = plan.agent_id.clone();
             record.meta.model = plan.model.clone();

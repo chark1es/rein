@@ -1,9 +1,15 @@
-import { GitMergeIcon, GitPullRequestClosedIcon, GitPullRequestDraftIcon, GitPullRequestIcon } from "lucide-react";
+import {
+  GitMergeIcon,
+  GitPullRequestClosedIcon,
+  GitPullRequestDraftIcon,
+  GitPullRequestIcon,
+} from "lucide-react";
 import { useTranslation } from "react-i18next";
 
 import { HarnessIcon } from "@/components/thread/HarnessIcon";
 import type { HarnessKind, ThreadPullRequestBrief } from "@/gen";
 import { harnessLabel } from "@/lib/entities";
+import { i18n } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
 
 /** Most earlier providers a row draws behind the current one. */
@@ -14,20 +20,20 @@ export const MAX_PREVIOUS_HARNESSES = 2;
  * screen readers "Pull request #12 · Open · Checks passing". Pure, so it is
  * tested without rendering.
  */
-export function pullRequestWords(
-  brief: ThreadPullRequestBrief,
-  t: (key: string, options?: Record<string, unknown>) => string,
-): { short: string; label: string } {
-  const parts = [t("row.pr.label", { number: brief.number, repo: brief.repo })];
-  if (brief.state) parts.push(t(`row.pr.state.${brief.state}`));
-  if (brief.checks && brief.checks !== "unknown") parts.push(t(`row.pr.checks.${brief.checks}`));
+export function pullRequestWords(brief: ThreadPullRequestBrief): { short: string; label: string } {
+  const parts = [i18n.t("sidebar:row.pr.label", { number: brief.number, repo: brief.repo })];
+  if (brief.state) parts.push(i18n.t(`sidebar:row.pr.state.${brief.state}`));
+  if (brief.checks && brief.checks !== "unknown") {
+    parts.push(i18n.t(`sidebar:row.pr.checks.${brief.checks}`));
+  }
   return { short: `#${brief.number}`, label: parts.join(" · ") };
 }
 
 /** A thread row's linked pull request, with its last read state and checks. */
 export function RowPullRequest({ brief }: { brief: ThreadPullRequestBrief }) {
-  const { t } = useTranslation("sidebar");
-  const { short, label } = pullRequestWords(brief, t);
+  // Re-render when the language changes; the words come from `i18n`.
+  useTranslation("sidebar");
+  const { short, label } = pullRequestWords(brief);
   const Icon =
     brief.state === "merged"
       ? GitMergeIcon

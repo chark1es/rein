@@ -16,6 +16,8 @@ import { threadTrayKey } from "@/features/attachments/persistence";
 import { FILE_ACCEPT } from "@/features/attachments/picker";
 import { useAttachmentDrafts, useAttachShortcut } from "@/features/attachments/use-attachments";
 import { useWorkspaceFiles } from "@/features/composer/workspaceFiles";
+import { sendAsSideChat } from "@/features/sideChats/composerSideChat";
+import { useThreadExtras } from "@/features/threads/extras";
 import type { QueuedMessage, ThreadSummary } from "@/gen";
 import { useIsPhone } from "@/hooks/use-media-query";
 import { isTurnRunning } from "@/lib/agent";
@@ -55,8 +57,6 @@ import {
   useApp,
 } from "@/lib/store/appStore";
 import { cn } from "@/lib/utils";
-import { sendAsSideChat } from "@/features/sideChats/composerSideChat";
-import { useThreadExtras } from "@/features/threads/extras";
 import { ComposerMenu, type ComposerMenuRow } from "./ComposerMenu";
 import { ThreadControls } from "./ThreadControls";
 

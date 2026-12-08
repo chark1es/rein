@@ -55,17 +55,17 @@ import {
 import { ESC, Kbd, KbdGroup } from "@/components/ui/kbd";
 import { openGuestShare } from "@/features/guest/guestStore";
 import { useMemoryOn } from "@/features/memory/store";
-import { openCustomSnooze } from "@/features/threads/customSnooze";
-import { useSnoozePresets } from "@/features/threads/lifecycleSettings";
-import { glyphForThread, isTurnRunning } from "@/lib/agent";
-import { harnessLabel } from "@/lib/entities";
 import { openSideChatAsk } from "@/features/sideChats/sideChatStore";
+import { openCustomSnooze } from "@/features/threads/customSnooze";
 import {
   openMoveThread,
   regenerateTitle,
   turnChatIntoProject,
   useThreadExtras,
 } from "@/features/threads/extras";
+import { useSnoozePresets } from "@/features/threads/lifecycleSettings";
+import { glyphForThread, isTurnRunning } from "@/lib/agent";
+import { harnessLabel } from "@/lib/entities";
 import { latestForkableTurn } from "@/lib/fork";
 import { hostEnabled } from "@/lib/host-switch";
 import { type englishResources, formatList, i18n } from "@/lib/i18n";

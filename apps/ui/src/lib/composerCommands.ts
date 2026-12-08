@@ -11,6 +11,8 @@
  * Labels and hints follow the active language. The English keywords stay, so
  * typing an English word still finds a command in any language.
  */
+
+import { openSideChatAsk } from "@/features/sideChats/sideChatStore";
 import type { ThreadSummary } from "@/gen";
 import { isTurnRunning } from "@/lib/agent";
 import type { CommandSearchItem } from "@/lib/composerMenu";
@@ -25,7 +27,6 @@ import {
   toggleView,
 } from "@/lib/store/appStore";
 import { canStopWaiting, isWaiting } from "@/lib/waits";
-import { openSideChatAsk } from "@/features/sideChats/sideChatStore";
 
 export type ComposerCommandIcon =
   | "changes"

@@ -412,7 +412,12 @@ pub trait PrWakeSink: Send + Sync {
     /// or `None` when it links none (ADR-112). A brief without a state keeps
     /// the state an earlier read of the same PR gave. A sink without rows (a
     /// test double) ignores it.
-    async fn pull_request_state(&self, _thread_id: &ThreadId, _brief: Option<ThreadPullRequestBrief>) {}
+    async fn pull_request_state(
+        &self,
+        _thread_id: &ThreadId,
+        _brief: Option<ThreadPullRequestBrief>,
+    ) {
+    }
 }
 
 /// A thread held by [`PrWakeSink::hold_thread`] while its watches change.
@@ -463,7 +468,11 @@ impl PrWakeSink for ThreadWakeSink {
             })
     }
 
-    async fn pull_request_state(&self, thread_id: &ThreadId, brief: Option<ThreadPullRequestBrief>) {
+    async fn pull_request_state(
+        &self,
+        thread_id: &ThreadId,
+        brief: Option<ThreadPullRequestBrief>,
+    ) {
         self.manager.set_thread_pull_request(thread_id, brief).await;
     }
 
@@ -780,7 +789,8 @@ impl PrLinkService {
         self.journal
             .set_pr_link_outcome(thread_id, repo, number, record.outcome.as_ref())
             .await?;
-        self.publish_thread(thread_id, Some(&pr.summary), None).await;
+        self.publish_thread(thread_id, Some(&pr.summary), None)
+            .await;
         Ok(self.thread_pull(record, Some(pr.summary), None))
     }
 

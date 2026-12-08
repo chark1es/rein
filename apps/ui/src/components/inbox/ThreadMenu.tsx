@@ -34,13 +34,13 @@ import { openGuestShare } from "@/features/guest/guestStore";
 import { openSideChatAsk } from "@/features/sideChats/sideChatStore";
 import { openArrange } from "@/features/threads/arrange";
 import { openCustomSnooze } from "@/features/threads/customSnooze";
-import { useSnoozePresets } from "@/features/threads/lifecycleSettings";
 import {
   openMoveThread,
   regenerateTitle,
   turnChatIntoProject,
   useThreadExtras,
 } from "@/features/threads/extras";
+import { useSnoozePresets } from "@/features/threads/lifecycleSettings";
 import { useThreadSettings } from "@/features/threads/settings";
 import type { ThreadSummary } from "@/gen";
 import { useIsPhone } from "@/hooks/use-media-query";

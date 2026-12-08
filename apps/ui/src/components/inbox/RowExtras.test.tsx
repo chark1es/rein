@@ -3,7 +3,6 @@ import { cleanup, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
 import type { ThreadPullRequestBrief } from "@/gen";
-import { i18n } from "@/lib/i18n";
 import {
   DEFAULT_THREAD_ROW_LAYOUT,
   readThreadRowLayout,
@@ -11,10 +10,12 @@ import {
   setThreadRowItem,
   THREAD_ROW_LAYOUT_KEY,
 } from "@/lib/threadRowLayout";
-import { MAX_PREVIOUS_HARNESSES, pullRequestWords, RowHarnesses, RowPullRequest } from "./RowExtras";
-
-const t = (key: string, options?: Record<string, unknown>) =>
-  i18n.t(`sidebar:${key}`, options ?? {}) as string;
+import {
+  MAX_PREVIOUS_HARNESSES,
+  pullRequestWords,
+  RowHarnesses,
+  RowPullRequest,
+} from "./RowExtras";
 
 const brief = (overrides: Partial<ThreadPullRequestBrief> = {}): ThreadPullRequestBrief => ({
   number: 212,
@@ -35,15 +36,15 @@ afterEach(() => {
 
 describe("a row's pull request", () => {
   it("names its number, state and checks", () => {
-    expect(pullRequestWords(brief({ state: "open", checks: "failing" }), t)).toEqual({
+    expect(pullRequestWords(brief({ state: "open", checks: "failing" }))).toEqual({
       short: "#212",
       label: "Pull request #212 in chark1es/rein · Open · Checks failing",
     });
   });
 
   it("says only what it knows before the first read", () => {
-    expect(pullRequestWords(brief(), t).label).toBe("Pull request #212 in chark1es/rein");
-    expect(pullRequestWords(brief({ state: "merged", checks: "unknown" }), t).label).toBe(
+    expect(pullRequestWords(brief()).label).toBe("Pull request #212 in chark1es/rein");
+    expect(pullRequestWords(brief({ state: "merged", checks: "unknown" })).label).toBe(
       "Pull request #212 in chark1es/rein · Merged",
     );
   });
@@ -102,7 +103,10 @@ describe("the row layout setting", () => {
   });
 
   it("falls back per item on a damaged value", () => {
-    window.localStorage.setItem(THREAD_ROW_LAYOUT_KEY, JSON.stringify({ branch: "no", pullRequest: false }));
+    window.localStorage.setItem(
+      THREAD_ROW_LAYOUT_KEY,
+      JSON.stringify({ branch: "no", pullRequest: false }),
+    );
     expect(readThreadRowLayout(window.localStorage)).toEqual({
       ...DEFAULT_THREAD_ROW_LAYOUT,
       pullRequest: false,

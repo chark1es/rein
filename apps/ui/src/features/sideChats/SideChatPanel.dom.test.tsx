@@ -1,0 +1,218 @@
+// @vitest-environment jsdom
+
+import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+
+import type { ThreadSummary } from "@/gen";
+import { getState, store } from "@/lib/store/appStore";
+import { createThreadLog, type StreamTurn, type TurnItem } from "@/lib/store/projection";
+
+const extras = vi.hoisted(() => ({
+  startSideChat: vi.fn(async () => "side_new" as string | null),
+  useThreadExtras: vi.fn(() => true),
+}));
+
+vi.mock("@/features/threads/extras", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/features/threads/extras")>()),
+  ...extras,
+}));
+
+vi.mock("@/lib/store/appStore", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/store/appStore")>()),
+  ensureThread: vi.fn(),
+}));
+
+import { sendAsSideChat } from "./composerSideChat";
+import { SideChatPanel } from "./SideChatPanel";
+import { selectSideChat, useSideChatAsk } from "./sideChatStore";
+
+function summary(overrides: Partial<ThreadSummary> = {}): ThreadSummary {
+  return {
+    thread_id: "parent",
+    parent_thread_id: null,
+    host: "host_a",
+    harness: "claude_code",
+    title: "Fix the flaky deploy check",
+    workspace_path: "/work/rein",
+    model: "opus",
+    runtime_mode: "approval_required",
+    reasoning_efforts: [],
+    reasoning_efforts_reported: false,
+    models: [],
+    fast: false,
+    tab: "done",
+    placed_by_user: false,
+    pinned: false,
+    snoozed_until: null,
+    last_activity: "2026-01-01T10:00:00.000Z",
+    agent_state: "idle",
+    usage: {
+      input_tokens: 0,
+      output_tokens: 0,
+      cached_input_tokens: 0,
+      cost_micros: 0,
+      duration_ms: 0,
+      generation_ms: 0,
+      tps: 0,
+    },
+    needs_attention: false,
+    pending_guest_requests: 0,
+    unread: false,
+    resume_at: null,
+    rewind: "handoff",
+    file_rewind: false,
+    limit: null,
+    ttft_ms: null,
+    context_window: null,
+    context_fill_percent: null,
+    queued_count: 0,
+    queue_revision: 0,
+    steer: false,
+    ...overrides,
+  } as ThreadSummary;
+}
+
+function say(itemId: string, text: string, role: "user" | "assistant" = "assistant"): TurnItem {
+  return { kind: "message", itemId, role, text, attachments: [], streaming: false };
+}
+
+function turn(id: string, items: TurnItem[], extra: Partial<StreamTurn> = {}): StreamTurn {
+  return {
+    id,
+    startedAt: "2026-01-01T10:00:00.000Z",
+    status: "completed",
+    items,
+    usage: null,
+    changes: null,
+    ...extra,
+  } as StreamTurn;
+}
+
+const initial = getState();
+const parentTurns = [
+  turn("cue:a", [say("u1", "deploy is flaky", "user")], { forkTurnId: "t1" }),
+  turn("t1", [say("a1", "Looking into it.")]),
+];
+
+function seed(threads: ThreadSummary[], logs: Record<string, StreamTurn[]>) {
+  const state = getState();
+  store.setState({
+    ...state,
+    threads: Object.fromEntries(threads.map((thread) => [thread.thread_id, thread])),
+    logs: Object.fromEntries(
+      Object.entries(logs).map(([id, turns]) => [
+        id,
+        { ...createThreadLog(), turns, loaded: true },
+      ]),
+    ),
+  });
+}
+
+beforeEach(() => {
+  extras.startSideChat.mockClear();
+  extras.useThreadExtras.mockReturnValue(true);
+});
+
+afterEach(() => {
+  cleanup();
+  store.setState(initial);
+  selectSideChat("parent", null);
+});
+
+describe("the Side chat tab", () => {
+  it("shows only the side chat's own turns and quotes a reply into the thread's composer", () => {
+    const parent = summary();
+    const side = summary({
+      thread_id: "side_1",
+      title: "why is CI red?",
+      side_chat_of: "parent",
+      forked_from: { thread_id: "parent", turn_id: "t1" },
+    });
+    seed([parent, side], {
+      parent: parentTurns,
+      side_1: [
+        ...parentTurns,
+        turn("cue:q", [say("q1", "why is CI red?", "user")], { forkTurnId: "t9" }),
+        turn("t9", [say("a8", "Checking the logs."), say("a9", "The lint step fails.")]),
+      ],
+    });
+    selectSideChat("parent", "side_1");
+    render(<SideChatPanel thread={parent} />);
+
+    expect(screen.queryByText("Looking into it.")).toBeNull();
+    expect(screen.getByText("why is CI red?", { selector: ".q-side-q" })).toBeTruthy();
+    // Zen: the final reply only.
+    expect(screen.queryByText("Checking the logs.")).toBeNull();
+    expect(screen.getByText("The lint step fails.")).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("button", { name: "Add to chat" }));
+    const restore = getState().ui.composerRestore;
+    expect(restore?.threadId).toBe("parent");
+    expect(restore?.prompt).toBe("> The lint step fails.\n\n");
+  });
+
+  it("asks a new side question from the parent's latest finished turn", async () => {
+    const parent = summary();
+    seed([parent], { parent: parentTurns });
+    render(<SideChatPanel thread={parent} />);
+
+    fireEvent.change(screen.getByRole("textbox", { name: "Ask" }), {
+      target: { value: "what does the retry flag do?" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Ask" }));
+    await vi.waitFor(() =>
+      expect(extras.startSideChat).toHaveBeenCalledWith(
+        "parent",
+        "t1",
+        "what does the retry flag do?",
+      ),
+    );
+  });
+
+  it("explains why it cannot ask before a turn has finished", () => {
+    const parent = summary();
+    seed([parent], {
+      parent: [
+        turn("cue:a", [say("u1", "go", "user")], { forkTurnId: "t1" }),
+        turn("t1", [], { status: "running" }),
+      ],
+    });
+    render(<SideChatPanel thread={parent} />);
+    expect(screen.getByText(/starts from a finished turn/)).toBeTruthy();
+    expect((screen.getByRole("button", { name: "Ask" }) as HTMLButtonElement).disabled).toBe(true);
+  });
+});
+
+function AskProbe({ seen }: { seen: Array<string | null> }) {
+  seen.push(useSideChatAsk());
+  return null;
+}
+
+describe("/btw in a thread's composer", () => {
+  it("sends anything else as a normal message", async () => {
+    seed([summary()], { parent: parentTurns });
+    expect(await sendAsSideChat(summary(), "fix it", true)).toBe("none");
+    expect(await sendAsSideChat(summary(), "/btw why?", false)).toBe("none");
+    expect(extras.startSideChat).not.toHaveBeenCalled();
+  });
+
+  it("starts a side chat with the question", async () => {
+    seed([summary()], { parent: parentTurns });
+    expect(await sendAsSideChat(summary(), "/btw why is CI red?", true)).toBe("asked");
+    expect(extras.startSideChat).toHaveBeenCalledWith("parent", "t1", "why is CI red?");
+  });
+
+  it("opens the ask dialog for a bare /side", async () => {
+    const seen: Array<string | null> = [];
+    render(<AskProbe seen={seen} />);
+    seed([summary()], { parent: parentTurns });
+    expect(await sendAsSideChat(summary(), "/side", true)).toBe("asked");
+    await vi.waitFor(() => expect(seen.at(-1)).toBe("parent"));
+  });
+
+  it("keeps the text when the daemon refuses", async () => {
+    extras.startSideChat.mockResolvedValueOnce(null);
+    seed([summary()], { parent: parentTurns });
+    expect(await sendAsSideChat(summary(), "/btw why?", true)).toBe("kept");
+  });
+});

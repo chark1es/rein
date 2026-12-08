@@ -45,9 +45,7 @@ pub(crate) fn move_refusal(
     } else if queued > 0 {
         Some("Messages are waiting in the queue. Send or remove them, then move the thread.")
     } else if resume_armed {
-        Some(
-            "The thread will resume after a usage limit. Cancel the resume, then move the thread.",
-        )
+        Some("The thread will resume after a usage limit. Cancel the resume, then move the thread.")
     } else if approvals > 0 {
         Some("The agent is waiting for an answer. Answer it, then move the thread.")
     } else {
@@ -440,7 +438,10 @@ mod tests {
 
     #[test]
     fn a_side_chat_is_titled_by_its_question() {
-        assert_eq!(side_chat_title("\n  why is CI red?\nmore"), "why is CI red?");
+        assert_eq!(
+            side_chat_title("\n  why is CI red?\nmore"),
+            "why is CI red?"
+        );
         let long = "a".repeat(200);
         let title = side_chat_title(&long);
         assert_eq!(title.chars().count(), SIDE_TITLE_CHARS);

@@ -14,17 +14,12 @@ import {
 } from "@/components/ui/dialog";
 import { Textarea } from "@/components/ui/textarea";
 import { loadProjects, useProjects } from "@/features/projects/store";
-import { latestFinishedTurn } from "@/features/sideChats/sideChats";
 import { closeSideChatAsk, showSideChat, useSideChatAsk } from "@/features/sideChats/sideChatStore";
+import { latestFinishedTurn } from "@/features/sideChats/sideChats";
 import type { ThreadSummary } from "@/gen";
-import type { StreamTurn } from "@/lib/store/projection";
 import { useApp } from "@/lib/store/appStore";
-import {
-  closeMoveThread,
-  moveThreadToProject,
-  startSideChat,
-  useMovingThread,
-} from "./extras";
+import type { StreamTurn } from "@/lib/store/projection";
+import { closeMoveThread, moveThreadToProject, startSideChat, useMovingThread } from "./extras";
 
 const NO_TURNS: StreamTurn[] = [];
 

@@ -8,6 +8,7 @@ import type { RewindMethod } from "./RewindMethod";
 import type { RuntimeMode } from "./RuntimeMode";
 import type { SettledOverride } from "./SettledOverride";
 import type { ThreadId } from "./ThreadId";
+import type { ThreadPullRequestBrief } from "./ThreadPullRequestBrief";
 import type { ThreadSection } from "./ThreadSection";
 import type { ThreadTab } from "./ThreadTab";
 import type { ThreadWait } from "./ThreadWait";
@@ -306,6 +307,29 @@ steer: boolean,
  * does not send it, so it is optional in TypeScript.
  */
 waits?: Array<ThreadWait>, 
+/**
+ * Whether the title model is writing a new title for this thread now
+ * (**Regenerate title**, ADR-112). Daemon memory: a restart drops it.
+ */
+title_generating?: boolean, 
+/**
+ * Harnesses the thread ran on before its current one, oldest first,
+ * each named once and never the current harness (ADR-112). A row shows
+ * them as a small overlapped stack after a provider switch.
+ */
+previous_harnesses?: Array<HarnessKind>, 
+/**
+ * The thread this one is a side chat of, when it is one (ADR-112).
+ *
+ * A side chat is a fork made for one quick question. It is nested under
+ * its parent and never listed as a top-level thread.
+ */
+side_chat_of?: ThreadId, 
+/**
+ * The pull request linked to this thread, newest link first, with the
+ * last state the daemon read for it (ADR-112).
+ */
+pull_request?: ThreadPullRequestBrief, 
 /**
  * The section the thread belongs in (ADR-056).
  *

@@ -1,4 +1,9 @@
-import { CornerDownLeftIcon, MessageSquarePlusIcon, QuoteIcon, SquareArrowOutUpRightIcon } from "lucide-react";
+import {
+  CornerDownLeftIcon,
+  MessageSquarePlusIcon,
+  QuoteIcon,
+  SquareArrowOutUpRightIcon,
+} from "lucide-react";
 import { type FormEvent, type KeyboardEvent, useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 
@@ -11,11 +16,11 @@ import { citeIntoComposer } from "@/features/composer/cite";
 import { startSideChat, useThreadExtras } from "@/features/threads/extras";
 import type { ThreadSummary } from "@/gen";
 import { glyphForThread, isTurnRunning } from "@/lib/agent";
-import type { StreamTurn } from "@/lib/store/projection";
 import { ensureThread, openThread, sendMessage, useApp } from "@/lib/store/appStore";
+import type { StreamTurn } from "@/lib/store/projection";
 import { visibleTurnItems } from "@/lib/toolCallMode";
-import { lastReplyText, latestFinishedTurn, sideChatTurns, sideChatsOf } from "./sideChats";
 import { selectSideChat, useSelectedSideChat } from "./sideChatStore";
+import { lastReplyText, latestFinishedTurn, sideChatsOf, sideChatTurns } from "./sideChats";
 
 const NO_TURNS: StreamTurn[] = [];
 
@@ -27,7 +32,10 @@ export function SideChatPanel({ thread }: { thread: ThreadSummary }) {
   const { t } = useTranslation("thread");
   const supported = useThreadExtras();
   const threads = useApp((state) => state.threads);
-  const sideChats = useMemo(() => sideChatsOf(threads, thread.thread_id), [threads, thread.thread_id]);
+  const sideChats = useMemo(
+    () => sideChatsOf(threads, thread.thread_id),
+    [threads, thread.thread_id],
+  );
   const chosen = useSelectedSideChat(thread.thread_id);
   // Until the person picks, the newest side chat shows; none shows the form.
   const selectedId =
@@ -118,7 +126,7 @@ function AskForm({ parent, supported }: { parent: ThreadSummary; supported: bool
 
   return (
     <form className="q-rp-body q-scroll q-side-ask" onSubmit={(event) => void submit(event)}>
-      <p className="q-faint">{t("sideChat.lead")}</p>
+      <p className="q-faint q-side-ask-note">{t("sideChat.lead")}</p>
       <Textarea
         aria-label={t("sideChat.ask")}
         placeholder={t("sideChat.placeholder")}
@@ -132,7 +140,7 @@ function AskForm({ parent, supported }: { parent: ThreadSummary; supported: bool
           }
         }}
       />
-      {reason ? <p className="q-faint">{reason}</p> : null}
+      {reason ? <p className="q-faint q-side-ask-note">{reason}</p> : null}
       <div className="q-side-actions">
         <button
           type="submit"
@@ -159,9 +167,12 @@ function SideChatView({ parent, side }: { parent: ThreadSummary; side: ThreadSum
     ensureThread(side.thread_id);
   }, [side.thread_id]);
 
+  // A new turn scrolls into view; the count is the trigger, not a value read.
+  const turnCount = own.length;
+  // biome-ignore lint/correctness/useExhaustiveDependencies: the count is the trigger.
   useEffect(() => {
     endRef.current?.scrollIntoView?.({ block: "end" });
-  }, [own.length]);
+  }, [turnCount]);
 
   const running = isTurnRunning(side);
   const send = async () => {
@@ -243,7 +254,7 @@ function SideChatView({ parent, side }: { parent: ThreadSummary; side: ThreadSum
             type="submit"
             className="q-ibtn"
             aria-label={t("sideChat.send")}
-            disabled={!reply.trim()}
+            aria-disabled={!reply.trim()}
           >
             <CornerDownLeftIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
           </button>

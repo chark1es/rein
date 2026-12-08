@@ -271,7 +271,14 @@ self_update?: SelfUpdate,
  * the request and answers with an error the client cannot match to
  * it, so a client checks this before asking.
  */
-connect_sign_in?: boolean, } | { "type": "host_update", 
+connect_sign_in?: boolean, 
+/**
+ * Whether the daemon answers `RegenerateThreadTitle`,
+ * `MoveThreadToProject`, `TurnChatIntoProject` and `StartSideChat`
+ * (ADR-112). An older daemon omits it (`false`), so a client hides
+ * those actions instead of sending a request it cannot parse.
+ */
+thread_extras?: boolean, } | { "type": "host_update", 
 /**
  * Why the request was refused; absent when it was accepted.
  */
@@ -1128,6 +1135,10 @@ task_id: ScheduleTaskId,
 path: string | null, } | { "type": "thread_renamed", 
 /**
  * The thread with its new title.
+ */
+summary: ThreadSummary, } | { "type": "thread_moved", 
+/**
+ * The thread in its new place.
  */
 summary: ThreadSummary, } | { "type": "guest_sharing", 
 /**

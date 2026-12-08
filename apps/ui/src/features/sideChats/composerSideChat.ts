@@ -2,13 +2,14 @@
  * `/btw <question>` and `/side <question>` typed in a thread's composer ask
  * the question in a side chat instead of the thread (T3, ADR-112).
  */
+
+import { startSideChat } from "@/features/threads/extras";
 import type { ThreadSummary } from "@/gen";
 import { i18n } from "@/lib/i18n";
 import { getState } from "@/lib/store/appStore";
 import { pushToast } from "@/lib/toast";
-import { startSideChat } from "@/features/threads/extras";
-import { latestFinishedTurn, parseSideChatCommand } from "./sideChats";
 import { openSideChatAsk, showSideChat } from "./sideChatStore";
+import { latestFinishedTurn, parseSideChatCommand } from "./sideChats";
 
 /**
  * What a send did with a side-chat command: `"none"` when the text is not one

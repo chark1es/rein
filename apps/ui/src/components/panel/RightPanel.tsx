@@ -29,9 +29,7 @@ export function RightPanel({ thread, ide = false }: { thread: ThreadSummary; ide
   const changeCount = changes.changes?.files.length ?? 0;
   const subagents = useSubagentCount(thread.thread_id);
   const subagentTotal = subagents.total;
-  const sideChatCount = useApp(
-    (state) => sideChatsOf(state.threads, thread.thread_id).length,
-  );
+  const sideChatCount = useApp((state) => sideChatsOf(state.threads, thread.thread_id).length);
   const preview = useApp((state) => state.ui.preview);
   const previewPath = preview?.threadId === thread.thread_id ? preview.path : null;
 

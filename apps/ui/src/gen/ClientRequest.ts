@@ -1954,7 +1954,35 @@ thread_id: ThreadId,
 /**
  * New title, trimmed; empty is refused.
  */
-title: string, } | { "type": "list_projects", 
+title: string, } | { "type": "regenerate_thread_title", 
+/**
+ * Thread to retitle.
+ */
+thread_id: ThreadId, } | { "type": "move_thread_to_project", 
+/**
+ * Thread to move.
+ */
+thread_id: ThreadId, 
+/**
+ * Folder of a project registered on the thread's host.
+ */
+project_path: string, } | { "type": "turn_chat_into_project", 
+/**
+ * The chat thread.
+ */
+thread_id: ThreadId, } | { "type": "start_side_chat", 
+/**
+ * The parent thread.
+ */
+thread_id: ThreadId, 
+/**
+ * The parent's latest finished turn; the side chat sees through it.
+ */
+turn_id: TurnId, 
+/**
+ * The question, sent as the side chat's first message.
+ */
+question: string, } | { "type": "list_projects", 
 /**
  * Host to list.
  */

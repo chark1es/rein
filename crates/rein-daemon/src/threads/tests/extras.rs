@@ -31,7 +31,10 @@ async fn regenerate_writes_a_new_title_from_the_first_prompt() {
         .await
         .expect("regenerate");
     assert_eq!(summary.title, "Login form fix");
-    assert!(!summary.title_generating, "the shimmer ends with the answer");
+    assert!(
+        !summary.title_generating,
+        "the shimmer ends with the answer"
+    );
     let meta = manager.thread_meta(&created.thread_id).await.expect("meta");
     assert_eq!(meta.title_source, TitleSource::Generated);
     manager.shutdown().await;
@@ -74,7 +77,10 @@ async fn a_rename_while_the_title_regenerates_wins() {
         .await
         .expect("join")
         .expect("the regeneration finishes");
-    assert_eq!(summary.title, "My own name", "the rename made meanwhile wins");
+    assert_eq!(
+        summary.title, "My own name",
+        "the rename made meanwhile wins"
+    );
     assert!(!summary.title_generating);
     let meta = manager.thread_meta(&created.thread_id).await.expect("meta");
     assert_eq!(meta.title_source, TitleSource::Renamed);
@@ -94,7 +100,10 @@ async fn regenerate_is_refused_while_the_title_model_is_off() {
         .regenerate_thread_title(&created.thread_id)
         .await
         .expect_err("Off writes nothing");
-    assert!(matches!(refusal, ManagerError::Refused { .. }), "{refusal:?}");
+    assert!(
+        matches!(refusal, ManagerError::Refused { .. }),
+        "{refusal:?}"
+    );
     assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
     let summary = manager
         .thread_summary(&created.thread_id)
@@ -123,7 +132,10 @@ async fn a_failed_regeneration_keeps_the_title_and_says_why() {
         .await
         .expect("summary");
     assert_eq!(summary.title, "Keep this");
-    assert!(!summary.title_generating, "a failure clears the shimmer too");
+    assert!(
+        !summary.title_generating,
+        "a failure clears the shimmer too"
+    );
     manager.shutdown().await;
 }
 
@@ -144,7 +156,10 @@ async fn a_move_is_refused_while_a_turn_runs() {
         .move_thread_to_project(&created.thread_id, &target.path().display().to_string())
         .await
         .expect_err("a running turn refuses a move");
-    assert!(matches!(refusal, ManagerError::Refused { .. }), "{refusal:?}");
+    assert!(
+        matches!(refusal, ManagerError::Refused { .. }),
+        "{refusal:?}"
+    );
     assert!(refusal.to_string().contains("turn is running"), "{refusal}");
     let meta = manager.thread_meta(&created.thread_id).await.expect("meta");
     assert_eq!(meta.workspace_path, workspace.path().display().to_string());
@@ -168,8 +183,14 @@ async fn a_move_runs_the_next_turn_in_the_project_with_a_handoff() {
     assert_eq!(summary.workspace_path, target_path);
     let meta = manager.thread_meta(&created.thread_id).await.expect("meta");
     assert_eq!(meta.workspace_path, target_path);
-    assert!(meta.handoff_pending, "the next session hears the conversation");
-    assert!(meta.resume_id.is_none(), "the old folder's session is not resumed");
+    assert!(
+        meta.handoff_pending,
+        "the next session hears the conversation"
+    );
+    assert!(
+        meta.resume_id.is_none(),
+        "the old folder's session is not resumed"
+    );
     assert!(meta.worktree_identity.is_none());
 
     let wire = manager
@@ -190,7 +211,10 @@ async fn a_move_runs_the_next_turn_in_the_project_with_a_handoff() {
         .move_thread_to_project(&created.thread_id, &target_path)
         .await
         .expect_err("already there");
-    assert!(matches!(again, ManagerError::InvalidRequest(_)), "{again:?}");
+    assert!(
+        matches!(again, ManagerError::InvalidRequest(_)),
+        "{again:?}"
+    );
     manager.shutdown().await;
 }
 
@@ -204,7 +228,10 @@ async fn only_a_chat_becomes_a_project() {
         .turn_chat_into_project(&created.thread_id)
         .await
         .expect_err("a project thread is not a chat");
-    assert!(matches!(refusal, ManagerError::InvalidRequest(_)), "{refusal:?}");
+    assert!(
+        matches!(refusal, ManagerError::InvalidRequest(_)),
+        "{refusal:?}"
+    );
     manager.shutdown().await;
 }
 
@@ -225,17 +252,27 @@ async fn a_side_chat_is_nested_under_its_thread_and_asks_its_question() {
 
     let listed = manager.list_threads(&ThreadFilter::default()).await;
     assert!(
-        listed.iter().all(|thread| thread.thread_id != side.thread_id),
+        listed
+            .iter()
+            .all(|thread| thread.thread_id != side.thread_id),
         "a side chat is never a top-level thread"
     );
-    assert!(listed.iter().any(|thread| thread.thread_id == created.thread_id));
+    assert!(
+        listed
+            .iter()
+            .any(|thread| thread.thread_id == created.thread_id)
+    );
     let with_children = manager
         .list_threads(&ThreadFilter {
             include_children: true,
             ..ThreadFilter::default()
         })
         .await;
-    assert!(with_children.iter().any(|thread| thread.thread_id == side.thread_id));
+    assert!(
+        with_children
+            .iter()
+            .any(|thread| thread.thread_id == side.thread_id)
+    );
 
     let wire = manager
         .inner
@@ -253,8 +290,15 @@ async fn a_side_chat_is_nested_under_its_thread_and_asks_its_question() {
             _ => None,
         })
         .collect();
-    assert_eq!(texts.first().map(String::as_str), Some("first"), "it sees the thread");
-    assert!(texts.iter().any(|text| text == "why is CI red?"), "{texts:?}");
+    assert_eq!(
+        texts.first().map(String::as_str),
+        Some("first"),
+        "it sees the thread"
+    );
+    assert!(
+        texts.iter().any(|text| text == "why is CI red?"),
+        "{texts:?}"
+    );
 
     let nested = manager
         .start_side_chat(&side.thread_id, &created.turn_id, "deeper?")
@@ -265,7 +309,10 @@ async fn a_side_chat_is_nested_under_its_thread_and_asks_its_question() {
         .start_side_chat(&created.thread_id, &created.turn_id, "   ")
         .await
         .expect_err("a question is needed");
-    assert!(matches!(empty, ManagerError::InvalidRequest(_)), "{empty:?}");
+    assert!(
+        matches!(empty, ManagerError::InvalidRequest(_)),
+        "{empty:?}"
+    );
     manager.shutdown().await;
 }
 
@@ -299,8 +346,15 @@ async fn a_switch_remembers_the_earlier_provider() {
         .await
         .expect("switch");
     assert_eq!(switched.summary.harness, HarnessKind::Codex);
-    assert_eq!(switched.summary.previous_harnesses, vec![HarnessKind::ClaudeCode]);
+    assert_eq!(
+        switched.summary.previous_harnesses,
+        vec![HarnessKind::ClaudeCode]
+    );
     let meta = manager.thread_meta(&created.thread_id).await.expect("meta");
-    assert_eq!(meta.previous_harnesses, vec![HarnessKind::ClaudeCode], "kept durably");
+    assert_eq!(
+        meta.previous_harnesses,
+        vec![HarnessKind::ClaudeCode],
+        "kept durably"
+    );
     manager.shutdown().await;
 }

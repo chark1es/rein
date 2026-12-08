@@ -29,10 +29,10 @@ import { forkThread } from "@/lib/store/appStore";
 import type {
   DelegatedItem,
   HarnessSwitchItem,
-  ThreadMovedItem,
   MessageItem,
   PlanItem,
   StreamTurn,
+  ThreadMovedItem,
   ToolItem,
   TurnItem,
 } from "@/lib/store/projection";
