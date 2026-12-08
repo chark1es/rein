@@ -1,0 +1,142 @@
+// @vitest-environment jsdom
+import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+import type { ToolCall } from "@/gen";
+import type { StreamTurn } from "@/lib/store/projection";
+import { installPopupStubs } from "@/test/popups";
+import { closeThreadFind, getThreadFind, openThreadFind } from "./store";
+import { FIND_ROW_EVENT, ThreadFindBar } from "./ThreadFindBar";
+
+beforeAll(() => installPopupStubs());
+
+function message(index: number, text: string): StreamTurn {
+  return {
+    id: `t${index}`,
+    startedAt: "2026-11-18T09:00:00Z",
+    status: "completed",
+    items: [
+      {
+        kind: "message",
+        itemId: `m${index}`,
+        role: "assistant",
+        text,
+        attachments: [],
+        streaming: false,
+      },
+    ],
+    usage: null,
+    changes: null,
+  };
+}
+
+const turns: StreamTurn[] = Array.from({ length: 300 }, (_, index) =>
+  message(index, index === 2 || index === 250 ? "the needle is here" : "nothing"),
+);
+turns.push({
+  ...message(300, "tools"),
+  items: [
+    {
+      kind: "tool",
+      itemId: "tool_item",
+      toolCall: {
+        tool_call_id: "call_9",
+        name: "Bash",
+        summary: "",
+        input: { command: "ls" },
+        output: "needle.txt",
+        status: "completed",
+        started_at: "2026-11-18T09:00:00Z",
+        completed_at: "2026-11-18T09:00:01Z",
+        stats: null,
+      } as unknown as ToolCall,
+    },
+  ],
+});
+
+/** Rows the stream was asked to bring on screen. */
+function recordRows(): number[] {
+  const rows: number[] = [];
+  window.addEventListener(FIND_ROW_EVENT, (event) => {
+    rows.push((event as CustomEvent<{ row: number }>).detail.row);
+  });
+  return rows;
+}
+
+afterEach(() => {
+  act(() => closeThreadFind());
+  cleanup();
+});
+
+describe("ThreadFindBar", () => {
+  it("steps through matches in rows the stream has not rendered, and reveals tool output", () => {
+    const rows = recordRows();
+    // Only the first rows are in the DOM, as in a virtualized stream.
+    const root = document.createElement("div");
+    root.innerHTML =
+      '<div class="q-stream"><div data-find-item="m2">the needle is here</div></div>';
+    document.body.append(root);
+    render(<ThreadFindBar threadId="th" turns={turns} root={root} />);
+    act(() => openThreadFind("th", "needle"));
+
+    const field = screen.getByRole("textbox", { name: "Find in thread" });
+    expect(screen.getByText("1 of 3")).toBeTruthy();
+    expect(rows.at(-1)).toBe(2);
+
+    fireEvent.keyDown(field, { key: "Enter" });
+    expect(screen.getByText("2 of 3")).toBeTruthy();
+    expect(rows.at(-1)).toBe(250);
+
+    fireEvent.keyDown(field, { key: "Enter" });
+    expect(rows.at(-1)).toBe(300);
+    expect(getThreadFind().revealedTool).toBe("call_9");
+
+    fireEvent.keyDown(field, { key: "Enter", shiftKey: true });
+    expect(screen.getByText("2 of 3")).toBeTruthy();
+    expect(getThreadFind().revealedTool).toBeNull();
+
+    // Wraps from the last match to the first.
+    fireEvent.keyDown(field, { key: "Enter" });
+    fireEvent.keyDown(field, { key: "Enter" });
+    expect(screen.getByText("1 of 3")).toBeTruthy();
+    root.remove();
+  });
+
+  it("selects the current match where the webview has no highlight API", async () => {
+    // jsdom, like older WebKitGTK, has no CSS.highlights.
+    expect((globalThis.CSS as unknown as { highlights?: unknown })?.highlights).toBeUndefined();
+    const root = document.createElement("div");
+    root.innerHTML =
+      '<div class="q-stream"><div data-find-item="m2">the needle is here</div></div>';
+    document.body.append(root);
+    render(<ThreadFindBar threadId="th" turns={turns} root={root} />);
+    act(() => openThreadFind("th", "needle"));
+
+    await vi.waitFor(() => expect(window.getSelection()?.toString()).toBe("needle"));
+    const selection = window.getSelection();
+    expect(
+      root.querySelector('[data-find-item="m2"]')?.contains(selection?.anchorNode ?? null),
+    ).toBe(true);
+
+    // Typing again puts the caret back in the field.
+    const field = screen.getByRole("textbox", { name: "Find in thread" }) as HTMLInputElement;
+    fireEvent.keyDown(field, { key: "n" });
+    expect(field.selectionStart).toBe(field.value.length);
+    root.remove();
+    window.getSelection()?.removeAllRanges();
+  });
+
+  it("says when nothing matches and closes on Escape", () => {
+    render(<ThreadFindBar threadId="th" turns={turns} root={null} />);
+    act(() => openThreadFind("th", "absent"));
+    expect(screen.getByText("No matches")).toBeTruthy();
+    fireEvent.keyDown(screen.getByRole("textbox", { name: "Find in thread" }), { key: "Escape" });
+    expect(getThreadFind().open).toBe(false);
+    expect(screen.queryByRole("textbox", { name: "Find in thread" })).toBeNull();
+  });
+
+  it("stays closed for another thread", () => {
+    render(<ThreadFindBar threadId="other" turns={turns} root={null} />);
+    act(() => openThreadFind("th", "needle"));
+    expect(screen.queryByRole("textbox", { name: "Find in thread" })).toBeNull();
+  });
+});

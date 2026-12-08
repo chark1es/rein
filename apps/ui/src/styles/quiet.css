@@ -1950,6 +1950,119 @@ button.q-att-edit:focus-visible .q-att-edit-badge {
     margin: -11px -11px -11px auto;
   }
 }
+/* Copy on every message (ADR-110): quiet until the message is hovered,
+   always there where nothing hovers. */
+.q-msg-act {
+  width: 22px;
+  height: 22px;
+  display: inline-grid;
+  place-items: center;
+  border-radius: 6px;
+  color: var(--fg-3);
+  opacity: 0;
+  transition:
+    opacity var(--duration-micro),
+    background var(--duration-micro),
+    color var(--duration-micro);
+}
+.q-msg:hover .q-msg-act,
+.q-you-msg:hover .q-msg-act,
+.q-msg-act:focus-visible,
+.q-msg-act[data-copied] {
+  opacity: 1;
+}
+.q-msg-act:hover {
+  background: var(--hover);
+  color: var(--fg);
+}
+@media (hover: none) {
+  .q-msg-act {
+    opacity: 1;
+  }
+}
+.q-msg-foot {
+  display: flex;
+  height: 22px;
+  margin: -2px 0 6px -4px;
+}
+/* Find in thread (ADR-110): a small bar over the conversation's top edge. */
+.q-find {
+  position: absolute;
+  top: calc(var(--header-height) + 8px);
+  inset-inline-end: 16px;
+  z-index: 30;
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  height: 34px;
+  padding: 0 4px 0 10px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--bg-raised);
+  box-shadow: var(--shadow-popup);
+}
+.q-find-in {
+  width: 200px;
+  min-width: 0;
+  border: 0;
+  background: transparent;
+  color: var(--fg);
+  font-size: 13px;
+  outline: none;
+}
+.q-find-count {
+  min-width: 64px;
+  padding: 0 6px;
+  font-size: 12px;
+  color: var(--fg-3);
+  text-align: end;
+  white-space: nowrap;
+}
+@media (max-width: 639px) {
+  .q-find {
+    inset-inline: 8px;
+  }
+  .q-find-in {
+    flex: 1;
+    width: auto;
+  }
+}
+::highlight(rein-find) {
+  background-color: color-mix(in oklch, var(--warn) 22%, transparent);
+}
+::highlight(rein-find-current) {
+  background-color: color-mix(in oklch, var(--warn) 45%, transparent);
+  color: var(--fg);
+  text-decoration: underline 2px var(--warn);
+  text-underline-offset: 3px;
+}
+.q-find .q-ibtn[aria-disabled="true"] {
+  opacity: 0.4;
+}
+/* "Quote in composer", under a selection in a reply or plan. */
+.q-cite {
+  position: fixed;
+  z-index: 40;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 28px;
+  padding: 0 10px;
+  border: 1px solid var(--line);
+  border-radius: 7px;
+  background: var(--bg-raised);
+  box-shadow: var(--shadow-popup);
+  color: var(--fg);
+  font-size: 12.5px;
+  white-space: nowrap;
+}
+.q-cite:hover {
+  background: var(--hover);
+}
+.q-cite:focus-visible {
+  outline: 2px solid var(--ring);
+  outline-offset: 1px;
+}
 .q-ag-head b {
   color: var(--fg-2);
   font-weight: 500;
@@ -7064,6 +7177,14 @@ html.q-scanning #root {
   position: relative;
   container: rp / inline-size;
 }
+/* The right panel filling the window (Cmd+Alt+E). */
+.q-rp-max {
+  display: flex;
+  min-width: 0;
+}
+.q-rp-max > .q-rp {
+  border-left: 0;
+}
 .q-rp-head {
   display: flex;
   align-items: stretch;
@@ -7314,6 +7435,13 @@ html.q-scanning #root {
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+}
+/* A Markdown file in the Preview tab (ADR-110). */
+.q-pv-md {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  padding: 16px 20px 24px;
 }
 .q-pv-body {
   flex: 1;

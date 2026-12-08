@@ -7,6 +7,7 @@ import { TerminalPanel } from "@/components/shell/lazyPanes";
 import { Collapsible, CollapsiblePanel, CollapsibleTrigger } from "@/components/ui/collapsible";
 import { Skeleton } from "@/components/ui/skeleton";
 import { toastClearance } from "@/components/ui/sonner";
+import { ThreadFindBar } from "@/features/threadFind/ThreadFindBar";
 import { AutoResumeCards } from "@/features/usage/AutoResumeCard";
 import { UsageFooter } from "@/features/usage/UsageFooter";
 import { useIsPhone } from "@/hooks/use-media-query";
@@ -33,6 +34,7 @@ import { cn } from "@/lib/utils";
 import { ApprovalCard } from "./ApprovalCard";
 import { Composer } from "./Composer";
 import { GuestRequestCard } from "./GuestRequestCard";
+import { ThreadCite } from "./MessageActions";
 import { PhoneApprovalSheet, PhoneApprovalSummary } from "./PhoneApproval";
 import { RewindDialog } from "./RewindDialog";
 import { ThreadContextBar } from "./ThreadContextBar";
@@ -119,6 +121,8 @@ export function ThreadPane({ threadId }: { threadId: string }) {
     (item: MessageItem) => setRewindTarget({ itemId: item.itemId }),
     [],
   );
+  // The pane's root, for find in thread and "Quote in composer" (ADR-110).
+  const [mainEl, setMainEl] = useState<HTMLElement | null>(null);
   // The shortcut and the palette open the terminal through the store, not
   // the header button, so mount on any open.
   useEffect(() => {
@@ -284,6 +288,7 @@ export function ThreadPane({ threadId }: { threadId: string }) {
 
   const main = (
     <main
+      ref={setMainEl}
       className={cn(
         "q-main",
         terminalOpen && "q-term-open",
@@ -300,6 +305,9 @@ export function ThreadPane({ threadId }: { threadId: string }) {
         onOpenPanel={() => setPhonePanel("changes")}
         stale={stale}
       />
+
+      {loaded ? <ThreadFindBar threadId={threadId} turns={turns} root={mainEl} /> : null}
+      {isPhone ? null : <ThreadCite threadId={threadId} container={mainEl} />}
 
       {loaded && offline && isWorking(summary) ? (
         <div

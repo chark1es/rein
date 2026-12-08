@@ -1,21 +1,31 @@
 import { Tree, TreeGroup, TreeItem, TreeItemIndicator, TreeItemLabel } from "@ui-sdk/react/tree";
 import {
   ChevronRightIcon,
+  CopyIcon,
+  DownloadIcon,
   EyeIcon,
   FileCodeIcon,
   FileIcon,
   FolderIcon,
   FolderOpenIcon,
+  MoreHorizontalIcon,
   RefreshCwIcon,
   SearchIcon,
 } from "lucide-react";
 import { type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { ShortcutCaps } from "@/components/ui/kbd";
+import { Menu, MenuContent, MenuItem, MenuSeparator, MenuTrigger } from "@/components/ui/menu";
 import { LoadingState } from "@/components/ui/skeleton";
 import { Tip } from "@/components/ui/tooltip";
 
 import { gitBadge } from "@/features/ide/useIdeSession";
+import {
+  absolutePath,
+  copyPath,
+  downloadWorkspaceFile,
+  isMarkdownPath,
+} from "@/features/preview/fileActions";
 import { isHtmlPath } from "@/features/preview/htmlPreview";
 import type { FileEntry, FsListing, FsTurnChanges, HostId, ProtoError } from "@/gen";
 import { toProtoError } from "@/lib/client/errors";
@@ -74,6 +84,10 @@ const rowClass = cn(
   "group-focus-visible/item:outline-2 group-focus-visible/item:-outline-offset-2 group-focus-visible/item:outline-ring",
 );
 
+/** A row's quiet icon button, shown fully on hover or focus. */
+const rowButton =
+  "hit-area absolute top-0.5 grid size-5.5 place-items-center rounded-sm text-fg-3 opacity-55 transition-opacity duration-micro ease-enter outline-none group-hover/row:opacity-100 hover:bg-fill hover:text-foreground focus-visible:opacity-100 focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-ring data-popup-open:opacity-100";
+
 function RowChevron() {
   return (
     <TreeItemIndicator className="grid size-3.5 shrink-0 place-items-center">
@@ -97,17 +111,23 @@ export function WorkspaceFileRow({
   entry,
   depth,
   onOpenPreview,
+  host,
+  workspace,
   children,
 }: {
   entry: FileEntry;
   depth: number;
   onOpenPreview: (path: string) => void;
+  /** Where the file lives, for Copy path and Download; without them the row has no menu. */
+  host?: HostId;
+  workspace?: string;
   children?: ReactNode;
 }) {
   const { t } = useTranslation("ide");
   const badge = gitBadge(entry.git_status);
   const directory = entry.kind === "directory";
-  const preview = !directory && isHtmlPath(entry.path);
+  const preview = !directory && (isHtmlPath(entry.path) || isMarkdownPath(entry.path));
+  const actions = !directory && host !== undefined && workspace !== undefined;
   return (
     <TreeItem
       value={entry.path}
@@ -118,7 +138,7 @@ export function WorkspaceFileRow({
     >
       <TreeItemLabel
         title={entry.path}
-        className={cn(rowClass, preview && "pr-8")}
+        className={cn(rowClass, (preview || actions) && "pr-8", preview && actions && "pr-14")}
         style={{ ["--d" as string]: depth }}
       >
         {directory ? <RowChevron /> : <span className="size-3.5 shrink-0" />}
@@ -129,11 +149,46 @@ export function WorkspaceFileRow({
             {badge.letter}
           </span>
         ) : null}
+        {actions ? (
+          <Menu>
+            <MenuTrigger
+              className={cn(rowButton, "end-1")}
+              aria-label={t("workspace.fileActions", { name: entry.name })}
+              onClick={(event) => event.stopPropagation()}
+              onKeyDown={(event) => event.stopPropagation()}
+            >
+              <MoreHorizontalIcon className="size-3.5" strokeWidth={1.5} aria-hidden />
+            </MenuTrigger>
+            <MenuContent align="end" className="min-w-52">
+              {preview ? (
+                <MenuItem icon={<EyeIcon />} onSelect={() => onOpenPreview(entry.path)}>
+                  {t("workspace.openPreview")}
+                </MenuItem>
+              ) : null}
+              <MenuItem
+                icon={<CopyIcon />}
+                onSelect={() => void copyPath(absolutePath(workspace, entry.path))}
+              >
+                {t("workspace.copyPath")}
+              </MenuItem>
+              <MenuItem icon={<CopyIcon />} onSelect={() => void copyPath(entry.path)}>
+                {t("workspace.copyRelativePath")}
+              </MenuItem>
+              <MenuSeparator />
+              <MenuItem
+                icon={<DownloadIcon />}
+                onSelect={() => void downloadWorkspaceFile(host, workspace, entry.path)}
+              >
+                {t("workspace.download")}
+              </MenuItem>
+            </MenuContent>
+          </Menu>
+        ) : null}
         {preview ? (
           <Tip label={t("workspace.openPreview")}>
             <button
               type="button"
-              className="hit-area absolute end-1 top-0.5 grid size-5.5 place-items-center rounded-sm text-fg-3 opacity-55 transition-opacity duration-micro ease-enter outline-none group-hover/row:opacity-100 hover:bg-fill hover:text-foreground focus-visible:opacity-100 focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-ring"
+              className={cn(rowButton, actions ? "end-7" : "end-1")}
               aria-label={t("workspace.openPreviewOf", { name: entry.name })}
               onClick={(event) => {
                 event.stopPropagation();
@@ -245,7 +300,14 @@ export function WorkspaceFiles({
 
   const level = (directory: string, depth: number): ReactNode =>
     listings[directory]?.entries.map((entry) => (
-      <WorkspaceFileRow key={entry.path} entry={entry} depth={depth} onOpenPreview={onOpenPreview}>
+      <WorkspaceFileRow
+        key={entry.path}
+        entry={entry}
+        depth={depth}
+        onOpenPreview={onOpenPreview}
+        host={host}
+        workspace={workspace}
+      >
         {entry.kind === "directory" && expanded[entry.path] && listings[entry.path] ? (
           <TreeGroup>{level(entry.path, depth + 1)}</TreeGroup>
         ) : null}
@@ -342,6 +404,8 @@ export function WorkspaceFiles({
                         entry={row.entry}
                         depth={row.depth + 1}
                         onOpenPreview={onOpenPreview}
+                        host={host}
+                        workspace={workspace}
                       />
                     ))
                   : level("", 1)}
