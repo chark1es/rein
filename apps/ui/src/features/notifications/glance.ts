@@ -16,6 +16,7 @@
 
 import { isDemoMode } from "@/features/demo/demoMode";
 import type { ThreadSummary } from "@/gen";
+import { APP_RESUMED_EVENT } from "@/lib/client/client";
 import { i18n } from "@/lib/i18n";
 import { isSettled, isSnoozed, isWorking, needsAttention } from "@/lib/inbox";
 import { deviceAlertsPlatform } from "@/lib/platform/push";
@@ -210,7 +211,7 @@ export function startGlance(): void {
     // Coming back to the app, and every few minutes while it is on screen,
     // refreshes the time the widget shows, so a quiet machine does not look
     // stale while the app is open.
-    window.addEventListener("rein-app-resumed", () => send(true));
+    window.addEventListener(APP_RESUMED_EVENT, () => send(true));
     setInterval(() => {
       if (document.visibilityState === "visible") send(true);
     }, REFRESH_MS);

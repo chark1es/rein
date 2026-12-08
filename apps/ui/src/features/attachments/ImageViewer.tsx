@@ -10,6 +10,7 @@ import {
 } from "@/components/ui/dialog";
 import { LoadingState, Skeleton } from "@/components/ui/skeleton";
 import type { Attachment } from "@/gen";
+import { attachmentKey } from "./keys";
 import { formatBytes } from "./upload";
 import { useBlobUrl } from "./use-blob";
 import {
@@ -31,7 +32,12 @@ import {
   wheelView,
 } from "./zoom";
 
-/** One image of the gallery. Neighbours load too, so a swipe shows them at once. */
+/**
+ * One image of the gallery. Every slide shows the daemon's 256 px thumbnail,
+ * so a swipe finds its neighbours already drawn; only the open slide asks for
+ * the original. A blob can be 50 MiB, and three decoded at full size at once
+ * is what gets an iPhone's webview killed for memory.
+ */
 function Slide({
   attachment,
   offset,
@@ -49,10 +55,22 @@ function Slide({
   imageRef?: (node: HTMLImageElement | null) => void;
 }) {
   const { t } = useTranslation("thread");
-  const { url, loading, error } = useBlobUrl(attachment.id);
   const active = offset === 0;
+  const preview = useBlobUrl(attachment.id, { thumbnail: true });
+  // Off for a neighbour: leaving the open slot drops the original's memory.
+  const full = useBlobUrl(attachment.id, { enabled: active });
+  // The original once it is here, the thumbnail (scaled up) until then. A
+  // neighbour shows only its thumbnail, or nothing if the daemon made none.
+  const url = active ? (full.url ?? preview.url) : preview.url;
+  const error = active && !full.loading ? full.error : null;
   let body: ReactNode;
-  if (loading || !url) {
+  if (error) {
+    body = (
+      <p className="max-w-[42ch] px-6 text-center text-sm text-[var(--viewer-fg-2)]">
+        {t("attachments.previewFailed", { message: error })}
+      </p>
+    );
+  } else if (!url) {
     // Only the open image names its load, so the status is not read three times.
     body = active ? (
       <LoadingState
@@ -62,12 +80,6 @@ function Slide({
         <Skeleton shape="block" className="aspect-[4/3] w-full rounded-lg opacity-40" />
       </LoadingState>
     ) : null;
-  } else if (error) {
-    body = (
-      <p className="max-w-[42ch] px-6 text-center text-sm text-[var(--viewer-fg-2)]">
-        {t("attachments.previewFailed", { message: error })}
-      </p>
-    );
   } else {
     body = (
       <img
@@ -82,6 +94,7 @@ function Slide({
             : undefined
         }
         data-animate={animate ? "" : undefined}
+        aria-busy={active && !full.url ? true : undefined}
       />
     );
   }
@@ -214,6 +227,10 @@ export function ImageViewer({
     pointers.current.set(event.pointerId, point);
     const active = gesture.current;
     if (!active) return;
+    // The image follows the finger from here, so nothing eases: a pinch that
+    // ended with one finger down turned easing on for its settle, and the pan
+    // it carries on as would otherwise trail behind the finger.
+    setAnimate(false);
     if (active.kind === "pinch") {
       const both = [...pointers.current.values()];
       if (both.length < 2) return;
@@ -382,7 +399,7 @@ export function ImageViewer({
             const attachment = images[at] as Attachment;
             return (
               <Slide
-                key={attachment.id}
+                key={attachmentKey(attachment, at)}
                 attachment={attachment}
                 offset={at - index}
                 dx={drag.dx}

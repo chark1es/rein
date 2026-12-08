@@ -8,19 +8,12 @@ import { getClient, pushToast } from "@/lib/store/appStore";
 import { cn } from "@/lib/utils";
 import { saveBlob } from "./download";
 import { ImageViewer } from "./ImageViewer";
+import { attachmentKey } from "./keys";
 import { formatBytes } from "./upload";
 import { useBlobUrl } from "./use-blob";
 
 function isImage(mime: string): boolean {
   return mime.startsWith("image/");
-}
-
-/**
- * A key that stays unique for attachments shown from this device's saved
- * copy, which keeps no attachment id (ADR-094).
- */
-function attachmentKey(attachment: Attachment, index: number): string {
-  return attachment.id || `saved:${index}:${attachment.name}`;
 }
 
 /**
