@@ -24,7 +24,12 @@ export function loadConnectClient(): Promise<ConnectClient | null> {
     if (!credentials || started !== generation) return null;
     cached = new ConnectClient(credentials);
     return cached;
-  })();
+  })().catch((error: unknown) => {
+    // The secret store could not answer (ADR-100). That is not "signed
+    // out", and the next call asks it again rather than keeping the failure.
+    if (started === generation) loading = null;
+    throw error;
+  });
   return loading;
 }
 

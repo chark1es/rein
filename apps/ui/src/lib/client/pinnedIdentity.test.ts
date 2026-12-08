@@ -28,10 +28,13 @@ const forgotten = vi.hoisted(() => [] as string[]);
 
 vi.mock("@/lib/platform/secrets", () => ({
   getSecret: secrets.getSecret,
+  getSecretStrict: secrets.getSecret,
   peekSecret: secrets.peekSecret,
   setSecret: secrets.setSecret,
   deleteSecret: secrets.deleteSecret,
   forgetSecret: secrets.forgetSecret,
+  onSecretNotSaved: () => () => undefined,
+  onSecretSaved: () => () => undefined,
 }));
 
 vi.mock("@/lib/store/cache/instance", () => ({

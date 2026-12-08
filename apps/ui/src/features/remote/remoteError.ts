@@ -20,6 +20,12 @@ export type RemoteError =
   | { kind: "revokedDuringSignIn" }
   /** Revoked from another device while signed in here. */
   | { kind: "deviceRemoved" }
+  /** rein-connect refused this device's session for good (ADR-100). */
+  | { kind: "sessionEnded" }
+  /** The secure storage refused to save the session, after retries (ADR-100). */
+  | { kind: "signInNotSaved" }
+  /** The relay refused to remove a device for want of a scope (an older relay). */
+  | { kind: "removeDeviceRefused" }
   | { kind: "noNoiseKey"; params: { name: string } }
   | { kind: "notPairingLink" }
   /** A pasted link or code that isn't one; it says nothing of a QR code. */
@@ -53,6 +59,12 @@ export function remoteErrorText(error: RemoteError): string {
       return i18n.t("settings:connect.errors.revokedDuringSignIn");
     case "deviceRemoved":
       return i18n.t("settings:connect.errors.deviceRemoved");
+    case "sessionEnded":
+      return i18n.t("settings:connect.errors.sessionEnded");
+    case "signInNotSaved":
+      return i18n.t("settings:connect.errors.signInNotSaved");
+    case "removeDeviceRefused":
+      return i18n.t("settings:devices.errors.removeRefused");
     case "noNoiseKey":
       return i18n.t("sidebar:hosts.errors.noNoiseKey", {
         name: error.params.name,
@@ -85,6 +97,16 @@ export function remoteErrorText(error: RemoteError): string {
     case "demoMode":
       return i18n.t("shell:demo.unavailable");
   }
+}
+
+/**
+ * The line a signed-in page shows for the store's error. A failed account
+ * read means rein-connect couldn't be reached; a sign-in that could not be
+ * saved says so in its own words (ADR-100).
+ */
+export function signedInErrorText(error: RemoteError, connectUrl: string): string {
+  if (error.kind === "signInNotSaved") return remoteErrorText(error);
+  return i18n.t("settings:hosts.cantReach", { target: connectUrl });
 }
 
 /** A failure the client raises itself; it carries its kind to the store. */

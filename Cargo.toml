@@ -111,6 +111,7 @@ zip = { version = "4.6.1", default-features = false, features = ["deflate-flate2
 # Added by the Claude Code adapter (Phase 1b).
 base64 = "0.22.1"
 libc = "0.2.191"
+windows-sys = "0.61.2"
 
 # Added by IDE mode (Phase 2): filesystem walk, search and watching.
 grep-regex = "0.1.13"

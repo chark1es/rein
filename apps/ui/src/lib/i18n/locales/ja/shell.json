@@ -380,7 +380,8 @@
     "unavailable": "このブラウザーでは安全なストレージを使用できません。",
     "requestFailed": "IndexedDB の要求に失敗しました。",
     "writeFailed": "IndexedDB への書き込みに失敗しました。",
-    "writeAborted": "IndexedDB への書き込みが中止されました。"
+    "writeAborted": "IndexedDB への書き込みが中止されました。",
+    "readFailed": "このデバイスの安全なストレージが応答しませんでした。しばらくしてからもう一度お試しください。"
   },
   "undo": {
     "settled_other": "{{count, number}} 件のスレッドを整理しました",

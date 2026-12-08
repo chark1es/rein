@@ -380,7 +380,8 @@
     "unavailable": "此浏览器无法使用安全存储。",
     "requestFailed": "IndexedDB 请求失败。",
     "writeFailed": "IndexedDB 写入失败。",
-    "writeAborted": "IndexedDB 写入被中止。"
+    "writeAborted": "IndexedDB 写入被中止。",
+    "readFailed": "此设备的安全存储没有响应。请稍后再试。"
   },
   "undo": {
     "settled_other": "已了结 {{count, number}} 个对话",
