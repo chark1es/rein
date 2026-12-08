@@ -138,7 +138,6 @@ export type UiState = {
   addProjectOpen: boolean;
   /** The queued message currently open in the composer for editing. */
   queuedEdit: { threadId: ThreadId; messageId: string } | null;
-  focusSearchNonce: number;
   focusComposerNonce: number;
   focusFilesNonce: number;
   pendingIdePath: string | null;
@@ -411,7 +410,6 @@ function createInitialState(): AppState {
       newThreadPreset: null,
       addProjectOpen: false,
       queuedEdit: null,
-      focusSearchNonce: 0,
       focusComposerNonce: 0,
       focusFilesNonce: 0,
       pendingIdePath: null,
@@ -767,10 +765,6 @@ export function closeAddProject(): void {
 
 export function closeNewThread(): void {
   setUi({ newThreadOpen: false });
-}
-
-export function requestSearchFocus(): void {
-  setUi({ focusSearchNonce: getState().ui.focusSearchNonce + 1 });
 }
 
 export function requestComposerFocus(): void {

@@ -326,7 +326,8 @@ terminal.
   reply or plan offers **Quote in composer**, which adds it below the draft as a `>` quote with
   the caret after it.
 - **The sidebar by keyboard.** `↑` and `↓` move between thread rows without opening them; `↵`
-  opens one; `⇧F10` or the context-menu key opens its menu.
+  or `⌘↵` opens one (on a focused row `⌘↵` opens it, never approving the open thread's
+  request); `⇧F10` or the context-menu key opens its menu.
 
 The desktop app quits with `⌘Q` (the macOS app menu) or `Ctrl+Q` (Windows and Linux, which have no app menu). Quit is not a rebindable command: it belongs to the app, not the view, and a command someone binds to `Ctrl+Q` wins over it. Closing the window never quits.
 

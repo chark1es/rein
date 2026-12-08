@@ -288,6 +288,9 @@ export function ThreadRow({
           onKeyDown={(event) => {
             if (event.key === "Enter" || event.key === " ") {
               event.preventDefault();
+              // Cmd/Ctrl+Enter opens the row too, and goes no further: as a
+              // shortcut it would approve the open thread's approval (ADR-110).
+              event.stopPropagation();
               onOpen();
               return;
             }
