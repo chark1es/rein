@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
 
 import { ChipSelect } from "@/components/common/ChipSelect";
@@ -81,8 +81,12 @@ function DeviceGroup() {
 function HostForm({ saved }: { saved: DictationSettings }) {
   const { t } = useTranslation(["settings", "common"]);
   const [draft, setDraft] = useState(saved);
-  const generators = useTextGeneration((state) =>
-    state.generators.filter((entry) => entry.kind === "open_ai_compatible"),
+  // Select the stored array and filter here: a selector that filters returns
+  // a new array on every read, and React then re-renders forever.
+  const all = useTextGeneration((state) => state.generators);
+  const generators = useMemo(
+    () => all.filter((entry) => entry.kind === "open_ai_compatible"),
+    [all],
   );
   const saving = useHostDictation((state) => state.saving);
   const saveError = useHostDictation((state) => state.saveError);
