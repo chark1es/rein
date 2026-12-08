@@ -7,7 +7,7 @@
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 
 use rein_protocol::WorktreeSettings;
 
@@ -17,6 +17,17 @@ use rein_protocol::WorktreeSettings;
 pub struct WorktreeSettingsStore {
     path: PathBuf,
     value: Arc<RwLock<WorktreeSettings>>,
+    order: Arc<Mutex<SaveOrder>>,
+}
+
+/// Keeps saves in the order they were asked for, though each checks the
+/// location off the connection's receive loop (ADR-099).
+#[derive(Default)]
+struct SaveOrder {
+    /// The last ticket handed out.
+    issued: u64,
+    /// The ticket of the save that applied last.
+    applied: u64,
 }
 
 impl WorktreeSettingsStore {
@@ -63,6 +74,7 @@ impl WorktreeSettingsStore {
         Ok(Self {
             path,
             value: Arc::new(RwLock::new(value)),
+            order: Arc::default(),
         })
     }
 
@@ -71,6 +83,7 @@ impl WorktreeSettingsStore {
         Self {
             path: PathBuf::new(),
             value: Arc::new(RwLock::new(WorktreeSettings::default())),
+            order: Arc::default(),
         }
     }
 
@@ -80,6 +93,36 @@ impl WorktreeSettingsStore {
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone()
+    }
+
+    /// A ticket for one save, taken when the request arrives.
+    pub fn ticket(&self) -> u64 {
+        let mut order = self
+            .order
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        order.issued += 1;
+        order.issued
+    }
+
+    /// [`Self::set`] for the save that holds `ticket`. A save asked for
+    /// later that already applied wins: this one changes nothing and returns
+    /// the settings in force, so the result is the same as saving in order.
+    pub fn set_in_order(
+        &self,
+        ticket: u64,
+        settings: WorktreeSettings,
+    ) -> Result<WorktreeSettings, String> {
+        let mut order = self
+            .order
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if ticket < order.applied {
+            return Ok(self.get());
+        }
+        let saved = self.set(settings)?;
+        order.applied = ticket;
+        Ok(saved)
     }
 
     /// Validates and saves new settings, returning what was saved.
@@ -211,6 +254,40 @@ fn write_atomic(path: &Path, settings: &WorktreeSettings) -> Result<(), String> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn saves_checked_out_of_order_still_end_as_the_last_one_asked_for() {
+        let store = WorktreeSettingsStore::in_memory();
+        let prefix = |prefix: &str| WorktreeSettings {
+            branch_prefix: prefix.into(),
+            ..WorktreeSettings::default()
+        };
+        let first = store.ticket();
+        let second = store.ticket();
+        // The second save finishes its checks first and applies.
+        assert_eq!(
+            store
+                .set_in_order(second, prefix("second/"))
+                .expect("save")
+                .branch_prefix,
+            "second/"
+        );
+        // The first one, finishing later, does not undo it.
+        assert_eq!(
+            store
+                .set_in_order(first, prefix("first/"))
+                .expect("stale save")
+                .branch_prefix,
+            "second/"
+        );
+        assert_eq!(store.get().branch_prefix, "second/");
+        // A refused later save leaves an earlier valid one free to apply.
+        let valid = store.ticket();
+        let refused = store.ticket();
+        assert!(store.set_in_order(refused, prefix("bad..prefix")).is_err());
+        store.set_in_order(valid, prefix("valid/")).expect("save");
+        assert_eq!(store.get().branch_prefix, "valid/");
+    }
 
     #[test]
     fn defaults_are_a_rein_prefix_and_the_data_directory() {

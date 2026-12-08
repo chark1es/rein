@@ -8,7 +8,7 @@ use std::path::Path;
 use rein_protocol::{ClientRequest, ProtoError, ProtoErrorCode, ResponseBody};
 use tokio::task::JoinHandle;
 
-use crate::server::Connection;
+use crate::server::{AppState, Connection};
 use crate::worktrees::settings::{expand_location, validate_location};
 
 /// Requests owned by this service.
@@ -29,21 +29,84 @@ pub(super) fn matches(request: &ClientRequest) -> bool {
 /// every later request on that socket, so the thread list timed out and the
 /// app said it could not reach the daemon (ADR-099). It only reads, so its
 /// answer may overtake later frames.
+///
+/// Clearing runs git in every entry it removes, and saving the settings runs
+/// git in every project to check the location, so both answer from their own
+/// task too. A save takes its place in line when it arrives ([`Deferred`]),
+/// so saves still end as the last one asked for.
 pub(in crate::server) fn defers_reply(request: &ClientRequest) -> bool {
-    matches!(request, ClientRequest::ListWorktrees)
+    matches!(
+        request,
+        ClientRequest::ListWorktrees
+            | ClientRequest::ClearWorktrees { .. }
+            | ClientRequest::SetWorktreeSettings { .. }
+    )
+}
+
+/// A deferred request, with what it took on the receive loop.
+pub(in crate::server) struct Deferred {
+    request: ClientRequest,
+    /// A settings save's place in line.
+    ticket: u64,
+}
+
+impl Deferred {
+    /// Takes what the request needs from the receive loop, in arrival order.
+    pub(in crate::server) fn arrive(state: &AppState, request: ClientRequest) -> Self {
+        let ticket = match request {
+            ClientRequest::SetWorktreeSettings { .. } => state.worktree_settings.ticket(),
+            _ => 0,
+        };
+        Self { request, ticket }
+    }
 }
 
 /// Answers one deferred request, off the connection's receive loop.
 pub(in crate::server) async fn handle_deferred(
-    state: &crate::server::AppState,
-    request: ClientRequest,
+    state: &AppState,
+    deferred: Deferred,
 ) -> Result<ResponseBody, ProtoError> {
+    let Deferred { request, ticket } = deferred;
     match request {
         ClientRequest::ListWorktrees => Ok(ResponseBody::Worktrees {
             worktrees: state.worktrees.list().await,
         }),
+        ClientRequest::ClearWorktrees { paths, force, bulk } => {
+            Ok(clear(state, paths, force, bulk).await)
+        }
+        ClientRequest::SetWorktreeSettings { settings } => save(state, ticket, &settings).await,
         other => Err(crate::server::not_implemented(&other)),
     }
+}
+
+async fn clear(
+    state: &AppState,
+    paths: Option<Vec<String>>,
+    force: bool,
+    bulk: bool,
+) -> ResponseBody {
+    let outcome = state.worktrees.clear(paths, force, bulk).await;
+    ResponseBody::WorktreesCleared {
+        removed: outcome.removed,
+        skipped: outcome.skipped,
+        worktrees: outcome.worktrees,
+    }
+}
+
+async fn save(
+    state: &AppState,
+    ticket: u64,
+    settings: &rein_protocol::WorktreeSettings,
+) -> Result<ResponseBody, ProtoError> {
+    let checked = validate_for_save(state, settings).await?;
+    state
+        .worktree_settings
+        .set_in_order(ticket, checked)
+        .map(|settings| ResponseBody::WorktreeSettings { settings })
+        .map_err(|message| {
+            let hint = settings_hint(&message);
+            ProtoError::new(ProtoErrorCode::InvalidRequest, message, hint)
+        })
 }
 
 /// Handles one worktree request.
@@ -52,30 +115,14 @@ pub(super) async fn handle(
     request: ClientRequest,
 ) -> Result<ResponseBody, ProtoError> {
     match request {
-        ClientRequest::ListWorktrees => Ok(ResponseBody::Worktrees {
-            worktrees: conn.state.worktrees.list().await,
-        }),
-        ClientRequest::ClearWorktrees { paths, force, bulk } => {
-            let outcome = conn.state.worktrees.clear(paths, force, bulk).await;
-            Ok(ResponseBody::WorktreesCleared {
-                removed: outcome.removed,
-                skipped: outcome.skipped,
-                worktrees: outcome.worktrees,
-            })
-        }
         ClientRequest::GetWorktreeSettings => Ok(ResponseBody::WorktreeSettings {
             settings: conn.state.worktree_settings.get(),
         }),
-        ClientRequest::SetWorktreeSettings { settings } => {
-            let checked = validate_for_save(conn, &settings).await?;
-            conn.state
-                .worktree_settings
-                .set(checked)
-                .map(|settings| ResponseBody::WorktreeSettings { settings })
-                .map_err(|message| {
-                    let hint = settings_hint(&message);
-                    ProtoError::new(ProtoErrorCode::InvalidRequest, message, hint)
-                })
+        // The read loop defers these; handling one here is the same work.
+        deferred @ (ClientRequest::ListWorktrees
+        | ClientRequest::ClearWorktrees { .. }
+        | ClientRequest::SetWorktreeSettings { .. }) => {
+            handle_deferred(&conn.state, Deferred::arrive(&conn.state, deferred)).await
         }
         other => Err(crate::server::not_implemented(&other)),
     }
@@ -85,7 +132,7 @@ pub(super) async fn handle(
 /// worktrees in that project's main checkout, so it is refused while the person
 /// can still fix it instead of failing their first worktree request.
 async fn validate_for_save(
-    conn: &Connection,
+    state: &AppState,
     settings: &rein_protocol::WorktreeSettings,
 ) -> Result<rein_protocol::WorktreeSettings, ProtoError> {
     let Some(location) = settings
@@ -103,9 +150,8 @@ async fn validate_for_save(
     let Some(expanded) = expand_location(location, dirs::home_dir().as_deref()).ok() else {
         return Ok(settings.clone());
     };
-    let local = conn.state.manager.local_host();
-    let projects: Vec<String> = conn
-        .state
+    let local = state.manager.local_host();
+    let projects: Vec<String> = state
         .projects
         .list()
         .await

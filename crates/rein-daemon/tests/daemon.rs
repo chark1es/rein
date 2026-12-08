@@ -6591,8 +6591,8 @@ async fn git_actions_answer_on_the_wire_and_never_block_the_socket() {
     daemon.stop().await;
 }
 
-/// A worktree listing stuck in git answers from its own task: the thread
-/// list on the same socket never waits for it (ADR-099). Before, a wedged
+/// A worktree listing or a git status stuck in git answers from its own task:
+/// the thread list on the same socket never waits for it (ADR-099). Before, a wedged
 /// git held the receive loop for the listing's whole git budget, the app's
 /// thread list timed out, and it said it could not reach the daemon.
 #[cfg(unix)]
@@ -6606,7 +6606,7 @@ async fn a_wedged_worktree_listing_never_holds_the_thread_list() {
     client.hello().await;
 
     let repo = git_repo();
-    create_in_workspace(
+    let summary = create_in_workspace(
         &mut client,
         host,
         repo.path().to_str().unwrap(),
@@ -6629,6 +6629,11 @@ async fn a_wedged_worktree_listing_never_holds_the_thread_list() {
     assert!(made.success(), "mkfifo failed");
 
     let listing = client.send(ClientRequest::ListWorktrees).await;
+    let status = client
+        .send(ClientRequest::GitStatus {
+            thread_id: summary.thread_id.clone(),
+        })
+        .await;
     let threads = client
         .send(ClientRequest::ListThreads {
             filter: ThreadFilter::default(),
@@ -6641,7 +6646,7 @@ async fn a_wedged_worktree_listing_never_holds_the_thread_list() {
     };
     assert_eq!(
         first_reply, threads,
-        "the thread list must not wait for a worktree listing stuck in git"
+        "the thread list must not wait for a worktree listing or a git status stuck in git"
     );
 
     // Unwedge: a regular HEAD for every later git, then release the ones
@@ -6663,11 +6668,14 @@ async fn a_wedged_worktree_listing_never_holds_the_thread_list() {
             std::thread::sleep(Duration::from_millis(20));
         }
     });
-    let listed = client.response(listing).await.expect("the listing answers");
+    let mut answers = client.responses(&[listing, status]).await.into_iter();
+    let listed = answers.next().unwrap().expect("the listing answers");
     assert!(
         matches!(listed, ResponseBody::Worktrees { .. }),
         "unexpected ListWorktrees response: {listed:?}"
     );
+    // The status may report the broken HEAD it read; it only has to answer.
+    let _ = answers.next().unwrap();
     done.store(true, std::sync::atomic::Ordering::SeqCst);
     let _ = release.join();
     daemon.stop().await;
