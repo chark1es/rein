@@ -5023,6 +5023,12 @@ dl.q-tool-io-in {
 .q-restart-bar {
   background: var(--fill);
 }
+/* The note can be long: the words take the room left beside the icon and
+   Continue, and wrap there, instead of wrapping the strip itself. */
+.q-restart-bar .q-resume-text {
+  flex-basis: 0;
+  min-width: 12rem;
+}
 .q-restart-ic {
   flex: none;
   color: var(--fg-3);
