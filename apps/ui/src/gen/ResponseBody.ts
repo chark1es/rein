@@ -10,6 +10,7 @@ import type { BlobDownload } from "./BlobDownload";
 import type { BlobInfo } from "./BlobInfo";
 import type { ConnectSignInOutcome } from "./ConnectSignInOutcome";
 import type { DeviceId } from "./DeviceId";
+import type { DictationSettings } from "./DictationSettings";
 import type { DirectDevice } from "./DirectDevice";
 import type { DirectoryListing } from "./DirectoryListing";
 import type { DroppedSetting } from "./DroppedSetting";
@@ -1122,7 +1123,15 @@ report: TextGeneratorTestReport, } | { "type": "text_generation_settings",
 /**
  * Current settings.
  */
-settings: TextGenerationSettings, } | { "type": "schedules", 
+settings: TextGenerationSettings, } | { "type": "dictation_settings", 
+/**
+ * Current settings.
+ */
+settings: DictationSettings, } | { "type": "transcription", 
+/**
+ * What was said, trimmed. Empty when the recording held no speech.
+ */
+text: string, } | { "type": "schedules", 
 /**
  * Stored tasks.
  */

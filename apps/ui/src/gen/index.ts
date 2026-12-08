@@ -59,6 +59,7 @@ export type * from "./DeviceId";
 export type * from "./DeviceInfo";
 export type * from "./DeviceRegistration";
 export type * from "./DeviceRenameRequest";
+export type * from "./DictationSettings";
 export type * from "./DiffAgainst";
 export type * from "./DiffBaseline";
 export type * from "./DirectDevice";

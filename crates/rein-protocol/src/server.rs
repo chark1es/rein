@@ -1209,6 +1209,16 @@ pub enum ResponseBody {
         /// Current settings.
         settings: crate::text_generation::TextGenerationSettings,
     },
+    /// Which text generator transcribes dictation on this host.
+    DictationSettings {
+        /// Current settings.
+        settings: crate::text_generation::DictationSettings,
+    },
+    /// The text of one recording, from [`crate::ClientRequest::TranscribeAudio`].
+    Transcription {
+        /// What was said, trimmed. Empty when the recording held no speech.
+        text: String,
+    },
     /// Every scheduled task on this daemon, oldest first.
     Schedules {
         /// Stored tasks.

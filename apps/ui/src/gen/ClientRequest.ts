@@ -8,6 +8,7 @@ import type { AutoResumePolicy } from "./AutoResumePolicy";
 import type { BlobRange } from "./BlobRange";
 import type { DeviceId } from "./DeviceId";
 import type { DeviceInfo } from "./DeviceInfo";
+import type { DictationSettings } from "./DictationSettings";
 import type { DiffAgainst } from "./DiffAgainst";
 import type { ForgeAgentTarget } from "./ForgeAgentTarget";
 import type { ForgeCredentialSource } from "./ForgeCredentialSource";
@@ -102,7 +103,19 @@ thread_id: ThreadId,
 /**
  * Last sequence number the client has already applied.
  */
-since_seq: number, } | { "type": "create_thread", 
+since_seq: number, 
+/**
+ * Leave `thread_upserted` events out of the replay.
+ *
+ * Each one is a whole [`crate::ThreadSummary`], written on every
+ * change to the thread, and the answer already carries the current
+ * summary. A client that folds only the transcript asks for this to
+ * cut most of the bytes a long thread sends (ADR-101). `next_seq`
+ * still moves past the events left out. A daemon that predates the
+ * field ignores it and sends them, so a client must still accept
+ * them.
+ */
+skip_summaries?: boolean, } | { "type": "create_thread", 
 /**
  * Host that runs the harness.
  */
@@ -1959,7 +1972,19 @@ model: string | null, } | { "type": "get_text_generation_settings" } | { "type":
 /**
  * New settings.
  */
-settings: TextGenerationSettingsUpdate, } | { "type": "rename_thread", 
+settings: TextGenerationSettingsUpdate, } | { "type": "get_dictation_settings" } | { "type": "set_dictation_settings", 
+/**
+ * New settings.
+ */
+settings: DictationSettings, } | { "type": "transcribe_audio", 
+/**
+ * Content address of the uploaded recording.
+ */
+blob: AttachmentId, } | { "type": "discard_recording", 
+/**
+ * Content address of the uploaded recording.
+ */
+blob: AttachmentId, } | { "type": "rename_thread", 
 /**
  * Thread to rename.
  */

@@ -290,6 +290,7 @@ Shortcuts and the ⌘/ sheet show the bindings in effect on this device.
 | Share with guest | `⌘⌥G` | `Ctrl+Alt+G` |  | Thread |
 | Undo the last thread action | `⌘Z` | `Ctrl+Z` |  | Thread |
 | Attach files | `⌘U` | `Ctrl+U` | `⌘⇧'` | Thread |
+| Dictate (start or stop; `Esc` discards) | `⌘⌥V` | `Ctrl+Alt+V` |  | Thread |
 | Steer the oldest queued message | `⌘⇧↵` | `Ctrl+Shift+Enter` |  | Thread |
 | Edit the newest queued message | `⌥↑` | `Alt+↑` |  | Thread |
 | Toggle sidebar | `⌘B` | `Ctrl+B` |  | Panels |

@@ -6850,6 +6850,58 @@ not just manage the account's device list); merging the app's and the daemon's c
 one device (they hold different keys on purpose, ADR-096); parsing the WebView's user agent for the
 apps' names (it names the engine, not the device).
 
+## ADR-101: Opening a thread reads only its transcript, starts at once, and never draws a blank screen
+
+**Status:** Accepted
+
+**Context.** Opening a thread on the phone or the web app, through rein-connect, waited for the
+thread's whole replay. Measured on a real daemon journal (4 threads, 3.1 MB), 78% of the bytes were
+`thread_upserted` events: a whole `ThreadSummary` (about 1.8 KB) written on almost every change,
+1,393 of 2,524 events. The UI's fold ignores them (`foldEvent` returns early), and the
+`get_thread` answer already carries the current summary. The biggest thread replayed 2,618 KiB, which
+a paired session sends in 11 pages of at most 256 KiB, one round trip each, before the stream is
+drawn. On the client, a thread with a saved copy (ADR-094) read the copy from IndexedDB first and
+only then asked the daemon, so the two waits added up; opening sent `visit_thread` two or three
+times. On the phone, opening a thread sometimes left a black screen. That was not reproduced in
+Chromium at phone size, but two ways to get a blank screen were found in the code: nothing caught a
+failure to draw, so one unmounted the whole app and left the dark background, and the stream's
+virtualizer draws no rows at all while its scroller measures 0 tall.
+
+**Decision.**
+
+- `GetThread` takes `skip_summaries` (optional, default false). With it, the daemon leaves
+  `thread_upserted` out of the replay. On a paired session the page walk in SQLite skips them
+  without counting them against the page's byte or event budget, and stops only once it holds one
+  event it keeps, so a page carries as much transcript as before; `next_seq` still moves past the
+  summaries it left out. The type check is a lazy `CASE`, so an ordinary page parses nothing and a
+  row over 64 KiB (too large to be a summary) is never loaded to be tested. An older daemon ignores
+  the field and sends summaries, which the client already discards, so no feature detection is
+  needed. The real journal's biggest thread goes from 2,618 KiB in 11 pages to 546 KiB in 3.
+- Online, opening a thread with a saved copy starts the live read and the saved-copy lookup
+  together. The saved copy is drawn if it lands first, marked not caught up, while the read keeps
+  holding live events for its own merge; the live read replaces it whole. Offline is unchanged.
+- A touch or pen press held 50 ms, keyboard focus, or a mouse resting 120 ms on a thread row
+  starts the same read before the open lands. A mouse press (where a sidebar drag starts) and any
+  button but the primary one do not, and a scroll that cancels the touch reads nothing. At most 6
+  threads read ahead but never opened stay in memory (the oldest are dropped and read again if
+  opened), and none of them is written to the device's saved copy, so read-ahead never evicts a
+  thread the person opened. Loaded logs stay in memory and follow live events, so a thread opened
+  before is drawn at once.
+- One `visit_thread` per thread is in flight at a time.
+- The thread screen sits in an error boundary that draws its header, what failed and Retry instead
+  of unmounting the app; the raw error is behind Details and Copy diagnostics, as for a thread
+  that failed to load. A scroller that measures 0 tall is laid out for the viewport's height, so a
+  thread with turns never draws an empty stream. Separately, and not a blank-screen cause (the
+  remount still drew the header and a skeleton), the screen returns one root shape in every state,
+  so its `<main>` is not rebuilt between loading and loaded and does not flash.
+
+Rejected: tail-first loading (the newest turns first, older pages on scroll). A rewind cuts earlier
+turns, and a late event from a cut turn can land after the cut; folding from the middle needs the
+daemon to send the cut set, a larger protocol change than this needed once summaries were gone.
+Also rejected: dropping all but the latest `tool_call` event per call (the first event fixes the
+item's place in the turn), and compressing frames (the transport is end-to-end encrypted with a
+fixed frame budget; leaving bytes out wins more for less).
+
 ## ADR-102: One motion system, and navigation that never waits on it
 
 **Status:** Accepted
@@ -6918,6 +6970,65 @@ wait and, on the phone, would mean keeping both screens mounted); patching UI SD
 open is a documented controlled open, not a workaround of its internals); reserving empty space for
 the connecting line (a blank band under the title for the life of the app); `scaleX` for bars
 (squashes their rounded ends, so the fill slides with `translateX` instead).
+
+## ADR-111: Dictation in the browser or on the host, and drawing on images before sending
+
+**Status:** Accepted
+
+T3 Code dictates into the composer (`mod+shift+d`, `Esc` discards, five-minute cap) with on-device
+models, Apple Speech or cloud providers, and lets you draw on an image attachment before sending
+it. rein had neither.
+
+**Engines, in order, each only where it really works.** (1) The browser's Web Speech API, when the
+page runs in a real browser (Chrome, Edge, Safari: the hosted web app). The desktop and phone
+webviews are excluded by detecting Tauri: WebView2 and Android WebView expose the constructor with
+no service behind it (it fails with `network`), and WKWebView needs speech entitlements rein does
+not ship. A `network` or `language-not-supported` error marks the engine broken for the session.
+(2) The host: the device records with `MediaRecorder` and uploads the audio as a blob over the
+existing chunked, encrypted upload (ADR-008); `TranscribeAudio { blob }` makes the daemon post it
+as `multipart/form-data` to `{base_url}/audio/transcriptions` of an OpenAI-compatible text
+generator (ADR-016's key store, Settings → Providers) and answer `Transcription { text }`. The key
+never leaves the host, no redirect is followed, a reply echoing the key is discarded, and the
+recording is deleted as soon as the call returns (`BlobStore::discard_if_unused`, which keeps a
+blob a thread or a send still holds). With neither, the button is hidden and Settings → Voice says
+why; a picked engine is never silently replaced by the other one.
+
+`DictationSettings { generator_id, model, language }` is a separate host setting
+(`GetDictationSettings` view, `SetDictationSettings` admin, `TranscribeAudio` approve) rather than a
+field of `TextGenerationSettings`, so no title or source-control write path changes. The
+transcription model is required: rein never names a model (the chat model is never a speech model).
+`TranscribeAudio` runs off the connection's read loop like a provider Test, with one 120 s deadline
+for the whole provider call (send and reply); the client waits 130 s. A blob over 25 MiB is refused
+from its recorded size before it is read. `DiscardRecording { blob }` (approve) deletes an unused
+audio blob at once: a recording discarded after its upload committed but before `TranscribeAudio`
+went out would otherwise sit on the host until the sweep. It refuses anything that is not audio, so
+it is not a general delete.
+
+**Shortcut.** `mod+alt+v` (V for voice), because rein binds `mod+shift+d` to the Changes panel and
+moving an existing chord would break muscle memory. It is free in every browser and OS rein runs
+on, rebindable, and shown in the shortcuts dialog.
+
+**Switching threads discards a recording**, including one waiting for its transcript, instead of
+following its thread as T3 does: the composer that started it is gone, and writing into a draft the
+person is not looking at would surprise them. The same happens when the host goes offline. The
+composer reuses one text box across threads, so the button takes a `scope` (host and thread, or the
+new-thread draft's host and folder slot) and discards when it changes; a transcript arriving in
+between is dropped because its scope no longer matches. A recorder that errors or stops by itself
+ends the session with a message and sends nothing.
+
+**Drawing.** Marks live in the image's pixel space (an SVG over the `<img>`), so they line up at
+any size and flatten 1:1 onto a canvas; the flattened file is always a PNG, scaled down only past
+16.7 megapixels or 8192 px a side (the iOS canvas limit). Save swaps the chip's file in place
+(`replaceAttachmentFile`, same item id) and uploads the new bytes; the picked file and the marks
+stay on the chip in memory until it is sent, so the editor reopens on them and Restore puts the
+original back. A flattened PNG over the 50 MiB attachment limit is not swapped in (the chip would be
+unsendable and lose Restore); the editor stays open with the marks and says why. Tools are buttons only: T3's single-letter tool keys would break rein's chord-only
+rule (docs/ux.md).
+
+Rejected: a client-side API key for a transcription provider (it would put a secret on every
+device); Web Speech inside the apps (it does not work there); the desktop's OS speech engine
+(macOS `SFSpeechRecognizer` needs a native plugin and a device to test on; a later change can add
+it as a third engine behind the same choice).
 
 ## ADR-113: Connect at once on a cold start, and race a replacement socket on resume
 
