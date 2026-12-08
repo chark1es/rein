@@ -111,6 +111,64 @@ async fn all_three_response_shapes_merge_into_one_catalogue() {
 }
 
 #[tokio::test]
+async fn cloaked_claude_list_ids_fold_into_the_real_models() {
+    // The CLIProxyAPI fork lists every non-Claude model in its Claude-shape
+    // list as `claude-fable-5-dd-<id reversed>`.
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/v1/models"))
+        .and(WithoutHeader("anthropic-version"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "data": [
+                {"id": "glm-5.3-flash", "max_context_length": 200000},
+                {"id": "opencode-go/deepseek-v4.1-flash"}
+            ]
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/v1/models"))
+        .and(header("anthropic-version", "2023-06-01"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "data": [
+                {"id": "claude-fable-5-dd-hsalf-3.5-mlg", "type": "model"},
+                {"id": "claude-fable-5-dd-hsalf-1.4v-keespeed/og-edocnepo", "type": "model"},
+                {"id": "claude-fable-5-dd-hsalF-3.5-MLG/gro-iaz:fh", "type": "model"},
+                {"id": "claude-sonnet-5", "type": "model"}
+            ]
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/v1beta/models"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"models": []})))
+        .mount(&server)
+        .await;
+
+    let (_dir, profile) = profile(&server, None).await;
+    let catalog = list_models(&reqwest::Client::new(), &profile, None)
+        .await
+        .expect("catalogue");
+    let ids: Vec<&str> = catalog
+        .models
+        .iter()
+        .map(|model| model.id.as_str())
+        .collect();
+    assert_eq!(
+        ids,
+        vec![
+            "claude-sonnet-5",
+            "glm-5.3-flash",
+            "hf:zai-org/GLM-5.3-Flash",
+            "opencode-go/deepseek-v4.1-flash",
+        ]
+    );
+    let glm = &catalog.models[1];
+    assert_eq!(glm.shape, ProxyModelShape::OpenAi);
+    assert_eq!(glm.context_length, Some(200_000));
+}
+
+#[tokio::test]
 async fn management_aliases_are_merged_without_copying_credentials() {
     let server = MockServer::start().await;
     Mock::given(method("GET"))
