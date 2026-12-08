@@ -52,6 +52,7 @@ use crate::threads::ThreadManager;
 
 mod forward;
 mod handlers;
+mod thread_watch;
 
 /// Capacity of one connection's outbound queue.
 pub const OUTBOUND_CAPACITY: usize = 128;
@@ -1112,6 +1113,8 @@ struct Connection {
     /// forwarder waits on it, so live events follow the replay on the wire
     /// without the replay holding the manager's append lock (ADR-094).
     replay_gate: Arc<tokio::sync::RwLock<()>>,
+    /// Threads whose transcript detail this connection receives (ADR-114).
+    thread_watch: Arc<thread_watch::ThreadWatch>,
     /// This connection as harness setup tells clients apart: a sign-in's
     /// prompt goes only to the connection that started it (ADR-116).
     setup_client: Arc<crate::harness_setup::SetupClient>,
@@ -1572,21 +1575,17 @@ where
         overflowed: Arc::clone(&overflowed),
         notify: Arc::clone(&notify),
         replay_gate: Arc::new(tokio::sync::RwLock::new(())),
+        thread_watch: Arc::default(),
         setup_client,
     };
+    let watch = Arc::clone(&connection.thread_watch);
     let journal_forward = tokio::spawn(forward::forward_loop(
         connection.state.manager.subscribe(),
         forward::ForwardContext::for_connection(&connection),
         forward::ForwardConfig::JOURNAL,
-        |event: crate::journal::WireEvent, _last| {
-            Some(forward::ForwardFrame::durable(
-                ServerFrame::Event {
-                    seq: event.seq,
-                    event: event.event,
-                },
-                event.seq,
-            ))
-        },
+        // Another thread's transcript detail becomes a watermark once the
+        // client names the threads it follows (ADR-114).
+        move |event: crate::journal::WireEvent, _last| Some(watch.frame(event.seq, event.event)),
     ));
     let service_forwards = handlers::spawn_forwarders(&connection);
 
@@ -1946,6 +1945,8 @@ impl Connection {
                                     .continue_after_restart,
                             ),
                             thread_search: true,
+                            thread_watch: true,
+                            daemon_boot_id: Some(self.state.manager.boot_id().to_owned()),
                         })
                     }
                 }
@@ -2386,12 +2387,22 @@ impl Connection {
                     topics,
                     since_seq,
                     accepts_snapshot,
+                    thread_ids,
                 } => {
                     *self
                         .topics
                         .write()
                         .unwrap_or_else(|poisoned| poisoned.into_inner()) = topics;
+                    // Applied before the replay, so the replay and the live
+                    // stream after it leave out the same rows (ADR-114).
+                    if let Some(thread_ids) = thread_ids {
+                        self.thread_watch.set(thread_ids);
+                    }
                     self.subscribe(since_seq, accepts_snapshot).await
+                }
+                ClientRequest::WatchThreads { thread_ids } => {
+                    self.thread_watch.set(thread_ids);
+                    Ok(ResponseBody::Ack)
                 }
                 ClientRequest::TerminalOpen {
                     thread_id,
@@ -3079,6 +3090,12 @@ impl Connection {
     /// gate meanwhile, so every live event (above the head) still reaches the
     /// wire after the replay. A gap longer than the replay cap is not sent to
     /// a client that can reload instead: it hears `snapshot_required`.
+    ///
+    /// A connection that named the threads it follows (ADR-114) is replayed
+    /// only what its live stream carries, and only those rows count toward
+    /// the cap: another thread's tokens neither ride along nor force a
+    /// reload. `replay_through` still names the head, so the client's cursor
+    /// moves past what was left out.
     async fn subscribe(
         &self,
         since_seq: Option<u64>,
@@ -3139,6 +3156,16 @@ impl Connection {
             pause.resume.notified().await;
         }
 
+        // The set the connection follows now: `Subscribe` applied its own
+        // before this, and the live forwarder reads the same one.
+        let followed_set = self.thread_watch.followed();
+        let followed = followed_set
+            .as_deref()
+            .map(|threads| crate::journal::FollowedThreads {
+                threads,
+                max_scanned: limits.scanned,
+            });
+
         let mut snapshot_required = false;
         if since > head {
             // A cursor past the head belongs to another journal (or one that
@@ -3148,17 +3175,18 @@ impl Connection {
         } else if accepts_snapshot && since < head {
             // The count stops one past the cap: a long gap is never scanned whole.
             let gap = manager
-                .global_gap(since, head, limits.events)
+                .global_gap(since, head, limits.events, followed)
                 .await
                 .map_err(crate::threads::ManagerError::into_proto)?;
-            snapshot_required = gap.events > limits.events || gap.bytes > limits.bytes;
+            snapshot_required =
+                gap.cut_short || gap.events > limits.events || gap.bytes > limits.bytes;
         }
 
         if !snapshot_required {
             let mut after = since;
             'pages: while after < head {
                 let page = manager
-                    .replay_global_page(after, head, limits.page)
+                    .replay_global_page(after, head, limits.page, followed)
                     .await
                     .map_err(crate::threads::ManagerError::into_proto)?;
                 let Some(last) = page.last() else {
@@ -3198,6 +3226,10 @@ struct ReplayLimits {
     events: u64,
     /// The most stored event text replayed to such a client.
     bytes: u64,
+    /// The most journal rows read to size a filtered gap (ADR-114). Rows a
+    /// connection does not follow are not counted but still cost a read, so
+    /// a longer stretch asks for a reload like an over-long gap.
+    scanned: u64,
     /// Events read from the journal per replay page.
     page: usize,
     /// Stops a replay right after it fixed its head, until resumed (tests).
@@ -3217,6 +3249,7 @@ impl ReplayLimits {
     const DEFAULT: Self = Self {
         events: 2_000,
         bytes: 8 * 1024 * 1024,
+        scanned: 50_000,
         page: 256,
         #[cfg(test)]
         pause: None,
@@ -4201,6 +4234,7 @@ mod tests {
             overflowed: Arc::new(AtomicBool::new(false)),
             notify: Arc::new(Notify::new()),
             replay_gate: Arc::default(),
+            thread_watch: Arc::default(),
             setup_client: crate::harness_setup::SetupClient::new(),
         };
         (connection, rx)
@@ -4424,6 +4458,212 @@ mod tests {
         );
         assert_eq!(seqs, journal_seqs(&state, head).await);
         assert_eq!(connection.last_seq.load(Ordering::Relaxed), head);
+    }
+
+    /// Waits until `thread_id`'s first turn has ended in the journal.
+    async fn wait_for_turn_end(state: &AppState, thread_id: &rein_protocol::ThreadId) {
+        within("the fixture turn", async {
+            loop {
+                let ended = state
+                    .manager
+                    .replay_global_since(0)
+                    .await
+                    .expect("journal")
+                    .iter()
+                    .any(|event| {
+                        matches!(&event.event, Event::TurnCompleted { thread_id: ended, .. } if ended == thread_id)
+                    });
+                if ended {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await;
+    }
+
+    /// ADR-114: a phone that follows thread A wakes after thread B streamed
+    /// past the replay cap. It is replayed A's rows and B's summaries and
+    /// errors, never B's tokens, and is not told to reload.
+    #[tokio::test]
+    async fn a_followed_resume_skips_other_threads_detail_and_needs_no_snapshot() {
+        use rein_protocol::{HarnessKind, HostId, RuntimeMode};
+
+        let (data, state, followed) = replay_fixture().await;
+        let manager = Arc::clone(&state.manager);
+        let other = manager
+            .create_thread(crate::threads::NewThread {
+                thread_id: None,
+                parent_thread_id: None,
+                subagent_id: None,
+                host: HostId::new("host_replay_test"),
+                harness: HarnessKind::ClaudeCode,
+                agent_id: None,
+                workspace_path: data.path().display().to_string(),
+                model: "fake-model".into(),
+                prompt: "other".into(),
+                attachments: Vec::new(),
+                runtime_mode: RuntimeMode::ApprovalRequired,
+                reasoning_effort: None,
+                fast: false,
+                worktree: None,
+                start_from_origin: false,
+                chat: false,
+                start_id: None,
+            })
+            .await
+            .expect("create thread")
+            .thread_id;
+        wait_for_turn_end(&state, &followed).await;
+        wait_for_turn_end(&state, &other).await;
+        let since = manager.journal_head().await.expect("head");
+
+        // B streams far past the cap while A writes a little.
+        let limits = ReplayLimits {
+            events: 20,
+            page: 7,
+            ..ReplayLimits::DEFAULT
+        };
+        let token = |thread: &rein_protocol::ThreadId, index: usize| Event::MessageDelta {
+            thread_id: thread.clone(),
+            turn_id: rein_protocol::TurnId::new("turn_stream"),
+            item_id: "item".into(),
+            text: format!("token {index}"),
+        };
+        manager
+            .append_wire_only(&other, (0..60).map(|index| token(&other, index)).collect())
+            .await
+            .expect("append");
+        manager
+            .append_wire_only(
+                &followed,
+                (0..5).map(|index| token(&followed, index)).collect(),
+            )
+            .await
+            .expect("append");
+        manager
+            .append_wire_only(&other, filler(&other, 2, 4))
+            .await
+            .expect("append");
+
+        let (connection, mut rx) = replay_connection(&state, 64);
+        connection.thread_watch.set(vec![followed.clone()]);
+        let (answer, seqs) = drain_subscribe_within(
+            Arc::new(connection),
+            &mut rx,
+            Some(since),
+            true,
+            limits.clone(),
+        )
+        .await;
+        let (head, snapshot) = boundary(&answer);
+        assert!(!snapshot, "B's tokens do not count toward the cap");
+
+        let journal = manager.replay_global_since(since).await.expect("journal");
+        let expected: Vec<u64> = journal
+            .iter()
+            .filter(|event| event.seq <= head)
+            .filter(|event| {
+                crate::journal::transcript_detail_of(&event.event)
+                    .is_none_or(|thread_id| *thread_id == followed)
+            })
+            .map(|event| event.seq)
+            .collect();
+        assert_eq!(seqs, expected);
+        let sent: Vec<&Event> = journal
+            .iter()
+            .filter(|event| seqs.contains(&event.seq))
+            .map(|event| &event.event)
+            .collect();
+        assert!(
+            !sent
+                .iter()
+                .any(|event| { crate::journal::transcript_detail_of(event) == Some(&other) }),
+            "none of B's transcript detail is replayed"
+        );
+        assert_eq!(
+            sent.iter()
+                .filter(|event| matches!(event, Event::MessageDelta { thread_id, .. } if *thread_id == followed))
+                .count(),
+            5,
+            "all of A's tokens are"
+        );
+        assert_eq!(
+            sent.iter()
+                .filter(|event| matches!(event, Event::Error { thread_id: Some(thread_id), .. } if *thread_id == other))
+                .count(),
+            2,
+            "B's errors still are"
+        );
+
+        // The same gap to a connection that follows every thread is over the
+        // cap: the filter is what spared the reload.
+        let (connection, mut rx) = replay_connection(&state, 64);
+        let (answer, _) = drain_subscribe_within(
+            Arc::new(connection),
+            &mut rx,
+            Some(since),
+            true,
+            limits.clone(),
+        )
+        .await;
+        assert!(boundary(&answer).1);
+
+        // A stretch longer than the scan cap asks for a reload even when
+        // little of it is followed.
+        let (connection, mut rx) = replay_connection(&state, 64);
+        connection.thread_watch.set(vec![followed.clone()]);
+        let (answer, seqs) = drain_subscribe_within(
+            Arc::new(connection),
+            &mut rx,
+            Some(since),
+            true,
+            ReplayLimits {
+                scanned: 10,
+                ..limits
+            },
+        )
+        .await;
+        assert!(boundary(&answer).1);
+        assert!(seqs.is_empty());
+    }
+
+    /// `Subscribe { thread_ids }` names the set before the replay, as a client
+    /// that wakes with logs open sends it (ADR-114).
+    #[tokio::test]
+    async fn a_subscribe_names_the_followed_set_before_its_replay() {
+        let (_data, state, thread_id) = replay_fixture().await;
+        let (mut connection, _rx) = replay_connection(&state, 64);
+        connection.hello_done = true;
+        assert!(connection.thread_watch.followed().is_none());
+        let subscribe = |id: u64, thread_ids: Option<Vec<rein_protocol::ThreadId>>| {
+            serde_json::to_string(&ClientFrame {
+                id,
+                body: ClientRequest::Subscribe {
+                    topics: vec![Topic::All],
+                    since_seq: None,
+                    accepts_snapshot: true,
+                    thread_ids,
+                },
+            })
+            .expect("frame")
+        };
+        let answer = connection
+            .handle_frame(&subscribe(1, Some(vec![thread_id.clone()])))
+            .await
+            .expect("an answer");
+        assert!(answer.contains("\"subscribed\""), "{answer}");
+        let followed = connection.thread_watch.followed().expect("a set");
+        assert!(followed.contains(&thread_id));
+        assert_eq!(followed.len(), 1);
+
+        // A subscribe without a set keeps the one the connection has.
+        let answer = connection
+            .handle_frame(&subscribe(2, None))
+            .await
+            .expect("an answer");
+        assert!(answer.contains("\"subscribed\""), "{answer}");
+        assert_eq!(connection.thread_watch.followed().expect("a set").len(), 1);
     }
 
     #[tokio::test]

@@ -115,6 +115,10 @@ pub(super) struct ForwardFrame {
     pub(super) frame: ServerFrame,
     /// New durable sequence this connection has reached, if any.
     pub(super) advance_to: Option<u64>,
+    /// A watermark (ADR-114): queued at most once per
+    /// [`super::thread_watch::WATERMARK_EVERY`], and otherwise dropped
+    /// without moving the cursor.
+    pub(super) watermark: bool,
 }
 
 impl ForwardFrame {
@@ -123,6 +127,17 @@ impl ForwardFrame {
         Self {
             frame,
             advance_to: Some(seq),
+            watermark: false,
+        }
+    }
+
+    /// A watermark standing in for a journal event the connection left out
+    /// (ADR-114).
+    pub(super) fn watermark(seq: u64) -> Self {
+        Self {
+            frame: ServerFrame::Watermark { seq },
+            advance_to: Some(seq),
+            watermark: true,
         }
     }
 
@@ -131,6 +146,7 @@ impl ForwardFrame {
         Self {
             frame,
             advance_to: None,
+            watermark: false,
         }
     }
 }
@@ -158,6 +174,8 @@ struct Prepared {
     text: String,
     /// The durable sequence it carries, if any.
     advance_to: Option<u64>,
+    /// Whether it is a rate-limited watermark.
+    watermark: bool,
 }
 
 /// Forwards one broadcast channel into a client's outbound queue.
@@ -184,13 +202,14 @@ pub(super) async fn forward_loop<T, F>(
 {
     let mut backlog: std::collections::VecDeque<Prepared> = std::collections::VecDeque::new();
     let mut backlog_bytes = 0_usize;
+    let mut watermarks = WatermarkPace::default();
     loop {
         // Held frames go first, in order, as soon as no replay owns the wire.
         if !backlog.is_empty()
             && let Ok(_gate) = context.replay_gate.try_read()
         {
             while let Some(prepared) = backlog.pop_front() {
-                if let Step::Stop = deliver(prepared, &context, &config) {
+                if let Step::Stop = deliver(prepared, &context, &config, &mut watermarks) {
                     return;
                 }
             }
@@ -224,7 +243,7 @@ pub(super) async fn forward_loop<T, F>(
         if !config.after_replay {
             if accepts(&context, &config)
                 && let Some(prepared) = prepare(item, &context, &map)
-                && let Step::Stop = deliver(prepared, &context, &config)
+                && let Step::Stop = deliver(prepared, &context, &config, &mut watermarks)
             {
                 return;
             }
@@ -236,7 +255,7 @@ pub(super) async fn forward_loop<T, F>(
             Ok(_gate) if backlog.is_empty() => {
                 if accepts(&context, &config)
                     && let Some(prepared) = prepare(item, &context, &map)
-                    && let Step::Stop = deliver(prepared, &context, &config)
+                    && let Step::Stop = deliver(prepared, &context, &config, &mut watermarks)
                 {
                     return;
                 }
@@ -280,6 +299,7 @@ where
     Some(Prepared {
         text,
         advance_to: forwarded.advance_to,
+        watermark: forwarded.watermark,
     })
 }
 
@@ -301,20 +321,52 @@ fn accepts(context: &ForwardContext, config: &ForwardConfig) -> bool {
         .any(|topic| matches!(topic, Topic::All) || *topic == required)
 }
 
+/// When this forwarder last queued a watermark (ADR-114).
+#[derive(Debug, Default)]
+struct WatermarkPace {
+    last: Option<std::time::Instant>,
+}
+
+impl WatermarkPace {
+    /// Whether a watermark may be queued at `now`.
+    fn due(&self, now: std::time::Instant) -> bool {
+        self.last
+            .is_none_or(|at| now.duration_since(at) >= super::thread_watch::WATERMARK_EVERY)
+    }
+}
+
 /// Filters and queues one prepared frame.
-fn deliver(prepared: Prepared, context: &ForwardContext, config: &ForwardConfig) -> Step {
+fn deliver(
+    prepared: Prepared,
+    context: &ForwardContext,
+    config: &ForwardConfig,
+    watermarks: &mut WatermarkPace,
+) -> Step {
     if !accepts(context, config) {
         return Step::Continue;
     }
+    let now = std::time::Instant::now();
     if let Some(seq) = prepared.advance_to {
         // The replay (or an earlier frame) already carried this row.
         if seq <= context.last_seq.load(Ordering::Relaxed) {
             return Step::Continue;
         }
+        // Too soon after the last watermark that went out: this one is
+        // dropped, and the cursor stays where the client has it. The window
+        // is timed from watermarks queued here, so one dropped above (or
+        // never accepted) does not hold back the next.
+        if prepared.watermark && !watermarks.due(now) {
+            return Step::Continue;
+        }
         context.last_seq.fetch_max(seq, Ordering::Relaxed);
     }
     match context.tx.try_send(Outbound::Text(prepared.text)) {
-        Ok(()) => Step::Continue,
+        Ok(()) => {
+            if prepared.watermark {
+                watermarks.last = Some(now);
+            }
+            Step::Continue
+        }
         Err(mpsc::error::TrySendError::Full(_)) => match config.full {
             FullPolicy::Disconnect => {
                 tracing::warn!("client outbound queue is full; dropping the connection");
@@ -324,5 +376,91 @@ fn deliver(prepared: Prepared, context: &ForwardContext, config: &ForwardConfig)
             FullPolicy::Drop => Step::Stop,
         },
         Err(mpsc::error::TrySendError::Closed(_)) => Step::Stop,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn context(tx: mpsc::Sender<Outbound>, last_seq: u64) -> ForwardContext {
+        ForwardContext {
+            tx,
+            topics: Arc::new(RwLock::new(vec![Topic::All])),
+            ready: Arc::new(AtomicBool::new(true)),
+            overflowed: Arc::new(AtomicBool::new(false)),
+            notify: Arc::new(Notify::new()),
+            last_seq: Arc::new(AtomicU64::new(last_seq)),
+            replay_gate: Arc::default(),
+            backlog_taken: None,
+        }
+    }
+
+    fn prepared(forwarded: ForwardFrame) -> Prepared {
+        Prepared {
+            text: serde_json::to_string(&forwarded.frame).unwrap(),
+            advance_to: forwarded.advance_to,
+            watermark: forwarded.watermark,
+        }
+    }
+
+    fn queued(rx: &mut mpsc::Receiver<Outbound>) -> usize {
+        let mut count = 0;
+        while rx.try_recv().is_ok() {
+            count += 1;
+        }
+        count
+    }
+
+    /// ADR-114: the watermark window is timed from a watermark that went out.
+    /// One dropped because the replay already passed its sequence must not
+    /// hold back the next for 250 ms.
+    #[test]
+    fn a_dropped_watermark_does_not_start_the_window() {
+        let (tx, mut rx) = mpsc::channel(8);
+        let context = context(tx, 10);
+        let mut pace = WatermarkPace::default();
+        let config = ForwardConfig::JOURNAL;
+
+        // At or below the cursor: dropped, and not counted as sent.
+        deliver(
+            prepared(ForwardFrame::watermark(9)),
+            &context,
+            &config,
+            &mut pace,
+        );
+        assert_eq!(queued(&mut rx), 0);
+        assert!(pace.last.is_none());
+
+        // So the next one goes out at once and moves the cursor.
+        deliver(
+            prepared(ForwardFrame::watermark(11)),
+            &context,
+            &config,
+            &mut pace,
+        );
+        assert_eq!(queued(&mut rx), 1);
+        assert_eq!(context.last_seq.load(Ordering::Relaxed), 11);
+
+        // A third inside the window is dropped and leaves the cursor alone,
+        // while a followed event still goes out.
+        deliver(
+            prepared(ForwardFrame::watermark(12)),
+            &context,
+            &config,
+            &mut pace,
+        );
+        assert_eq!(queued(&mut rx), 0);
+        assert_eq!(context.last_seq.load(Ordering::Relaxed), 11);
+        let event = ForwardFrame::durable(
+            ServerFrame::Event {
+                seq: 13,
+                event: rein_protocol::Event::HostsChanged { hosts: Vec::new() },
+            },
+            13,
+        );
+        deliver(prepared(event), &context, &config, &mut pace);
+        assert_eq!(queued(&mut rx), 1);
+        assert_eq!(context.last_seq.load(Ordering::Relaxed), 13);
     }
 }

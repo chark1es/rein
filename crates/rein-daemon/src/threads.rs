@@ -828,6 +828,8 @@ struct Inner {
     /// A weak handle to this manager, so a retry that outlives its caller can
     /// find the thread again without holding the manager alive forever.
     self_weak: std::sync::OnceLock<std::sync::Weak<Inner>>,
+    /// A random id chosen when this manager restored its threads (ADR-114).
+    boot_id: String,
     journal: Arc<dyn Journal>,
     harnesses: Arc<dyn crate::harnesses::HarnessCatalog>,
     attachments: Option<Arc<dyn AttachmentResolver>>,
@@ -5033,6 +5035,7 @@ impl ThreadManager {
 
         let inner = Arc::new(Inner {
             self_weak: std::sync::OnceLock::new(),
+            boot_id: format!("boot_{}", uuid::Uuid::now_v7().simple()),
             journal,
             harnesses,
             attachments,
@@ -6014,7 +6017,8 @@ impl ThreadManager {
             .map_err(|error| ManagerError::Internal(error.to_string()))
     }
 
-    /// Projected events with `after < seq <= through`, at most `limit`.
+    /// Projected events with `after < seq <= through`, at most `limit`;
+    /// with `followed`, only the rows that connection receives (ADR-114).
     ///
     /// Rows at or below a head read under [`ThreadManager::lock_append`]
     /// never move, so a subscribe replays them page by page without holding
@@ -6024,27 +6028,39 @@ impl ThreadManager {
         after: u64,
         through: u64,
         limit: usize,
+        followed: Option<crate::journal::FollowedThreads<'_>>,
     ) -> Result<Vec<WireEvent>, ManagerError> {
         self.inner
             .journal
-            .read_wire_global_page(after, through, limit)
+            .read_wire_global_page(after, through, limit, followed)
             .await
             .map_err(|error| ManagerError::Internal(error.to_string()))
     }
 
     /// The size of the global journal in `(after, through]`, counting at
-    /// most `max_events + 1` events.
+    /// most `max_events + 1` events (only the rows `followed` receives, when
+    /// given).
     pub async fn global_gap(
         &self,
         after: u64,
         through: u64,
         max_events: u64,
+        followed: Option<crate::journal::FollowedThreads<'_>>,
     ) -> Result<crate::journal::GlobalGap, ManagerError> {
         self.inner
             .journal
-            .global_gap(after, through, max_events)
+            .global_gap(after, through, max_events, followed)
             .await
             .map_err(|error| ManagerError::Internal(error.to_string()))
+    }
+
+    /// A random id chosen when this manager started (ADR-114).
+    ///
+    /// The restore that runs then re-reads fields such as a thread's branch
+    /// from disk and journals no summary for them, so a client keeps a
+    /// thread list across a reconnect only while this id is unchanged.
+    pub fn boot_id(&self) -> &str {
+        &self.inner.boot_id
     }
 
     /// The journal's random id, which `Hello` reports so a client's saved

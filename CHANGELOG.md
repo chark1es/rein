@@ -135,6 +135,14 @@ All notable changes to rein are recorded here. The format follows
 
 ### Changed
 
+- **Your phone stops downloading threads you are not looking at.** With a daemon from this release,
+  the phone, the web app and the desktop receive the live text and tool calls only of the threads
+  they hold open (the one on screen, recent ones and ones read ahead). Every other thread still
+  updates its row, alerts and approvals, but its tokens stay on the computer, both live and when
+  the phone catches up after sleep, so waking up no longer downloads another thread's whole turn
+  or reloads every open thread. Reconnecting to the same running computer keeps the thread list
+  instead of downloading it again; after the computer restarts, the list is read fresh. An older
+  daemon keeps sending everything, as before ([docs/transport.md](docs/transport.md), ADR-114).
 - **The iPhone app needs iOS 16.2 or later** (it was 16.0), the first release whose Live
   Activities can say when they are out of date. Every iPhone on iOS 16 can update to it for free.
 - **Long threads and streaming replies stay fast.** Opening a long thread folds its history about

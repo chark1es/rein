@@ -36,7 +36,11 @@ seq: number,
 /**
  * The event itself.
  */
-event: Event, } | { "kind": "terminal_event", 
+event: Event, } | { "kind": "watermark", 
+/**
+ * Highest daemon-global sequence the connection has passed.
+ */
+seq: number, } | { "kind": "terminal_event", 
 /**
  * The terminal that changed.
  */

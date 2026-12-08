@@ -1276,6 +1276,7 @@ export function flushEvents(): void {
     next = applyEvent(next, envelope);
   }
   setState(next);
+  for (const threadId of adoptedStarts.splice(0)) void loadThread(threadId, 0, { fresh: true });
   if (routePath(before.ui.route) !== routePath(next.ui.route)) replaceRoute(next.ui.route);
   // The summary only counts the queue; it never carries the rows, because a
   // full queue can be larger than a paired transport's frame.
@@ -1284,9 +1285,55 @@ export function flushEvents(): void {
   }
 }
 
+/** New threads this client started whose logs a flush moved to their real id. */
+const adoptedStarts: ThreadId[] = [];
+
+/** The thread set last sent with `watch_threads`; `null` before one on this connection. */
+let watchedKey: string | null = null;
+
+/** The threads whose transcripts this client follows: the logs it holds. */
+function followedThreadIds(): string[] {
+  return Object.keys(getState().logs).sort();
+}
+
+/**
+ * Tells the daemon which threads' transcripts this client follows: exactly
+ * the threads whose logs it holds (ADR-114). A reconnect's subscribe already
+ * carries the set (`followThreads`), so the replay of the gap is filtered
+ * too; this sends only later changes. Every other thread's
+ * `message_delta`, `tool_call`, `item_completed` and `plan` stay on the
+ * computer; their summaries, turn starts and ends, approvals and alerts
+ * still arrive. It runs on every store change, so the set is sent before the
+ * `get_thread` of a log that was just added (`loadThread` adds it first), and
+ * the daemon applies requests in order. An older daemon is never asked and
+ * keeps sending everything.
+ */
+function syncThreadWatch(): void {
+  const app = client;
+  if (!app?.threadWatch) return;
+  const state = getState();
+  if (state.connection.status !== "online") return;
+  const threadIds = followedThreadIds();
+  const key = threadIds.join("\u0000");
+  if (key === watchedKey) return;
+  watchedKey = key;
+  void app.request({ type: "watch_threads", thread_ids: threadIds }).catch(() => {
+    // Not applied: the next change sends the set again. Until then the
+    // daemon follows the set it had, or every thread on a new connection.
+    if (watchedKey === key) watchedKey = null;
+  });
+}
+
+store.subscribe(syncThreadWatch);
+
 function enqueueEvent(envelope: EventEnvelope): void {
   eventQueue.push(envelope);
   scheduleFlush();
+}
+
+/** Queues a live event as the client's listener does; for tests. */
+export function enqueueEventForTests(envelope: EventEnvelope): void {
+  eventQueue.push(envelope);
 }
 
 /**
@@ -1344,6 +1391,9 @@ export function startConnection(): void {
   // The machine this client dials. The transport reads the active machine on
   // each attempt, so a handshake counts for it only while it is still active.
   const target = activeMachineId();
+  // Every subscribe names the threads this device follows, so a reconnect
+  // after sleep is not replayed another thread's tokens (ADR-114).
+  app.followThreads(followedThreadIds);
 
   app.onStatus((connection) => {
     setState({ ...getState(), connection });
@@ -1365,6 +1415,24 @@ export function startConnection(): void {
   });
 
   app.onReady((info) => {
+    // The connection follows the set its subscribe named, or every thread
+    // until it is told otherwise.
+    watchedKey = info.followedThreads ? info.followedThreads.join("\u0000") : null;
+    // The list on screen is this daemon's own, read since it last started,
+    // and the subscribe replayed every event since it was read, every summary
+    // change included: a warm resume keeps it instead of reading up to 1,000
+    // summaries again (ADR-114). A cold start, a skipped gap, another
+    // computer or a restarted daemon (whose restore re-read fields such as a
+    // branch without journaling them) reads it.
+    const keepList =
+      info.resumedFrom !== null &&
+      !info.snapshotRequired &&
+      getState().savedData === null &&
+      listedHostKey !== null &&
+      listedHostKey === liveHostKey &&
+      hostKeyFor(info.journalId ?? null, info.daemonMachineId) === liveHostKey &&
+      info.daemonBootId !== null &&
+      listedBootId === info.daemonBootId;
     adoptLiveHost(info);
     const state = getState();
     setState({
@@ -1392,7 +1460,8 @@ export function startConnection(): void {
     // list; the list is re-seeded now, so it is withdrawn rather than replayed
     // over whatever the daemon says the threads look like.
     resetThreadUndo();
-    void loadThreads().then(() => {
+    syncThreadWatch();
+    void (keepList ? keepThreadList() : loadThreads()).then(() => {
       const current = getState();
       for (const [threadId, log] of Object.entries(current.logs)) {
         // The daemon skipped the gap: no log on screen can follow on from its
@@ -1480,6 +1549,10 @@ let liveEpoch = -1;
 let viewHostKey: string | null = null;
 /** The live host whose own list this connection received; only then is it saved. */
 let listedHostKey: string | null = null;
+/** The live daemon's boot id (`hello.daemon_boot_id`, ADR-114). */
+let liveBootId: string | null = null;
+/** The boot id of the daemon whose list `listedHostKey` marks. */
+let listedBootId: string | null = null;
 /**
  * The last live host this view was connected to. It survives a session reset
  * (a restart onto the same target), so a journal replaced in between is still
@@ -1519,6 +1592,8 @@ function resetCacheSession(): void {
   liveMachineId = null;
   liveEpoch = -1;
   listedHostKey = null;
+  listedBootId = null;
+  liveBootId = null;
   savedLogLookups.clear();
   savedThreadsRef = null;
   savedCursor = -1;
@@ -1569,6 +1644,7 @@ function dropShownView(): void {
   viewHostKey = null;
   lastLiveHostKey = null;
   listedHostKey = null;
+  listedBootId = null;
   savedLogLookups.clear();
   const state = getState();
   const threads: Record<ThreadId, ThreadSummary> = {};
@@ -1728,6 +1804,8 @@ function adoptLiveHost(info: ReadyInfo): void {
   liveEpoch = savedThreadsEpoch();
   // The list on screen is this connection's only once it sends one.
   listedHostKey = null;
+  listedBootId = null;
+  liveBootId = info.daemonBootId;
   if (info.snapshotRequired) {
     const state = getState();
     const logs: Record<ThreadId, ThreadLog> = {};
@@ -1883,11 +1961,29 @@ function installCacheSaving(): void {
 // Loading
 // ---------------------------------------------------------------------------
 
+/**
+ * A warm resume's list: the one on screen, already brought up to date by the
+ * replayed summaries. Only what a reconnect resets is read again: the queue
+ * rows (ADR-114).
+ */
+async function keepThreadList(): Promise<void> {
+  const state = getState();
+  setState({ ...state, loadingThreads: false, threadsError: null, lastSyncAt: Date.now() });
+  // Still this daemon's own list, as `loadThreads` would mark it.
+  listedHostKey = liveHostKey;
+  listedBootId = liveBootId;
+  viewHostKey = liveHostKey;
+  for (const summary of Object.values(state.threads)) {
+    if (summary.queued_count > 0) void loadThreadQueue(summary.thread_id);
+  }
+}
+
 export async function loadThreads(): Promise<void> {
   // The identity this list is asked of; it counts as that host's own list only
   // if the same connection and host are still current when it arrives.
   const forClient = client;
   const forHost = liveHostKey;
+  const forBoot = liveBootId;
   const state = getState();
   if (!state.loadingThreads) setState({ ...state, loadingThreads: true });
   try {
@@ -1929,6 +2025,9 @@ export async function loadThreads(): Promise<void> {
     });
     if (forClient === client && forHost === liveHostKey) {
       listedHostKey = forHost;
+      // Read from the daemon run now live; otherwise the next resume reads
+      // the list again.
+      listedBootId = forBoot === liveBootId ? forBoot : null;
       viewHostKey = forHost;
     }
     // A reload clears the cached rows (the daemon's revision counter starts
@@ -2245,6 +2344,10 @@ export function applyEvent(state: AppState, envelope: EventEnvelope): AppState {
         delete threads[consumed.tempId];
         delete logs[consumed.tempId];
         if (optimisticLog) logs[summary.thread_id] = optimisticLog;
+        // A connection that follows only its threads' transcripts did not
+        // name this one until now, so detail written before the next watch
+        // update may be missing: it is read once more, whole (ADR-114).
+        if (optimisticLog && client?.threadWatch) adoptedStarts.push(summary.thread_id);
         pendingCreates = pendingCreates.filter((pending) => pending.tempId !== consumed.tempId);
         // Text typed while the thread was still optimistic belongs to the
         // real id now; the temp id is never written to storage.
@@ -4452,6 +4555,11 @@ function reconcileCreatedThread(
   }
 
   setState({ ...state, threads, logs, pendingCreates, ui });
+  // The reply beat the first summary: as when the summary adopts the log
+  // (`adoptedStarts`), a connection that follows only its threads did not
+  // name this one until now, so it is read once more, whole (ADR-114). The
+  // `setState` above already sent the set with the real id.
+  if (!known && client?.threadWatch) void loadThread(threadId, 0, { fresh: true });
   if (ui.route.kind === "thread" && ui.route.threadId === threadId) ensureThread(threadId);
 }
 

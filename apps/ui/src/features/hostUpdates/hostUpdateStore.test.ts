@@ -115,6 +115,8 @@ function ready(version: string): ReadyInfo {
     journalId: null,
     snapshotRequired: false,
     resumedFrom: null,
+    followedThreads: null,
+    daemonBootId: null,
   };
 }
 
