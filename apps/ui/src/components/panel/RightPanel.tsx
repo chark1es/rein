@@ -82,7 +82,10 @@ export function RightPanel({
               ) : null}
             </TabsTab>
           </TabsList>
-          <Tip label={maximized ? t("panel.restore") : t("panel.maximize")} command="panel.maximize">
+          <Tip
+            label={maximized ? t("panel.restore") : t("panel.maximize")}
+            command="panel.maximize"
+          >
             <button
               type="button"
               className="q-ibtn"

@@ -290,7 +290,11 @@ export function CommandPalette() {
       .filter((hit) => !listed.has(hit.thread_id) && threads[hit.thread_id])
       .slice(0, MESSAGE_RESULTS);
   }, [messages.hits, found, threads]);
-  const history = useSyncExternalStore(subscribeSearchHistory, readSearchHistory, readSearchHistory);
+  const history = useSyncExternalStore(
+    subscribeSearchHistory,
+    readSearchHistory,
+    readSearchHistory,
+  );
 
   /** Opens a thread a search found, remembering the search. */
   const openFound = (threadId: string, findText?: string) =>
@@ -309,7 +313,8 @@ export function CommandPalette() {
       <AgentGlyph glyph={glyphForThread(thread, hosts[thread.host]?.online ?? false)} size={14} />
     ),
     trailing: `${hosts[thread.host]?.name ?? thread.host} · ${harnessLabel(thread.harness)}`,
-    onSelect: () => (searching ? openFound(thread.thread_id) : close(() => openThread(thread.thread_id))),
+    onSelect: () =>
+      searching ? openFound(thread.thread_id) : close(() => openThread(thread.thread_id)),
   });
 
   const close = (action: () => void) => {
@@ -584,11 +589,7 @@ export function CommandPalette() {
                 <span className="ms-2 text-muted-foreground">{hit.snippet}</span>
               </>
             ),
-            icon: pull ? (
-              <GitPullRequestIcon aria-hidden />
-            ) : (
-              <MessageSquareTextIcon aria-hidden />
-            ),
+            icon: pull ? <GitPullRequestIcon aria-hidden /> : <MessageSquareTextIcon aria-hidden />,
             // A message match opens find on it, as T3 does.
             onSelect: () => openFound(hit.thread_id, pull ? undefined : query.trim()),
           },

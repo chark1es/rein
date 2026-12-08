@@ -18,8 +18,10 @@ import { openExternalUrl } from "@/lib/platform/openExternal";
 import { withBase } from "@/lib/router";
 import { closePreview, collapsePreview, expandPreview, setPanelTab } from "@/lib/store/appStore";
 import { cn } from "@/lib/utils";
+import { isMarkdownPath } from "./fileActions";
 import { PREVIEW_SANDBOX, previewOpenRequest } from "./htmlPreview";
 import type { PreviewFailure as PreviewFailureKind } from "./loadPreview";
+import { MarkdownFile } from "./MarkdownFile";
 import { PREVIEW_LOADER_PATH, type PreviewCapabilities, previewCapabilities } from "./previewFrame";
 import { useHtmlPreview } from "./useHtmlPreview";
 
@@ -381,7 +383,12 @@ export function PreviewPanel({
   variant?: "panel" | "full" | "phone";
 }) {
   const { t } = useTranslation("preview");
-  const preview = useHtmlPreview(thread, path);
+  // A Markdown file renders as Markdown; anything else goes through the page
+  // preview (ADR-110).
+  const markdown = path !== null && isMarkdownPath(path);
+  const [markdownRevision, setMarkdownRevision] = useState(0);
+  const preview = useHtmlPreview(thread, markdown ? null : path);
+  const reload = markdown ? () => setMarkdownRevision((value) => value + 1) : preview.reload;
   // Ask while the file is being read, so an Android WebView without
   // document-start scripts is known before the frame is created; a Reload
   // asks again, and the nonce keeps the two in step.
@@ -401,7 +408,7 @@ export function PreviewPanel({
           <ReloadButton
             disabled={!path || preview.loading}
             loading={preview.loading}
-            onClick={preview.reload}
+            onClick={reload}
           />
           <Tip label={t("openFullWidth")}>
             <button
@@ -438,7 +445,7 @@ export function PreviewPanel({
           <ReloadButton
             disabled={!path || preview.loading}
             loading={preview.loading}
-            onClick={preview.reload}
+            onClick={reload}
           />
         </div>
       ) : null}
@@ -456,7 +463,7 @@ export function PreviewPanel({
           <ReloadButton
             disabled={!path || preview.loading}
             loading={preview.loading}
-            onClick={preview.reload}
+            onClick={reload}
           />
           <Tip label={t("returnToPanel")}>
             <button
@@ -487,6 +494,8 @@ export function PreviewPanel({
               </button>
             ) : null}
           </div>
+        ) : markdown ? (
+          <MarkdownFile thread={thread} path={path} revision={markdownRevision} />
         ) : preview.failure ? (
           <PreviewFailure failure={preview.failure} onReload={preview.reload} />
         ) : !preview.document ? (

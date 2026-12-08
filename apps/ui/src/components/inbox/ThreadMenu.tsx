@@ -29,8 +29,8 @@ import {
 import { openGuestShare } from "@/features/guest/guestStore";
 import { openArrange } from "@/features/threads/arrange";
 import { openCustomSnooze } from "@/features/threads/customSnooze";
-import { useSnoozePresets } from "@/features/threads/lifecycleSettings";
 import { settleAndAdvance } from "@/features/threads/flow";
+import { useSnoozePresets } from "@/features/threads/lifecycleSettings";
 import { useThreadSettings } from "@/features/threads/settings";
 import type { ThreadSummary } from "@/gen";
 import { useIsPhone } from "@/hooks/use-media-query";

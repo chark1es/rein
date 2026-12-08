@@ -6,12 +6,7 @@ import { formatNumber } from "@/lib/i18n";
 import { fold } from "@/lib/palette";
 import type { StreamTurn } from "@/lib/store/projection";
 import { findMatches, rangesIn, stepMatch } from "@/lib/threadFind";
-import {
-  closeThreadFind,
-  revealToolForFind,
-  setThreadFindQuery,
-  useThreadFind,
-} from "./store";
+import { closeThreadFind, revealToolForFind, setThreadFindQuery, useThreadFind } from "./store";
 
 /** The stream scrolls a row into view when it hears this (see ThreadStream). */
 export const FIND_ROW_EVENT = "rein:find-row";
@@ -67,6 +62,7 @@ export function ThreadFindBar({
   const current = index >= 0 ? matches[index] : undefined;
 
   // Each open (and Cmd+F again while open) focuses the field with its text selected.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: `nonce` changes on every Cmd+F, which must select again
   useLayoutEffect(() => {
     if (!open) return;
     if (!returnFocus.current) {
@@ -88,10 +84,7 @@ export function ThreadFindBar({
     if (index >= matches.length) setIndex(matches.length > 0 ? matches.length - 1 : -1);
   }, [index, matches.length]);
 
-  const stream = useCallback(
-    () => root?.querySelector<HTMLElement>(".q-stream") ?? null,
-    [root],
-  );
+  const stream = useCallback(() => root?.querySelector<HTMLElement>(".q-stream") ?? null, [root]);
 
   /** Marks every match on screen, and the current one, then brings it into view. */
   const paint = useCallback(
@@ -187,7 +180,7 @@ export function ThreadFindBar({
   const hasQuery = find.query.trim().length > 0;
 
   return (
-    <div role="search" className="q-find" aria-label={t("find.label")}>
+    <search className="q-find" aria-label={t("find.label")}>
       <input
         ref={input}
         className="q-find-in"
@@ -245,6 +238,6 @@ export function ThreadFindBar({
           <XIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
         </button>
       </Tip>
-    </div>
+    </search>
   );
 }

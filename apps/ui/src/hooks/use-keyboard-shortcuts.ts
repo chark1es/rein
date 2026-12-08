@@ -3,11 +3,11 @@ import { openGuestShare } from "@/features/guest/guestStore";
 import { focusTerminalControls } from "@/features/terminal/focus-controls";
 import { openThreadFind } from "@/features/threadFind/store";
 import { openCustomSnooze } from "@/features/threads/customSnooze";
+import { renderedThreadOrder, toggleSettleAndAdvance } from "@/features/threads/flow";
 import {
   currentSnoozePresets,
   useLifecycleSettingsLoader,
 } from "@/features/threads/lifecycleSettings";
-import { renderedThreadOrder, toggleSettleAndAdvance } from "@/features/threads/flow";
 import { cycleFocus } from "@/lib/focusAreas";
 import { isSettled, isSnoozed } from "@/lib/inbox";
 import {

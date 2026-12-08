@@ -7198,6 +7198,13 @@ html.q-scanning #root {
   overflow: hidden;
   text-overflow: ellipsis;
 }
+/* A Markdown file in the Preview tab (ADR-110). */
+.q-pv-md {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  padding: 16px 20px 24px;
+}
 .q-pv-body {
   flex: 1;
   min-height: 0;

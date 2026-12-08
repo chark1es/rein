@@ -151,7 +151,8 @@ function advancesHere(): boolean {
  * once the settle lands (T3's settle-then-next). A failed settle stays put.
  */
 export async function settleAndAdvance(threadId: string): Promise<boolean> {
-  const plan = isOpenThread(threadId) && advancesHere() ? planForward(threadId, { wrap: true }) : null;
+  const plan =
+    isOpenThread(threadId) && advancesHere() ? planForward(threadId, { wrap: true }) : null;
   const ok = await settleThread(threadId);
   // The person may have opened something else while the settle was on its way.
   if (ok && plan && isOpenThread(threadId)) plan();

@@ -20,18 +20,13 @@ import { settleAndAdvance } from "@/features/threads/flow";
 import type { HostSummary, ThreadSection, ThreadSummary } from "@/gen";
 import { glyphForThread } from "@/lib/agent";
 import { harnessLabel } from "@/lib/entities";
+import { moveRowFocus } from "@/lib/focusAreas";
 import { absoluteTime, tokensPerSecond } from "@/lib/format";
 import { formatAge, formatNumber } from "@/lib/i18n";
 import type enSidebar from "@/lib/i18n/locales/en/sidebar.json";
 import { isSettled, isSnoozed, isUnread } from "@/lib/inbox";
-import { moveRowFocus } from "@/lib/focusAreas";
 import type { CommandId } from "@/lib/keybindings";
-import {
-  threadLifecycleSupported,
-  unsettleThread,
-  useApp,
-  wakeThread,
-} from "@/lib/store/appStore";
+import { threadLifecycleSupported, unsettleThread, useApp, wakeThread } from "@/lib/store/appStore";
 import type { DropVerb } from "@/lib/threadDrop";
 import { threadMenuModel } from "@/lib/threadMenu";
 import { cn } from "@/lib/utils";

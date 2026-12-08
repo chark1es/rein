@@ -200,6 +200,17 @@
     "openPreview": "打开预览",
     "openPreviewOf": "打开 {{name}} 的预览",
     "agentChanges": "智能体的更改",
-    "inThisTurn_other": "此回合中的 {{count, number}} 个文件"
+    "inThisTurn_other": "此回合中的 {{count, number}} 个文件",
+    "fileActions": "{{name}} 的操作",
+    "copyPath": "复制路径",
+    "copyRelativePath": "复制相对路径",
+    "download": "下载",
+    "pathCopied": "已复制路径",
+    "copyFailed": "剪贴板拒绝了复制。",
+    "downloadTooLarge": "{{name}} 太大，无法在此下载。",
+    "downloadFailed": "{{name}} 下载失败。",
+    "markdownLoading": "正在加载文件",
+    "markdownTooLarge": "此文件太大，无法预览。",
+    "markdownFailed": "文件加载失败。"
   }
 }
