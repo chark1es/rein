@@ -2096,6 +2096,29 @@ describe("follow-up behaviour and queued messages", () => {
     expect(mock.editQueuedMessage).not.toHaveBeenCalled();
   });
 
+  it("keeps the draft's chips when a chip is added while a queued message is open", () => {
+    mock.state.threads = {
+      thr_a: { ...summary, thread_id: "thr_a", title: "Alpha" },
+      thr_b: { ...summary, thread_id: "thr_b", title: "Beta" },
+    };
+    render(showQueued({}, [queuedMessage("qm_one", "queued words")]));
+    const input = textarea();
+    const pasteLink = (id: string) =>
+      fireEvent.paste(input, {
+        clipboardData: { files: [], getData: () => `http://localhost:5173/t/${id}` },
+      });
+    pasteLink("thr_a");
+    input.setSelectionRange(0, 0);
+    fireEvent.keyDown(input, { key: "ArrowUp", altKey: true });
+    expect(input.value).toBe("queued words");
+
+    pasteLink("thr_b");
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    const chips = screen.getByRole("list", { name: /Referenced threads/ });
+    expect(within(chips).getAllByText("Alpha").length).toBeGreaterThan(0);
+    expect(within(chips).getAllByText("Beta").length).toBeGreaterThan(0);
+  });
+
   it("saves an edit in place", async () => {
     render(showQueued({}, [queuedMessage("qm_one", "queued words")]));
     const input = textarea();

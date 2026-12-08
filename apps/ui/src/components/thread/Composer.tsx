@@ -235,6 +235,8 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
     // While a queued message is open the box holds it, not the draft: the
     // draft's chips wait for it.
     references: editing ? [] : references,
+    // A chip added during the edit joins the draft's chips, never replaces them.
+    storedReferences: () => readReferences(draftRefsKey),
     onReferencesChange: setReferences,
     attachments,
     enterAlwaysSends: editing !== null,

@@ -161,7 +161,15 @@ export type ComposerEditorOptions = {
   actions: readonly ComposerCommand[];
   /** The thread this composer belongs to, left out of `@` threads. */
   currentThreadId: string | null;
+  /** The chips shown with the box. */
   references: readonly ComposerReference[];
+  /**
+   * The draft's stored chips, which a new chip joins. Defaults to
+   * `references`; a composer showing something other than its draft (a
+   * queued message being edited) passes the stored list so a chip added then
+   * never replaces the draft's own.
+   */
+  storedReferences?: () => readonly ComposerReference[];
   onReferencesChange: (next: ComposerReference[]) => void;
   attachments: { addFiles: (files: File[]) => void; addPastedText: (text: string) => boolean };
   /** Editing a queued message: Enter saves whatever the setting says. */
@@ -372,9 +380,10 @@ export function useComposerEditor(options: ComposerEditorOptions) {
   }, [resetHistory]);
 
   const addReferences = useCallback((added: ComposerReference[]) => {
-    let next = [...latest.current.references];
+    const current = latest.current;
+    let next = [...(current.storedReferences?.() ?? current.references)];
     for (const reference of added) next = addReference(next, reference);
-    latest.current.onReferencesChange(next);
+    current.onReferencesChange(next);
   }, []);
 
   const choose = (index: number) => {
