@@ -1097,6 +1097,10 @@ export async function refresh(): Promise<boolean> {
       client.linkedMachines().catch(() => null as LinkedMachines | null),
       client.listPairings().catch(() => [] as PairingInfo[]),
     ]);
+    // `/v1/me` may fail first (a revoked device), or say this device waits for
+    // approval; either way `rest` is never awaited, and its own refusal must
+    // not surface as an unhandled rejection. Awaiting it below still throws.
+    rest.catch(() => undefined);
     const me = await mePromise;
     // The session ended while these were in flight (a revocation noticed by
     // one of them, or a sign-out). Writing this answer now would put a
@@ -1109,7 +1113,6 @@ export async function refresh(): Promise<boolean> {
     if (waiting.some((entry) => entry.device_id === client.device.id)) {
       // This device waits for approval (ADR-121): the relay refuses
       // everything but `/v1/me` until another device lets it in.
-      void rest.catch(() => undefined);
       noteReadSettled();
       patch({
         phase: "signed_in",
