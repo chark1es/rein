@@ -221,7 +221,10 @@ export function ThreadSections({
   const snoozedShown = shelfRows(parts.snoozed, open.snoozed, revealId);
   // Arranging writes order keys on one daemon; with another computer's rows
   // in the list it would renumber threads that daemon does not have
-  // (ADR-115), so the list is arranged from the row menus there instead.
+  // (ADR-115), so dragging is off while the list is mixed. Rows of the
+  // computer in front still have Move up and Move down in their menus; rows
+  // of a computer in the background have neither yet (`moveContext` reads
+  // only the front's threads).
   const mixed = useMemo(
     () => Object.values(parts).some((rows) => rows.some((row) => isScopedRow(row.thread_id))),
     [parts],

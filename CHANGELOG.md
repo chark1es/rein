@@ -16,7 +16,9 @@ All notable changes to rein are recorded here. The format follows
   computer on just this device, and add it back, under Settings → Hosts. New threads start on the
   computer you last used while it is online. Replies, approvals, queued messages and the thread
   menu's extras always go to the thread's own computer, even after you open a thread on another.
-  Computers in the background cost a sixth of the idle traffic of the one in front. See
+  Computers in the background cost a sixth of the idle traffic of the one in front, and never
+  change the model lists, scheduled tasks or usage shown for the one in front. Settings and two
+  rarely used dialogs now load when first opened, so the app starts with less code. See
   [docs/computers.md](docs/computers.md) (ADR-115).
 - **A Welcome page that gets a new computer ready.** The first time the desktop app starts on a
   computer with no threads, it opens a page that installs Claude Code, Codex, OpenCode or

@@ -7685,6 +7685,19 @@ never reaches the wrong daemon. The phone's Live Update reconcile reads every co
 list. Keyboard thread commands act on a selected row of any computer, and a guest link is shared
 after its thread's computer comes to the front.
 
+**Feature frames are the front's.** Every connection is a full `ReinClient` with the same frame
+handling, so usage ticks, limit observations, proxy, harness, harness-setup, model-list,
+schedule, import, clone and account-limit frames would reach the global feature stores from
+every computer: another computer's model list replacing the one a new thread starts with, its
+scheduled tasks in this one's list, a cleared resume schedule re-reading the front's whole thread
+list on every frame. Each `emit*Frame` (`lib/client/frames.ts`) takes the receiving client as a
+required argument, and frames from any client but the one in front are dropped before a listener
+sees them; a new kind of frame gets the rule by being declared there. The stores read again when
+a computer comes to the front, already online (`onClientChange` and `replayReady`): model lists,
+proxy profiles, harness versions, Settings → Scheduled tasks, the Welcome page (it follows the
+front's host), Usage (it forgets the last computer's report, limits and live ticks). One loss
+is accepted for now: a background computer's resume schedule is not applied live to its rows.
+
 **Status per computer.** The sidebar's hosts menu and Settings → Hosts show each computer's own
 state from its own connection: path, round trip, online, and **asleep** for one that is often
 offline (below). The footer reads offline only when no computer answers. With two or more
@@ -7715,7 +7728,10 @@ asks once, plainly, rather than calling the link dead. Measured over a quiet hou
 (`client.test.ts`): 360 frames for the computer in front, 60 for each one in the background, so
 three computers in the background cost half of a second front. A background computer's streamed
 tokens for threads nobody here has open change no state and draw nothing
-(`appStore.machines.test.ts`). The startup bundle grows by the registry's code only.
+(`appStore.machines.test.ts`). The startup bundle grows by the registry's code only. To keep
+room in the 900 KB budget, Settings and the Move to project / side question dialogs load when
+first opened (`lazyPanes.tsx`, as ADR-114's screens do): startup went from 899.7 KB to
+850.6 KB gzip.
 
 **Where it meets the per-thread subscriptions (#215).** Today every client subscribes to all
 topics, so a background computer still receives its threads' tokens, which the store discards

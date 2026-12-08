@@ -27,8 +27,9 @@ another one before it is delivered, and a reply waiting for a computer that is o
 on that thread, never marked Not sent because another computer is in front. Notifications, the
 unread count in the window title and the phone's Inbox badge count every computer.
 
-Dragging threads to reorder them is off while threads from more than one computer are listed; use
-the row menu's **Move up** / **Move down** or pin a thread instead.
+Dragging threads to reorder them is off while threads from more than one computer are listed. The
+row menu's **Move up** / **Move down** still works on the computer in front's threads; another
+computer's threads can be pinned, but not moved up or down yet.
 
 ## Each computer's state
 
