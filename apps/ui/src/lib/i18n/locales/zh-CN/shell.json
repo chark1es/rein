@@ -43,7 +43,9 @@
     "rewind": "在 {{host}} 上回退失败。",
     "unsettle": "在 {{host}} 上取消了结对话失败。",
     "autoSettle": "在 {{host}} 上更改对话的自动了结失败。",
-    "reorder": "在 {{host}} 上恢复对话位置失败。"
+    "reorder": "在 {{host}} 上恢复对话位置失败。",
+    "continue": "在 {{host}} 上继续线程失败。",
+    "continueAfterRestart": "在 {{host}} 上更改“重启后继续”失败。"
   },
   "approval": {
     "approveFailed": "无法向 {{host}} 发送批准。",
@@ -152,7 +154,14 @@
     "confirmTitle": "重启以更新？",
     "confirmBody_other": "有 {{count, number}} 个线程正在运行。重启会停止它们的轮次，rein 将以 {{version}} 重新启动。",
     "confirmBodyUnknown": "这台电脑上正在运行的智能体将会停止，rein 将以 {{version}} 重新启动。",
-    "confirmAction": "重启"
+    "confirmAction": "重启",
+    "confirmBodyContinue_other": "有 {{count, number}} 个线程正在运行。rein 重启期间它们会暂停。在 {{version}} 上，大多数会自动继续，其余的会等你点按“继续”。"
+  },
+  "ota": {
+    "ready": "更新已就绪",
+    "readyBody": "下次打开 rein 时生效。",
+    "restart": "重启",
+    "applyFailed": "无法重启并应用更新。"
   },
   "errors": {
     "notConnected": {

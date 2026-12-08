@@ -47,6 +47,7 @@ const mock = vi.hoisted(() => {
       thread_ui: { turns: [], pending: [], loaded: true, loading: false, approvals: {} },
     },
     threadErrors: {},
+    pendingActions: {},
     connection: { status: "online" },
     lastSyncAt: null,
     ui: {
@@ -92,6 +93,8 @@ vi.mock("@/lib/store/appStore", () => ({
   visitThread: mock.visitThread,
   rewindRefusal: () => null,
   filesRewindAvailable: () => false,
+  restartContinueSupported: () => false,
+  continueThread: vi.fn(async () => true),
   planRewind: vi.fn(async () => ({
     method: "handoff",
     files_enabled: false,

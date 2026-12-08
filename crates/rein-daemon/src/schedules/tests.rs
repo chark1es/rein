@@ -2653,6 +2653,7 @@ fn idle_thread_meta(
         switch_generation: 0,
         chat: false,
         start_id: None,
+        restart: Default::default(),
     }
 }
 

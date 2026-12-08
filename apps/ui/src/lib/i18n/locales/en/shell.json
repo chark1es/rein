@@ -43,7 +43,9 @@
     "rewind": "Rewinding failed on {{host}}.",
     "unsettle": "Un-settling failed on {{host}}.",
     "autoSettle": "Changing auto-settle failed on {{host}}.",
-    "reorder": "Restoring the thread’s place failed on {{host}}."
+    "reorder": "Restoring the thread’s place failed on {{host}}.",
+    "continue": "Continuing the thread failed on {{host}}.",
+    "continueAfterRestart": "Changing Continue after restarts failed on {{host}}."
   },
   "approval": {
     "approveFailed": "Couldn't send Go to {{host}}.",
@@ -154,7 +156,15 @@
     "confirmBody_one": "{{count, number}} thread is running. Restarting stops its turn, and rein comes back on {{version}}.",
     "confirmBody_other": "{{count, number}} threads are running. Restarting stops their turns, and rein comes back on {{version}}.",
     "confirmBodyUnknown": "Running agents on this computer will stop, and rein comes back on {{version}}.",
-    "confirmAction": "Restart"
+    "confirmAction": "Restart",
+    "confirmBodyContinue_one": "{{count, number}} thread is running. It pauses while rein restarts. On {{version}} it continues on its own, or waits for you to press Continue if it can’t.",
+    "confirmBodyContinue_other": "{{count, number}} threads are running. They pause while rein restarts. On {{version}}, most continue on their own; the rest wait for you to press Continue."
+  },
+  "ota": {
+    "ready": "An update is ready",
+    "readyBody": "It's used the next time rein opens.",
+    "restart": "Restart",
+    "applyFailed": "Couldn't restart into the update."
   },
   "errors": {
     "notConnected": {

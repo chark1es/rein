@@ -473,6 +473,22 @@ thread_id: ThreadId,
 /**
  * Follow the machine settings.
  */
+enabled: boolean, } | { "type": "continue_thread", 
+/**
+ * Thread to continue.
+ */
+thread_id: ThreadId, 
+/**
+ * The cut-short turn, as `restart_interrupted` named it.
+ */
+turn_id: TurnId, } | { "type": "set_thread_continue_after_restart", 
+/**
+ * Thread to change.
+ */
+thread_id: ThreadId, 
+/**
+ * Continue on its own, when the machine's setting allows it.
+ */
 enabled: boolean, } | { "type": "visit_thread", 
 /**
  * Thread that was opened.
@@ -1886,7 +1902,29 @@ harness: HarnessKind | null,
  * With `harness` omitted or `acp`, limit the reply (and any refresh)
  * to this one configured ACP agent.
  */
-agent_id?: string, } | { "type": "update_harness", 
+agent_id?: string, } | { "type": "list_harness_commands", 
+/**
+ * Host whose harness to read; it must be this daemon's own host.
+ * Omitted means this daemon's host.
+ */
+host?: HostId, 
+/**
+ * The harness to ask.
+ */
+harness: HarnessKind, 
+/**
+ * With `acp`, the configured agent.
+ */
+agent_id?: string, 
+/**
+ * The folder the prompt will run in, so project commands and skills
+ * are included.
+ */
+workspace_path?: string, 
+/**
+ * The thread the composer belongs to, when there is one.
+ */
+thread_id?: ThreadId, } | { "type": "update_harness", 
 /**
  * Harness to update.
  */

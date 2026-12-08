@@ -76,11 +76,12 @@ pub use common::{
     ActivePlacement, AgentState, ApprovalDecision, ApprovalKind, ApprovalOption,
     DEFAULT_AUTO_SETTLE_DAYS, DeviceInfo, DroppedSetting, DroppedSettingKind, ForkRef, HarnessKind,
     HostSummary, Item, MAX_SNOOZE_PRESET_MINUTES, MAX_SNOOZE_PRESETS, MatchUnit, MessageRole,
-    PlanStep, QUEUE_PAGE_BYTES, QUEUE_PAGE_MESSAGES, QueuedMessage, RuntimeMode, SettledOverride,
-    SnoozePresetDay, SnoozePresetSetting, ThreadFilter, ThreadLifecycleSettings,
-    ThreadLifecycleView, ThreadOrderKey, ThreadSearchHit, ThreadSearchHitKind, ThreadSection,
-    ThreadSummary, ThreadTab, ThreadWait, ToolCall, ToolCallStatus, ToolStats, Topic, TurnStatus,
-    Usage, WaitTaskKind, WorktreeRequest, context_fill_percent, default_snooze_presets, queue_page,
+    PlanStep, QUEUE_PAGE_BYTES, QUEUE_PAGE_MESSAGES, QueuedMessage, RestartInterruption,
+    RuntimeMode, SettledOverride, SnoozePresetDay, SnoozePresetSetting, ThreadFilter,
+    ThreadLifecycleSettings, ThreadLifecycleView, ThreadOrderKey, ThreadSearchHit,
+    ThreadSearchHitKind, ThreadSection, ThreadSummary, ThreadTab, ThreadWait, ToolCall,
+    ToolCallStatus, ToolStats, Topic, TurnStatus, Usage, WaitTaskKind, WorktreeRequest,
+    context_fill_percent, default_snooze_presets, queue_page,
 };
 pub use connect::*;
 pub use forge::*;
@@ -102,8 +103,9 @@ pub use guest::{
     GuestThreadView, guest_page_csp, guest_page_html, redact_guest_path,
 };
 pub use harness::{
-    HarnessModel, HarnessModelCatalog, HarnessModelSource, HarnessModelStatus, HarnessOutputStream,
-    HarnessUpdateEvent, HarnessUpdateMethod, HarnessVersionInfo,
+    HarnessCommand, HarnessCommandKind, HarnessModel, HarnessModelCatalog, HarnessModelSource,
+    HarnessModelStatus, HarnessOutputStream, HarnessUpdateEvent, HarnessUpdateMethod,
+    HarnessVersionInfo,
 };
 pub use host_update::{
     HostUpdateEvent, HostUpdateFailure, HostUpdateStage, SelfUpdate, SelfUpdateBlock,

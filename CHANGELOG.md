@@ -7,6 +7,44 @@ All notable changes to rein are recorded here. The format follows
 
 ### Added
 
+- **The phone app updates its interface without a store update.** A fix to rein's screens no
+  longer waits for App Store or Play review: the phone downloads a signed newer interface in the
+  background and uses it from the next start, or at once with **Restart** in the "An update is
+  ready" notice. Settings → About shows which interface is running and has **Check for updates**.
+  An update that fails to start is rolled back on the next launch and never tried again. Native
+  changes still come through the stores (ADR-120, [docs/mobile-ota.md](docs/mobile-ota.md)).
+- **Running threads survive updates, crashes and reboots.** A turn rein cut short by a restart now
+  continues on its own once rein is back, in the same conversation, where the agent can resume it
+  (Claude Code, Codex, OpenCode, Antigravity, and ACP agents that can load a session). The others,
+  and threads that were waiting on you, show **Continue** above the composer; for an agent that
+  cannot resume, Continue sends it the thread so far. It continues exactly once whoever asks, a
+  message queued behind the turn runs after it, and a turn that keeps getting cut short stops
+  continuing on its own after three restarts. Turn it off for the machine under Settings → Threads
+  → Restarts, or for one thread from its menu (**Continue after restarts**). Updating another
+  machine no longer asks you to stop its running turns, and **Restart to update** says they pause
+  and continue (ADR-117).
+- **The new thread's box is the full composer.** `↵` starts the thread (or `⌘↵`, if Enter makes a
+  new line in Settings → Chat), `@`, `/` and `#` work, `↑` recalls prompts from threads in the same
+  folder, and pasted or dropped files attach. **Start in background** (`⌘⌥↵` / `Ctrl+Alt+Enter`)
+  starts the thread without leaving the draft, which empties for the next task and keeps the
+  project, host, harness, workspace mode and branch. A start the computer refuses comes back into
+  the draft, or onto its stash if you already typed the next task.
+- **Your harness's commands and skills in the `/` menu.** Claude Code's own commands (`/compact`,
+  `/context`…), its custom commands and skills, Codex skills (`$name`) and an ACP agent's
+  advertised commands are listed with their descriptions, filtered as you type, beside rein's own
+  actions. A harness that reports none shows none.
+- **Mention threads, projects, models and pull requests.** `@` now also finds threads, projects
+  and models, and `#` finds the workspace's open pull requests. A thread or pull request becomes a
+  chip above the box (hover it for its card); pasting a rein thread link or dragging a thread from
+  the sidebar onto the composer does the same (the drop outline shows only on a composer that will
+  take it). Chips stay with the draft and are sent as plain lines the agent can read, so a reply
+  of chips alone can wait in the outbox while offline.
+- **Prompt stash.** `⌘S` / `Ctrl+S` puts the draft (text, files and chips) aside; press it again in
+  an empty composer to bring back the newest. Each draft keeps up to 20, so a second stash never
+  replaces the first. If the browser's storage is full, the stash is kept for this window; the box
+  only empties once the stash is safe.
+- **Picker shortcuts.** Model `⌘⌥M`, reasoning effort `⌘⇧E`, and for a new thread branch `⌘⇧G`,
+  local or new worktree `⌘⇧X` and host `⌘⌥⇧H`. All can be changed in Settings → Shortcuts.
 - **Cmd/Ctrl+K finds any thread, and what was said in it.** The palette searched only the five
   most recent threads. It now searches every thread by title, branch, project, host and model,
   and, on an updated daemon, the text of every message and linked pull requests (`#123`). Words
@@ -51,6 +89,19 @@ All notable changes to rein are recorded here. The format follows
   updates its row, alerts and approvals, but its tokens stay on the computer. Reconnecting after
   a short drop keeps the thread list instead of downloading it again. An older daemon keeps
   sending everything, as before ([docs/transport.md](docs/transport.md), ADR-114).
+- **Long threads and streaming replies stay fast.** Opening a long thread folds its history about
+  18 times faster (a 400-turn thread: 1.1 s to 63 ms on a desktop), and a streamed token now
+  redraws only the turn it lands in: the sidebar, the thread list and the other turns stay still.
+  A long reply re-reads only its last paragraph as it grows (40 ms to 3 ms per update for a 15 KB
+  reply), its code is coloured once it stops changing, and coloured code stays coloured when you
+  scroll back to it. The editor, the terminal and the Usage page load the first time you open them,
+  so the app starts with 23% less to load (1.1 MB to 844 KB compressed); while one loads it shows
+  its outline, and if its code can't be fetched (offline, or rein updated while the window was
+  open) it says so with Retry instead of leaving a blank window. Switching threads opens the next
+  one at its end, and going back lands where you left it, on the same computer. The 16 most
+  recently opened threads stay in memory, never dropping one that waits on you; older ones open
+  from the copy saved on the device. CI now fails a change
+  that makes any of this slower ([docs/performance.md](docs/performance.md), ADR-114).
 - **The docs are current and have an index.** [docs/README.md](docs/README.md) lists every guide by
   what it is for. Point-in-time material whose work has shipped is gone: the UI review rounds, the
   UI audit and its screenshots (about 29 MB), the rejected editorial prototype, and the 2026-11-12
@@ -69,6 +120,10 @@ All notable changes to rein are recorded here. The format follows
 
 ### Fixed
 
+- **A prompt sent after a recalled one is not offered again.** With an earlier prompt recalled
+  with `↑`, opening a queued message to edit it and cancelling left the composer in recall mode,
+  so sending the restored draft kept it in the box and storage, ready to be sent twice. Any change
+  to the box other than `↑`/`↓` themselves now makes it the draft again.
 - **Opening a thread on the phone no longer leaves a black screen.** If a thread failed to draw,
   the whole app disappeared and left the dark background. The thread screen now shows its header,
   what went wrong and **Retry**. A thread whose list had not been given a size yet also drew nothing

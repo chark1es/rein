@@ -122,6 +122,8 @@ pub struct AppState {
     pub harness_versions: Arc<crate::harness_versions::HarnessVersionService>,
     /// Cached harness model lists and their detection.
     pub harness_models: Arc<crate::harness_models::HarnessModelService>,
+    /// Harness commands and skills for the composer's `/` menu (ADR-119).
+    pub harness_commands: Arc<crate::harness_commands::HarnessCommandService>,
     /// Updates of this machine asked for from another rein (ADR-095).
     pub host_updates: Arc<crate::host_update::HostUpdateService>,
     /// Account limits for the Usage page (ADR-064).
@@ -1898,6 +1900,13 @@ impl Connection {
                             ),
                             client_message_ids: true,
                             connect_sign_in: !self.origin.is_remote(),
+                            continue_after_restart: Some(
+                                self.state
+                                    .manager
+                                    .thread_lifecycle_settings()
+                                    .await
+                                    .continue_after_restart,
+                            ),
                             thread_search: true,
                             thread_watch: true,
                         })
@@ -3709,6 +3718,8 @@ mod tests {
             chat: false,
             start_id: None,
             waits: Vec::new(),
+            restart_interrupted: None,
+            continue_after_restart: true,
         }
     }
 

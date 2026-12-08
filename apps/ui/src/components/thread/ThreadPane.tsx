@@ -1,13 +1,14 @@
 import { CircleAlertIcon, CopyIcon, InboxIcon, RefreshCwIcon, ServerIcon } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { AgentGlyph } from "@/components/agent/AgentGlyph";
 import { PhonePanelSheet } from "@/components/panel/PhonePanelSheet";
+import { TerminalPanel } from "@/components/shell/lazyPanes";
 import { Collapsible, CollapsiblePanel, CollapsibleTrigger } from "@/components/ui/collapsible";
 import { Skeleton } from "@/components/ui/skeleton";
 import { toastClearance } from "@/components/ui/sonner";
-import { TerminalPanel } from "@/features/terminal/TerminalPanel";
 import { ThreadFindBar } from "@/features/threadFind/ThreadFindBar";
+import { RestartContinueBar } from "@/features/threads/RestartContinueBar";
 import { AutoResumeCards } from "@/features/usage/AutoResumeCard";
 import { UsageFooter } from "@/features/usage/UsageFooter";
 import { useIsPhone } from "@/hooks/use-media-query";
@@ -116,6 +117,11 @@ export function ThreadPane({ threadId }: { threadId: string }) {
   const [phonePanel, setPhonePanel] = useState<"changes" | "subagents" | "preview" | null>(null);
   const [approvalSheetOpen, setApprovalSheetOpen] = useState(false);
   const [rewindTarget, setRewindTarget] = useState<{ itemId: string } | null>(null);
+  // Stable, so a memoised turn row is not drawn again for a new callback.
+  const editFromHere = useCallback(
+    (item: MessageItem) => setRewindTarget({ itemId: item.itemId }),
+    [],
+  );
   // The pane's root, for find in thread and "Quote in composer" (ADR-110).
   const [mainEl, setMainEl] = useState<HTMLElement | null>(null);
   // The shortcut and the palette open the terminal through the store, not
@@ -426,6 +432,10 @@ export function ThreadPane({ threadId }: { threadId: string }) {
         </div>
       ) : (
         <ThreadStream
+          // One stream per thread: its scroll place and "at the end" state
+          // never carry into another thread (ADR-114). Prefixed: the terminal
+          // beside it is keyed by the same id.
+          key={`stream:${threadId}`}
           threadId={threadId}
           summary={summary}
           turns={turns}
@@ -434,7 +444,7 @@ export function ThreadPane({ threadId }: { threadId: string }) {
           // queued follow-up would be sent twice. Put the cursor back in the
           // composer instead.
           onReply={requestComposerFocus}
-          onEditFromHere={(item: MessageItem) => setRewindTarget({ itemId: item.itemId })}
+          onEditFromHere={editFromHere}
           editDisabledReason={rewindBlocked}
           staleAt={offline ? lastSyncAt : null}
         />
@@ -446,6 +456,7 @@ export function ThreadPane({ threadId }: { threadId: string }) {
             {isPhone ? (
               <>
                 <AutoResumeCards threadId={threadId} compact />
+                <RestartContinueBar summary={summary} />
                 {firstApproval ? (
                   <PhoneApprovalSummary
                     thread={summary}
@@ -461,6 +472,7 @@ export function ThreadPane({ threadId }: { threadId: string }) {
             ) : (
               <>
                 <AutoResumeCards threadId={threadId} />
+                <RestartContinueBar summary={summary} />
                 <GuestRequestCard threadId={threadId} />
                 <ApprovalCard threadId={threadId} />
                 <Composer summary={summary} />

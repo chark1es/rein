@@ -10,6 +10,7 @@ import type {
   Attachment,
   ClientRequest,
   DroppedSetting,
+  Event,
   HarnessKind,
   HostId,
   HostSummary,
@@ -82,10 +83,12 @@ import { type HeldStatus, readAllHeldReplies, removeHeldReply, saveHeldReply } f
 import {
   createThreadLog,
   foldEvent,
+  foldEvents,
   isRealTurn,
   type PendingMessage,
   type ThreadLog,
 } from "./projection";
+import { forgetStreamPlaces } from "./streamPlaces";
 
 export type Theme = "light" | "dark" | "system";
 
@@ -302,6 +305,12 @@ export type AppState = {
    */
   threadLifecycle: number;
   /**
+   * Whether the connected daemon continues turns a restart cut short
+   * (`hello.continue_after_restart`, ADR-117): `null` for an older daemon,
+   * which cannot, else its machine setting.
+   */
+  continueAfterRestart: boolean | null;
+  /**
    * The connect machine the connected daemon owns, from its `hello`.
    *
    * A direct socket reaches exactly this daemon, so this is the machine the
@@ -386,6 +395,7 @@ function createInitialState(): AppState {
     localHostId: null,
     daemonTimezone: null,
     threadLifecycle: 1,
+    continueAfterRestart: null,
     daemonMachineId: null,
     pendingCreates: [],
     pendingActions: {},
@@ -567,6 +577,7 @@ export function navigate(
   if (route.kind === "thread") {
     markOpened(route.threadId);
     void ensureThread(route.threadId);
+    trimOpened();
   }
 }
 
@@ -628,13 +639,110 @@ const warmOnly: ThreadId[] = [];
 
 /** The person opened `threadId`: it is no longer only read ahead. */
 function markOpened(threadId: ThreadId): void {
+  forgetWarm(threadId);
+  const opened = openedOrder.indexOf(threadId);
+  if (opened >= 0) openedOrder.splice(opened, 1);
+  openedOrder.push(threadId);
+}
+
+/**
+ * A thread started here took its real id: it keeps the place its temporary
+ * id had in the opened order, so the newest thread is not the first dropped.
+ */
+function renameOpened(tempId: ThreadId, threadId: ThreadId): void {
+  forgetWarm(tempId);
+  const index = openedOrder.indexOf(tempId);
+  if (index < 0) return;
+  const existing = openedOrder.indexOf(threadId);
+  if (existing >= 0) openedOrder.splice(existing, 1);
+  openedOrder[openedOrder.indexOf(tempId)] = threadId;
+}
+
+/**
+ * `threadId` leaves the read-ahead set without being opened: its log was
+ * dropped, so it joins neither set.
+ */
+function forgetWarm(threadId: ThreadId): void {
   const index = warmOnly.indexOf(threadId);
   if (index >= 0) warmOnly.splice(index, 1);
 }
 
 /**
- * Drops the oldest read-ahead logs past the cap. A read still under way or
- * the thread on screen is left for a later trim; a dropped thread is read
+ * Most opened threads whose logs stay in memory and follow live events
+ * (ADR-114). Past it the least recently opened is dropped; opening it again
+ * draws the device's saved copy at once and reads the live log beside it,
+ * as any open does (ADR-101).
+ */
+export const OPEN_LOGS_MAX = 16;
+
+/** Threads the person opened, least recently first. */
+const openedOrder: ThreadId[] = [];
+
+/**
+ * Whether a thread's log must stay in memory whatever its age: it is on
+ * screen or selected, still loading, or holds something the person has to
+ * act on or is waiting for. That is a message not yet confirmed, an approval
+ * or question not yet answered (or whose answer is still on its way or
+ * failed), a guest message to let in, an edit queued or under way, or a
+ * thread the daemon says needs them. Dropping one of those would lose state
+ * the saved copy and a later read cannot give back (an answer in flight, an
+ * error to retry) or hide a card the person must see the moment they return.
+ */
+function logPinned(state: AppState, threadId: ThreadId, log: ThreadLog): boolean {
+  const route = state.ui.route;
+  if (route.kind === "thread" && route.threadId === threadId) return true;
+  if (threadId === state.ui.selectedThreadId) return true;
+  if (log.loading || log.pending.length > 0 || log.guestRequests.length > 0) return true;
+  if (Object.values(log.approvals).some((approval) => approval.status !== "resolved")) return true;
+  if (state.ui.queuedEdit?.threadId === threadId) return true;
+  if (state.pendingActions[threadId] !== undefined) return true;
+  const summary = state.threads[threadId];
+  return (
+    summary !== undefined &&
+    (summary.needs_attention ||
+      summary.agent_state === "awaiting_approval" ||
+      summary.pending_guest_requests > 0)
+  );
+}
+
+/**
+ * Drops the least recently opened logs past {@link OPEN_LOGS_MAX}, never one
+ * {@link logPinned} keeps; read-ahead logs have their own cap. The opened
+ * order only ever names threads with a log, so it stays as bounded as the
+ * logs are.
+ */
+function trimOpened(): void {
+  const state = getState();
+  for (let index = openedOrder.length - 1; index >= 0; index -= 1) {
+    if (!state.logs[openedOrder[index] as ThreadId]) openedOrder.splice(index, 1);
+  }
+  const kept = Object.keys(state.logs).filter((threadId) => !warmOnly.includes(threadId));
+  if (kept.length <= OPEN_LOGS_MAX) return;
+  // A log this app never marked opened (read for another reason) goes first.
+  const order = [...kept.filter((threadId) => !openedOrder.includes(threadId)), ...openedOrder];
+  const logs = { ...state.logs };
+  let count = kept.length;
+  for (const threadId of order) {
+    if (count <= OPEN_LOGS_MAX) break;
+    const log = logs[threadId];
+    if (!log || logPinned(state, threadId, log)) continue;
+    delete logs[threadId];
+    const index = openedOrder.indexOf(threadId);
+    if (index >= 0) openedOrder.splice(index, 1);
+    count -= 1;
+  }
+  if (count < kept.length) setState({ ...state, logs });
+}
+
+/** The opened set, least recent first; for tests. */
+export function openedThreadsForTests(): readonly ThreadId[] {
+  return openedOrder;
+}
+
+/**
+ * Drops the oldest read-ahead logs past the cap. The thread on screen counts
+ * as opened; one {@link logPinned} keeps (a read still under way, an
+ * unanswered approval) is left for a later trim. A dropped thread is read
  * again if it is opened.
  */
 function trimWarm(): void {
@@ -649,9 +757,10 @@ function trimWarm(): void {
       markOpened(threadId);
       continue;
     }
-    if (logs[threadId]?.loading) continue;
+    const log = logs[threadId];
+    if (log && logPinned(state, threadId, log)) continue;
     delete logs[threadId];
-    markOpened(threadId);
+    forgetWarm(threadId);
     dropped = true;
   }
   if (dropped) setState({ ...state, logs });
@@ -1281,6 +1390,7 @@ export function startConnection(): void {
       localHostId: info.localHostId,
       daemonTimezone: info.daemonTimezone || null,
       threadLifecycle: info.threadLifecycle,
+      continueAfterRestart: info.continueAfterRestart ?? null,
       daemonMachineId: info.daemonMachineId,
       connection: { ...state.connection, error: null },
     });
@@ -1468,6 +1578,9 @@ export function cacheTarget(): string | null {
  */
 function dropShownView(): void {
   warmOnly.length = 0;
+  openedOrder.length = 0;
+  // A place belongs to a thread on the computer it was read from.
+  forgetStreamPlaces();
   viewGeneration += 1;
   viewHostKey = null;
   lastLiveHostKey = null;
@@ -1945,12 +2058,10 @@ export async function loadThread(
         // the flag and sends them anyway (ADR-101).
         skip_summaries: true,
       });
-      for (const { seq, event } of page.events) {
-        if (seq <= log.nextSeq) continue;
-        log = foldEvent(log, event);
-        log = { ...log, nextSeq: seq };
-      }
-      log = { ...log, nextSeq: Math.max(log.nextSeq, page.next_seq) };
+      // One draft per page: each turn is copied once, however many of the
+      // page's events touch it (ADR-114).
+      log = foldEvents(log, page.events);
+      if (page.next_seq > log.nextSeq) log = { ...log, nextSeq: page.next_seq };
       pages += 1;
       if (!stillCurrent()) return;
       if (!page.more || pages > 10_000) {
@@ -1959,10 +2070,7 @@ export async function loadThread(
         // A fresh log keeps the sends this device still has in flight.
         if (fresh && onScreen) log = { ...log, pending: onScreen.pending };
         const held = [...(onScreen?.held ?? [])].sort((left, right) => left.seq - right.seq);
-        for (const { seq, event } of held) {
-          if (seq <= log.nextSeq) continue;
-          log = { ...foldEvent(log, event), nextSeq: seq };
-        }
+        log = foldEvents(log, held);
         // More arrived than were held: what the log has is right but may stop
         // short, so it reads the gap again from its own (confirmed) cursor.
         const overflowed = onScreen?.heldOverflow === true;
@@ -2173,6 +2281,7 @@ export function applyEvent(state: AppState, envelope: EventEnvelope): AppState {
         // Text typed while the thread was still optimistic belongs to the
         // real id now; the temp id is never written to storage.
         moveLocalThreadDraft(summary.host, consumed.tempId, summary.thread_id);
+        renameOpened(consumed.tempId, summary.thread_id);
         if (ui.route.kind === "thread" && ui.route.threadId === consumed.tempId) {
           ui = {
             ...ui,
@@ -2215,62 +2324,75 @@ export function applyEvent(state: AppState, envelope: EventEnvelope): AppState {
         ? { ...currentLog, heldOverflow: true }
         : { ...currentLog, held: [...held, { seq: envelope.seq, event }] };
   } else if (currentLog.loaded && !currentLog.cached) {
-    folded = {
-      ...foldEvent(currentLog, event),
-      nextSeq: Math.max(currentLog.nextSeq, envelope.seq),
-    };
+    folded = foldEvent(currentLog, event);
+    if (envelope.seq > folded.nextSeq) folded = { ...folded, nextSeq: envelope.seq };
   }
 
   const summary = state.threads[threadId];
-  let nextSummary = summary;
+  const nextSummary = summary ? summaryAfter(summary, event) : summary;
+  const threadsChanged = nextSummary !== summary && nextSummary !== undefined;
+  const logChanged = folded !== null && folded !== currentLog;
+  if (!threadsChanged && !logChanged) return state;
 
-  if (summary) {
-    nextSummary = { ...summary };
-    if (event.type === "agent_state_changed") {
-      nextSummary.agent_state = event.state;
-      if (event.state === "awaiting_approval") nextSummary.needs_attention = true;
-    }
-    if (event.type === "turn_started") {
-      // An ADR-056 daemon sorts by `working`, not the legacy `tab`, so set
-      // both and the row moves to Working now rather than when the next
-      // summary lands. Turn end is left to the daemon: it holds the row in
-      // Working for a 2-second grace that clearing `working` here would skip.
-      nextSummary.tab = "working";
-      if (!isLegacySummary(summary)) nextSummary.working = true;
-      nextSummary.unread = false;
-      nextSummary.last_activity = event.started_at;
-    }
-    if (event.type === "approval_requested") {
-      nextSummary.agent_state = "awaiting_approval";
-      nextSummary.needs_attention = true;
-    }
-    if (event.type === "usage_limit_hit") {
-      nextSummary.agent_state = "rate_limited";
-      nextSummary.needs_attention = !event.auto_resume;
-    }
-    if (event.type === "error") {
-      nextSummary.needs_attention = true;
-    }
-    if (event.type === "turn_completed") {
-      nextSummary.last_activity = new Date().toISOString();
-    }
-    if (event.type === "guest_requested") {
-      nextSummary.pending_guest_requests = (nextSummary.pending_guest_requests ?? 0) + 1;
-      nextSummary.needs_attention = true;
-    }
-    if (event.type === "guest_request_resolved") {
-      nextSummary.pending_guest_requests = Math.max(
-        0,
-        (nextSummary.pending_guest_requests ?? 0) - 1,
-      );
-    }
-  }
-
+  // Most events (every streamed token) change only the log. The thread map
+  // keeps its identity then, so the list, the sidebar and everything else
+  // that reads `threads` is not drawn again for them (ADR-114).
   return {
     ...state,
-    threads: nextSummary ? { ...state.threads, [threadId]: nextSummary } : state.threads,
-    logs: folded ? { ...state.logs, [threadId]: folded } : state.logs,
+    threads: threadsChanged ? { ...state.threads, [threadId]: nextSummary } : state.threads,
+    logs: logChanged && folded ? { ...state.logs, [threadId]: folded } : state.logs,
   };
+}
+
+/**
+ * The summary as an event leaves it until the daemon's next upsert says
+ * otherwise; the same object when the event changes nothing it shows.
+ */
+function summaryAfter(summary: ThreadSummary, event: Event): ThreadSummary {
+  const patch: Partial<ThreadSummary> = {};
+  if (event.type === "agent_state_changed") {
+    patch.agent_state = event.state;
+    if (event.state === "awaiting_approval") patch.needs_attention = true;
+  }
+  if (event.type === "turn_started") {
+    // An ADR-056 daemon sorts by `working`, not the legacy `tab`, so set
+    // both and the row moves to Working now rather than when the next
+    // summary lands. Turn end is left to the daemon: it holds the row in
+    // Working for a 2-second grace that clearing `working` here would skip.
+    patch.tab = "working";
+    if (!isLegacySummary(summary)) patch.working = true;
+    patch.unread = false;
+    patch.last_activity = event.started_at;
+  }
+  if (event.type === "approval_requested") {
+    patch.agent_state = "awaiting_approval";
+    patch.needs_attention = true;
+  }
+  if (event.type === "usage_limit_hit") {
+    patch.agent_state = "rate_limited";
+    patch.needs_attention = !event.auto_resume;
+  }
+  if (event.type === "error") {
+    patch.needs_attention = true;
+  }
+  if (event.type === "turn_completed") {
+    patch.last_activity = new Date().toISOString();
+  }
+  if (event.type === "guest_requested") {
+    patch.pending_guest_requests = (summary.pending_guest_requests ?? 0) + 1;
+    patch.needs_attention = true;
+  }
+  if (event.type === "guest_request_resolved") {
+    patch.pending_guest_requests = Math.max(0, (summary.pending_guest_requests ?? 0) - 1);
+  }
+  let changed = false;
+  for (const key of Object.keys(patch) as Array<keyof ThreadSummary>) {
+    if (summary[key] !== patch[key]) {
+      changed = true;
+      break;
+    }
+  }
+  return changed ? { ...summary, ...patch } : summary;
 }
 
 // ---------------------------------------------------------------------------
@@ -2286,6 +2408,8 @@ export type ThreadActionKind =
   | "snooze"
   | "wake"
   | "autoSettle"
+  | "continue"
+  | "continueAfterRestart"
   | "reorder"
   | "interrupt"
   | "mode"
@@ -2323,7 +2447,9 @@ async function runThreadAction(
         | "unpin_thread"
         | "reorder_active_thread"
         | "reorder_pinned_thread"
-        | "set_thread_auto_settle";
+        | "set_thread_auto_settle"
+        | "continue_thread"
+        | "set_thread_continue_after_restart";
     }
   >,
 ): Promise<boolean> {
@@ -2685,6 +2811,52 @@ export async function setThreadAutoSettle(threadId: ThreadId, enabled: boolean):
   if (!threadLifecycleSupported()) return false;
   return runThreadAction(threadId, "autoSettle", {
     type: "set_thread_auto_settle",
+    thread_id: threadId,
+    enabled,
+  });
+}
+
+/**
+ * Whether the connected daemon keeps turns a restart cut short and answers
+ * Continue for them (ADR-117).
+ */
+export function restartContinueSupported(state: AppState = getState()): boolean {
+  return state.continueAfterRestart !== null;
+}
+
+/**
+ * Keeps the connected daemon's **Continue threads after restarts** answer
+ * current after a save, so an update's question words it right without a
+ * reconnect. An older daemon (`null`) stays as it is.
+ */
+export function noteContinueAfterRestart(enabled: boolean | undefined): void {
+  const state = getState();
+  if (state.continueAfterRestart === null) return;
+  const next = enabled !== false;
+  if (state.continueAfterRestart !== next) setState({ ...state, continueAfterRestart: next });
+}
+
+/**
+ * Continue: picks up the turn a restart of rein cut short (ADR-117). The
+ * daemon sends the continuation once, however many devices ask.
+ */
+export async function continueThread(threadId: ThreadId, turnId: string): Promise<boolean> {
+  if (!restartContinueSupported()) return false;
+  return runThreadAction(threadId, "continue", {
+    type: "continue_thread",
+    thread_id: threadId,
+    turn_id: turnId,
+  });
+}
+
+/** Whether one thread continues on its own after a restart (ADR-117). */
+export async function setThreadContinueAfterRestart(
+  threadId: ThreadId,
+  enabled: boolean,
+): Promise<boolean> {
+  if (!restartContinueSupported()) return false;
+  return runThreadAction(threadId, "continueAfterRestart", {
+    type: "set_thread_continue_after_restart",
     thread_id: threadId,
     enabled,
   });
@@ -4250,6 +4422,12 @@ export type CreateThreadInput = {
    */
   fromDraft?: boolean;
   /**
+   * Started with "start in background" from the draft (ADR-119): the view
+   * stays where it is and the draft stays open for the next task. A refusal
+   * is a toast, never a jump.
+   */
+  background?: boolean;
+  /**
    * Client start id (ADR-062). A draft passes the one it saved, so a start
    * sent again after a reload or a reopen is the same start. Generated here
    * when absent and the daemon supports it.
@@ -4293,6 +4471,7 @@ function reconcileCreatedThread(
   const pendingCreates = state.pendingCreates.filter((pending) => pending.tempId !== tempId);
 
   moveLocalThreadDraft(created.host, tempId, threadId);
+  renameOpened(tempId, threadId);
 
   let ui = state.ui;
   if (ui.route.kind === "thread" && ui.route.threadId === tempId) {
@@ -4499,7 +4678,7 @@ async function runStart(
       { tempId, prompt: input.prompt, at: Date.now(), ...(startId ? { startId } : {}) },
     ],
   });
-  navigate({ kind: "thread", threadId: tempId }, keep);
+  if (!input.background) navigate({ kind: "thread", threadId: tempId }, keep);
 
   const hostName = () => getState().hosts[input.host]?.name ?? input.host;
   let warned = false;
@@ -4515,7 +4694,11 @@ async function runStart(
     });
   };
   const done = (): StartThreadResult => {
-    if (input.fromDraft && sameNewThreadTarget(getState().ui.newThreadPreset, draftTarget)) {
+    if (
+      input.fromDraft &&
+      !input.background &&
+      sameNewThreadTarget(getState().ui.newThreadPreset, draftTarget)
+    ) {
       setUi({ newThreadOpen: false });
     }
     return { ok: true };
@@ -4585,8 +4768,8 @@ function failStart(
   // draft again. Drop the memory-only text typed into it rather than leaving
   // it under a temporary id that another session could reuse.
   drafts.clearThreadDraft(input.host, tempId);
-  navigate({ kind: "inbox" }, keep);
-  if (!(input.fromDraft && proto.code === "origin_unavailable")) {
+  if (!input.background) navigate({ kind: "inbox" }, keep);
+  if (!(input.fromDraft && !input.background && proto.code === "origin_unavailable")) {
     pushToast({
       variant: "error",
       title: i18n.t("shell:start.failed", {

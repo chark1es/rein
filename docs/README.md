@@ -51,6 +51,8 @@ in the [root README](../README.md).
   and running it.
 - [mobile-notifications.md](mobile-notifications.md): phone alerts through Connect, and Android
   Live Updates.
+- [mobile-ota.md](mobile-ota.md): interface updates over the air for the phone app: what can ship
+  without a store build, the fingerprint, publishing and rollback.
 - [transport.md](transport.md): the end-to-end encrypted, multipath connection between a device
   and a daemon, and what the relay can see.
 
@@ -73,6 +75,8 @@ in the [root README](../README.md).
 - [metering.md](metering.md): the usage ledger, account limits and automatic resume after a rate
   limit.
 - [i18n.md](i18n.md): how strings are translated (en, zh-CN, es, ja) and the guard tests.
+- [performance.md](performance.md): the performance budgets CI checks (thread fold, streaming
+  render, startup bundle) and how the app stays fast.
 - [upstream-ui-sdk.md](upstream-ui-sdk.md): UI SDK bugs rein works around, and when to remove the
   workarounds.
 

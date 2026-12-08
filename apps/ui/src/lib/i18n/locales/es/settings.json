@@ -71,6 +71,7 @@
     "daemonVersion": "Versión del daemon",
     "updates": "Actualizaciones",
     "mobileUpdates": "En el móvil, las actualizaciones llegan por App Store y Google Play.",
+    "mobileUpdatesOta": "La app se actualiza desde App Store y Google Play. Su interfaz también se actualiza sola.",
     "webUpdates": "La versión web se actualiza cuando su host sirve una versión nueva.",
     "available": "rein {{version}} está disponible",
     "upToDate": "Tienes la última versión",
@@ -85,7 +86,20 @@
     "checkAutomaticallyLabel": "Buscar actualizaciones automáticamente",
     "ready": "rein {{version}} está descargada y lista para instalar",
     "disabled": "Esta versión no puede actualizarse sola.",
-    "retryDownload": "Reintentar descarga"
+    "retryDownload": "Reintentar descarga",
+    "ota": {
+      "interface": "Interfaz",
+      "builtIn": "Integrada",
+      "update": "Actualización {{id}} ({{date}})",
+      "updateNoDate": "Actualización {{id}}",
+      "ready": "Hay una actualización descargada. Reinicia para usarla.",
+      "restart": "Reiniciar",
+      "restarting": "Reiniciando…",
+      "rolledBack": "Una actualización no se inició, así que volvió la interfaz anterior.",
+      "failed": "No se pudo buscar actualizaciones.",
+      "checked": "Comprobado {{when}}",
+      "checkedJustNow": "Comprobado hace un momento"
+    }
   },
   "appearance": {
     "title": "Apariencia",
@@ -272,6 +286,12 @@
       "reset": "Restablecer",
       "updateDaemon": "Actualiza rein en esta máquina para elegir las opciones de posponer. Hasta entonces, los menús ofrecen dentro de 1 hora, dentro de 3 horas, esta noche, mañana y la próxima semana.",
       "failed": "Las opciones de posponer no cambiaron"
+    },
+    "restarts": {
+      "title": "Reinicios",
+      "continue": "Continuar los hilos tras reinicios",
+      "continueHint": "Tras una actualización, un fallo o un reinicio del equipo, un turno que rein interrumpió continúa solo cuando su agente puede retomar la conversación. Los demás esperan a que pulses Continuar.",
+      "updateDaemon": "Actualiza rein en este equipo para continuar los hilos tras reinicios."
     }
   },
   "schedules": {
@@ -1519,7 +1539,9 @@
     "confirmMachine_many": "{{name}} ({{count, number}} en curso)",
     "confirmMachine_other": "{{name}} ({{count, number}} en curso)",
     "confirmMachineUnknown": "{{name}}",
-    "confirmAction": "Actualizar y reiniciar"
+    "confirmAction": "Actualizar y reiniciar",
+    "confirmTitleContinue": "¿Actualizar y reiniciar?",
+    "confirmBodyContinue": "Al actualizar se reinicia rein en {{machines}}. Los turnos en ejecución se pausan. Cuando vuelva, la mayoría continúa sola; el resto espera a que pulses Continuar."
   },
   "voice": {
     "title": "Voz",

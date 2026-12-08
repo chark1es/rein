@@ -1,0 +1,472 @@
+//! Which interface bundle a launch uses, and how a bad one is rolled back
+//! (ADR-120).
+//!
+//! The state is a small JSON file in app data, replaced atomically. Its rules
+//! follow expo-updates and CodePush:
+//!
+//! - a downloaded bundle is staged as `pending` and promoted on the next cold
+//!   start (or by "Restart to update");
+//! - a promoted bundle starts unconfirmed and is confirmed once the interface
+//!   has drawn its first screen (`ota_mark_healthy`);
+//! - a launch that finds the active bundle still unconfirmed means the last
+//!   launch crashed or hung before that point: the bundle is blocked for good
+//!   and the phone goes back to the previous confirmed bundle, or to the one
+//!   built into the app. A bundle whose folder is gone is only rolled back,
+//!   never blocked: a lost folder says nothing about whether it works;
+//! - a new store build has a new fingerprint, so everything from the old one
+//!   is dropped; and a built-in bundle newer than a downloaded one wins.
+//!
+//! Everything here is pure: the caller says which bundle folders exist and
+//! applies the returned plan to disk.
+
+use serde::{Deserialize, Serialize};
+
+use super::manifest::BundleRef;
+
+/// The state file's layout version.
+const STATE_VERSION: u32 = 1;
+/// How many blocked ids are remembered; ids only grow, so old ones can go.
+const MAX_BLOCKED: usize = 32;
+
+/// A downloaded bundle the state refers to.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Bundle {
+    pub id: String,
+    pub created_at: u64,
+    pub ui_version: String,
+}
+
+impl Bundle {
+    pub fn order(&self) -> BundleRef {
+        BundleRef {
+            id: self.id.clone(),
+            created_at: self.created_at,
+        }
+    }
+}
+
+/// What is on disk in `ota/state.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OtaState {
+    pub version: u32,
+    /// The native fingerprint these bundles belong to.
+    pub fingerprint: String,
+    /// The downloaded bundle launches use; `None` is the built-in one.
+    pub active: Option<Bundle>,
+    /// Whether `active` has drawn its first screen since it was promoted.
+    pub active_confirmed: bool,
+    /// The last confirmed downloaded bundle before `active`, kept to fall
+    /// back to.
+    pub previous: Option<Bundle>,
+    /// Downloaded and checked, waiting for the next start.
+    pub pending: Option<Bundle>,
+    /// Ids that failed to start here; never taken again.
+    pub blocked: Vec<String>,
+    /// When the last check finished, in Unix milliseconds.
+    pub last_check_ms: Option<u64>,
+    /// Why the last check or launch did not go as planned.
+    pub last_error: Option<String>,
+}
+
+impl OtaState {
+    pub fn new(fingerprint: &str) -> Self {
+        Self {
+            version: STATE_VERSION,
+            fingerprint: fingerprint.to_owned(),
+            active: None,
+            active_confirmed: false,
+            previous: None,
+            pending: None,
+            blocked: Vec::new(),
+            last_check_ms: None,
+            last_error: None,
+        }
+    }
+
+    /// Reads a state file; anything unreadable starts over.
+    pub fn from_json(bytes: &[u8], fingerprint: &str) -> Self {
+        match serde_json::from_slice::<OtaState>(bytes) {
+            Ok(state) if state.version == STATE_VERSION => state,
+            _ => Self::new(fingerprint),
+        }
+    }
+
+    /// Remembers `id` as one that must never be started again.
+    pub fn block(&mut self, id: &str) {
+        if !self.blocked.iter().any(|blocked| blocked == id) {
+            self.blocked.push(id.to_owned());
+        }
+        if self.blocked.len() > MAX_BLOCKED {
+            let excess = self.blocked.len() - MAX_BLOCKED;
+            self.blocked.drain(..excess);
+        }
+    }
+
+    /// The newest bundle this phone has, built-in, active or staged; a
+    /// published bundle must be newer than this to be downloaded.
+    pub fn newest(&self, embedded: &BundleRef) -> BundleRef {
+        [self.active.as_ref(), self.pending.as_ref()]
+            .into_iter()
+            .flatten()
+            .map(Bundle::order)
+            .fold(embedded.clone(), |newest, candidate| {
+                if candidate.is_newer_than(&newest) {
+                    candidate
+                } else {
+                    newest
+                }
+            })
+    }
+
+    /// Ids whose folders must be kept.
+    pub fn kept_ids(&self) -> Vec<&str> {
+        [&self.active, &self.previous, &self.pending]
+            .into_iter()
+            .flatten()
+            .map(|bundle| bundle.id.as_str())
+            .collect()
+    }
+
+    /// Promotes `pending` to `active` (cold start or "Restart to update").
+    /// Returns false when nothing could be promoted.
+    pub fn promote_pending(&mut self, embedded: &BundleRef, exists: &dyn Fn(&str) -> bool) -> bool {
+        let Some(pending) = self.pending.take() else {
+            return false;
+        };
+        let usable = !self.blocked.contains(&pending.id)
+            && exists(&pending.id)
+            && pending.order().is_newer_than(embedded)
+            && self
+                .active
+                .as_ref()
+                .is_none_or(|active| pending.order().is_newer_than(&active.order()));
+        if !usable {
+            return false;
+        }
+        // Only a confirmed bundle is worth falling back to; an unconfirmed
+        // one was never seen to work.
+        if let Some(active) = self.active.take()
+            && self.active_confirmed
+        {
+            self.previous = Some(active);
+        }
+        self.active = Some(pending);
+        self.active_confirmed = false;
+        true
+    }
+}
+
+/// What a launch serves.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Source {
+    Embedded,
+    Ota(Bundle),
+}
+
+/// The outcome of [`plan_launch`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Launch {
+    pub source: Source,
+    pub state: OtaState,
+    /// A bundle that was rolled back on this launch.
+    pub rolled_back: Option<String>,
+}
+
+/// Decides what this cold start serves.
+///
+/// `exists(id)` says whether `bundles/<id>/index.html` is on disk.
+pub fn plan_launch(
+    stored: Option<OtaState>,
+    fingerprint: &str,
+    embedded: &BundleRef,
+    exists: &dyn Fn(&str) -> bool,
+) -> Launch {
+    // A store update changed the native side: older bundles are not for it.
+    let mut state = match stored {
+        Some(state) if state.fingerprint == fingerprint => state,
+        _ => OtaState::new(fingerprint),
+    };
+    let mut rolled_back = None;
+
+    // 1. The last launch of `active` never confirmed: it crashed or hung.
+    //    Only a bundle still on disk is evidence of that; a lost folder is
+    //    handled in step 3, which rolls back without blocking, so the same
+    //    id can be downloaded again.
+    if let Some(active) = state.active.clone()
+        && !state.active_confirmed
+        && exists(&active.id)
+    {
+        state.block(&active.id);
+        state.last_error = Some(format!(
+            "interface update {} did not start, so the previous interface is back",
+            active.id
+        ));
+        rolled_back = Some(active.id);
+        state.active = state.previous.take();
+        // `previous` is only ever a confirmed bundle.
+        state.active_confirmed = state.active.is_some();
+    }
+
+    // 2. Take a staged bundle.
+    state.promote_pending(embedded, exists);
+
+    // 3. A missing folder, or a built-in bundle at least as new, falls back.
+    let unusable = |bundle: &Bundle| !exists(&bundle.id) || !bundle.order().is_newer_than(embedded);
+    if state.previous.as_ref().is_some_and(unusable) {
+        state.previous = None;
+    }
+    if state.active.as_ref().is_some_and(unusable) {
+        state.active = state.previous.take();
+        state.active_confirmed = state.active.is_some();
+    }
+    if state.active.is_none() {
+        state.active_confirmed = false;
+    }
+
+    let source = match &state.active {
+        Some(bundle) => Source::Ota(bundle.clone()),
+        None => Source::Embedded,
+    };
+    Launch {
+        source,
+        state,
+        rolled_back,
+    }
+}
+
+/// Records that the bundle being served drew its first screen.
+pub fn mark_healthy(state: &mut OtaState, serving: &Source) -> bool {
+    match (serving, &state.active) {
+        (Source::Ota(serving), Some(active)) if serving.id == active.id => {
+            let changed = !state.active_confirmed;
+            state.active_confirmed = true;
+            changed
+        }
+        _ => false,
+    }
+}
+
+/// Folder names under `bundles/` that no state field refers to.
+pub fn garbage<'a>(state: &OtaState, on_disk: &'a [String]) -> Vec<&'a str> {
+    let kept = state.kept_ids();
+    on_disk
+        .iter()
+        .map(String::as_str)
+        .filter(|name| !kept.contains(name))
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const FP: &str = "fingerprint-a";
+
+    fn bundle(id: &str) -> Bundle {
+        let order = BundleRef::parse(id).expect("id");
+        Bundle {
+            id: id.to_owned(),
+            created_at: order.created_at,
+            ui_version: "2.3.0".into(),
+        }
+    }
+
+    fn embedded() -> BundleRef {
+        BundleRef::parse("100-embedded").expect("id")
+    }
+
+    fn all_exist(_: &str) -> bool {
+        true
+    }
+
+    #[test]
+    fn a_fresh_phone_serves_the_built_in_bundle() {
+        let launch = plan_launch(None, FP, &embedded(), &all_exist);
+        assert_eq!(launch.source, Source::Embedded);
+        assert_eq!(launch.state, OtaState::new(FP));
+        assert_eq!(launch.rolled_back, None);
+    }
+
+    #[test]
+    fn a_staged_bundle_is_promoted_unconfirmed_on_the_next_start() {
+        let mut state = OtaState::new(FP);
+        state.pending = Some(bundle("200-a"));
+        let launch = plan_launch(Some(state), FP, &embedded(), &all_exist);
+        assert_eq!(launch.source, Source::Ota(bundle("200-a")));
+        assert_eq!(launch.state.active, Some(bundle("200-a")));
+        assert!(!launch.state.active_confirmed);
+        assert_eq!(launch.state.pending, None);
+        assert_eq!(launch.state.previous, None);
+    }
+
+    #[test]
+    fn a_confirmed_bundle_keeps_launching_and_becomes_previous_on_the_next_update() {
+        let mut state = OtaState::new(FP);
+        state.pending = Some(bundle("200-a"));
+        let mut launch = plan_launch(Some(state), FP, &embedded(), &all_exist);
+        assert!(mark_healthy(&mut launch.state, &launch.source));
+        assert!(!mark_healthy(&mut launch.state, &launch.source), "once");
+
+        let again = plan_launch(Some(launch.state.clone()), FP, &embedded(), &all_exist);
+        assert_eq!(again.source, Source::Ota(bundle("200-a")));
+        assert!(again.state.active_confirmed);
+
+        let mut state = again.state;
+        state.pending = Some(bundle("300-b"));
+        let next = plan_launch(Some(state), FP, &embedded(), &all_exist);
+        assert_eq!(next.source, Source::Ota(bundle("300-b")));
+        assert_eq!(next.state.previous, Some(bundle("200-a")));
+    }
+
+    #[test]
+    fn a_launch_that_never_confirmed_rolls_back_and_blocks_the_bundle() {
+        // 200-a was confirmed; 300-b was promoted and the app died before
+        // drawing.
+        let mut state = OtaState::new(FP);
+        state.previous = Some(bundle("200-a"));
+        state.active = Some(bundle("300-b"));
+        state.active_confirmed = false;
+        let launch = plan_launch(Some(state), FP, &embedded(), &all_exist);
+        assert_eq!(launch.source, Source::Ota(bundle("200-a")));
+        assert!(launch.state.active_confirmed, "previous was confirmed");
+        assert_eq!(launch.state.blocked, vec!["300-b".to_string()]);
+        assert_eq!(launch.rolled_back.as_deref(), Some("300-b"));
+        assert!(launch.state.last_error.is_some());
+
+        // Staging the blocked id again never promotes it.
+        let mut state = launch.state;
+        state.pending = Some(bundle("300-b"));
+        let again = plan_launch(Some(state), FP, &embedded(), &all_exist);
+        assert_eq!(again.source, Source::Ota(bundle("200-a")));
+        assert_eq!(again.state.pending, None);
+    }
+
+    #[test]
+    fn a_crash_with_nothing_confirmed_falls_back_to_the_built_in_bundle() {
+        let mut state = OtaState::new(FP);
+        state.active = Some(bundle("200-a"));
+        let launch = plan_launch(Some(state), FP, &embedded(), &all_exist);
+        assert_eq!(launch.source, Source::Embedded);
+        assert_eq!(launch.state.active, None);
+        assert!(!launch.state.active_confirmed);
+        assert_eq!(launch.state.blocked, vec!["200-a".to_string()]);
+    }
+
+    #[test]
+    fn a_new_store_build_drops_everything_from_the_old_fingerprint() {
+        let mut state = OtaState::new("fingerprint-old");
+        state.active = Some(bundle("200-a"));
+        state.active_confirmed = true;
+        state.blocked = vec!["150-x".into()];
+        let launch = plan_launch(Some(state), FP, &embedded(), &all_exist);
+        assert_eq!(launch.source, Source::Embedded);
+        assert_eq!(launch.state, OtaState::new(FP));
+        let on_disk = vec!["200-a".to_string()];
+        assert_eq!(garbage(&launch.state, &on_disk), vec!["200-a"]);
+    }
+
+    #[test]
+    fn a_built_in_bundle_at_least_as_new_wins() {
+        let newer_embedded = BundleRef::parse("250-embedded").expect("id");
+        let mut state = OtaState::new(FP);
+        state.active = Some(bundle("200-a"));
+        state.active_confirmed = true;
+        state.pending = Some(bundle("220-b"));
+        let launch = plan_launch(Some(state), FP, &newer_embedded, &all_exist);
+        assert_eq!(launch.source, Source::Embedded);
+        assert_eq!(launch.state.active, None);
+        assert_eq!(launch.state.pending, None);
+        assert!(launch.state.kept_ids().is_empty());
+    }
+
+    #[test]
+    fn a_missing_folder_falls_back_instead_of_serving_nothing() {
+        let mut state = OtaState::new(FP);
+        state.previous = Some(bundle("200-a"));
+        state.active = Some(bundle("300-b"));
+        state.active_confirmed = true;
+        let only_a = |id: &str| id == "200-a";
+        let launch = plan_launch(Some(state.clone()), FP, &embedded(), &only_a);
+        assert_eq!(launch.source, Source::Ota(bundle("200-a")));
+        assert!(launch.state.active_confirmed);
+        assert!(launch.state.blocked.is_empty());
+
+        // A lost folder says nothing about whether the bundle works, even
+        // before it was confirmed: roll back, but never block, so the same
+        // id can be downloaded again.
+        state.active_confirmed = false;
+        let launch = plan_launch(Some(state), FP, &embedded(), &only_a);
+        assert_eq!(launch.source, Source::Ota(bundle("200-a")));
+        assert!(launch.state.active_confirmed);
+        assert!(
+            launch.state.blocked.is_empty(),
+            "{:?}",
+            launch.state.blocked
+        );
+        assert_eq!(launch.rolled_back, None);
+        assert_eq!(launch.state.newest(&embedded()).id, "200-a");
+    }
+
+    #[test]
+    fn garbage_keeps_active_previous_and_pending_only() {
+        let mut state = OtaState::new(FP);
+        state.previous = Some(bundle("200-a"));
+        state.active = Some(bundle("300-b"));
+        state.pending = Some(bundle("400-c"));
+        let on_disk: Vec<String> = ["100-old", "200-a", "300-b", "400-c", "350-dropped"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        let mut gone = garbage(&state, &on_disk);
+        gone.sort_unstable();
+        assert_eq!(gone, vec!["100-old", "350-dropped"]);
+    }
+
+    #[test]
+    fn the_newest_counts_built_in_active_and_staged() {
+        let mut state = OtaState::new(FP);
+        assert_eq!(state.newest(&embedded()), embedded());
+        state.active = Some(bundle("200-a"));
+        assert_eq!(state.newest(&embedded()).id, "200-a");
+        state.pending = Some(bundle("300-b"));
+        assert_eq!(state.newest(&embedded()).id, "300-b");
+    }
+
+    #[test]
+    fn an_unreadable_state_file_starts_over() {
+        assert_eq!(OtaState::from_json(b"{not json", FP), OtaState::new(FP));
+        let mut future = serde_json::to_value(OtaState::new(FP)).expect("json");
+        future["version"] = serde_json::json!(99);
+        let bytes = serde_json::to_vec(&future).expect("bytes");
+        assert_eq!(OtaState::from_json(&bytes, FP), OtaState::new(FP));
+    }
+
+    #[test]
+    fn blocked_ids_are_bounded() {
+        let mut state = OtaState::new(FP);
+        for n in 0..(MAX_BLOCKED + 5) {
+            state.block(&format!("{n}-x"));
+        }
+        state.block("0-x");
+        assert_eq!(state.blocked.len(), MAX_BLOCKED);
+        assert_eq!(state.blocked.last().map(String::as_str), Some("0-x"));
+    }
+
+    #[test]
+    fn apply_now_promotes_and_keeps_the_confirmed_bundle_as_previous() {
+        let mut state = OtaState::new(FP);
+        state.active = Some(bundle("200-a"));
+        state.active_confirmed = true;
+        state.pending = Some(bundle("300-b"));
+        assert!(state.promote_pending(&embedded(), &all_exist));
+        assert_eq!(state.active, Some(bundle("300-b")));
+        assert_eq!(state.previous, Some(bundle("200-a")));
+        assert!(!state.active_confirmed);
+        assert!(
+            !state.promote_pending(&embedded(), &all_exist),
+            "nothing left"
+        );
+    }
+}

@@ -43,7 +43,9 @@
     "rewind": "No se pudo rebobinar el hilo en {{host}}.",
     "unsettle": "No se pudo reabrir el hilo en {{host}}.",
     "autoSettle": "No se pudo cambiar la resolución automática del hilo en {{host}}.",
-    "reorder": "No se pudo restaurar la posición del hilo en {{host}}."
+    "reorder": "No se pudo restaurar la posición del hilo en {{host}}.",
+    "continue": "No se pudo continuar el hilo en {{host}}.",
+    "continueAfterRestart": "No se pudo cambiar Continuar tras reinicios en {{host}}."
   },
   "approval": {
     "approveFailed": "No se pudo enviar la aprobación a {{host}}.",
@@ -156,7 +158,16 @@
     "confirmBody_many": "{{count, number}} hilos están en ejecución. Al reiniciar se detienen sus turnos y rein vuelve con la versión {{version}}.",
     "confirmBody_other": "{{count, number}} hilos están en ejecución. Al reiniciar se detienen sus turnos y rein vuelve con la versión {{version}}.",
     "confirmBodyUnknown": "Los agentes en ejecución en este equipo se detendrán y rein volverá con la versión {{version}}.",
-    "confirmAction": "Reiniciar"
+    "confirmAction": "Reiniciar",
+    "confirmBodyContinue_one": "{{count, number}} hilo está en ejecución. Se pausa mientras rein se reinicia. Con la versión {{version}} continúa solo o, si no puede, espera a que pulses Continuar.",
+    "confirmBodyContinue_many": "{{count, number}} hilos están en ejecución. Se pausan mientras rein se reinicia. Con la versión {{version}}, la mayoría continúa sola; el resto espera a que pulses Continuar.",
+    "confirmBodyContinue_other": "{{count, number}} hilos están en ejecución. Se pausan mientras rein se reinicia. Con la versión {{version}}, la mayoría continúa sola; el resto espera a que pulses Continuar."
+  },
+  "ota": {
+    "ready": "Hay una actualización lista",
+    "readyBody": "Se usará la próxima vez que abras rein.",
+    "restart": "Reiniciar",
+    "applyFailed": "No se pudo reiniciar con la actualización."
   },
   "errors": {
     "notConnected": {

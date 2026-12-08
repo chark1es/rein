@@ -7030,6 +7030,87 @@ device); Web Speech inside the apps (it does not work there); the desktop's OS s
 (macOS `SFSpeechRecognizer` needs a native plugin and a device to test on; a later change can add
 it as a third engine behind the same choice).
 
+## ADR-119: One composer, with the harness's commands, references and a prompt stash
+
+**Status:** Accepted
+
+The new-thread draft had a plain textarea: only `⌘↵` started, the "Enter sends" setting did not
+apply, and it had no `@` or `/` menu and no recall, though the first message is where context
+matters most. The `/` menu offered rein's six actions and none of the harness's own commands or
+skills, so `/compact` and skills were typed blind. A message could only point at a file, not at
+another thread or a pull request. T3 Code has all of these.
+
+**One editor.** `useComposerEditor` holds the composer's editing behaviour: the `@`, `/` and `#`
+menus, the send keys and the setting, ArrowUp recall, paste-to-file, chips and the stash chord.
+The thread composer and the new-thread draft both use it and keep their own layout, draft
+storage and send. It exposes `insertText` (for quoting into the composer) and an `onKeyDown` hook
+that runs before the send keys (for a send-and-go-next); both toolbars hold the dictation button
+(ADR-111) before the stash button.
+
+**Recall closes on any other change.** Recall shows an earlier prompt without touching the stored
+draft, so a send in recall mode keeps that draft. Anything else that changes the box (typing, a
+rewound prompt, a quote, dictation, a stash, a queued message opened or closed, a draft loaded)
+makes the box the draft again; if recall stayed open, the send would keep the sent words in storage
+and offer them again. `useComposerBox` holds the box's text and the recall state together: its
+`show` is the only way to set the text and always closes recall, and only recall's own steps use
+`showRecalled`. The raw state setter never leaves the hook, so a new caller cannot forget.
+
+**Commands come from the harness.** `list_harness_commands` (scope `approve`: the reply reads files
+the agent could read anyway) answers with what the thread's live session advertised (an ACP
+`available_commands_update`, kept in memory by the thread manager and never journalled), then
+what `Harness::list_commands` reads, cached for a minute per harness and folder:
+
+- Claude Code: its built-in commands from the SDK `initialize` reply, read with `--safe-mode` like
+  the model probe so no hook, plugin or MCP server runs; its custom commands
+  (`commands/**/*.md`) and skills (`skills/<name>/SKILL.md`) from its config folder and the
+  project's `.claude`, read from disk (with `--safe-mode` the CLI leaves them out). All run as
+  `/name`.
+- Codex: skills from `$CODEX_HOME/skills` (and `.system`) and the project's `.agents/skills`,
+  inserted as `$name`, which Codex parses as a skill mention. Its slash commands belong to its
+  terminal UI, not the app-server, so none are listed.
+- An ACP agent: what its session advertised. A draft with no session yet uses the newest list any
+  session of that agent advertised since the daemon started.
+- OpenCode runs commands through a separate API rein does not call: none.
+
+Nothing is added that the harness did not name. Choosing a harness command inserts it, so
+arguments can follow; rein's own actions still run.
+
+**References are chips, sent as text.** A thread (from `@`, a pasted rein link or a sidebar drop)
+or a pull request (from `#`) becomes a chip kept with the draft in local storage. A harness takes
+only text, so on send each chip becomes a line after the message: a thread's title, id, harness
+and folder, plus an excerpt of its latest reply when this device has its history; a pull request's
+number, title and address. In-thread agents cannot read other threads through rein's MCP tools
+(those are the outside-agent tools, ADR-046), so the excerpt is what makes a thread reference
+useful. Projects and models are inserted as text (a folder mention, a model id).
+
+**Start in background.** `⌘⌥↵` in the draft starts the thread with `background: true`: the client
+does not open it and does not close the draft, which empties at once and keeps its project, host,
+harness, workspace mode and branch. The start keeps its client start id (ADR-062); it is not saved
+as the slot's pending start, so the slot is free for the next draft. A refusal is a toast and puts
+the text, files and chips back if nothing new was typed; otherwise they go onto that slot's stash
+(under its text if the stash is full), so a refused prompt this window hears is never dropped. A
+reload before the answer loses only that answer: a thread that started shows in the sidebar, but a
+refusal is not put back (a deliberate limit, so the slot stays free). The chord does nothing
+in a thread's composer. Starting a recalled prompt (Start or the background chord) sends the text
+on screen and leaves the slot's stored draft alone, as a thread's composer does.
+
+**Prompt stash.** `⌘S` stashes text, committed files (by upload, so nothing uploads again) and
+chips per draft in local storage; `⌘S` in an empty composer restores the newest. Each draft keeps a
+list of up to 20 (T3 keeps 100 across all drafts): a second stash never replaces the first, and a
+full list refuses with a notice rather than dropping the oldest. Push and restore read storage at
+the moment they run, so another tab's stash is not overwritten.
+
+**Picker chords.** T3's `⌘⇧M/E/G/X/H` where free: effort `⌘⇧E`, branch `⌘⇧G` (web `⌘⌥⇧G`, Find
+Previous), workspace mode `⌘⇧X`; model `⌘⌥M` (`⌘⇧M` is Tools) and host `⌘⌥⇧H` (`⌘⇧H` is the inbox,
+`⌘⌥H` hides other apps). The dispatcher asks the composer on screen through a window event; a
+picker that cannot answer leaves the key alone. All are rebindable and in the shortcuts sheet.
+
+**Rejected:** a fixed list of well-known commands per harness (it goes stale and lies about
+custom ones); probing Claude without `--safe-mode` to get skills from the CLI (it runs the person's
+`SessionStart` hooks on every menu open); inline chip tokens in the textarea text (a textarea
+cannot render them, and raw tokens would reach the agent if anything slipped); `$` as a separate
+skills trigger (`$` starts too much ordinary text; skills are in `/`).
+
 ## ADR-113: Connect at once on a cold start, and race a replacement socket on resume
 
 **Status:** Accepted
@@ -7159,18 +7240,112 @@ for the reverse focus cycle: it collides with the terminal's exit chord. T3's mu
 tabs and Cmd+Shift+T to reopen a closed tab: rein's panel tabs are fixed (nothing closes), and the
 chord is browser-reserved.
 
-## ADR-114 (continued): Follow only the threads on a device; keep the list on a warm resume
+## ADR-114: Copy-on-write projection, rows that redraw only when they change, and budgets that keep it so
 
 **Status:** Accepted
 
-**Context.** The rendering half of ADR-114 stops the screen from redrawing for other threads'
+**Context.** A code read against T3 Code (2026-12-07) found that rein does work proportional to
+the whole thread, or the whole app, for every event. `foldEvent` copied every turn and its items on
+every event (`cloneLog`), so a replay cost O(events × turns) and every turn got a new identity on
+each flush; it also edited a streaming message's text in place on an item shared with the previous
+state. `applyEvent` copied the thread's summary and the whole `threads` map for every
+thread-scoped event, so every streamed token, of any thread, redrew the sidebar, the phone inbox
+and the 19 components that read `state.threads`; the sidebar and the phone inbox also read the
+whole state. No row was memoised, `Markdown` parsed the whole message on every flush and Shiki
+highlighted every code block again for every token, with no cache. `IdePane` (CodeMirror),
+`TerminalPanel` (xterm and WebGL), `UsagePage` and the diff grammars were in the startup bundle.
+`ThreadStream` was reused across threads, so its "at the end" flag and scroll offset carried from
+one thread into the next. Opened logs stayed in memory forever. Nothing measured any of this.
+ADR-101 (fix batch C) had already cut what a thread open reads; this ADR is the rendering half.
+
+**Decision.**
+
+- **The fold is copy-on-write.** `foldEvent` works on a draft: the log and its `turns` array are
+  copied on the first change, a turn on the first event that touches it, and items are replaced,
+  never edited. An event that changes nothing returns the input log itself. `foldEvents` folds a
+  batch (a `get_thread` page, the events held during a load) into one draft, so each turn is
+  copied at most once per batch. Lookups search from the newest row, where almost every event
+  lands.
+- **The store keeps identities.** `applyEvent` builds the summary patch an event implies and copies
+  the summary, and the `threads` map, only when a field actually changes; a log is replaced only
+  when the fold or the cursor changed it. The sidebar and the phone inbox read the inbox's inputs
+  field by field (`useInboxInput`) instead of the whole state. The daemon publishes a summary only
+  when its signature changes (never per token), so the list is quiet while an agent streams.
+- **Rows are memoised.** `TurnBlock` is `memo` with a comparator that ignores the `turns` array
+  except for the one answer it reads from it (whether the row can be forked from), and
+  `ThreadPane` passes a stable edit callback. React Compiler was not adopted: with Vite 8 and
+  `@vitejs/plugin-react` 6 (which no longer runs Babel) it needs `@rolldown/plugin-babel`,
+  `@babel/core` and `babel-plugin-react-compiler`, a Babel pass over every file, and a check that
+  no component silently bails out; the targeted memo plus the store's identities already meet the
+  render budget. It stays an option if a later budget needs it.
+- **A streaming reply parses only its open tail.** `splitMarkdownBlocks` cuts the text at blank
+  lines that close every open block (not inside a fence, not before indented or list content), and
+  keeps the text whole when it uses syntax that ties blocks together (link definitions, footnotes,
+  HTML blocks); forge Markdown with raw HTML is never cut. Each block is a memoised render. Code in
+  the block still being written is left plain until the reply stops changing, and highlighted HTML
+  is kept in a least-recently-used cache (400 entries, 8 M characters) that a remount reads
+  synchronously. The idea follows T3's `markdownStreamBlocks.ts`.
+- **Large screens load on first use.** `lazyPanes.tsx` wraps the editor, Usage and the terminal in
+  `React.lazy`; `useDiffTokens` imports its grammar module (`highlightGrammar.ts`) on first use,
+  where plain text was already drawn first. While a screen's code arrives it shows a skeleton of
+  its shape after the usual 180 ms. Code that does not arrive is a failure startup never had: a
+  window kept open across a deploy asks for chunk names the new build dropped (the hosted `/app/`,
+  a phone WebView), and an offline one gets nothing. `staleChunks.ts` handles Vite's
+  `vite:preloadError` by reloading the page once, and not again within a minute (or at all when
+  session storage refuses the guard), so a real outage never loops. What is left lands in a
+  `PaneLoadBoundary` around that one screen, terminal included: a translated message and Retry,
+  which imports again and reloads when that fails too. Any other error passes to the boundary
+  above, as before.
+- **One stream per thread.** `ThreadPane` keys `ThreadStream` by thread. A thread never seen opens
+  at its end before the first paint (`initialOffset` past the end, then `scrollToIndex` in a layout
+  effect, which also points Previous Turn at the newest turn). Leaving a thread remembers its place
+  (`lib/store/streamPlaces.ts`, 40 threads, least recently used first), keyed by host and thread
+  and forgotten when the app shows another computer's threads. A place is the row at the top of the
+  viewport and how far into it, plus the virtualizer's measurements, not a pixel offset: the log may
+  have been dropped and read again, rebuilt or cut since. Going back finds that row and puts the
+  same part of it at the top; when the row is gone, the thread opens at its end.
+- **Opened logs are bounded.** The 16 most recently opened threads keep their logs in memory
+  (`OPEN_LOGS_MAX`); past that the least recently opened is dropped unless `logPinned` keeps it: on
+  screen or selected, loading, unconfirmed messages, an approval or question not yet answered (or
+  whose answer is in flight or failed), a guest message, an edit queued or under way, or a summary
+  that says the thread needs the person. Read-ahead logs follow the same rule under their own cap,
+  and one dropped unopened joins neither set, so the opened order only names threads with a log. Opening it again draws the saved copy and reads
+  the live one beside it (ADR-101). T3 uses a 5-minute idle TTL; a count is deterministic and
+  bounds memory directly.
+- **Budgets fail CI** (`docs/performance.md`): a fold time ceiling and exact identity checks for the
+  projection, a render-count test for streaming (no sidebar commit, one message body per token),
+  an equivalence test for the Markdown split at every prefix of tricky samples, and a startup
+  bundle budget (`bundle-budget.json`, gzip of what `index.html` loads) checked after the CI build.
+  The report resolves every URL against the build's `--base` and fails when the entry script or
+  any file is not found, so a sub-path build can never pass at 0 KB.
+
+Measured (desktop, Node 24 and jsdom):
+
+| | Before | After |
+| --- | --- | --- |
+| Fold a 400-turn journal (32,000 events) | 1,141 ms | 63 ms |
+| One streamed token into that thread | 75 µs | 2 µs |
+| Sidebar commits while 20 tokens stream | 20 | 0 |
+| Message bodies redrawn for 20 tokens, 4 turns on screen | 80 | 20 |
+| Render per flush, 15.6 KB reply streaming | 40 ms | 3.3 ms |
+| Startup bundle, gzip (raw) | 1,100.6 KB (3,860 KB) | 843.7 KB (2,923 KB) |
+
+Rejected: React Compiler (above); a time-to-live for opened logs (non-deterministic in tests, and a
+count bounds memory directly); highlighting a streaming block on every token with a debounce
+(still Shiki per pause, and the colours would flicker); virtualising per timeline entry instead of
+per turn (a larger change of the stream's layout, left for later: a turn with hundreds of tool
+calls is still one unvirtualised row).
+
+### The wire: follow only the threads on a device; keep the list on a warm resume
+
+**Context.** The rendering half above stops the screen from redrawing for other threads'
 tokens, but they still crossed the wire: the UI subscribed with `topics: ["all"]` and `Topic` has
 no per-thread scope, so a phone on the relay received and decoded every token of every thread.
 T3 splits a summaries-only "shell" stream from per-thread streams held while a view is mounted.
 Separately, every connect read the whole `ListThreads` again (up to 1,000 summaries), even when
 the subscribe had just replayed every change since the list was read (ADR-094).
 
-**Decision.**
+**Decision (wire).**
 
 - `WatchThreads { thread_ids }` (scope `view`, answered with `Ack`) replaces a connection's
   followed set; `hello.thread_watch` advertises it. With a set, the journal forwarder leaves out
@@ -7183,7 +7358,8 @@ the subscribe had just replayed every change since the list was read (ADR-094).
   phone looking at an idle thread would keep its cursor far behind and turn every resume into a
   long replay or a `snapshot_required` reload.
 - The client's set is the keys of `state.logs`: the open thread, recently opened ones and
-  read-ahead ones. It is synced on every store change, so `loadThread` (which adds the log before
+  read-ahead ones. It therefore follows the bounded-logs rule above: a log dropped by the
+  16-log cap or the read-ahead trim leaves the set, and a pinned one (`logPinned`) stays. It is synced on every store change, so `loadThread` (which adds the log before
   its first `get_thread`) names the thread first, and the daemon handles a connection's requests
   in order. A thread this device starts is shown from an optimistic log that moves to the real id
   with the first summary; with filtering on, it is read once more from 0 (`loadThread` fresh),
@@ -7198,10 +7374,161 @@ the subscribe had just replayed every change since the list was read (ADR-094).
   transcript detail, gets a watermark, and ends with its cursor past the detail; and one that an
   idle resume at the head costs one answer under 200 bytes (T3's budget).
 
-Rejected: per-thread `Topic` values (topics are a closed enum checked per forwarder, and the set
+Rejected (wire): per-thread `Topic` values (topics are a closed enum checked per forwarder, and the set
 changes with navigation); filtering the subscribe replay too (the cursor already passes skipped
 detail, so the gain is small and the replay path is the riskiest to change); compressing frames
 (ADR-101: the transport is end-to-end encrypted with a fixed frame budget, compression before
 encryption leaks lengths, and leaving bytes out wins more); capping tool input on the wire (the
 expanded tool card shows it, so that needs a fetch-on-expand path first).
 
+## ADR-117: Turns a restart cuts short continue afterwards
+
+**Status:** Accepted
+
+**The problem.** A daemon that stopped under a running turn (an update, a quit, a reboot) settled
+it as interrupted, and one that crashed left it for the next start to mark with "the daemon
+restarted while this turn was running". The work stayed stopped until the person noticed and sent
+something. Remote updates (ADR-095) therefore asked the person to agree to stop running turns, and
+the desktop's **Restart to update** warned that turns would stop. T3 Code's **Continue threads
+after restarts** (on by default) resumes such turns on its own.
+
+**The mark.** The thread row keeps a `RestartRecord` (`restart_json`): the turn a restart cut short
+(`interrupted`: turn, time, `stopped` or `crashed`, a chain count, and whether an approval or a
+question was waiting), the newest continuation rein started (`continued`), and the thread's own
+opt-out. A graceful stop writes the mark with the turn's interrupted settlement, in the same
+append; the harness is then stopped the way a quit stops it (each adapter's CLI saves its
+conversation on SIGTERM). A crash leaves the turn open, and restore writes the mark with the
+interruption it already recorded. A usage-limit pause that parks its turn is left exactly as it
+was (it never gets a mark; its schedule delivers the parked prompt), and a subagent's child is
+never marked: its parent hears that it stopped and decides.
+
+**Continuing it.** Once the daemon is assembled it continues every marked thread it may, once.
+The continuation is a message rein sends on the owner's behalf (T3's wording: continue where you
+left off, and check whether the last action took effect before repeating anything that changes
+state), started like any send, with three differences:
+
+- It names the turn it continues (`SendWork::restart_of`). Under the record lock, in the append
+  that starts it, the record must still name that turn and be idle; otherwise it is refused, never
+  queued. Every new turn clears the mark in its own append, so a message the person sends first,
+  a promoted queue row, or a second continuation can never be followed by a stale one.
+- It goes ahead of a queue the restart left: that queue was waiting for the turn it continues, so
+  the queued messages run after it, in order, through the ordinary settlement promotion.
+- It is sent under the client message id `restart-continue-<turn>` (ADR-093), so its receipt is
+  committed with it. The person's **Continue** (`ContinueThread {thread_id, turn_id}`), a resend of
+  it, or the automatic pass all answer with that one continuation.
+
+A crash after the continuation was recorded but before a harness took it leaves the continuation
+open; the next start marks it, one restart further along (`continued.chain + 1`), and continues it.
+Its undelivered claim is dropped by the existing claim recovery, so the text is not sent twice.
+
+rein continues a thread on its own only when the machine setting is on (`ThreadLifecycleSettings::
+continue_after_restart`, default on), the thread has not opted out, nothing was waiting on the
+person, fewer than four restarts in a row cut the same work short (T3 stops after three), no usage
+limit holds it, it is not snoozed or settled, and its harness resumes its own conversation: a
+stored provider session, and a harness that resumes one (Claude Code `--resume`, Codex
+`thread/resume`, OpenCode, Antigravity; an ACP agent only when it advertised `session/load` or
+`session/resume`, as its sessions or its probe reported; unknown counts as no). Otherwise the
+thread shows **Continue**. For a harness that cannot resume, Continue also sets `handoff_pending`,
+so the fresh session gets the thread's history with the continuation, as after a harness switch.
+
+**Clients.** `ThreadSummary` carries `restart_interrupted` (turn, time, `native_resume`) and
+`continue_after_restart`; `hello.continue_after_restart` is the machine setting, absent from an
+older daemon. The thread shows a slim strip above the composer with **Continue**; the thread menu
+has **Continue after restarts**; Settings → Threads → Restarts has the machine switch. A remote
+update no longer refuses with `active_turns` when the machine continues turns, and both update
+questions say the running turns pause instead of stop, and that most
+continue on their own while the rest wait for **Continue** (a thread that
+opted out, or a harness that cannot resume, waits).
+
+Tests: for Claude Code, Codex and a resuming ACP agent, a stop mid-turn continues exactly once in
+the same provider session, and neither a second pass, the person's Continue, nor another restart
+sends it again; a crash mid-turn continues once; a crash after the continuation was recorded sends
+only the new continuation, once, at chain 2; an agent that cannot resume waits and its Continue
+carries the history; a message queued behind the cut-short turn runs after the continuation; the
+setting and the opt-out leave it to the person, and a message the person sends clears it; three
+restarts in a row stop the automatic continuation. Taking out the queue bypass or the mark's
+clearing fails six of them.
+
+Rejected: interrupting each harness over its protocol before stopping it (the pump would settle
+the turn and promote the queue while the daemon shuts down; SIGTERM already lets each CLI save its
+conversation); sending the original prompt again (it repeats work the turn already did); a lifecycle
+event for the opt-out (an older daemon could not read the log back).
+
+## ADR-120: The phone updates its interface over the air from signed bundles
+
+**Status:** Accepted (2026-12-08). Details and the runbook: [`docs/mobile-ota.md`](mobile-ota.md).
+
+**Problem.** An interface fix for the phone waited for App Store and Play review, even though the
+interface is the same web bundle the desktop and hosted web app run. The phone app is Tauri v2,
+so expo-updates and EAS Update do not apply, and Tauri's updater plugin is desktop only.
+
+**Decision.**
+
+- **Only the web interface updates over the air.** Native code, Rust, plugins, capabilities and
+  permissions ship through the stores. The desktop keeps its own updater (ADR-095).
+- **Served by the app's own asset provider.** `apps/mobile/src-tauri/src/ota/assets.rs` replaces
+  the context's embedded assets through `Context::set_assets` and keeps them as the fallback. It
+  serves the active downloaded bundle from app data, so the origin, IPC, capabilities and CSP are
+  unchanged. The choice is per bundle, never per file. `Assets::setup` picks the bundle; Tauri runs
+  it after the config's windows exist, so the main window is now created in the setup hook
+  (`"create": false`) and the first page is never served before the choice.
+- **CSP hashes.** The built-in bundle's hashes are computed at compile time from its own HTML, so
+  the provider returns none for a downloaded bundle, and staging refuses HTML with an inline
+  `<script>`, which would need one. Inline styles stay allowed: the phone's policy has `style-src
+  'unsafe-inline'`, and no nonce is added for a downloaded bundle to switch it off. Vite writes no
+  inline script (a test reads `apps/ui/index.html`), and the per-file `.js` hashes Tauri adds are
+  covered by `script-src 'self'` anyway. The publish script runs the same rule in JavaScript
+  (`packaging/scripts/ota-html-check.mjs`); both are tested against one case file.
+- **A runtime fingerprint, like Expo's runtimeVersion.** `scripts/ota-fingerprint.mjs` hashes the
+  tracked native surface (the shell crate without icons, `apps/mobile/native`, the mobile
+  `package.json` and the two scripts that shape the native projects), ignoring the app version so
+  a release bump alone does not cut older store builds off. Release builds compile it in with the
+  updater key and the built-in bundle's id; without all three a build never checks. A phone takes
+  only a bundle for its own fingerprint.
+- **Hosting.** One rolling GitHub pre-release per fingerprint, `ota-<first 16 hex>`, holding
+  `bundle.tar.gz`, `manifest.json` and `manifest.json.sig`, replaced on each publish, never a draft
+  and never `latest` (checked after upload). The desktop updater, `reind update` and the site
+  follow `releases/latest` or a `v` tag, which never resolve to a pre-release.
+- **Signing.** The existing minisign updater key signs the exact manifest bytes. The phone checks
+  the signature before reading any field, then the fingerprint, then that the id
+  (`<commit time>-<commit>`) is newer than the built-in, active and staged bundles and not blocked,
+  which stops rollback to an older signed bundle. The archive is capped at 50 MB and checked for
+  size and SHA-256 while it streams. Unpacking refuses absolute paths, `..`, links and devices,
+  works in a scratch folder, requires `index.html`, and renames into `bundles/<id>`. The key and
+  signature parsers are copied from `rein-daemon`'s `update.rs`: the phone crate is its own
+  workspace and must not depend on the daemon.
+- **Apply and roll back like expo-updates.** A download is staged as `pending` and promoted on the
+  next cold start. A promoted bundle is confirmed once the app shell renders (`ota_mark_healthy`
+  from `App`'s first effect). A start that finds it unconfirmed blocks it for good and goes back to
+  the previous confirmed bundle or the built-in one; a bundle whose folder is gone is only rolled
+  back, never blocked. A new fingerprint drops everything; a
+  built-in bundle at least as new wins; only active, previous and pending stay on disk. State is
+  one JSON file replaced atomically.
+- **Restart to update reloads the page.** `ota_apply_now` promotes the staged bundle, switches the
+  provider's folder and reloads the WebView. A reload is safe because the provider swaps its
+  folder under a lock and the old page is gone a moment later; the only exposure is a lazy chunk
+  the old page asks for in between, which the reload replaces. The process is not restarted:
+  iOS does not allow an app to quit itself.
+- **HTTP client: `ureq` 3 with rustls on `ring` and `webpki-roots`.** Blocking, so it runs on a
+  plain thread with no async runtime; no OpenSSL; no platform verifier, which on Android needs
+  JNI set-up. `ring` already builds in the Android and iOS jobs. The daemon's `reqwest` with
+  aws-lc-rs (the process-wide provider rein-daemon's `tls` module installs, #159) would add `aws-lc-sys`'s CMake/NDK build to the
+  phone for no gain; Tauri's own `reqwest` has no TLS feature enabled. `ureq` 3.6 pulls aws-lc-rs,
+  so the lock file stays on 3.5.2.
+- **Commands are not capability-gated.** `ota_status`, `ota_check`, `ota_apply_now` and
+  `ota_mark_healthy` are app commands like `secret_*` and `push_*`. Neither shell declares an app
+  manifest, so app commands are allowed to the app's own window; listing four of them in
+  capabilities would mean moving all of the shell's commands to an app manifest at once, which is
+  out of scope here.
+- **Publishing.** `packaging/scripts/ota-publish.sh` builds, signs, verifies the signature against
+  `REIN_UPDATER_PUBKEY` when set (a node minisign verifier, so the runner needs no Rust), and
+  uploads. A stable `v*` tag
+  publishes after the release is published; an rc tag never does. `ota.yml` publishes main on
+  demand and needs the `release` environment to allow `main` (one owner setting, documented).
+
+**Rejected.** expo-updates or CodePush: not available to a Tauri app. Swapping the WebView's URL
+to a `file://` or custom-scheme copy: it would change the origin, so storage, IPC scope and CSP
+would all differ from the built-in interface. Per-file fallback to embedded assets: it mixes
+hashed chunks from two builds. A channel per release or staged rollouts: one stable rolling tag
+per fingerprint is enough for now. Updating the desktop or hosted web app this way: both already
+update themselves.
