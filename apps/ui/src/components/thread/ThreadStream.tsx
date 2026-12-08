@@ -1,6 +1,6 @@
 import { observeElementRect, useVirtualizer } from "@tanstack/react-virtual";
 import { CircleCheckIcon, RotateCcwIcon, XIcon } from "lucide-react";
-import { useEffect, useMemo, useRef } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { LoadingState, Skeleton } from "@/components/ui/skeleton";
 
@@ -14,10 +14,21 @@ import { isSettled, isWorking } from "@/lib/inbox";
 import { discardUnsentMessage, retryUnsentMessage, useApp } from "@/lib/store/appStore";
 import type { MessageItem, PendingMessage, StreamTurn } from "@/lib/store/projection";
 import { isRealTurn } from "@/lib/store/projection";
+import {
+  placesGeneration,
+  recallPlace,
+  rememberPlace,
+  restoredOffset,
+} from "@/lib/store/streamPlaces";
 import { cn } from "@/lib/utils";
 import { QueuedTurn } from "./QueuedTurn";
 import { measuredOrViewport } from "./streamRect";
 import { TurnBlock } from "./TurnBlock";
+
+/** The height a row is laid out at before it is measured, in px. */
+const ROW_ESTIMATE = 160;
+/** Space below the last row, in px. */
+const STREAM_PADDING_END = 20;
 
 type Row =
   | { kind: "turn"; turn: StreamTurn; key: string }
@@ -179,9 +190,14 @@ export function ThreadStream({
 }) {
   const { t } = useTranslation("thread");
   const scrollRef = useRef<HTMLDivElement | null>(null);
-  const atBottom = useRef(true);
-  const focusTurn = useRef(0);
+  // ThreadPane keys the stream by thread, so this is read once per thread
+  // shown: a thread opened again lands where it was left, measured rows and
+  // all, and one never visited (or left at its end) opens at its end
+  // (ADR-114). The place is per host, and kept only while its row is there.
+  const host = summary.host;
+  const place = useRef(recallPlace(host, threadId)).current;
   const isPhone = useIsPhone();
+  const paddingStart = isPhone ? 8 : 28;
 
   const editingId = useApp((state) => state.ui.queuedEdit?.messageId ?? null);
   const queuedEditThread = useApp((state) => state.ui.queuedEdit?.threadId ?? null);
@@ -211,6 +227,29 @@ export function ThreadStream({
     return next;
   }, [turns, pending, queued]);
 
+  // Where the first frame rests: the reader's place when its row is still
+  // in the log, else the end. Read once, like `place`.
+  // Computed in an initializer so a streamed token never pays for the scan.
+  const [restoreAt] = useState(() =>
+    restoredOffset(
+      rows.map((row) => row.key),
+      place,
+      { paddingStart, paddingEnd: STREAM_PADDING_END, estimate: ROW_ESTIMATE },
+    ),
+  );
+  // A switch to another computer forgets every place; this stream's place
+  // belongs to the set it mounted in and is not saved into the new one.
+  const [mountedIn] = useState(placesGeneration);
+  const atBottom = useRef(restoreAt === null);
+  // The turn Previous and Next Turn step from: the newest at the end, or the
+  // one the reader had reached. Set before the first paint, so a shortcut
+  // pressed at once starts from where the stream rests.
+  const focusTurn = useRef(
+    restoreAt === null
+      ? Math.max(0, turns.length - 1)
+      : Math.min(place?.focusTurn ?? 0, Math.max(0, turns.length - 1)),
+  );
+
   // The rows Previous Turn and Next Turn stop on: the turns an agent really
   // ran. A switch divider and a user-message cue have no work behind them, so
   // stopping on one looks like the shortcut did nothing.
@@ -222,10 +261,15 @@ export function ThreadStream({
   const virtualizer = useVirtualizer({
     count: rows.length,
     getScrollElement: () => scrollRef.current,
-    estimateSize: () => 160,
+    estimateSize: () => ROW_ESTIMATE,
     overscan: 4,
-    paddingStart: isPhone ? 8 : 28,
-    paddingEnd: 20,
+    paddingStart,
+    paddingEnd: STREAM_PADDING_END,
+    // The first frame already shows the rows it will rest on: the newest, or
+    // the ones the reader left. Past the end, the range is the last rows.
+    initialOffset: restoreAt ?? Number.MAX_SAFE_INTEGER,
+    // Sizes are cached by row key, so a row that left the log costs nothing.
+    ...(place ? { initialMeasurementsCache: place.measurements } : {}),
     getItemKey: (index) => rows[index]?.key ?? index,
     // A scroller that measures 0 tall would get no rows at all (see
     // `measuredOrViewport`); the thread is never drawn as an empty stream.
@@ -250,6 +294,30 @@ export function ThreadStream({
         ? `${lastRow.key}:${lastRow.message.sending}:${lastRow.message.unsent ?? false}`
         : `${lastRow.key}:${lastRow.message.text.length}`
     : "";
+
+  // Before the first paint: rest at the end, or where the reader left it.
+  // Leaving remembers the place for the next visit.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: runs once per mount; the stream is keyed by thread
+  useLayoutEffect(() => {
+    if (restoreAt !== null) virtualizer.scrollToOffset(restoreAt);
+    else if (rows.length > 0) virtualizer.scrollToIndex(rows.length - 1, { align: "end" });
+    return () => {
+      const offset = virtualizer.scrollOffset ?? 0;
+      const anchor = virtualizer.getVirtualItemForOffset(offset);
+      rememberPlace(
+        host,
+        threadId,
+        {
+          atBottom: atBottom.current || anchor === undefined,
+          anchorKey: anchor ? String(anchor.key) : "",
+          anchorDelta: anchor ? offset - anchor.start : 0,
+          focusTurn: focusTurn.current,
+          measurements: virtualizer.takeSnapshot(),
+        },
+        mountedIn,
+      );
+    };
+  }, []);
 
   // Follow the tail only while the reader is already at the bottom.
   // biome-ignore lint/correctness/useExhaustiveDependencies: signature is the content fingerprint that retriggers the tail follow

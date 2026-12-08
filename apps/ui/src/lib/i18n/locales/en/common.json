@@ -72,5 +72,9 @@
     "useTyped": "Use “{{model}}”",
     "noMatch": "No model matches.",
     "current": "(current)"
+  },
+  "paneLoadFailed": {
+    "title": "This screen didn't load",
+    "body": "Its code couldn't be fetched. You may be offline, or rein was updated after this window opened. Retry loads it again, and reloads rein if that's what it takes."
   }
 }

@@ -1,0 +1,84 @@
+import { describe, expect, test, vi } from "vitest";
+import type { Event } from "@/gen";
+import { longThreadEvents } from "@/test/longThread";
+import { createThreadLog, foldEvent, foldEvents, type ThreadLog } from "./projection";
+
+/**
+ * Budgets for the thread projection (ADR-114). The identity checks are exact;
+ * the time budget is loose enough for a slow CI box and still fails the old
+ * fold, which copied every turn on every event (about 4 s for this fixture on
+ * a desktop, against about 0.1 s now).
+ */
+describe("projection budgets", () => {
+  function replayed(turns: number): ThreadLog {
+    return foldEvents(createThreadLog(), longThreadEvents("t", { turns }));
+  }
+
+  test("a 800-turn journal (64,000 events) folds within 1.5 s, one event at a time", () => {
+    const events = longThreadEvents("t", { turns: 800 });
+    const start = performance.now();
+    let log = createThreadLog();
+    for (const { seq, event } of events) {
+      log = foldEvent(log, event);
+      log = { ...log, nextSeq: seq };
+    }
+    const elapsed = performance.now() - start;
+    expect(log.turns).toHaveLength(1600);
+    expect(elapsed).toBeLessThan(1500);
+  });
+
+  test("the batch fold gives the same log as folding one event at a time", () => {
+    // A prompt row takes the fold's clock as its time; hold it still.
+    vi.useFakeTimers({ now: new Date("2026-12-08T00:00:00.000Z") });
+    try {
+      const events = longThreadEvents("t", { turns: 20, deltasPerTurn: 5, toolsPerTurn: 2 });
+      let single = createThreadLog();
+      for (const { seq, event } of events) single = { ...foldEvent(single, event), nextSeq: seq };
+      const batch = foldEvents(createThreadLog(), events);
+      expect(batch.nextSeq).toBe(single.nextSeq);
+      expect(JSON.stringify(batch.turns)).toBe(JSON.stringify(single.turns));
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  test("a streamed token changes only its own turn and item", () => {
+    const before = replayed(50);
+    const last = before.turns.length - 1;
+    const turnId = before.turns[last]?.id as string;
+    const delta: Event = {
+      type: "message_delta",
+      thread_id: "t",
+      turn_id: turnId,
+      item_id: "item_reply_49",
+      text: " more",
+    };
+    const after = foldEvent(before, delta);
+    expect(after).not.toBe(before);
+    expect(after.turns[last]).not.toBe(before.turns[last]);
+    for (let index = 0; index < last; index += 1) {
+      expect(after.turns[index]).toBe(before.turns[index]);
+    }
+    const items = before.turns[last]?.items ?? [];
+    const changed = items.findIndex((item) => item.itemId === "item_reply_49");
+    items.forEach((item, index) => {
+      if (index === changed) expect(after.turns[last]?.items[index]).not.toBe(item);
+      else expect(after.turns[last]?.items[index]).toBe(item);
+    });
+    // The input log is never edited.
+    const original = items[changed];
+    expect(original?.kind === "message" && original.text.endsWith(" more")).toBe(false);
+    expect(after.approvals).toBe(before.approvals);
+    expect(after.pending).toBe(before.pending);
+  });
+
+  test("an event that changes nothing returns the same log", () => {
+    const before = replayed(3);
+    const upsert = { type: "thread_upserted", thread_id: "t" } as Event;
+    expect(foldEvent(before, upsert)).toBe(before);
+    const fsChanged = { type: "fs_changed", thread_id: "t" } as unknown as Event;
+    expect(foldEvent(before, fsChanged)).toBe(before);
+    const repeatPrompt = longThreadEvents("t", { turns: 1 })[0]?.event as Event;
+    expect(foldEvent(before, repeatPrompt)).toBe(before);
+  });
+});

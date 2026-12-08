@@ -2,7 +2,8 @@ import { LanguageDescription } from "@codemirror/language";
 import { languages } from "@codemirror/language-data";
 import { describe, expect, it } from "vitest";
 
-import { renderTokens, tokenizeSide } from "./highlight";
+import { renderTokens } from "./highlight";
+import { tokenizeSide } from "./highlightGrammar";
 
 async function language(file: string) {
   const description = LanguageDescription.matchFilename(languages, file);
