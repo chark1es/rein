@@ -133,7 +133,9 @@
       "withoutProject": "またはプロジェクトなしで開始"
     },
     "backgroundShortcut": "開始して次を書く",
-    "startedInBackground": "「{{title}}」を開始しました。続けて書けます。"
+    "startedInBackground": "「{{title}}」を開始しました。続けて書けます。",
+    "backgroundStashed": "「{{title}}」は開始できなかったため、この下書きに退避しました。空の下書きで {{shortcut}} を押すと戻せます。",
+    "backgroundAppended": "「{{title}}」は開始できませんでした。退避がいっぱいのため、この下書きの本文の下に追加しました。"
   },
   "git": {
     "failed": "git の操作が完了しませんでした。",

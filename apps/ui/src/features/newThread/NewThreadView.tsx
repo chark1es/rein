@@ -82,7 +82,7 @@ import { DEFAULT_NEW_THREAD_WORKSPACE, drafts } from "@/lib/drafts";
 import { HARNESS_LABELS } from "@/lib/entities";
 import { projectName } from "@/lib/grouping";
 import { hostEnabled } from "@/lib/host-switch";
-import { titleWithShortcut } from "@/lib/keybindings";
+import { shortcutText, titleWithShortcut } from "@/lib/keybindings";
 import {
   detectedHarnesses,
   HARNESS_DEFAULT_MODEL,
@@ -1013,22 +1013,53 @@ export function NewThreadView() {
       });
       return;
     }
-    // Only into the same slot, and only when nothing new was typed there.
+    // Back into the same slot when nothing new was typed there. Otherwise the
+    // refused prompt goes onto that slot's stash, never over newer text.
     const session = sessionRef.current;
     const snapshot = session?.snapshot();
     if (
-      !session ||
-      !snapshot ||
-      snapshot.host !== draft.host ||
-      snapshot.workspace !== draft.slotWorkspace ||
-      snapshot.text.trim().length > 0
+      session &&
+      snapshot &&
+      snapshot.host === draft.host &&
+      snapshot.workspace === draft.slotWorkspace &&
+      snapshot.text.trim().length === 0 &&
+      // A recalled prompt left the slot's draft in storage; the box may be
+      // showing the recall, but the slot is not free.
+      !draft.keepDraft
     ) {
+      session.setText(draft.text);
+      setPrompt(draft.text);
+      attachments.restore(sent.attachments ?? []);
+      writeReferences(refsKey, [...sentReferences, ...readReferences(refsKey)]);
       return;
     }
-    session.setText(draft.text);
-    setPrompt(draft.text);
-    attachments.restore(sent.attachments ?? []);
+    const title = draft.text.trim().split("\n")[0]?.slice(0, 56) ?? "";
+    const kept = pushStash(stashKey("new-thread", draft.host, draft.slotWorkspace), {
+      text: draft.text,
+      attachments: sent.attachments ?? [],
+      references: [...sentReferences],
+      at: Date.now(),
+    });
+    if (kept) {
+      pushToast({
+        variant: "info",
+        title: t("newThread.backgroundStashed", { title, shortcut: shortcutText("composer.stash") }),
+      });
+      return;
+    }
+    // A full stash: the prompt goes under the slot's text instead, so it is
+    // never lost.
+    const stored = drafts.readNewThreadDraft(draft.host, draft.slotWorkspace);
+    const merged = stored.trim() ? `${stored.trimEnd()}\n\n${draft.text}` : draft.text;
+    if (session && snapshot?.host === draft.host && snapshot.workspace === draft.slotWorkspace) {
+      session.setText(merged);
+      if (!draft.keepDraft) setPrompt(merged);
+      attachments.restore(sent.attachments ?? []);
+    } else {
+      drafts.writeNewThreadDraft(draft.host, draft.slotWorkspace, merged);
+    }
     writeReferences(refsKey, [...sentReferences, ...readReferences(refsKey)]);
+    pushToast({ variant: "info", title: t("newThread.backgroundAppended", { title }) });
   };
 
   /**

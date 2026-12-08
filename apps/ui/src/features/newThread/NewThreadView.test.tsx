@@ -172,6 +172,7 @@ import {
   writeNewThreadDraft,
 } from "@/lib/drafts";
 import { readPendingDraftStart, writePendingDraftStart } from "@/lib/pendingStarts";
+import { readStashes, stashKey } from "@/lib/promptStash";
 import { installPopupStubs } from "@/test/popups";
 import { NewThreadView } from "./NewThreadView";
 import { readHomeTarget } from "./prefs";
@@ -2460,6 +2461,35 @@ describe("NewThreadView drafts", () => {
       await waitFor(() => expect(mock.createThread).toHaveBeenCalledTimes(1));
       await waitFor(() => expect(textarea().value).toBe("first task"));
       expect(mock.pushToast).not.toHaveBeenCalled();
+    });
+
+    it("stashes a refused background start when the draft already has new text", async () => {
+      let finish: (ok: boolean) => void = () => undefined;
+      mock.createThread.mockImplementation(
+        () =>
+          new Promise<boolean>((resolve) => {
+            finish = resolve;
+          }),
+      );
+      await ready();
+      fireEvent.change(textarea(), { target: { value: "first task" } });
+      fireEvent.keyDown(textarea(), { key: "Enter", code: "Enter", ctrlKey: true, altKey: true });
+      await waitFor(() => expect(mock.createThread).toHaveBeenCalledTimes(1));
+      fireEvent.change(textarea(), { target: { value: "second task" } });
+      await act(async () => finish(false));
+      // The newer text stays; the refused prompt waits in the stash.
+      expect(textarea().value).toBe("second task");
+      expect(mock.pushToast).toHaveBeenCalledWith(
+        expect.objectContaining({ title: expect.stringContaining("first task") }),
+      );
+      expect(
+        readStashes(stashKey("new-thread", "host_a", DEFAULT_NEW_THREAD_WORKSPACE)).map(
+          (stash) => stash.text,
+        ),
+      ).toEqual(["first task"]);
+      fireEvent.change(textarea(), { target: { value: "" } });
+      fireEvent.keyDown(textarea(), { key: "s", code: "KeyS", ctrlKey: true });
+      expect(textarea().value).toBe("first task");
     });
 
     it("stashes the draft with Cmd/Ctrl+S and brings it back", async () => {

@@ -135,7 +135,9 @@
       "withoutProject": "or start without a project"
     },
     "backgroundShortcut": "start and draft another",
-    "startedInBackground": "Started “{{title}}”. Keep drafting."
+    "startedInBackground": "Started “{{title}}”. Keep drafting.",
+    "backgroundStashed": "“{{title}}” didn't start, so it's in this draft's stash. Press {{shortcut}} in an empty draft to bring it back.",
+    "backgroundAppended": "“{{title}}” didn't start. The stash is full, so it's below this draft's text."
   },
   "git": {
     "failed": "The git action did not finish.",

@@ -137,7 +137,9 @@
       "withoutProject": "o empieza sin proyecto"
     },
     "backgroundShortcut": "iniciar y redactar otro",
-    "startedInBackground": "Se inició «{{title}}». Sigue redactando."
+    "startedInBackground": "Se inició «{{title}}». Sigue redactando.",
+    "backgroundStashed": "«{{title}}» no se inició, así que está guardado aparte en este borrador. Pulsa {{shortcut}} en un borrador vacío para recuperarlo.",
+    "backgroundAppended": "«{{title}}» no se inició. Lo guardado aparte está lleno, así que está debajo del texto de este borrador."
   },
   "git": {
     "failed": "La acción de git no terminó.",
