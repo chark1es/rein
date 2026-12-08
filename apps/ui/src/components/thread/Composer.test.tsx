@@ -2461,6 +2461,17 @@ describe("Composer harness commands, references and stash (ADR-111)", () => {
     );
   });
 
+  it("leaves the start-in-background chord alone in a thread", async () => {
+    mock.sendMessage.mockResolvedValue("sent");
+    renderComposer();
+    const input = textarea();
+    typeInto(input, "not yet");
+    fireEvent.keyDown(input, { key: "Enter", code: "Enter", ctrlKey: true, altKey: true });
+    await act(async () => undefined);
+    expect(mock.sendMessage).not.toHaveBeenCalled();
+    expect(input.value).toBe("not yet");
+  });
+
   it("drops an unconfirmed send's chips once its recovered row appears", async () => {
     mock.state.threads = {
       thr_other: { ...summary, thread_id: "thr_other", title: "Billing retries" },

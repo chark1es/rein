@@ -533,9 +533,11 @@ export function useComposerEditor(options: ComposerEditorOptions) {
       current.onStash();
       return;
     }
-    if (command === "composer.startInBackground" && current.onBackground) {
+    // Only the new-thread draft starts in the background. A thread's composer
+    // swallows the chord too: falling through would send it as Cmd+Enter.
+    if (command === "composer.startInBackground") {
       event.preventDefault();
-      current.onBackground();
+      current.onBackground?.();
       return;
     }
     if (current.onKeyDown?.(event)) return;
