@@ -12,6 +12,9 @@ All notable changes to rein are recorded here. The format follows
   of every Settings page, in the desktop sidebar's order, with MCP servers and Skills under Tools;
   Hosts & devices stays on its own tab. Each page opened from the list has a **‹ Settings** back
   control.
+- **Thread rows show the harness as its logo.** Line 2 of a thread row spelled out the harness
+  ("Claude Code"), which crowded the project and branch into ellipses. It now ends with the
+  harness's logo in its own colours; hovering it, or a screen reader, still gives the name.
 
 ## 2.3.0 — 2026-12-07
 
