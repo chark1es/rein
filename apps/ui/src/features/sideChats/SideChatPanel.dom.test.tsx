@@ -186,6 +186,15 @@ describe("the Side chat tab", () => {
     );
   });
 
+  it("asks nothing of a daemon that predates side chats", () => {
+    extras.useThreadExtras.mockReturnValue(false);
+    const parent = summary();
+    seed([parent], { parent: parentTurns });
+    render(<SideChatPanel thread={parent} />);
+    expect(screen.getByText(/Update rein on this thread's computer/)).toBeTruthy();
+    expect((screen.getByRole("button", { name: "Ask" }) as HTMLButtonElement).disabled).toBe(true);
+  });
+
   it("explains why it cannot ask before a turn has finished", () => {
     const parent = summary();
     seed([parent], {
