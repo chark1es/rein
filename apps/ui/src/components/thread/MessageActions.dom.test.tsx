@@ -211,6 +211,19 @@ describe("ThreadCite", () => {
       expect(screen.queryByRole("button", { name: "Quote in composer" })).toBeNull();
     });
 
+    it("comes back under the selection once a scroll settles", () => {
+      render(<ThreadCite threadId="th_1" container={pane} />);
+      touchSelect("reply", 4, 18);
+      act(() => vi.advanceTimersByTime(TOUCH_SETTLE_MS));
+      expect(screen.getByRole("button", { name: "Quote in composer" })).toBeTruthy();
+      act(() => {
+        pane.dispatchEvent(new Event("scroll"));
+      });
+      expect(screen.queryByRole("button", { name: "Quote in composer" })).toBeNull();
+      act(() => vi.advanceTimersByTime(TOUCH_SETTLE_MS));
+      expect(screen.getByRole("button", { name: "Quote in composer" })).toBeTruthy();
+    });
+
     it("hides when the selection goes away", () => {
       render(<ThreadCite threadId="th_1" container={pane} />);
       touchSelect("reply", 4, 18);

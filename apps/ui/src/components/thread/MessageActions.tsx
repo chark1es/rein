@@ -190,6 +190,19 @@ export function ThreadCite({
       touch.current = false;
       requestAnimationFrame(read);
     };
+    // Hide, and on touch show again where the selection is once it holds
+    // still for a moment.
+    const rearm = () => {
+      setAnchor(null);
+      clearSettle();
+      if (!touch.current) return;
+      const selection = window.getSelection();
+      if (!selection || selection.isCollapsed) return;
+      settle = setTimeout(() => {
+        settle = null;
+        read();
+      }, TOUCH_SETTLE_MS);
+    };
     const onChange = () => {
       const selection = window.getSelection();
       if (!selection || selection.isCollapsed) {
@@ -197,19 +210,12 @@ export function ThreadCite({
         if (!pressing.current) setAnchor(null);
         return;
       }
-      if (!touch.current) return;
       // A handle is moving: hide until it stops, then show at the new end.
-      setAnchor(null);
-      clearSettle();
-      settle = setTimeout(() => {
-        settle = null;
-        read();
-      }, TOUCH_SETTLE_MS);
+      if (touch.current) rearm();
     };
-    const hide = () => {
-      clearSettle();
-      setAnchor(null);
-    };
+    // A scroll moves the selection: a mouse selection's action goes away; a
+    // touch selection's comes back where the text came to rest.
+    const hide = rearm;
     document.addEventListener("pointerdown", onPointer, { capture: true, passive: true });
     document.addEventListener("mouseup", onUp);
     document.addEventListener("keyup", onKeyUp);
