@@ -3,6 +3,8 @@ name: Release
 # Tag-driven release: desktop bundles, standalone daemon archives, Android
 # AAB/APK, iOS (signed when the owner's secrets exist) and the multi-arch relay
 # image, plus checksums and PR-ready winget/Homebrew/AUR manifests.
+# A stable tag also publishes the phone's over-the-air interface update to the
+# rolling `ota-<fingerprint>` pre-release (the `ota` job, ADR-120).
 #
 # Required secrets and repository variables are listed in docs/release.md.
 #
@@ -482,6 +484,11 @@ jobs:
           yes | sdkmanager --licenses >/dev/null
           sdkmanager "platform-tools" "platforms;android-37.0" "build-tools;37.0.0" "ndk;27.1.12297006"
       - run: bun install --frozen-lockfile
+      # Interface updates (ADR-120): the build compiles in this commit's
+      # runtime fingerprint and its built-in bundle id. Computed before any
+      # step touches tracked files, so the OTA job gets the same value.
+      - name: Compute the interface-update fingerprint
+        run: node scripts/ota-fingerprint.mjs --env | tee -a "$GITHUB_ENV"
       - name: Decode the upload keystore
         env:
           ANDROID_KEYSTORE_BASE64: ${{ github.event_name == 'push' && secrets.ANDROID_KEYSTORE_BASE64 || '' }}
@@ -514,6 +521,8 @@ jobs:
           echo "REIN_ANDROID_CONFIG=${RUNNER_TEMP}/android-version.json" >>"$GITHUB_ENV"
       - name: Build the release AAB and APK
         env:
+          # With the fingerprint above, turns on interface updates (ADR-120).
+          REIN_UPDATER_PUBKEY: ${{ github.event_name == 'push' && (secrets.REIN_UPDATER_PUBKEY || secrets.H4RN_UPDATER_PUBKEY) || '' }}
           ANDROID_KEYSTORE_PASSWORD: ${{ github.event_name == 'push' && secrets.ANDROID_KEYSTORE_PASSWORD || '' }}
           ANDROID_KEY_ALIAS: ${{ github.event_name == 'push' && secrets.ANDROID_KEY_ALIAS || '' }}
           ANDROID_KEY_PASSWORD: ${{ github.event_name == 'push' && secrets.ANDROID_KEY_PASSWORD || '' }}
@@ -575,6 +584,11 @@ jobs:
         with:
           bun-version: 1.4.4
       - run: bun install --frozen-lockfile
+      # Interface updates (ADR-120): the build compiles in this commit's
+      # runtime fingerprint and its built-in bundle id. Computed before any
+      # step touches tracked files, so the OTA job gets the same value.
+      - name: Compute the interface-update fingerprint
+        run: node scripts/ota-fingerprint.mjs --env | tee -a "$GITHUB_ENV"
       # A signed build needs the Apple Distribution certificate (IOS_*), the
       # App Store provisioning profiles for the app and its notification
       # extension (IOS_APP_PROFILE, IOS_NSE_PROFILE) and an App Store Connect
@@ -707,6 +721,8 @@ jobs:
         if: env.REIN_HAS_APPLE_SIGNING == 'true'
         env:
           APPLE_DEVELOPMENT_TEAM: ${{ github.event_name == 'push' && secrets.APPLE_TEAM_ID || '' }}
+          # With the fingerprint above, turns on interface updates (ADR-120).
+          REIN_UPDATER_PUBKEY: ${{ github.event_name == 'push' && (secrets.REIN_UPDATER_PUBKEY || secrets.H4RN_UPDATER_PUBKEY) || '' }}
         run: |
           # `aarch64` is Tauri's name for a device build; `app-store-connect`
           # is the export TestFlight accepts (`release-testing` is ad hoc).
@@ -1002,3 +1018,51 @@ jobs:
           else
             gh release edit "$GITHUB_REF_NAME" --draft=false --latest
           fi
+
+  # Interface update for phones (ADR-120, docs/mobile-ota.md): the same
+  # interface the store builds embed, signed and uploaded to the rolling
+  # `ota-<fingerprint>` pre-release, so phones already on a store build with
+  # this fingerprint get it without waiting for store review. Only after the
+  # release itself is published, and never for a pre-release tag: an rc's
+  # interface must not reach store users.
+  ota:
+    name: Publish the phone interface update
+    needs: [prepare, android, ios, publish]
+    if: github.event_name == 'push' && needs.prepare.outputs.prerelease == 'false'
+    environment: release
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: write
+    env:
+      TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+      TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+      # The key the store builds compile in; the publish script refuses a
+      # signature that does not verify against it.
+      REIN_UPDATER_PUBKEY: ${{ secrets.REIN_UPDATER_PUBKEY || secrets.H4RN_UPDATER_PUBKEY }}
+    steps:
+      - uses: actions/checkout@v4
+        if: env.TAURI_SIGNING_PRIVATE_KEY != ''
+      - uses: oven-sh/setup-bun@v2
+        if: env.TAURI_SIGNING_PRIVATE_KEY != ''
+        with:
+          bun-version: 1.4.4
+      - run: bun install --frozen-lockfile
+        if: env.TAURI_SIGNING_PRIVATE_KEY != ''
+      # What `tauri android|ios build` runs as its beforeBuildCommand. The
+      # interface reads no TAURI_ENV_* value, and vite.config.ts only uses
+      # them for a Windows target or a debug build, so this is the same output.
+      - name: Build the interface
+        if: env.TAURI_SIGNING_PRIVATE_KEY != ''
+        run: bun run --cwd apps/ui build
+      - name: Sign the bundle
+        if: env.TAURI_SIGNING_PRIVATE_KEY != ''
+        run: bash packaging/scripts/ota-publish.sh build --dist apps/ui/dist --out "${RUNNER_TEMP}/ota"
+      - name: Upload to the rolling pre-release
+        if: env.TAURI_SIGNING_PRIVATE_KEY != ''
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: bash packaging/scripts/ota-publish.sh upload --out "${RUNNER_TEMP}/ota"
+      - name: No signing key
+        if: env.TAURI_SIGNING_PRIVATE_KEY == ''
+        run: echo "TAURI_SIGNING_PRIVATE_KEY is unset; no interface update is published."

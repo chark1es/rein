@@ -70,6 +70,7 @@
     "daemonVersion": "デーモンのバージョン",
     "updates": "アップデート",
     "mobileUpdates": "モバイル版は App Store と Google Play でアップデートされます。",
+    "mobileUpdatesOta": "アプリは App Store と Google Play で更新されます。インターフェースは自動でも更新されます。",
     "webUpdates": "Web 版は、ホストが新しいバージョンを配信したときに更新されます。",
     "available": "rein {{version}} が利用可能です",
     "upToDate": "最新の状態です",
@@ -84,7 +85,20 @@
     "checkAutomaticallyLabel": "アップデートを自動で確認",
     "ready": "rein {{version}} はダウンロード済みでインストールできます",
     "disabled": "このビルドは自動でアップデートできません。",
-    "retryDownload": "ダウンロードを再試行"
+    "retryDownload": "ダウンロードを再試行",
+    "ota": {
+      "interface": "インターフェース",
+      "builtIn": "内蔵",
+      "update": "アップデート {{id}}（{{date}}）",
+      "updateNoDate": "アップデート {{id}}",
+      "ready": "アップデートをダウンロードしました。再起動すると使えます。",
+      "restart": "再起動",
+      "restarting": "再起動しています…",
+      "rolledBack": "アップデートが起動しなかったため、以前のインターフェースに戻しました。",
+      "failed": "アップデートを確認できませんでした。",
+      "checked": "{{when}}に確認",
+      "checkedJustNow": "たった今確認"
+    }
   },
   "appearance": {
     "title": "外観",

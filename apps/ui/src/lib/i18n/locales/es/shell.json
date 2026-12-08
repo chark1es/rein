@@ -163,6 +163,12 @@
     "confirmBodyContinue_many": "{{count, number}} hilos están en ejecución. Se pausan mientras rein se reinicia. Con la versión {{version}}, la mayoría continúa sola; el resto espera a que pulses Continuar.",
     "confirmBodyContinue_other": "{{count, number}} hilos están en ejecución. Se pausan mientras rein se reinicia. Con la versión {{version}}, la mayoría continúa sola; el resto espera a que pulses Continuar."
   },
+  "ota": {
+    "ready": "Hay una actualización lista",
+    "readyBody": "Se usará la próxima vez que abras rein.",
+    "restart": "Reiniciar",
+    "applyFailed": "No se pudo reiniciar con la actualización."
+  },
   "errors": {
     "notConnected": {
       "message": "El daemon no está conectado.",

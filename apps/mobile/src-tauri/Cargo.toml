@@ -18,14 +18,28 @@ tauri-build = { version = "2.7.0", features = [] }
 tauri-utils = { version = "2.10.2", features = ["build"] }
 
 [dependencies]
+# Over-the-air interface updates (ADR-120): the minisign key and signature
+# parsers, the archive checks and the HTTPS client.
+base64 = "0.23.1"
+flate2 = "1.1.11"
 getrandom = "0.3.4"
+minisign-verify = "0.3.0"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.151"
+sha2 = "0.10.9"
+tar = { version = "0.4.46", default-features = false }
+# Blocking HTTPS with rustls on `ring` and compiled-in Mozilla roots: no async
+# runtime, no OpenSSL, and no platform verifier to set up through JNI.
+ureq = { version = "3.5.2", default-features = false, features = ["rustls"] }
 tauri = { version = "2.12.0", features = [] }
 tauri-plugin-barcode-scanner = "2.5.3"
 tauri-plugin-deep-link = "2.6.3"
 tauri-plugin-dialog = "2.8.4"
 tauri-plugin-opener = "2.7.3"
+
+[dev-dependencies]
+# Signs test manifests with a key made at test time.
+minisign = "0.10.0"
 
 # The phone's model for its rein-connect device name (ADR-100): Android's
 # system properties and iOS's `hw.machine`.
