@@ -20,6 +20,7 @@ import {
   secondsLeft,
 } from "./approveComputer";
 import { ConnectSignIn } from "./ConnectSignIn";
+import { RemoteFailure } from "./remoteError";
 import { refreshMachines, useRemote } from "./remoteStore";
 import { currentConnectClient, loadConnectClient } from "./session";
 
@@ -49,7 +50,7 @@ export function ApproveComputerPage() {
     setStep({ kind: "looking" });
     try {
       const client = currentConnectClient() ?? (await loadConnectClient());
-      if (!client) throw new Error("signed out");
+      if (!client) throw new RemoteFailure({ kind: "connectStatus", params: { status: 401 } });
       setStep({ kind: "found", grant: await lookUp(client, clean) });
     } catch (error) {
       setFailure(approveFailure(error));
@@ -67,7 +68,7 @@ export function ApproveComputerPage() {
     setStep({ kind: "approving", grant });
     try {
       const client = currentConnectClient() ?? (await loadConnectClient());
-      if (!client) throw new Error("signed out");
+      if (!client) throw new RemoteFailure({ kind: "connectStatus", params: { status: 401 } });
       await approve(client, grant.user_code);
       void refreshMachines();
       setStep({ kind: "approved", name: grant.machine_name ?? t("approve.unnamed") });
