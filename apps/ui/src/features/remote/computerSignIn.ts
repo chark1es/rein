@@ -29,7 +29,7 @@ import { readBootConfig } from "@/lib/client/config";
 import { clientSource, ReinRequestError } from "@/lib/client/errors";
 import { getClient, onClientChange, onConnectionReady } from "@/lib/store/appStore";
 import { type ConnectError, setLocalComputerMachine } from "./connect";
-import { ownWait } from "./deviceApprovals";
+import { ownWait } from "./deviceApprovalRules";
 import { isUnsupported, loadRelayStatus, type RelayLinkSignIn } from "./RelayLinkRow";
 import { RemoteFailure } from "./remoteError";
 import {

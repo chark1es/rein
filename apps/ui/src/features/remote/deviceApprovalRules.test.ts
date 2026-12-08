@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 
 import type { ConnectDevice, DeviceApproval } from "@/gen";
 import { approveFailure, cleanCode, codeFromSearch, secondsLeft } from "./approveComputer";
-import { newDevices, othersWaiting, ownWait, timeLeft } from "./deviceApprovals";
+import { newDevices, othersWaiting, ownWait, timeLeft } from "./deviceApprovalRules";
 
 function device(id: string, createdAt: string, extra: Partial<ConnectDevice> = {}): ConnectDevice {
   return {

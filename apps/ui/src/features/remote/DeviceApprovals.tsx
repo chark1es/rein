@@ -15,7 +15,7 @@ import {
   othersWaiting,
   ownWait,
   timeLeft,
-} from "./deviceApprovals";
+} from "./deviceApprovalRules";
 import { approveWaitingDevice, refresh, revokeDevice, signOut, useRemote } from "./remoteStore";
 
 /** How often a signed-in app rereads its account for new devices. */
