@@ -48,7 +48,8 @@ computer. The next turn runs in that project's folder.
 - Only a project registered on the thread's own computer can be the destination.
 - An imported or forked thread that was grouped under the project it came from is grouped under
   the new one afterwards.
-- When the thread left a project folder, the confirmation has **Undo**, which moves it back.
+- When the thread left a project folder on its own computer, the confirmation has **Undo**, which
+  moves it back. The same path on another computer is a different project.
 
 ## Turn a chat into a project
 

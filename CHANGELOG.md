@@ -12,7 +12,7 @@ All notable changes to rein are recorded here. The format follows
   meanwhile wins ([docs/thread-extras.md](docs/thread-extras.md), ADR-112).
 - **Move a thread to another project, or turn a chat into a project.** The conversation moves and
   the next turn runs in the new folder with the conversation handed over; files stay where they
-  were. Its side chats and subagents move with it, including one asked as the move starts.
+  were. **Undo** moves it back only to a project on the same computer. Its side chats and subagents move with it, including one asked as the move starts.
   Refused while a turn runs in the thread or in any of them, each time saying why. Only a project
   on the thread's own computer is a destination, and an imported or forked thread is grouped under
   its new project. A chat's folder can become a project in place and shows in the sidebar at once;
@@ -23,9 +23,11 @@ All notable changes to rein are recorded here. The format follows
   listed after a reload or reconnect, and can be asked before the thread's transcript has loaded
   or right after a move or provider switch. Their answers never notify or count as unread; an
   approval or question in one does notify, shows its card in the Side chat tab, and opens there.
-  Asking from another thread's menu opens that thread. `/btw` that cannot start a side chat stays in
-  the box with a notice instead of reaching the agent, and a retry after a failed first send reuses
-  the side chat it made.
+  Asking from another thread's menu opens that thread. In a desktop window too narrow for the
+  panel, a side chat opens as its own screen, as on a phone, and still notifies while it isn't on
+  screen. The Side chat tab follows your **Tool calls in chat** choice. `/btw` that cannot start a
+  side chat stays in the box with a notice instead of reaching the agent, and a retry after a failed
+  first send reuses the side chat it made, but the same question asked twice at once asks two.
 - **Four ways to show tool calls.** **Settings → Chat → Tool calls in chat** offers Show all, Hide
   successful, Hide all and Zen (only your prompt and the final reply), with a per-thread choice in
   the thread header. The old on/off switch carries over.

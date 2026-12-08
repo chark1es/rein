@@ -7303,6 +7303,9 @@ and the alert plus the tab already carry the hand. A side chat started from anot
 opens that thread first. A side chat whose first send failed has no way to be removed (rein has no
 thread delete), so `start_side_chat` asks the same question again in that side chat (same parent,
 fork turn and title; nothing of its own journaled, running or queued) instead of forking another.
+The side chat an ask picks is marked "being asked" (in memory, under the parent's switch gate) until
+its send succeeds or fails, and the reuse rule skips a marked one, so two identical asks that race
+fork two side chats rather than sending one question twice into the same one.
 
 **Tool-call modes** are a device setting (as T3) plus a per-thread override on this device, both in
 local storage; the old boolean is migrated once (Off → Hide all). One pure function,
