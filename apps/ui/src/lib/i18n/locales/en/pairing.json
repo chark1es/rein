@@ -175,5 +175,32 @@
       "enterUrl": "Enter a daemon URL.",
       "badScheme": "The daemon URL must be ws:// or wss:// (http/https also work)."
     }
+  },
+  "approve": {
+    "title": "Approve a computer",
+    "lead": "A computer set up with `reind up` is waiting for you to let it into your rein account. Check that it's yours, then approve it.",
+    "signInFirst": "Sign in to your rein account first.",
+    "codeLabel": "The code the computer printed:",
+    "codePlaceholder": "ABCD-1234",
+    "find": "Find computer",
+    "unnamed": "A computer",
+    "matchCode": "Its code — check it matches the one on that computer:",
+    "consequence": "Once approved, it joins {{account}}, and every device signed in to that account can reach it, including its terminal and files.",
+    "warning": "Only approve a computer you just set up yourself. If someone sent you this code, don't approve it.",
+    "expires": "Waiting for {{time}}",
+    "approve": "Approve {{name}}",
+    "reject": "Not mine",
+    "done": "{{name}} is approved",
+    "doneBody": "It's on {{account}} now and will show up in your computers in a moment.",
+    "close": "Done",
+    "errors": {
+      "notFound": "No computer is waiting with that code. Check it, or run `reind up` again: a code lasts a few minutes.",
+      "expired": "That request expired. Run `reind up` on the computer again.",
+      "alreadyApproved": "That computer was already approved.",
+      "otherAccount": "That computer is signed in to another account.",
+      "notApp": "Approve it from the rein app on your phone, desktop or browser.",
+      "rateLimited": "Too many tries. Wait a minute, then try again.",
+      "other": "rein couldn't reach your account. Try again."
+    }
   }
 }

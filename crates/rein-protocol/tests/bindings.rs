@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use rein_protocol::connect::{
     AccountDeleteRequest, AuditEntry, AuditPage, ConnectDevice, ConnectErrorBody,
     ConnectMeResponse, ConnectSessionTokens, ConnectUser, DeviceGrantApproveRequest,
-    DeviceGrantLookupRequest, DeviceGrantLookupResponse,
+    DeviceGrantLookupRequest, DeviceGrantLookupResponse, DeviceApproval, AccountSettingsRequest,
     DeviceGrantApproveResponse, DeviceGrantPollResponse, DeviceGrantStartResponse,
     DeviceRenameRequest, LoginCompleteRequest, LoginCompleteResponse, LoginStartRequest,
     LoginStartResponse, LogoutRequest, MachineHost, MachineHostEnabledUpdate, MachineHostInput,
@@ -92,6 +92,8 @@ fn export_typescript_bindings() {
     DeviceGrantApproveRequest::export_all_to(&dir).expect("export device grant approve request");
     DeviceGrantLookupRequest::export_all_to(&dir).expect("export device grant lookup request");
     DeviceGrantLookupResponse::export_all_to(&dir).expect("export device grant lookup response");
+    DeviceApproval::export_all_to(&dir).expect("export device approval");
+    AccountSettingsRequest::export_all_to(&dir).expect("export account settings request");
     DeviceGrantApproveResponse::export_all_to(&dir).expect("export device grant approve");
     DeviceGrantPollResponse::export_all_to(&dir).expect("export device grant poll");
     DeviceGrantStartResponse::export_all_to(&dir).expect("export device grant start");

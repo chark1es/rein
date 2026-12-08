@@ -176,5 +176,32 @@
       "enterUrl": "Escribe la URL del daemon.",
       "badScheme": "La URL del daemon debe ser ws:// o wss:// (http/https también sirven)."
     }
+  },
+  "approve": {
+    "title": "Aprobar un equipo",
+    "lead": "Un equipo configurado con `reind up` espera a que lo dejes entrar en tu cuenta de rein. Comprueba que es tuyo y apruébalo.",
+    "signInFirst": "Primero inicia sesión en tu cuenta de rein.",
+    "codeLabel": "El código que mostró el equipo:",
+    "codePlaceholder": "ABCD-1234",
+    "find": "Buscar equipo",
+    "unnamed": "Un equipo",
+    "matchCode": "Su código; comprueba que coincide con el de ese equipo:",
+    "consequence": "Una vez aprobado, se une a {{account}} y todos los dispositivos con sesión en esa cuenta pueden acceder a él, incluidos su terminal y sus archivos.",
+    "warning": "Aprueba solo un equipo que acabes de configurar tú. Si alguien te envió este código, no lo apruebes.",
+    "expires": "Espera {{time}}",
+    "approve": "Aprobar {{name}}",
+    "reject": "No es mío",
+    "done": "{{name}} está aprobado",
+    "doneBody": "Ya está en {{account}} y aparecerá en tus equipos en un momento.",
+    "close": "Listo",
+    "errors": {
+      "notFound": "Ningún equipo espera con ese código. Revísalo o vuelve a ejecutar `reind up`: un código dura unos minutos.",
+      "expired": "Esa solicitud caducó. Vuelve a ejecutar `reind up` en el equipo.",
+      "alreadyApproved": "Ese equipo ya estaba aprobado.",
+      "otherAccount": "Ese equipo tiene sesión iniciada en otra cuenta.",
+      "notApp": "Apruébalo desde la app de rein en tu teléfono, escritorio o navegador.",
+      "rateLimited": "Demasiados intentos. Espera un minuto y vuelve a intentarlo.",
+      "other": "rein no pudo llegar a tu cuenta. Inténtalo de nuevo."
+    }
   }
 }

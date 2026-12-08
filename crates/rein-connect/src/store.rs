@@ -475,6 +475,78 @@ pub struct Authenticated {
     pub device: DeviceRow,
     /// Session row.
     pub session: SessionRow,
+    /// The device is waiting for another device's approval (ADR-117).
+    pub approval: Option<PendingApproval>,
+}
+
+/// A device waiting for approval from an existing device (ADR-117).
+#[derive(Clone, Debug, PartialEq, Eq, sqlx::FromRow)]
+pub struct PendingApproval {
+    /// The waiting device.
+    pub device_id: Uuid,
+    /// The code both screens show, so the person can tell devices apart.
+    pub code: String,
+    /// When the request lapses and the device is removed.
+    pub expires_at: DateTime<Utc>,
+}
+
+/// How long a new device may wait for approval (ADR-117).
+pub const DEVICE_APPROVAL_TTL_MINUTES: i64 = 10;
+
+/// A device that signed in to an account that already had devices
+/// (ADR-117), for the alert the account's other devices get.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NewSignIn {
+    /// The account.
+    pub user_id: Uuid,
+    /// The new device.
+    pub device_id: Uuid,
+    /// Its name.
+    pub name: String,
+    /// `daemon|desktop|mobile|web`.
+    pub kind: String,
+    /// Its approval code, when the account asks for approval.
+    pub approval_code: Option<String>,
+}
+
+/// New sign-ins waiting for their alert; one relay task drains them, as
+/// [`Relinked`] is drained.
+#[derive(Debug, Default)]
+pub struct NewSignIns {
+    queue: std::sync::Mutex<Vec<NewSignIn>>,
+    wake: tokio::sync::Notify,
+}
+
+impl NewSignIns {
+    fn push(&self, sign_in: NewSignIn) {
+        self.queue
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .push(sign_in);
+        self.wake.notify_one();
+    }
+
+    /// The sign-ins since the last call, waiting until there is one.
+    pub async fn next(&self) -> Vec<NewSignIn> {
+        loop {
+            let batch = std::mem::take(
+                &mut *self
+                    .queue
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()),
+            );
+            if !batch.is_empty() {
+                return batch;
+            }
+            self.wake.notified().await;
+        }
+    }
+}
+
+/// A six-digit code for a waiting device.
+fn approval_code() -> String {
+    use rand::Rng as _;
+    format!("{:06}", rand::rng().random_range(0..1_000_000u32))
 }
 
 /// Issued tokens plus their session row.
@@ -540,6 +612,7 @@ impl SweepCounts {
 pub struct Store {
     pool: PgPool,
     relinked: std::sync::Arc<Relinked>,
+    new_sign_ins: std::sync::Arc<NewSignIns>,
 }
 
 /// Machines whose account links changed in a committed transaction, waiting
@@ -612,12 +685,19 @@ impl Store {
         Self {
             pool,
             relinked: std::sync::Arc::default(),
+            new_sign_ins: std::sync::Arc::default(),
         }
     }
 
     /// Machines whose account links changed; see [`Relinked`].
     pub fn relinked(&self) -> &Relinked {
         &self.relinked
+    }
+
+    /// Devices that just signed in to an account with other devices; see
+    /// [`NewSignIns`].
+    pub fn new_sign_ins(&self) -> &NewSignIns {
+        &self.new_sign_ins
     }
 
     /// The underlying pool.
@@ -862,10 +942,156 @@ impl Store {
         };
         let _ = provider_id;
 
-        let (device, relinked) = register_device_in(&mut tx, user.id, &new_device).await?;
+        // An account that already has devices hears about a new one, and may
+        // ask for it to be approved first (ADR-117). A key it already knows
+        // signing in again is not new.
+        let known: bool =
+            sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM devices WHERE proof_public_key = $1)")
+                .bind(&new_device.proof_public_key)
+                .fetch_one(&mut *tx)
+                .await?;
+        let had_devices: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM devices WHERE user_id = $1 AND revoked_at IS NULL
+             AND NOT EXISTS (SELECT 1 FROM device_approvals a WHERE a.device_id = devices.id))",
+        )
+        .bind(user.id)
+        .fetch_one(&mut *tx)
+        .await?;
+        let require: bool =
+            sqlx::query_scalar("SELECT require_device_approval FROM users WHERE id = $1")
+                .bind(user.id)
+                .fetch_one(&mut *tx)
+                .await?;
+
+        let (device, mut relinked) = register_device_in(&mut tx, user.id, &new_device).await?;
+        let waiting: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM device_approvals WHERE device_id = $1)",
+        )
+        .bind(device.id)
+        .fetch_one(&mut *tx)
+        .await?;
+        // A device still waiting that signs in again gets a fresh code.
+        let approval_code = if (require && had_devices && !known) || waiting {
+            let code = approval_code();
+            sqlx::query(
+                "INSERT INTO device_approvals (device_id, user_id, code, expires_at)
+                 VALUES ($1, $2, $3, now() + make_interval(mins => $4))
+                 ON CONFLICT (device_id) DO UPDATE
+                 SET code = EXCLUDED.code, expires_at = EXCLUDED.expires_at",
+            )
+            .bind(device.id)
+            .bind(user.id)
+            .bind(&code)
+            .bind(DEVICE_APPROVAL_TTL_MINUTES as i32)
+            .execute(&mut *tx)
+            .await?;
+            // A computer's enrolment linked it before the row existed.
+            relinked.extend(reconcile_account_links_in(&mut tx, user.id).await?);
+            Some(code)
+        } else {
+            None
+        };
         tx.commit().await?;
         self.relinked.mark(relinked);
+        if had_devices && (!known || approval_code.is_some()) {
+            self.new_sign_ins.push(NewSignIn {
+                user_id: user.id,
+                device_id: device.id,
+                name: device.name.clone(),
+                kind: device.kind.clone(),
+                approval_code,
+            });
+        }
         Ok((user, device))
+    }
+
+    /// The waiting device's approval, if it has one.
+    pub async fn pending_approval(&self, device_id: Uuid) -> Result<Option<PendingApproval>> {
+        Ok(sqlx::query_as::<_, PendingApproval>(
+            "SELECT device_id, code, expires_at FROM device_approvals WHERE device_id = $1",
+        )
+        .bind(device_id)
+        .fetch_optional(&self.pool)
+        .await?)
+    }
+
+    /// Every device of the account waiting for approval.
+    pub async fn pending_approvals(&self, user_id: Uuid) -> Result<Vec<PendingApproval>> {
+        Ok(sqlx::query_as::<_, PendingApproval>(
+            "SELECT device_id, code, expires_at FROM device_approvals WHERE user_id = $1",
+        )
+        .bind(user_id)
+        .fetch_all(&self.pool)
+        .await?)
+    }
+
+    /// Lets a waiting device in (ADR-117). Fails with `approval_not_found`
+    /// when the device is not waiting (already approved, removed, expired, or
+    /// another account's).
+    pub async fn approve_waiting_device(&self, user_id: Uuid, device_id: Uuid) -> Result<()> {
+        let mut tx = self.pool.begin().await?;
+        lock_account_links(&mut tx, user_id).await?;
+        let removed = sqlx::query(
+            "DELETE FROM device_approvals
+             WHERE device_id = $1 AND user_id = $2 AND expires_at > now()",
+        )
+        .bind(device_id)
+        .bind(user_id)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+        if removed == 0 {
+            return Err(AppError::not_found(
+                "approval_not_found",
+                "that device is not waiting for approval",
+            ));
+        }
+        let relinked = reconcile_account_links_in(&mut tx, user_id).await?;
+        tx.commit().await?;
+        self.relinked.mark(relinked);
+        Ok(())
+    }
+
+    /// Whether the account asks for new devices to be approved (ADR-117).
+    pub async fn require_device_approval(&self, user_id: Uuid) -> Result<bool> {
+        Ok(
+            sqlx::query_scalar("SELECT require_device_approval FROM users WHERE id = $1")
+                .bind(user_id)
+                .fetch_one(&self.pool)
+                .await?,
+        )
+    }
+
+    /// Turns the account's approval setting on or off.
+    pub async fn set_require_device_approval(&self, user_id: Uuid, on: bool) -> Result<()> {
+        sqlx::query(
+            "UPDATE users SET require_device_approval = $2, updated_at = now() WHERE id = $1",
+        )
+        .bind(user_id)
+        .bind(on)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Removes every device whose approval lapsed; returns them with the
+    /// machines whose daemons must be told.
+    pub async fn remove_lapsed_approvals(&self) -> Result<Vec<(Uuid, Vec<Uuid>)>> {
+        let lapsed: Vec<(Uuid, Uuid)> = sqlx::query_as(
+            "SELECT user_id, device_id FROM device_approvals WHERE expires_at <= now()",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        let mut removed = Vec::new();
+        for (user_id, device_id) in lapsed {
+            let machines = self.revoke_device(user_id, device_id).await?;
+            sqlx::query("DELETE FROM device_approvals WHERE device_id = $1")
+                .bind(device_id)
+                .execute(&self.pool)
+                .await?;
+            removed.push((device_id, machines));
+        }
+        Ok(removed)
     }
 
     /// The pending, unexpired computer sign-in whose code is `user_code`
@@ -2685,11 +2911,25 @@ impl Store {
         if device.revoked_at.is_some() {
             return Err(revoked_device_session_error());
         }
+        let approval = self.pending_approval(device_id).await?;
+        if let Some(waiting) = &approval
+            && waiting.expires_at <= Utc::now()
+        {
+            // Nobody approved it in time: it is removed, as a person
+            // removing it would (ADR-117).
+            self.revoke_device(user_id, device_id).await?;
+            sqlx::query("DELETE FROM device_approvals WHERE device_id = $1")
+                .bind(device_id)
+                .execute(&self.pool)
+                .await?;
+            return Err(revoked_device_session_error());
+        }
         let user = self.user(user_id).await?;
         Ok(Authenticated {
             user,
             device,
             session,
+            approval,
         })
     }
 
@@ -3877,7 +4117,10 @@ const ACCOUNT_LINK_ELIGIBLE: &str = "m.user_id = $1 AND m.account_links
     AND d.user_id = $1 AND d.kind IN ('desktop', 'mobile', 'web')
     AND d.revoked_at IS NULL AND d.noise_static_public_key IS NOT NULL
     AND EXISTS (SELECT 1 FROM sessions s WHERE s.device_id = d.id
-                AND s.revoked_at IS NULL AND s.expires_at > now())";
+                AND s.revoked_at IS NULL AND s.expires_at > now())
+    AND NOT EXISTS (SELECT 1 FROM device_approvals a WHERE a.device_id = d.id)
+    AND NOT EXISTS (SELECT 1 FROM device_approvals a JOIN devices dd ON dd.id = a.device_id
+                    WHERE dd.machine_id = m.id AND dd.kind = 'daemon')";
 
 /// The scopes an account link carries (ADR-097): everything a person needs
 /// to work on the computer, never `admin`.

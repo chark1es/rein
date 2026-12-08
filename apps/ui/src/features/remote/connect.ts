@@ -17,6 +17,8 @@ import type {
   ConnectPushStatus,
   ConnectUser,
   DeviceGrantApproveRequest,
+  DeviceGrantLookupRequest,
+  DeviceGrantLookupResponse,
   DeviceGrantApproveResponse,
   DeviceGrantPollResponse,
   DeviceGrantStartResponse,
@@ -694,6 +696,21 @@ export class ConnectClient {
    */
   async approveDeviceGrant(grantId: string, userCode: string): Promise<DeviceGrantApproveResponse> {
     const body: DeviceGrantApproveRequest = { grant_id: grantId, user_code: userCode };
+    return this.authorizedJson<DeviceGrantApproveResponse>("POST", "/v1/auth/device/approve", body);
+  }
+
+  /**
+   * Names the computer waiting with the code `reind up` printed (ADR-117).
+   * A relay older than this endpoint answers 404, like an unknown code.
+   */
+  async lookupDeviceGrant(userCode: string): Promise<DeviceGrantLookupResponse> {
+    const body: DeviceGrantLookupRequest = { user_code: userCode };
+    return this.authorizedJson<DeviceGrantLookupResponse>("POST", "/v1/auth/device/lookup", body);
+  }
+
+  /** Approves a headless computer by its code, from any app of the account (ADR-117). */
+  async approveDeviceGrantByCode(userCode: string): Promise<DeviceGrantApproveResponse> {
+    const body: DeviceGrantApproveRequest = { user_code: userCode };
     return this.authorizedJson<DeviceGrantApproveResponse>("POST", "/v1/auth/device/approve", body);
   }
 

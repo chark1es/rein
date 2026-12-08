@@ -1,0 +1,224 @@
+/**
+ * Approve a computer (ADR-117): the page `reind up`'s link opens. A person
+ * signed in to their account on a phone, browser or desktop checks which
+ * computer is waiting with the code it printed, and lets it in.
+ */
+import { MonitorIcon } from "lucide-react";
+import { useEffect, useState } from "react";
+import { useTranslation } from "react-i18next";
+
+import type { DeviceGrantLookupResponse } from "@/gen";
+import { useNow } from "@/hooks/use-now";
+import { navigate } from "@/lib/store/appStore";
+import {
+  type ApproveFailure,
+  approve,
+  approveFailure,
+  cleanCode,
+  codeFromSearch,
+  lookUp,
+  secondsLeft,
+} from "./approveComputer";
+import { ConnectSignIn } from "./ConnectSignIn";
+import { refreshMachines, useRemote } from "./remoteStore";
+import { currentConnectClient, loadConnectClient } from "./session";
+
+type Step =
+  | { kind: "enter" }
+  | { kind: "looking" }
+  | { kind: "found"; grant: DeviceGrantLookupResponse }
+  | { kind: "approving"; grant: DeviceGrantLookupResponse }
+  | { kind: "approved"; name: string };
+
+export function ApproveComputerPage() {
+  const { t } = useTranslation("pairing");
+  const phase = useRemote((state) => state.phase);
+  const user = useRemote((state) => state.user);
+  const [code, setCode] = useState(() =>
+    typeof window === "undefined" ? "" : codeFromSearch(window.location.search),
+  );
+  const [step, setStep] = useState<Step>({ kind: "enter" });
+  const [failure, setFailure] = useState<ApproveFailure | null>(null);
+  const signedIn = phase === "signed_in" && user !== null;
+  const account = user ? (user.email ?? user.display_name ?? user.id) : "";
+
+  const find = async (value: string) => {
+    const clean = cleanCode(value);
+    if (!clean) return;
+    setFailure(null);
+    setStep({ kind: "looking" });
+    try {
+      const client = currentConnectClient() ?? (await loadConnectClient());
+      if (!client) throw new Error("signed out");
+      setStep({ kind: "found", grant: await lookUp(client, clean) });
+    } catch (error) {
+      setFailure(approveFailure(error));
+      setStep({ kind: "enter" });
+    }
+  };
+
+  // A link that carried its code looks it up once the account is ready.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: runs once per sign-in, with the code the link carried
+  useEffect(() => {
+    if (signedIn && code && step.kind === "enter" && failure === null) void find(code);
+  }, [signedIn]);
+
+  const confirm = async (grant: DeviceGrantLookupResponse) => {
+    setFailure(null);
+    setStep({ kind: "approving", grant });
+    try {
+      const client = currentConnectClient() ?? (await loadConnectClient());
+      if (!client) throw new Error("signed out");
+      await approve(client, grant.user_code);
+      void refreshMachines();
+      setStep({ kind: "approved", name: grant.machine_name ?? t("approve.unnamed") });
+    } catch (error) {
+      setFailure(approveFailure(error));
+      setStep({ kind: "found", grant });
+    }
+  };
+
+  return (
+    <main className="q-main" aria-label={t("approve.title")}>
+      <div className="q-page">
+        <div className="q-form q-approve">
+          <h1>{t("approve.title")}</h1>
+          <p className="lead">{t("approve.lead")}</p>
+          {!signedIn ? (
+            <div className="q-approve-signin">
+              <p className="q-approve-note">{t("approve.signInFirst")}</p>
+              <ConnectSignIn />
+            </div>
+          ) : step.kind === "approved" ? (
+            <div className="q-approve-card" role="status">
+              <p className="q-approve-done">{t("approve.done", { name: step.name })}</p>
+              <p className="q-approve-note">{t("approve.doneBody", { account })}</p>
+              <div className="q-approve-actions">
+                <button
+                  type="button"
+                  className="q-btn primary"
+                  onClick={() => navigate({ kind: "inbox" })}
+                >
+                  {t("approve.close")}
+                </button>
+              </div>
+            </div>
+          ) : step.kind === "found" || step.kind === "approving" ? (
+            <GrantCard
+              grant={step.grant}
+              account={account}
+              busy={step.kind === "approving"}
+              failure={failure}
+              onApprove={() => void confirm(step.grant)}
+              onReject={() => {
+                setStep({ kind: "enter" });
+                setCode("");
+                setFailure(null);
+              }}
+            />
+          ) : (
+            <form
+              className="q-approve-enter"
+              onSubmit={(event) => {
+                event.preventDefault();
+                void find(code);
+              }}
+            >
+              <label className="q-approve-note" htmlFor="approve-code">
+                {t("approve.codeLabel")}
+              </label>
+              <span className="q-approve-row">
+                <input
+                  id="approve-code"
+                  className="q-input q-mono"
+                  value={code}
+                  autoComplete="off"
+                  autoCapitalize="characters"
+                  spellCheck={false}
+                  placeholder={t("approve.codePlaceholder")}
+                  onChange={(event) => setCode(cleanCode(event.target.value))}
+                />
+                <button
+                  type="submit"
+                  className="q-btn secondary"
+                  disabled={!code || step.kind === "looking"}
+                >
+                  {t("approve.find")}
+                </button>
+              </span>
+              {failure ? (
+                <p className="q-approve-error" role="alert">
+                  {t(`approve.errors.${failure}`)}
+                </p>
+              ) : null}
+            </form>
+          )}
+        </div>
+      </div>
+    </main>
+  );
+}
+
+function GrantCard({
+  grant,
+  account,
+  busy,
+  failure,
+  onApprove,
+  onReject,
+}: {
+  grant: DeviceGrantLookupResponse;
+  account: string;
+  busy: boolean;
+  failure: ApproveFailure | null;
+  onApprove: () => void;
+  onReject: () => void;
+}) {
+  const { t } = useTranslation("pairing");
+  const now = useNow(1_000);
+  const left = secondsLeft(grant, now);
+  const minutes = Math.floor(left / 60);
+  const seconds = String(left % 60).padStart(2, "0");
+  const name = grant.machine_name ?? t("approve.unnamed");
+
+  return (
+    <div className="q-approve-card">
+      <div className="q-approve-who">
+        <MonitorIcon className="q-icon s16" strokeWidth={1.5} aria-hidden />
+        <span>
+          <span className="q-approve-name">{name}</span>
+          {grant.platform ? <span className="q-approve-meta">{grant.platform}</span> : null}
+        </span>
+      </div>
+      <div className="q-approve-code">
+        <span className="q-approve-note">{t("approve.matchCode")}</span>
+        <code className="q-mono">{grant.user_code}</code>
+      </div>
+      <p className="q-approve-note">{t("approve.consequence", { account })}</p>
+      <p className="q-approve-warn">{t("approve.warning")}</p>
+      {left > 0 ? (
+        <p className="q-approve-meta q-num">{t("approve.expires", { time: `${minutes}:${seconds}` })}</p>
+      ) : (
+        <p className="q-approve-error">{t("approve.errors.expired")}</p>
+      )}
+      {failure ? (
+        <p className="q-approve-error" role="alert">
+          {t(`approve.errors.${failure}`)}
+        </p>
+      ) : null}
+      <div className="q-approve-actions">
+        <button
+          type="button"
+          className="q-btn primary"
+          disabled={busy || left === 0}
+          onClick={onApprove}
+        >
+          {t("approve.approve", { name })}
+        </button>
+        <button type="button" className="q-btn ghost" disabled={busy} onClick={onReject}>
+          {t("approve.reject")}
+        </button>
+      </div>
+    </div>
+  );
+}

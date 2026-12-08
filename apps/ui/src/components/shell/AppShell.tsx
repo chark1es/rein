@@ -37,6 +37,7 @@ import { PreviewPanel } from "@/features/preview/PreviewPanel";
 import { AddProjectDialog } from "@/features/projects/AddProjectDialog";
 import { loadProjects } from "@/features/projects/store";
 import { AddComputerPage } from "@/features/remote/AddComputerPage";
+import { ApproveComputerPage } from "@/features/remote/ApproveComputerPage";
 import { ThreadExtrasDialogs } from "@/features/threads/ThreadExtrasDialogs";
 import { AppUpdateRestartDialog } from "@/features/updates/SidebarUpdatePill";
 import { useFirstRunWelcome } from "@/features/welcome/useFirstRunWelcome";
@@ -80,6 +81,8 @@ function Surface({ surface, path }: { surface: string; path: string }) {
       return <AddComputerPage />;
     case "welcome":
       return <WelcomePage />;
+    case "approve":
+      return <ApproveComputerPage />;
     default:
       return <InboxDetailEmpty />;
   }
@@ -153,7 +156,8 @@ function ShellLayout() {
   const isThread = route.kind === "thread";
   // Pushed screens with their own back button: no tab bar under them.
   const pairing =
-    route.kind === "placeholder" && (route.surface === "pairing" || route.surface === "add");
+    route.kind === "placeholder" &&
+    (route.surface === "pairing" || route.surface === "add" || route.surface === "approve");
   const surface =
     route.kind === "hosts" ? (
       <SettingsPage section="hosts" />

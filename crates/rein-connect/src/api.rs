@@ -121,6 +121,7 @@ pub async fn build_state(config: Config) -> Result<AppState> {
     let relay = Arc::new(RelayHub::new());
     // Lives as long as the runtime: a relay has one.
     let _resync = spawn_link_resync(store.clone(), Arc::clone(&relay));
+    let _sign_ins = spawn_sign_in_alerts(store.clone(), Arc::clone(&alerts));
     Ok(AppState {
         config,
         store,
@@ -156,6 +157,8 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/devices", get(list_devices))
         .route("/v1/devices/{id}", patch(rename_device))
         .route("/v1/devices/{id}", delete(revoke_device))
+        .route("/v1/devices/{id}/approve", post(approve_waiting_device))
+        .route("/v1/account/settings", put(put_account_settings))
         .route("/v1/push/devices", put(register_push_device))
         .route("/v1/push/devices/{id}", delete(deregister_push_device))
         .route("/v1/push/status", get(push_status))
@@ -301,6 +304,24 @@ pub struct Authed {
     /// Scopes the device holds right now, read from the database rather than
     /// the token so a re-pairing or revocation takes effect immediately.
     pub scopes: Vec<PairScope>,
+    /// Set while the device waits for another device's approval (ADR-117).
+    pub approval: Option<crate::store::PendingApproval>,
+}
+
+/// What a device waiting for approval may still do: read its own account (to
+/// learn it was let in) and sign out.
+fn allowed_while_waiting(method: &axum::http::Method, path: &str) -> bool {
+    (method == axum::http::Method::GET && path == "/v1/me")
+        || (method == axum::http::Method::POST && path == "/v1/auth/logout")
+}
+
+/// Refusal for a device that is still waiting for approval.
+pub fn approval_pending_error() -> AppError {
+    AppError::forbidden_hint(
+        "device_approval_pending",
+        "this device is waiting for approval",
+        "Approve it from another device signed in to your rein account.",
+    )
 }
 
 impl Authed {
@@ -428,6 +449,7 @@ impl FromRequestParts<AppState> for Authed {
             user,
             device,
             session,
+            approval,
         } = state.store.authenticate(&claims).await?;
         let public_key = b64(&device.proof_public_key);
         crate::dpop::verify_proof(
@@ -451,6 +473,11 @@ impl FromRequestParts<AppState> for Authed {
                 "this proof was already used",
             ));
         }
+        // A device waiting for approval (ADR-117) may only read its own
+        // account, to learn when it is let in, and sign out.
+        if approval.is_some() && !allowed_while_waiting(&parts.method, parts.uri.path()) {
+            return Err(approval_pending_error());
+        }
         let scopes = state.store.device_scopes(device.id).await?;
         Ok(Authed {
             claims,
@@ -458,6 +485,7 @@ impl FromRequestParts<AppState> for Authed {
             device,
             session,
             scopes,
+            approval,
         })
     }
 }
@@ -718,6 +746,21 @@ async fn auth_complete(
         )
         .await?;
     Ok(Json(finish_login(&state, &flow, login).await?))
+}
+
+/// Tells the account's other phones when a new device signs in (ADR-117),
+/// for as long as the relay runs.
+pub fn spawn_sign_in_alerts(
+    store: Store,
+    alerts: Arc<crate::alerts::AlertService>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        loop {
+            for sign_in in store.new_sign_ins().next().await {
+                alerts.notify_new_sign_in(&sign_in).await;
+            }
+        }
+    })
 }
 
 /// Sends each machine whose account links changed (ADR-097) a fresh
@@ -1546,10 +1589,78 @@ async fn logout(
 
 async fn me(State(state): State<AppState>, authed: Authed) -> Result<Json<ConnectMeResponse>> {
     let devices = device_wires(&state, authed.user.id).await?;
+    let waiting = state
+        .store
+        .pending_approvals(authed.user.id)
+        .await?
+        .into_iter()
+        .map(|waiting| rein_protocol::DeviceApproval {
+            device_id: waiting.device_id.to_string(),
+            code: waiting.code,
+            expires_at: waiting.expires_at,
+        })
+        .collect();
     Ok(Json(ConnectMeResponse {
         user: user_to_wire(&authed.user),
         devices,
+        waiting,
+        require_device_approval: state.store.require_device_approval(authed.user.id).await?,
     }))
+}
+
+/// `POST /v1/devices/{id}/approve`: lets a device waiting for approval in
+/// (ADR-117). Any app of the account that is not itself waiting may.
+async fn approve_waiting_device(
+    State(state): State<AppState>,
+    authed: Authed,
+    Path(id): Path<String>,
+) -> Result<StatusCode> {
+    require_app_device(&authed)?;
+    let device_id = Uuid::parse_str(&id)
+        .map_err(|_| AppError::bad_request("device_invalid", "device id is not a UUID"))?;
+    state
+        .store
+        .approve_waiting_device(authed.user.id, device_id)
+        .await?;
+    state
+        .store
+        .audit(
+            Some(authed.user.id),
+            Some(authed.device.id),
+            "device.approved",
+            Some("device"),
+            Some(&device_id.to_string()),
+            serde_json::json!({}),
+        )
+        .await
+        .ok();
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// `PUT /v1/account/settings`: the account's approval setting (ADR-117).
+async fn put_account_settings(
+    State(state): State<AppState>,
+    authed: Authed,
+    Json(request): Json<rein_protocol::AccountSettingsRequest>,
+) -> Result<StatusCode> {
+    require_app_device(&authed)?;
+    state
+        .store
+        .set_require_device_approval(authed.user.id, request.require_device_approval)
+        .await?;
+    state
+        .store
+        .audit(
+            Some(authed.user.id),
+            Some(authed.device.id),
+            "account.settings",
+            None,
+            None,
+            serde_json::json!({"require_device_approval": request.require_device_approval}),
+        )
+        .await
+        .ok();
+    Ok(StatusCode::NO_CONTENT)
 }
 
 /// `DELETE /v1/me`: deletes the caller's account and everything Connect keeps

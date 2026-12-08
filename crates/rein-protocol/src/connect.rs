@@ -547,6 +547,37 @@ pub struct ConnectMeResponse {
     pub user: ConnectUser,
     /// The caller's devices.
     pub devices: Vec<ConnectDevice>,
+    /// Devices of the account waiting for approval (ADR-117), the caller's
+    /// own included. Absent from older relays.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[ts(optional)]
+    pub waiting: Vec<DeviceApproval>,
+    /// Whether the account asks for new devices to be approved by an
+    /// existing one (ADR-117). Absent (false) from older relays.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[ts(as = "Option<bool>", optional)]
+    pub require_device_approval: bool,
+}
+
+/// A device waiting for another device of the account to approve it
+/// (ADR-117).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct DeviceApproval {
+    /// The waiting device.
+    pub device_id: String,
+    /// The code both screens show, so the person can tell which device it
+    /// is. Not a secret.
+    pub code: String,
+    /// When the request lapses and the device is removed.
+    #[ts(type = "string")]
+    pub expires_at: DateTime<Utc>,
+}
+
+/// `PUT /v1/account/settings` (ADR-117).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct AccountSettingsRequest {
+    /// Ask for new devices to be approved by an existing one.
+    pub require_device_approval: bool,
 }
 
 /// Whether a machine host is the primary OS or a WSL distribution.
