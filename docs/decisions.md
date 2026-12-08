@@ -6599,3 +6599,68 @@ page on the origin reaches the real APIs); a CSP `<meta>` in the build (cannot c
 `frame-ancestors` or `sandbox`, and the relay already knows the path); a service worker for
 offline (nothing safe to cache); a camera QR decoder (a new dependency for a flow same-account
 computers no longer need).
+
+## ADR-111: One composer, with the harness's commands, references and a prompt stash
+
+**Status:** Accepted
+
+The new-thread draft had a plain textarea: only `⌘↵` started, the "Enter sends" setting did not
+apply, and it had no `@` or `/` menu and no recall, though the first message is where context
+matters most. The `/` menu offered rein's six actions and none of the harness's own commands or
+skills, so `/compact` and skills were typed blind. A message could only point at a file, not at
+another thread or a pull request. T3 Code has all of these.
+
+**One editor.** `useComposerEditor` holds the composer's editing behaviour: the `@`, `/` and `#`
+menus, the send keys and the setting, ArrowUp recall, paste-to-file, chips and the stash chord.
+The thread composer and the new-thread draft both use it and keep their own layout, draft
+storage and send. It exposes `insertText` (for quoting into the composer) and an `onKeyDown` hook
+that runs before the send keys (for a send-and-go-next), and the toolbars keep a
+`data-composer-tools` spot for more buttons.
+
+**Commands come from the harness.** `list_harness_commands` (scope `approve`: the reply reads files
+the agent could read anyway) answers with what the thread's live session advertised (an ACP
+`available_commands_update`, kept in memory by the thread manager and never journalled), then
+what `Harness::list_commands` reads, cached for a minute per harness and folder:
+
+- Claude Code: its built-in commands from the SDK `initialize` reply, read with `--safe-mode` like
+  the model probe so no hook, plugin or MCP server runs; its custom commands
+  (`commands/**/*.md`) and skills (`skills/<name>/SKILL.md`) from its config folder and the
+  project's `.claude`, read from disk (with `--safe-mode` the CLI leaves them out). All run as
+  `/name`.
+- Codex: skills from `$CODEX_HOME/skills` (and `.system`) and the project's `.agents/skills`,
+  inserted as `$name`, which Codex parses as a skill mention. Its slash commands belong to its
+  terminal UI, not the app-server, so none are listed.
+- An ACP agent: what its session advertised. A draft with no session yet uses the newest list any
+  session of that agent advertised since the daemon started.
+- OpenCode runs commands through a separate API rein does not call: none.
+
+Nothing is added that the harness did not name. Choosing a harness command inserts it, so
+arguments can follow; rein's own actions still run.
+
+**References are chips, sent as text.** A thread (from `@`, a pasted rein link or a sidebar drop)
+or a pull request (from `#`) becomes a chip kept with the draft in local storage. A harness takes
+only text, so on send each chip becomes a line after the message: a thread's title, id, harness
+and folder, plus an excerpt of its latest reply when this device has its history; a pull request's
+number, title and address. In-thread agents cannot read other threads through rein's MCP tools
+(those are the outside-agent tools, ADR-046), so the excerpt is what makes a thread reference
+useful. Projects and models are inserted as text (a folder mention, a model id).
+
+**Start in background.** `⌘⌥↵` in the draft starts the thread with `background: true`: the client
+does not open it and does not close the draft, which empties at once and keeps its project, host,
+harness, workspace mode and branch. The start keeps its client start id (ADR-062); it is not saved
+as the slot's pending start, so the slot is free for the next draft. A refusal is a toast and puts
+the text, files and chips back if nothing new was typed.
+
+**Prompt stash.** `⌘S` stashes text, committed files (by upload, so nothing uploads again) and
+chips per draft in local storage; `⌘S` in an empty composer restores them.
+
+**Picker chords.** T3's `⌘⇧M/E/G/X/H` where free: effort `⌘⇧E`, branch `⌘⇧G` (web `⌘⌥⇧G`, Find
+Previous), workspace mode `⌘⇧X`; model `⌘⌥M` (`⌘⇧M` is Tools) and host `⌘⌥⇧H` (`⌘⇧H` is the inbox,
+`⌘⌥H` hides other apps). The dispatcher asks the composer on screen through a window event; a
+picker that cannot answer leaves the key alone. All are rebindable and in the shortcuts sheet.
+
+**Rejected:** a fixed list of well-known commands per harness (it goes stale and lies about
+custom ones); probing Claude without `--safe-mode` to get skills from the CLI (it runs the person's
+`SessionStart` hooks on every menu open); inline chip tokens in the textarea text (a textarea
+cannot render them, and raw tokens would reach the agent if anything slipped); `$` as a separate
+skills trigger (`$` starts too much ordinary text; skills are in `/`).

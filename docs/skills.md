@@ -50,6 +50,14 @@ A user could point one harness at a directory this table does not know about.
 That is not guessed at. The trait-shaped installer and the availability payload
 leave room for an instructions-file fallback later, but none is needed today.
 
+## Skills in the composer
+
+The composer's `/` menu lists the skills each harness would load for the thread's folder, from the
+same folders as the table above (and, for Claude Code, the project's `.claude/skills`), next to the
+harness's own commands ([ADR-111](decisions.md#adr-111-one-composer-with-the-harnesss-commands-references-and-a-prompt-stash)).
+Choosing one inserts the harness's own way to ask for it: `/name` for Claude Code, `$name` for
+Codex. A skill rein installs shows up there once its managed copy is in place, like any other.
+
 ## Installing and ownership
 
 An install copies the bundle to `<user-root>/<skill-dir-name>` and writes

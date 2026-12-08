@@ -4,9 +4,9 @@
  * These are the same store actions the command palette and the thread header
  * call; the menu never invents a command. On a phone the panel actions open
  * the phone panel sheet instead of a desktop tab, and the IDE action is left
- * out because the phone shell never renders that view. Harness slash commands
- * and skills are absent on purpose: rein does not expose a harness command
- * surface to the UI, and it defines no invocation syntax of its own for skills.
+ * out because the phone shell never renders that view. The harness's own
+ * commands and skills join them in the menu from `list_harness_commands`
+ * (see `lib/composerRows.ts`, ADR-111): only what the harness reported.
  *
  * Labels and hints follow the active language. The English keywords stay, so
  * typing an English word still finds a command in any language.
