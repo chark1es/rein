@@ -136,6 +136,23 @@ pub async fn run(config: Config, command: Command) -> anyhow::Result<()> {
             provider,
             name,
         } => login(&config, &connect, &provider, name.as_deref()).await,
+        Command::Up {
+            connect,
+            provider,
+            name,
+            no_service,
+            explicit_data_dir,
+        } => {
+            up(
+                &config,
+                &connect,
+                &provider,
+                name.as_deref(),
+                no_service,
+                explicit_data_dir,
+            )
+            .await
+        }
         Command::Logout => logout(&config).await,
         Command::Pair {
             direct,
@@ -215,7 +232,99 @@ async fn login(
     }
     println!("  device:  {}", outcome.device_id);
     println!("  machine: {}", outcome.machine_id);
+    publish_machine(config, &client, connect).await;
+    println!();
+    println!("Start `reind serve` to come online, then run `reind pair`.");
+    Ok(())
+}
 
+/// The hosted rein-connect `reind up` signs in to unless told otherwise.
+/// A build for another deployment sets `REIN_DEFAULT_CONNECT_URL`.
+pub const DEFAULT_CONNECT_URL: &str = match option_env!("REIN_DEFAULT_CONNECT_URL") {
+    Some(url) => url,
+    None => "https://rein.spwnd.dev",
+};
+
+/// The link a signed-in app opens to approve this computer (ADR-117): the
+/// web app on the same relay, which any phone can open.
+pub fn approve_link(connect: &str, user_code: &str) -> String {
+    let base = connect.trim_end_matches('/');
+    let code: String = user_code
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-')
+        .collect();
+    format!("{base}/app/approve?code={code}")
+}
+
+/// Signs this computer in and installs the service, in one step (ADR-117).
+async fn up(
+    config: &Config,
+    connect: &str,
+    provider: &str,
+    machine_name: Option<&str>,
+    no_service: bool,
+    explicit_data_dir: bool,
+) -> anyhow::Result<()> {
+    let client = connect_client(config)?;
+    if client.is_logged_in() {
+        println!("This computer is already signed in to rein-connect.");
+    } else {
+        println!("Signing this computer in to {connect} …");
+        let outcome = client
+            .login(connect, provider, machine_name, |summary| {
+                let link = approve_link(connect, &summary.user_code);
+                println!();
+                println!("Approve this computer from any device signed in to your rein account.");
+                println!("Open this link there (or scan it with your phone):");
+                println!();
+                println!("  {link}");
+                println!();
+                if let Ok(qr) = remote::render_qr(&link) {
+                    println!("{qr}");
+                }
+                println!("  Code:  {}", summary.user_code);
+                println!();
+                println!("Or sign in with a browser instead:");
+                println!(
+                    "  Open:  {}",
+                    summary
+                        .verification_uri_complete
+                        .as_deref()
+                        .unwrap_or(&summary.verification_uri)
+                );
+                println!();
+                println!(
+                    "Waiting for approval (the code expires in {} minutes) …",
+                    (summary.expires_in + 59) / 60
+                );
+            })
+            .await?;
+        println!();
+        match &outcome.email {
+            Some(email) => println!("Signed in as {email}."),
+            None => println!("Signed in."),
+        }
+        publish_machine(config, &client, connect).await;
+    }
+    if no_service {
+        println!();
+        println!("Start `reind serve` to come online.");
+        return Ok(());
+    }
+    println!();
+    println!("Installing the background service …");
+    service::install(config, false, explicit_data_dir)?;
+    println!();
+    println!(
+        "Done. This computer is online; your devices signed in to the same account can reach it."
+    );
+    Ok(())
+}
+
+/// Registers this machine's hosts and address candidates now, so a client
+/// sees them before the next `serve`. A failure is only a warning: the
+/// daemon republishes on startup.
+async fn publish_machine(config: &Config, client: &remote::ConnectClient, connect: &str) {
     // Register this machine's hosts and address candidates now, so a client
     // sees them before the next `serve`. A failure is only a warning: the
     // daemon republishes on startup.
@@ -232,9 +341,6 @@ async fn login(
     if let Err(error) = client.update_addresses(candidates).await {
         eprintln!("warning: could not publish addresses: {error}");
     }
-    println!();
-    println!("Start `reind serve` to come online, then run `reind pair`.");
-    Ok(())
 }
 
 /// Revokes the daemon's connect session and forgets it locally.
