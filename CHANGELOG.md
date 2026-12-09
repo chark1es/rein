@@ -162,6 +162,30 @@ All notable changes to rein are recorded here. The format follows
 
 ### Changed
 
+- **An idle connection does far less work.** A phone or browser used to ping every path to a
+  computer four times a second; now the path in use is pinged only after it has been quiet for a
+  third of its timeout (any reply or acknowledgement counts), and a standby path every 3 s. An idle
+  minute on a LAN with a relay standby is about 140 pings instead of 480, and failing over from a
+  path that goes silent still takes under 2 s. The daemon's side and the native client sleep until
+  their next retransmit, acknowledgement or timeout instead of waking every 25 ms, and the browser
+  transport can read the same deadline (`next_deadline`). See [docs/transport.md](docs/transport.md)
+  (ADR-127).
+- **The relay keeps less and looks things up faster.** Refresh sessions and audit rows are indexed
+  for the hourly sweep. A rotated refresh token's row loses its sealed successor once the 30 s
+  grace has passed and goes after 7 days (`REIN_CONNECT_REFRESH_REUSE_DAYS`), instead of a month
+  of rows per device. The audit log keeps 90 days by default (`REIN_CONNECT_AUDIT_RETENTION_DAYS`,
+  `0` still keeps it for good), and a routine token refresh no longer writes an audit row; a
+  replayed token that revoked its session family does. Push de-duplication rows go after a month.
+  Socket lookups by account and machine use indexes instead of walking every connection, and the
+  proof replay cache and rate limiter are swept every 10 s with a hard cap instead of per request.
+  The Postgres pool size (`REIN_CONNECT_DATABASE_MAX_CONNECTIONS`) and a 30 s statement timeout
+  (`REIN_CONNECT_DATABASE_STATEMENT_TIMEOUT_SECS`) are configurable. See
+  [docs/self-hosting.md](docs/self-hosting.md).
+- **Computers back off a relay that keeps restarting.** A relay restart still brings every
+  computer back within a few seconds (now spread over 5 s instead of 3 s), but a relay that is
+  still starting counts as a failure and backs off, and a failed token refresh waits at least 5 s
+  before the next try.
+
 - **Your phone stops downloading threads you are not looking at.** With a daemon from this release,
   the phone, the web app and the desktop receive the live text and tool calls only of the threads
   they hold open (the one on screen, recent ones and ones read ahead). Every other thread still
@@ -202,6 +226,20 @@ All notable changes to rein are recorded here. The format follows
   just without the smaller history.
 
 ### Fixed
+
+- **Removing a device or signing out closes its live relay connections.** A revoked or
+  signed-out device's open relay sockets used to stay up until they dropped on their own: it kept
+  relaying on sessions it had open, and a removed computer kept sending alerts and showing online.
+  They now close at once, the other end of each session hears that it ended, and the old token
+  cannot reconnect (ADR-127).
+- **The relay's hourly rate limits could reset early.** Once the limiter held many addresses, a
+  sweep with a one-minute window wiped hourly counters (pairing, approvals) too. Each counter now
+  expires by its own window.
+- **Long-running processes no longer grow.** An account's push queue behind a slow push provider
+  is bounded (group alerts merge), the MCP hub forgets a tool call whose request was dropped and
+  keys calls by session, an MCP server can no longer make the hub buffer an unbounded line or
+  response (32 MiB per message), and the desktop app's `shell.log` keeps one handle and rotates at
+  512 KiB as it is written instead of growing for the whole session.
 
 - **Settings → Voice opens again.** It was a blank page on every platform: the page read its
   list of generators in a way that made React redraw forever. Memory's project list had the same

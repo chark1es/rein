@@ -8110,3 +8110,71 @@ under 16 px takes focus. Screens ran past 360 px in places the desktop never sho
 need it); 44 px for every phone button (settings rows and header rows like "Machines · Update all
 · Refresh" stop fitting at 360 px); a separate phone component set (the phone renders the same
 React UI as the desktop).
+
+## ADR-127: The relay and the connection stop burning work while idle
+
+**Status:** Accepted (2026-12-08).
+
+**Problem.** An audit of the relay and the transport (perf batch, 2026-12-08) found work that ran
+whether or not anything happened. The client engine pinged every ready path every 250 ms (the
+relay included), and both the native client and each daemon path task woke every 25 ms. The relay
+kept a month of rotated refresh-token rows per device (about 4,500), had no index for its expiry
+sweep or the `replaced_by` self-reference, kept audit rows for good and wrote one per token
+refresh. Revoking a device or signing it out left its open relay sockets up. Several in-memory maps
+were walked in full per request or per lookup, or never shrank: the proof replay cache and the rate
+limiter (which also pruned hourly counters with a minute window), the peer table, per-device
+generations and presence locks, an account's push queue, the MCP hub's in-flight calls, and the
+desktop shell's log file.
+
+**Decision.**
+
+- **Pings where they buy something.** The active path is pinged only after a third of its timeout
+  without an authenticated packet; data and acks count, and a busy path gets an RTT refresh every
+  `standby_probe_interval_ms` (3 s). A standby is pinged every 3 s and failed when a ping goes
+  unanswered for its timeout. 3 s, not the 5–15 s first proposed, because every shipped daemon
+  closes a path after 5 s of silence (`SecureOptions::path_timeout`), and a phone or web app can
+  be newer than the daemon it talks to. A promoted standby's silence counts from its promotion.
+  Failover from a silent LAN path stays under 2 s; a closed socket still fails over at once.
+- **Sleep until the next deadline.** `TransportEngine::next_deadline` (wasm `next_deadline`) is the
+  earliest time `tick` has work. The native client sleeps until it, with `ClientConfig::tick` only
+  as the shortest gap; each daemon path task sleeps until its next retransmit, coalesced ack or
+  idle cut (`SessionLayer::next_deadline`). The browser transport can adopt it separately.
+- **Relay retention.** One migration adds indexes on `sessions (expires_at)`, `(replaced_by)` and
+  `(rotated_at)`, `audit_log (actor_device_id)` and `push_thread_states (updated_at)`. They are
+  built inside the migration, not `CONCURRENTLY`: a concurrent build waits on every open
+  transaction, including other migrators queued on sqlx's lock, and deadlocks when several start
+  at once (the test suite does). At a relay's sizes the SHARE lock lasts well under a second and
+  never blocks reads. The sweep wipes a rotated row's sealed successor after the refresh grace and
+  deletes the row after `REIN_CONNECT_REFRESH_REUSE_DAYS` (7), never before its last access token
+  expired. Rotated rows are kept that long because a replay of a rotated token is how theft is
+  detected (ADR-011): deleting them at the 30 s grace would turn a thief's head start into a quiet
+  `invalid_grant` for the real device. Audit rows default to 90 days (`0` keeps them), routine
+  refreshes are not audited, a family revoked for reuse is (`auth.refresh_reused`), and push
+  de-duplication rows go after 30 days. Large deletes run in batches of 5,000 so they fit the new
+  30 s statement timeout; migrations run without it. The pool size is configurable.
+- **Revocation closes sockets.** `RelayHub::disconnect_devices` drops every socket of the revoked
+  devices and every session they are part of, telling each session's other end. `revoke_device`
+  calls it for every device it revoked (a computer's desktop app with its daemon), and `logout`
+  for the signing-out device. Before, a revoked device on an open socket kept relaying frames on
+  its open sessions until the daemon dropped the Noise session, a revoked daemon kept sending
+  activity frames (phone alerts) and heartbeats, and its machine stayed online; new `Open`s were
+  already refused.
+- **Bounded maps.** The peer table indexes sockets by device, account and machine. Generations
+  come from one relay-wide counter, so a device's entry is dropped with its last socket without a
+  later socket ever matching an older number; a closing socket may report offline when its
+  generation is current or the device has none. Presence locks are dropped once unused. The replay
+  cache and rate limiter sweep at most every 10 s, each counter by its own window, with hard caps
+  (past the cap a new key is refused rather than a live counter forgotten). An account's push
+  queue holds 64 jobs, merging adjacent group flushes (dropping the oldest job only when nothing
+  merges), and a collecting group holds one entry per thread, at most 256. The MCP hub's in-flight
+  calls are keyed by session and request id and owned by a drop guard; stdio lines, HTTP bodies
+  and SSE events from an upstream are capped at 32 MiB. The desktop shell keeps one log handle and
+  rotates `shell.log` to `shell.log.1` at 512 KiB as it writes.
+- **Daemon relay backoff.** The first relay restart since the link was last stable reconnects
+  within 0–5 s (was 0–3 s) and is not a failure; a repeat before the link is stable again backs
+  off like one. A failed token refresh waits at least 5 s.
+
+**Rejected.** Probing standbys every 5–15 s (older daemons would close them); `CREATE INDEX
+CONCURRENTLY` (deadlocks parallel migrators); deleting rotated sessions at the 30 s grace (loses
+reuse detection); evicting live rate-limit counters at the cap (resets someone's limit); dropping
+alerts outright when a push queue is full (merging keeps every thread's latest transition).
