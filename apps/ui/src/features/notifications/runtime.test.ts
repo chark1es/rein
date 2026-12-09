@@ -305,6 +305,17 @@ async function settle(): Promise<void> {
 }
 
 describe("notification runtime wiring", () => {
+  it("walks the thread list only when it changed, not on every store change", () => {
+    const h = harness({});
+    h.runtime.start();
+    const walks = h.runtime.seedWalks;
+    // A streamed token: the store changes, the thread map does not.
+    for (let token = 0; token < 50; token += 1) h.updateState({ lastSyncAt: token });
+    expect(h.runtime.seedWalks).toBe(walks);
+    h.updateState({ threads: { [THREAD]: threadSummary() } });
+    expect(h.runtime.seedWalks).toBe(walks + 1);
+  });
+
   it("delivers one message when the coalescing timer fires", async () => {
     vi.useFakeTimers();
     const h = harness({});

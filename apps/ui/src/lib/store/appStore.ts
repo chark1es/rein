@@ -836,6 +836,7 @@ function trimOpened(): void {
     const log = logs[threadId];
     if (!log || logPinned(state, threadId, log)) continue;
     delete logs[threadId];
+    savedLogRefs.delete(threadId);
     const index = openedOrder.indexOf(threadId);
     if (index >= 0) openedOrder.splice(index, 1);
     count -= 1;
@@ -869,6 +870,7 @@ function trimWarm(): void {
     const log = logs[threadId];
     if (log && logPinned(state, threadId, log)) continue;
     delete logs[threadId];
+    savedLogRefs.delete(threadId);
     forgetWarm(threadId);
     dropped = true;
   }
@@ -1372,7 +1374,30 @@ function startOrPark(app: ReinClient): void {
 /** Events with the client they came on, so each lands on its own computer. */
 const eventQueue: Array<{ envelope: EventEnvelope; app: ReinClient | null }> = [];
 const appEventListeners = new Set<(event: EventEnvelope) => void>();
-let flushScheduled = false;
+/** The flush waiting to run: on the next frame, or on a timer. */
+let pendingFlush:
+  | { kind: "frame"; handle: number }
+  | { kind: "timer"; handle: ReturnType<typeof setTimeout> }
+  | null = null;
+
+/**
+ * Events queued before a flush runs whether or not a frame comes. A burst
+ * (a replay, a fast stream) folds in slices of at most this many instead of
+ * one long frame.
+ */
+export const EVENT_QUEUE_FLUSH_AT = 512;
+
+/**
+ * How often queued events are folded while the window is hidden. A hidden
+ * or minimised window gets no animation frames, so frames alone would let
+ * the queue grow for as long as it stays away and land in one long frame on
+ * return.
+ */
+export const HIDDEN_FLUSH_MS = 250;
+
+function documentHidden(): boolean {
+  return typeof document !== "undefined" && document.visibilityState === "hidden";
+}
 
 /**
  * Subscribes to raw protocol events before projection.
@@ -1386,18 +1411,52 @@ export function onAppEvent(listener: (event: EventEnvelope) => void): () => void
   return () => appEventListeners.delete(listener);
 }
 
+/**
+ * Folds queued events on the next frame while the window is visible, so a
+ * stream redraws once per frame. A hidden window, which gets no frames, folds
+ * them on a timer instead, and a queue past {@link EVENT_QUEUE_FLUSH_AT} is
+ * folded at once either way.
+ */
 function scheduleFlush(): void {
-  if (flushScheduled) return;
-  flushScheduled = true;
+  const hidden = documentHidden();
+  const full = eventQueue.length >= EVENT_QUEUE_FLUSH_AT;
+  if (hidden && full) {
+    // A background window's timers can be held back for a minute; nothing is
+    // drawn while it is hidden, so the fold runs now and the queue stays short.
+    cancelPendingFlush();
+    flushEvents();
+    return;
+  }
+  const urgent = hidden || full;
+  if (pendingFlush !== null) {
+    // A timer already set runs soon enough; a frame that may never come
+    // (the window was hidden since) or that is too far for this queue is
+    // replaced by one.
+    if (!urgent || pendingFlush.kind === "timer") return;
+    cancelPendingFlush();
+  }
   const run = () => {
-    flushScheduled = false;
+    pendingFlush = null;
     flushEvents();
   };
-  if (typeof requestAnimationFrame === "function") {
-    requestAnimationFrame(run);
-  } else {
-    setTimeout(run, 16);
+  if (!urgent && typeof requestAnimationFrame === "function") {
+    pendingFlush = { kind: "frame", handle: requestAnimationFrame(run) };
+    return;
   }
+  const delay = full ? 0 : hidden ? HIDDEN_FLUSH_MS : 16;
+  pendingFlush = { kind: "timer", handle: setTimeout(run, delay) };
+}
+
+function cancelPendingFlush(): void {
+  if (pendingFlush === null) return;
+  if (pendingFlush.kind === "timer") clearTimeout(pendingFlush.handle);
+  else if (typeof cancelAnimationFrame === "function") cancelAnimationFrame(pendingFlush.handle);
+  pendingFlush = null;
+}
+
+/** Events waiting for the next flush; for tests and budgets. */
+export function queuedEventCountForTests(): number {
+  return eventQueue.length;
 }
 
 /** Exposed for tests and for the pause/resume path. */
@@ -2490,8 +2549,20 @@ let viewGeneration = 0;
 const savedLogLookups = new Set<ThreadId>();
 /** What was last written, by identity: unchanged state is never rewritten. */
 let savedThreadsRef: Record<ThreadId, ThreadSummary> | null = null;
+/** The rest of the saved list, by identity, beside the threads. */
+let savedListParts: readonly unknown[] = [];
 let savedCursor = -1;
+/**
+ * The log last written per thread, by identity. Only threads whose log is
+ * still in memory are named: a dropped log is forgotten here too, so this
+ * never keeps a log alive the trims let go.
+ */
 const savedLogRefs = new Map<ThreadId, ThreadLog>();
+
+/** Saved-log marks still held; for tests. */
+export function savedLogRefCountForTests(): number {
+  return savedLogRefs.size;
+}
 let saveTimer: ReturnType<typeof setTimeout> | null = null;
 let cacheSavingInstalled = false;
 
@@ -2518,6 +2589,7 @@ function resetCacheSession(): void {
   liveBootId = null;
   savedLogLookups.clear();
   savedThreadsRef = null;
+  savedListParts = [];
   savedCursor = -1;
   savedLogRefs.clear();
   if (saveTimer !== null) clearTimeout(saveTimer);
@@ -2791,6 +2863,11 @@ async function saveToCache(): Promise<void> {
   // a saved list, and never rows left from another identity.
   if (listedHostKey !== hostKey) return;
   const state = getState();
+  // Logs dropped some other way (a computer switched, a thread deleted) let
+  // go of their mark here.
+  for (const threadId of savedLogRefs.keys()) {
+    if (state.logs[threadId] === undefined) savedLogRefs.delete(threadId);
+  }
   if (state.savedData !== null || state.lastSyncAt === null) return;
   const cursor = app.cursor();
   const pendingIds = new Set(state.pendingCreates.map((pending) => pending.tempId));
@@ -2802,8 +2879,27 @@ async function saveToCache(): Promise<void> {
   // Every write checks, when it runs, that no forget came in between.
   const epoch = liveEpoch;
   const stillWanted = () => epoch === savedThreadsEpoch();
-  if (state.threads !== savedThreadsRef || cursor.seq !== savedCursor) {
+  // What the saved list is made of besides the threads; when none of it
+  // changed, a moved cursor is all there is to write.
+  const listParts = [
+    state.threadSeqs,
+    state.daemonHosts,
+    state.localHostId,
+    state.pendingCreates,
+    target,
+    cursor.journalId,
+    liveMachineId,
+  ];
+  const listChanged =
+    state.threads !== savedThreadsRef ||
+    listParts.length !== savedListParts.length ||
+    listParts.some((part, index) => part !== savedListParts[index]);
+  if (!listChanged && cursor.seq !== savedCursor) {
+    savedCursor = cursor.seq;
+    writes.push(cache.saveCursor(hostKey, cursor.seq, stillWanted));
+  } else if (listChanged) {
     savedThreadsRef = state.threads;
+    savedListParts = listParts;
     savedCursor = cursor.seq;
     writes.push(
       cache.saveHost(

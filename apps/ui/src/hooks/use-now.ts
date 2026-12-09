@@ -1,11 +1,28 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 
-/** A clock for relative labels. Coarse by design: nothing ticks per second. */
-export function useNow(intervalMs = 30_000): number {
+import { visibleInterval } from "@/lib/visibleInterval";
+
+/**
+ * A clock for relative labels. Coarse by design: nothing ticks per second.
+ *
+ * It stops while the page is hidden and jumps to the real time when it is
+ * shown again. `null` stops it: a countdown with nothing to count passes
+ * `null` rather than redrawing every second for nothing.
+ */
+export function useNow(intervalMs: number | null = 30_000): number {
   const [now, setNow] = useState(() => Date.now());
+  const stopped = useRef(intervalMs === null);
   useEffect(() => {
-    const timer = setInterval(() => setNow(Date.now()), intervalMs);
-    return () => clearInterval(timer);
+    if (intervalMs === null) {
+      stopped.current = true;
+      return;
+    }
+    // A clock that was stopped shows the real time the moment it starts.
+    if (stopped.current) {
+      stopped.current = false;
+      setNow(Date.now());
+    }
+    return visibleInterval(() => setNow(Date.now()), intervalMs);
   }, [intervalMs]);
   return now;
 }

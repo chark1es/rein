@@ -44,8 +44,44 @@ const PENDING_KEY = "rein.secure.pending";
 const SESSION_KEY = "rein.secure.session";
 const PAIRING_URI_KEY = "rein.secure.pairing-uri";
 
-/** How often the wasm core runs probes, retransmits and path selection. */
+/**
+ * How often the wasm core runs probes, retransmits, delayed acks and path
+ * selection while frames move (or the session is still being set up).
+ */
 const TICK_MS = 50;
+
+/**
+ * The tick with no frames moving: the engine's probe interval, so a path is
+ * still checked as often as the engine asks, but a connection left open all
+ * day wakes the page 4 times a second instead of 20.
+ */
+export const IDLE_TICK_MS = 250;
+
+/**
+ * The idle tick while the page is hidden. Still well inside every path's
+ * liveness timeout (1.5 s), so a quiet session is never failed for it.
+ */
+export const HIDDEN_TICK_MS = 500;
+
+/**
+ * How long after the last frame in or out the fast tick is kept: enough for
+ * the delayed ack (40 ms) and several retransmits (250 ms each).
+ */
+export const ACTIVE_TICK_WINDOW_MS = 5_000;
+
+/** The delay before the core's next tick. */
+export function nextTickDelay(input: {
+  established: boolean;
+  sinceTrafficMs: number;
+  hidden: boolean;
+}): number {
+  if (!input.established || input.sinceTrafficMs < ACTIVE_TICK_WINDOW_MS) return TICK_MS;
+  return input.hidden ? HIDDEN_TICK_MS : IDLE_TICK_MS;
+}
+
+function pageHidden(): boolean {
+  return typeof document !== "undefined" && document.visibilityState === "hidden";
+}
 
 /**
  * How long a socket may stay `CONNECTING` before its path is failed.
@@ -316,7 +352,11 @@ export class SecureTransport implements Transport {
   private retired = new Set<number>();
   /** Paths whose socket is gone and that the engine has not re-dialed. */
   private closedPaths = new Set<number>();
-  private timer: ReturnType<typeof setInterval> | null = null;
+  private timer: ReturnType<typeof setTimeout> | null = null;
+  /** The delay the pending tick was set with. */
+  private timerDelay = 0;
+  /** When a frame last went out or came in. */
+  private lastTrafficAt = 0;
   private sessionId: string | null = null;
   private established = false;
   private resumeAttempted = false;
@@ -378,6 +418,7 @@ export class SecureTransport implements Transport {
 
   send(data: string | ArrayBuffer | Uint8Array): void {
     if (!this.wasm) throw new ReinRequestError(clientProto("internal", "transportStarting"));
+    this.noteTraffic();
     if (typeof data === "string") {
       this.wasm.send(new TextEncoder().encode(data), false, nowMs());
       return;
@@ -395,6 +436,8 @@ export class SecureTransport implements Transport {
    */
   redialNow(): void {
     if (!this.wasm || this.notifiedClose || this.closedByUs) return;
+    // The probes it sends must be answered within a second or two: tick fast.
+    this.noteTraffic();
     try {
       this.wasm.redial_now(nowMs());
     } catch (error) {
@@ -606,7 +649,7 @@ export class SecureTransport implements Transport {
       wasm.on_closed((reason: string) => this.onEngineClosed(reason));
 
       this.openSockets();
-      this.timer = setInterval(() => this.tick(), TICK_MS);
+      this.noteTraffic();
       this.stopWatching = this.options.remote?.watchPaths?.(() => this.reconcilePaths()) ?? null;
     } catch (error) {
       this.reportFailure(error);
@@ -887,6 +930,8 @@ export class SecureTransport implements Transport {
         this.reportFailure(error);
         return;
       }
+      // A new path probes and handshakes on the core's tick: tick fast.
+      this.noteTraffic();
       const queued = this.outbound[index]?.splice(0) ?? [];
       for (const packet of queued) this.sendPathPacket(index, socket, packet);
     };
@@ -1014,6 +1059,8 @@ export class SecureTransport implements Transport {
   private onRedial(index: number): void {
     // Whatever the old socket still had queued belongs to a dead channel.
     this.outbound[index] = [];
+    // The re-dialed path's handshake runs on the core's tick: tick fast.
+    this.noteTraffic();
     queueMicrotask(() => {
       if (this.closedByUs || this.notifiedClose || !this.wasm) return;
       // A re-dial is a good moment to pick up addresses the machine has
@@ -1270,11 +1317,45 @@ export class SecureTransport implements Transport {
   }
 
   private tick(): void {
+    this.timer = null;
+    if (!this.wasm) return;
     try {
-      this.wasm?.tick(nowMs());
+      this.wasm.tick(nowMs());
     } catch (error) {
       this.reportFailure(error);
+      return;
     }
+    // Closed from inside the tick: the close stopped the timer for good.
+    if (!this.wasm || this.notifiedClose || this.closedByUs) return;
+    this.scheduleTick();
+  }
+
+  /**
+   * Sets the next tick: fast while frames move or the session is being set
+   * up, slower when quiet, slower still while the page is hidden.
+   */
+  private scheduleTick(): void {
+    if (this.timer !== null) return;
+    this.timerDelay = nextTickDelay({
+      established: this.established,
+      sinceTrafficMs: nowMs() - this.lastTrafficAt,
+      hidden: pageHidden(),
+    });
+    this.timer = setTimeout(() => this.tick(), this.timerDelay);
+  }
+
+  /** A frame went out or came in: ticks come fast again, from now. */
+  private noteTraffic(): void {
+    this.lastTrafficAt = nowMs();
+    if (!this.wasm || this.notifiedClose || this.closedByUs) return;
+    if (this.timer !== null && this.timerDelay <= TICK_MS) return;
+    this.stopTimer();
+    this.scheduleTick();
+  }
+
+  /** The delay of the pending tick, or null with none; for tests. */
+  tickDelayForTests(): number | null {
+    return this.timer === null ? null : this.timerDelay;
   }
 
   // ---------------------------------------------------------------------
@@ -1285,6 +1366,7 @@ export class SecureTransport implements Transport {
     const handlers = this.handlers;
     if (!handlers) return;
     markFrame();
+    this.noteTraffic();
     if (typeof value === "string") {
       // Never re-enter wasm from inside a wasm callback: `performHello` sends
       // synchronously, and a recursive borrow of the wasm object panics.
@@ -1478,7 +1560,7 @@ export class SecureTransport implements Transport {
 
   private stopTimer(): void {
     if (this.timer !== null) {
-      clearInterval(this.timer);
+      clearTimeout(this.timer);
       this.timer = null;
     }
   }

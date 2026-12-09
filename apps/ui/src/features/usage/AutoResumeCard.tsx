@@ -45,7 +45,6 @@ export function AutoResumeCards({
   const actionError = useUsage((state) => state.actionError);
   const threads = useApp((state) => state.threads);
   const thread = threadId ? threads[threadId] : undefined;
-  const now = useNow(1_000);
   const { t } = useTranslation("usage");
 
   // A thread can open without ever visiting Usage, so the schedule list is
@@ -61,6 +60,8 @@ export function AutoResumeCards({
       (schedule.state === "scheduled" || schedule.state === "waiting") &&
       (threadId === undefined || schedule.thread_id === threadId),
   );
+  // The countdown ticks only while there is a card to count down on.
+  const now = useNow(schedules.length > 0 ? 1_000 : null);
   // Ask the daemon where each paused thread could go as soon as its card
   // shows, so the action can say up front when there is nowhere.
   const pausedIds = schedules.map((schedule) => schedule.thread_id).join(",");

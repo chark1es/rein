@@ -16,6 +16,11 @@ is a test or a CI check that fails when a change makes it worse (ADR-114).
 | Restore git | `crates/rein-daemon/src/threads.rs` (`restoring_fifty_threads_runs_no_git`) | Restoring 50 threads over 5 checkouts runs any git. |
 | Helper deadlines | `process_tree.rs`, `fs/git_diff.rs`, `worktrees/tests.rs`, `tests/daemon.rs` (`a_wedged_git_status_never_holds_the_file_tree`) | A git, `kill` or streaming listing outlives its deadline, or a folder listing waits on a stuck `git status`. |
 | Background starts | `rein-harness` `versions.rs`, `rein-mcp` `upstream/mod.rs`, `account_limits/poller.rs` | A session start re-runs `--version` within a minute, a broken MCP server restarts more than 5 times on its own, or account limits are read with no client connected. |
+| Hidden-window event queue | `apps/ui/src/lib/store/appStore.flush.test.ts` | A hidden window waits for an animation frame to fold live events, or its queue passes 512 events. |
+| Unclaimed binary frames | `apps/ui/src/features/attachments/frames.test.ts` | Terminal output is held for no listener, or held frames pass 2,048 frames, 32 MB or 10 seconds per connection. |
+| Saving a streaming thread | `apps/ui/src/lib/store/cache/threadCache.test.ts` | A save redacts more than the turns that changed, or its byte count differs from the saved JSON. |
+| Fork lookup | `apps/ui/src/lib/fork.test.ts` | Finding the newest forkable turn reads each row more than a fixed number of times. |
+| Secure transport tick | `apps/ui/src/lib/client/secure.test.ts` | A quiet connection ticks faster than every 250 ms (500 ms hidden), or traffic does not bring the 50 ms tick back. |
 | Startup bundle | `apps/ui/scripts/bundle-report.mjs`, budget in `apps/ui/scripts/bundle-budget.json`; tested by `apps/ui/src/test/bundleReport.test.ts` | What `index.html` loads before the app draws passes the gzip budget, or the report could not find the files it names. |
 
 Run the bundle report after a build:
@@ -63,6 +68,11 @@ otherwise load it lazily (see below).
   connection's loop. A burst of identical requests shares one computation
   (`coalesce::Coalescer`); the worktree listing is reused for 20 s while nothing it reads outside
   git changed.
+- **Nothing grows while the app is left open (ADR-126).** A hidden window folds live events on a
+  timer instead of waiting for frames it never gets. Binary frames, IDE workspaces, the saved
+  copy's bookkeeping and the small per-thread memories are capped or dropped with what they
+  describe, and clocks, polls and the secure transport's tick slow down or stop when nothing is
+  shown or moving.
 - **A thread opens where you left it.** The stream is keyed by thread: another thread opens at its
   end, and one you go back to lands on the turn you left, measured rows included. Places are kept
   per computer and anchored to a row, so a thread whose log changed meanwhile never lands on
