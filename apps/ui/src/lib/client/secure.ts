@@ -930,6 +930,8 @@ export class SecureTransport implements Transport {
         this.reportFailure(error);
         return;
       }
+      // A new path probes and handshakes on the core's tick: tick fast.
+      this.noteTraffic();
       const queued = this.outbound[index]?.splice(0) ?? [];
       for (const packet of queued) this.sendPathPacket(index, socket, packet);
     };
@@ -1057,6 +1059,8 @@ export class SecureTransport implements Transport {
   private onRedial(index: number): void {
     // Whatever the old socket still had queued belongs to a dead channel.
     this.outbound[index] = [];
+    // The re-dialed path's handshake runs on the core's tick: tick fast.
+    this.noteTraffic();
     queueMicrotask(() => {
       if (this.closedByUs || this.notifiedClose || !this.wasm) return;
       // A re-dial is a good moment to pick up addresses the machine has

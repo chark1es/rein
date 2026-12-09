@@ -924,6 +924,18 @@ describe("secure transport on resume (ADR-113)", () => {
         (core.callbacks.frame as (value: string) => void)("{}");
         expect(transport.tickDelayForTests()).toBe(50);
 
+        // A path the engine re-dials handshakes on the tick: fast at once,
+        // and again when its socket opens.
+        await vi.advanceTimersByTimeAsync(ACTIVE_TICK_WINDOW_MS + IDLE_TICK_MS);
+        expect(transport.tickDelayForTests()).toBe(IDLE_TICK_MS);
+        (core.callbacks.redial as (index: number) => void)(0);
+        expect(transport.tickDelayForTests()).toBe(50);
+        await vi.advanceTimersByTimeAsync(0);
+        await vi.advanceTimersByTimeAsync(ACTIVE_TICK_WINDOW_MS + IDLE_TICK_MS);
+        expect(transport.tickDelayForTests()).toBe(IDLE_TICK_MS);
+        (FakeSocket.instances.at(-1) as FakeSocket).accept();
+        expect(transport.tickDelayForTests()).toBe(50);
+
         // Hidden and quiet: slower still.
         visibility = "hidden";
         await vi.advanceTimersByTimeAsync(ACTIVE_TICK_WINDOW_MS + IDLE_TICK_MS);
