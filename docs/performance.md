@@ -11,6 +11,9 @@ is a test or a CI check that fails when a change makes it worse (ADR-114).
 | Folding a thread's journal | `apps/ui/src/lib/store/projection.perf.test.ts` | Folding 64,000 events (800 turns) one at a time takes over 1.5 s, or a streamed token changes any turn or item other than its own. |
 | Streaming render | `apps/ui/src/components/thread/streamRenders.dom.test.tsx` | A token redraws the sidebar, another turn's message, or anything for a thread that is not on screen. |
 | Markdown while streaming | `apps/ui/src/lib/markdownBlocks.test.tsx` | Splitting a reply into blocks renders anything different from the whole reply, at any point of a stream. |
+| Daemon write path | `crates/rein-daemon/src/threads/tests/write_path.rs` | A reply streamed as 10,000 chunks costs over 100 journal commits, 20 thread-row writes or 20 summaries, or the journaled text differs from what was streamed (ADR-124). |
+| Idle threads on the tick | `write_path.rs` (`a_quiet_settled_thread_is_left_to_the_slow_lane`) | A settled thread that waits on nothing is re-checked on a tick between slow-lane passes. |
+| Journal storage | `crates/rein-core/src/store/sqlite.rs`, `crates/rein-daemon/src/journal.rs` tests | The journal opens without write-ahead logging, an unchanged thread row is rewritten, a replaced summary below the horizon survives compaction, or the auto-resume check decodes finished schedules. |
 | Worktree listing git | `crates/rein-daemon/src/worktrees/tests.rs` (`a_burst_of_worktree_listings_runs_git_once`) | Ten concurrent listings run more git than one, a repeat with nothing changed runs any, or a workspace probe takes more than one git (ADR-125). |
 | Git status reads | `crates/rein-daemon/src/git_actions/tests.rs` (`a_burst_of_status_requests_shares_its_git_reads`) | Ten concurrent status requests cost more than two reads, or a write right after a read is missed. |
 | Restore git | `crates/rein-daemon/src/threads.rs` (`restoring_fifty_threads_runs_no_git`) | Restoring 50 threads over 5 checkouts runs any git. |
@@ -80,6 +83,11 @@ otherwise load it lazily (see below).
   end, and one you go back to lands on the turn you left, measured rows included. Places are kept
   per computer and anchored to a row, so a thread whose log changed meanwhile never lands on
   another turn or past its end.
+- **The daemon writes in batches.** Streamed text is gathered for up to 50 ms before it is
+  journaled, so a reply costs a few commits a second; the journal runs in write-ahead-log mode
+  and does not wait for the disk on every commit; a thread row and its summary are written only
+  when they change; and summaries a newer one replaced are compacted (ADR-124). The tick checks a
+  settled, idle thread every 4 seconds instead of four times a second.
 
 ## Measured on this change
 

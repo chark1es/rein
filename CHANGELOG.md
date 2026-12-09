@@ -162,6 +162,15 @@ All notable changes to rein are recorded here. The format follows
 
 ### Changed
 
+- **A streaming reply no longer writes to disk on every word.** The daemon gathers streamed text
+  for up to 50 ms and saves it in one go, keeps its database in write-ahead-log mode so a save
+  does not wait for the disk, and rewrites a thread's row or sends its summary only when
+  something in it changed. A reply streamed as 10,000 chunks now costs a handful of database
+  commits instead of 10,000, and catching up after reconnecting no longer waits behind them.
+  Text still arrives live and in order, word for word. Old thread summaries that a newer one
+  replaced are cleared from the journal every ten minutes, so it stops growing by a row per
+  event. Settled threads cost the daemon's 250 ms timer almost nothing, and the auto-resume check
+  reads only live schedules (ADR-124).
 - **An idle connection does far less work.** A phone or browser used to ping every path to a
   computer four times a second; now the path in use is pinged only after it has been quiet for a
   third of its timeout (any reply or acknowledgement counts), and a standby path every 3 s. An idle

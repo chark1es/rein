@@ -8176,6 +8176,86 @@ record.
 conversation); a TTL that ignores who is still listening (an open PR page would stop updating); deleting
 snapshot blobs by scanning without a lock (a capture can reuse a blob the scan judged unused).
 
+## ADR-124: Streaming text costs a few journal commits a second, not one per token
+
+**Status:** Accepted (2026-12-08).
+
+**Problem.** Every harness event, each streamed text chunk included, was one full journal commit:
+the thread row upserted with about fifteen JSON columns re-serialised (the provider-turn map grew
+by one entry per prompt and was rewritten with all of them), a fresh `ThreadUpserted` summary
+appended and broadcast, all under the daemon-wide emit lock. The journal opened with SQLite's
+defaults, a rollback journal with `synchronous=FULL`, so each of those commits waited for the disk
+several times. Nothing pruned `daemon_wire_events`, so the summaries piled up one per event. The
+250 ms tick built a full `ThreadSummary` for every thread ever created only to compare a handful
+of fields, and the auto-resume check read every schedule row ever written once a second.
+
+**Decision.**
+
+- **Write-ahead log.** A file-backed journal opens in WAL mode with `synchronous=NORMAL` and a
+  5-second busy timeout; a database an older daemon wrote converts the first time it opens. A
+  commit appends to the log without waiting for the disk; the log is synced at checkpoints. A
+  crash of the daemon loses nothing; a power cut can lose the last commits but never corrupts the
+  file. Replays, transcript pages, gaps, searches and turn reads use a pool of four read-only
+  connections (`query_only`), so a reconnecting client never waits for a commit. Writes keep one
+  connection, so sequence numbers only ever increase in commit order. They are not gap-free
+  (compaction below removes rows), and nothing needs them to be: a client only compares a cursor
+  with the sequences it is sent. A write waits up to 10 minutes for that connection (sqlx's
+  default is 30 s), so a long one-time job on it, like the index build below, makes appends
+  wait instead of fail. An in-memory journal keeps one connection for both.
+- **Text is gathered.** When a text chunk arrives, the harness pump reads what follows for up to
+  50 ms or 16 KiB and applies it as one chunk. The first event that is not text ends the window
+  and is applied right after, so order never changes; the text is the exact concatenation, which
+  every client already folds by appending. A completion, tool call, approval or error is never
+  delayed by more than the window it ends. The first-token time is when the first piece was
+  read, not when the window closed. A shutdown ends every window at once: each pump applies the
+  text it holds (and any already waiting) before the shutdown settles its turn and stops it,
+  waiting at most 100 ms, so a reply a restart interrupts keeps every word it streamed. A pump
+  counts itself as holding text before it checks for a shutdown, and the shutdown marks itself
+  before it reads the count, so one of them always sees the other. Text that no turn owns (late
+  output, or a chunk read after the shutdown finished waiting) is dropped without changing the
+  thread's agent state.
+- **Unchanged is not rewritten.** The journal keeps a fingerprint (SHA-256, 128 bits) of each
+  thread row's column values and one per provider turn, as it last committed them, and writes
+  only what changed. The thread's entry is taken out for the length of each write and put back
+  only once its outcome is known, so a write that fails, or whose future is dropped even after
+  its commit, leaves no fingerprint, and a direct `UPDATE` drops it too: the next write is a
+  full one. An append with nothing to write commits nothing. The
+  manager keeps a fingerprint of the summary it last published (not the summary) and appends
+  `ThreadUpserted` only when the new one prints differently; the tick still publishes what the clock moves.
+- **Provider turns get their own table.** `daemon_provider_turns` holds one row per prompt, written
+  once; a rewind deletes the removed turns' rows. The old JSON column is set to NULL on a
+  thread's next write, after its turns moved to the table, and still read until then.
+- **Replaced summaries are compacted.** Every ten minutes the tick removes `ThreadUpserted` rows a
+  newer summary of the same thread replaced, among events more than 10,000 behind the head
+  (five times the 2,000-event replay cap of ADR-094), 2,000 per statement. The newest summary of
+  every thread is never removed, so a replay from any cursor still ends at each thread's current
+  row, and a client away for longer than the replay cap reloads as before. Transcripts never read
+  summaries. A partial index on summaries keeps the walk off the streamed text. Building it parses
+  every row once: 0.45 s for a million rows with a warm cache, and 7 to 10 s for ten million
+  (6.85 GB) after dropping the file from the page cache, on the development machine's disk. So it
+  is not built at open: the first compaction builds it, in its own task, and later opens find it.
+  Compaction never runs on the tick itself.
+- **The tick works out signatures directly.** The fields it compares are computed without building
+  the summary (every test asserts the two agree). A settled thread that is not running, waits on
+  nothing and has no snooze to end is checked every 16th tick (4 seconds) instead of every tick,
+  unless its signature was cleared or the Labs file-restore switch moved; the working-children
+  count skips the own-wait lookups settled threads never use. The auto-resume check selects only
+  live schedules, through an index on `(state, resume_at)`.
+
+**Measured** (`threads::tests::write_path`, a 10,000-chunk reply on a file-backed journal; budget in
+docs/performance.md). See the pull request for before and after numbers.
+
+**Rejected.** Deferring the journal write but broadcasting at once (a client would hold events
+the journal could lose, and sequence numbers come from the append); pruning streamed deltas
+after their message completes (an interrupted reply has no completed message, and transcripts
+read them); a per-thread "next clock change" for the tick (every time-based field would need to
+report one, and missing one freezes a row); `synchronous=OFF` (a power cut could corrupt the
+file).
+
+**Downgrade.** An older daemon reading a journal this one wrote finds an empty provider-turn
+column for threads written since, so their next rewind falls back to a handoff instead of a
+native rewind. Nothing else changes for it.
+
 ## ADR-125: Helper processes are bounded, shared and never on a socket's loop
 
 **Status:** Accepted (2026-12-08).

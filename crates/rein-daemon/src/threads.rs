@@ -283,6 +283,97 @@ pub trait WakeupSource: Send + Sync {
 /// minute).
 const SETTLEMENT_SWEEP_INTERVAL: chrono::TimeDelta = chrono::TimeDelta::seconds(60);
 
+/// How long streamed text is gathered into one event before it is applied
+/// (ADR-124). Short enough to read as live; long enough that a reply costs
+/// a few commits a second instead of one per token.
+const TEXT_GATHER_WINDOW: Duration = Duration::from_millis(50);
+
+/// The most text one gathered event carries.
+const TEXT_GATHER_BYTES: usize = 16 * 1024;
+
+/// A fingerprint of a summary as clients receive it, or `None` when it cannot
+/// be serialised (then it is always published).
+fn summary_print(summary: &ThreadSummary) -> Option<[u8; 16]> {
+    serde_json::to_vec(summary)
+        .ok()
+        .map(|bytes| crate::journal::fingerprint(&bytes))
+}
+
+/// How long a shutdown waits for pumps to apply the text they were
+/// gathering, so a reply cut off by a restart keeps every word it streamed
+/// (ADR-124).
+const GATHER_FLUSH_WAIT: Duration = Duration::from_millis(100);
+
+/// Pumps holding streamed text they have read but not applied yet.
+///
+/// A shutdown waits (briefly) for the count to reach zero before it settles
+/// turns and stops the pumps, so gathered text is journaled, not dropped.
+#[derive(Debug, Default)]
+struct GatherCount {
+    holding: AtomicUsize,
+    idle: tokio::sync::Notify,
+}
+
+impl GatherCount {
+    /// Counts one pump as holding text until the guard is dropped.
+    fn enter(self: &Arc<Self>) -> GatherGuard {
+        self.holding.fetch_add(1, Ordering::SeqCst);
+        GatherGuard(Arc::clone(self))
+    }
+
+    /// Waits until no pump holds unapplied text, or `limit` passes.
+    async fn wait_idle(&self, limit: Duration) {
+        let _ = tokio::time::timeout(limit, async {
+            loop {
+                let idle = self.idle.notified();
+                tokio::pin!(idle);
+                idle.as_mut().enable();
+                if self.holding.load(Ordering::SeqCst) == 0 {
+                    return;
+                }
+                idle.await;
+            }
+        })
+        .await;
+    }
+}
+
+/// One pump's hold on [`GatherCount`], released when its text is applied
+/// (or dropped with the event, wherever the event goes).
+struct GatherGuard(Arc<GatherCount>);
+
+impl Drop for GatherGuard {
+    fn drop(&mut self) {
+        self.0.holding.fetch_sub(1, Ordering::SeqCst);
+        self.0.idle.notify_waiters();
+    }
+}
+
+/// Text the pump gathered in this iteration: when its first chunk was read
+/// (the first-token time), and the hold a shutdown waits on.
+struct Gathered {
+    read_at: DateTime<Utc>,
+    _hold: GatherGuard,
+}
+
+/// How often the tick removes thread summaries a newer one replaced
+/// (ADR-124).
+const COMPACTION_INTERVAL: chrono::TimeDelta = chrono::TimeDelta::minutes(10);
+
+/// The newest journal events compaction never touches. Five times the
+/// longest gap a subscribe replays (ADR-094): a client away for less than
+/// that replays exactly what it missed, and one away for longer reloads.
+const COMPACTION_KEEP_RECENT: u64 = 10_000;
+
+/// Summaries removed per statement, and statements per compaction, so one
+/// pass holds the writer for milliseconds at a time.
+const COMPACTION_BATCH: usize = 2_000;
+const COMPACTION_BATCHES: usize = 25;
+
+/// How often, in ticks, the tick re-checks a quiet settled thread (ADR-124).
+/// At the 250 ms tick that is every 4 seconds.
+const QUIET_RECHECK_TICKS: u64 = 16;
+
 /// Answers whether an outside grant's token family is still live.
 ///
 /// The daemon installs its OAuth store behind this trait, so the thread manager
@@ -851,6 +942,21 @@ struct Inner {
     /// file restore does. Each record holds the same handle, so a summary
     /// reflects a saved change without touching every open thread.
     file_rewind: Arc<AtomicBool>,
+    /// Bumped by anything that changes every thread's summary without an
+    /// event (the Labs switch above), so the tick re-checks quiet threads at
+    /// once instead of on its slow lane (ADR-124).
+    quiet_epoch: AtomicU64,
+    /// Ticks since the manager opened; every [`QUIET_RECHECK_TICKS`]th one
+    /// re-checks quiet threads too.
+    ticks: AtomicU64,
+    /// Turns true when the manager shuts down, so a pump gathering text ends
+    /// its window at once and applies what it holds (ADR-124).
+    closing: tokio::sync::watch::Sender<bool>,
+    /// Pumps holding gathered text a shutdown waits for.
+    gathering: Arc<GatherCount>,
+    /// A longer text window for tests that must act inside one.
+    #[cfg(test)]
+    gather_window: std::sync::Mutex<Option<Duration>>,
     /// A test-only failure a coming journal append reports: the number of
     /// appends to let through first, and the message.
     append_failure: std::sync::Mutex<Option<(usize, String)>>,
@@ -928,6 +1034,10 @@ struct Inner {
     waits_stopped: std::sync::Mutex<HashSet<String>>,
     /// When the auto-settle sweep last ran.
     last_settlement_sweep: std::sync::Mutex<Option<DateTime<Utc>>>,
+    /// When the tick last compacted the journal's replaced summaries.
+    last_compaction: std::sync::Mutex<Option<DateTime<Utc>>>,
+    /// A compaction pass is running in its own task.
+    compacting: AtomicBool,
     /// Set when something the sweep reads changed (a turn ended, a setting
     /// changed), so the next tick sweeps at once.
     settlement_sweep_requested: AtomicBool,
@@ -1014,6 +1124,9 @@ struct Inner {
     /// How many waiters a busy session's control changes started.
     #[cfg(test)]
     controls_waiters: AtomicUsize,
+    /// How many times the tick left a quiet thread to its slow lane.
+    #[cfg(test)]
+    quiet_skips: AtomicUsize,
     /// How many source waits a broken copy left to the backstop (tests read
     /// it to prove the copy's own release, not the backstop, freed the source).
     #[cfg(test)]
@@ -1499,6 +1612,15 @@ struct ThreadRecord {
     pump: Option<JoinHandle<()>>,
     pending_approvals: BTreeMap<String, PendingApproval>,
     last_signature: Option<SummarySignature>,
+    /// A fingerprint of the summary this thread last published (ADR-124).
+    ///
+    /// An append whose summary prints the same (every streamed delta, for
+    /// one) publishes no `ThreadUpserted`: a client already has it. `None`
+    /// until the first publish after a start, so that one always goes out.
+    last_published: Option<[u8; 16]>,
+    /// The quiet epoch the tick last found this thread unchanged under, while
+    /// it was quiet (see [`ThreadRecord::is_quiet`]).
+    quiet_since_epoch: Option<u64>,
     /// The most recent turn whose dead transport was already published as one
     /// error row.
     ///
@@ -3581,25 +3703,7 @@ impl ThreadRecord {
             }),
             pinned: state.pinned(),
             snoozed_until: snoozed.then_some(state.snoozed_until).flatten(),
-            lifecycle: Box::new(rein_protocol::ThreadLifecycleView {
-                section: Some(rein_core::section(state, now, settings)),
-                created_at: Some(state.created_at),
-                settled_override: state.settled_override,
-                settled_at: state.settled_at,
-                unsettled_at: state.unsettled_at,
-                pinned_at: state.pinned_at,
-                pin_order_key: state.pin_order_key.clone(),
-                active_order_key: state.active_order_key.clone(),
-                snooze_until: state.snoozed_until,
-                snoozed_at: state.snoozed_at,
-                auto_settle_disabled_at: state.auto_settle_disabled_at,
-                working,
-                last_user_message_at: state.last_user_message_at,
-                last_turn_requested_at: state.last_turn_requested_at,
-                last_turn_completed_at: state.last_turn_completed_at,
-                returned_at: state.returned_at,
-                last_visited_at: state.last_visited_at,
-            }),
+            lifecycle: Box::new(self.lifecycle_view(settings, now, working)),
             last_activity: self.state.last_activity,
             agent_state: self.state.agent_state,
             usage: self.meta.usage.clone(),
@@ -3615,23 +3719,8 @@ impl ThreadRecord {
             unread: rein_core::is_unread(state),
             resume_at: self.resume_at,
             limit: self.limit.clone(),
-            rewind: {
-                let advertised = rein_harness::rewind_method(self.meta.harness);
-                // The summary advertises the method the request will really
-                // use: an imported conversation or a thread with no provider
-                // session yet cannot name a native boundary.
-                if advertised == rein_protocol::RewindMethod::Native
-                    && (self.meta.imported.is_some() || self.meta.resume_id.is_none())
-                {
-                    rein_protocol::RewindMethod::Handoff
-                } else {
-                    advertised
-                }
-            },
-            // File restore is a Labs feature, off by default: the summary must
-            // never offer it while the switch is off.
-            file_rewind: self.linked_worktree
-                && self.file_rewind.load(std::sync::atomic::Ordering::SeqCst),
+            rewind: self.rewind_method(),
+            file_rewind: self.offers_file_rewind(),
             queued_count: self.meta.queued.len() as u32,
             queue_revision: self.queue_revision,
             active_turn_id: self.active.as_ref().map(|active| active.turn_id.clone()),
@@ -3692,8 +3781,105 @@ impl ThreadRecord {
         }
     }
 
+    /// The section, order and lifecycle times the summary carries.
+    fn lifecycle_view(
+        &self,
+        settings: &LifecycleSettings,
+        now: DateTime<Utc>,
+        working: bool,
+    ) -> rein_protocol::ThreadLifecycleView {
+        let state = &self.state;
+        rein_protocol::ThreadLifecycleView {
+            section: Some(rein_core::section(state, now, settings)),
+            created_at: Some(state.created_at),
+            settled_override: state.settled_override,
+            settled_at: state.settled_at,
+            unsettled_at: state.unsettled_at,
+            pinned_at: state.pinned_at,
+            pin_order_key: state.pin_order_key.clone(),
+            active_order_key: state.active_order_key.clone(),
+            snooze_until: state.snoozed_until,
+            snoozed_at: state.snoozed_at,
+            auto_settle_disabled_at: state.auto_settle_disabled_at,
+            working,
+            last_user_message_at: state.last_user_message_at,
+            last_turn_requested_at: state.last_turn_requested_at,
+            last_turn_completed_at: state.last_turn_completed_at,
+            returned_at: state.returned_at,
+            last_visited_at: state.last_visited_at,
+        }
+    }
+
+    /// The rewind method the summary advertises: the one the request will
+    /// really use. An imported conversation or a thread with no provider
+    /// session yet cannot name a native boundary.
+    fn rewind_method(&self) -> rein_protocol::RewindMethod {
+        let advertised = rein_harness::rewind_method(self.meta.harness);
+        if advertised == rein_protocol::RewindMethod::Native
+            && (self.meta.imported.is_some() || self.meta.resume_id.is_none())
+        {
+            rein_protocol::RewindMethod::Handoff
+        } else {
+            advertised
+        }
+    }
+
+    /// File restore is a Labs feature, off by default: the summary must
+    /// never offer it while the switch is off.
+    fn offers_file_rewind(&self) -> bool {
+        self.linked_worktree && self.file_rewind.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// The part of the summary the tick compares, worked out directly
+    /// (ADR-124): the tick runs four times a second for every thread, and
+    /// building the whole summary (titles, model lists, usage) only to
+    /// compare these fields was most of its cost.
     fn signature(&self, settings: &LifecycleSettings, now: DateTime<Utc>) -> SummarySignature {
-        SummarySignature::of(&self.summary(settings, now))
+        let state = &self.state;
+        let working = rein_core::working_with_grace(state, now, settings);
+        let signature = SummarySignature {
+            tab: tab_for(state, now, settings),
+            lifecycle: self.lifecycle_view(settings, now, working),
+            pinned: state.pinned(),
+            needs_attention: needs_attention(state, now, settings),
+            pending_guest_requests: state.pending_guest_requests,
+            unread: rein_core::is_unread(state),
+            agent_state: state.agent_state,
+            snoozed_until: is_snoozed(state, now)
+                .then_some(state.snoozed_until)
+                .flatten(),
+            resume_at: self.resume_at,
+            limit: self.limit.clone(),
+            rewind: self.rewind_method(),
+            file_rewind: self.offers_file_rewind(),
+            waits: self.waits.current().to_vec(),
+        };
+        // Every test checks the shortcut against the summary it stands for.
+        #[cfg(test)]
+        assert_eq!(
+            signature,
+            SummarySignature::of(&self.summary(settings, now)),
+            "the signature matches the summary's"
+        );
+        signature
+    }
+
+    /// Whether the tick can leave this thread to its slow lane (ADR-124).
+    ///
+    /// A settled thread that is not running, waits on nothing and has no
+    /// snooze still to end changes its summary only through an event (which
+    /// publishes it itself), through a change that clears `last_signature`,
+    /// or through the Labs switch (which moves the epoch). The slow lane
+    /// still re-checks it every [`QUIET_RECHECK_TICKS`] ticks, so anything
+    /// else that moves it is published within seconds, not never.
+    fn is_quiet(&self, now: DateTime<Utc>, epoch: u64) -> bool {
+        self.quiet_since_epoch == Some(epoch)
+            && self.last_signature.is_some()
+            && self.state.is_settled()
+            && !self.state.phase.is_active()
+            && self.active.is_none()
+            && self.state.snoozed_until.is_none_or(|until| until <= now)
+            && self.waits.current().is_empty()
     }
 
     /// The bounded handoff for a thread whose next session has no native
@@ -5166,6 +5352,12 @@ impl ThreadManager {
             rewind_lock: Arc::new(Mutex::new(())),
             restore_reservations: std::sync::Mutex::new(Vec::new()),
             file_rewind: Arc::new(AtomicBool::new(false)),
+            quiet_epoch: AtomicU64::new(0),
+            ticks: AtomicU64::new(0),
+            closing: tokio::sync::watch::channel(false).0,
+            gathering: Arc::default(),
+            #[cfg(test)]
+            gather_window: std::sync::Mutex::new(None),
             append_failure: std::sync::Mutex::new(None),
             emit_lock: Arc::new(Mutex::new(())),
             threads: Mutex::new(HashMap::new()),
@@ -5199,6 +5391,8 @@ impl ThreadManager {
             retiring_sessions: std::sync::Mutex::new(tokio::task::JoinSet::new()),
             waits_stopped: std::sync::Mutex::new(HashSet::new()),
             last_settlement_sweep: std::sync::Mutex::new(None),
+            last_compaction: std::sync::Mutex::new(None),
+            compacting: AtomicBool::new(false),
             settlement_sweep_requested: AtomicBool::new(false),
             pull_request_refresh: std::sync::Mutex::new(None),
             settle_hooks_after_restart: AtomicBool::new(true),
@@ -5226,6 +5420,8 @@ impl ThreadManager {
             fork_copy_backstop_fired: AtomicUsize::new(0),
             #[cfg(test)]
             controls_waiters: AtomicUsize::new(0),
+            #[cfg(test)]
+            quiet_skips: AtomicUsize::new(0),
             #[cfg(test)]
             fork_publish_pause: std::sync::Mutex::new(None),
             #[cfg(test)]
@@ -6553,6 +6749,8 @@ impl ThreadManager {
             pump: None,
             pending_approvals: BTreeMap::new(),
             last_signature: None,
+            last_published: None,
+            quiet_since_epoch: None,
             transport_error_reported: None,
             queue_revision: 0,
             held_promotions: Vec::new(),
@@ -6832,6 +7030,8 @@ impl ThreadManager {
             pump: None,
             pending_approvals: BTreeMap::new(),
             last_signature: None,
+            last_published: None,
+            quiet_since_epoch: None,
             transport_error_reported: None,
             queue_revision: 0,
             held_promotions: Vec::new(),
@@ -7385,6 +7585,8 @@ impl ThreadManager {
             pump: None,
             pending_approvals: BTreeMap::new(),
             last_signature: None,
+            last_published: None,
+            quiet_since_epoch: None,
             transport_error_reported: None,
             queue_revision: 0,
             held_promotions: Vec::new(),
@@ -7425,6 +7627,7 @@ impl ThreadManager {
         // thread that never exists. The record starts with the signature of the
         // summary it is about to publish, so only this fork publishes it.
         record.last_signature = Some(SummarySignature::of(&summary));
+        record.last_published = summary_print(&summary);
         wire.push(Event::ThreadUpserted(summary.clone()));
         let fork_meta = record.meta.clone();
         let handle: ThreadHandle = Arc::new(Mutex::new(record));
@@ -12008,9 +12211,14 @@ impl ThreadManager {
     /// new value. While it is off, [`Self::rewind_thread`] refuses
     /// `restore_files` and the summary reports file rewind as unavailable.
     pub fn set_file_rewind_enabled(&self, enabled: bool) {
-        self.inner
+        let previous = self
+            .inner
             .file_rewind
-            .store(enabled, std::sync::atomic::Ordering::SeqCst);
+            .swap(enabled, std::sync::atomic::Ordering::SeqCst);
+        if previous != enabled {
+            // Every summary's file-restore promise changed: no thread is quiet.
+            self.inner.quiet_epoch.fetch_add(1, Ordering::SeqCst);
+        }
     }
 
     /// Whether **Revert files too** is turned on for this machine.
@@ -12707,7 +12915,14 @@ impl ThreadManager {
 
     /// Stops the ticker, interrupts live turns and shuts every harness session.
     pub async fn shutdown(&self) {
-        self.inner.closed.store(true, Ordering::Relaxed);
+        // SeqCst, paired with the pump's count-then-check in the gather path:
+        // either the pump sees `closed`, or this shutdown sees its hold.
+        self.inner.closed.store(true, Ordering::SeqCst);
+        // A pump in the middle of a text window applies what it gathered
+        // before its turn is settled and its session stopped below: the reply
+        // the next start continues (ADR-117) keeps every word it streamed.
+        self.inner.closing.send_replace(true);
+        self.inner.gathering.wait_idle(GATHER_FLUSH_WAIT).await;
         if let Some(handle) = self
             .inner
             .ticker
@@ -13482,6 +13697,75 @@ impl Inner {
         }
     }
 
+    /// Gathers the text that follows `text` on `stream` into one chunk
+    /// (ADR-124).
+    ///
+    /// Reads for at most [`TEXT_GATHER_WINDOW`] or until the chunk reaches
+    /// [`TEXT_GATHER_BYTES`]. The first event that is not text ends the window
+    /// and is left in `lookahead`, to be applied next; a stream end sets
+    /// `ended`. The text is the exact concatenation, in order, so a client
+    /// that folds deltas by appending sees the same message.
+    ///
+    /// A shutdown (`closing`) ends the window at once: the text already read,
+    /// and any already waiting on the stream, is returned to be applied.
+    async fn gather_text(
+        stream: &mut futures::stream::BoxStream<'static, HarnessEvent>,
+        mut text: String,
+        lookahead: &mut Option<HarnessEvent>,
+        ended: &mut bool,
+        closing: &mut tokio::sync::watch::Receiver<bool>,
+        window: Duration,
+    ) -> HarnessEvent {
+        let deadline = tokio::time::Instant::now() + window;
+        let mut closed = *closing.borrow();
+        while text.len() < TEXT_GATHER_BYTES {
+            let read = if closed {
+                // Only what is already there: a closing pump never waits.
+                match futures::FutureExt::now_or_never(stream.next()) {
+                    Some(read) => Ok(read),
+                    None => break,
+                }
+            } else {
+                // `next` is cancel-safe (a channel receiver): a window that
+                // ends never loses the event it was waiting for.
+                tokio::select! {
+                    biased;
+                    _ = closing.wait_for(|closing| *closing) => {
+                        closed = true;
+                        continue;
+                    }
+                    read = tokio::time::timeout_at(deadline, stream.next()) => read,
+                }
+            };
+            match read {
+                Ok(Some(HarnessEvent::TextDelta { text: more })) => text.push_str(&more),
+                Ok(Some(other)) => {
+                    *lookahead = Some(other);
+                    break;
+                }
+                Ok(None) => {
+                    *ended = true;
+                    break;
+                }
+                Err(_) => break,
+            }
+        }
+        HarnessEvent::TextDelta { text }
+    }
+
+    /// How long the pump gathers text: [`TEXT_GATHER_WINDOW`], or a test's.
+    fn gather_window(&self) -> Duration {
+        #[cfg(test)]
+        if let Some(window) = *self
+            .gather_window
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+        {
+            return window;
+        }
+        TEXT_GATHER_WINDOW
+    }
+
     /// Applies `domain`, appends both logs, runs `commit`, then broadcasts.
     ///
     /// The append is the decision; `commit` is another durable half of the same
@@ -13547,7 +13831,14 @@ impl Inner {
             self.request_settlement_sweep();
         }
         let summary = record.summary(&self.options.settings, self.now());
-        wire.push(Event::ThreadUpserted(summary.clone()));
+        // A client already holds an identical summary: a streamed delta, a
+        // tool update or a plan that moved nothing in the thread row sends
+        // none (ADR-124). The tick still publishes anything the clock moves.
+        let print = summary_print(&summary);
+        let publish = print.is_none() || record.last_published != print;
+        if publish {
+            wire.push(Event::ThreadUpserted(summary.clone()));
+        }
         // The signature is cached only after the append succeeds. A failed
         // write leaves the release (or any other change) in memory but not in
         // the journal, so the next tick must see the difference and publish it
@@ -13589,6 +13880,12 @@ impl Inner {
         commit().await?;
         self.broadcast(&record.meta.thread_id, &wire, &seqs);
         record.last_signature = Some(SummarySignature::of(&summary));
+        // Anything an event changed (a snooze, say) is looked at again by the
+        // next tick before the thread can be quiet.
+        record.quiet_since_epoch = None;
+        if publish {
+            record.last_published = print;
+        }
         let seq = seqs.last().copied().unwrap_or(0);
         Ok((summary, seq))
     }
@@ -14112,6 +14409,8 @@ impl Inner {
                 pump: None,
                 pending_approvals: BTreeMap::new(),
                 last_signature: None,
+                last_published: None,
+                quiet_since_epoch: None,
                 transport_error_reported: None,
                 queue_revision: 0,
                 held_promotions: Vec::new(),
@@ -17577,7 +17876,19 @@ impl Inner {
         // report.
         let mut held_counted = 0usize;
         let mut held_owner: Option<(Arc<TurnDispatch>, u64)> = None;
+        // The event that ended a text window (ADR-124): read from the stream
+        // after the merged text, so it is applied right after it, as if it
+        // had just been read. Anything `pending` or `held` holds was read
+        // before it and goes first.
+        let mut lookahead: Option<HarnessEvent> = None;
+        // The stream ended inside a text window; the merged text is applied
+        // first, then the end.
+        let mut ended = false;
+        let mut closing = self.closing.subscribe();
         loop {
+            // Text gathered in this iteration, applied even when the manager
+            // is closing (see the `closed` check below).
+            let mut gathered: Option<Gathered> = None;
             // Settle held output before anything read after it, so releasing it
             // keeps the adapter's order. A dispatch that left `Claimed` (the
             // write failed, the turn was stopped or settled) never accepted
@@ -17617,6 +17928,12 @@ impl Inner {
             let mut buffered = true;
             let event = if let Some(event) = pending.pop_front() {
                 Some(event)
+            } else if let Some(event) = lookahead.take() {
+                buffered = false;
+                Some(event)
+            } else if ended {
+                buffered = false;
+                None
             } else {
                 buffered = false;
                 match idle_deadline {
@@ -17654,7 +17971,41 @@ impl Inner {
                                 _ = &mut settled => continue,
                             }
                         }
-                        _ => stream.next().await,
+                        _ => match stream.next().await {
+                            // Text keeps coming in small chunks: gather what
+                            // arrives within a short window into one event,
+                            // so a reply costs a journal commit per window,
+                            // not per token (ADR-124).
+                            Some(HarnessEvent::TextDelta { text }) if !dying => {
+                                // Counted first, then `closed` read (both
+                                // SeqCst): a shutdown that already looked at
+                                // the count is seen here, and this chunk is
+                                // applied at once instead of gathering on.
+                                let hold = self.gathering.enter();
+                                let shutting_down = self.closed.load(Ordering::SeqCst);
+                                let read_at = self.now();
+                                let window = if shutting_down {
+                                    Duration::ZERO
+                                } else {
+                                    self.gather_window()
+                                };
+                                let event = Self::gather_text(
+                                    &mut stream,
+                                    text,
+                                    &mut lookahead,
+                                    &mut ended,
+                                    &mut closing,
+                                    window,
+                                )
+                                .await;
+                                gathered = Some(Gathered {
+                                    read_at,
+                                    _hold: hold,
+                                });
+                                Some(event)
+                            }
+                            other => other,
+                        },
                     },
                 }
             };
@@ -17733,7 +18084,10 @@ impl Inner {
                 }
                 continue;
             }
-            if self.closed.load(Ordering::Relaxed) {
+            // Gathered text was read before the shutdown asked the pumps to
+            // stop: it is applied (the shutdown waits for it) and the pump
+            // stops at its next read.
+            if self.closed.load(Ordering::Relaxed) && gathered.is_none() {
                 break;
             }
             if dying {
@@ -18302,7 +18656,11 @@ impl Inner {
                 }
                 HarnessEvent::TextDelta { text } => {
                     if let Some(active) = record.active.as_mut() {
-                        active.meter.first_token(now);
+                        // A gathered chunk's first token arrived when its
+                        // first piece was read, not when the window closed.
+                        active.meter.first_token(
+                            gathered.as_ref().map_or(now, |gathered| gathered.read_at),
+                        );
                         active.meter.note_text(text.len());
                         if !text.is_empty() {
                             active.saw_work = true;
@@ -18317,7 +18675,10 @@ impl Inner {
                             text,
                         });
                     }
-                    if record.state.agent_state != AgentState::Thinking {
+                    // Text no turn owns (late output after a settle, or a
+                    // chunk a shutdown left behind) changes nothing: it is
+                    // not shown, so the thread does not start "thinking".
+                    if record.active.is_some() && record.state.agent_state != AgentState::Thinking {
                         domain.push(ThreadEvent::AgentStateChanged {
                             state: AgentState::Thinking,
                             at: now,
@@ -20898,18 +21259,24 @@ impl Inner {
                 SessionSlot::Live { generation, .. } => Some(*generation),
                 _ => None,
             };
-            let pull_requests = source
-                .map(|source| source.watched_pull_requests(&record.meta.thread_id))
-                .unwrap_or_default();
-            let wakeups = self
-                .wakeups
-                .get()
-                .map(|wakeups| wakeups.wakeups_for(&record.meta.thread_id))
-                .unwrap_or_default();
-            let own = record.waits.own_waits(now, live, &pull_requests, &wakeups);
-            let watched = source.is_some_and(|source| source.is_watched(&record.meta.thread_id));
-            if !record.state.is_settled() && (watched || !own.is_empty()) {
-                held.insert(id.clone());
+            // A settled thread is never held by its own waits, so they are
+            // not worked out for it: most threads are settled, and this runs
+            // on every tick (ADR-124).
+            if !record.state.is_settled() {
+                let pull_requests = source
+                    .map(|source| source.watched_pull_requests(&record.meta.thread_id))
+                    .unwrap_or_default();
+                let wakeups = self
+                    .wakeups
+                    .get()
+                    .map(|wakeups| wakeups.wakeups_for(&record.meta.thread_id))
+                    .unwrap_or_default();
+                let own = record.waits.own_waits(now, live, &pull_requests, &wakeups);
+                let watched =
+                    source.is_some_and(|source| source.is_watched(&record.meta.thread_id));
+                if watched || !own.is_empty() {
+                    held.insert(id.clone());
+                }
             }
             nodes.push(Node {
                 parent: record
@@ -20960,6 +21327,78 @@ impl Inner {
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = children;
     }
 
+    /// Removes replaced thread summaries older than the replay window, at
+    /// most every [`COMPACTION_INTERVAL`] (ADR-124).
+    ///
+    /// Every append used to add a summary and nothing removed one, so the
+    /// journal grew by a row per event forever.
+    ///
+    /// The pass runs in its own task, so the tick never waits for it: the
+    /// first one on a database also builds the summary index (ADR-124).
+    async fn compact_journal_if_due(self: &Arc<Self>) {
+        let now = self.now();
+        {
+            let mut last = self
+                .last_compaction
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if last.is_some_and(|at| {
+                let elapsed = now - at;
+                elapsed >= chrono::TimeDelta::zero() && elapsed < COMPACTION_INTERVAL
+            }) {
+                return;
+            }
+            *last = Some(now);
+        }
+        if self.compacting.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let inner = Arc::clone(self);
+        tokio::spawn(async move {
+            inner.compact_journal().await;
+            inner.compacting.store(false, Ordering::SeqCst);
+        });
+    }
+
+    /// One compaction pass: replaced summaries below the horizon, in batches.
+    async fn compact_journal(&self) {
+        let head = match self.journal.head().await {
+            Ok(head) => head,
+            Err(error) => {
+                tracing::warn!(%error, "could not read the journal head for compaction");
+                return;
+            }
+        };
+        let Some(through) = head.checked_sub(COMPACTION_KEEP_RECENT) else {
+            return;
+        };
+        let mut removed = 0;
+        for _ in 0..COMPACTION_BATCHES {
+            if self.closed.load(Ordering::Relaxed) {
+                break;
+            }
+            match self
+                .journal
+                .compact_summaries(through, COMPACTION_BATCH)
+                .await
+            {
+                Ok(batch) => {
+                    removed += batch;
+                    if batch < COMPACTION_BATCH as u64 {
+                        break;
+                    }
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "could not compact the journal's summaries");
+                    break;
+                }
+            }
+        }
+        if removed > 0 {
+            tracing::debug!(removed, through, "compacted replaced thread summaries");
+        }
+    }
+
     async fn tick(self: &Arc<Self>) {
         if self.resync_pending.load(Ordering::Relaxed) && self.resync_retry_due() {
             // The startup read failed; retry before firing anything that would
@@ -20982,27 +21421,43 @@ impl Inner {
             .swap(false, Ordering::Relaxed);
         self.count_working_children(&handles).await;
         self.reap_idle_sessions(&handles).await;
+        // Quiet threads are re-checked on every QUIET_RECHECK_TICKS-th tick
+        // only; the first tick checks everything.
+        let slow_lane = self.ticks.fetch_add(1, Ordering::Relaxed) % QUIET_RECHECK_TICKS == 0;
+        let epoch = self.quiet_epoch.load(Ordering::SeqCst);
 
         for handle in handles {
             if self.closed.load(Ordering::Relaxed) {
                 return;
             }
             let mut record = handle.lock().await;
-            // A wait that ended releases the thread: sweep now so a thread
-            // its last watch held settles promptly, not a minute later.
-            if self.compose_waits(&mut record, self.now()) {
-                self.request_settlement_sweep();
-            }
-            let summary = record.summary(&self.options.settings, self.now());
-            if after_restart && record.state.is_settled() {
-                settled.push(summary.thread_id.clone());
-            }
-            let signature = SummarySignature::of(&summary);
-            if record.last_signature.as_ref() == Some(&signature) {
+            let now = self.now();
+            if !after_restart && !slow_lane && record.is_quiet(now, epoch) {
+                #[cfg(test)]
+                self.quiet_skips.fetch_add(1, Ordering::Relaxed);
                 continue;
             }
+            // A wait that ended releases the thread: sweep now so a thread
+            // its last watch held settles promptly, not a minute later.
+            if self.compose_waits(&mut record, now) {
+                self.request_settlement_sweep();
+            }
+            if after_restart && record.state.is_settled() {
+                settled.push(record.meta.thread_id.clone());
+            }
+            let signature = record.signature(&self.options.settings, now);
+            if record.last_signature.as_ref() == Some(&signature) {
+                // A snooze still to end moves the summary when it ends, with
+                // no event: such a thread is never marked quiet, so the tick
+                // that sees it end publishes it.
+                let snooze_pending = record.state.snoozed_until.is_some_and(|until| until > now);
+                record.quiet_since_epoch = (!snooze_pending).then_some(epoch);
+                continue;
+            }
+            record.quiet_since_epoch = None;
+            let summary = record.summary(&self.options.settings, now);
 
-            let wire = vec![Event::ThreadUpserted(summary)];
+            let wire = vec![Event::ThreadUpserted(summary.clone())];
             let _guard = self.emit_lock.lock().await;
             // The signature is cached only once the projection is durable and
             // published: a failed append must be retried on the next tick
@@ -21015,6 +21470,7 @@ impl Inner {
                 Ok(seqs) => {
                     self.broadcast(&record.meta.thread_id, &wire, &seqs);
                     record.last_signature = Some(signature);
+                    record.last_published = summary_print(&summary);
                 }
                 Err(error) => tracing::warn!(%error, "failed to append derived tab change"),
             }
@@ -21025,6 +21481,7 @@ impl Inner {
         }
 
         self.sweep_settlement_if_due().await;
+        self.compact_journal_if_due().await;
         self.emit_usage_ticks().await;
         self.fire_due_schedules().await;
     }
@@ -21693,6 +22150,7 @@ mod tests {
     mod extras;
     mod lifecycle;
     mod restart_resume;
+    mod write_path;
 
     use rein_harness::FakeHarness;
 
@@ -36606,12 +37064,19 @@ mod tests {
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(pause.clone());
 
         // The first event is read while nothing is held, so it is taken by the
-        // hold without reaching the test's window.
+        // hold without reaching the test's window. Text that arrives together
+        // is gathered into one event (ADR-124), so the second is sent only
+        // once the first is held.
+        let holds = dispatch.held_holds();
         injector
             .send(HarnessEvent::TextDelta {
                 text: "held".into(),
             })
             .await;
+        assert!(
+            wait_until(|| dispatch.held_holds() > holds).await,
+            "the first event was never held"
+        );
         // The second event is read while the hold is non-empty: the pump stops
         // between reading it and applying it, which is the window this test
         // needs.
