@@ -3470,8 +3470,8 @@ async fn deleting_a_task_forgets_its_rate_window_and_lock() {
         .expect("create");
     assert!(fixture.service.take_delivery_slot(&task.task_id).await);
     assert_eq!(fixture.service.inner.deliveries.lock().await.len(), 1);
-    assert!(!lock(&fixture.service.inner.task_locks).is_empty());
 
+    // The delete takes the task's write lock, which used to stay behind.
     fixture.service.delete(&task.task_id).await.expect("delete");
     assert!(fixture.service.inner.deliveries.lock().await.is_empty());
     assert!(lock(&fixture.service.inner.task_locks).is_empty());

@@ -1871,7 +1871,7 @@ mod tests {
             &approvals,
             &[HarnessEvent::TurnCompleted {
                 status: TurnStatus::Interrupted,
-                usage: Usage::default(),
+                usage: rein_protocol::Usage::default(),
             }],
         );
         assert!(lock(&approvals).is_empty());
