@@ -18,7 +18,7 @@
 //! On top of that, a key may keep its last answer for a short `ttl`, where a
 //! slightly old answer is fine and a caller invalidates it on the events that
 //! change it (a worktree created or cleared, a commit, a settings save).
-//! [`Coalescer::invalidate`] makes every answer computed before it unusable
+//! [`Coalescer::invalidate_all`] makes every answer computed before it unusable
 //! for later requests, including one still running.
 //!
 //! Computations run on their own task, so a caller that stops waiting (its
@@ -49,7 +49,7 @@ pub struct Coalescer<K, V> {
 struct Slot<V> {
     /// The next ticket handed out.
     next: u64,
-    /// Bumped by [`Coalescer::invalidate`]: an answer from a run started in
+    /// Bumped by [`Coalescer::invalidate_all`]: an answer from a run started in
     /// an earlier epoch only serves the tickets it covers, never by `ttl`.
     epoch: u64,
     /// The running computation: the first ticket it does not cover, and
@@ -253,14 +253,18 @@ where
 
     /// Makes every answer for `key` computed or started before now unusable
     /// for later requests. Requests already waiting still get their run's
-    /// answer, which is exact for them.
+    /// answer, which is exact for them. (The daemon only needs
+    /// [`Self::invalidate_all`] today.)
+    #[cfg(test)]
     pub fn invalidate(&self, key: &K) {
         if let Some(slot) = self.lock().get_mut(key) {
             slot.epoch += 1;
         }
     }
 
-    /// [`Self::invalidate`] for every key.
+    /// Makes every answer computed or started before now unusable for later
+    /// requests, for every key. Requests already waiting still get their
+    /// run's answer, which is exact for them.
     pub fn invalidate_all(&self) {
         for slot in self.lock().values_mut() {
             slot.epoch += 1;
