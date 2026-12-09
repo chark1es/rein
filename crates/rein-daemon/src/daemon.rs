@@ -559,6 +559,9 @@ impl DaemonBuilder {
             }
         }
         manager.set_snapshot_store(fs.snapshots());
+        // Turn snapshots past the retention are removed a few minutes after
+        // start and once a day (ADR-123).
+        crate::fs::snapshots::spawn_pruner(fs.snapshots());
         // An interrupted restore is finished or rolled back here. A journal
         // that cannot be read is reported on its thread and kept on disk; it
         // never stops the daemon from starting.
