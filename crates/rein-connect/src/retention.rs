@@ -53,9 +53,16 @@ impl Cutoffs {
             audit_before: window(config.audit_retention_days),
             usage_before: window(config.usage_retention_days),
             successor_before: now - chrono::Duration::seconds(config.refresh_grace_secs.max(0)),
-            rotated_before: window(config.refresh_reuse_days).unwrap_or_else(|| {
-                now - chrono::Duration::seconds(config.refresh_grace_secs.max(0))
-            }),
+            // Never before the grace, nor before an access token minted
+            // for the rotated session has expired: `authenticate` looks the
+            // session up by id.
+            rotated_before: {
+                let floor = now
+                    - chrono::Duration::seconds(
+                        config.refresh_grace_secs.max(config.session_ttl_secs).max(0),
+                    );
+                window(config.refresh_reuse_days).map_or(floor, |window| window.min(floor))
+            },
             push_states_before: now - PUSH_STATE_RETENTION,
         }
     }
@@ -172,7 +179,8 @@ mod tests {
             ..Config::default()
         };
         let cut = Cutoffs::at(now, &config);
-        assert_eq!(cut.rotated_before, now - chrono::Duration::seconds(30));
+        // Not before the rotated session's last access token expired.
+        assert_eq!(cut.rotated_before, now - chrono::Duration::seconds(600));
         assert_eq!(cut.push_states_before, now - chrono::Duration::days(30));
     }
 

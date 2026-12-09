@@ -4498,6 +4498,120 @@ fn is_error(event: &rein_protocol::RelayServerEvent) -> bool {
     matches!(event, rein_protocol::RelayServerEvent::Error { .. })
 }
 
+/// Waits for the relay to close `socket`, skipping whatever it still sends.
+async fn closed_by_relay<S>(socket: &mut S) -> bool
+where
+    S: futures::Stream<
+            Item = Result<
+                tokio_tungstenite::tungstenite::Message,
+                tokio_tungstenite::tungstenite::Error,
+            >,
+        > + Unpin,
+{
+    use futures::StreamExt as _;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        match tokio::time::timeout_at(deadline, socket.next()).await {
+            Err(_) => return false,
+            Ok(None | Some(Err(_))) => return true,
+            Ok(Some(Ok(tokio_tungstenite::tungstenite::Message::Close(_)))) => return true,
+            Ok(Some(Ok(_))) => {}
+        }
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires REIN_TEST_DATABASE_URL (use ./scripts/test-connect.sh)"]
+async fn revoking_or_signing_out_a_device_closes_its_open_relay_sockets() {
+    use rein_protocol::{RelayFrame, RelayFrameKind, RelayServerEvent, RelayService};
+
+    let state = test_state().await;
+    let subject = Uuid::now_v7().to_string();
+    let owner = actor_with_subject(&state, ConnectDeviceKind::Daemon, Some("rv-a"), &subject).await;
+    let peer = actor_with_subject(&state, ConnectDeviceKind::Daemon, Some("rv-b"), &subject).await;
+    let phone = actor_with_subject(&state, ConnectDeviceKind::Mobile, None, &subject).await;
+    let laptop = actor_with_subject(&state, ConnectDeviceKind::Desktop, None, &subject).await;
+    let machine_a = owner.device.machine_id.expect("machine a");
+    let (base, server) = serve_relay(&state, std::future::pending()).await;
+    let mut a = relay_socket(&base, &owner).await;
+    let mut b = relay_socket(&base, &peer).await;
+    for socket in [&mut a, &mut b] {
+        next_event(socket, |event| matches!(event, RelayServerEvent::Snapshot { .. })).await;
+    }
+    send_frame(
+        &mut b,
+        &RelayFrame::open_service("conn-revoked", machine_a.to_string(), RelayService::SecureMcp),
+    )
+    .await;
+    next_event(&mut a, is_open).await;
+
+    // The phone removes computer B. Its socket closes at once, and A hears
+    // that the session B opened is over, instead of B relaying on with a
+    // revoked credential.
+    let (status, _) = send(
+        &state,
+        request(
+            Method::DELETE,
+            &format!("/v1/devices/{}", peer.device.id),
+            Some(&phone),
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert!(closed_by_relay(&mut b).await, "a revoked daemon's socket must close");
+    let closed = next_event(&mut a, |event| {
+        matches!(event, RelayServerEvent::Frame { frame } if frame.kind == RelayFrameKind::Close)
+    })
+    .await;
+    let RelayServerEvent::Frame { frame } = closed else {
+        unreachable!()
+    };
+    assert_eq!(frame.conn_id, "conn-revoked");
+    assert!(!state.relay.online(peer.device.id).await);
+    // Its old access token cannot reconnect.
+    let timestamp = Utc::now().timestamp();
+    let nonce = random_b64(16);
+    let proof = SigningKey::from_bytes(&peer.seed)
+        .sign(canonical_proof("GET", "/relay", timestamp, &nonce).as_bytes())
+        .to_bytes();
+    let again = tokio_tungstenite::connect_async(format!(
+        "{base}/relay?access_token={}&proof={}&timestamp={timestamp}&nonce={nonce}",
+        peer.access,
+        b64(&proof),
+    ))
+    .await;
+    assert!(again.is_err(), "a revoked device cannot open a new socket");
+
+    // Signing out closes the device's own sockets too, and nobody else's.
+    let mut laptop_socket = relay_socket(&base, &laptop).await;
+    let _phone_socket = relay_socket(&base, &phone).await;
+    for device in [laptop.device.id, phone.device.id] {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !state.relay.online(device).await {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the socket registers");
+    }
+    let (status, _) = send(
+        &state,
+        request(
+            Method::POST,
+            "/v1/auth/logout",
+            Some(&laptop),
+            Some(serde_json::json!({})),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert!(closed_by_relay(&mut laptop_socket).await, "a signed-out device's socket must close");
+    assert!(state.relay.online(phone.device.id).await);
+    assert!(state.relay.online(owner.device.id).await);
+    server.abort();
+}
+
 #[tokio::test]
 #[ignore = "requires REIN_TEST_DATABASE_URL (use ./scripts/test-connect.sh)"]
 async fn a_switched_off_machine_takes_no_relay_sessions_and_sends_no_alerts() {

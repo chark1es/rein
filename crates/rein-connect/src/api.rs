@@ -1563,6 +1563,10 @@ async fn logout(
         .store
         .revoke_family(authed.session.family_id, "logout")
         .await?;
+    // The signed-out device's open relay sockets go too (ADR-127): its token
+    // is dead, so they must not keep relaying frames until they happen to
+    // drop. A reconnect with the old access token is refused.
+    disconnect_revoked(&state, &[authed.device.id]).await;
     // Revoking the family reconciles the account's links (ADR-097): when it
     // was the device's last live session its account links go, and their
     // daemons get a snapshot without it. Pairing links stay, as before.
@@ -1827,6 +1831,10 @@ async fn revoke_device(
         .store
         .revoke_computer(authed.user.id, device_id)
         .await?;
+    // Every revoked device's open relay sockets close now, a computer's
+    // desktop app with its daemon (ADR-127).
+    let revoked_ids: Vec<Uuid> = revoked.iter().map(|(id, _)| *id).collect();
+    disconnect_revoked(&state, &revoked_ids).await;
     for (revoked_id, machines) in &revoked {
         for machine_id in machines {
             publish_devices(
@@ -1856,6 +1864,34 @@ async fn revoke_device(
             .ok();
     }
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// Closes the relay sockets and sessions of devices whose credentials were
+/// just revoked, and tells the owner's other devices that a dropped daemon's
+/// machine is offline. The revocation already recorded it offline in the
+/// database; the socket's own cleanup finds it gone and writes nothing.
+async fn disconnect_revoked(state: &AppState, device_ids: &[Uuid]) {
+    let dropped = state.relay.disconnect_devices(device_ids).await;
+    let now = Utc::now();
+    for peer in &dropped {
+        if let Some(machine_id) = peer.machine_id
+            && peer.is_daemon()
+        {
+            state
+                .relay
+                .broadcast_presence(
+                    peer.user_id,
+                    crate::store::presence_update(machine_id, false, Some(now), Some(now), None),
+                )
+                .await;
+        }
+    }
+    if !dropped.is_empty() {
+        tracing::info!(
+            sockets = dropped.len(),
+            "closed the relay sockets of revoked devices"
+        );
+    }
 }
 
 // ---------------------------------------------------------------------------
