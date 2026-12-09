@@ -51,11 +51,11 @@ describe("visibleInterval", () => {
   });
 });
 
-describe("useNow", () => {
-  function Clock({ every }: { every: number | null }) {
-    return <output>{useNow(every)}</output>;
-  }
+function Clock({ every }: { every: number | null }) {
+  return <output>{useNow(every)}</output>;
+}
 
+describe("useNow", () => {
   it("keeps no timer when told there is nothing to count", () => {
     render(<Clock every={null} />);
     expect(vi.getTimerCount()).toBe(0);
