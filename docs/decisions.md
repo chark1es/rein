@@ -8176,6 +8176,85 @@ record.
 conversation); a TTL that ignores who is still listening (an open PR page would stop updating); deleting
 snapshot blobs by scanning without a lock (a capture can reuse a blob the scan judged unused).
 
+## ADR-125: Helper processes are bounded, shared and never on a socket's loop
+
+**Status:** Accepted (2026-12-08).
+
+**Problem.** After ADR-099 the worktree git helper had a deadline and ended its whole process
+tree, but most of the daemon's other helpers did not: `is_git_repo`, the subagent `worktree add`,
+the file tree's `git status --untracked-files=all` and every review read (`fs/git.rs`,
+`fs/git_diff.rs`) used `Command::output()` with no deadline, and `wsl.exe -l -q`, `kill` and
+`taskkill` the same. The file tree's status ran inline on the connection's request loop, so a
+stuck git held every other request on that socket. Each worktree listing ran ~3 git per thread
+workspace plus a status per entry, with no sharing between the windows that ask for it at once;
+each git status ran 26 git. Startup ran 3 git per thread, one after another, on the async
+workers, and every turn start ran git while holding its thread's lock. Every session start ran
+the CLI's `--version` again, polling with a blocking sleep on an async worker. The account-limits
+poller started CLIs every 5 minutes with nobody connected, and a broken MCP server was restarted
+every 30 s for as long as the daemon ran.
+
+**Decision.**
+
+- **One bounded runner.** `process_tree::run_bounded` holds the loop ADR-099 wrote for git:
+  empty stdin (or the given bytes on a writer thread), both pipes drained, the child in its own
+  process group or job, and the whole tree ended at the deadline. git, `wsl.exe` (10 s), `kill`
+  and `taskkill` (10 s) use it. A caller that streams output (the review `cat-file --batch`, the
+  capped untracked listing) arms `ChildTree::watchdog`, which ends the tree through the registry,
+  so a child its owner already reaped is never signalled. Read-only git for the editor and
+  reviews uses `git::read_command`: `GIT_OPTIONAL_LOCKS=0`, no prompt, otherwise the person's own
+  configuration so the editor agrees with their terminal. Deadlines: 10 s for probes, 30 s for the
+  file tree's status, 60 s for a review read, 120 s for `worktree add`.
+- **Off the loop.** `FsList`, `FsDiff`, `FsDiffFiles`, `FsDiffCommits` and `FsBranches` answer
+  from their own task, as git actions and worktree requests already did.
+- **Shared computations.** `coalesce::Coalescer` runs one computation per key at a time. A
+  request takes a ticket; a run covers the tickets handed out before it started, so its answer is
+  exact for them. A request that arrives during a run waits for it and then shares one more, so a
+  burst costs at most two runs and nobody gets an answer older than their request. A key may also
+  keep its answer for a `ttl`; `invalidate` makes every earlier answer unusable for later requests.
+  - The file tree's status is exact (no ttl). A listing waits for it 3 s at most, then goes without
+    badges; the status finishes and serves the listings it covers.
+  - Git status is exact too. The app re-reads it after each turn and on focus; a time window would
+    hand that re-read a status from before the agent's last write and leave the Git button wrong
+    until something else changed. One status also remembers each answer for its own length, so a
+    question it and the repository naming both ask runs once, and the four `--git-path` probes
+    are one call (26 git down to 19).
+  - The worktree listing is keyed by a fingerprint of everything it reads outside git (threads,
+    their working state and activity, subagents, recorded observations) and reused for 20 s while
+    that is unchanged; a clear and a settings save start over. A thread starting or settling
+    changes the fingerprint, so it shows at once without depending on the order events arrive in;
+    only what git alone reports (dirtiness, a branch, a checkout removed by hand) can be 20 s old.
+    A listing that timed out is never reused. The per-workspace probe is one
+    `rev-parse --git-dir --git-common-dir --show-toplevel`, falling back to separate calls when
+    the answer is not exactly one line per path (a path with a newline).
+- **No git where files answer.** `fs::git::head_facts` reads `.git` (folder or `gitdir:` file) in
+  the workspace or the nearest folder above, then that git dir's `HEAD` with the bounded,
+  FIFO-safe reader; a git dir with a `commondir` file is a linked worktree's. Restore probes each
+  distinct workspace once, 8 at a time on blocking threads, and asks git (bounded) only when the
+  files do not settle it (a reftable `HEAD`). A turn start reads the branch from the files and
+  never runs git under the thread lock; when they do not settle it the thread keeps the branch it
+  knew.
+- **Detection.** A session start uses `versions::detect_for_start`: the install found for that
+  harness within 60 s whose binary is still there, else detection on a blocking thread. A harness
+  update clears it.
+- **Account limits** are read in the background only while a client is connected (each
+  connection's forwarder holds a guard). The schedule pauses with no client and resumes where it
+  stood, so the first client after a quiet spell longer than the interval gets a read at once.
+- **MCP.** After 5 failed starts in a row the health tick stops restarting a server; it stays
+  `error` with its message, which says so. A use (`ensure`) tries again, and new settings replace
+  the entry and its count.
+
+**Measured** (tests named in `docs/performance.md`): one worktree listing 18 → 12 git, ten
+concurrent 180 → 12, Settings reopened with nothing changed 18 → 0; one git status 26 → 19, ten
+concurrent 260 → at most 38; restore of 50 threads over 5 checkouts 150 → 0.
+
+**Rejected.** A time window for git status and the file tree's badges (stale answers to the read
+that follows a change, with nothing to refresh them); invalidating the worktree listing on thread
+events (a client asking right after `TurnCompleted` could beat the tracker to the event and get
+the old listing for 20 s); killing a timed-out streaming git from the reader thread (the read is
+blocked); adding a tree-kill dependency to `rein-memory`, whose git calls already have deadlines
+and `kill_on_drop` with an empty stdin; a new MCP status value for "gave up" (the existing `error`
+with its message already says what happened and needs no protocol change).
+
 ## ADR-126: The app stays light when left open for days
 
 **Status:** Accepted (2026-12-08).

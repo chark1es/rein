@@ -7000,6 +7000,117 @@ async fn a_wedged_worktree_listing_never_holds_the_thread_list() {
     daemon.stop().await;
 }
 
+/// The file tree's badges come from `git status`. A status stuck in git
+/// neither holds the socket nor the listing: the thread list answers first,
+/// and the folder is listed without badges once its short wait passes
+/// (ADR-125). Before, `git status` ran inline on the receive loop with no
+/// deadline at all.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_wedged_git_status_never_holds_the_file_tree() {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let daemon = boot().await;
+    let host = host_id_for(&daemon).await;
+    let mut client = Client::connect(&daemon).await;
+    client.hello().await;
+
+    let repo = git_repo();
+    std::fs::write(repo.path().join("new.txt"), "untracked").expect("write a file");
+    create_in_workspace(
+        &mut client,
+        host.clone(),
+        repo.path().to_str().unwrap(),
+        "Look around",
+        HarnessKind::ClaudeCode,
+        "fake-model",
+    )
+    .await;
+    client.wait_for_turn_completed().await;
+    let list = || ClientRequest::FsList {
+        host: host.clone(),
+        workspace: repo.path().to_string_lossy().into_owned(),
+        path: String::new(),
+    };
+
+    // Healthy: the untracked file has its badge.
+    let healthy = client.send(list()).await;
+    match client.response(healthy).await.expect("list") {
+        ResponseBody::FsListing { listing } => {
+            let entry = listing
+                .entries
+                .iter()
+                .find(|entry| entry.name == "new.txt")
+                .expect("listed");
+            assert_eq!(
+                entry.git_status,
+                Some(rein_protocol::GitFileStatus::Untracked)
+            );
+        }
+        other => panic!("unexpected FsList response: {other:?}"),
+    }
+
+    // `HEAD` becomes a FIFO: every git that looks at this repository now
+    // waits in `open` for a writer, like a git that never starts.
+    let head = repo.path().join(".git/HEAD");
+    let saved = std::fs::read(&head).expect("read HEAD");
+    std::fs::remove_file(&head).expect("remove HEAD");
+    let made = std::process::Command::new("mkfifo")
+        .arg(&head)
+        .status()
+        .expect("run mkfifo");
+    assert!(made.success(), "mkfifo failed");
+
+    let folder = client.send(list()).await;
+    let threads = client
+        .send(ClientRequest::ListThreads {
+            filter: ThreadFilter::default(),
+        })
+        .await;
+    let first_reply = loop {
+        if let ServerFrame::Response { id, .. } = client.read_frame().await {
+            break id;
+        }
+    };
+    assert_eq!(
+        first_reply, threads,
+        "the thread list must not wait for git"
+    );
+    let listed = tokio::time::timeout(Duration::from_secs(15), client.response(folder))
+        .await
+        .expect("the file tree answers while git is wedged")
+        .expect("the file tree lists the folder");
+    match listed {
+        ResponseBody::FsListing { listing } => {
+            assert!(
+                listing.entries.iter().any(|entry| entry.name == "new.txt"),
+                "the folder is still listed: {listing:?}"
+            );
+            assert!(
+                listing
+                    .entries
+                    .iter()
+                    .all(|entry| entry.git_status.is_none()),
+                "no badges from a status that never finished: {listing:?}"
+            );
+        }
+        other => panic!("unexpected FsList response: {other:?}"),
+    }
+
+    // Unwedge and release the git still waiting on the FIFO.
+    let fifo = repo.path().join(".git/HEAD.fifo");
+    std::fs::rename(&head, &fifo).expect("move the FIFO aside");
+    std::fs::write(&head, &saved).expect("restore HEAD");
+    for _ in 0..50 {
+        let _ = std::fs::OpenOptions::new()
+            .write(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(&fifo);
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    daemon.stop().await;
+}
+
 /// A PR opened the way the Git actions dialog opens one is linked to its
 /// thread, so the header badge and the PR page find it afterwards.
 #[tokio::test]

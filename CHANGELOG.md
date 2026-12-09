@@ -213,6 +213,20 @@ All notable changes to rein are recorded here. The format follows
 
 ### Fixed
 
+- **git and other helpers can no longer pile up or hold the daemon.** Every git the daemon runs,
+  and `wsl.exe`, `kill` and `taskkill`, now has a deadline and is ended with everything it
+  started, so a stuck repository no longer leaves processes behind. Opening a folder in the file
+  tree waits at most 3 s for its git badges and then shows the folder without them, and it, the
+  review panes and git status never hold other requests on the same connection. Settings'
+  worktree list, git status and the file tree's badges run git once for a burst of requests
+  instead of once each (ten Settings windows: 180 git down to 12), and reopening Settings with
+  nothing changed runs none. Starting the daemon reads each project's branch from its git files
+  once, instead of running three git per thread one after another (50 threads: 150 down to 0).
+  Starting a thread reuses the agent CLI it found within the last minute instead of running
+  `--version` again. Account limits are read in the background only while an app is connected,
+  and once one connects after a while. An MCP server that fails to start 5 times in a row stays
+  in **error** with its message instead of being restarted every 30 s forever; using it or
+  changing its settings tries again (ADR-125).
 - **The daemon lets go of what it no longer needs.** An agent (Claude Code, Codex, an ACP agent,
   OpenCode, Antigravity) used to keep running after its turn for every thread ever used; now one
   that sits idle for 10 minutes, or whose thread you settle, is shut down, and your next message

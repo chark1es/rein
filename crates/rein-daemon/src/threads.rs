@@ -3888,7 +3888,14 @@ impl ThreadRecord {
         self.meta.restart.interrupted = None;
         self.transport_error_reported = None;
         self.transport_report = None;
-        self.branch = crate::fs::git::branch(std::path::Path::new(&self.meta.workspace_path));
+        // Read from the checkout's files, never by running git: this runs
+        // with the thread locked (ADR-125). A layout the files do not settle
+        // (reftable) keeps the branch the thread last knew.
+        if let Some((branch, _)) =
+            crate::fs::git::head_facts(std::path::Path::new(&self.meta.workspace_path))
+        {
+            self.branch = branch;
+        }
         let item_id = assistant_item_id(&turn_id);
         let dispatch = Arc::new(TurnDispatch::new_for_work(
             turn_id.clone(),
@@ -14021,6 +14028,10 @@ impl Inner {
             None
         };
         let mut migration_failed = false;
+        // Every thread's branch and checkout kind, read once per workspace
+        // and off the async workers (ADR-125).
+        let workspace_facts =
+            probe_workspaces(metas.iter().map(|meta| meta.workspace_path.clone())).await;
 
         for mut meta in metas {
             if let Some(reading) = &meta.context
@@ -14077,10 +14088,10 @@ impl Inner {
                 }
             }
             let state = apply_all(ThreadState::new(meta.created_at), &domain);
-            let branch = crate::fs::git::branch(std::path::Path::new(&meta.workspace_path));
-            let linked_worktree: bool = crate::worktrees::git::is_linked_worktree(
-                std::path::Path::new(&meta.workspace_path),
-            );
+            let (branch, linked_worktree) = workspace_facts
+                .get(&meta.workspace_path)
+                .cloned()
+                .unwrap_or_default();
             let mut record = ThreadRecord {
                 file_rewind: Arc::clone(&self.file_rewind),
                 linked_worktree,
@@ -21582,6 +21593,98 @@ fn expand_home(path: &str) -> String {
         home.join(rest).display().to_string()
     } else {
         trimmed.to_owned()
+    }
+}
+
+/// How many workspaces startup probes at once.
+const RESTORE_PROBES: usize = 8;
+
+/// Each distinct workspace's branch and whether it is a linked worktree, for
+/// restoring threads: one probe per workspace however many threads share it,
+/// on blocking threads, [`RESTORE_PROBES`] at a time. The git files answer
+/// most; git (bounded by its deadline) answers the rest.
+async fn probe_workspaces(
+    workspaces: impl Iterator<Item = String>,
+) -> HashMap<String, (Option<String>, bool)> {
+    use futures::StreamExt as _;
+    let unique: std::collections::BTreeSet<String> = workspaces.collect();
+    futures::stream::iter(unique)
+        .map(|workspace| async move {
+            let probed = workspace.clone();
+            let facts = tokio::task::spawn_blocking(move || {
+                crate::fs::git::branch_and_linked(std::path::Path::new(&probed))
+            })
+            .await
+            .unwrap_or_default();
+            (workspace, facts)
+        })
+        .buffer_unordered(RESTORE_PROBES)
+        .collect()
+        .await
+}
+
+#[cfg(test)]
+mod restore_probe_tests {
+    use super::probe_workspaces;
+
+    fn git(dir: &std::path::Path, args: &[&str]) {
+        let status = std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .expect("git");
+        assert!(status.success(), "git {args:?}");
+    }
+
+    /// Restoring 50 threads over 5 checkouts reads each checkout once, from
+    /// its files: no git at all. It used to run 3 git per thread (150), one
+    /// after another on the async workers.
+    #[tokio::test]
+    async fn restoring_fifty_threads_runs_no_git() {
+        let root = tempfile::tempdir().expect("dir");
+        let repo = root.path().join("repo");
+        std::fs::create_dir_all(&repo).expect("mkdir");
+        git(&repo, &["init", "-q", "-b", "main"]);
+        git(&repo, &["config", "user.email", "t@rein.invalid"]);
+        git(&repo, &["config", "user.name", "t"]);
+        git(&repo, &["commit", "-q", "--allow-empty", "-m", "init"]);
+        let mut checkouts = vec![repo.clone()];
+        for n in 0..4 {
+            let path = root.path().join(format!("wt-{n}"));
+            git(
+                &repo,
+                &[
+                    "worktree",
+                    "add",
+                    "-q",
+                    "-b",
+                    &format!("b{n}"),
+                    path.to_str().unwrap(),
+                ],
+            );
+            checkouts.push(path);
+        }
+        let workspaces: Vec<String> = (0..50)
+            .map(|n| checkouts[n % 5].to_string_lossy().into_owned())
+            .collect();
+        let before = crate::worktrees::git::spawns_under(root.path());
+        let facts = probe_workspaces(workspaces.into_iter()).await;
+        let spawned = crate::worktrees::git::spawns_under(root.path()) - before;
+        assert_eq!(facts.len(), 5);
+        assert_eq!(
+            facts[&repo.to_string_lossy().into_owned()],
+            (Some("main".to_owned()), false)
+        );
+        assert_eq!(
+            facts[&checkouts[2].to_string_lossy().into_owned()],
+            (Some("b1".to_owned()), true)
+        );
+        assert_eq!(spawned, 0);
+        eprintln!("restore of 50 threads: {spawned} git (was 150)");
     }
 }
 

@@ -217,9 +217,10 @@ impl Harness for OpenCodeHarness {
         &self,
         spec: SessionSpec,
     ) -> Result<Box<dyn HarnessSession>, HarnessError> {
-        let install = self
-            .detect()
-            .ok_or(HarnessError::NotDetected { kind: self.kind() })?;
+        let install =
+            crate::versions::detect_for_start(self.kind(), self.install.clone(), detect_opencode)
+                .await
+                .ok_or(HarnessError::NotDetected { kind: self.kind() })?;
         if !spec.workspace.is_dir() {
             return Err(HarnessError::Spawn {
                 harness: self.kind(),

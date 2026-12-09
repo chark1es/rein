@@ -99,9 +99,10 @@ async fn save(
     settings: &rein_protocol::WorktreeSettings,
 ) -> Result<ResponseBody, ProtoError> {
     let checked = validate_for_save(state, settings).await?;
-    state
-        .worktree_settings
-        .set_in_order(ticket, checked)
+    let saved = state.worktree_settings.set_in_order(ticket, checked);
+    // The listing reads the settings' location; the next one starts over.
+    state.worktrees.invalidate_listing();
+    saved
         .map(|settings| ResponseBody::WorktreeSettings { settings })
         .map_err(|message| {
             let hint = settings_hint(&message);

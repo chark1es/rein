@@ -25,24 +25,23 @@ pub fn create(repo: &Path, dest: &Path, branch: &str) -> Result<(), String> {
             )
         })?;
     }
-    let output = crate::worktrees::git::git_command()
+    // Bounded and run as its own process tree (ADR-125): a checkout that
+    // never finishes (a hung filter, a stalled mount) fails the start
+    // instead of holding it forever, and leaves no git behind.
+    let mut command = crate::worktrees::git::git_command();
+    command
         .arg("-C")
         .arg(repo)
         .args(["worktree", "add", "-b", branch])
-        .arg(dest)
-        .output()
-        .map_err(|error| format!("could not run git worktree add: {error}"))?;
-    if output.status.success() {
-        Ok(())
-    } else {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        Err(format!(
-            "git worktree add failed for {}: {}",
-            dest.display(),
-            stderr.trim()
-        ))
-    }
+        .arg(dest);
+    crate::worktrees::git::run_command(&mut command, CREATE_TIMEOUT)
+        .map(drop)
+        .map_err(|error| format!("git worktree add failed for {}: {error}", dest.display()))
 }
+
+/// How long `git worktree add` may take: it checks out every file, so it gets
+/// longer than the other calls here.
+const CREATE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
 
 /// Removes a worktree, and optionally its branch.
 ///

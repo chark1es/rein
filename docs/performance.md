@@ -11,6 +11,11 @@ is a test or a CI check that fails when a change makes it worse (ADR-114).
 | Folding a thread's journal | `apps/ui/src/lib/store/projection.perf.test.ts` | Folding 64,000 events (800 turns) one at a time takes over 1.5 s, or a streamed token changes any turn or item other than its own. |
 | Streaming render | `apps/ui/src/components/thread/streamRenders.dom.test.tsx` | A token redraws the sidebar, another turn's message, or anything for a thread that is not on screen. |
 | Markdown while streaming | `apps/ui/src/lib/markdownBlocks.test.tsx` | Splitting a reply into blocks renders anything different from the whole reply, at any point of a stream. |
+| Worktree listing git | `crates/rein-daemon/src/worktrees/tests.rs` (`a_burst_of_worktree_listings_runs_git_once`) | Ten concurrent listings run more git than one, a repeat with nothing changed runs any, or a workspace probe takes more than one git (ADR-125). |
+| Git status reads | `crates/rein-daemon/src/git_actions/tests.rs` (`a_burst_of_status_requests_shares_its_git_reads`) | Ten concurrent status requests cost more than two reads, or a write right after a read is missed. |
+| Restore git | `crates/rein-daemon/src/threads.rs` (`restoring_fifty_threads_runs_no_git`) | Restoring 50 threads over 5 checkouts runs any git. |
+| Helper deadlines | `process_tree.rs`, `fs/git_diff.rs`, `worktrees/tests.rs`, `tests/daemon.rs` (`a_wedged_git_status_never_holds_the_file_tree`) | A git, `kill` or streaming listing outlives its deadline, or a folder listing waits on a stuck `git status`. |
+| Background starts | `rein-harness` `versions.rs`, `rein-mcp` `upstream/mod.rs`, `account_limits/poller.rs` | A session start re-runs `--version` within a minute, a broken MCP server restarts more than 5 times on its own, or account limits are read with no client connected. |
 | Hidden-window event queue | `apps/ui/src/lib/store/appStore.flush.test.ts` | A hidden window waits for an animation frame to fold live events, or its queue passes 512 events. |
 | Unclaimed binary frames | `apps/ui/src/features/attachments/frames.test.ts` | Terminal output is held for no listener, or held frames pass 2,048 frames, 32 MB or 10 seconds per connection. |
 | Saving a streaming thread | `apps/ui/src/lib/store/cache/threadCache.test.ts` | A save redacts more than the turns that changed, or its byte count differs from the saved JSON. |
@@ -56,6 +61,13 @@ otherwise load it lazily (see below).
   (ADR-101). A thread waiting on the person (an approval, a question, a guest, a queued edit, a
   message not yet confirmed) is never dropped. A dropped thread opens from the device's saved copy
   while the live copy loads.
+- **The daemon's helper processes are bounded (ADR-125).** Every git, `wsl.exe`, `kill` and
+  `taskkill` it waits on runs as its own process tree with an empty stdin and a deadline
+  (`process_tree::run_bounded`); a streaming one (a `cat-file` batch, an untracked listing) has a
+  watchdog. A timeout ends the whole tree. Work that runs git answers from its own task, never the
+  connection's loop. A burst of identical requests shares one computation
+  (`coalesce::Coalescer`); the worktree listing is reused for 20 s while nothing it reads outside
+  git changed.
 - **Nothing grows while the app is left open (ADR-126).** A hidden window folds live events on a
   timer instead of waiting for frames it never gets. Binary frames, IDE workspaces, the saved
   copy's bookkeeping and the small per-thread memories are capped or dropped with what they
@@ -79,3 +91,15 @@ absolute terms; the ratios hold.
 | Message bodies redrawn for 20 tokens, 4 turns on screen | 80 | 20 |
 | Render per flush, 15.6 KB reply streaming | 40 ms | 3.3 ms |
 | Startup bundle (gzip) | 1,100.6 KB | 843.7 KB |
+
+Git spawned, measured by ADR-125's tests (a repository with three linked worktrees, one thread in
+each; the status repository has an `origin`):
+
+| | Before | After |
+| --- | --- | --- |
+| One worktree listing | 18 | 12 |
+| Ten concurrent worktree listings | 180 | 12 |
+| Settings reopened, nothing changed | 18 | 0 |
+| One git status | 26 | 19 |
+| Ten concurrent git statuses | 260 | at most 38 |
+| Restore of 50 threads over 5 checkouts | 150, one after another on the async workers | 0 (files read once per checkout, 8 at a time, off the workers) |
