@@ -12,7 +12,7 @@ import { useRemote } from "@/features/remote/remoteStore";
 import { useAppUpdate } from "@/features/updates/appUpdateStore";
 import type { MachineSummary } from "@/gen";
 import { useApp } from "@/lib/store/appStore";
-
+import { visibleInterval } from "@/lib/visibleInterval";
 import {
   collectUpdateTargets,
   type FleetMachine,
@@ -79,9 +79,9 @@ export function useFleet(machines: MachineSummary[]): { list: FleetMachine[]; ta
   useEffect(() => {
     if (signature === "") return;
     void probeMachines();
-    // A probe goes stale after a minute; look again while the list is open.
-    const timer = setInterval(() => void probeMachines(), 60_000);
-    return () => clearInterval(timer);
+    // A probe goes stale after a minute; look again while the list is open
+    // and on screen.
+    return visibleInterval(() => void probeMachines(), 60_000);
   }, [signature]);
   return { list, target };
 }

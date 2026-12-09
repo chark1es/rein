@@ -29,6 +29,7 @@ import { rememberNeighbours } from "@/lib/focus";
 import { formatRelativeTime, i18n } from "@/lib/i18n";
 import { isHostedWeb } from "@/lib/platform/hosted";
 import { useApp } from "@/lib/store/appStore";
+import { visibleInterval } from "@/lib/visibleInterval";
 import {
   cancelDirectPairing,
   createDirectPairing,
@@ -361,8 +362,7 @@ export function NetworkAccessSettings() {
       return;
     }
     knownAtOpen.current ??= devices?.length ?? 0;
-    const timer = window.setInterval(() => void loadDirectDevices(), 3_000);
-    return () => window.clearInterval(timer);
+    return visibleInterval(() => void loadDirectDevices(), 3_000);
   }, [open, devices?.length]);
   useEffect(() => {
     if (!open || knownAtOpen.current === null || !devices) return;

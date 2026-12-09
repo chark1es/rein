@@ -52,6 +52,7 @@ import {
 } from "@/lib/store/appStore";
 import { LOCAL_MACHINE } from "@/lib/store/machines";
 import { cn } from "@/lib/utils";
+import { visibleInterval } from "@/lib/visibleInterval";
 import { vouchedForByAccount } from "./accountTrust";
 import { ConnectSignIn, SignOutButton } from "./ConnectSignIn";
 import { useComputerSignIn, useComputerSignInControls } from "./computerSignIn";
@@ -1011,10 +1012,10 @@ function usePairingConfirmations(enabled: boolean): {
       }
     };
     void load();
-    const timer = window.setInterval(() => void load(), 2_000);
+    const stop = visibleInterval(() => void load(), 2_000);
     return () => {
       cancelled = true;
-      window.clearInterval(timer);
+      stop();
     };
   }, [enabled]);
 

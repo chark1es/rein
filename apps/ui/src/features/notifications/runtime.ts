@@ -11,7 +11,7 @@
 import { getRemoteState, type RemoteState, remoteStore } from "@/features/remote/remoteStore";
 import { currentConnectClient } from "@/features/remote/session";
 import { openThreadOrSideChat, visibleSideChat } from "@/features/sideChats/sideChatStore";
-import type { ConnectDevice, Event, MachineSummary, ThreadId, TurnId } from "@/gen";
+import type { ConnectDevice, Event, MachineSummary, ThreadId, ThreadSummary, TurnId } from "@/gen";
 import type { ConnectionStatus, EventEnvelope } from "@/lib/client/types";
 import {
   type AppState,
@@ -168,6 +168,10 @@ export class NotificationRuntime {
    * a thread was already Done instead of treating its next tick as a finish.
    */
   private readonly listed = new Map<ThreadId, SummaryBaseline>();
+  /** The thread map {@link seedListed} last walked; the same map adds nothing. */
+  private seededFrom: Record<ThreadId, ThreadSummary> | null = null;
+  /** Times {@link seedListed} walked the threads; for tests. */
+  seedWalks = 0;
   /** Threads the daemon reported as subagent children. */
   private readonly childThreads = new Set<ThreadId>();
   /**
@@ -620,7 +624,13 @@ export class NotificationRuntime {
    * explain. The stream's own summaries live in `streamed` and always win.
    */
   private seedListed(): void {
-    for (const [threadId, summary] of Object.entries(this.deps.state().threads)) {
+    // A live token changes a log, never the thread map, so most store changes
+    // have nothing new to seed.
+    const threads = this.deps.state().threads;
+    if (threads === this.seededFrom) return;
+    this.seededFrom = threads;
+    this.seedWalks += 1;
+    for (const [threadId, summary] of Object.entries(threads)) {
       if (this.listed.has(threadId)) continue;
       this.listed.set(threadId, baselineOf(summary));
     }
@@ -638,6 +648,7 @@ export class NotificationRuntime {
   private resetBaseline(): void {
     this.streamed.clear();
     this.listed.clear();
+    this.seededFrom = null;
     this.pendingFailures.clear();
     this.memory.clearCompletions();
     this.seedListed();

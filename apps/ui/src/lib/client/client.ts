@@ -2314,6 +2314,9 @@ export class ReinClient {
    */
   private refreshLatency(): void {
     if (this.transportRtt || this.probing || !this.socketOpen || !this.handshaken) return;
+    // Nobody sees the figure while the page is hidden; liveness has its own
+    // checks, so the ping waits until the page is shown again.
+    if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
     if (Date.now() - this.latencyAt < LATENCY_REFRESH_MS - 1_000) return;
     void this.measureLatency();
   }
