@@ -836,6 +836,7 @@ function trimOpened(): void {
     const log = logs[threadId];
     if (!log || logPinned(state, threadId, log)) continue;
     delete logs[threadId];
+    savedLogRefs.delete(threadId);
     const index = openedOrder.indexOf(threadId);
     if (index >= 0) openedOrder.splice(index, 1);
     count -= 1;
@@ -869,6 +870,7 @@ function trimWarm(): void {
     const log = logs[threadId];
     if (log && logPinned(state, threadId, log)) continue;
     delete logs[threadId];
+    savedLogRefs.delete(threadId);
     forgetWarm(threadId);
     dropped = true;
   }
@@ -2548,7 +2550,17 @@ const savedLogLookups = new Set<ThreadId>();
 /** What was last written, by identity: unchanged state is never rewritten. */
 let savedThreadsRef: Record<ThreadId, ThreadSummary> | null = null;
 let savedCursor = -1;
+/**
+ * The log last written per thread, by identity. Only threads whose log is
+ * still in memory are named: a dropped log is forgotten here too, so this
+ * never keeps a log alive the trims let go.
+ */
 const savedLogRefs = new Map<ThreadId, ThreadLog>();
+
+/** Saved-log marks still held; for tests. */
+export function savedLogRefCountForTests(): number {
+  return savedLogRefs.size;
+}
 let saveTimer: ReturnType<typeof setTimeout> | null = null;
 let cacheSavingInstalled = false;
 
@@ -2848,6 +2860,11 @@ async function saveToCache(): Promise<void> {
   // a saved list, and never rows left from another identity.
   if (listedHostKey !== hostKey) return;
   const state = getState();
+  // Logs dropped some other way (a computer switched, a thread deleted) let
+  // go of their mark here.
+  for (const threadId of savedLogRefs.keys()) {
+    if (state.logs[threadId] === undefined) savedLogRefs.delete(threadId);
+  }
   if (state.savedData !== null || state.lastSyncAt === null) return;
   const cursor = app.cursor();
   const pendingIds = new Set(state.pendingCreates.map((pending) => pending.tempId));

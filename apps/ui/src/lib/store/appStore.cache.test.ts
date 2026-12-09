@@ -1007,6 +1007,24 @@ describe("reading ahead (ADR-101, round 1)", () => {
     expect(Object.keys(app.getState().logs)).toHaveLength(app.OPEN_LOGS_MAX);
   });
 
+  it("lets go of a saved log once the cap drops it from memory", async () => {
+    vi.useFakeTimers();
+    const ids = listMany(40);
+    const app = await boot(new ThreadCache(memoryBackend()));
+    connect(ready());
+    await flush();
+
+    for (const id of ids) {
+      app.openThread(id);
+      await flush();
+      // Each opened log is written to the saved copy before the next opens.
+      await vi.advanceTimersByTimeAsync(5_000);
+      await flush();
+    }
+    expect(Object.keys(app.getState().logs)).toHaveLength(app.OPEN_LOGS_MAX);
+    expect(app.savedLogRefCountForTests()).toBeLessThanOrEqual(app.OPEN_LOGS_MAX);
+  });
+
   it("never counts a thread dropped from the read-ahead set as opened", async () => {
     const ids = listMany(10);
     const app = await boot(new ThreadCache(memoryBackend()));
