@@ -14,8 +14,8 @@ use rein_daemon::config::Config;
 use rein_daemon::daemon::DaemonBuilder;
 use rein_daemon::server::Outbound;
 use rein_daemon::terminal::{
-    OpenSpec, QueryReply, SHELLS_TTL, ShellDetector, TerminalManager, TracingAudit, Viewer,
-    run_viewer,
+    EXITED_TERMINAL_GRACE, OpenSpec, QueryReply, SHELLS_TTL, ShellDetector, TerminalManager,
+    TracingAudit, UNVIEWED_TERMINAL_GRACE, Viewer, run_viewer,
 };
 use rein_protocol::{
     BINARY_HEADER_LEN, BinaryFrame, BinaryKind, ClientFrame, ClientRequest, DeviceId, DeviceInfo,
@@ -2399,4 +2399,90 @@ async fn closing_a_terminal_waits_for_term_cleanup() {
         "the TERM handler was killed before it could write its marker"
     );
     daemon.stop().await;
+}
+
+/// Opens `sh` with `args` on a bare manager, for the reaper tests.
+async fn open_bare(manager: &TerminalManager, args: Vec<String>) -> TerminalInfo {
+    let cwd = std::env::temp_dir();
+    manager
+        .open(
+            OpenSpec {
+                thread_id: None,
+                host: HostId::new("host_test"),
+                cwd: cwd.to_string_lossy().to_string(),
+                shell: Some("/bin/sh".into()),
+                args,
+                cols: 80,
+                rows: 24,
+            },
+            &device(),
+        )
+        .await
+        .expect("open")
+}
+
+/// A terminal nobody views is closed after its grace (ADR-123): an hour while
+/// its shell runs, a minute once the shell exited. One with a viewer stays.
+#[tokio::test]
+async fn terminals_nobody_views_are_closed_after_their_grace() {
+    let manager = Arc::new(TerminalManager::new(
+        HostId::new("host_test"),
+        Arc::new(TracingAudit),
+    ));
+    let orphaned = open_bare(&manager, Vec::new()).await;
+    let viewed = open_bare(&manager, Vec::new()).await;
+    let exited = open_bare(&manager, vec!["-c".into(), "exit 0".into()]).await;
+    let (tx, _rx) = mpsc::channel::<Outbound>(64);
+    let _attached = manager
+        .attach(
+            &viewed.terminal_id,
+            manager.next_viewer_id(),
+            tx,
+            Some(80),
+            Some(24),
+            true,
+        )
+        .expect("attach");
+    // Wait for the exiting shell to be reaped.
+    for _ in 0..200 {
+        let alive = manager
+            .list(None)
+            .iter()
+            .any(|terminal| terminal.terminal_id == exited.terminal_id && terminal.alive);
+        if !alive {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let ids = |manager: &TerminalManager| -> Vec<TerminalId> {
+        manager
+            .list(None)
+            .into_iter()
+            .map(|terminal| terminal.terminal_id)
+            .collect()
+    };
+    let now = std::time::Instant::now();
+
+    assert_eq!(manager.reap_unviewed(now).await, 0, "nothing is due yet");
+    assert_eq!(
+        manager
+            .reap_unviewed(now + EXITED_TERMINAL_GRACE + Duration::from_secs(1))
+            .await,
+        1
+    );
+    let left = ids(&manager);
+    assert!(!left.contains(&exited.terminal_id), "the exited one closed");
+    assert!(
+        left.contains(&orphaned.terminal_id),
+        "a running one waits longer"
+    );
+
+    assert_eq!(
+        manager
+            .reap_unviewed(now + UNVIEWED_TERMINAL_GRACE + Duration::from_secs(1))
+            .await,
+        1
+    );
+    assert_eq!(ids(&manager), vec![viewed.terminal_id.clone()]);
+    manager.shutdown().await;
 }

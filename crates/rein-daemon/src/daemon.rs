@@ -399,6 +399,8 @@ impl DaemonBuilder {
             terminals = terminals.with_shell_detector(detector);
         }
         let terminals = Arc::new(terminals);
+        // Terminals nobody views are closed after a grace period (ADR-123).
+        terminals.spawn_reaper();
         let blobs = Arc::new(
             BlobStore::open(
                 self.config.blob_dir(),
