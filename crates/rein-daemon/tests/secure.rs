@@ -207,6 +207,11 @@ impl SecureClient {
         // runtime: sqlx runs each SQLite connection on its own thread.) Failover timings have their own tests
         // in `rein-transport`; here the timeout only needs to be out of reach.
         engine.path_timeout_ms = 60_000;
+        // The active path is pinged after a third of its timeout of silence
+        // (ADR-127); keep the shipping LAN cadence (500 ms) rather than the
+        // 20 s that the long timeout above would give, so the daemon's own
+        // idle cut sees the same traffic it does in production.
+        engine.active_probe_divisor = 120;
         let paths = vec![ClientPath::websocket(
             TransportPathKind::Direct,
             format!("ws://{}/secure", daemon.addr),
@@ -1126,8 +1131,8 @@ async fn a_quiet_session_keeps_its_path_on_probes_alone() {
     client.hello().await;
 
     // Three times the daemon's deadline with nothing to say: the client's own
-    // 250 ms probes are the only traffic on the path. The deadline leaves 750 ms
-    // of scheduling slack over the probe interval.
+    // probes, sent after 500 ms of silence, are the only traffic on the path.
+    // The deadline leaves 500 ms of scheduling slack over that.
     tokio::time::sleep(Duration::from_secs(3)).await;
 
     client.hello().await;
