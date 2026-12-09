@@ -19,6 +19,13 @@ export class SecureTransport {
      */
     close(now_ms: number): void;
     /**
+     * When `tick` next has work, on the same clock as `now_ms`, or
+     * `undefined` once the session is closed. Read it again after every
+     * call into this object and sleep until it instead of ticking on a
+     * fixed timer (ADR-127).
+     */
+    next_deadline(now_ms: number): number | undefined;
+    /**
      * Receives a final close reason.
      */
     on_closed(callback: Function): void;
@@ -156,6 +163,7 @@ export interface InitOutput {
     readonly parse_pairing: (a: number, b: number) => [number, number, number, number];
     readonly securetransport_add_path: (a: number, b: number, c: number, d: number, e: number) => [number, number, number];
     readonly securetransport_close: (a: number, b: number) => void;
+    readonly securetransport_next_deadline: (a: number, b: number) => [number, number];
     readonly securetransport_on_closed: (a: number, b: any) => void;
     readonly securetransport_on_frame: (a: number, b: any) => void;
     readonly securetransport_on_packet: (a: number, b: any) => void;

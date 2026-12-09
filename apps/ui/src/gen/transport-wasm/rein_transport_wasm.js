@@ -54,6 +54,18 @@ export class SecureTransport {
         wasm.securetransport_close(this.__wbg_ptr, now_ms);
     }
     /**
+     * When `tick` next has work, on the same clock as `now_ms`, or
+     * `undefined` once the session is closed. Read it again after every
+     * call into this object and sleep until it instead of ticking on a
+     * fixed timer (ADR-127).
+     * @param {number} now_ms
+     * @returns {number | undefined}
+     */
+    next_deadline(now_ms) {
+        const ret = wasm.securetransport_next_deadline(this.__wbg_ptr, now_ms);
+        return ret[0] === 0 ? undefined : ret[1];
+    }
+    /**
      * Receives a final close reason.
      * @param {Function} callback
      */

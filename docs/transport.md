@@ -18,9 +18,10 @@ behind it are [ADR-009](decisions.md#adr-009-multipath-transport-with-a-path-agn
   can all carry the same logical session. Switching paths does not drop,
   duplicate or reorder an application frame.
 - **Fast failover.** Losing the active path moves the session to a warm
-  standby and retransmits unacknowledged records, normally within one
-  probe interval (250 ms; the tests assert under 2 s, including a delayed
-  probe).
+  standby and retransmits unacknowledged records: at once when its socket
+  closes, and within the path's timeout when it goes silent (the tests assert
+  under 2 s for a LAN path, including when the engine is driven only by its
+  own deadlines).
 - **Reconnect without an application gap.** The daemon keeps a detached
   session for a grace period (120 s) and the client re-dials and resumes it
   with an opaque token, so the protocol's `since_seq` replay is not needed for
@@ -260,8 +261,25 @@ Candidates are ranked `direct < tailscale < relay`, then by smoothed RTT.
 Every candidate is probed in parallel:
 
 1. Open a socket and run a fresh Noise handshake.
-2. On success, mark the path `Ready` and begin health pings every 250 ms.
+2. On success, mark the path `Ready` and ping it once to learn its RTT.
 3. The best ready path becomes `Active`; all others stay warm standbys.
+
+Pings are spent only where they buy something (ADR-127). The active path is
+pinged only once it has carried no authenticated packet for a third of its
+timeout (500 ms for a LAN path, 1 s for Tailscale, about 1.3 s for the relay);
+any data or acknowledgement proves it alive, so a busy session pings it only
+to refresh its RTT every 3 s. A standby is pinged every 3 s
+(`standby_probe_interval_ms`), under the daemon's 5 s idle cut in every
+shipped daemon, and is failed when a ping goes unanswered for its timeout.
+Once promoted, a standby's silence is counted from the promotion. Before this,
+every ready path was pinged every 250 ms: 480 pings a minute for an idle phone
+with a LAN path and a relay standby, against about 140 now.
+
+`TransportEngine::next_deadline(now)` (wasm `next_deadline`) returns when
+`tick` next has work: a ping, a retransmit, a coalesced ack, a re-dial, a
+timeout or the end of the resume grace. A caller reads it after each call and
+sleeps until it instead of ticking on a fixed timer; the native client does,
+with `ClientConfig::tick` (25 ms) only as the shortest gap between ticks.
 
 Rules:
 
@@ -402,7 +420,10 @@ The daemon closes a path that has carried no authenticated packet for
 `SecureOptions::path_timeout` (5 s, above every client path timeout so the
 client decides when a path is dead). A health probe is an authenticated control
 record, so it counts: a session with no application traffic keeps its path open
-for as long as the client keeps probing every 250 ms.
+for as long as the client keeps probing (at most every 3 s on a standby).
+Each path task sleeps until its next retransmit, coalesced ack or idle cut
+instead of waking every 25 ms (`SecureOptions::tick` is now only the shortest
+gap between two timer wake-ups).
 
 ### Following only the threads on a device (ADR-114)
 
