@@ -14,7 +14,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use chrono::Utc;
 use rein_forge::{
@@ -47,6 +47,12 @@ const KEYCHAIN_SERVICE: &str = "rein-forge";
 const DEFAULT_POLL_SECS: u64 = 30;
 /// Maximum poll backoff after repeated failures.
 const MAX_BACKOFF_SECS: u64 = 300;
+/// How long a watched PR whose checks finished is polled after the last time
+/// a client read it (ADR-123). Opening the PR again starts a new watch.
+const WATCH_IDLE_TTL: Duration = Duration::from_secs(30 * 60);
+/// How long a watched PR is polled after the last client read even while its
+/// checks still run: a check that never reports must not keep a poll alive.
+const WATCH_MAX_TTL: Duration = Duration::from_secs(6 * 60 * 60);
 /// How long a repository write-ownership answer is reused.
 const WRITE_OWNERSHIP_TTL: std::time::Duration = std::time::Duration::from_secs(30);
 
@@ -266,9 +272,79 @@ impl ForgeAudit {
     }
 }
 
-/// One watched PR's last observed checks.
+/// A watched PR: the account that reads it, the repository and its number.
+type WatchKey = (String, ForgeRepoRef, u32);
+
+/// One watched PR's last observed checks and its own poll schedule.
+///
+/// Each watch keeps its own backoff (ADR-123): a PR whose reads fail waits
+/// longer, without slowing the others down.
+#[derive(Clone, Debug)]
 struct WatchState {
     signature: Option<String>,
+    /// When a client last read this PR (its page, checks or comments).
+    read_at: Instant,
+    /// Checks were still running at the last read or poll.
+    pending: bool,
+    /// The PR was merged or closed when last read: its checks no longer
+    /// change, so it is not polled. A later read that finds it open again
+    /// (a reopened PR) clears it.
+    ended: bool,
+    /// Polls that failed in a row.
+    failures: u32,
+    /// When this watch is next due.
+    next_poll: Instant,
+}
+
+impl WatchState {
+    fn new(now: Instant) -> Self {
+        Self {
+            signature: None,
+            read_at: now,
+            pending: false,
+            ended: false,
+            failures: 0,
+            next_poll: now,
+        }
+    }
+
+    /// Whether nobody has read this PR for long enough that polling it
+    /// helps no one.
+    fn expired(&self, now: Instant) -> bool {
+        let idle = now.saturating_duration_since(self.read_at);
+        idle >= WATCH_MAX_TTL || (idle >= WATCH_IDLE_TTL && !self.pending)
+    }
+
+    /// Records a successful poll; returns whether the checks changed.
+    fn polled(&mut self, now: Instant, base: Duration, checks: &ForgeChecks) -> bool {
+        let signature = checks_signature(checks);
+        let changed = self.signature.as_deref() != Some(signature.as_str());
+        self.signature = Some(signature);
+        self.pending = checks.pending > 0;
+        self.failures = 0;
+        self.next_poll = now + base;
+        changed
+    }
+
+    /// Records a failed poll: this watch alone waits twice as long.
+    fn failed(&mut self, now: Instant, base: Duration) {
+        self.failures = self.failures.saturating_add(1);
+        let factor = 1u32 << self.failures.min(16);
+        let delay = base
+            .saturating_mul(factor)
+            .min(Duration::from_secs(MAX_BACKOFF_SECS));
+        self.next_poll = now + delay;
+    }
+}
+
+/// Drops the expired watches and returns the ones due for a poll.
+fn take_due(watches: &mut HashMap<WatchKey, WatchState>, now: Instant) -> Vec<WatchKey> {
+    watches.retain(|_, state| !state.expired(now));
+    watches
+        .iter()
+        .filter(|(_, state)| !state.ended && state.next_poll <= now)
+        .map(|(key, _)| key.clone())
+        .collect()
 }
 
 /// A device authorization the daemon is holding between polls.
@@ -288,7 +364,7 @@ pub struct ForgeService {
     clients: RwLock<HashMap<String, Arc<dyn Forge>>>,
     audit: ForgeAudit,
     updates: broadcast::Sender<ForgeChecksUpdate>,
-    watches: RwLock<HashMap<(String, ForgeRepoRef, u32), WatchState>>,
+    watches: RwLock<HashMap<WatchKey, WatchState>>,
     poller: Mutex<Option<JoinHandle<()>>>,
     /// Device authorizations in flight, keyed by the id handed to the client.
     flows: Mutex<HashMap<String, DeviceFlowState>>,
@@ -636,6 +712,11 @@ impl ForgeService {
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .remove(account_id);
+        // Its PRs can no longer be read, so they are no longer polled.
+        self.watches
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .retain(|(watched_by, _, _), _| watched_by != account_id);
         self.tokens.remove(account_id);
         self.audit.record(
             "account.removed",
@@ -811,6 +892,7 @@ impl ForgeService {
         let pr = client.get_pr(repo, number).await?;
         if register {
             self.watch(&account, repo, number);
+            self.note_pr_state(&account, repo, number, pr.summary.state);
         }
         Ok(pr)
     }
@@ -1314,6 +1396,7 @@ impl ForgeService {
         let context = pr_context_for_agent(&pr, &comments.threads, &checks);
         self.watch(&account, repo, number);
         self.remember_checks(&account, repo, number, &checks);
+        self.note_pr_state(&account, repo, number, pr.summary.state);
 
         let (thread_id, turn_id) = match thread_id {
             Some(thread_id) => {
@@ -1464,12 +1547,38 @@ impl ForgeService {
         Ok(client)
     }
 
+    /// Starts polling a PR's checks, or keeps polling it: every client read
+    /// counts as interest and restarts the watch's time to live.
     fn watch(&self, account_id: &str, repo: &ForgeRepoRef, number: u32) {
+        let now = Instant::now();
         self.watches
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .entry((account_id.to_owned(), repo.clone(), number))
-            .or_insert(WatchState { signature: None });
+            .or_insert_with(|| WatchState::new(now))
+            .read_at = now;
+    }
+
+    /// Stops or resumes polling a watched PR by what its last read said.
+    fn note_pr_state(
+        &self,
+        account_id: &str,
+        repo: &ForgeRepoRef,
+        number: u32,
+        state: rein_protocol::ForgePrState,
+    ) {
+        let ended = matches!(
+            state,
+            rein_protocol::ForgePrState::Merged | rein_protocol::ForgePrState::Closed
+        );
+        if let Some(watch) = self
+            .watches
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get_mut(&(account_id.to_owned(), repo.clone(), number))
+        {
+            watch.ended = ended;
+        }
     }
 
     /// The PRs whose checks the 30-second poller reads, for daemon tests.
@@ -1483,6 +1592,7 @@ impl ForgeService {
             .collect()
     }
 
+    /// Registers a PR's checks as read by a client, with what they said.
     fn remember_checks(
         &self,
         account_id: &str,
@@ -1490,15 +1600,17 @@ impl ForgeService {
         number: u32,
         checks: &ForgeChecks,
     ) {
-        self.watches
+        let now = Instant::now();
+        let mut watches = self
+            .watches
             .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .insert(
-                (account_id.to_owned(), repo.clone(), number),
-                WatchState {
-                    signature: Some(checks_signature(checks)),
-                },
-            );
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let watch = watches
+            .entry((account_id.to_owned(), repo.clone(), number))
+            .or_insert_with(|| WatchState::new(now));
+        watch.read_at = now;
+        watch.signature = Some(checks_signature(checks));
+        watch.pending = checks.pending > 0;
     }
 
     fn start_poller(self: &Arc<Self>) {
@@ -1516,63 +1628,50 @@ impl ForgeService {
             .filter(|value| *value >= 5)
             .map(Duration::from_secs)
             .unwrap_or(Duration::from_secs(DEFAULT_POLL_SECS));
-        let mut backoff = base;
         loop {
-            let watches: Vec<(String, ForgeRepoRef, u32)> = self
-                .watches
-                .read()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .keys()
-                .cloned()
-                .collect();
-            let mut failed = false;
-            for (account_id, repo, number) in watches {
-                let checks = match self.client_for_account(&account_id, &repo) {
-                    Ok((_account, client)) => match client.list_checks(&repo, number).await {
-                        Ok(checks) => checks,
-                        Err(error) => {
-                            failed = true;
-                            tracing::debug!(%error, pr = number, "forge checks poll failed");
-                            continue;
+            let due = take_due(
+                &mut self
+                    .watches
+                    .write()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()),
+                Instant::now(),
+            );
+            for (account_id, repo, number) in due {
+                let result = match self.client_for_account(&account_id, &repo) {
+                    Ok((_account, client)) => client
+                        .list_checks(&repo, number)
+                        .await
+                        .map_err(|error| error.to_string()),
+                    Err(error) => Err(error.to_string()),
+                };
+                let key = (account_id, repo.clone(), number);
+                let mut watches = self
+                    .watches
+                    .write()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                // Removed while it was read (an account removal, an expiry).
+                let Some(state) = watches.get_mut(&key) else {
+                    continue;
+                };
+                match result {
+                    Ok(checks) => {
+                        let changed = state.polled(Instant::now(), base, &checks);
+                        drop(watches);
+                        if changed {
+                            let _ = self.updates.send(ForgeChecksUpdate {
+                                repo: repo.clone(),
+                                number,
+                                checks,
+                            });
                         }
-                    },
+                    }
                     Err(error) => {
-                        failed = true;
-                        tracing::debug!(%error, "forge checks poll skipped an account");
-                        continue;
+                        state.failed(Instant::now(), base);
+                        tracing::debug!(%error, pr = number, "forge checks poll failed");
                     }
-                };
-                let signature = checks_signature(&checks);
-                let changed = {
-                    let mut watches = self
-                        .watches
-                        .write()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner());
-                    match watches.get_mut(&(account_id, repo.clone(), number)) {
-                        Some(state) => {
-                            let changed = state.signature.as_deref() != Some(signature.as_str());
-                            state.signature = Some(signature);
-                            changed
-                        }
-                        None => false,
-                    }
-                };
-                if changed {
-                    let _ = self.updates.send(ForgeChecksUpdate {
-                        repo: repo.clone(),
-                        number,
-                        checks,
-                    });
                 }
             }
-            let delay = if failed {
-                backoff = (backoff * 2).min(Duration::from_secs(MAX_BACKOFF_SECS));
-                backoff
-            } else {
-                backoff = base;
-                base
-            };
-            tokio::time::sleep(delay).await;
+            tokio::time::sleep(base).await;
         }
     }
 
@@ -1897,6 +1996,109 @@ mod tests {
             load_accounts(&dir.path().join(ACCOUNTS_FILE))
                 .unwrap()
                 .is_empty()
+        );
+    }
+
+    fn watch_key(number: u32) -> WatchKey {
+        (
+            "acct".into(),
+            ForgeRepoRef {
+                forge: ForgeKind::GitHub,
+                base_url: "https://github.com".into(),
+                owner: "o".into(),
+                repo: "r".into(),
+            },
+            number,
+        )
+    }
+
+    #[test]
+    fn a_watch_nobody_reads_expires_once_its_checks_finished() {
+        let start = Instant::now();
+        let mut watches = HashMap::new();
+        watches.insert(watch_key(1), WatchState::new(start));
+        let mut running = WatchState::new(start);
+        running.pending = true;
+        watches.insert(watch_key(2), running);
+
+        let later = start + WATCH_IDLE_TTL;
+        let due = take_due(&mut watches, later);
+        assert_eq!(
+            due,
+            vec![watch_key(2)],
+            "only the running checks are polled"
+        );
+        assert_eq!(watches.len(), 1, "the finished watch was dropped");
+
+        // Checks that never finish still stop being polled eventually.
+        assert!(take_due(&mut watches, start + WATCH_MAX_TTL).is_empty());
+        assert!(watches.is_empty());
+    }
+
+    #[test]
+    fn a_failing_watch_backs_off_alone() {
+        let start = Instant::now();
+        let base = Duration::from_secs(DEFAULT_POLL_SECS);
+        let mut watches = HashMap::new();
+        watches.insert(watch_key(1), WatchState::new(start));
+        watches.insert(watch_key(2), WatchState::new(start));
+        let mut due = take_due(&mut watches, start);
+        due.sort_by_key(|key| key.2);
+        assert_eq!(due, vec![watch_key(1), watch_key(2)]);
+
+        let repo = watch_key(1).1;
+        let checks = rein_forge::finish_checks(&repo, 1, "sha".into(), Vec::new());
+        watches
+            .get_mut(&watch_key(1))
+            .expect("watch")
+            .polled(start, base, &checks);
+        let failing = watches.get_mut(&watch_key(2)).expect("watch");
+        failing.failed(start, base);
+        failing.failed(start, base);
+
+        // One interval later the healthy watch is due again; the failing one
+        // waits out its own backoff (four intervals after two failures).
+        assert_eq!(take_due(&mut watches, start + base), vec![watch_key(1)]);
+        let mut due = take_due(&mut watches, start + base * 4);
+        due.sort_by_key(|key| key.2);
+        assert_eq!(due, vec![watch_key(1), watch_key(2)]);
+    }
+
+    #[test]
+    fn an_ended_pull_request_is_not_polled() {
+        let start = Instant::now();
+        let mut watches = HashMap::new();
+        let mut merged = WatchState::new(start);
+        merged.ended = true;
+        watches.insert(watch_key(1), merged);
+        assert!(take_due(&mut watches, start).is_empty());
+        assert!(take_due(&mut watches, start + WATCH_IDLE_TTL).is_empty());
+        assert!(watches.is_empty(), "and it is dropped once nobody reads it");
+    }
+
+    #[tokio::test]
+    async fn removing_an_account_ends_its_watches() {
+        let dir = tempfile::tempdir().unwrap();
+        let service = ForgeService::open(dir.path()).unwrap();
+        service.shutdown();
+        let account = ForgeAccount {
+            account_id: "acct".into(),
+            forge: ForgeKind::GitHub,
+            base_url: "https://github.com".into(),
+            username: None,
+            display_name: None,
+            scopes: Vec::new(),
+            source: ForgeCredentialSource::Pat,
+            created_at: Utc::now(),
+        };
+        service.accounts.write().unwrap().push(account.clone());
+        let (_, repo, number) = watch_key(7);
+        service.watch("acct", &repo, number);
+        service.watch("other", &repo, number);
+        service.remove_account("acct").expect("remove");
+        assert_eq!(
+            service.watched_prs(),
+            vec![("other".to_owned(), repo, number)]
         );
     }
 
