@@ -18,7 +18,8 @@ export const IDE_WORKSPACES_MAX = 24;
  * What a workspace keeps once it is no longer one of the most recent: its
  * open tabs (in order, the active one included), the choices the person
  * made, and every unsaved edit. File contents that match the disk, listings,
- * diffs and search results are read again when it is opened.
+ * diffs and search results are dropped; files, the tree and the review that
+ * was on screen are read again when it is opened.
  */
 export function slimIdeState(state: IdeState): IdeState {
   return {
@@ -48,9 +49,11 @@ export function slimIdeState(state: IdeState): IdeState {
     diffCommits: null,
     diffBranches: null,
     agentChanges: null,
-    diffLoading: false,
-    filesLoading: false,
-    commitsLoading: false,
+    // What the review showed is read again on return: the restore resumes
+    // a load that was under way, so a dropped body or list counts as one.
+    diffLoading: state.diffLoading || state.diff !== null,
+    filesLoading: state.filesLoading || state.diffFiles !== null,
+    commitsLoading: state.commitsLoading || state.diffCommits !== null,
     branchesLoading: false,
     agentLoading: false,
   };

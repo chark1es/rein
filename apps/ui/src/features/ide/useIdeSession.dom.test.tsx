@@ -1342,3 +1342,67 @@ describe("the IDE remembers only a few workspaces whole", () => {
     ]);
   });
 });
+
+describe("a review left long ago comes back on return", () => {
+  /** Visits enough other workspaces that `home` keeps only its tabs. */
+  async function evict(home: string): Promise<void> {
+    for (let index = 0; index < IDE_WORKSPACES_FULL + 1; index += 1) {
+      await switchWorkspace(`${home}-away-${index}`);
+      await waitFor(() => latest?.state.listings[""] !== undefined);
+    }
+    expect(ideCacheForTests().get(`host_1\u0000${home}`)?.diff).toBeNull();
+  }
+
+  it("reads the open diff again", async () => {
+    const home = workspace.path;
+    await mount();
+    await waitFor(() => latest?.active?.path === "a.ts");
+    await act(async () => {
+      await latest?.openDiff("a.ts", "head");
+    });
+    await waitFor(() => latest?.state.diff?.path === "a.ts");
+
+    await evict(home);
+    state.requests = [];
+    await switchWorkspace(home);
+    await waitFor(() => latest?.state.diff?.path === "a.ts");
+    expect(state.requests.filter((request) => request.type === "fs_diff")).toHaveLength(1);
+  });
+
+  it("reads the Branch review's lists and diff again", async () => {
+    const home = workspace.path;
+    await mount();
+    await waitFor(() => latest?.active?.path === "a.ts");
+    await act(async () => {
+      await latest?.selectDiffSource("branch");
+    });
+    await waitFor(() => latest?.state.diffFiles !== null && latest?.state.diff !== null);
+
+    await evict(home);
+    state.requests = [];
+    await switchWorkspace(home);
+    await waitFor(() => latest?.state.diffFiles !== null && latest?.state.diff !== null);
+    const types = state.requests.map((request) => request.type);
+    expect(types).toContain("fs_diff_files");
+    expect(types).toContain("fs_branches");
+    expect(types).toContain("fs_diff");
+    expect(latest?.state.diffSource).toBe("branch");
+  });
+
+  it("reads the Commits review's list again", async () => {
+    const home = workspace.path;
+    await mount();
+    await waitFor(() => latest?.active?.path === "a.ts");
+    await act(async () => {
+      await latest?.selectDiffSource("commit");
+    });
+    await waitFor(() => latest?.state.diffCommits !== null && latest?.state.diff !== null);
+
+    await evict(home);
+    state.requests = [];
+    await switchWorkspace(home);
+    await waitFor(() => latest?.state.diffCommits !== null && latest?.state.diff !== null);
+    expect(state.requests.map((request) => request.type)).toContain("fs_diff_commits");
+    expect(latest?.state.diffSource).toBe("commit");
+  });
+});
