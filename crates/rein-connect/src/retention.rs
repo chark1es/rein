@@ -59,7 +59,10 @@ impl Cutoffs {
             rotated_before: {
                 let floor = now
                     - chrono::Duration::seconds(
-                        config.refresh_grace_secs.max(config.session_ttl_secs).max(0),
+                        config
+                            .refresh_grace_secs
+                            .max(config.session_ttl_secs)
+                            .max(0),
                     );
                 window(config.refresh_reuse_days).map_or(floor, |window| window.min(floor))
             },

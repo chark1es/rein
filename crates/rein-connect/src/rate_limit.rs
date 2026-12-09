@@ -15,13 +15,40 @@ use crate::error::{AppError, Result};
 #[derive(Debug)]
 struct Bucket {
     window_start: Instant,
+    /// The bucket's own window, so a sweep never expires an hourly counter
+    /// with a minute window.
+    window: Duration,
     count: u32,
 }
 
+/// The shortest gap between two sweeps of expired buckets.
+pub const SWEEP_EVERY: Duration = Duration::from_secs(10);
+/// The most counters held at once. Past it, a key the limiter has not seen
+/// is refused until a sweep frees room: forgetting live counters to make
+/// room would reset someone's limit.
+pub const MAX_BUCKETS: usize = 200_000;
+
+#[derive(Debug)]
+struct Buckets {
+    map: HashMap<String, Bucket>,
+    last_sweep: Instant,
+}
+
 /// Counters keyed by `bucket:key`.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct RateLimiter {
-    buckets: Mutex<HashMap<String, Bucket>>,
+    buckets: Mutex<Buckets>,
+}
+
+impl Default for RateLimiter {
+    fn default() -> Self {
+        Self {
+            buckets: Mutex::new(Buckets {
+                map: HashMap::new(),
+                last_sweep: Instant::now(),
+            }),
+        }
+    }
 }
 
 impl RateLimiter {
@@ -35,34 +62,61 @@ impl RateLimiter {
     /// A `limit` of zero disables the check. On success returns the number of
     /// requests remaining in the window.
     pub fn check(&self, bucket: &str, key: &str, limit: u32, window: Duration) -> Result<u32> {
+        self.check_at(bucket, key, limit, window, Instant::now())
+    }
+
+    fn check_at(
+        &self,
+        bucket: &str,
+        key: &str,
+        limit: u32,
+        window: Duration,
+        now: Instant,
+    ) -> Result<u32> {
         if limit == 0 {
             return Ok(u32::MAX);
         }
-        let now = Instant::now();
         let composite = format!("{bucket}:{key}");
         let mut buckets = self.buckets.lock().expect("rate limiter poisoned");
 
-        // Opportunistic pruning keeps a long-lived process from growing without
-        // bound when clients rotate addresses.
-        if buckets.len() > 16_384 {
-            buckets.retain(|_, bucket| now.duration_since(bucket.window_start) < window);
+        // Expired counters are swept on a timer, each by its own window, so
+        // a long-lived process does not grow when clients rotate addresses
+        // and a busy one does not walk the whole map per request (ADR-127).
+        let full = buckets.map.len() >= MAX_BUCKETS;
+        if full || now.saturating_duration_since(buckets.last_sweep) >= SWEEP_EVERY {
+            buckets.last_sweep = now;
+            buckets.map.retain(|_, bucket| {
+                now.saturating_duration_since(bucket.window_start) < bucket.window
+            });
+        }
+        if !buckets.map.contains_key(&composite) && buckets.map.len() >= MAX_BUCKETS {
+            tracing::warn!(bucket, "rate limiter is full; refusing a new key");
+            return Err(AppError::rate_limited(SWEEP_EVERY.as_secs().max(1)));
         }
 
-        let entry = buckets.entry(composite).or_insert(Bucket {
+        let entry = buckets.map.entry(composite).or_insert(Bucket {
             window_start: now,
+            window,
             count: 0,
         });
-        if now.duration_since(entry.window_start) >= window {
+        entry.window = window;
+        if now.saturating_duration_since(entry.window_start) >= window {
             entry.window_start = now;
             entry.count = 0;
         }
         if entry.count >= limit {
-            let elapsed = now.duration_since(entry.window_start);
+            let elapsed = now.saturating_duration_since(entry.window_start);
             let retry = window.saturating_sub(elapsed).as_secs().max(1);
             return Err(AppError::rate_limited(retry));
         }
         entry.count += 1;
         Ok(limit.saturating_sub(entry.count))
+    }
+
+    /// Counters held, for tests.
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.buckets.lock().unwrap().map.len()
     }
 }
 
@@ -101,5 +155,73 @@ mod tests {
         for _ in 0..100 {
             assert!(limiter.check("b", "k", 0, Duration::from_secs(60)).is_ok());
         }
+    }
+
+    #[test]
+    fn a_sweep_never_resets_an_hourly_counter_with_a_minute_window() {
+        let limiter = RateLimiter::new();
+        let hour = Duration::from_secs(3600);
+        let minute = Duration::from_secs(60);
+        let start = Instant::now();
+        limiter.check_at("pair", "a", 2, hour, start).unwrap();
+        limiter.check_at("pair", "a", 2, hour, start).unwrap();
+        // Enough addresses to make the old per-request prune run too.
+        for index in 0..20_000 {
+            limiter
+                .check_at("auth", &format!("k{index}"), 10, minute, start)
+                .unwrap();
+        }
+        // Five minutes later a minute-window request triggers a sweep.
+        let later = start + Duration::from_secs(300);
+        limiter.check_at("auth", "b", 10, minute, later).unwrap();
+        assert!(
+            limiter.check_at("pair", "a", 2, hour, later).is_err(),
+            "the hourly limit must survive the sweep"
+        );
+    }
+
+    #[test]
+    fn expired_counters_are_swept_on_a_timer() {
+        let limiter = RateLimiter::new();
+        let minute = Duration::from_secs(60);
+        let start = Instant::now();
+        for index in 0..1_000 {
+            limiter
+                .check_at(
+                    "auth",
+                    &format!("10.0.{}.{}", index / 256, index % 256),
+                    5,
+                    minute,
+                    start,
+                )
+                .unwrap();
+        }
+        assert_eq!(limiter.len(), 1_000);
+        let later = start + minute + SWEEP_EVERY;
+        limiter.check_at("auth", "fresh", 5, minute, later).unwrap();
+        assert_eq!(limiter.len(), 1);
+    }
+
+    #[test]
+    fn a_full_limiter_refuses_new_keys_but_keeps_counting_known_ones() {
+        let limiter = RateLimiter::new();
+        let minute = Duration::from_secs(60);
+        let now = Instant::now();
+        {
+            let mut buckets = limiter.buckets.lock().unwrap();
+            for index in 0..MAX_BUCKETS {
+                buckets.map.insert(
+                    format!("auth:{index}"),
+                    Bucket {
+                        window_start: now,
+                        window: minute,
+                        count: 1,
+                    },
+                );
+            }
+        }
+        assert!(limiter.check_at("auth", "new", 5, minute, now).is_err());
+        assert!(limiter.check_at("auth", "7", 5, minute, now).is_ok());
+        assert_eq!(limiter.len(), MAX_BUCKETS);
     }
 }

@@ -379,7 +379,11 @@ async fn rotated_sessions_lose_their_successor_after_the_grace_and_go_after_the_
     let [(_, live), (_, middle), (_, oldest)] = ids.as_slice() else {
         unreachable!()
     };
-    assert_eq!(row(*oldest).await, None, "past the reuse window the row goes");
+    assert_eq!(
+        row(*oldest).await,
+        None,
+        "past the reuse window the row goes"
+    );
     let (secret, replaced_by) = row(*middle).await.expect("inside the reuse window");
     assert_eq!(secret, None, "past the grace the sealed successor is wiped");
     assert_eq!(replaced_by, Some(*live));
@@ -4536,11 +4540,18 @@ async fn revoking_or_signing_out_a_device_closes_its_open_relay_sockets() {
     let mut a = relay_socket(&base, &owner).await;
     let mut b = relay_socket(&base, &peer).await;
     for socket in [&mut a, &mut b] {
-        next_event(socket, |event| matches!(event, RelayServerEvent::Snapshot { .. })).await;
+        next_event(socket, |event| {
+            matches!(event, RelayServerEvent::Snapshot { .. })
+        })
+        .await;
     }
     send_frame(
         &mut b,
-        &RelayFrame::open_service("conn-revoked", machine_a.to_string(), RelayService::SecureMcp),
+        &RelayFrame::open_service(
+            "conn-revoked",
+            machine_a.to_string(),
+            RelayService::SecureMcp,
+        ),
     )
     .await;
     next_event(&mut a, is_open).await;
@@ -4559,7 +4570,10 @@ async fn revoking_or_signing_out_a_device_closes_its_open_relay_sockets() {
     )
     .await;
     assert_eq!(status, StatusCode::NO_CONTENT);
-    assert!(closed_by_relay(&mut b).await, "a revoked daemon's socket must close");
+    assert!(
+        closed_by_relay(&mut b).await,
+        "a revoked daemon's socket must close"
+    );
     let closed = next_event(&mut a, |event| {
         matches!(event, RelayServerEvent::Frame { frame } if frame.kind == RelayFrameKind::Close)
     })
@@ -4606,7 +4620,10 @@ async fn revoking_or_signing_out_a_device_closes_its_open_relay_sockets() {
     )
     .await;
     assert_eq!(status, StatusCode::NO_CONTENT);
-    assert!(closed_by_relay(&mut laptop_socket).await, "a signed-out device's socket must close");
+    assert!(
+        closed_by_relay(&mut laptop_socket).await,
+        "a signed-out device's socket must close"
+    );
     assert!(state.relay.online(phone.device.id).await);
     assert!(state.relay.online(owner.device.id).await);
     server.abort();

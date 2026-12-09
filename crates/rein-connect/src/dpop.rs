@@ -106,25 +106,56 @@ pub fn verify_proof(proof: &Proof<'_>, now: DateTime<Utc>, max_skew_secs: i64) -
 /// one use per signature per process. A multi-instance deployment needs a
 /// shared cache for that strict guarantee, which is documented rather than
 /// silently assumed.
+///
+/// Expired entries are swept at most once every [`REPLAY_SWEEP_SECS`], not on
+/// every request: a busy relay used to walk the whole map per request once it
+/// held a few thousand proofs (ADR-127). The map is capped at
+/// [`REPLAY_CACHE_CAP`]; past it a proof is refused as a replay rather than
+/// remembered, because forgetting one would let it be replayed.
 #[derive(Debug, Default)]
 pub struct ReplayCache {
-    seen: Mutex<HashMap<String, i64>>,
+    inner: Mutex<ReplayState>,
 }
+
+#[derive(Debug, Default)]
+struct ReplayState {
+    seen: HashMap<String, i64>,
+    last_sweep: i64,
+}
+
+/// How long a proof is remembered: longer than any accepted clock skew.
+pub const REPLAY_TTL_SECS: i64 = 300;
+/// The shortest gap between two sweeps of expired proofs.
+pub const REPLAY_SWEEP_SECS: i64 = 10;
+/// The most proofs held at once (about 30 MB).
+pub const REPLAY_CACHE_CAP: usize = 262_144;
 
 impl ReplayCache {
     /// Records a proof and returns `true` the first time it is seen.
     pub fn first_use(&self, proof: &str, timestamp: i64, now: i64) -> bool {
-        let mut seen = self.seen.lock().expect("replay cache poisoned");
-        if seen.len() > 4096 {
-            seen.retain(|_, seen_at| *seen_at + 300 >= now);
+        let mut state = self.inner.lock().expect("replay cache poisoned");
+        let full = state.seen.len() >= REPLAY_CACHE_CAP;
+        if full || now - state.last_sweep >= REPLAY_SWEEP_SECS {
+            state.last_sweep = now;
+            state
+                .seen
+                .retain(|_, seen_at| *seen_at + REPLAY_TTL_SECS >= now);
         }
-        seen.insert(proof.to_string(), timestamp).is_none()
+        if state.seen.contains_key(proof) {
+            return false;
+        }
+        if state.seen.len() >= REPLAY_CACHE_CAP {
+            tracing::warn!("proof replay cache is full; refusing a proof");
+            return false;
+        }
+        state.seen.insert(proof.to_string(), timestamp);
+        true
     }
 
     /// Number of cached proofs, for tests.
     #[cfg(test)]
     pub fn len(&self) -> usize {
-        self.seen.lock().expect("replay cache poisoned").len()
+        self.inner.lock().expect("replay cache poisoned").seen.len()
     }
 
     /// Whether the cache holds no proofs.
@@ -243,5 +274,48 @@ mod tests {
         assert!(!cache.first_use("sig", now, now));
         assert!(cache.first_use("other", now, now));
         assert_eq!(cache.len(), 2);
+    }
+
+    #[test]
+    fn expired_proofs_are_swept_on_a_timer_not_per_request() {
+        let cache = ReplayCache::default();
+        let start = 1_000_000;
+        for index in 0..5_000 {
+            assert!(cache.first_use(&format!("old-{index}"), start, start));
+        }
+        // Well past the TTL, but within one sweep gap of the last sweep:
+        // nothing is walked yet...
+        let later = start + REPLAY_TTL_SECS + 1;
+        {
+            let mut state = cache.inner.lock().unwrap();
+            state.last_sweep = later;
+        }
+        assert!(cache.first_use("fresh-1", later, later));
+        assert_eq!(cache.len(), 5_001);
+        // ...and the next request after the gap drops every expired proof.
+        let swept = later + REPLAY_SWEEP_SECS;
+        assert!(cache.first_use("fresh-2", swept, swept));
+        assert_eq!(cache.len(), 2);
+        // A replay is still caught after a sweep.
+        assert!(!cache.first_use("fresh-1", swept, swept));
+    }
+
+    #[test]
+    fn a_full_cache_refuses_rather_than_forgets() {
+        let cache = ReplayCache::default();
+        let now = 1_000_000;
+        {
+            let mut state = cache.inner.lock().unwrap();
+            for index in 0..REPLAY_CACHE_CAP {
+                state.seen.insert(format!("live-{index}"), now);
+            }
+            state.last_sweep = now;
+        }
+        assert!(!cache.first_use("one-more", now, now));
+        assert_eq!(cache.len(), REPLAY_CACHE_CAP);
+        // Once those proofs expire there is room again.
+        let later = now + REPLAY_TTL_SECS + 1;
+        assert!(cache.first_use("one-more", later, later));
+        assert_eq!(cache.len(), 1);
     }
 }

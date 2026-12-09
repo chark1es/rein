@@ -1444,7 +1444,10 @@ fn traffic_on_the_active_path_replaces_its_pings() {
     let config = EngineConfig::new(CLIENT_SESSION, client.clone(), [1; 32]);
     // Only the RTT refresh remains.
     let budget = (30_000 / config.standby_probe_interval_ms) as usize + 1;
-    assert!(pings <= budget, "{pings} pings on a busy path, budget {budget}");
+    assert!(
+        pings <= budget,
+        "{pings} pings on a busy path, budget {budget}"
+    );
     assert_eq!(harness.peer_texts().len(), index);
 }
 
@@ -1522,9 +1525,8 @@ fn a_standby_that_stops_answering_its_ping_is_failed_within_its_timeout() {
         assert!(harness.now - cut < 20_000, "dead standby never noticed");
     }
     let config = EngineConfig::new(CLIENT_SESSION, client.clone(), [1; 32]);
-    let bound = config.standby_probe_interval_ms
-        + config.path_timeout_for(TransportPathKind::Relay)
-        + 100;
+    let bound =
+        config.standby_probe_interval_ms + config.path_timeout_for(TransportPathKind::Relay) + 100;
     assert!(
         harness.now - cut <= bound,
         "standby failed after {} ms, bound {bound}",

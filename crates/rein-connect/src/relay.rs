@@ -290,7 +290,6 @@ impl PeerTable {
             .last()
             .and_then(|connection| self.by_connection.get(connection))
     }
-
 }
 
 /// `last_seen_at` refreshes waiting to be written, the latest per daemon.
@@ -645,10 +644,7 @@ impl RelayHub {
             // generation behind for a socket it already dropped.
             let mut peers = self.peers.write().await;
             let evicted = peers.insert(peer);
-            self.generations
-                .write()
-                .await
-                .insert(device_id, generation);
+            self.generations.write().await.insert(device_id, generation);
             evicted
         };
         // A replaced socket is let go explicitly: its writer stops and any
@@ -2355,11 +2351,7 @@ where
     // online) since `unregister` must not be overwritten by this socket's
     // close, and one that registers now publishes after this write.
     let _presence = state.relay.presence_guard(device.id).await;
-    if !state
-        .relay
-        .may_publish_offline(device.id, generation)
-        .await
-    {
+    if !state.relay.may_publish_offline(device.id, generation).await {
         return end;
     }
     let _ = state
@@ -3563,7 +3555,8 @@ mod tests {
             sessions.insert("tab".into(), session("tab", &tab));
             sessions.insert("laptop".into(), session("laptop", &laptop));
         }
-        let (phone_id, laptop_id, daemon_id) = (phone.device_id, laptop.device_id, daemon.device_id);
+        let (phone_id, laptop_id, daemon_id) =
+            (phone.device_id, laptop.device_id, daemon.device_id);
         drop((daemon, phone, tab, laptop));
 
         let dropped = hub.disconnect_devices(&[phone_id]).await;
