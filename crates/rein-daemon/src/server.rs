@@ -1811,6 +1811,26 @@ impl Connection {
             return None;
         }
 
+        // A folder listing runs `git status` for its badges, and the review
+        // reads run git over the whole branch; answer them from their own
+        // task so this socket keeps serving frames (ADR-125).
+        if let Some(host) = git_backed_fs_host(&body) {
+            if let Some(error) = self.local_host_error(host) {
+                return Some(error_frame(id, error));
+            }
+            let fs = Arc::clone(&self.state.fs);
+            let tx = self.tx.clone();
+            let frame_limit = self.frame_limit();
+            tokio::spawn(async move {
+                let frame = match git_backed_fs(fs, body).await {
+                    Ok(body) => response_frame(id, body, frame_limit),
+                    Err(error) => error_frame(id, error),
+                };
+                let _ = tx.send(Outbound::Text(frame)).await;
+            });
+            return None;
+        }
+
         // A start with a client start id answers from its own task: it may wait
         // minutes for a fetch, or join a start that is already running, and
         // the connection keeps serving frames meanwhile.
@@ -2523,19 +2543,6 @@ impl Connection {
                 // Every path is resolved daemon-side; the client never sends an
                 // absolute target.
                 // ------------------------------------------------------------------
-                ClientRequest::FsList {
-                    host,
-                    workspace,
-                    path,
-                } => {
-                    if let Some(error) = self.local_host_error(&host) {
-                        return Some(error_frame(id, error));
-                    }
-                    let fs = Arc::clone(&self.state.fs);
-                    fs_block(fs, move |fs| fs.list(&workspace, &path))
-                        .await
-                        .map(|listing| ResponseBody::FsListing { listing })
-                }
                 ClientRequest::FsRead {
                     host,
                     workspace,
@@ -2793,20 +2800,6 @@ impl Connection {
                     }
                     Ok(ResponseBody::Ack)
                 }
-                ClientRequest::FsDiff {
-                    host,
-                    workspace,
-                    path,
-                    against,
-                } => {
-                    if let Some(error) = self.local_host_error(&host) {
-                        return Some(error_frame(id, error));
-                    }
-                    let fs = Arc::clone(&self.state.fs);
-                    fs_block(fs, move |fs| fs.diff(&workspace, &path, &against))
-                        .await
-                        .map(|diff| ResponseBody::FsDiff { diff })
-                }
                 ClientRequest::FsTurnChanges {
                     host,
                     workspace,
@@ -2822,41 +2815,6 @@ impl Connection {
                     })
                     .await
                     .map(|changes| ResponseBody::FsTurnChanges { changes })
-                }
-                ClientRequest::FsDiffFiles {
-                    host,
-                    workspace,
-                    against,
-                } => {
-                    if let Some(error) = self.local_host_error(&host) {
-                        return Some(error_frame(id, error));
-                    }
-                    let fs = Arc::clone(&self.state.fs);
-                    fs_block(fs, move |fs| fs.diff_files(&workspace, &against))
-                        .await
-                        .map(|files| ResponseBody::FsDiffFiles { files })
-                }
-                ClientRequest::FsDiffCommits {
-                    host,
-                    workspace,
-                    base,
-                } => {
-                    if let Some(error) = self.local_host_error(&host) {
-                        return Some(error_frame(id, error));
-                    }
-                    let fs = Arc::clone(&self.state.fs);
-                    fs_block(fs, move |fs| fs.diff_commits(&workspace, base.as_deref()))
-                        .await
-                        .map(|commits| ResponseBody::FsDiffCommits { commits })
-                }
-                ClientRequest::FsBranches { host, workspace } => {
-                    if let Some(error) = self.local_host_error(&host) {
-                        return Some(error_frame(id, error));
-                    }
-                    let fs = Arc::clone(&self.state.fs);
-                    fs_block(fs, move |fs| fs.branches(&workspace))
-                        .await
-                        .map(|branches| ResponseBody::FsBranches { branches })
                 }
                 ClientRequest::BeginUpload {
                     name,
@@ -3340,6 +3298,58 @@ fn resume_hint(last_seq: u64) -> String {
 }
 
 /// Runs one blocking filesystem operation off the async runtime.
+/// The host of a filesystem request that runs git, which
+/// [`git_backed_fs`] answers off the connection's loop.
+fn git_backed_fs_host(body: &ClientRequest) -> Option<&rein_protocol::HostId> {
+    match body {
+        ClientRequest::FsList { host, .. }
+        | ClientRequest::FsDiff { host, .. }
+        | ClientRequest::FsDiffFiles { host, .. }
+        | ClientRequest::FsDiffCommits { host, .. }
+        | ClientRequest::FsBranches { host, .. } => Some(host),
+        _ => None,
+    }
+}
+
+/// Answers one filesystem request that runs git (see
+/// [`git_backed_fs_host`]); the host was checked by the caller.
+async fn git_backed_fs(
+    fs: Arc<FsService>,
+    body: ClientRequest,
+) -> Result<ResponseBody, ProtoError> {
+    match body {
+        ClientRequest::FsList {
+            workspace, path, ..
+        } => fs
+            .list_async(workspace, path, crate::fs::LIST_STATUS_WAIT)
+            .await
+            .map(|listing| ResponseBody::FsListing { listing })
+            .map_err(FsError::into_proto),
+        ClientRequest::FsDiff {
+            workspace,
+            path,
+            against,
+            ..
+        } => fs_block(fs, move |fs| fs.diff(&workspace, &path, &against))
+            .await
+            .map(|diff| ResponseBody::FsDiff { diff }),
+        ClientRequest::FsDiffFiles {
+            workspace, against, ..
+        } => fs_block(fs, move |fs| fs.diff_files(&workspace, &against))
+            .await
+            .map(|files| ResponseBody::FsDiffFiles { files }),
+        ClientRequest::FsDiffCommits {
+            workspace, base, ..
+        } => fs_block(fs, move |fs| fs.diff_commits(&workspace, base.as_deref()))
+            .await
+            .map(|commits| ResponseBody::FsDiffCommits { commits }),
+        ClientRequest::FsBranches { workspace, .. } => fs_block(fs, move |fs| fs.branches(&workspace))
+            .await
+            .map(|branches| ResponseBody::FsBranches { branches }),
+        other => Err(not_implemented(&other)),
+    }
+}
+
 async fn fs_block<T, F>(fs: Arc<FsService>, work: F) -> Result<T, ProtoError>
 where
     T: Send + 'static,

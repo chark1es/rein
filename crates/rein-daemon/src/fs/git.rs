@@ -15,6 +15,7 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use rein_protocol::GitFileStatus;
 
@@ -91,9 +92,10 @@ pub fn status_map(workspace: &Path) -> StatusMap {
         Some(root) => root,
         None => return StatusMap::default(),
     };
-    let Some(stdout) = run_git(
+    let Some(stdout) = run_git_within(
         workspace,
         &["status", "--porcelain=v1", "-z", "--untracked-files=all"],
+        status_timeout(),
     ) else {
         return StatusMap::default();
     };
@@ -175,10 +177,26 @@ pub fn branch(workspace: &Path) -> Option<String> {
 /// and no optional locks, and a call that outlives the observation deadline
 /// is ended with everything it started and reads as no answer.
 fn run_git(workspace: &Path, args: &[&str]) -> Option<Vec<u8>> {
+    run_git_within(workspace, args, crate::worktrees::git::observation_timeout())
+}
+
+fn run_git_within(workspace: &Path, args: &[&str], limit: Duration) -> Option<Vec<u8>> {
     let mut command = crate::worktrees::git::read_command(workspace);
     command.args(args);
-    crate::worktrees::git::run_command(&mut command, crate::worktrees::git::observation_timeout())
-        .ok()
+    crate::worktrees::git::run_command(&mut command, limit).ok()
+}
+
+/// How long the status behind a folder listing's badges may take. A large
+/// repository can need a while to list every untracked file; past this the
+/// listing has no badges.
+pub const STATUS_TIMEOUT: Duration = Duration::from_secs(30);
+
+fn status_timeout() -> Duration {
+    #[cfg(test)]
+    if let Some(limit) = crate::worktrees::git::OBSERVATION_LIMIT.with(std::cell::Cell::get) {
+        return limit;
+    }
+    STATUS_TIMEOUT
 }
 
 fn strip_prefix(path: &str, prefix: &str) -> String {
