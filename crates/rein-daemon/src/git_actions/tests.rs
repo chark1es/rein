@@ -2283,3 +2283,48 @@ fn a_commit_only_pin_ignores_the_remote() {
     repo.git(&["remote", "remove", "origin"]);
     check_target(repo.path(), &pinned, "committed").expect("a commit needs no remote");
 }
+
+/// A burst of status requests for one workspace shares its reads, and each
+/// answer started after its request arrived (ADR-125).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_burst_of_status_requests_shares_its_git_reads() {
+    let repo = Repo::new();
+    repo.git(&["remote", "add", "origin", "https://github.com/acme/widget.git"]);
+    let naming = || RepoNaming {
+        hosts: rein_forge::ForgeHosts::empty(),
+        fork_prs: false,
+    };
+    let root = repo.path().to_path_buf();
+    let spawned = || git::spawns_under(&root);
+
+    let before = spawned();
+    let alone = status_coalesced(root.clone(), naming()).await.expect("status");
+    let one = spawned() - before;
+    for line in git::spawn_log_under(&root).iter().skip(before) {
+        eprintln!("{}", line.replace('\0', " "));
+    }
+    assert!(one >= 8, "a status reads git several times: {one}");
+
+    let before = spawned();
+    let answers = futures::future::join_all(
+        (0..10).map(|_| status_coalesced(root.clone(), naming())),
+    )
+    .await;
+    let burst = spawned() - before;
+    for answer in answers {
+        assert_eq!(answer.expect("status"), alone);
+    }
+    assert!(
+        burst <= 2 * one,
+        "ten concurrent requests cost at most two reads: {burst} vs {one} each"
+    );
+
+    // A write right after a read is always seen by the next request.
+    repo.write("c.txt", "new\n");
+    let after = status_coalesced(root.clone(), naming()).await.expect("status");
+    assert_eq!(after.untracked.count, 1, "{after:?}");
+    eprintln!(
+        "git status spawns: one request {one}, ten concurrent {burst} (was {})",
+        one * 10
+    );
+}

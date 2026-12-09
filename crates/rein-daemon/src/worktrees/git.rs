@@ -413,6 +413,20 @@ const SPAWN_ATTEMPTS: u32 = 5;
 #[cfg(test)]
 static SPAWN_LOG: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
 
+/// Test-only: the git calls that named a path under `root`, as
+/// NUL-separated arguments.
+#[cfg(test)]
+pub(crate) fn spawn_log_under(root: &Path) -> Vec<String> {
+    let root = root.to_string_lossy().into_owned();
+    SPAWN_LOG
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .iter()
+        .filter(|line| line.contains(&root))
+        .cloned()
+        .collect()
+}
+
 /// Test-only: how many git processes named a path under `root` (as an
 /// argument or their working directory).
 #[cfg(test)]
@@ -1121,11 +1135,34 @@ pub fn toplevel(workspace: &Path) -> Option<PathBuf> {
 /// The two directories are asked for separately so each path is read
 /// byte-exact; a combined answer would have to be split on newlines.
 pub fn is_linked_worktree(workspace: &Path) -> bool {
-    let (Some(dir), Some(common)) = (
-        observed_path(workspace, "--git-dir"),
-        observed_path(workspace, "--git-common-dir"),
+    // Both in one call when the answer is unambiguous (two lines).
+    let Ok(answer) = run_bytes_with_timeout(
+        workspace,
+        ["rev-parse", "--git-dir", "--git-common-dir"],
+        OBSERVATION_GIT_TIMEOUT,
     ) else {
+        // Not a repository (or no answer): asking separately fails the same.
         return false;
+    };
+    let combined = Some(answer).and_then(|mut bytes| {
+        if bytes.last() == Some(&b'\n') {
+            bytes.pop();
+        }
+        let text = String::from_utf8(bytes).ok()?;
+        let (dir, common) = text.split_once('\n')?;
+        (!common.contains('\n')).then(|| (PathBuf::from(dir), PathBuf::from(common)))
+    });
+    let (dir, common) = match combined {
+        Some(found) => found,
+        None => {
+            let (Some(dir), Some(common)) = (
+                observed_path(workspace, "--git-dir"),
+                observed_path(workspace, "--git-common-dir"),
+            ) else {
+                return false;
+            };
+            (dir, common)
+        }
     };
     norm(&workspace.join(dir)) != norm(&workspace.join(common))
 }

@@ -4259,15 +4259,16 @@ async fn a_burst_of_worktree_listings_runs_git_once() {
     let root = fixture.root.path();
     let spawned = || git::spawns_under(root);
 
-    // The per-workspace probe: one git where it used to take three.
+    // The per-workspace probe: one git where it used to take three
+    // (`--git-dir`, `--git-common-dir`, `--show-toplevel` one at a time).
+    let separate = 3;
     let before = spawned();
     assert!(git::is_linked_worktree(&checkouts[0]));
-    assert!(git::toplevel(&checkouts[0]).is_some());
-    let separate = spawned() - before;
+    assert_eq!(spawned() - before, 1, "both directories in one call");
     let before = spawned();
     assert_eq!(git::linked_toplevel(&checkouts[0]), Some(checkouts[0].clone()));
     let combined = spawned() - before;
-    assert_eq!((separate, combined), (3, 1));
+    assert_eq!(combined, 1);
     assert_eq!(git::linked_toplevel(&fixture.repo), None, "the main checkout");
 
     let before = spawned();

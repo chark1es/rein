@@ -53,6 +53,66 @@ pub const REGISTRY_TIMEOUT: Duration = Duration::from_secs(4);
 /// reaped when this runs out.
 pub const VERSION_TIMEOUT: Duration = Duration::from_secs(8);
 
+/// How long a session start reuses the install it last found for a
+/// harness, so starting threads does not run `--version` every time
+/// (ADR-125). A CLI moved or deleted meanwhile is noticed at once (the path
+/// is checked on every use); one updated in place reports its old version
+/// for up to this long.
+pub const START_DETECT_TTL: Duration = Duration::from_secs(60);
+
+/// The last install each harness's session start found.
+static START_DETECTIONS: std::sync::Mutex<
+    Vec<(HarnessKind, std::time::Instant, crate::HarnessInstall)>,
+> = std::sync::Mutex::new(Vec::new());
+
+/// The install a session start uses: `explicit` when the adapter was given
+/// one, else the one found within [`START_DETECT_TTL`] whose binary is still
+/// there, else `detect` run now on a blocking thread, never on the async
+/// workers it would stall for up to [`VERSION_TIMEOUT`] per candidate.
+/// Only a found install is remembered; a missing CLI is looked for again.
+pub async fn detect_for_start(
+    kind: HarnessKind,
+    explicit: Option<crate::HarnessInstall>,
+    detect: fn() -> Option<crate::HarnessInstall>,
+) -> Option<crate::HarnessInstall> {
+    if explicit.is_some() {
+        return explicit;
+    }
+    let lock = || {
+        START_DETECTIONS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    };
+    let remembered = lock()
+        .iter()
+        .find(|(cached, at, _)| *cached == kind && at.elapsed() < START_DETECT_TTL)
+        .map(|(_, _, install)| install.clone());
+    if let Some(install) = remembered {
+        let path = install.path.clone();
+        let present = tokio::task::spawn_blocking(move || path.is_file())
+            .await
+            .unwrap_or(false);
+        if present {
+            return Some(install);
+        }
+    }
+    let found = tokio::task::spawn_blocking(detect).await.ok().flatten();
+    let mut cache = lock();
+    cache.retain(|(cached, _, _)| *cached != kind);
+    if let Some(install) = &found {
+        cache.push((kind, std::time::Instant::now(), install.clone()));
+    }
+    found
+}
+
+/// Forgets every install a session start remembered (an update just ran).
+pub fn forget_start_detections() {
+    START_DETECTIONS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clear();
+}
+
 /// Why a CLI's `--version` gave no output.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum VersionError {
@@ -886,6 +946,49 @@ impl UpdateRunner for ProcessUpdateRunner {
 
 #[cfg(test)]
 mod tests {
+
+    /// A session start probes `--version` once per TTL, not on every start,
+    /// and never trusts a remembered binary that is gone.
+    #[tokio::test]
+    async fn a_session_start_reuses_its_detection() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static PROBES: AtomicUsize = AtomicUsize::new(0);
+        static BINARY: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
+        fn detect() -> Option<crate::HarnessInstall> {
+            PROBES.fetch_add(1, Ordering::SeqCst);
+            let path = BINARY.lock().unwrap().clone()?;
+            path.is_file().then(|| crate::HarnessInstall {
+                path,
+                version: "1.0.0".into(),
+            })
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let binary = dir.path().join("agent");
+        std::fs::write(&binary, "").unwrap();
+        *BINARY.lock().unwrap() = Some(binary.clone());
+        // `Acp` has no built-in adapter, so no other test shares this slot.
+        let kind = HarnessKind::Acp;
+        for _ in 0..5 {
+            let install = detect_for_start(kind, None, detect).await.expect("found");
+            assert_eq!(install.path, binary);
+        }
+        assert_eq!(PROBES.load(Ordering::SeqCst), 1, "five starts, one probe");
+
+        std::fs::remove_file(&binary).unwrap();
+        assert!(detect_for_start(kind, None, detect).await.is_none());
+        assert!(detect_for_start(kind, None, detect).await.is_none());
+        assert_eq!(PROBES.load(Ordering::SeqCst), 3, "a missing CLI is looked for again");
+
+        let explicit = crate::HarnessInstall {
+            path: dir.path().join("given"),
+            version: "2".into(),
+        };
+        assert_eq!(
+            detect_for_start(kind, Some(explicit.clone()), detect).await,
+            Some(explicit)
+        );
+        assert_eq!(PROBES.load(Ordering::SeqCst), 3);
+    }
     use super::*;
 
     fn windows_env(local_app_data: bool) -> SearchEnv {

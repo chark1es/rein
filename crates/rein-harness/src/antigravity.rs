@@ -231,8 +231,8 @@ impl Harness for AntigravityHarness {
         &self,
         spec: SessionSpec,
     ) -> Result<Box<dyn HarnessSession>, HarnessError> {
-        let install = self
-            .detect()
+        let install = crate::versions::detect_for_start(self.kind(), self.install.clone(), detect_agy)
+            .await
             .ok_or(HarnessError::NotDetected { kind: self.kind() })?;
         if !spec.workspace.is_dir() {
             return Err(HarnessError::Spawn {
