@@ -8181,7 +8181,12 @@ desktop shell's log file.
   `standby_probe_interval_ms` (3 s). A standby is pinged every 3 s and failed when a ping goes
   unanswered for its timeout. 3 s, not the 5–15 s first proposed, because every shipped daemon
   closes a path after 5 s of silence (`SecureOptions::path_timeout`), and a phone or web app can
-  be newer than the daemon it talks to. A promoted standby's silence counts from its promotion.
+  be newer than the daemon it talks to. A promoted standby's silence counts from its promotion;
+  one quiet for longer than an active path may be is pinged at once and given the wake-probe
+  deadline (1.5 s, or its timeout if shorter), and a ping it still owes counts too, so a standby
+  that died between its slow pings is caught about as fast as before rather than after its whole
+  4 s relay timeout. The trade is the one `redial_now` already makes: a stale standby slower than
+  1.5 s is re-dialed rather than kept.
   Failover from a silent LAN path stays under 2 s; a closed socket still fails over at once.
 - **Sleep until the next deadline.** `TransportEngine::next_deadline` (wasm `next_deadline`) is the
   earliest time `tick` has work. The native client sleeps until it, with `ClientConfig::tick` only

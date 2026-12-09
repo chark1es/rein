@@ -271,7 +271,10 @@ any data or acknowledgement proves it alive, so a busy session pings it only
 to refresh its RTT every 3 s. A standby is pinged every 3 s
 (`standby_probe_interval_ms`), under the daemon's 5 s idle cut in every
 shipped daemon, and is failed when a ping goes unanswered for its timeout.
-Once promoted, a standby's silence is counted from the promotion. Before this,
+Once promoted, a standby's silence is counted from the promotion, and one that has been quiet
+for longer than an active path may be is pinged at once and must answer like a wake probe
+(within 1.5 s, or its own timeout if shorter), so a standby that died between its slow pings is
+found out in about the time a 250 ms ping cadence used to take. Before this,
 every ready path was pinged every 250 ms: 480 pings a minute for an idle phone
 with a LAN path and a relay standby, against about 140 now.
 

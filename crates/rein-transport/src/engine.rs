@@ -1261,13 +1261,17 @@ impl TransportEngine {
         } else if self.active == Some(id) {
             // Pinged after a third of the limit, so a live path always
             // answers in time. Counted from the promotion too: a standby that
-            // was quiet between its pings is not dead the moment it is chosen.
-            Some(
-                runtime
-                    .last_packet_ms
-                    .max(runtime.active_since_ms)
-                    .saturating_add(path_limit),
-            )
+            // was quiet between its pings is not dead the moment it is chosen
+            // (a stale one gets a wake deadline instead, in `switch_to`). A
+            // ping still owed from its standby days counts as well.
+            let heard = runtime
+                .last_packet_ms
+                .max(runtime.active_since_ms)
+                .saturating_add(path_limit);
+            let ping = runtime
+                .pending_ping
+                .map(|(_, sent)| sent.saturating_add(path_limit));
+            Some(ping.map_or(heard, |ping| ping.min(heard)))
         } else {
             // A standby is quiet between its pings: an unanswered ping fails
             // it after the limit, and long silence is a backstop.
@@ -1529,9 +1533,29 @@ impl TransportEngine {
                 runtime.state = TransportPathState::Ready;
             }
         }
+        let mut probe_now = false;
         if let Some(runtime) = self.paths.get_mut(&path) {
             runtime.state = TransportPathState::Active;
             runtime.active_since_ms = now_ms;
+            // A standby is pinged only every few seconds, so it may have died
+            // since it last answered. One quiet for longer than an active
+            // path may be must prove itself like a wake probe, instead of
+            // being trusted for its whole timeout (ADR-127). Any packet on it
+            // clears the deadline.
+            let limit = self.config.path_timeout_for(runtime.spec.kind);
+            let quiet = now_ms.saturating_sub(runtime.last_packet_ms);
+            if quiet >= self.config.active_probe_after(runtime.spec.kind) {
+                let deadline = now_ms + self.config.wake_probe_timeout_ms.min(limit);
+                runtime.wake_deadline = Some(
+                    runtime
+                        .wake_deadline
+                        .map_or(deadline, |current| current.min(deadline)),
+                );
+                probe_now = runtime.pending_ping.is_none();
+            }
+        }
+        if probe_now {
+            self.send_probe(path, now_ms, effects);
         }
         self.flush(now_ms, true, effects);
         self.maybe_emit_status(effects, true, Some(reason), true);
