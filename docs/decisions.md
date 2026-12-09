@@ -8137,15 +8137,21 @@ touched paths, Codex's unanswered approvals, memory's write windows) only grew.
   holding a native fork's copy); one that cannot resume is kept, since ending it would lose the
   conversation. The next send finds the slot empty and starts a session with the stored resume id,
   waiting (up to 10 seconds) for the old process to exit so two processes never hold one provider
-  conversation.
+  conversation. Those shutdowns are tracked, and the manager's shutdown waits for them (up to 10
+  seconds) so the daemon never stops with an ended agent still exiting.
 - **File watchers.** Each `FsWatch` holds a lease on its root's watcher; `FsUnwatch`, a replacing
   `FsWatch` and the connection's close drop it, and the last lease stops the watcher and its
-  thread. `.git`, `node_modules` and `target` are never reported; on Linux they are not watched at
-  all (one inotify watch per directory, added as directories appear). A lagging subscriber keeps
+  thread. `.git`, `node_modules` and a `target` folder with a `Cargo.toml` beside it are never
+  reported; on Linux they are not watched at all (one inotify watch per directory, added as
+  directories appear). A `target` in any other project is watched as usual. A lagging subscriber keeps
   its watch instead of silently ending it.
-- **Pull-request watches** each keep their own schedule and backoff. A client read renews a watch;
-  it ends 30 minutes after the last read once checks have finished (6 hours at most while they
-  run), is not polled once a read finds the PR merged or closed, and ends with its account.
+- **Pull-request watches** each keep their own schedule and backoff. A client read renews a watch,
+  and the reading connection listens for it while it stays connected: a PR page relies on pushed
+  checks and never reads them again, so a watch with a listening connection never expires and is
+  polled every 5 minutes once its time to live passed. Each connection listens for its 20 most
+  recently read PRs only. With nobody listening a watch ends 30 minutes after the last read once
+  checks have finished (6 hours at most while they run). A PR a read found merged or closed is not
+  polled, and a watch ends with its account.
 - **Terminals** with no viewer are closed after 60 seconds once the shell exited and after an
   hour while it runs, long enough for a client that lost its connection to attach again.
 - **Snapshots** are kept for each thread's last 100 turns and 30 days, pruned a few minutes after
@@ -8162,7 +8168,7 @@ check look them up by id, and loading them on demand would change those answers 
 record.
 
 **Rejected.** Killing idle sessions that cannot resume (the next message would start a blank
-conversation); a TTL with no renewal on read (an open PR page would stop updating); deleting
+conversation); a TTL that ignores who is still listening (an open PR page would stop updating); deleting
 snapshot blobs by scanning without a lock (a capture can reuse a blob the scan judged unused).
 
 ## ADR-126: The app stays light when left open for days

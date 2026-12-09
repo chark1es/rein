@@ -919,6 +919,10 @@ struct Inner {
     idle_session_timeout: std::sync::Mutex<Option<Duration>>,
     /// When the tick last looked for idle sessions (monotonic).
     last_idle_check: std::sync::Mutex<Option<Instant>>,
+    /// The shutdowns of idle sessions the daemon ended, still running. The
+    /// manager's shutdown waits for them (bounded) so no agent process is
+    /// left behind when the daemon stops (ADR-123).
+    retiring_sessions: std::sync::Mutex<tokio::task::JoinSet<()>>,
     /// Threads whose wait the person ended with Stop, until the phone alert
     /// reads it.
     waits_stopped: std::sync::Mutex<HashSet<String>>,
@@ -5185,6 +5189,7 @@ impl ThreadManager {
             working_children: std::sync::Mutex::new(HashMap::new()),
             idle_session_timeout: std::sync::Mutex::new(Some(DEFAULT_IDLE_SESSION_TIMEOUT)),
             last_idle_check: std::sync::Mutex::new(None),
+            retiring_sessions: std::sync::Mutex::new(tokio::task::JoinSet::new()),
             waits_stopped: std::sync::Mutex::new(HashSet::new()),
             last_settlement_sweep: std::sync::Mutex::new(None),
             settlement_sweep_requested: AtomicBool::new(false),
@@ -12705,6 +12710,11 @@ impl ThreadManager {
         {
             handle.abort();
         }
+        // Idle sessions already being ended finish their own shutdown; the
+        // daemon does not stop with an agent process still running.
+        self.inner
+            .finish_retiring_sessions(RETIRING_SESSION_WAIT)
+            .await;
         // A pull-request read for auto-settle is only a read; its result
         // would be read again after a restart.
         if let Some(handle) = self
@@ -20365,6 +20375,54 @@ impl Inner {
         }
     }
 
+    /// Shuts an ended idle session down off the tick, then releases the
+    /// startup that waits for it (ADR-123). The task is kept so the manager's
+    /// shutdown can wait for it.
+    fn retire_in_background(
+        &self,
+        thread_id: ThreadId,
+        session: SharedSession,
+        done: tokio::sync::watch::Sender<bool>,
+    ) {
+        let mut tasks = self
+            .retiring_sessions
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        // Forget the ones already finished, so the set holds only live work.
+        while tasks.try_join_next().is_some() {}
+        tasks.spawn(async move {
+            if let Err(error) = session.lock().await.shutdown().await {
+                tracing::warn!(thread = %thread_id, %error, "an idle agent session did not shut down cleanly");
+            }
+            let _ = done.send(true);
+        });
+    }
+
+    /// Waits for the idle-session shutdowns still running, up to `limit`;
+    /// whatever is left is aborted. Returns how many finished in time.
+    async fn finish_retiring_sessions(&self, limit: Duration) -> usize {
+        let mut tasks = std::mem::take(
+            &mut *self
+                .retiring_sessions
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()),
+        );
+        let mut finished = 0;
+        let _ = tokio::time::timeout(limit, async {
+            while tasks.join_next().await.is_some() {
+                finished += 1;
+            }
+        })
+        .await;
+        if !tasks.is_empty() {
+            tracing::warn!(
+                left = tasks.len(),
+                "idle agent sessions were still shutting down when the daemon stopped"
+            );
+        }
+        finished
+    }
+
     /// The idle-session timeout, when idle sessions are ended at all.
     fn idle_session_timeout(&self) -> Option<Duration> {
         *self
@@ -20424,7 +20482,7 @@ impl Inner {
             };
             if let Some((thread_id, (session, done))) = retired {
                 tracing::info!(thread = %thread_id, "ended an idle agent session; the next message resumes it");
-                retire_in_background(thread_id, session, done);
+                self.retire_in_background(thread_id, session, done);
             }
         }
     }
@@ -20450,7 +20508,7 @@ impl Inner {
                 .and_then(|generation| record.retire_idle_session(generation))
         };
         if let Some((session, done)) = retired {
-            retire_in_background(thread_id.clone(), session, done);
+            self.retire_in_background(thread_id.clone(), session, done);
         }
     }
 
@@ -20959,21 +21017,6 @@ impl Inner {
         self.emit_usage_ticks().await;
         self.fire_due_schedules().await;
     }
-}
-
-/// Shuts an ended idle session down off the tick, then releases the startup
-/// that waits for it (ADR-123).
-fn retire_in_background(
-    thread_id: ThreadId,
-    session: SharedSession,
-    done: tokio::sync::watch::Sender<bool>,
-) {
-    tokio::spawn(async move {
-        if let Err(error) = session.lock().await.shutdown().await {
-            tracing::warn!(thread = %thread_id, %error, "an idle agent session did not shut down cleanly");
-        }
-        let _ = done.send(true);
-    });
 }
 
 /// Keeps a stored session id only while the ACP command line is unchanged.
@@ -33820,6 +33863,39 @@ mod tests {
             "the new session resumes the same conversation"
         );
         assert!(session_is_live(&manager, &thread_id).await);
+    }
+
+    #[tokio::test]
+    async fn shutdown_waits_for_an_idle_session_that_is_still_ending() {
+        let (harness, shutdowns) = FakeHarness::new()
+            .with_resumable_sessions()
+            .with_shutdown_count();
+        let (manager, _clock, thread_id, _workspace) = idle_session_manager(harness).await;
+        // Hold the session's lock so its shutdown cannot run yet.
+        let session = {
+            let handle = manager.inner.handle(&thread_id).await.expect("handle");
+            let record = handle.lock().await;
+            Arc::clone(record.session.live().expect("live session"))
+        };
+        let held = session.lock().await;
+        manager.settle_thread(&thread_id).await.expect("settle");
+        assert_eq!(shutdowns.get(), 0, "the shutdown waits for the lock");
+        let stopping = tokio::spawn({
+            let manager = manager.clone();
+            async move { manager.shutdown().await }
+        });
+        tokio::task::yield_now().await;
+        assert!(
+            !stopping.is_finished(),
+            "shutdown waits for the ending session"
+        );
+        drop(held);
+        stopping.await.expect("shutdown");
+        assert_eq!(
+            shutdowns.get(),
+            1,
+            "the idle session finished shutting down"
+        );
     }
 
     #[tokio::test]

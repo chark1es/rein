@@ -755,10 +755,13 @@ the panel opens.
 The daemon polls PRs it is watching for checks changes. The base interval is
 `REIN_FORGE_POLL_SECS` (default 30, minimum 5); a PR whose reads fail backs off
 on its own, up to 300 seconds, while the others keep the base interval. Opening
-a PR, its checks or its comments starts (or renews) its watch. A watch ends 30
-minutes after the last such read once the checks have finished (6 hours at most
-while they still run), stops polling once a read finds the PR merged or closed,
-and ends with its account (ADR-123). A state change broadcasts a transient `forge_checks_updated` event
+a PR, its checks or its comments starts (or renews) its watch, and the app that
+read it keeps the watch alive while it stays connected (its 20 most recently
+read PRs), polled every 5 minutes once 30 minutes passed, so an open PR page
+still gets new checks. With no connected reader a watch ends 30 minutes after
+the last read once the checks have finished (6 hours at most while they still
+run). A watch stops polling once a read finds the PR merged or closed, and ends
+with its account (ADR-123). A state change broadcasts a transient `forge_checks_updated` event
 carrying the PR, aggregated state, counts and the connection's current durable
 `last_seq`. The event is not journaled, so a client that reconnects re-fetches.
 The PR page treats a pushed event as the freshest snapshot: it bumps a

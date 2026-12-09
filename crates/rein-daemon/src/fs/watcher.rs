@@ -11,9 +11,10 @@
 //! stops the watcher and its thread (ADR-123). Before that, a watcher started
 //! for any workspace ever opened lived as long as the daemon.
 //!
-//! `.git`, `node_modules` and `target` are left out (ADR-123): a fetch, an
-//! install or a build writes thousands of files there and none of them are
-//! edits the person made. On Linux, where a recursive watch costs one inotify
+//! `.git`, `node_modules` and a Rust `target` (one with a `Cargo.toml` beside
+//! it) are left out (ADR-123): a fetch, an install or a build writes thousands
+//! of files there and none of them are edits the person made. A `target`
+//! folder in any other project is watched like any other. On Linux, where a recursive watch costs one inotify
 //! watch per directory, those trees are not watched at all; elsewhere one
 //! recursive handle covers the root and their events are dropped before they
 //! are sent on.
@@ -29,13 +30,28 @@ use rein_protocol::FsChangeKind;
 use super::paths::FsError;
 
 /// Directory names whose contents are never watched or reported.
-const IGNORED_DIRS: [&str; 3] = [".git", "node_modules", "target"];
+const IGNORED_DIRS: [&str; 2] = [".git", "node_modules"];
 
-/// Whether a directory with this name is left out of watching.
-fn ignored(name: &OsStr) -> bool {
+/// Whether the entry `name` inside `parent` is left out of watching: an
+/// [`IGNORED_DIRS`] name anywhere, or `target` beside a `Cargo.toml`.
+fn ignored(parent: &Path, name: &OsStr) -> bool {
     IGNORED_DIRS
         .iter()
         .any(|ignored| name == OsStr::new(ignored))
+        || (name == OsStr::new("target") && parent.join("Cargo.toml").is_file())
+}
+
+/// Whether `relative` (below `root`) lies in an ignored folder.
+fn ignored_path(root: &Path, relative: &Path) -> bool {
+    let mut parent = root.to_path_buf();
+    for part in relative.components() {
+        let name = part.as_os_str();
+        if ignored(&parent, name) {
+            return true;
+        }
+        parent.push(name);
+    }
+    false
 }
 
 /// One change the watcher observed.
@@ -205,7 +221,7 @@ fn watch_children(watcher: &mut RecommendedWatcher, dir: &Path) -> usize {
         };
         for entry in entries.flatten() {
             let is_dir = entry.file_type().is_ok_and(|kind| kind.is_dir());
-            if !is_dir || ignored(&entry.file_name()) {
+            if !is_dir || ignored(&dir, &entry.file_name()) {
                 continue;
             }
             let path = entry.path();
@@ -239,7 +255,7 @@ fn follow_new_dirs(watcher: &Weak<Mutex<RecommendedWatcher>>, root: &Path, event
             continue;
         };
         if relative.as_os_str().is_empty()
-            || relative.components().any(|part| ignored(part.as_os_str()))
+            || ignored_path(root, relative)
             || !std::fs::symlink_metadata(path).is_ok_and(|meta| meta.is_dir())
         {
             continue;
@@ -277,7 +293,7 @@ fn translate(root: &Path, event: &Event) -> Vec<FsChange> {
             .map(|component| component.as_os_str().to_string_lossy().into_owned())
             .collect::<Vec<_>>()
             .join("/");
-        if rel.is_empty() || relative.components().any(|part| ignored(part.as_os_str())) {
+        if rel.is_empty() || ignored_path(root, relative) {
             continue;
         }
         // A rename carries both paths: the first is gone, the last appeared.
@@ -323,7 +339,10 @@ mod tests {
 
     #[test]
     fn build_and_dependency_trees_are_ignored_at_any_depth() {
-        let root = Path::new("/repo");
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("crates").join("core")).unwrap();
+        std::fs::write(root.join("crates").join("core").join("Cargo.toml"), "").unwrap();
         let event = Event {
             kind: EventKind::Create(notify::event::CreateKind::File),
             paths: vec![
@@ -334,12 +353,14 @@ mod tests {
                     .join("debug"),
                 root.join("web").join(".git").join("HEAD"),
                 root.join("targets.md"),
+                // No Cargo.toml beside it: an ordinary folder.
+                root.join("site").join("target").join("index.html"),
             ],
             attrs: Default::default(),
         };
         let changes = translate(root, &event);
         let paths: Vec<&str> = changes.iter().map(|change| change.path.as_str()).collect();
-        assert_eq!(paths, vec!["targets.md"]);
+        assert_eq!(paths, vec!["targets.md", "site/target/index.html"]);
     }
 
     #[test]
@@ -382,14 +403,16 @@ mod tests {
             "node_modules/a/b/c",
             "target/debug/deps",
             ".git/objects",
+            "docs/target",
         ] {
             std::fs::create_dir_all(dir.path().join(path)).expect("mkdir");
         }
+        std::fs::write(dir.path().join("Cargo.toml"), "").expect("manifest");
         let mut watcher = notify::recommended_watcher(|_| {}).expect("watcher");
         assert_eq!(
             watch_children(&mut watcher, dir.path()),
-            2,
-            "only src and src/app are watched"
+            4,
+            "src, src/app, docs and docs/target are watched"
         );
     }
 

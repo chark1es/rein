@@ -53,6 +53,13 @@ const WATCH_IDLE_TTL: Duration = Duration::from_secs(30 * 60);
 /// How long a watched PR is polled after the last client read even while its
 /// checks still run: a check that never reports must not keep a poll alive.
 const WATCH_MAX_TTL: Duration = Duration::from_secs(6 * 60 * 60);
+/// How often a PR that a connected client still listens for is polled once
+/// its time to live has passed (ADR-123). A PR page relies on pushed updates
+/// and never reads its checks again, so it must keep getting them.
+const LISTENED_POLL: Duration = Duration::from_secs(5 * 60);
+/// How many of its most recently read PRs one connection keeps listening for.
+/// A window left open for days reads many PRs and never says it left one.
+const READS_PER_LISTENER: usize = 20;
 /// How long a repository write-ownership answer is reused.
 const WRITE_OWNERSHIP_TTL: std::time::Duration = std::time::Duration::from_secs(30);
 
@@ -294,6 +301,11 @@ struct WatchState {
     failures: u32,
     /// When this watch is next due.
     next_poll: Instant,
+    /// When it was last polled.
+    last_poll: Option<Instant>,
+    /// Connections listening for this PR's checks: each read it recently
+    /// and still receives the pushed updates.
+    readers: std::collections::HashSet<u64>,
 }
 
 impl WatchState {
@@ -305,14 +317,34 @@ impl WatchState {
             ended: false,
             failures: 0,
             next_poll: now,
+            last_poll: None,
+            readers: std::collections::HashSet::new(),
         }
     }
 
-    /// Whether nobody has read this PR for long enough that polling it
-    /// helps no one.
-    fn expired(&self, now: Instant) -> bool {
+    /// Whether the last read is old enough that, with nobody listening, the
+    /// watch would be over.
+    fn past_ttl(&self, now: Instant) -> bool {
         let idle = now.saturating_duration_since(self.read_at);
         idle >= WATCH_MAX_TTL || (idle >= WATCH_IDLE_TTL && !self.pending)
+    }
+
+    /// Whether polling this PR helps no one any more: nobody listens for it
+    /// and its time to live passed.
+    fn expired(&self, now: Instant) -> bool {
+        self.readers.is_empty() && self.past_ttl(now)
+    }
+
+    /// Whether this watch is due for a poll at `now`. A listened watch past
+    /// its time to live is polled at the slow [`LISTENED_POLL`] pace.
+    fn due(&self, now: Instant) -> bool {
+        if self.ended || self.next_poll > now {
+            return false;
+        }
+        !self.past_ttl(now)
+            || self
+                .last_poll
+                .is_none_or(|last| now.saturating_duration_since(last) >= LISTENED_POLL)
     }
 
     /// Records a successful poll; returns whether the checks changed.
@@ -323,6 +355,7 @@ impl WatchState {
         self.pending = checks.pending > 0;
         self.failures = 0;
         self.next_poll = now + base;
+        self.last_poll = Some(now);
         changed
     }
 
@@ -334,17 +367,57 @@ impl WatchState {
             .saturating_mul(factor)
             .min(Duration::from_secs(MAX_BACKOFF_SECS));
         self.next_poll = now + delay;
+        self.last_poll = Some(now);
     }
 }
 
 /// Drops the expired watches and returns the ones due for a poll.
-fn take_due(watches: &mut HashMap<WatchKey, WatchState>, now: Instant) -> Vec<WatchKey> {
-    watches.retain(|_, state| !state.expired(now));
+///
+/// `live` is the set of connections still listening; a reader that left no
+/// longer keeps a watch.
+fn take_due(
+    watches: &mut HashMap<WatchKey, WatchState>,
+    now: Instant,
+    live: &std::collections::HashSet<u64>,
+) -> Vec<WatchKey> {
+    watches.retain(|_, state| {
+        state.readers.retain(|reader| live.contains(reader));
+        !state.expired(now)
+    });
     watches
         .iter()
-        .filter(|(_, state)| !state.ended && state.next_poll <= now)
+        .filter(|(_, state)| state.due(now))
         .map(|(key, _)| key.clone())
         .collect()
+}
+
+/// The connections receiving pushed checks updates, and the PRs each read
+/// most recently.
+#[derive(Default)]
+struct Listeners {
+    live: std::collections::HashSet<u64>,
+    recent: HashMap<u64, std::collections::VecDeque<(ForgeRepoRef, u32)>>,
+}
+
+/// Held by one connection's checks-update forwarder; dropping it (the
+/// connection closed) stops that connection keeping PR watches alive.
+#[must_use = "the connection stops listening when this is dropped"]
+pub struct ForgeListener {
+    service: std::sync::Weak<ForgeService>,
+    id: u64,
+}
+
+impl Drop for ForgeListener {
+    fn drop(&mut self) {
+        if let Some(service) = self.service.upgrade() {
+            let mut listeners = service
+                .listeners
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            listeners.live.remove(&self.id);
+            listeners.recent.remove(&self.id);
+        }
+    }
 }
 
 /// A device authorization the daemon is holding between polls.
@@ -365,6 +438,9 @@ pub struct ForgeService {
     audit: ForgeAudit,
     updates: broadcast::Sender<ForgeChecksUpdate>,
     watches: RwLock<HashMap<WatchKey, WatchState>>,
+    /// Connections listening for checks updates (ADR-123). Lock order:
+    /// `listeners` before `watches`.
+    listeners: Mutex<Listeners>,
     poller: Mutex<Option<JoinHandle<()>>>,
     /// Device authorizations in flight, keyed by the id handed to the client.
     flows: Mutex<HashMap<String, DeviceFlowState>>,
@@ -400,6 +476,7 @@ impl ForgeService {
             audit: ForgeAudit::new(data_dir),
             updates,
             watches: RwLock::new(HashMap::new()),
+            listeners: Mutex::new(Listeners::default()),
             poller: Mutex::new(None),
             flows: Mutex::new(HashMap::new()),
             owned_repos: Mutex::new(HashMap::new()),
@@ -1559,6 +1636,55 @@ impl ForgeService {
             .read_at = now;
     }
 
+    /// Registers connection `id` as listening for pushed checks updates until
+    /// the returned guard is dropped.
+    pub fn listen(self: &Arc<Self>, id: u64) -> ForgeListener {
+        self.listeners
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .live
+            .insert(id);
+        ForgeListener {
+            service: Arc::downgrade(self),
+            id,
+        }
+    }
+
+    /// Notes that listening connection `id` just read a PR: its watch lives
+    /// while the connection does, polled slowly once its time to live passed.
+    /// Only the connection's [`READS_PER_LISTENER`] most recent PRs count.
+    pub fn note_reader(&self, id: u64, repo: &ForgeRepoRef, number: u32) {
+        let mut listeners = self
+            .listeners
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if !listeners.live.contains(&id) {
+            return;
+        }
+        let recent = listeners.recent.entry(id).or_default();
+        recent.retain(|(seen, seen_number)| !(seen == repo && *seen_number == number));
+        recent.push_front((repo.clone(), number));
+        let dropped = if recent.len() > READS_PER_LISTENER {
+            recent.pop_back()
+        } else {
+            None
+        };
+        let mut watches = self
+            .watches
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        for ((_, watched, watched_number), state) in watches.iter_mut() {
+            if watched == repo && *watched_number == number {
+                state.readers.insert(id);
+            } else if dropped
+                .as_ref()
+                .is_some_and(|(old, old_number)| watched == old && watched_number == old_number)
+            {
+                state.readers.remove(&id);
+            }
+        }
+    }
+
     /// Stops or resumes polling a watched PR by what its last read said.
     fn note_pr_state(
         &self,
@@ -1629,12 +1755,19 @@ impl ForgeService {
             .map(Duration::from_secs)
             .unwrap_or(Duration::from_secs(DEFAULT_POLL_SECS));
         loop {
+            let live = self
+                .listeners
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .live
+                .clone();
             let due = take_due(
                 &mut self
                     .watches
                     .write()
                     .unwrap_or_else(|poisoned| poisoned.into_inner()),
                 Instant::now(),
+                &live,
             );
             for (account_id, repo, number) in due {
                 let result = match self.client_for_account(&account_id, &repo) {
@@ -2014,6 +2147,7 @@ mod tests {
 
     #[test]
     fn a_watch_nobody_reads_expires_once_its_checks_finished() {
+        let nobody = std::collections::HashSet::new();
         let start = Instant::now();
         let mut watches = HashMap::new();
         watches.insert(watch_key(1), WatchState::new(start));
@@ -2022,7 +2156,7 @@ mod tests {
         watches.insert(watch_key(2), running);
 
         let later = start + WATCH_IDLE_TTL;
-        let due = take_due(&mut watches, later);
+        let due = take_due(&mut watches, later, &nobody);
         assert_eq!(
             due,
             vec![watch_key(2)],
@@ -2031,18 +2165,19 @@ mod tests {
         assert_eq!(watches.len(), 1, "the finished watch was dropped");
 
         // Checks that never finish still stop being polled eventually.
-        assert!(take_due(&mut watches, start + WATCH_MAX_TTL).is_empty());
+        assert!(take_due(&mut watches, start + WATCH_MAX_TTL, &nobody).is_empty());
         assert!(watches.is_empty());
     }
 
     #[test]
     fn a_failing_watch_backs_off_alone() {
+        let nobody = std::collections::HashSet::new();
         let start = Instant::now();
         let base = Duration::from_secs(DEFAULT_POLL_SECS);
         let mut watches = HashMap::new();
         watches.insert(watch_key(1), WatchState::new(start));
         watches.insert(watch_key(2), WatchState::new(start));
-        let mut due = take_due(&mut watches, start);
+        let mut due = take_due(&mut watches, start, &nobody);
         due.sort_by_key(|key| key.2);
         assert_eq!(due, vec![watch_key(1), watch_key(2)]);
 
@@ -2058,22 +2193,92 @@ mod tests {
 
         // One interval later the healthy watch is due again; the failing one
         // waits out its own backoff (four intervals after two failures).
-        assert_eq!(take_due(&mut watches, start + base), vec![watch_key(1)]);
-        let mut due = take_due(&mut watches, start + base * 4);
+        assert_eq!(
+            take_due(&mut watches, start + base, &nobody),
+            vec![watch_key(1)]
+        );
+        let mut due = take_due(&mut watches, start + base * 4, &nobody);
         due.sort_by_key(|key| key.2);
         assert_eq!(due, vec![watch_key(1), watch_key(2)]);
     }
 
     #[test]
     fn an_ended_pull_request_is_not_polled() {
+        let nobody = std::collections::HashSet::new();
         let start = Instant::now();
         let mut watches = HashMap::new();
         let mut merged = WatchState::new(start);
         merged.ended = true;
         watches.insert(watch_key(1), merged);
-        assert!(take_due(&mut watches, start).is_empty());
-        assert!(take_due(&mut watches, start + WATCH_IDLE_TTL).is_empty());
+        assert!(take_due(&mut watches, start, &nobody).is_empty());
+        assert!(take_due(&mut watches, start + WATCH_IDLE_TTL, &nobody).is_empty());
         assert!(watches.is_empty(), "and it is dropped once nobody reads it");
+    }
+
+    #[test]
+    fn a_watch_someone_listens_for_outlives_its_time_to_live() {
+        let start = Instant::now();
+        let mut watches = HashMap::new();
+        let mut listened = WatchState::new(start);
+        listened.readers.insert(7);
+        watches.insert(watch_key(1), listened);
+        watches.insert(watch_key(2), WatchState::new(start));
+        let live = std::collections::HashSet::from([7]);
+
+        // Past every time to live: the listened PR stays, polled slowly.
+        let later = start + WATCH_MAX_TTL;
+        assert_eq!(take_due(&mut watches, later, &live), vec![watch_key(1)]);
+        assert_eq!(watches.len(), 1, "the PR nobody listens for was dropped");
+        let repo = watch_key(1).1;
+        let checks = rein_forge::finish_checks(&repo, 1, "sha".into(), Vec::new());
+        let base = Duration::from_secs(DEFAULT_POLL_SECS);
+        watches
+            .get_mut(&watch_key(1))
+            .expect("watch")
+            .polled(later, base, &checks);
+        assert!(take_due(&mut watches, later + base, &live).is_empty());
+        assert_eq!(
+            take_due(&mut watches, later + LISTENED_POLL, &live),
+            vec![watch_key(1)]
+        );
+
+        // Its connection closed: the watch ends.
+        let nobody = std::collections::HashSet::new();
+        assert!(take_due(&mut watches, later + LISTENED_POLL, &nobody).is_empty());
+        assert!(watches.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_connection_keeps_its_recent_reads_alive_until_it_closes() {
+        let dir = tempfile::tempdir().unwrap();
+        let service = ForgeService::open(dir.path()).unwrap();
+        service.shutdown();
+        let listener = service.listen(9);
+        for number in 1..=(READS_PER_LISTENER as u32 + 1) {
+            let (_, repo, _) = watch_key(number);
+            service.watch("acct", &repo, number);
+            service.note_reader(9, &repo, number);
+        }
+        let readers = |number: u32| {
+            service
+                .watches
+                .read()
+                .unwrap()
+                .get(&watch_key(number))
+                .map(|state| state.readers.len())
+        };
+        assert_eq!(readers(1), Some(0), "the oldest read no longer counts");
+        assert_eq!(readers(2), Some(1));
+        assert_eq!(readers(READS_PER_LISTENER as u32 + 1), Some(1));
+
+        drop(listener);
+        let live = service.listeners.lock().unwrap().live.clone();
+        let mut watches = service.watches.write().unwrap();
+        take_due(&mut watches, Instant::now() + WATCH_IDLE_TTL, &live);
+        assert!(
+            watches.is_empty(),
+            "nobody listens once the connection closed"
+        );
     }
 
     #[tokio::test]

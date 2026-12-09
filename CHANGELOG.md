@@ -220,9 +220,10 @@ All notable changes to rein are recorded here. The format follows
   that is mid-turn, waiting on an approval, holding background work or a working subagent, or
   that cannot resume its conversation is never ended. Set `REIN_IDLE_SESSION_MINUTES` (`0` turns
   it off). Also: a workspace's file watcher stops when no window watches it any more and no longer
-  watches `.git`, `node_modules` or `target`; pull-request checks stop being polled 30 minutes after
-  nobody looked at the PR (6 hours while checks still run), once it is merged or closed, or when
-  its account is removed, and a PR whose reads fail no longer slows the others; a terminal whose
+  watches `.git`, `node_modules` or a Rust `target` folder; pull-request checks stop being polled
+  30 minutes after nobody looked at the PR (6 hours while checks still run) unless a connected app
+  read it recently (then every 5 minutes), once it is merged or closed, or when its account is
+  removed, and a PR whose reads fail no longer slows the others; a terminal whose
   window went away is closed after an hour with nobody viewing it (a minute once its shell
   exited); and turn snapshots for **Diff vs agent changes** and **Revert files too** are kept for
   each thread's last 100 turns and 30 days, so the data folder stops growing without bound. See
