@@ -194,3 +194,143 @@ async fn a_quiet_settled_thread_is_left_to_the_slow_lane() {
     );
     manager.shutdown().await;
 }
+
+/// A shutdown in the middle of a text window keeps the text: the pump applies
+/// what it gathered before the turn is settled and the session stopped, so a
+/// reply a restart interrupts has no gap in the transcript (ADR-124).
+#[tokio::test]
+async fn a_shutdown_mid_window_journals_the_gathered_text() {
+    let workspace = tempfile::tempdir().expect("workspace");
+    let (harness, injector) = FakeHarness::with_events(Vec::new()).with_event_injector();
+    let (harness, sends) = harness.with_send_count();
+    let host = HostId::new("host_write_path");
+    let manager = open_test_manager(harness, host.clone()).await;
+    let mut events = manager.subscribe();
+    let created = manager
+        .create_thread(new_thread(host.clone(), workspace.path(), "keep talking"))
+        .await
+        .expect("create");
+    // The prompt is on the wire and its acceptance durable: the turn owns
+    // whatever the agent says next.
+    tokio::time::timeout(Duration::from_secs(10), sends.wait_for(1))
+        .await
+        .expect("the prompt reached the fake");
+    let handle = manager
+        .inner
+        .handle(&created.thread_id)
+        .await
+        .expect("handle");
+    let dispatch = {
+        let record = handle.lock().await;
+        Arc::clone(&record.active.as_ref().expect("a running turn").dispatch)
+    };
+    assert!(
+        wait_until(|| dispatch.write_durable()).await,
+        "the prompt's acceptance was recorded"
+    );
+
+    // A first chunk is applied normally.
+    injector
+        .send(HarnessEvent::TextDelta {
+            text: "first ".into(),
+        })
+        .await;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if let Event::MessageDelta { thread_id, .. } = next_event(&mut events).await.event
+                && thread_id == created.thread_id
+            {
+                return;
+            }
+        }
+    })
+    .await
+    .expect("the first chunk was applied");
+
+    // The next window is long, so the shutdown lands inside it.
+    *manager
+        .inner
+        .gather_window
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(Duration::from_secs(30));
+    injector
+        .send(HarnessEvent::TextDelta {
+            text: "words cut off by a restart".into(),
+        })
+        .await;
+    assert!(
+        wait_until(|| manager.inner.gathering.holding.load(Ordering::SeqCst) > 0).await,
+        "the pump is gathering"
+    );
+    let started = std::time::Instant::now();
+    manager.shutdown().await;
+    assert!(
+        started.elapsed() < Duration::from_secs(10),
+        "the shutdown did not wait out the window"
+    );
+
+    let wire = manager
+        .inner
+        .journal
+        .read_wire_since(&created.thread_id, 0)
+        .await
+        .expect("wire");
+    assert_eq!(
+        delta_text(&wire),
+        "first words cut off by a restart",
+        "the gathered text is journaled"
+    );
+}
+
+/// A settled thread whose snooze ends is published by the tick that sees it
+/// end, not up to 4 seconds later on the slow lane (ADR-124).
+#[tokio::test]
+async fn a_settled_threads_snooze_end_is_published_on_the_next_tick() {
+    let workspace = tempfile::tempdir().expect("workspace");
+    let host = HostId::new("host_write_path");
+    let clock = Arc::new(ManualClock::new());
+    let journal: Arc<dyn Journal> = Arc::new(SqliteJournal::in_memory().await.expect("journal"));
+    let manager = open_test_manager_with_clock(
+        FakeHarness::new(),
+        host.clone(),
+        journal,
+        Some(Arc::clone(&clock) as Arc<dyn Clock>),
+    )
+    .await;
+    let mut events = manager.subscribe();
+    let created = manager
+        .create_thread(new_thread(host.clone(), workspace.path(), "snooze me"))
+        .await
+        .expect("create");
+    assert_eq!(next_turn_status(&mut events).await, TurnStatus::Completed);
+    manager
+        .settle_thread(&created.thread_id)
+        .await
+        .expect("settle");
+    let until = clock.now() + chrono::Duration::seconds(10);
+    manager
+        .snooze(&created.thread_id, Some(until))
+        .await
+        .expect("snooze");
+
+    // Ticks while the snooze runs find nothing changed.
+    manager.inner.ticks.store(1, Ordering::Relaxed);
+    manager.inner.tick().await;
+    manager.inner.tick().await;
+
+    // The snooze ends; the next tick is not a slow-lane one.
+    clock.advance(chrono::Duration::seconds(11));
+    while events.try_recv().is_ok() {}
+    manager.inner.tick().await;
+    let mut published = None;
+    while let Ok(wire) = events.try_recv() {
+        if let Event::ThreadUpserted(summary) = wire.event
+            && summary.thread_id == created.thread_id
+        {
+            published = Some(summary);
+        }
+    }
+    let summary = published.expect("the woken thread is published on the next tick");
+    assert_eq!(summary.snoozed_until, None);
+    manager.shutdown().await;
+}

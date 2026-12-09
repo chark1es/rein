@@ -8197,16 +8197,21 @@ of fields, and the auto-resume check read every schedule row ever written once a
   crash of the daemon loses nothing; a power cut can lose the last commits but never corrupts the
   file. Replays, transcript pages, gaps, searches and turn reads use a pool of four read-only
   connections (`query_only`), so a reconnecting client never waits for a commit. Writes keep one
-  connection, which is what keeps sequence numbers gap-free. An in-memory journal keeps one
-  connection for both.
+  connection, so sequence numbers only ever increase in commit order. They are not gap-free
+  (compaction below removes rows), and nothing needs them to be: a client only compares a cursor
+  with the sequences it is sent. An in-memory journal keeps one connection for both.
 - **Text is gathered.** When a text chunk arrives, the harness pump reads what follows for up to
   50 ms or 16 KiB and applies it as one chunk. The first event that is not text ends the window
   and is applied right after, so order never changes; the text is the exact concatenation, which
   every client already folds by appending. A completion, tool call, approval or error is never
-  delayed by more than the window it ends.
-- **Unchanged is not rewritten.** The journal remembers each thread row as it last committed it
-  and writes the row only when the metadata changed; a direct `UPDATE` or a failed write forgets
-  it, so the next write is a full one. An append with nothing to write commits nothing. The
+  delayed by more than the window it ends. The first-token time is when the first piece was
+  read, not when the window closed. A shutdown ends every window at once: each pump applies the
+  text it holds (and any already waiting) before the shutdown settles its turn and stops it,
+  waiting at most 100 ms, so a reply a restart interrupts keeps every word it streamed.
+- **Unchanged is not rewritten.** The journal keeps a fingerprint (SHA-256, 128 bits) of each
+  thread row's column values and one per provider turn, as it last committed them, and writes
+  only what changed; a direct `UPDATE` or a failed write forgets the thread's fingerprints, so
+  the next write is a full one. An append with nothing to write commits nothing. The
   manager remembers the summary it last published and appends `ThreadUpserted` only when the new
   one differs; the tick still publishes what the clock moves.
 - **Provider turns get their own table.** `daemon_provider_turns` holds one row per prompt, written
@@ -8217,7 +8222,10 @@ of fields, and the auto-resume check read every schedule row ever written once a
   (five times the 2,000-event replay cap of ADR-094), 2,000 per statement. The newest summary of
   every thread is never removed, so a replay from any cursor still ends at each thread's current
   row, and a client away for longer than the replay cap reloads as before. Transcripts never read
-  summaries. A partial index on summaries keeps the walk off the streamed text.
+  summaries. A partial index on summaries keeps the walk off the streamed text. Building it parses
+  every row once, about 0.45 s per million rows with a warm cache (more from a cold disk), so it
+  is not built at open: the first compaction builds it, in its own task, and later opens find it.
+  Compaction never runs on the tick itself.
 - **The tick works out signatures directly.** The fields it compares are computed without building
   the summary (every test asserts the two agree). A settled thread that is not running, waits on
   nothing and has no snooze to end is checked every 16th tick (4 seconds) instead of every tick,

@@ -1737,17 +1737,20 @@ pub struct SqliteJournal {
     /// reconnecting client's catch-up never queues behind a commit. The same
     /// pool as `pool` for an in-memory journal.
     reader: SqlitePool,
-    /// Each thread row exactly as this journal last committed it (ADR-124),
-    /// shared by every clone of this journal.
+    /// A fingerprint of each thread row (and its provider turns) as this
+    /// journal last committed it (ADR-124), shared by every clone of this
+    /// journal.
     ///
     /// An append whose metadata is unchanged writes no row, and a changed one
     /// writes only the provider turns that changed. The lock is taken before
     /// the writer connection and held through the commit, so the cache always
     /// matches what is on disk; any doubt (a failed write, a direct `UPDATE`)
     /// drops the thread's entry, and the next write is a full one.
-    written: std::sync::Arc<tokio::sync::Mutex<HashMap<ThreadId, ThreadMeta>>>,
+    written: std::sync::Arc<tokio::sync::Mutex<WrittenRows>>,
     /// How much this journal wrote, for the write-path budget (ADR-124).
     counts: std::sync::Arc<WriteCounts>,
+    /// Whether this journal has made sure the summary index exists.
+    summary_index: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// Identifies this journal in tests, so a page hook fires only for its own
     /// read.
     #[cfg(test)]
@@ -1787,6 +1790,7 @@ impl SqliteJournal {
             reader,
             written: Default::default(),
             counts: Default::default(),
+            summary_index: Default::default(),
             #[cfg(test)]
             instance: page_hook::next_instance(),
         };
@@ -1941,16 +1945,6 @@ impl SqliteJournal {
         sqlx::query(
             "CREATE INDEX IF NOT EXISTS idx_daemon_wire_events_thread_seq
              ON daemon_wire_events (thread_id, seq)",
-        )
-        .execute(&self.pool)
-        .await?;
-
-        // Compaction (ADR-124) walks a thread's summaries only, newest last,
-        // so it never reads the streamed text around them.
-        sqlx::query(
-            "CREATE INDEX IF NOT EXISTS idx_daemon_wire_events_summaries
-             ON daemon_wire_events (thread_id, seq)
-             WHERE json_extract(event_json, '$.type') = 'thread_upserted'",
         )
         .execute(&self.pool)
         .await?;
@@ -2525,40 +2519,111 @@ async fn mark_steer_item_on(
     Ok(())
 }
 
-/// Upserts a thread row on any connection (a pooled one or a transaction's).
-async fn upsert_thread_on(
-    conn: &mut sqlx::SqliteConnection,
-    meta: &ThreadMeta,
-) -> Result<(), JournalError> {
-    let usage_json = serde_json::to_string(&meta.usage)?;
-    let harness = serde_json::to_string(&meta.harness)?;
-    let harness = harness.trim_matches('"').to_owned();
-    let runtime_mode = serde_json::to_string(&meta.runtime_mode)?;
-    let runtime_mode = runtime_mode.trim_matches('"').to_owned();
-    let worktree_json = serde_json::to_string(&meta.worktree)?;
-    let parked_json = serde_json::to_string(&meta.parked)?;
-    let queued_json = serde_json::to_string(&meta.queued)?;
-    let claimed_json = serde_json::to_string(&meta.claimed)?;
-    let imported_json = serde_json::to_string(&meta.imported)?;
-    let rewind_json = serde_json::to_string(&meta.pending_rewind)?;
-    let worktree_identity_json = serde_json::to_string(&meta.worktree_identity)?;
-    // The provider turns live in their own table (ADR-124). NULL here also
-    // retires an older daemon's map, once the table holds the same turns.
-    let provider_turns_json: Option<String> = None;
-    let forked_json = serde_json::to_string(&meta.forked_from)?;
-    let advertised_models_json = serde_json::to_string(&meta.advertised_models)?;
-    let model_fast_json = serde_json::to_string(&meta.model_fast)?;
-    let previous_harnesses_json = serde_json::to_string(&meta.previous_harnesses)?;
-    let context_json = meta
-        .context
-        .as_ref()
-        .map(serde_json::to_string)
-        .transpose()?;
-    // An untouched record stays NULL, as every row before ADR-117 is.
-    let restart_json = (meta.restart != RestartRecord::default())
-        .then(|| serde_json::to_string(&meta.restart))
-        .transpose()?;
-    sqlx::query(
+/// A thread row's column values, serialised once: hashed to tell whether
+/// the row changed, and bound when it did (ADR-124).
+#[derive(Hash)]
+struct ThreadRowValues {
+    thread_id: String,
+    host: String,
+    harness: String,
+    title: String,
+    title_source: &'static str,
+    workspace_path: String,
+    model: String,
+    created_at: String,
+    usage_json: String,
+    resume_id: Option<String>,
+    runtime_mode: String,
+    reasoning_effort: Option<String>,
+    fast: i64,
+    model_fast_json: String,
+    advertised_models_json: String,
+    worktree_json: String,
+    parent_thread_id: Option<String>,
+    subagent_id: Option<String>,
+    agent_id: Option<String>,
+    agent_fingerprint: Option<String>,
+    parked_json: String,
+    queued_json: String,
+    claimed_json: String,
+    imported_json: String,
+    rewind_json: String,
+    worktree_identity_json: String,
+    forked_json: String,
+    handoff_pending: i64,
+    switch_generation: i64,
+    chat: i64,
+    start_id: Option<String>,
+    context_json: Option<String>,
+    reported_model: Option<String>,
+    effort_named: Option<i64>,
+    previous_harnesses_json: String,
+    side_chat_of: Option<String>,
+    restart_json: Option<String>,
+}
+
+impl ThreadRowValues {
+    fn of(meta: &ThreadMeta) -> Result<Self, JournalError> {
+        let harness = serde_json::to_string(&meta.harness)?;
+        let runtime_mode = serde_json::to_string(&meta.runtime_mode)?;
+        Ok(Self {
+            thread_id: meta.thread_id.as_str().to_owned(),
+            host: meta.host.as_str().to_owned(),
+            harness: harness.trim_matches('"').to_owned(),
+            title: meta.title.clone(),
+            title_source: meta.title_source.as_str(),
+            workspace_path: meta.workspace_path.clone(),
+            model: meta.model.clone(),
+            created_at: meta.created_at.to_rfc3339(),
+            usage_json: serde_json::to_string(&meta.usage)?,
+            resume_id: meta.resume_id.clone(),
+            runtime_mode: runtime_mode.trim_matches('"').to_owned(),
+            reasoning_effort: meta.reasoning_effort.clone(),
+            fast: meta.fast as i64,
+            model_fast_json: serde_json::to_string(&meta.model_fast)?,
+            advertised_models_json: serde_json::to_string(&meta.advertised_models)?,
+            worktree_json: serde_json::to_string(&meta.worktree)?,
+            parent_thread_id: meta
+                .parent_thread_id
+                .as_ref()
+                .map(|id| id.as_str().to_owned()),
+            subagent_id: meta.subagent_id.as_ref().map(|id| id.as_str().to_owned()),
+            agent_id: meta.agent_id.clone(),
+            agent_fingerprint: meta.agent_fingerprint.clone(),
+            parked_json: serde_json::to_string(&meta.parked)?,
+            queued_json: serde_json::to_string(&meta.queued)?,
+            claimed_json: serde_json::to_string(&meta.claimed)?,
+            imported_json: serde_json::to_string(&meta.imported)?,
+            rewind_json: serde_json::to_string(&meta.pending_rewind)?,
+            worktree_identity_json: serde_json::to_string(&meta.worktree_identity)?,
+            forked_json: serde_json::to_string(&meta.forked_from)?,
+            handoff_pending: meta.handoff_pending as i64,
+            switch_generation: meta.switch_generation as i64,
+            chat: meta.chat as i64,
+            start_id: meta.start_id.clone(),
+            context_json: meta
+                .context
+                .as_ref()
+                .map(serde_json::to_string)
+                .transpose()?,
+            reported_model: meta.reported_model.clone(),
+            effort_named: meta.effort_named.map(i64::from),
+            previous_harnesses_json: serde_json::to_string(&meta.previous_harnesses)?,
+            side_chat_of: meta.side_chat_of.as_ref().map(|id| id.as_str().to_owned()),
+            // An untouched record stays NULL, as every row before ADR-117 is.
+            restart_json: (meta.restart != RestartRecord::default())
+                .then(|| serde_json::to_string(&meta.restart))
+                .transpose()?,
+        })
+    }
+
+    /// Upserts the row on any connection (a pooled one or a transaction's).
+    async fn write_on(&self, conn: &mut sqlx::SqliteConnection) -> Result<(), JournalError> {
+        // The provider turns live in their own table (ADR-124). NULL here
+        // also retires an older daemon's map, once the table holds the same
+        // turns.
+        let provider_turns_json: Option<String> = None;
+        sqlx::query(
         "INSERT INTO daemon_threads
             (thread_id, host, harness, title, title_source, workspace_path, model, created_at, usage_json, resume_id, runtime_mode, reasoning_effort, fast, model_fast_json, advertised_models_json, worktree_json, parent_thread_id, subagent_id, agent_id, agent_fingerprint, parked_json, queued_json, claimed_json, imported_json, rewind_json, worktree_identity_json, provider_turns_json, forked_json, handoff_pending, switch_generation, chat, start_id, context_json, reported_model, effort_named, previous_harnesses_json, side_chat_of, restart_json)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -2599,99 +2664,180 @@ async fn upsert_thread_on(
             previous_harnesses_json = excluded.previous_harnesses_json,
             side_chat_of = excluded.side_chat_of,
             restart_json = excluded.restart_json",
-    )
-    .bind(meta.thread_id.as_str())
-    .bind(meta.host.as_str())
-    .bind(harness)
-    .bind(&meta.title)
-    .bind(meta.title_source.as_str())
-    .bind(&meta.workspace_path)
-    .bind(&meta.model)
-    .bind(meta.created_at.to_rfc3339())
-    .bind(usage_json)
-    .bind(meta.resume_id.as_deref())
-    .bind(runtime_mode)
-    .bind(meta.reasoning_effort.as_deref())
-    .bind(meta.fast as i64)
-    .bind(&model_fast_json)
-    .bind(advertised_models_json)
-    .bind(worktree_json)
-    .bind(meta.parent_thread_id.as_ref().map(ThreadId::as_str))
-    .bind(meta.subagent_id.as_ref().map(SubagentId::as_str))
-    .bind(meta.agent_id.as_deref())
-    .bind(meta.agent_fingerprint.as_deref())
-    .bind(parked_json)
-    .bind(queued_json)
-    .bind(claimed_json)
-    .bind(imported_json)
-    .bind(rewind_json)
-    .bind(worktree_identity_json)
-    .bind(provider_turns_json)
-    .bind(forked_json)
-    .bind(meta.handoff_pending as i64)
-    .bind(meta.switch_generation as i64)
-    .bind(meta.chat as i64)
-    .bind(meta.start_id.as_deref())
-    .bind(context_json)
-    .bind(meta.reported_model.as_deref())
-    .bind(meta.effort_named.map(i64::from))
-    .bind(previous_harnesses_json)
-    .bind(meta.side_chat_of.as_ref().map(ThreadId::as_str))
-    .bind(restart_json)
-    .execute(&mut *conn)
-    .await?;
-    Ok(())
+        )
+        .bind(&self.thread_id)
+        .bind(&self.host)
+        .bind(&self.harness)
+        .bind(&self.title)
+        .bind(self.title_source)
+        .bind(&self.workspace_path)
+        .bind(&self.model)
+        .bind(&self.created_at)
+        .bind(&self.usage_json)
+        .bind(&self.resume_id)
+        .bind(&self.runtime_mode)
+        .bind(&self.reasoning_effort)
+        .bind(self.fast)
+        .bind(&self.model_fast_json)
+        .bind(&self.advertised_models_json)
+        .bind(&self.worktree_json)
+        .bind(&self.parent_thread_id)
+        .bind(&self.subagent_id)
+        .bind(&self.agent_id)
+        .bind(&self.agent_fingerprint)
+        .bind(&self.parked_json)
+        .bind(&self.queued_json)
+        .bind(&self.claimed_json)
+        .bind(&self.imported_json)
+        .bind(&self.rewind_json)
+        .bind(&self.worktree_identity_json)
+        .bind(provider_turns_json)
+        .bind(&self.forked_json)
+        .bind(self.handoff_pending)
+        .bind(self.switch_generation)
+        .bind(self.chat)
+        .bind(&self.start_id)
+        .bind(&self.context_json)
+        .bind(&self.reported_model)
+        .bind(self.effort_named)
+        .bind(&self.previous_harnesses_json)
+        .bind(&self.side_chat_of)
+        .bind(&self.restart_json)
+        .execute(&mut *conn)
+        .await?;
+        Ok(())
+    }
 }
 
-/// Writes `meta`'s row unless `written` says the disk already holds exactly it.
+/// A 128-bit fingerprint of what a value hashes, through SHA-256.
 ///
-/// Returns whether a row was written. The provider turns are written as a
-/// difference from the cached row; with no cached row they are replaced
-/// whole, which also moves an older daemon's JSON map into its table.
+/// Two different rows sharing one is not a practical concern, and the cache
+/// it serves only ever skips a write when the fingerprints are equal.
+fn fingerprint(value: &impl std::hash::Hash) -> [u8; 16] {
+    use sha2::{Digest, Sha256};
+    struct Sha(Sha256);
+    impl std::hash::Hasher for Sha {
+        fn write(&mut self, bytes: &[u8]) {
+            self.0.update(bytes);
+        }
+        fn finish(&self) -> u64 {
+            // Never read: the digest is taken whole below.
+            0
+        }
+    }
+    let mut hasher = Sha(Sha256::new());
+    value.hash(&mut hasher);
+    let digest = hasher.0.finalize();
+    let mut print = [0u8; 16];
+    print.copy_from_slice(&digest[..16]);
+    print
+}
+
+/// What the row cache keeps per thread (ADR-124): the row's fingerprint and
+/// one per provider turn, instead of a copy of the whole metadata.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct RowPrint {
+    row: [u8; 16],
+    turns: BTreeMap<String, [u8; 16]>,
+}
+
+/// One thread row ready to write: its values, its provider turns as stored,
+/// and the fingerprint the cache compares.
+struct RowPlan {
+    values: ThreadRowValues,
+    turns: Vec<(String, String)>,
+    print: RowPrint,
+}
+
+impl RowPlan {
+    fn of(meta: &ThreadMeta) -> Result<Self, JournalError> {
+        let values = ThreadRowValues::of(meta)?;
+        let mut turns = Vec::with_capacity(meta.provider_turns.len());
+        let mut prints = BTreeMap::new();
+        for (turn_id, record) in &meta.provider_turns {
+            let json = serde_json::to_string(record)?;
+            prints.insert(turn_id.clone(), fingerprint(&json));
+            turns.push((turn_id.clone(), json));
+        }
+        let print = RowPrint {
+            row: fingerprint(&values),
+            turns: prints,
+        };
+        Ok(Self {
+            values,
+            turns,
+            print,
+        })
+    }
+}
+
+/// The row cache: each thread's [`RowPrint`] as last committed.
+type WrittenRows = HashMap<ThreadId, RowPrint>;
+
+/// How a write that could touch a thread row ended.
+enum RowOutcome {
+    /// Committed; `row` says whether the row's own columns were written.
+    Committed { row: bool },
+    /// Rolled back on purpose: the row is as it was.
+    Untouched,
+    /// Failed: the row is in doubt until the next full write.
+    Failed,
+}
+
+/// Writes the planned row unless `written` says the disk already holds it.
+///
+/// Returns whether the row's own columns were written. The provider turns
+/// are written as a difference from the cached fingerprints; with none
+/// cached they are replaced whole, which also moves an older daemon's JSON
+/// map into its table.
 async fn write_thread_row_on(
     conn: &mut sqlx::SqliteConnection,
-    written: &HashMap<ThreadId, ThreadMeta>,
-    meta: &ThreadMeta,
+    written: &WrittenRows,
+    thread_id: &ThreadId,
+    plan: &RowPlan,
 ) -> Result<bool, JournalError> {
-    let previous = written.get(&meta.thread_id);
-    if previous == Some(meta) {
+    let previous = written.get(thread_id);
+    if previous == Some(&plan.print) {
         return Ok(false);
     }
-    upsert_thread_on(conn, meta).await?;
+    let row_changed = previous.is_none_or(|previous| previous.row != plan.print.row);
+    if row_changed {
+        plan.values.write_on(conn).await?;
+    }
     write_provider_turns_on(
         conn,
-        &meta.thread_id,
-        previous.map(|previous| &previous.provider_turns),
-        &meta.provider_turns,
+        thread_id,
+        previous.map(|previous| &previous.turns),
+        plan,
     )
     .await?;
-    Ok(true)
+    Ok(row_changed)
 }
 
-/// Brings a thread's provider-turn rows from `previous` to `current`.
+/// Brings a thread's provider-turn rows from `previous` to the plan's.
 async fn write_provider_turns_on(
     conn: &mut sqlx::SqliteConnection,
     thread_id: &ThreadId,
-    previous: Option<&BTreeMap<String, ProviderTurnRecord>>,
-    current: &BTreeMap<String, ProviderTurnRecord>,
+    previous: Option<&BTreeMap<String, [u8; 16]>>,
+    plan: &RowPlan,
 ) -> Result<(), JournalError> {
     let Some(previous) = previous else {
         sqlx::query("DELETE FROM daemon_provider_turns WHERE thread_id = ?")
             .bind(thread_id.as_str())
             .execute(&mut *conn)
             .await?;
-        for (turn_id, record) in current {
-            insert_provider_turn_on(conn, thread_id, turn_id, record).await?;
+        for (turn_id, json) in &plan.turns {
+            insert_provider_turn_on(conn, thread_id, turn_id, json).await?;
         }
         return Ok(());
     };
-    for (turn_id, record) in current {
-        if previous.get(turn_id) != Some(record) {
-            insert_provider_turn_on(conn, thread_id, turn_id, record).await?;
+    for (turn_id, json) in &plan.turns {
+        if previous.get(turn_id) != plan.print.turns.get(turn_id) {
+            insert_provider_turn_on(conn, thread_id, turn_id, json).await?;
         }
     }
     for turn_id in previous.keys() {
-        if !current.contains_key(turn_id) {
+        if !plan.print.turns.contains_key(turn_id) {
             sqlx::query("DELETE FROM daemon_provider_turns WHERE thread_id = ? AND turn_id = ?")
                 .bind(thread_id.as_str())
                 .bind(turn_id)
@@ -2706,7 +2852,7 @@ async fn insert_provider_turn_on(
     conn: &mut sqlx::SqliteConnection,
     thread_id: &ThreadId,
     turn_id: &str,
-    record: &ProviderTurnRecord,
+    record_json: &str,
 ) -> Result<(), JournalError> {
     sqlx::query(
         "INSERT INTO daemon_provider_turns (thread_id, turn_id, record_json) VALUES (?, ?, ?)
@@ -2714,7 +2860,7 @@ async fn insert_provider_turn_on(
     )
     .bind(thread_id.as_str())
     .bind(turn_id)
-    .bind(serde_json::to_string(record)?)
+    .bind(record_json)
     .execute(&mut *conn)
     .await?;
     Ok(())
@@ -2850,6 +2996,7 @@ const REPLACED_SUMMARIES: &str = "SELECT old.seq FROM daemon_wire_events AS old
 #[async_trait]
 impl Journal for SqliteJournal {
     async fn compact_summaries(&self, through: u64, limit: usize) -> Result<u64, JournalError> {
+        self.ensure_summary_index().await?;
         let removed = sqlx::query(&format!(
             "DELETE FROM daemon_wire_events WHERE seq IN ({REPLACED_SUMMARIES})"
         ))
@@ -2910,15 +3057,20 @@ impl Journal for SqliteJournal {
     }
 
     async fn upsert_thread(&self, meta: &ThreadMeta) -> Result<(), JournalError> {
+        let plan = RowPlan::of(meta)?;
         let mut written = self.written.lock().await;
         let result = async {
             let mut tx = self.pool.begin().await?;
-            let row = write_thread_row_on(&mut tx, &written, meta).await?;
+            let row = write_thread_row_on(&mut tx, &written, &meta.thread_id, &plan).await?;
             tx.commit().await?;
             Ok::<_, JournalError>(row)
         }
         .await;
-        self.settle_row(&mut written, meta, result.as_ref().ok().copied());
+        let outcome = match &result {
+            Ok(row) => RowOutcome::Committed { row: *row },
+            Err(_) => RowOutcome::Failed,
+        };
+        self.settle_row(&mut written, &meta.thread_id, plan.print, outcome);
         result.map(|_| ())
     }
 
@@ -4466,20 +4618,22 @@ impl Journal for SqliteJournal {
         // wire log commit together or not at all. A concurrent run loses the
         // claim insert and writes nothing; a crash rolls everything back, so
         // the retry is still the conversation's first import.
+        let plan = RowPlan::of(meta)?;
         let mut written = self.written.lock().await;
         let result = self
-            .import_in_one_commit(&written, claim, meta, domain, wire)
+            .import_in_one_commit(&written, &plan, claim, meta, domain, wire)
             .await;
-        let row = match &result {
-            Ok(Some(_)) => Some(true),
-            Ok(None) => Some(false),
-            Err(_) => None,
+        let outcome = match &result {
+            Ok(Some((_, row))) => RowOutcome::Committed { row: *row },
+            Ok(None) => RowOutcome::Untouched,
+            Err(_) => RowOutcome::Failed,
         };
-        self.settle_row(&mut written, meta, row);
-        if let Ok(Some(seqs)) = &result {
+        self.settle_row(&mut written, &meta.thread_id, plan.print, outcome);
+        let seqs = result?.map(|(seqs, _)| seqs);
+        if let Some(seqs) = &seqs {
             self.count_commit(seqs.len());
         }
-        result
+        Ok(seqs)
     }
 }
 
@@ -4488,12 +4642,13 @@ impl SqliteJournal {
     /// held by the caller.
     async fn import_in_one_commit(
         &self,
-        written: &HashMap<ThreadId, ThreadMeta>,
+        written: &WrittenRows,
+        plan: &RowPlan,
         claim: &ImportedSourceRecord,
         meta: &ThreadMeta,
         domain: &[ThreadEvent],
         wire: &[Event],
-    ) -> Result<Option<Vec<u64>>, JournalError> {
+    ) -> Result<Option<(Vec<u64>, bool)>, JournalError> {
         let mut tx = self.pool.begin().await?;
         let claimed = sqlx::query(
             "INSERT INTO daemon_imported_sources (source_key, thread_id, path, imported_at)
@@ -4510,7 +4665,7 @@ impl SqliteJournal {
             tx.rollback().await?;
             return Ok(None);
         }
-        write_thread_row_on(&mut tx, written, meta).await?;
+        let row = write_thread_row_on(&mut tx, written, &meta.thread_id, plan).await?;
         if !domain.is_empty() {
             SqliteEventStore::append_in(&mut tx, &meta.thread_id, domain).await?;
         }
@@ -4520,7 +4675,7 @@ impl SqliteJournal {
             append_wire_on(&mut tx, &meta.thread_id, wire).await?
         };
         tx.commit().await?;
-        Ok(Some(seqs))
+        Ok(Some((seqs, row)))
     }
 }
 
@@ -4651,6 +4806,7 @@ impl SqliteJournal {
         // commit together or not at all, so a crash or a failed insert cannot
         // leave a domain event without its wire event. A sent prompt's
         // undelivered marker belongs to the same commit for the same reason.
+        let plan = RowPlan::of(meta)?;
         let mut written = self.written.lock().await;
         // Nothing to write at all: an unchanged row and no events or marks.
         if domain.is_empty()
@@ -4658,13 +4814,14 @@ impl SqliteJournal {
             && pending_item.is_none()
             && steer_items.is_empty()
             && receipt.is_none()
-            && written.get(&meta.thread_id) == Some(meta)
+            && written.get(&meta.thread_id) == Some(&plan.print)
         {
             return Ok(Vec::new());
         }
         let result = self
             .append_in_one_commit(
                 &written,
+                &plan,
                 meta,
                 domain,
                 wire,
@@ -4673,11 +4830,11 @@ impl SqliteJournal {
                 receipt,
             )
             .await;
-        self.settle_row(
-            &mut written,
-            meta,
-            result.as_ref().ok().map(|(_, row)| *row),
-        );
+        let outcome = match &result {
+            Ok((_, row)) => RowOutcome::Committed { row: *row },
+            Err(_) => RowOutcome::Failed,
+        };
+        self.settle_row(&mut written, &meta.thread_id, plan.print, outcome);
         let (seqs, _) = result?;
         self.count_commit(seqs.len());
         Ok(seqs)
@@ -4688,7 +4845,8 @@ impl SqliteJournal {
     #[allow(clippy::too_many_arguments)]
     async fn append_in_one_commit(
         &self,
-        written: &HashMap<ThreadId, ThreadMeta>,
+        written: &WrittenRows,
+        plan: &RowPlan,
         meta: &ThreadMeta,
         domain: &[ThreadEvent],
         wire: &[Event],
@@ -4697,7 +4855,7 @@ impl SqliteJournal {
         receipt: Option<&SendReceipt>,
     ) -> Result<(Vec<u64>, bool), JournalError> {
         let mut tx = self.pool.begin().await?;
-        let row = write_thread_row_on(&mut tx, written, meta).await?;
+        let row = write_thread_row_on(&mut tx, written, &meta.thread_id, plan).await?;
         if !domain.is_empty() {
             SqliteEventStore::append_in(&mut tx, &meta.thread_id, domain).await?;
         }
@@ -4723,25 +4881,48 @@ impl SqliteJournal {
         Ok((seqs, row))
     }
 
-    /// Brings the row cache in line with a finished write: `Some(true)` wrote
-    /// `meta`, `Some(false)` left the row as it was, `None` failed and leaves
-    /// the row in doubt.
+    /// Brings the row cache in line with a finished write.
     fn settle_row(
         &self,
-        written: &mut HashMap<ThreadId, ThreadMeta>,
-        meta: &ThreadMeta,
-        row: Option<bool>,
+        written: &mut WrittenRows,
+        thread_id: &ThreadId,
+        print: RowPrint,
+        outcome: RowOutcome,
     ) {
-        match row {
-            Some(true) => {
-                WriteCounts::add(&self.counts.thread_rows, 1);
-                written.insert(meta.thread_id.clone(), meta.clone());
+        match outcome {
+            RowOutcome::Committed { row } => {
+                if row {
+                    WriteCounts::add(&self.counts.thread_rows, 1);
+                }
+                written.insert(thread_id.clone(), print);
             }
-            Some(false) => {}
-            None => {
-                written.remove(&meta.thread_id);
+            RowOutcome::Untouched => {}
+            RowOutcome::Failed => {
+                written.remove(thread_id);
             }
         }
+    }
+
+    /// Builds the summary index compaction walks, once per database.
+    ///
+    /// Not at open: on a journal an older daemon filled (a row per streamed
+    /// token, never pruned) the build parses every row, about half a second
+    /// per million rows with a warm cache and more from a cold disk. The
+    /// first compaction pays it once, in the background, and every later
+    /// open finds the index already there (ADR-124).
+    async fn ensure_summary_index(&self) -> Result<(), JournalError> {
+        if self.summary_index.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        sqlx::query(
+            "CREATE INDEX IF NOT EXISTS idx_daemon_wire_events_summaries
+             ON daemon_wire_events (thread_id, seq)
+             WHERE json_extract(event_json, '$.type') = 'thread_upserted'",
+        )
+        .execute(&self.pool)
+        .await?;
+        self.summary_index.store(true, Ordering::Release);
+        Ok(())
     }
 
     fn count_commit(&self, wire_events: usize) {
@@ -5612,6 +5793,7 @@ mod tests {
     #[tokio::test]
     async fn compaction_walks_the_summary_index() {
         let journal = SqliteJournal::in_memory().await.unwrap();
+        journal.ensure_summary_index().await.unwrap();
         let rows = sqlx::query(&format!("EXPLAIN QUERY PLAN {REPLACED_SUMMARIES}"))
             .bind(10_i64)
             .bind(5_i64)
