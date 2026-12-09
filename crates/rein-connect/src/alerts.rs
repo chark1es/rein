@@ -482,6 +482,36 @@ fn bound_queue(queue: &mut VecDeque<DeliveryJob>) {
     }
 }
 
+/// One account's waiting deliveries.
+#[derive(Default)]
+struct AccountQueue {
+    jobs: VecDeque<DeliveryJob>,
+    /// Whether a worker is draining it. Cleared by the worker's guard if its
+    /// task ends any way but finding the queue empty (it was aborted), so the
+    /// next job starts a new worker instead of waiting in a queue nobody
+    /// drains.
+    running: bool,
+}
+
+/// Marks an account's queue as having no worker if the worker's task ends
+/// without removing it.
+struct WorkerGuard<'a> {
+    workers: &'a StdMutex<HashMap<Uuid, AccountQueue>>,
+    user_id: Uuid,
+}
+
+impl Drop for WorkerGuard<'_> {
+    fn drop(&mut self) {
+        let mut workers = self
+            .workers
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        if let Some(queue) = workers.get_mut(&self.user_id) {
+            queue.running = false;
+        }
+    }
+}
+
 /// The platform a stored device row is for (ADR-052).
 pub fn device_platform(device: &PushDeviceRow) -> PushPlatform {
     PushPlatform::parse(Some(device.platform.as_str()))
@@ -590,7 +620,7 @@ pub struct AlertService {
     /// waits for FCM or APNs. A worker removes its own entry once its queue is
     /// empty, so the map holds only accounts with deliveries in flight. Each
     /// queue is bounded by [`MAX_QUEUED_JOBS`].
-    workers: StdMutex<HashMap<Uuid, VecDeque<DeliveryJob>>>,
+    workers: StdMutex<HashMap<Uuid, AccountQueue>>,
     /// How many transitions reached `ingest`, so a relay test can prove a
     /// gated frame never got this far.
     #[cfg(test)]
@@ -753,36 +783,46 @@ impl AlertService {
 
     /// Hands a job to the account's delivery worker, starting one if needed.
     ///
-    /// The job is queued under the map lock, and a worker only removes itself
-    /// under the same lock after finding its queue empty, so a job is never
-    /// left in a queue nobody drains. A full queue is bounded first.
+    /// The job is queued under the map lock, and a worker only removes the
+    /// queue under the same lock after finding it empty, so a job is never
+    /// left in a queue nobody drains: a queue whose worker was aborted is
+    /// marked as having none and gets a new one here. A full queue is bounded
+    /// first.
     fn enqueue(self: &Arc<Self>, user_id: Uuid, job: DeliveryJob) {
         let mut workers = self
             .workers
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
-        if let Some(queue) = workers.get_mut(&user_id) {
-            if queue.len() >= MAX_QUEUED_JOBS {
-                bound_queue(queue);
-            }
-            queue.push_back(job);
+        let queue = workers.entry(user_id).or_default();
+        if queue.jobs.len() >= MAX_QUEUED_JOBS {
+            bound_queue(&mut queue.jobs);
+        }
+        queue.jobs.push_back(job);
+        if queue.running {
             return;
         }
-        workers.insert(user_id, VecDeque::from([job]));
+        queue.running = true;
         drop(workers);
         let service = Arc::clone(self);
         tokio::spawn(async move { service.run_worker(user_id).await });
     }
 
-    /// Drains one account's queue in order, then removes its own entry.
+    /// Drains one account's queue in order, then removes it.
     async fn run_worker(&self, user_id: Uuid) {
+        let _guard = WorkerGuard {
+            workers: &self.workers,
+            user_id,
+        };
         loop {
             let job = {
                 let mut workers = self
                     .workers
                     .lock()
                     .unwrap_or_else(|poison| poison.into_inner());
-                match workers.get_mut(&user_id).and_then(VecDeque::pop_front) {
+                match workers
+                    .get_mut(&user_id)
+                    .and_then(|queue| queue.jobs.pop_front())
+                {
                     Some(job) => job,
                     None => {
                         workers.remove(&user_id);
@@ -813,7 +853,7 @@ impl AlertService {
             .lock()
             .unwrap()
             .get(&user_id)
-            .map_or(0, VecDeque::len)
+            .map_or(0, |queue| queue.jobs.len())
     }
 
     async fn run_job(&self, user_id: Uuid, job: DeliveryJob) {
@@ -1481,7 +1521,13 @@ mod tests {
         let (started, running) = oneshot::channel::<()>();
         {
             let mut workers = service.workers.lock().unwrap();
-            workers.insert(user_id, VecDeque::new());
+            workers.insert(
+                user_id,
+                AccountQueue {
+                    jobs: VecDeque::new(),
+                    running: true,
+                },
+            );
         }
         let worker = {
             let service = Arc::clone(&service);
@@ -1514,7 +1560,7 @@ mod tests {
         // Flushes were merged, not dropped: the first thread is still queued.
         {
             let workers = service.workers.lock().unwrap();
-            let queue = &workers[&user_id];
+            let queue = &workers[&user_id].jobs;
             let DeliveryJob::Flush { activities, .. } = &queue[0] else {
                 panic!("a flush")
             };
@@ -1530,7 +1576,14 @@ mod tests {
         }
         // This service has no database to deliver with; empty the groups so
         // the drain below only proves every waiter is answered.
-        for job in service.workers.lock().unwrap().get_mut(&user_id).unwrap() {
+        for job in &mut service
+            .workers
+            .lock()
+            .unwrap()
+            .get_mut(&user_id)
+            .unwrap()
+            .jobs
+        {
             if let DeliveryJob::Flush { activities, .. } = job {
                 activities.clear();
             }
@@ -1544,6 +1597,56 @@ mod tests {
         }
         worker.await.unwrap();
         assert!(!service.delivery_in_flight(user_id));
+    }
+
+    #[tokio::test]
+    async fn an_aborted_worker_leaves_no_queue_that_nobody_drains() {
+        let service = offline_service();
+        let user_id = Uuid::now_v7();
+        // A worker stuck on a delivery is aborted (as at shutdown).
+        let (_release, hold) = oneshot::channel::<()>();
+        service.workers.lock().unwrap().insert(
+            user_id,
+            AccountQueue {
+                jobs: VecDeque::new(),
+                running: true,
+            },
+        );
+        let stuck = {
+            let service = Arc::clone(&service);
+            tokio::spawn(async move {
+                let _guard = WorkerGuard {
+                    workers: &service.workers,
+                    user_id,
+                };
+                let _ = hold.await;
+            })
+        };
+        tokio::task::yield_now().await;
+        stuck.abort();
+        let _ = stuck.await;
+        assert!(!service.workers.lock().unwrap()[&user_id].running);
+
+        // The next job starts a new worker, which drains it.
+        let (done, finished) = oneshot::channel();
+        service.enqueue(
+            user_id,
+            DeliveryJob::Flush {
+                activities: Vec::new(),
+                done: vec![done],
+            },
+        );
+        tokio::time::timeout(Duration::from_secs(5), finished)
+            .await
+            .expect("a job after an aborted worker is delivered")
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while service.delivery_in_flight(user_id) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the queue goes once drained");
     }
 
     #[test]

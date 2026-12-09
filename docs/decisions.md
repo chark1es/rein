@@ -8222,7 +8222,9 @@ desktop shell's log file.
   cache and rate limiter sweep at most every 10 s, each counter by its own window, with hard caps
   (past the cap a new key is refused rather than a live counter forgotten). An account's push
   queue holds 64 jobs, merging adjacent group flushes (dropping the oldest job only when nothing
-  merges), and a collecting group holds one entry per thread, at most 256. The MCP hub's in-flight
+  merges), and a collecting group holds one entry per thread, at most 256. A worker task that
+  ends without emptying its queue (aborted) leaves the queue marked as having no worker, so the
+  next job starts one. The MCP hub's in-flight
   calls are keyed by session and request id and owned by a drop guard; stdio lines, HTTP bodies
   and SSE events from an upstream are capped at 32 MiB. The desktop shell keeps one log handle and
   rotates `shell.log` to `shell.log.1` at 512 KiB as it writes.
