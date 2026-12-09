@@ -110,7 +110,8 @@ export function PhoneNav() {
 /**
  * The top of every phone tab screen: a 44 px nav bar holding up to two
  * actions, the large title, and an optional muted summary line, all on the
- * 16 px phone gutter.
+ * 16 px phone gutter. With `back` the screen is pushed (MCP servers, Skills)
+ * and the title is the pushed size Settings pages use.
  */
 export function PhoneLargeTitle({
   title,
@@ -139,10 +140,35 @@ export function PhoneLargeTitle({
         <span className="ttl">{status}</span>
         <span className="q-ph-nav-actions">{actions}</span>
       </div>
-      <h1 className="q-ph-lt">{title}</h1>
+      {/* A screen with a back control is pushed: it takes the pushed title
+          (20/600, as on a thread and every Settings page), not the large one. */}
+      <h1 className={back ? "q-ph-lt q-ph-pushed-title" : "q-ph-lt"}>{title}</h1>
       {summary ? <p className="q-ph-sub">{summary}</p> : null}
       {children}
     </>
+  );
+}
+
+/**
+ * A pushed phone screen's back control: a chevron and the name of the screen
+ * it returns to ("‹ Pull requests"), the same as the thread's "‹ Inbox".
+ */
+export function PhoneBackButton({
+  label,
+  ariaLabel,
+  onClick,
+}: {
+  /** The screen it returns to, shown beside the chevron. */
+  label: string;
+  /** A fuller accessible name, such as "Back to list". */
+  ariaLabel?: string;
+  onClick: () => void;
+}) {
+  return (
+    <button type="button" className="navbtn" aria-label={ariaLabel} onClick={onClick}>
+      <ChevronLeftIcon className="q-icon s22" strokeWidth={1.5} aria-hidden />
+      <span>{label}</span>
+    </button>
   );
 }
 

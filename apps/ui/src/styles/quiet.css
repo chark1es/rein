@@ -271,6 +271,20 @@ body {
 .q-btn > [data-slot="kbd-group"] {
   margin-left: 2px;
 }
+/* One button scale on a phone (DESIGN.md "Phone"): every content button is
+   34 px with 14 px text and an 8 px radius, and a screen's one main action
+   is the 44 px .lg below. Inline text actions keep their compact size. This
+   sits right after the base rules, so a later rule for a deliberately
+   compact control (a banner's action, a split button) still wins. The 44 px
+   hit area comes from ::after above. */
+@media (max-width: 639px) {
+  .q-btn:where(:not(.q-inline-start, .q-inline-end)) {
+    height: 34px;
+    border-radius: 8px;
+    font-size: 14px;
+    padding: 0 12px;
+  }
+}
 /* Settings → Shortcuts: a binding you can click to re-record. */
 .q-keybind {
   display: inline-flex;
@@ -6227,22 +6241,33 @@ dl.q-tool-io-in {
   }
   .q-ph-th-meta {
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
-    gap: 6px;
+    gap: 4px 6px;
     font-size: 14px;
     color: var(--fg-2);
     margin-top: 4px;
     min-width: 0;
   }
-  /* Nothing on the meta line wraps. The harness name and the state word
-     share the squeeze; each ellipsizes and its title has the full text. */
-  .q-ph-th-meta > :not(.grow) {
+  /* Each item on the meta line is whole: when the line runs out of room the
+     next item moves to a second line instead of cutting a word ("Ne…"). Only
+     a host name too long for the whole line ellipsizes. */
+  .q-ph-th-meta > * {
     flex: none;
     white-space: nowrap;
   }
-  .q-ph-th-meta > .q-harness-switch {
+  .q-ph-th-meta > .q-ph-th-host {
     flex: 0 1 auto;
-    min-width: 4.5rem;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  /* Follows the harness on the same line, or starts the second line at the
+     left edge when it wraps, like every other phone meta line. */
+  .q-ph-th-status {
+    display: flex;
+    align-items: center;
+    gap: 6px;
   }
   .q-th-state {
     font-size: 14px;
@@ -6250,19 +6275,6 @@ dl.q-tool-io-in {
   .q-ph-th-meta .q-th-state {
     font-size: 14px;
     padding-right: 0;
-  }
-  /* The state word gives way first on a narrow phone (a long translation, or
-     a long harness name); the orb's title still carries the whole label. */
-  .q-ph-th-meta > span.q-th-state {
-    flex: 0 1 auto;
-    min-width: 0;
-  }
-  .q-ph-th-meta > span.q-th-state > span:last-child {
-    overflow: hidden;
-    text-overflow: ellipsis;
-  }
-  .q-ph-th-meta .grow {
-    flex: 1;
   }
   .q-th-titles h1 {
     font-size: 20px;
@@ -6807,13 +6819,6 @@ dl.q-tool-io-in {
 .q-key svg {
   width: 16px;
   height: 16px;
-}
-
-.q-ph .q-btn.sm:where(:not(.q-inline-start, .q-inline-end)) {
-  height: 34px;
-  border-radius: 8px;
-  font-size: 14px;
-  padding: 0 12px;
 }
 
 /* Pairing flow (static shell) */
@@ -9723,17 +9728,23 @@ button.q-upd-notes {
     gap: 0;
     padding-top: 0;
   }
-  /* Fields and remove on one line, the preview under the fields it describes. */
+  /* The fields take the whole first line, so the unit reads in full ("hours",
+     not "h…"); the preview and the remove button share the second. */
   .q-snooze-opt {
-    grid-template-columns: 8.5rem minmax(0, 1fr) auto;
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1.5fr);
     row-gap: 6px;
     padding: 12px 0;
     border-bottom: 1px solid var(--line);
   }
   .q-snooze-opt-preview {
     grid-row: 2;
-    grid-column: 2 / -1;
+    grid-column: 1;
     text-align: start;
+  }
+  .q-snooze-opt > .q-ibtn {
+    grid-row: 2;
+    grid-column: 2;
+    justify-self: end;
   }
   .q-snooze-opt .q-input {
     height: 44px;
@@ -10611,12 +10622,21 @@ button.q-upd-notes {
   color: var(--fg-2);
   padding-inline-start: 12px;
 }
-/* On a phone the row's Update is a full 44 px target, not just its hit area. */
-@media (pointer: coarse), (max-width: 639px) {
+/* On a touch screen wider than a phone the row's Update is a full 44 px
+   target. On a phone it is the 34 px content button, in the row's action
+   line (its hit area still reaches 44 px). */
+@media (pointer: coarse) and (min-width: 640px) {
   .q-btn.q-host-ver-btn {
     min-height: 44px;
     padding: 0 14px;
     font-size: 13px;
+  }
+}
+@media (max-width: 639px) {
+  .q-btn.q-host-ver-btn {
+    height: 34px;
+    padding: 0 12px;
+    font-size: 14px;
   }
 }
 

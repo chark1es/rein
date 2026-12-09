@@ -1664,11 +1664,13 @@ describe("Linear state families", () => {
 });
 
 describe("the phone layout", () => {
-  it("lets the issue filters wrap with thumb-sized targets", () => {
+  it("keeps the issue filters on one row that scrolls sideways", () => {
     const source = readFileSync("src/features/issues/IssuesPage.tsx", "utf8");
-    // Five involvement filters do not fit across a 390 px screen in one row.
-    expect(source).toMatch(/max-\[560px\]:flex-wrap/);
-    expect(source).toMatch(/max-\[560px\]:\[&>\[data-slot=segmented-control-item\]\]:min-h-11/);
+    // Five involvement filters do not fit across a 360 px screen. Wrapped, the
+    // second row drew under Projects; one scrolling row, like the pull
+    // request filters, never overlaps.
+    expect(source).toMatch(/phone:overflow-x-auto/);
+    expect(source).not.toMatch(/flex-wrap/);
   });
 });
 

@@ -92,20 +92,27 @@ function finishedRun(run: HostRun | undefined): boolean {
 }
 
 /** The Machines table's version cell: version, then an action or a reason. */
-export function HostVersionCell({ machine, target }: { machine: FleetMachine; target: string }) {
-  const { t } = useTranslation("settings");
+/**
+ * A machine's version cell: its version, a run's progress, and the action
+ * that fits (Update, Retry, Dismiss). `withAction={false}` leaves the action
+ * out, for a phone card that shows it in the row's action line instead
+ * (`HostVersionAction`).
+ */
+export function HostVersionCell({
+  machine,
+  target,
+  withAction = true,
+}: {
+  machine: FleetMachine;
+  target: string;
+  withAction?: boolean;
+}) {
   const probing = useHostUpdates((state) => state.probing[machine.machineId] === true);
   const run = useHostUpdates((state) => state.runs[machine.machineId]);
   const version = machine.probe?.version ?? null;
+  const action = withAction ? <HostVersionAction machine={machine} target={target} /> : null;
 
   if (run && (runActive(run) || run.kind === "failed")) {
-    // Retry only what Update would offer now: a machine still behind with
-    // nothing in the way. Otherwise the failure stays until it is dismissed.
-    const retryable =
-      run.kind === "failed" &&
-      !machine.hostedByThisApp &&
-      isBehind(version, target) &&
-      skipReason(machine, target) === null;
     return (
       <span className="q-host-ver">
         {version ? <span className="q-mono q-muted">{version}</span> : null}
@@ -116,26 +123,7 @@ export function HostVersionCell({ machine, target }: { machine: FleetMachine; ta
         >
           {runText(run)}
         </span>
-        {run.kind !== "failed" ? null : retryable ? (
-          <button
-            type="button"
-            className="q-btn secondary q-host-ver-btn"
-            onClick={() => {
-              dismissRun(machine.machineId);
-              void updateMachine(machine.machineId);
-            }}
-          >
-            {t("hostUpdate.run.retry")}
-          </button>
-        ) : (
-          <button
-            type="button"
-            className="q-btn secondary q-host-ver-btn"
-            onClick={() => dismissRun(machine.machineId)}
-          >
-            {t("hostUpdate.run.dismiss")}
-          </button>
-        )}
+        {action}
       </span>
     );
   }
@@ -160,22 +148,64 @@ export function HostVersionCell({ machine, target }: { machine: FleetMachine; ta
     <span className="q-host-ver">
       <span className="q-mono q-muted">{version}</span>
       {note}
-      {!behind ? null : reason === null ? (
-        <button
-          type="button"
-          className="q-btn secondary q-host-ver-btn"
-          aria-label={t("hostUpdate.updateLabel", { name: machine.name })}
-          onClick={() => {
-            dismissRun(machine.machineId);
-            void updateMachine(machine.machineId);
-          }}
-        >
-          {t("hostUpdate.update")}
-        </button>
-      ) : (
+      {behind && reason !== null ? (
         <span className="q-host-ver-st q-muted">{skipText(reason)}</span>
+      ) : (
+        action
       )}
     </span>
+  );
+}
+
+/** The button a machine's version offers now (Update, Retry or Dismiss), or nothing. */
+export function HostVersionAction({ machine, target }: { machine: FleetMachine; target: string }) {
+  const { t } = useTranslation("settings");
+  const run = useHostUpdates((state) => state.runs[machine.machineId]);
+  const version = machine.probe?.version ?? null;
+
+  if (run && (runActive(run) || run.kind === "failed")) {
+    if (run.kind !== "failed") return null;
+    // Retry only what Update would offer now: a machine still behind with
+    // nothing in the way. Otherwise the failure stays until it is dismissed.
+    const retryable =
+      !machine.hostedByThisApp && isBehind(version, target) && skipReason(machine, target) === null;
+    return retryable ? (
+      <button
+        type="button"
+        className="q-btn secondary q-host-ver-btn"
+        onClick={() => {
+          dismissRun(machine.machineId);
+          void updateMachine(machine.machineId);
+        }}
+      >
+        {t("hostUpdate.run.retry")}
+      </button>
+    ) : (
+      <button
+        type="button"
+        className="q-btn secondary q-host-ver-btn"
+        onClick={() => dismissRun(machine.machineId)}
+      >
+        {t("hostUpdate.run.dismiss")}
+      </button>
+    );
+  }
+
+  if (version === null) return null;
+  const behind = !machine.hostedByThisApp && isBehind(version, target);
+  if (!behind || skipReason(machine, target) !== null) return null;
+  return (
+    <button
+      type="button"
+      className="q-btn secondary q-host-ver-btn"
+      aria-label={t("hostUpdate.updateLabel", { name: machine.name })}
+      onClick={() => {
+        dismissRun(machine.machineId);
+        void updateMachine(machine.machineId);
+      }}
+    >
+      {t("hostUpdate.update")}
+    </button>
   );
 }
 

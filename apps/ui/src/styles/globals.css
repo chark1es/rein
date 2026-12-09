@@ -5,6 +5,7 @@
 @import "./tokens.css";
 @import "./quiet.css";
 @import "./memory.css";
+@import "./phone.css";
 
 #root {
   height: 100dvh;

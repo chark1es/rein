@@ -221,7 +221,7 @@ export function AutoResumeSettings() {
               }}
               onChange={(event) => patch({ prompt: event.target.value })}
               className="q-input"
-              style={{ fontSize: 13, padding: "8px 10px", resize: "none", overflow: "hidden" }}
+              style={{ padding: "8px 10px", resize: "none", overflow: "hidden" }}
             />
           </div>
         </div>

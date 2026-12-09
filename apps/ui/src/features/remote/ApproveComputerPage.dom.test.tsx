@@ -4,7 +4,8 @@ import { act, cleanup, fireEvent, render, screen } from "@testing-library/react"
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
 import "@/lib/i18n";
-import { installPopupStubs } from "@/test/popups";
+import { getState as getAppState } from "@/lib/store/appStore";
+import { installPopupStubs, stubPhoneLayout } from "@/test/popups";
 import { getRemoteState, remoteStore } from "./remoteStore";
 
 const client = vi.hoisted(() => ({
@@ -82,5 +83,21 @@ describe("approving a computer from the link `reind up` printed (ADR-121)", () =
     render(<ApproveComputerPage />);
     expect(screen.getByText("Sign in to your rein account first.")).toBeTruthy();
     expect(client.lookupDeviceGrant).not.toHaveBeenCalled();
+  });
+
+  it("has a back button to Account & relay on a phone, where it is a pushed screen", () => {
+    stubPhoneLayout(true);
+    try {
+      render(<ApproveComputerPage />);
+      fireEvent.click(screen.getByRole("button", { name: "Account & relay" }));
+      expect(getAppState().ui.route).toMatchObject({ path: "/settings/account" });
+    } finally {
+      stubPhoneLayout(false);
+    }
+  });
+
+  it("has no phone nav on a desktop", () => {
+    render(<ApproveComputerPage />);
+    expect(screen.queryByRole("button", { name: "Account & relay" })).toBeNull();
   });
 });

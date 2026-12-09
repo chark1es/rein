@@ -331,6 +331,7 @@ Every command is ⌘ (Ctrl on Windows and Linux) plus a key, with optional ⇧ o
 - **Terminal.** A full screen with the host, cwd and grid size, a "Sized to this phone" note, and a scrollable 44 px key bar (Esc, Tab, Ctrl latched, arrows, Paste).
 - **Pairing.** A consent screen: host identity (56 px blobatar), how the connection is made, signed-in identity, a grouped list of scope switches ("View threads" is locked on), included WSL hosts, a line saying credentials stay on the host, the expiry countdown, and a full-width "Pair this phone".
 - **Usage.** The paused-thread card first, with its countdown as the largest number on screen. Then a 2×2 stat group, one chart at a time behind a segmented control, and limit meters.
+- **Controls (ADR-122).** One scale: content buttons are 34 px with 14 px text and an 8 px radius; a screen's one main action is the 44 px `.lg` (full width when it stands alone); sheet footers are 44 px; inline text actions stay compact. Text fields are 16 px text and 44 px tall, like the Select triggers, so iOS never zooms on focus; a button beside a field matches its height. Pushed screens use the 20/600 title 16 px under the back nav. A list of stats shown as cards keeps each stat in a third of the card and the row's actions on one trailing line. Nothing ever runs past a 360 px screen: lines wrap or drop their least important item instead of cutting a word.
 
 ## Identity and state
 

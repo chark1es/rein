@@ -19,6 +19,7 @@ import type {
   MemoryFilter,
   MemoryId,
   MemoryPatch,
+  MemoryProject,
   MemoryRequest,
   MemoryReviewDecision,
   MemoryRevision,
@@ -116,6 +117,17 @@ export function useMemory<T>(selector: (state: MemoryState) => T): T {
     () => selector(state),
     () => selector(initialState),
   );
+}
+
+const NO_PROJECTS: MemoryProject[] = [];
+
+/**
+ * The projects memory settings know about. Before settings load this is one
+ * shared empty array, so the snapshot stays equal between reads (a fresh `[]`
+ * per read makes React re-render forever).
+ */
+export function useMemoryProjects(): MemoryProject[] {
+  return useMemory((state) => state.settings?.projects ?? NO_PROJECTS);
 }
 
 /** Whether memory is usable: the daemon speaks it and Labs → Memory is on. */

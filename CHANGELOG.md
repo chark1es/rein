@@ -203,6 +203,23 @@ All notable changes to rein are recorded here. The format follows
 
 ### Fixed
 
+- **Settings → Voice opens again.** It was a blank page on every platform: the page read its
+  list of generators in a way that made React redraw forever. Memory's project list had the same
+  latent shape and is fixed too.
+- **The phone fits a 360 px screen, with one button and field size.** On a phone every content
+  button is now 34 px with 14 px text, a screen's one main action is 44 px, and text fields are
+  16 px and 44 px tall, so iOS no longer zooms the page when a settings field takes focus (pinch
+  zoom still works). Lines that ran out of room now wrap or give way instead of cutting words: the
+  inbox row's branch gives way before the project and computer, the thread's "Needs approval"
+  moves to a second line with its pull request instead of reading "Ne…", a pull request's meta
+  line never starts with "·", the Skills banner wraps, and a snooze option shows "hours", not
+  "h…". Issues gets a large title and one scrolling row of filters (Projects moves to the nav bar,
+  no longer drawing over a filter). Lists of stats in Hosts & devices, Providers and Usage keep
+  each column at one x, with Update, Connect, Revoke and the switch together on one line under
+  them. A pull request and Approve a computer get a back button like other pushed screens,
+  "Pair this phone" is full width, pushed screens share one title size, and the Failover switch,
+  shortcut keys and "Other machines" rows line up with the rest. The desktop is unchanged
+  (ADR-122).
 - **A prompt sent after a recalled one is not offered again.** With an earlier prompt recalled
   with `↑`, opening a queued message to edit it and cancelling left the composer in recall mode,
   so sending the restored draft kept it in the box and storage, ready to be sent twice. Any change

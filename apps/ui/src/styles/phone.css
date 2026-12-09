@@ -1,0 +1,264 @@
+/*
+ * The phone pass (DESIGN.md "Phone"): one button and field scale, lines that
+ * fit a 360 px screen, and one place for row actions. Every rule here sits
+ * inside the phone media query (the same breakpoint as useIsPhone()), so the
+ * desktop layout never reads this file. phone.test.ts pins that.
+ */
+
+@media (max-width: 639px) {
+  /* Inbox line 2 (DESIGN.md: project, harness and status word). The status
+     word and the harness logo keep their size; the branch takes only the room
+     that is left and hides its contents when that is too little to read, so
+     the project and host never give way to it. */
+  .q-ph .q-row-l2 > .q-row-status {
+    flex-shrink: 0;
+    max-width: 60%;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .q-ph .q-row-l2 > .q-row-meta {
+    flex: 0 1 auto;
+    min-width: 0;
+  }
+  .q-ph .q-row-l2 > .q-row-branch {
+    flex: 1 1 0;
+    min-width: 0;
+    container-type: inline-size;
+  }
+  .q-ph .q-row-l2 > .q-row-branch + .q-row-status {
+    margin-left: 0;
+  }
+  @container (max-width: 56px) {
+    .q-row-branch > * {
+      display: none;
+    }
+  }
+  /* The row's hidden tools sit at the trailing edge; their 44 px hit area
+     stays inside the row instead of widening the page by a few pixels. */
+  .q-ph .q-row-tools .q-ibtn:last-child::after {
+    left: auto;
+    right: -4px;
+    translate: 0 -50%;
+  }
+}
+
+@media (max-width: 639px) {
+  /* A banner with its own actions (.q-banner-stack): the text wraps beside
+     its icon and the buttons sit under it at the trailing edge, instead of
+     the sentence ellipsizing after three words. */
+  .q-banner.q-banner-stack {
+    flex-wrap: wrap;
+    align-items: flex-start;
+    height: auto;
+    min-height: 32px;
+    padding: 8px 10px;
+    row-gap: 8px;
+  }
+  .q-banner.q-banner-stack > .ic {
+    margin-top: 1px;
+  }
+  .q-banner.q-banner-stack > .grow {
+    flex: 1 1 calc(100% - 30px);
+    white-space: normal;
+    overflow: visible;
+    line-height: 18px;
+  }
+  .q-banner.q-banner-stack > .grow + * {
+    margin-inline-start: auto;
+  }
+}
+
+@media (max-width: 639px) {
+  /* A pull request's meta line flows as text (DESIGN.md phone meta: 13/20),
+     so it wraps at word boundaries; the badge sits inline with the branch. */
+  .q-pr-meta-flow {
+    margin: 4px 0 0;
+    font-size: 13px;
+    line-height: 20px;
+  }
+  .q-pr-meta-flow > .q-badge {
+    display: inline-flex;
+    height: 18px;
+    vertical-align: 1px;
+  }
+  .q-pr-meta-flow > .mono {
+    font-size: 12px;
+  }
+}
+
+@media (max-width: 639px) {
+  /* Fields on a phone: 16 px text and 44 px single-line height, like the
+     Select triggers. Under 16 px, iOS zooms the whole page when a field
+     takes focus; the viewport keeps pinch zoom, so the fix is the size. Mono
+     fields too. Textareas keep their own height. */
+  .q-input,
+  .q-input.q-mono,
+  .q-fb-bar .q-input,
+  .q-welcome .q-welcome-paste-row > .q-input,
+  .q-issues-search input,
+  .q-issue-body-input,
+  .q-issue-notes,
+  .q-issue-title-input,
+  .q-ac-input.q-mono {
+    font-size: 16px;
+  }
+  .q-ac-input.q-ac-boxed {
+    height: 44px;
+  }
+  input.q-input:not([type="checkbox"], [type="radio"]) {
+    height: 44px;
+    padding-inline: 12px;
+    border-radius: 8px;
+  }
+  textarea.q-input {
+    border-radius: 8px;
+  }
+  .q-issues-search {
+    height: 44px;
+    padding-inline: 12px;
+    border-radius: 8px;
+  }
+  /* A button in the same row as a field matches the field's height, so the
+     row lines up (Find computer, Add account, Save, Connect and test). */
+  :has(> input.q-input) > .q-btn {
+    height: 44px;
+  }
+}
+
+@media (max-width: 639px) {
+  /* A switch with a caption of its own (Auto-resume's "Failover first"):
+     the caption leads and the switch sits at the trailing edge, where every
+     other switch on a phone sits. */
+  .q-field > .ctl:has(> [data-slot="switch"] ~ .q-faint) > [data-slot="switch"] {
+    margin-inline-start: auto;
+  }
+  .q-field > .ctl:has(> [data-slot="switch"] ~ .q-faint) > .q-faint {
+    order: -1;
+  }
+}
+
+@media (max-width: 639px) {
+  /* A table becomes a list of cards on a phone. Every stat takes a third of
+     the card, so a column sits at the same x in every row of one list, and
+     the row's actions (Update, Connect, Revoke, the enable switch) leave the
+     stats for one trailing line, right-aligned, after a line break. */
+  .q-ph .q-tbl tr {
+    align-items: flex-start;
+    gap: 6px 12px;
+  }
+  .q-ph .q-tbl td[data-label] {
+    flex: 0 0 calc((100% - 24px) / 3);
+    text-align: start;
+    overflow-wrap: anywhere;
+  }
+  /* Machines have four stats (Connection, Presence, Version, Latency), so
+     they sit in two halves instead of three thirds and a lone Latency. */
+  .q-ph .q-tbl.q-tbl-pairs td[data-label] {
+    flex-basis: calc((100% - 12px) / 2);
+  }
+  /* A stat stays in its column even when it ends the row. */
+  .q-ph .q-tbl tr > td[data-label]:not(:first-child) {
+    margin-left: 0;
+  }
+  /* A stat wraps inside its third instead of running into the next one. */
+  .q-ph .q-tbl td[data-label] .q-health {
+    white-space: normal;
+  }
+  .q-ph .q-tbl td[data-label] .q-health > .q-dot {
+    align-self: auto;
+    flex: none;
+    translate: 0 -1px;
+  }
+  .q-ph .q-tbl td:not(:first-child, [data-label]) {
+    order: 2;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: flex-end;
+    gap: 8px;
+    margin-left: 0;
+  }
+  .q-ph .q-tbl td:not(:first-child, [data-label]):empty {
+    display: none;
+  }
+  /* The first action pushes the line to the trailing edge; the actions
+     after it follow it, so the line reads as one group. */
+  .q-ph .q-tbl :is(td[data-label], td:first-child) + td:not([data-label]),
+  .q-ph .q-tbl td:not(:first-child, [data-label]):empty + td:not([data-label]) {
+    margin-left: auto;
+  }
+  .q-ph .q-tbl td:not(:first-child, [data-label]):not(:empty) + td:not(:first-child, [data-label]) {
+    margin-left: 0;
+  }
+  .q-ph .q-tbl tr:has(> td:not(:first-child, [data-label]):not(:empty))::before {
+    content: "";
+    order: 1;
+    flex: 0 0 100%;
+    height: 0;
+    margin-top: 2px;
+  }
+}
+
+@media (max-width: 639px) {
+  /* A machine under "Other machines" starts on the section's content edge
+     like every other row; on a phone the stacked label already reads as
+     part of the field above. */
+  .q-field.q-field-sub > .lab > .t {
+    padding-inline-start: 0;
+  }
+}
+
+@media (max-width: 639px) {
+  /* Settings → Shortcuts: the keys start under the label on every row
+     (their 6 px hover pad hangs past the edge, like an inline action),
+     instead of right-aligning in a fixed box whose left edge jumps. */
+  .q-keybind,
+  .q-keybind.on {
+    justify-content: flex-start;
+    min-width: 0;
+    height: 34px;
+    margin-inline-start: -6px;
+  }
+}
+
+@media (max-width: 639px) {
+  /* Pairing (DESIGN.md): the expiry line, then a full-width "Pair this
+     phone". The code check's two answers share the row at full height. */
+  .q-pair-foot > .q-btn.lg {
+    width: 100%;
+  }
+  .q-pair-foot.q-pair-foot-row {
+    display: flex;
+    gap: 12px;
+  }
+  .q-pair-foot.q-pair-foot-row > .q-btn.lg {
+    flex: 1;
+    width: auto;
+  }
+}
+
+@media (max-width: 639px) {
+  /* A pushed screen's title (MCP servers, Skills) is the same 20/600 title,
+     16 px under the "‹ Settings" nav, as every Settings page's. */
+  .q-ph-lt.q-ph-pushed-title {
+    font-size: 20px;
+    line-height: 28px;
+    letter-spacing: -0.015em;
+    padding: 16px 16px 12px;
+  }
+}
+
+@media (max-width: 639px) {
+  /* A pull request is a pushed screen too: the same title, under the same
+     gap, as Settings pages. Its long title wraps instead of running off. */
+  .q-ph .q-pr-head {
+    padding-top: 16px;
+  }
+  .q-ph .q-pr-head h1 {
+    font-size: 20px;
+    line-height: 28px;
+    letter-spacing: -0.015em;
+    white-space: normal;
+  }
+}

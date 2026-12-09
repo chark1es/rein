@@ -22,6 +22,7 @@ import {
   setMemoryEnabled,
   setProjectExcluded,
   useMemory,
+  useMemoryProjects,
 } from "./store";
 
 const CORE_BUDGETS = [400, 800, 1200, 2000];
@@ -116,7 +117,7 @@ export function MemorySettingsForm() {
 
 function Loaded({ settings, editable }: { settings: Settings; editable: boolean }) {
   const { t } = useTranslation(["memory", "common"]);
-  const projects = useMemory((state) => state.settings?.projects ?? []);
+  const projects = useMemoryProjects();
   const pending = useMemory((state) => state.pending);
   const saving = Boolean(pending.settings);
   const save = (update: MemorySettingsUpdate) => {

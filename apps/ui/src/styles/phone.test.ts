@@ -1,0 +1,94 @@
+import { readFileSync } from "node:fs";
+import { describe, expect, it } from "vitest";
+
+/**
+ * The phone's control scale (DESIGN.md "Phone"): one 34 px content button,
+ * a 44 px main action, and 16 px / 44 px fields so iOS never zooms the page
+ * on focus. phone.css holds the phone pass and must never reach a desktop.
+ */
+const quiet = readFileSync(new URL("./quiet.css", import.meta.url), "utf8");
+const phone = readFileSync(new URL("./phone.css", import.meta.url), "utf8");
+const button = readFileSync(new URL("../components/ui/button.tsx", import.meta.url), "utf8");
+const html = readFileSync(new URL("../../index.html", import.meta.url), "utf8");
+
+/** The declarations of the first rule for `selector` after `from` in `css`. */
+function rule(css: string, selector: string, from = 0): string {
+  const start = css.indexOf(`${selector} {`, from);
+  expect(start, `${selector} is missing`).toBeGreaterThan(-1);
+  return css.slice(start, css.indexOf("}", start));
+}
+
+/** Drops comments, so a brace or "@media" in prose does not count. */
+function code(css: string): string {
+  return css.replace(/\/\*[\s\S]*?\*\//g, "");
+}
+
+describe("the phone control scale", () => {
+  it("makes every content .q-btn 34 px with 14 px text on a phone", () => {
+    const media = quiet.indexOf("@media (max-width: 639px) {\n  .q-btn:where(");
+    expect(media).toBeGreaterThan(-1);
+    const declarations = rule(quiet, ".q-btn:where(:not(.q-inline-start, .q-inline-end))", media);
+    expect(declarations).toMatch(/height: 34px/);
+    expect(declarations).toMatch(/font-size: 14px/);
+    expect(declarations).toMatch(/border-radius: 8px/);
+    // Right after the base rules, so later compact controls still win.
+    expect(media).toBeLessThan(quiet.indexOf(".q-offline-action {"));
+  });
+
+  it("keeps .lg the 44 px main action on a phone", () => {
+    expect(rule(quiet, ".q-ph .q-btn.lg")).toMatch(/height: 44px/);
+  });
+
+  it("gives <Button> the same tiers on a phone", () => {
+    expect(button).toMatch(/sm: "[^"]*phone:h-8\.5 phone:rounded-lg phone:px-3 phone:text-base"/);
+    expect(button).toMatch(
+      /default: "[^"]*phone:h-8\.5 phone:rounded-lg phone:px-3 phone:text-base"/,
+    );
+    expect(button).toMatch(/lg: "[^"]*phone:h-11/);
+  });
+
+  it("makes fields 16 px text and 44 px tall on a phone", () => {
+    const fields = code(phone);
+    expect(rule(fields, ".q-issue-title-input,\n  .q-ac-input.q-mono")).toMatch(/font-size: 16px/);
+    expect(fields).toMatch(/\.q-input,\n\s+\.q-input\.q-mono,/);
+    expect(rule(fields, 'input.q-input:not([type="checkbox"], [type="radio"])')).toMatch(
+      /height: 44px/,
+    );
+  });
+
+  it("keeps pinch zoom: the viewport does not cap the scale", () => {
+    expect(html).not.toMatch(/maximum-scale|user-scalable/);
+  });
+});
+
+describe("phone.css", () => {
+  it("puts every rule inside the phone media query", () => {
+    const css = code(phone);
+    let depth = 0;
+    let inPhone = false;
+    for (let index = 0; index < css.length; index += 1) {
+      const char = css[index];
+      if (char === "{") {
+        if (depth === 0) {
+          const prelude = css.slice(css.lastIndexOf("}", index) + 1, index).trim();
+          expect(prelude, "a top-level rule outside the phone query").toBe(
+            "@media (max-width: 639px)",
+          );
+          inPhone = true;
+        }
+        depth += 1;
+      } else if (char === "}") {
+        depth -= 1;
+        if (depth === 0) inPhone = false;
+      }
+    }
+    expect(depth).toBe(0);
+    expect(inPhone).toBe(false);
+  });
+
+  it("is imported after the other stylesheets", () => {
+    const globals = readFileSync(new URL("./globals.css", import.meta.url), "utf8");
+    const imports = [...globals.matchAll(/@import "\.\/([a-z]+)\.css";/g)].map((match) => match[1]);
+    expect(imports.at(-1)).toBe("phone");
+  });
+});

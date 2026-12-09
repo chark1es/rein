@@ -19,7 +19,7 @@ import type { Memory, MemoryCategory, MemoryScopeInput, ProtoError } from "@/gen
 import { errorWords, toProtoError } from "@/lib/client/errors";
 import { formatNumber } from "@/lib/i18n";
 import { categoryLabel, scopeLabel } from "./labels";
-import { createMemory, reviewMemory, updateMemory, useMemory } from "./store";
+import { createMemory, reviewMemory, updateMemory, useMemoryProjects } from "./store";
 
 const TITLE_MAX = 120;
 const BODY_MAX_BYTES = 4096;
@@ -58,7 +58,7 @@ export function MemoryEditor({
   onSaved?: (memory: Memory | null) => void;
 }) {
   const { t } = useTranslation(["memory", "common"]);
-  const projects = useMemory((state) => state.settings?.projects ?? []);
+  const projects = useMemoryProjects();
   const [title, setTitle] = useState("");
   const [body, setBody] = useState("");
   const [where, setWhere] = useState("global");

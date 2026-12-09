@@ -25,9 +25,11 @@ const buttonVariants = cva(
         link: "text-accent-tx underline-offset-4 hover:underline",
       },
       size: {
-        sm: "h-6 gap-1.5 px-2 text-xs [&_svg:not([class*='size-'])]:size-3.5",
-        default: "h-7 px-2.5 phone:h-11 phone:rounded-xl phone:px-4.5 phone:text-lg",
-        lg: "h-8 px-3 phone:h-11 phone:rounded-xl phone:px-4.5 phone:text-lg",
+        // On a phone every content button is the 34 px tier (DESIGN.md
+        // "Phone", the same as .q-btn); lg is a screen's one main action.
+        sm: "h-6 gap-1.5 px-2 text-xs [&_svg:not([class*='size-'])]:size-3.5 phone:h-8.5 phone:rounded-lg phone:px-3 phone:text-base",
+        default: "h-7 px-2.5 phone:h-8.5 phone:rounded-lg phone:px-3 phone:text-base",
+        lg: "h-8 px-3 phone:h-11 phone:rounded-lg phone:px-4 phone:text-[15px]",
         icon: "size-7",
         "icon-sm": "size-6 [&_svg:not([class*='size-'])]:size-3.5",
       },
