@@ -8199,7 +8199,9 @@ of fields, and the auto-resume check read every schedule row ever written once a
   connections (`query_only`), so a reconnecting client never waits for a commit. Writes keep one
   connection, so sequence numbers only ever increase in commit order. They are not gap-free
   (compaction below removes rows), and nothing needs them to be: a client only compares a cursor
-  with the sequences it is sent. An in-memory journal keeps one connection for both.
+  with the sequences it is sent. A write waits up to 10 minutes for that connection (sqlx's
+  default is 30 s), so a long one-time job on it, like the index build below, makes appends
+  wait instead of fail. An in-memory journal keeps one connection for both.
 - **Text is gathered.** When a text chunk arrives, the harness pump reads what follows for up to
   50 ms or 16 KiB and applies it as one chunk. The first event that is not text ends the window
   and is applied right after, so order never changes; the text is the exact concatenation, which
@@ -8207,13 +8209,19 @@ of fields, and the auto-resume check read every schedule row ever written once a
   delayed by more than the window it ends. The first-token time is when the first piece was
   read, not when the window closed. A shutdown ends every window at once: each pump applies the
   text it holds (and any already waiting) before the shutdown settles its turn and stops it,
-  waiting at most 100 ms, so a reply a restart interrupts keeps every word it streamed.
+  waiting at most 100 ms, so a reply a restart interrupts keeps every word it streamed. A pump
+  counts itself as holding text before it checks for a shutdown, and the shutdown marks itself
+  before it reads the count, so one of them always sees the other. Text that no turn owns (late
+  output, or a chunk read after the shutdown finished waiting) is dropped without changing the
+  thread's agent state.
 - **Unchanged is not rewritten.** The journal keeps a fingerprint (SHA-256, 128 bits) of each
   thread row's column values and one per provider turn, as it last committed them, and writes
-  only what changed; a direct `UPDATE` or a failed write forgets the thread's fingerprints, so
-  the next write is a full one. An append with nothing to write commits nothing. The
-  manager remembers the summary it last published and appends `ThreadUpserted` only when the new
-  one differs; the tick still publishes what the clock moves.
+  only what changed. The thread's entry is taken out for the length of each write and put back
+  only once its outcome is known, so a write that fails, or whose future is dropped even after
+  its commit, leaves no fingerprint, and a direct `UPDATE` drops it too: the next write is a
+  full one. An append with nothing to write commits nothing. The
+  manager keeps a fingerprint of the summary it last published (not the summary) and appends
+  `ThreadUpserted` only when the new one prints differently; the tick still publishes what the clock moves.
 - **Provider turns get their own table.** `daemon_provider_turns` holds one row per prompt, written
   once; a rewind deletes the removed turns' rows. The old JSON column is set to NULL on a
   thread's next write, after its turns moved to the table, and still read until then.
@@ -8223,7 +8231,8 @@ of fields, and the auto-resume check read every schedule row ever written once a
   every thread is never removed, so a replay from any cursor still ends at each thread's current
   row, and a client away for longer than the replay cap reloads as before. Transcripts never read
   summaries. A partial index on summaries keeps the walk off the streamed text. Building it parses
-  every row once, about 0.45 s per million rows with a warm cache (more from a cold disk), so it
+  every row once: 0.45 s for a million rows with a warm cache, and 7 to 10 s for ten million
+  (6.85 GB) after dropping the file from the page cache, on the development machine's disk. So it
   is not built at open: the first compaction builds it, in its own task, and later opens find it.
   Compaction never runs on the tick itself.
 - **The tick works out signatures directly.** The fields it compares are computed without building
