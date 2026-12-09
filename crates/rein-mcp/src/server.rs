@@ -321,16 +321,17 @@ async fn dispatch(
 /// that removes it when the call ends, including when the HTTP request is
 /// dropped mid-call (the client went away), which used to leave the entry
 /// behind for good.
+/// Each running call by (session, request id): its generation and token.
+type InflightCalls = HashMap<(String, String), (u64, CancellationToken)>;
+
 #[derive(Clone, Default)]
 struct Inflight {
-    calls: Arc<std::sync::Mutex<HashMap<(String, String), (u64, CancellationToken)>>>,
+    calls: Arc<std::sync::Mutex<InflightCalls>>,
     next: Arc<std::sync::atomic::AtomicU64>,
 }
 
 impl Inflight {
-    fn calls(
-        &self,
-    ) -> std::sync::MutexGuard<'_, HashMap<(String, String), (u64, CancellationToken)>> {
+    fn calls(&self) -> std::sync::MutexGuard<'_, InflightCalls> {
         self.calls
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
