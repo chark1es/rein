@@ -604,6 +604,12 @@ pub struct SweepCounts {
     pub limit_snapshots: u64,
     pub audit: u64,
     pub usage: u64,
+    /// Rotated refresh-token rows past the reuse window (ADR-127).
+    pub rotated_sessions: u64,
+    /// Rotated rows whose sealed successor token was wiped after the grace.
+    pub successors_cleared: u64,
+    /// Push alert de-duplication rows nobody touched for a month.
+    pub push_thread_states: u64,
 }
 
 impl SweepCounts {
@@ -616,6 +622,8 @@ impl SweepCounts {
             + self.limit_snapshots
             + self.audit
             + self.usage
+            + self.rotated_sessions
+            + self.push_thread_states
     }
 }
 
@@ -848,6 +856,9 @@ impl Store {
             .await?,
             audit: 0,
             usage: 0,
+            rotated_sessions: 0,
+            successors_cleared: 0,
+            push_thread_states: 0,
         };
         if let Some(before) = audit_before {
             counts.audit = delete("DELETE FROM audit_log WHERE at < $1", before).await?;
@@ -869,6 +880,49 @@ impl Store {
             self.reconcile_account_links(user_id).await?;
         }
         Ok(counts)
+    }
+
+    /// Trims refresh-token rows that rotation left behind (ADR-127).
+    ///
+    /// Every refresh rotates the token and keeps the old row so a replay can
+    /// be recognised: inside the grace window it gets the same successor back,
+    /// after it the whole family is revoked (ADR-011). Past the grace the
+    /// sealed successor token has no use, so it is wiped. Past the reuse
+    /// window the row itself goes; a replay of that token is then simply
+    /// refused as unknown instead of revoking the family. A device refreshes
+    /// every ten minutes, so keeping a month of rotated rows was thousands of
+    /// rows per device.
+    pub async fn sweep_rotated_sessions(
+        &self,
+        successor_before: DateTime<Utc>,
+        rotated_before: DateTime<Utc>,
+    ) -> Result<(u64, u64)> {
+        let cleared = sqlx::query(
+            "UPDATE sessions SET successor_secret = NULL
+             WHERE rotated_at < $1 AND successor_secret IS NOT NULL",
+        )
+        .bind(successor_before)
+        .execute(&self.pool)
+        .await?
+        .rows_affected();
+        let deleted = sqlx::query("DELETE FROM sessions WHERE rotated_at < $1")
+            .bind(rotated_before)
+            .execute(&self.pool)
+            .await?
+            .rows_affected();
+        Ok((deleted, cleared))
+    }
+
+    /// Deletes push de-duplication rows not touched since `before`. A
+    /// transition that old is never sent again, so its row guards nothing.
+    pub async fn sweep_push_thread_states(&self, before: DateTime<Utc>) -> Result<u64> {
+        Ok(
+            sqlx::query("DELETE FROM push_thread_states WHERE updated_at < $1")
+                .bind(before)
+                .execute(&self.pool)
+                .await?
+                .rows_affected(),
+        )
     }
 
     /// Upserts the identity and device for a successful login.
@@ -2809,6 +2863,18 @@ impl Store {
                 .execute(&mut *tx)
                 .await?;
                 tx.commit().await?;
+                // Routine refreshes are not audited (ADR-127); a replayed
+                // token that revoked a family is.
+                self.audit(
+                    Some(current.user_id),
+                    Some(current.device_id),
+                    "auth.refresh_reused",
+                    Some("session"),
+                    Some(&current.family_id.to_string()),
+                    serde_json::json!({}),
+                )
+                .await
+                .ok();
                 // The family may have been the device's last live session:
                 // its account links go, and their daemons are told. If
                 // another session keeps them, their expiry may move.

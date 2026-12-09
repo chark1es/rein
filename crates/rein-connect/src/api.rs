@@ -1548,18 +1548,9 @@ async fn refresh(
             .await
             .ok();
     }
-    state
-        .store
-        .audit(
-            Some(issued.session.user_id),
-            Some(issued.session.device_id),
-            "auth.refreshed",
-            Some("session"),
-            Some(&issued.session.id.to_string()),
-            serde_json::json!({}),
-        )
-        .await
-        .ok();
+    // A routine refresh is not audited: it happens every ten minutes per
+    // device and drowned the log (ADR-127). A replay that revoked a family is
+    // audited where it happens.
     Ok(Json(issued.tokens))
 }
 

@@ -5,8 +5,11 @@
 //! pairing codes and refresh sessions (with the IP address and user agent of
 //! their last renewal) stayed in Postgres for good. A background task now
 //! deletes them on an interval, together with account-limit snapshots older
-//! than their 24-hour window. Audit and usage rows stay while the account
-//! exists unless the operator sets a retention window for them.
+//! than their 24-hour window. Usage rows stay while the account exists unless
+//! the operator sets a retention window for them; audit rows are kept 90 days
+//! by default (ADR-127, zero keeps them for good). Rotated refresh-token rows
+//! lose their sealed successor after the refresh grace and go after the reuse
+//! window, and push de-duplication rows go after a month untouched.
 
 use std::time::Duration;
 
@@ -20,6 +23,10 @@ use crate::store::{Store, SweepCounts};
 /// room to read a failed sign-in's rows while debugging it.
 pub const EXPIRED_GRACE: chrono::Duration = chrono::Duration::days(1);
 
+/// How long an untouched push de-duplication row is kept. Alerts for older
+/// transitions are dropped as stale long before this.
+pub const PUSH_STATE_RETENTION: chrono::Duration = chrono::Duration::days(30);
+
 /// The cut-off times one sweep deletes before.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Cutoffs {
@@ -27,6 +34,11 @@ pub struct Cutoffs {
     pub limits_before: DateTime<Utc>,
     pub audit_before: Option<DateTime<Utc>>,
     pub usage_before: Option<DateTime<Utc>>,
+    /// Rotated sessions lose their sealed successor token before this.
+    pub successor_before: DateTime<Utc>,
+    /// Rotated sessions are deleted before this.
+    pub rotated_before: DateTime<Utc>,
+    pub push_states_before: DateTime<Utc>,
 }
 
 impl Cutoffs {
@@ -40,6 +52,11 @@ impl Cutoffs {
             limits_before: now - crate::account_limits::retention(),
             audit_before: window(config.audit_retention_days),
             usage_before: window(config.usage_retention_days),
+            successor_before: now - chrono::Duration::seconds(config.refresh_grace_secs.max(0)),
+            rotated_before: window(config.refresh_reuse_days).unwrap_or_else(|| {
+                now - chrono::Duration::seconds(config.refresh_grace_secs.max(0))
+            }),
+            push_states_before: now - PUSH_STATE_RETENTION,
         }
     }
 }
@@ -56,14 +73,21 @@ pub async fn sweep(store: &Store, config: &Config, now: DateTime<Utc>) -> Result
             "removed devices nobody approved in time"
         );
     }
-    store
+    let mut counts = store
         .sweep_expired(
             cut.expired_before,
             cut.limits_before,
             cut.audit_before,
             cut.usage_before,
         )
-        .await
+        .await?;
+    (counts.rotated_sessions, counts.successors_cleared) = store
+        .sweep_rotated_sessions(cut.successor_before, cut.rotated_before)
+        .await?;
+    counts.push_thread_states = store
+        .sweep_push_thread_states(cut.push_states_before)
+        .await?;
+    Ok(counts)
 }
 
 /// Starts the sweep on [`Config::retention_sweep_secs`], first a minute after
@@ -128,6 +152,28 @@ mod tests {
             windowed.usage_before,
             Some(now - chrono::Duration::days(400))
         );
+    }
+
+    #[test]
+    fn audit_rows_are_kept_ninety_days_by_default() {
+        let now = Utc::now();
+        let cut = Cutoffs::at(now, &Config::default());
+        assert_eq!(cut.audit_before, Some(now - chrono::Duration::days(90)));
+    }
+
+    #[test]
+    fn rotated_sessions_keep_their_successor_for_the_grace_and_the_row_for_the_reuse_window() {
+        let now = Utc::now();
+        let cut = Cutoffs::at(now, &Config::default());
+        assert_eq!(cut.successor_before, now - chrono::Duration::seconds(30));
+        assert_eq!(cut.rotated_before, now - chrono::Duration::days(7));
+        let config = Config {
+            refresh_reuse_days: 0,
+            ..Config::default()
+        };
+        let cut = Cutoffs::at(now, &config);
+        assert_eq!(cut.rotated_before, now - chrono::Duration::seconds(30));
+        assert_eq!(cut.push_states_before, now - chrono::Duration::days(30));
     }
 
     #[test]

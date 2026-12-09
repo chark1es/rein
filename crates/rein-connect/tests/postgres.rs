@@ -296,6 +296,145 @@ async fn refresh_rotation_replays_within_grace_then_revokes_the_family() {
     .await
     .unwrap();
     assert_eq!(revoked, 1, "the successor must be revoked with the family");
+
+    // Routine refreshes leave no audit row (ADR-127); the reuse that revoked
+    // the family does.
+    let audited = |action: &'static str| {
+        let state = &state;
+        let device = actor.device.id;
+        async move {
+            sqlx::query_scalar::<_, i64>(
+                "SELECT COUNT(*) FROM audit_log WHERE actor_device_id = $1 AND action = $2",
+            )
+            .bind(device)
+            .bind(action)
+            .fetch_one(state.store.pool())
+            .await
+            .unwrap()
+        }
+    };
+    assert_eq!(audited("auth.refreshed").await, 0);
+    assert_eq!(audited("auth.refresh_reused").await, 1);
+}
+
+#[tokio::test]
+#[ignore = "requires REIN_TEST_DATABASE_URL (use ./scripts/test-connect.sh)"]
+async fn rotated_sessions_lose_their_successor_after_the_grace_and_go_after_the_reuse_window() {
+    use chrono::TimeZone as _;
+
+    let state = test_state().await;
+    let phone = actor(&state, ConnectDeviceKind::Mobile, None).await;
+    let pool = state.store.pool();
+    let family = Uuid::now_v7();
+    let rotated_long_ago = Utc.with_ymd_and_hms(1999, 6, 1, 0, 0, 0).unwrap();
+    let rotated_lately = Utc.with_ymd_and_hms(2000, 6, 1, 0, 0, 0).unwrap();
+    let reuse_cutoff = Utc.with_ymd_and_hms(2000, 1, 1, 0, 0, 0).unwrap();
+    let grace_cutoff = Utc.with_ymd_and_hms(2001, 1, 1, 0, 0, 0).unwrap();
+    let marker = Uuid::now_v7().to_string();
+    // A chain oldest -> middle -> live, newest first so each can name its
+    // successor.
+    let mut successor: Option<Uuid> = None;
+    let mut ids = Vec::new();
+    for (label, rotated) in [
+        ("live", None),
+        ("middle", Some(rotated_lately)),
+        ("oldest", Some(rotated_long_ago)),
+    ] {
+        let id = Uuid::now_v7();
+        sqlx::query(
+            "INSERT INTO sessions (id, family_id, user_id, device_id, refresh_hash, access_jti,
+             expires_at, rotated_at, replaced_by, successor_secret)
+             VALUES ($1, $2, $3, $4, $5, $1, now() + interval '30 days', $6, $7, $8)",
+        )
+        .bind(id)
+        .bind(family)
+        .bind(phone.user.id)
+        .bind(phone.device.id)
+        .bind(format!("{marker}-{label}"))
+        .bind(rotated)
+        .bind(successor)
+        .bind(rotated.map(|_| random_bytes(48)))
+        .execute(pool)
+        .await
+        .unwrap();
+        successor = Some(id);
+        ids.push((label, id));
+    }
+
+    let (deleted, cleared) = state
+        .store
+        .sweep_rotated_sessions(grace_cutoff, reuse_cutoff)
+        .await
+        .unwrap();
+    assert!(deleted >= 1 && cleared >= 1);
+    let row = |id: Uuid| async move {
+        sqlx::query_as::<_, (Option<Vec<u8>>, Option<Uuid>)>(
+            "SELECT successor_secret, replaced_by FROM sessions WHERE id = $1",
+        )
+        .bind(id)
+        .fetch_optional(pool)
+        .await
+        .unwrap()
+    };
+    let [(_, live), (_, middle), (_, oldest)] = ids.as_slice() else {
+        unreachable!()
+    };
+    assert_eq!(row(*oldest).await, None, "past the reuse window the row goes");
+    let (secret, replaced_by) = row(*middle).await.expect("inside the reuse window");
+    assert_eq!(secret, None, "past the grace the sealed successor is wiped");
+    assert_eq!(replaced_by, Some(*live));
+    assert!(row(*live).await.is_some());
+    // The device's own live session still works.
+    let (status, _) = send(&state, request(Method::GET, "/v1/me", Some(&phone), None)).await;
+    assert_eq!(status, StatusCode::OK);
+
+    // Push de-duplication rows go after a month untouched.
+    sqlx::query(
+        "INSERT INTO push_thread_states (user_id, thread_id, state, transition, updated_at)
+         VALUES ($1, $2, 'completed', 't', $3), ($1, $4, 'completed', 't', now())",
+    )
+    .bind(phone.user.id)
+    .bind(format!("{marker}-stale"))
+    .bind(rotated_long_ago)
+    .bind(format!("{marker}-fresh"))
+    .execute(pool)
+    .await
+    .unwrap();
+    assert!(
+        state
+            .store
+            .sweep_push_thread_states(grace_cutoff)
+            .await
+            .unwrap()
+            >= 1
+    );
+    let left: Vec<String> = sqlx::query_scalar(
+        "SELECT thread_id FROM push_thread_states WHERE thread_id LIKE $1 ORDER BY thread_id",
+    )
+    .bind(format!("{marker}%"))
+    .fetch_all(pool)
+    .await
+    .unwrap();
+    assert_eq!(left, vec![format!("{marker}-fresh")]);
+
+    // The indexes the sweep leans on exist and are valid.
+    for index in [
+        "sessions_expires_idx",
+        "sessions_replaced_by_idx",
+        "sessions_rotated_idx",
+        "audit_log_actor_device_idx",
+        "push_thread_states_updated_idx",
+    ] {
+        let valid: Option<bool> = sqlx::query_scalar(
+            "SELECT i.indisvalid FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid
+             WHERE c.relname = $1",
+        )
+        .bind(index)
+        .fetch_optional(pool)
+        .await
+        .unwrap();
+        assert_eq!(valid, Some(true), "{index} must exist and be valid");
+    }
 }
 
 #[tokio::test]
