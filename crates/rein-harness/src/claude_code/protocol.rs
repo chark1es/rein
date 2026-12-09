@@ -26,6 +26,10 @@ use crate::HarnessEvent;
 use crate::tool_summary::{input_summary, one_line};
 
 const OUTPUT_PREVIEW_CHARS: usize = 2_000;
+/// Most distinct paths a session remembers as touched, as the ACP and
+/// Antigravity adapters cap theirs (ADR-123). A long session's list stopped
+/// growing without bound, and with it the copy taken on every stdout line.
+const TOUCHED_PATH_LIMIT: usize = 512;
 const DIAGNOSTIC_CHARS: usize = 320;
 
 /// Normalised summary of one completed Claude Code turn.
@@ -699,7 +703,8 @@ impl ClaudeStreamParser {
                         .map_or_else(Utc::now, |meta| meta.started_at);
 
                     for path in tool_paths(&name, input.as_ref()) {
-                        if !self.touched.contains(&path) {
+                        if self.touched.len() < TOUCHED_PATH_LIMIT && !self.touched.contains(&path)
+                        {
                             self.touched.push(path);
                         }
                     }
@@ -1520,6 +1525,18 @@ mod tests {
         assert!(events.iter().any(
             |event| matches!(event, HarnessEvent::Usage { usage } if usage.output_tokens == 7)
         ));
+    }
+
+    #[test]
+    fn touched_paths_stop_growing_at_the_limit() {
+        let mut parser = ClaudeStreamParser::default();
+        for index in 0..TOUCHED_PATH_LIMIT + 20 {
+            parser.push_line(&format!(
+                r#"{{"type":"assistant","message":{{"model":"claude","content":[{{"type":"tool_use","id":"toolu_{index}","name":"Edit","input":{{"file_path":"/w/f{index}.rs"}}}}]}},"session_id":"s","parent_tool_use_id":null}}"#
+            ));
+        }
+        assert_eq!(parser.touched_paths().len(), TOUCHED_PATH_LIMIT);
+        assert_eq!(parser.touched_paths()[0], "/w/f0.rs");
     }
 
     #[test]

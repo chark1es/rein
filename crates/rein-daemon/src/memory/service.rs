@@ -1365,20 +1365,11 @@ impl MemoryService {
             .rate
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let now = Instant::now();
-        let hits = rate.entry(thread_id.clone()).or_default();
-        while hits
-            .front()
-            .is_some_and(|at| now.duration_since(*at) >= AGENT_WRITE_WINDOW)
-        {
-            hits.pop_front();
-        }
-        if hits.len() >= AGENT_WRITES_PER_HOUR {
+        if !take_rate_slot(&mut rate, thread_id, Instant::now()) {
             return Err(MemoryError::Forbidden(format!(
                 "this thread has written {AGENT_WRITES_PER_HOUR} memories in the last hour; wait before writing more"
             )));
         }
-        hits.push_back(now);
         Ok(())
     }
 
@@ -2020,5 +2011,69 @@ impl MemoryContextSource for MemoryService {
     fn note_failure(&self, message: &str) {
         self.counters.failures.fetch_add(1, Ordering::Relaxed);
         self.note_error(format!("injection failed: {message}"));
+    }
+}
+
+/// Takes one of `thread_id`'s agent writes for the hour, or refuses it.
+///
+/// A thread whose writes all left the window is forgotten (ADR-123): the map
+/// kept one entry for every thread that ever wrote a memory.
+fn take_rate_slot(
+    rate: &mut HashMap<ThreadId, VecDeque<Instant>>,
+    thread_id: &ThreadId,
+    now: Instant,
+) -> bool {
+    for hits in rate.values_mut() {
+        while hits
+            .front()
+            .is_some_and(|at| now.saturating_duration_since(*at) >= AGENT_WRITE_WINDOW)
+        {
+            hits.pop_front();
+        }
+    }
+    rate.retain(|id, hits| !hits.is_empty() || id == thread_id);
+    let hits = rate.entry(thread_id.clone()).or_default();
+    if hits.len() >= AGENT_WRITES_PER_HOUR {
+        return false;
+    }
+    hits.push_back(now);
+    true
+}
+
+#[cfg(test)]
+mod rate_tests {
+    use super::*;
+
+    #[test]
+    fn a_thread_whose_writes_left_the_window_is_forgotten() {
+        let mut rate = HashMap::new();
+        let start = Instant::now();
+        let first = ThreadId::new("th_first");
+        let second = ThreadId::new("th_second");
+        assert!(take_rate_slot(&mut rate, &first, start));
+        assert_eq!(rate.len(), 1);
+        assert!(take_rate_slot(
+            &mut rate,
+            &second,
+            start + AGENT_WRITE_WINDOW
+        ));
+        assert_eq!(rate.len(), 1, "the first thread's entry is gone");
+        assert!(rate.contains_key(&second));
+    }
+
+    #[test]
+    fn the_hourly_limit_still_holds() {
+        let mut rate = HashMap::new();
+        let start = Instant::now();
+        let thread = ThreadId::new("th_busy");
+        for _ in 0..AGENT_WRITES_PER_HOUR {
+            assert!(take_rate_slot(&mut rate, &thread, start));
+        }
+        assert!(!take_rate_slot(&mut rate, &thread, start));
+        assert!(take_rate_slot(
+            &mut rate,
+            &thread,
+            start + AGENT_WRITE_WINDOW
+        ));
     }
 }

@@ -3454,3 +3454,25 @@ async fn a_daily_task_runs_once_in_the_repeated_fall_back_hour() {
         1
     );
 }
+
+#[tokio::test]
+async fn deleting_a_task_forgets_its_rate_window_and_lock() {
+    let clock = Arc::new(ManualClock::at(Utc::now()));
+    let fixture = fixture(FakeHarness::new(), clock).await;
+    let task = fixture
+        .service
+        .create(draft(
+            &fixture.workspace_path,
+            ScheduleSpec::Webhook,
+            ScheduleDestination::NewThread,
+        ))
+        .await
+        .expect("create");
+    assert!(fixture.service.take_delivery_slot(&task.task_id).await);
+    assert_eq!(fixture.service.inner.deliveries.lock().await.len(), 1);
+    assert!(!lock(&fixture.service.inner.task_locks).is_empty());
+
+    fixture.service.delete(&task.task_id).await.expect("delete");
+    assert!(fixture.service.inner.deliveries.lock().await.is_empty());
+    assert!(lock(&fixture.service.inner.task_locks).is_empty());
+}
