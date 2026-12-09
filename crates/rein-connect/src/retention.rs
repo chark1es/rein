@@ -8,8 +8,9 @@
 //! than their 24-hour window. Usage rows stay while the account exists unless
 //! the operator sets a retention window for them; audit rows are kept 90 days
 //! by default (ADR-127, zero keeps them for good). Rotated refresh-token rows
-//! lose their sealed successor after the refresh grace and go after the reuse
-//! window, and push de-duplication rows go after a month untouched.
+//! are slimmed to a tombstone after the refresh grace and go, like every
+//! session row, a day after their own token expires; push de-duplication rows
+//! go after a month untouched.
 
 use std::time::Duration;
 
@@ -34,10 +35,8 @@ pub struct Cutoffs {
     pub limits_before: DateTime<Utc>,
     pub audit_before: Option<DateTime<Utc>>,
     pub usage_before: Option<DateTime<Utc>>,
-    /// Rotated sessions lose their sealed successor token before this.
-    pub successor_before: DateTime<Utc>,
-    /// Rotated sessions are deleted before this.
-    pub rotated_before: DateTime<Utc>,
+    /// Rotated sessions rotated before this are slimmed to a tombstone.
+    pub tombstone_before: DateTime<Utc>,
     pub push_states_before: DateTime<Utc>,
 }
 
@@ -52,20 +51,7 @@ impl Cutoffs {
             limits_before: now - crate::account_limits::retention(),
             audit_before: window(config.audit_retention_days),
             usage_before: window(config.usage_retention_days),
-            successor_before: now - chrono::Duration::seconds(config.refresh_grace_secs.max(0)),
-            // Never before the grace, nor before an access token minted
-            // for the rotated session has expired: `authenticate` looks the
-            // session up by id.
-            rotated_before: {
-                let floor = now
-                    - chrono::Duration::seconds(
-                        config
-                            .refresh_grace_secs
-                            .max(config.session_ttl_secs)
-                            .max(0),
-                    );
-                window(config.refresh_reuse_days).map_or(floor, |window| window.min(floor))
-            },
+            tombstone_before: now - chrono::Duration::seconds(config.refresh_grace_secs.max(0)),
             push_states_before: now - PUSH_STATE_RETENTION,
         }
     }
@@ -91,8 +77,8 @@ pub async fn sweep(store: &Store, config: &Config, now: DateTime<Utc>) -> Result
             cut.usage_before,
         )
         .await?;
-    (counts.rotated_sessions, counts.successors_cleared) = store
-        .sweep_rotated_sessions(cut.successor_before, cut.rotated_before)
+    counts.tombstoned_sessions = store
+        .tombstone_rotated_sessions(cut.tombstone_before)
         .await?;
     counts.push_thread_states = store
         .sweep_push_thread_states(cut.push_states_before)
@@ -172,18 +158,10 @@ mod tests {
     }
 
     #[test]
-    fn rotated_sessions_keep_their_successor_for_the_grace_and_the_row_for_the_reuse_window() {
+    fn rotated_sessions_are_tombstoned_once_the_grace_has_passed() {
         let now = Utc::now();
         let cut = Cutoffs::at(now, &Config::default());
-        assert_eq!(cut.successor_before, now - chrono::Duration::seconds(30));
-        assert_eq!(cut.rotated_before, now - chrono::Duration::days(7));
-        let config = Config {
-            refresh_reuse_days: 0,
-            ..Config::default()
-        };
-        let cut = Cutoffs::at(now, &config);
-        // Not before the rotated session's last access token expired.
-        assert_eq!(cut.rotated_before, now - chrono::Duration::seconds(600));
+        assert_eq!(cut.tombstone_before, now - chrono::Duration::seconds(30));
         assert_eq!(cut.push_states_before, now - chrono::Duration::days(30));
     }
 

@@ -288,10 +288,6 @@ pub struct Config {
     /// Days to keep audit-log rows (`REIN_CONNECT_AUDIT_RETENTION_DAYS`,
     /// 90 by default). Zero keeps them while the account exists.
     pub audit_retention_days: u64,
-    /// Days a rotated refresh-token row is kept so a replay of it still
-    /// revokes its family (`REIN_CONNECT_REFRESH_REUSE_DAYS`, 7 by default,
-    /// ADR-127). Zero deletes it as soon as the refresh grace has passed.
-    pub refresh_reuse_days: u64,
     /// Days to keep synced usage rows (`REIN_CONNECT_USAGE_RETENTION_DAYS`).
     /// Zero keeps them while the account exists.
     pub usage_retention_days: u64,
@@ -338,7 +334,6 @@ impl Default for Config {
             guest_answer_timeout_secs: 120,
             retention_sweep_secs: 3600,
             audit_retention_days: 90,
-            refresh_reuse_days: 7,
             usage_retention_days: 0,
         }
     }
@@ -383,7 +378,6 @@ impl fmt::Debug for Config {
             .field("guest_answer_timeout_secs", &self.guest_answer_timeout_secs)
             .field("retention_sweep_secs", &self.retention_sweep_secs)
             .field("audit_retention_days", &self.audit_retention_days)
-            .field("refresh_reuse_days", &self.refresh_reuse_days)
             .field("usage_retention_days", &self.usage_retention_days)
             .finish()
     }
@@ -613,9 +607,6 @@ impl Config {
         }
         if let Some(value) = env("REIN_CONNECT_AUDIT_RETENTION_DAYS") {
             self.audit_retention_days = parse_u64("REIN_CONNECT_AUDIT_RETENTION_DAYS", &value)?;
-        }
-        if let Some(value) = env("REIN_CONNECT_REFRESH_REUSE_DAYS") {
-            self.refresh_reuse_days = parse_u64("REIN_CONNECT_REFRESH_REUSE_DAYS", &value)?;
         }
         if let Some(value) = env("REIN_CONNECT_USAGE_RETENTION_DAYS") {
             self.usage_retention_days = parse_u64("REIN_CONNECT_USAGE_RETENTION_DAYS", &value)?;
@@ -966,7 +957,6 @@ mod tests {
             std::env::set_var("REIN_CONNECT_DATABASE_MAX_CONNECTIONS", "40");
             std::env::set_var("REIN_CONNECT_DATABASE_STATEMENT_TIMEOUT_SECS", "0");
             std::env::set_var("REIN_CONNECT_AUDIT_RETENTION_DAYS", "0");
-            std::env::set_var("REIN_CONNECT_REFRESH_REUSE_DAYS", "3");
             std::env::set_var("REIN_CONNECT_USAGE_RETENTION_DAYS", "400");
         }
         let mut config = base();
@@ -976,7 +966,6 @@ mod tests {
             std::env::remove_var("REIN_CONNECT_DATABASE_MAX_CONNECTIONS");
             std::env::remove_var("REIN_CONNECT_DATABASE_STATEMENT_TIMEOUT_SECS");
             std::env::remove_var("REIN_CONNECT_AUDIT_RETENTION_DAYS");
-            std::env::remove_var("REIN_CONNECT_REFRESH_REUSE_DAYS");
             std::env::remove_var("REIN_CONNECT_USAGE_RETENTION_DAYS");
         }
         applied.expect("apply env");
@@ -985,7 +974,6 @@ mod tests {
         assert_eq!(config.database_statement_timeout_secs, 0);
         // Zero still keeps the audit log for good.
         assert_eq!(config.audit_retention_days, 0);
-        assert_eq!(config.refresh_reuse_days, 3);
         assert_eq!(config.usage_retention_days, 400);
     }
 

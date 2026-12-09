@@ -344,79 +344,91 @@ async fn the_pool_is_sized_by_config_and_cancels_a_hung_statement() {
 
 #[tokio::test]
 #[ignore = "requires REIN_TEST_DATABASE_URL (use ./scripts/test-connect.sh)"]
-async fn rotated_sessions_lose_their_successor_after_the_grace_and_go_after_the_reuse_window() {
+async fn a_rotated_token_is_slimmed_but_still_catches_a_replay_until_it_expires() {
     use chrono::TimeZone as _;
 
     let state = test_state().await;
     let phone = actor(&state, ConnectDeviceKind::Mobile, None).await;
     let pool = state.store.pool();
-    let family = Uuid::now_v7();
-    let rotated_long_ago = Utc.with_ymd_and_hms(1999, 6, 1, 0, 0, 0).unwrap();
-    let rotated_lately = Utc.with_ymd_and_hms(2000, 6, 1, 0, 0, 0).unwrap();
-    let reuse_cutoff = Utc.with_ymd_and_hms(2000, 1, 1, 0, 0, 0).unwrap();
-    let grace_cutoff = Utc.with_ymd_and_hms(2001, 1, 1, 0, 0, 0).unwrap();
-    let marker = Uuid::now_v7().to_string();
-    // A chain oldest -> middle -> live, newest first so each can name its
-    // successor.
-    let mut successor: Option<Uuid> = None;
-    let mut ids = Vec::new();
-    for (label, rotated) in [
-        ("live", None),
-        ("middle", Some(rotated_lately)),
-        ("oldest", Some(rotated_long_ago)),
-    ] {
-        let id = Uuid::now_v7();
-        sqlx::query(
-            "INSERT INTO sessions (id, family_id, user_id, device_id, refresh_hash, access_jti,
-             expires_at, rotated_at, replaced_by, successor_secret)
-             VALUES ($1, $2, $3, $4, $5, $1, now() + interval '30 days', $6, $7, $8)",
-        )
-        .bind(id)
-        .bind(family)
-        .bind(phone.user.id)
-        .bind(phone.device.id)
-        .bind(format!("{marker}-{label}"))
-        .bind(rotated)
-        .bind(successor)
-        .bind(rotated.map(|_| random_bytes(48)))
-        .execute(pool)
-        .await
-        .unwrap();
-        successor = Some(id);
-        ids.push((label, id));
-    }
+    let refresh = |token: String| {
+        let state = &state;
+        async move {
+            send(
+                state,
+                request(
+                    Method::POST,
+                    "/v1/auth/refresh",
+                    None,
+                    Some(serde_json::json!({"refresh_token": token})),
+                ),
+            )
+            .await
+        }
+    };
 
-    let (deleted, cleared) = state
-        .store
-        .sweep_rotated_sessions(grace_cutoff, reuse_cutoff)
-        .await
-        .unwrap();
-    assert!(deleted >= 1 && cleared >= 1);
-    let row = |id: Uuid| async move {
-        sqlx::query_as::<_, (Option<Vec<u8>>, Option<Uuid>)>(
-            "SELECT successor_secret, replaced_by FROM sessions WHERE id = $1",
-        )
-        .bind(id)
-        .fetch_optional(pool)
-        .await
-        .unwrap()
-    };
-    let [(_, live), (_, middle), (_, oldest)] = ids.as_slice() else {
-        unreachable!()
-    };
-    assert_eq!(
-        row(*oldest).await,
-        None,
-        "past the reuse window the row goes"
-    );
-    let (secret, replaced_by) = row(*middle).await.expect("inside the reuse window");
-    assert_eq!(secret, None, "past the grace the sealed successor is wiped");
-    assert_eq!(replaced_by, Some(*live));
-    assert!(row(*live).await.is_some());
-    // The device's own live session still works.
-    let (status, _) = send(&state, request(Method::GET, "/v1/me", Some(&phone), None)).await;
+    // A thief who copied the phone's refresh token uses it first.
+    let (status, stolen) = refresh(phone.refresh.clone()).await;
     assert_eq!(status, StatusCode::OK);
+    let thief = stolen["refresh_token"].as_str().unwrap().to_owned();
+    let old_hash = rein_connect::crypto::hash_refresh_token(&phone.refresh);
+    // Eight days pass; the rotated row still carries what it was written with.
+    sqlx::query(
+        "UPDATE sessions SET rotated_at = now() - interval '8 days',
+                ip = '192.0.2.1', user_agent = 'rotation-test'
+         WHERE refresh_hash = $1",
+    )
+    .bind(&old_hash)
+    .execute(pool)
+    .await
+    .unwrap();
 
+    // The sweep's own cut-off; the whole sweep would also delete far-past rows
+    // other tests plant while they run.
+    let cut = rein_connect::retention::Cutoffs::at(Utc::now(), &state.config);
+    let tombstoned = state
+        .store
+        .tombstone_rotated_sessions(cut.tombstone_before)
+        .await
+        .unwrap();
+    assert!(tombstoned >= 1);
+    // A tombstone: the hash, family and expiry stay; the successor token, the
+    // address and the user agent are gone.
+    let (secret, ip, user_agent, still_valid): (
+        Option<Vec<u8>>,
+        Option<String>,
+        Option<String>,
+        bool,
+    ) = sqlx::query_as(
+        "SELECT successor_secret, ip, user_agent, expires_at > now()
+             FROM sessions WHERE refresh_hash = $1",
+    )
+    .bind(&old_hash)
+    .fetch_one(pool)
+    .await
+    .expect("a rotated row stays while its token could still be presented");
+    assert_eq!((secret, ip, user_agent), (None, None, None));
+    assert!(still_valid);
+
+    // On day eight the real phone presents its old token: that is a replay,
+    // and the thief's session family is revoked rather than the phone being
+    // told quietly that its token is unknown.
+    let (status, body) = refresh(phone.refresh.clone()).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert_eq!(body["code"], "refresh_reused");
+    let (status, _) = refresh(thief).await;
+    assert_eq!(
+        status,
+        StatusCode::UNAUTHORIZED,
+        "the thief's token is dead"
+    );
+
+    // A rotated row whose own token has expired goes with the expiry sweep,
+    // like any session; `the_retention_sweep_deletes_only_expired_state...`
+    // covers that.
+
+    let marker = Uuid::now_v7().to_string();
+    let rotated_long_ago = Utc.with_ymd_and_hms(1999, 6, 1, 0, 0, 0).unwrap();
+    let grace_cutoff = Utc.with_ymd_and_hms(2001, 1, 1, 0, 0, 0).unwrap();
     // Push de-duplication rows go after a month untouched.
     sqlx::query(
         "INSERT INTO push_thread_states (user_id, thread_id, state, transition, updated_at)
@@ -450,7 +462,8 @@ async fn rotated_sessions_lose_their_successor_after_the_grace_and_go_after_the_
     for index in [
         "sessions_expires_idx",
         "sessions_replaced_by_idx",
-        "sessions_rotated_idx",
+        "sessions_untombstoned_idx",
+        "device_authorizations_session_idx",
         "audit_log_actor_device_idx",
         "push_thread_states_updated_idx",
     ] {

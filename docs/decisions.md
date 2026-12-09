@@ -8187,16 +8187,19 @@ desktop shell's log file.
   earliest time `tick` has work. The native client sleeps until it, with `ClientConfig::tick` only
   as the shortest gap; each daemon path task sleeps until its next retransmit, coalesced ack or
   idle cut (`SessionLayer::next_deadline`). The browser transport can adopt it separately.
-- **Relay retention.** One migration adds indexes on `sessions (expires_at)`, `(replaced_by)` and
-  `(rotated_at)`, `audit_log (actor_device_id)` and `push_thread_states (updated_at)`. They are
+- **Relay retention.** One migration adds indexes on `sessions (expires_at)` and `(replaced_by)`,
+  on the rotated sessions not yet slimmed, on `device_authorizations (session_id)`,
+  `audit_log (actor_device_id)` and `push_thread_states (updated_at)`. They are
   built inside the migration, not `CONCURRENTLY`: a concurrent build waits on every open
   transaction, including other migrators queued on sqlx's lock, and deadlocks when several start
   at once (the test suite does). At a relay's sizes the SHARE lock lasts well under a second and
-  never blocks reads. The sweep wipes a rotated row's sealed successor after the refresh grace and
-  deletes the row after `REIN_CONNECT_REFRESH_REUSE_DAYS` (7), never before its last access token
-  expired. Rotated rows are kept that long because a replay of a rotated token is how theft is
-  detected (ADR-011): deleting them at the 30 s grace would turn a thief's head start into a quiet
-  `invalid_grant` for the real device. Audit rows default to 90 days (`0` keeps them), routine
+  never blocks reads. A rotated row is kept until its own token expires, because a replay of a
+  rotated token is how theft is detected (ADR-011): a thief who used a copied token first leaves
+  the real device holding the old one, and when the device presents it, even weeks later, the
+  family must be revoked rather than the device told quietly that its token is unknown. Past the
+  refresh grace the row is slimmed to a tombstone: its sealed successor token, IP address and user
+  agent are cleared, leaving the hash, family and expiry the check needs. The expiry sweep then
+  deletes it a day after the token expires, like any session. Audit rows default to 90 days (`0` keeps them), routine
   refreshes are not audited, a family revoked for reuse is (`auth.refresh_reused`), and push
   de-duplication rows go after 30 days. Large deletes run in batches of 5,000 so they fit the new
   30 s statement timeout; migrations run without it. The pool size is configurable.
@@ -8223,6 +8226,7 @@ desktop shell's log file.
   off like one. A failed token refresh waits at least 5 s.
 
 **Rejected.** Probing standbys every 5–15 s (older daemons would close them); `CREATE INDEX
-CONCURRENTLY` (deadlocks parallel migrators); deleting rotated sessions at the 30 s grace (loses
-reuse detection); evicting live rate-limit counters at the cap (resets someone's limit); dropping
+CONCURRENTLY` (deadlocks parallel migrators); deleting rotated sessions before their token expires,
+at the 30 s grace or after a shorter reuse window (loses reuse detection for the rest of the
+token's life); evicting live rate-limit counters at the cap (resets someone's limit); dropping
 alerts outright when a push queue is full (merging keeps every thread's latest transition).

@@ -171,9 +171,9 @@ All notable changes to rein are recorded here. The format follows
   transport can read the same deadline (`next_deadline`). See [docs/transport.md](docs/transport.md)
   (ADR-127).
 - **The relay keeps less and looks things up faster.** Refresh sessions and audit rows are indexed
-  for the hourly sweep. A rotated refresh token's row loses its sealed successor once the 30 s
-  grace has passed and goes after 7 days (`REIN_CONNECT_REFRESH_REUSE_DAYS`), instead of a month
-  of rows per device. The audit log keeps 90 days by default (`REIN_CONNECT_AUDIT_RETENTION_DAYS`,
+  for the hourly sweep. Once the 30 s refresh grace has passed, a rotated refresh token's row is
+  slimmed to what replay detection needs (its sealed successor, IP address and user agent are
+  cleared) and goes when the token expires. The audit log keeps 90 days by default (`REIN_CONNECT_AUDIT_RETENTION_DAYS`,
   `0` still keeps it for good), and a routine token refresh no longer writes an audit row; a
   replayed token that revoked its session family does. Push de-duplication rows go after a month.
   Socket lookups by account and machine use indexes instead of walking every connection, and the

@@ -604,10 +604,8 @@ pub struct SweepCounts {
     pub limit_snapshots: u64,
     pub audit: u64,
     pub usage: u64,
-    /// Rotated refresh-token rows past the reuse window (ADR-127).
-    pub rotated_sessions: u64,
-    /// Rotated rows whose sealed successor token was wiped after the grace.
-    pub successors_cleared: u64,
+    /// Rotated refresh-token rows slimmed to a tombstone after the grace.
+    pub tombstoned_sessions: u64,
     /// Push alert de-duplication rows nobody touched for a month.
     pub push_thread_states: u64,
 }
@@ -622,7 +620,6 @@ impl SweepCounts {
             + self.limit_snapshots
             + self.audit
             + self.usage
-            + self.rotated_sessions
             + self.push_thread_states
     }
 }
@@ -886,8 +883,7 @@ impl Store {
             .await?,
             audit: 0,
             usage: 0,
-            rotated_sessions: 0,
-            successors_cleared: 0,
+            tombstoned_sessions: 0,
             push_thread_states: 0,
         };
         if let Some(before) = audit_before {
@@ -920,37 +916,27 @@ impl Store {
         Ok(counts)
     }
 
-    /// Trims refresh-token rows that rotation left behind (ADR-127).
+    /// Slims rotated refresh-token rows to a tombstone (ADR-127).
     ///
     /// Every refresh rotates the token and keeps the old row so a replay can
     /// be recognised: inside the grace window it gets the same successor back,
-    /// after it the whole family is revoked (ADR-011). Past the grace the
-    /// sealed successor token has no use, so it is wiped. Past the reuse
-    /// window the row itself goes; a replay of that token is then simply
-    /// refused as unknown instead of revoking the family. A device refreshes
-    /// every ten minutes, so keeping a month of rotated rows was thousands of
-    /// rows per device.
-    pub async fn sweep_rotated_sessions(
-        &self,
-        successor_before: DateTime<Utc>,
-        rotated_before: DateTime<Utc>,
-    ) -> Result<(u64, u64)> {
-        let cleared = self
-            .in_batches(
-                "UPDATE sessions SET successor_secret = NULL WHERE id IN (
-                     SELECT id FROM sessions
-                     WHERE rotated_at < $1 AND successor_secret IS NOT NULL LIMIT $2)",
-                successor_before,
-            )
-            .await?;
-        let deleted = self
-            .in_batches(
-                "DELETE FROM sessions WHERE id IN (
-                     SELECT id FROM sessions WHERE rotated_at < $1 LIMIT $2)",
-                rotated_before,
-            )
-            .await?;
-        Ok((deleted, cleared))
+    /// after it the whole family is revoked (ADR-011). That check needs only
+    /// the row's hash, family and expiry, and must keep working for as long
+    /// as the old token itself would be accepted, so the row stays until its
+    /// own `expires_at` (the expiry sweep then deletes it). Past the grace,
+    /// the sealed successor token, the IP address and the user agent have no
+    /// use and are cleared.
+    pub async fn tombstone_rotated_sessions(&self, before: DateTime<Utc>) -> Result<u64> {
+        self.in_batches(
+            "UPDATE sessions SET successor_secret = NULL, ip = NULL, user_agent = NULL
+             WHERE id IN (
+                 SELECT id FROM sessions
+                 WHERE rotated_at IS NOT NULL AND rotated_at < $1
+                   AND (successor_secret IS NOT NULL OR ip IS NOT NULL OR user_agent IS NOT NULL)
+                 LIMIT $2)",
+            before,
+        )
+        .await
     }
 
     /// Runs a `... LIMIT $2` statement over rows before `$1` until it touches
