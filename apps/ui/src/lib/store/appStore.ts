@@ -2549,6 +2549,8 @@ let viewGeneration = 0;
 const savedLogLookups = new Set<ThreadId>();
 /** What was last written, by identity: unchanged state is never rewritten. */
 let savedThreadsRef: Record<ThreadId, ThreadSummary> | null = null;
+/** The rest of the saved list, by identity, beside the threads. */
+let savedListParts: readonly unknown[] = [];
 let savedCursor = -1;
 /**
  * The log last written per thread, by identity. Only threads whose log is
@@ -2587,6 +2589,7 @@ function resetCacheSession(): void {
   liveBootId = null;
   savedLogLookups.clear();
   savedThreadsRef = null;
+  savedListParts = [];
   savedCursor = -1;
   savedLogRefs.clear();
   if (saveTimer !== null) clearTimeout(saveTimer);
@@ -2876,8 +2879,27 @@ async function saveToCache(): Promise<void> {
   // Every write checks, when it runs, that no forget came in between.
   const epoch = liveEpoch;
   const stillWanted = () => epoch === savedThreadsEpoch();
-  if (state.threads !== savedThreadsRef || cursor.seq !== savedCursor) {
+  // What the saved list is made of besides the threads; when none of it
+  // changed, a moved cursor is all there is to write.
+  const listParts = [
+    state.threadSeqs,
+    state.daemonHosts,
+    state.localHostId,
+    state.pendingCreates,
+    target,
+    cursor.journalId,
+    liveMachineId,
+  ];
+  const listChanged =
+    state.threads !== savedThreadsRef ||
+    listParts.length !== savedListParts.length ||
+    listParts.some((part, index) => part !== savedListParts[index]);
+  if (!listChanged && cursor.seq !== savedCursor) {
+    savedCursor = cursor.seq;
+    writes.push(cache.saveCursor(hostKey, cursor.seq, stillWanted));
+  } else if (listChanged) {
     savedThreadsRef = state.threads;
+    savedListParts = listParts;
     savedCursor = cursor.seq;
     writes.push(
       cache.saveHost(
