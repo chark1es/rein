@@ -438,7 +438,10 @@ impl WorktreeTracker {
                 schedules: std::sync::Mutex::new(None),
                 watcher: std::sync::Mutex::new(None),
                 closed: AtomicBool::new(false),
-                listing: Arc::new(Coalescer::new(LISTING_TTL, 4)),
+                // A listing that timed out or failed is never reused.
+                listing: Arc::new(Coalescer::with_reusable(LISTING_TTL, 4, |(_, complete)| {
+                    *complete
+                })),
             }),
         }
     }
@@ -553,7 +556,7 @@ impl WorktreeTracker {
         let input = Arc::new(self.inner.list_input().await);
         let key = input.fingerprint();
         let this = self.clone();
-        let (entries, complete) = self
+        let (entries, _complete) = self
             .inner
             .listing
             .get(key, move || {
@@ -567,10 +570,6 @@ impl WorktreeTracker {
                 }
             })
             .await;
-        if !complete {
-            // Never reuse a listing that timed out or failed.
-            self.inner.listing.invalidate(&key);
-        }
         entries
     }
 

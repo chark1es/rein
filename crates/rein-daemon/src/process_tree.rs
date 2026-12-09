@@ -64,6 +64,13 @@ struct Killer {
     group: libc::pid_t,
     #[cfg(windows)]
     job: Option<Arc<Job>>,
+    /// The child's own process, when it has no job (the
+    /// [`rein_harness::process_job::spawn_in_job`] fallback): ending it is
+    /// then all a kill can do, as [`ChildTree::kill`]'s `child.kill()` does.
+    /// A duplicated handle keeps the process object alive, so it never names
+    /// another process.
+    #[cfg(windows)]
+    process: Option<Arc<std::os::windows::io::OwnedHandle>>,
 }
 
 impl Killer {
@@ -80,6 +87,16 @@ impl Killer {
         #[cfg(windows)]
         if let Some(job) = &self.job {
             job.terminate();
+        } else if let Some(process) = &self.process {
+            use std::os::windows::io::AsRawHandle;
+            // SAFETY: a process handle this killer owns (duplicated from the
+            // child's), valid until it is dropped.
+            unsafe {
+                windows_sys::Win32::System::Threading::TerminateProcess(
+                    process.as_raw_handle() as windows_sys::Win32::Foundation::HANDLE,
+                    1,
+                );
+            }
         }
     }
 }
@@ -230,6 +247,17 @@ impl ChildTree {
             group: libc::pid_t::try_from(tree.child.id()).unwrap_or(0),
             #[cfg(windows)]
             job: tree.job.clone(),
+            #[cfg(windows)]
+            process: if tree.job.is_none() {
+                use std::os::windows::io::AsHandle;
+                tree.child
+                    .as_handle()
+                    .try_clone_to_owned()
+                    .ok()
+                    .map(Arc::new)
+            } else {
+                None
+            },
         };
         #[cfg(unix)]
         if killer.group <= 0 {
@@ -321,7 +349,8 @@ impl ChildTree {
     /// For a caller that streams the child's output on its own thread and so
     /// cannot poll [`Self::try_wait`] against a deadline: the blocked read
     /// sees end-of-file when the tree is ended. The kill goes through the
-    /// registry, so a child its owner already reaped is never signalled.
+    /// registry, so a child its owner already reaped is never signalled. On
+    /// Windows without a job (the fallback spawn) it ends the child itself.
     pub(crate) fn watchdog(&self, limit: Duration) -> Watchdog {
         let fired = Arc::new(AtomicBool::new(false));
         let Some(id) = self.id else {

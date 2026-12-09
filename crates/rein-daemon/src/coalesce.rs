@@ -40,6 +40,10 @@ pub struct Coalescer<K, V> {
     /// Keys kept at most; past it, idle keys are dropped (oldest answer
     /// first), so a stream of one-off keys cannot grow this forever.
     capacity: usize,
+    /// Whether an answer may be reused for `ttl`. One that is not (a
+    /// listing that timed out) still answers the requests its run covers,
+    /// as it would have alone, but never a later one.
+    reusable: fn(&V) -> bool,
 }
 
 struct Slot<V> {
@@ -59,6 +63,7 @@ struct Slot<V> {
 struct Done<V> {
     covers: u64,
     epoch: u64,
+    reusable: bool,
     at: Instant,
     value: V,
 }
@@ -92,6 +97,16 @@ where
             slots: Mutex::new(HashMap::new()),
             ttl,
             capacity: capacity.max(1),
+            reusable: |_| true,
+        }
+    }
+
+    /// [`Self::new`], reusing an answer for `ttl` only when `reusable` says
+    /// it may be.
+    pub fn with_reusable(ttl: Duration, capacity: usize, reusable: fn(&V) -> bool) -> Self {
+        Self {
+            reusable,
+            ..Self::new(ttl, capacity)
         }
     }
 
@@ -182,7 +197,8 @@ where
             slot.next = ticket + 1;
         }
         if let Some(done) = &slot.done
-            && (done.covers > ticket || (done.epoch == slot.epoch && done.at.elapsed() < self.ttl))
+            && (done.covers > ticket
+                || (done.reusable && done.epoch == slot.epoch && done.at.elapsed() < self.ttl))
         {
             return Step::Answer(done.value.clone());
         }
@@ -281,6 +297,7 @@ where
             slot.done = Some(Done {
                 covers: self.covers,
                 epoch: self.epoch,
+                reusable: (self.owner.reusable)(&value),
                 at: Instant::now(),
                 value,
             });
@@ -459,6 +476,25 @@ mod tests {
         };
         assert_eq!(cache.get("repo", flaky).await, 7);
         assert_eq!(tries.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn an_answer_that_may_not_be_reused_serves_only_its_own_requests() {
+        // Even answers are "complete"; odd ones (a timed-out listing) are not.
+        let cache = Arc::new(Coalescer::with_reusable(
+            Duration::from_secs(60),
+            8,
+            |answer: &u64| answer % 2 == 0,
+        ));
+        let runs = counter();
+        let compute = Arc::new(slow(&runs, Duration::ZERO));
+        let ask = || {
+            let compute = Arc::clone(&compute);
+            cache.get("repo", move || compute())
+        };
+        assert_eq!(ask().await, 1, "the run's own request gets its answer");
+        assert_eq!(ask().await, 2, "an incomplete answer is never reused");
+        assert_eq!(ask().await, 2, "a complete one is");
     }
 
     #[tokio::test]

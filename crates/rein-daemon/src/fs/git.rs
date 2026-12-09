@@ -180,9 +180,16 @@ pub fn branch(workspace: &Path) -> Option<String> {
 /// are bounded and never block on a FIFO. `None` when the files do not
 /// settle it (no `HEAD` to read, a reftable repository whose `HEAD` is a
 /// placeholder, an unreadable `.git` file): the caller asks git then.
-/// Outside any repository: no branch, not linked.
+/// Outside any repository, or for a workspace that no longer exists: no
+/// branch, not linked.
 pub fn head_facts(workspace: &Path) -> Option<(Option<String>, bool)> {
     use crate::worktrees::git::{Head, read_bounded, read_head};
+    // A workspace that is gone has no branch, as `git -C` would say; walking
+    // up from it would report whatever repository holds its old parent
+    // (`~/.git`, say).
+    if !workspace.is_dir() {
+        return Some((None, false));
+    }
     for dir in workspace.ancestors() {
         let dot_git = dir.join(".git");
         let Ok(meta) = dot_git.symlink_metadata() else {
@@ -354,6 +361,11 @@ mod tests {
 
         git(&linked, &["checkout", "-q", "--detach"]);
         assert_eq!(head_facts(&linked), Some((None, true)));
+
+        // A workspace that was deleted is not its parent's repository.
+        let gone = repo.join("removed-folder");
+        assert_eq!(head_facts(&gone), Some((None, false)));
+        assert_eq!(branch_and_linked(&gone), (None, false));
     }
 
     /// A `HEAD` that is a FIFO answers at once instead of blocking.

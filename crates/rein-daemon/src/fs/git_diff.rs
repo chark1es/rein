@@ -818,7 +818,10 @@ fn blob_sizes(repo: &Path, specs: &[Option<String>]) -> Vec<Size> {
 /// Blob contents for `rev:path` specs, read one at a time from a single
 /// `git cat-file --batch`: only the blob being counted is in memory.
 struct BlobStream {
-    /// Declared first so it is dropped (disarmed) before the tree is ended.
+    /// Ends the stream at its deadline. [`Drop`] for the stream ends the tree
+    /// first (`tree.kill()` leaves the registry), so if the watchdog fires
+    /// in between it finds nothing registered; then the fields drop and this
+    /// disarms it.
     _deadline: Watchdog,
     tree: ChildTree,
     reader: std::io::BufReader<std::process::ChildStdout>,

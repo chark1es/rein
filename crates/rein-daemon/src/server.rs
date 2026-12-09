@@ -3297,7 +3297,6 @@ fn resume_hint(last_seq: u64) -> String {
     })
 }
 
-/// Runs one blocking filesystem operation off the async runtime.
 /// The host of a filesystem request that runs git, which
 /// [`git_backed_fs`] answers off the connection's loop.
 fn git_backed_fs_host(body: &ClientRequest) -> Option<&rein_protocol::HostId> {
@@ -3352,6 +3351,7 @@ async fn git_backed_fs(
     }
 }
 
+/// Runs one blocking filesystem operation off the async runtime.
 async fn fs_block<T, F>(fs: Arc<FsService>, work: F) -> Result<T, ProtoError>
 where
     T: Send + 'static,
