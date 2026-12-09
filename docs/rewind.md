@@ -157,6 +157,18 @@ created, even when a tool later named it and a capture holds its bytes: the
 tree is the earlier, whole-worktree evidence, and a capture is never the base
 for restored bytes.
 
+### How long snapshots are kept
+
+The bytes and checkpoints behind **Diff vs agent changes** and **Revert files
+too** are kept for each thread's last 100 turns, and for at most 30 days. The
+daemon prunes older ones a few minutes after it starts and once a day after
+that, then removes the stored file contents no remaining turn names (contents
+captured within the last day are always kept, so a turn in progress never
+loses its own). A turn past that can still be rewound; **Revert files too**
+then says it has no complete file checkpoint, as for a turn that never
+recorded one. Nothing is pruned while a file restore is in progress or waiting
+to be finished after a crash (ADR-123).
+
 ### Ignored files are out of scope
 
 **Revert files too** restores only what git could see at the checkpoint:

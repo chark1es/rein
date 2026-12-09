@@ -249,7 +249,21 @@ All notable changes to rein are recorded here. The format follows
   keys calls by session, an MCP server can no longer make the hub buffer an unbounded line or
   response (32 MiB per message), and the desktop app's `shell.log` keeps one handle and rotates at
   512 KiB as it is written instead of growing for the whole session.
-
+- **The daemon lets go of what it no longer needs.** An agent (Claude Code, Codex, an ACP agent,
+  OpenCode, Antigravity) used to keep running after its turn for every thread ever used; now one
+  that sits idle for 10 minutes, or whose thread you settle, is shut down, and your next message
+  resumes the same conversation in a new one (it may take a moment longer to start). An agent
+  that is mid-turn, waiting on an approval, holding background work or a working subagent, or
+  that cannot resume its conversation is never ended. Set `REIN_IDLE_SESSION_MINUTES` (`0` turns
+  it off). Also: a workspace's file watcher stops when no window watches it any more and no longer
+  watches `.git`, `node_modules` or a Rust `target` folder; pull-request checks stop being polled
+  30 minutes after nobody looked at the PR (6 hours while checks still run) unless a connected app
+  read it recently (then every 5 minutes), once it is merged or closed, or when its account is
+  removed, and a PR whose reads fail no longer slows the others; a terminal whose
+  window went away is closed after an hour with nobody viewing it (a minute once its shell
+  exited); and turn snapshots for **Diff vs agent changes** and **Revert files too** are kept for
+  each thread's last 100 turns and 30 days, so the data folder stops growing without bound. See
+  [docs/rewind.md](docs/rewind.md) (ADR-123).
 - **Settings → Voice opens again.** It was a blank page on every platform: the page read its
   list of generators in a way that made React redraw forever. Memory's project list had the same
   latent shape and is fixed too.

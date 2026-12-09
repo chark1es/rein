@@ -464,6 +464,11 @@ impl ScheduleService {
         self.inner.started_threads.lock().await.remove(task_id);
         lock(&self.inner.pending).remove(task_id);
         lock(&self.inner.retries).remove(task_id);
+        // The rate window and the per-task lock go with the task (ADR-123).
+        // A caller already waiting on this lock holds its own handle and then
+        // finds the task gone, as it would have anyway.
+        self.inner.deliveries.lock().await.remove(task_id.as_str());
+        lock(&self.inner.task_locks).remove(task_id);
         self.inner.announce(ScheduleEvent::Removed {
             task_id: task_id.clone(),
         });
