@@ -1168,6 +1168,7 @@ fn spawn_stdout_reader(
                     state.touched_paths = parser.touched_paths().to_vec();
                     state.last_turn = parser.last_turn().cloned();
                 }
+                forget_finished_turn_approvals(&approvals, &events);
                 if publish(&events_tx, &interrupt_requested, &mut events).await {
                     return;
                 }
@@ -1179,6 +1180,20 @@ fn spawn_stdout_reader(
             }
         }
     })
+}
+
+/// Drops the approvals a finished turn never had answered (ADR-123).
+///
+/// An approval is a request inside one turn; once Codex reports the turn
+/// complete (or interrupted) it no longer waits for the answer, and the entry
+/// would otherwise stay for the life of the session.
+fn forget_finished_turn_approvals(approvals: &Approvals, events: &[HarnessEvent]) {
+    if events
+        .iter()
+        .any(|event| matches!(event, HarnessEvent::TurnCompleted { .. }))
+    {
+        lock(approvals).clear();
+    }
 }
 
 async fn publish(
@@ -1834,6 +1849,34 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 mod tests {
     use super::*;
     use rein_protocol::AttachmentId;
+
+    #[test]
+    fn a_finished_turn_forgets_its_unanswered_approvals() {
+        let approvals: Approvals = Arc::new(Mutex::new(HashMap::new()));
+        lock(&approvals).insert(
+            "approval_1".into(),
+            PendingApproval {
+                rpc_id: json!(7),
+                method: "item/commandExecution/requestApproval".into(),
+                params: Value::Null,
+            },
+        );
+        forget_finished_turn_approvals(
+            &approvals,
+            &[HarnessEvent::TextDelta {
+                text: "still working".into(),
+            }],
+        );
+        assert_eq!(lock(&approvals).len(), 1, "a running turn keeps it");
+        forget_finished_turn_approvals(
+            &approvals,
+            &[HarnessEvent::TurnCompleted {
+                status: TurnStatus::Interrupted,
+                usage: rein_protocol::Usage::default(),
+            }],
+        );
+        assert!(lock(&approvals).is_empty());
+    }
 
     /// A session whose writer channel is already gone.
     fn closed_session() -> CodexSession {

@@ -1066,11 +1066,17 @@ impl FsService {
         self.watcher.subscribe()
     }
 
-    /// Ensures a recursive watcher is running for the workspace.
-    pub fn watch(&self, workspace: &str) -> Result<PathBuf, FsError> {
+    /// Ensures a recursive watcher is running for the workspace, and returns
+    /// the lease that keeps it running (ADR-123).
+    pub fn watch(&self, workspace: &str) -> Result<(PathBuf, watcher::WatchLease), FsError> {
         let root = self.workspace(workspace)?;
-        self.watcher.ensure(&root)?;
-        Ok(root)
+        let lease = self.watcher.ensure(&root)?;
+        Ok((root, lease))
+    }
+
+    /// How many workspace roots are being watched right now.
+    pub fn watched_roots(&self) -> usize {
+        self.watcher.watched_roots()
     }
 
     /// Appends one line to the daemon's audit log.

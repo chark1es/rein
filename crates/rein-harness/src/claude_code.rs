@@ -939,7 +939,10 @@ fn spawn_stdout_reader(
                 state.model = parser.model().map(str::to_string);
                 state.tools = parser.tools().to_vec();
                 state.state = parser.agent_state();
-                state.touched_paths = parser.touched_paths().to_vec();
+                // Append-only: copied only when a path was added.
+                if state.touched_paths.len() != parser.touched_paths().len() {
+                    state.touched_paths = parser.touched_paths().to_vec();
+                }
                 state.last_turn = parser.last_turn().cloned();
                 let assistant = parser.last_assistant_uuid().map(str::to_string);
                 if assistant != state.last_assistant_uuid {

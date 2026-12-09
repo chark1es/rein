@@ -406,6 +406,9 @@ pub struct Session {
     /// a close never signals a real pid.
     signals: Arc<dyn CloseSignals>,
     alive: AtomicBool,
+    /// Since when no viewer is attached, or `None` while one is. A terminal
+    /// nobody views is closed after a grace period (ADR-123).
+    unviewed_since: Mutex<Option<Instant>>,
 }
 
 struct Screen {
@@ -468,6 +471,7 @@ impl Session {
             awaiting_shell_exit: AtomicBool::new(false),
             signals: Arc::new(SystemSignals),
             alive: AtomicBool::new(true),
+            unviewed_since: Mutex::new(Some(Instant::now())),
         }
     }
 
@@ -718,6 +722,7 @@ impl Session {
     ) {
         let previous = {
             let mut viewers = lock(&self.viewers);
+            *lock(&self.unviewed_since) = None;
             let previous = viewers.insert(
                 id,
                 ViewerEntry {
@@ -777,6 +782,9 @@ impl Session {
             // when the last legacy client does; a legacy viewer attaching or
             // detaching elsewhere must not move it while a query is in flight.
             let removed = viewers.remove(&id);
+            if viewers.is_empty() {
+                *lock(&self.unviewed_since) = Some(Instant::now());
+            }
             if let Some(entry) = &removed {
                 let owner_gone = entry.legacy_owner;
                 let legacy_gone = !viewers.values().any(|entry| !entry.reply_positions);
@@ -897,6 +905,13 @@ impl Session {
     /// Whether a viewer is attached.
     pub fn has_viewer(&self, id: ViewerId) -> bool {
         lock(&self.viewers).contains_key(&id)
+    }
+
+    /// How long the terminal has had no viewer at `now`, or `None` while one
+    /// is attached.
+    pub fn unviewed_for(&self, now: Instant) -> Option<Duration> {
+        let _viewers = lock(&self.viewers);
+        lock(&self.unviewed_since).map(|since| now.saturating_duration_since(since))
     }
 
     /// Whether the child is still running.

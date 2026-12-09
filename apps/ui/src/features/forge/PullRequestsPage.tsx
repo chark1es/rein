@@ -1148,6 +1148,16 @@ function PrDetail({
     });
   }, [repo, number]);
 
+  // Pushed checks reach only a connection that read the PR (ADR-123), and an
+  // update sent while the socket was down is gone. A reconnect reads the
+  // checks again, so the page sees what changed meanwhile and the new
+  // connection keeps the PR watched.
+  useEffect(() => {
+    return getClient().onReady((info) => {
+      if (info.reconnected) setChecksNonce((value) => value + 1);
+    });
+  }, []);
+
   const retryPage = () => {
     setDetailNonce((value) => value + 1);
     setCommentsNonce((value) => value + 1);

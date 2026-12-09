@@ -2736,7 +2736,7 @@ impl Connection {
                     let fs = Arc::clone(&self.state.fs);
                     let requested = workspace.clone();
                     let watched = tokio::task::spawn_blocking(move || fs.watch(&requested)).await;
-                    let root = match watched {
+                    let (root, lease) = match watched {
                         Ok(Ok(value)) => value,
                         Ok(Err(error)) => return Some(error_frame(id, error.into_proto())),
                         Err(error) => {
@@ -2759,7 +2759,20 @@ impl Connection {
                         previous.abort();
                     }
                     let handle = tokio::spawn(async move {
-                        while let Ok(change) = rx.recv().await {
+                        // The task owns the lease: FsUnwatch, a replacing
+                        // FsWatch and the connection's close abort it, and the
+                        // last lease stops the watcher (ADR-123).
+                        let _lease = lease;
+                        loop {
+                            let change = match rx.recv().await {
+                                Ok(change) => change,
+                                // Events are hints: a burst that overran the
+                                // channel loses some, never the watch.
+                                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                                    continue;
+                                }
+                                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                            };
                             if change.workspace != root {
                                 continue;
                             }
@@ -4641,6 +4654,76 @@ mod tests {
         .await;
         assert!(boundary(&answer).1);
         assert!(seqs.is_empty());
+    }
+
+    /// A workspace watcher runs only while a connection watches it: the
+    /// last FsUnwatch or a closed connection stops it (ADR-123).
+    #[tokio::test]
+    async fn a_workspace_watcher_stops_with_its_last_watching_connection() {
+        let (data, state, _thread_id) = replay_fixture().await;
+        let workspace = state
+            .fs
+            .allow_root(data.path())
+            .expect("allow the workspace")
+            .display()
+            .to_string();
+        let frame = |id: u64, body: ClientRequest| {
+            serde_json::to_string(&ClientFrame { id, body }).expect("frame")
+        };
+        let watch = || ClientRequest::FsWatch {
+            host: rein_protocol::HostId::new("host_replay_test"),
+            workspace: workspace.clone(),
+            paths: Vec::new(),
+        };
+        let roots_become = |want: usize| {
+            let state = state.clone();
+            async move {
+                for _ in 0..200 {
+                    if state.fs.watched_roots() == want {
+                        return true;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+                false
+            }
+        };
+
+        let (mut first, _first_rx) = replay_connection(&state, 64);
+        let (mut second, _second_rx) = replay_connection(&state, 64);
+        // The first connection watches twice; the second replaces nothing.
+        for id in [1, 2] {
+            let answer = first
+                .handle_frame(&frame(id, watch()))
+                .await
+                .expect("an answer");
+            assert!(answer.contains("fs_watching"), "{answer}");
+        }
+        let answer = second
+            .handle_frame(&frame(3, watch()))
+            .await
+            .expect("an answer");
+        assert!(answer.contains("fs_watching"), "{answer}");
+        assert_eq!(state.fs.watched_roots(), 1, "one watcher for the root");
+
+        first
+            .handle_frame(&frame(
+                4,
+                ClientRequest::FsUnwatch {
+                    workspace: workspace.clone(),
+                },
+            ))
+            .await
+            .expect("an answer");
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert_eq!(
+            state.fs.watched_roots(),
+            1,
+            "the other connection still watches"
+        );
+
+        // The socket closes without an FsUnwatch.
+        second.stop_watches();
+        assert!(roots_become(0).await, "the watcher outlived every watch");
     }
 
     /// `Subscribe { thread_ids }` names the set before the replay, as a client

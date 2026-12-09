@@ -8111,6 +8111,71 @@ need it); 44 px for every phone button (settings rows and header rows like "Mach
 · Refresh" stop fitting at 360 px); a separate phone component set (the phone renders the same
 React UI as the desktop).
 
+## ADR-123: The daemon lets go of what it no longer needs
+
+**Status:** Accepted (2026-12-08).
+
+**Problem.** A daemon left running for days kept everything it ever started. Every thread ever
+used kept its agent process (Claude Code, a Codex app-server, an ACP agent) alive after its turn,
+and settling the thread did not end it. A recursive file watcher and its thread ran for every
+workspace ever opened, including `node_modules` and `target`. Every pull request ever opened was
+polled every 30 seconds forever, and one failing read doubled the wait for all of them. A
+terminal whose window went away without closing it kept its shell and scrollback (the app never
+attaches to an old terminal; it opens a new one). Turn snapshots under `snapshots/` and `blobs/`
+were never deleted. A few maps (schedule locks and rate windows, committed uploads, Claude's
+touched paths, Codex's unanswered approvals, memory's write windows) only grew.
+
+**Decision.**
+
+- **Idle agents.** The tick looks at every live session at most every 5 seconds. A session that
+  stays idle for the timeout (10 minutes; `REIN_IDLE_SESSION_MINUTES`, `0` off) is detached under
+  its record lock and shut down off the tick, and settling a thread ends an idle session at once.
+  Idle means no turn (an approval or question belongs to a turn), nothing queued, parked or
+  claimed, no harness background work, wake-up or agent mark, and no working subagent child; the
+  idle stretch restarts whenever the session, the last turn or the thread's last event changes
+  between looks. Only a session the next start can resume is ended (`resumes_natively`, and not one
+  holding a native fork's copy); one that cannot resume is kept, since ending it would lose the
+  conversation. The next send finds the slot empty and starts a session with the stored resume id,
+  waiting (up to 10 seconds) for the old process to exit so two processes never hold one provider
+  conversation. Those shutdowns are tracked, and the manager's shutdown waits for them (up to 10
+  seconds) so the daemon never stops with an ended agent still exiting.
+- **File watchers.** Each `FsWatch` holds a lease on its root's watcher; `FsUnwatch`, a replacing
+  `FsWatch` and the connection's close drop it, and the last lease stops the watcher and its
+  thread. `.git`, `node_modules` and a `target` folder with a `Cargo.toml` beside it are never
+  reported; on Linux they are not watched at all (one inotify watch per directory, added as
+  directories appear). A `target` in any other project is watched as usual. The rule is read when
+  a folder is first watched: on Linux, a `target` that existed before its `Cargo.toml` stays
+  watched until the workspace's watcher next starts (events are hints, so this only costs
+  inotify watches), and `target` events on other platforms are judged as they arrive. A PR page
+  reads its checks again after a reconnect, so the new connection listens for the PR and an
+  update sent while the socket was down is not lost. A lagging subscriber keeps
+  its watch instead of silently ending it.
+- **Pull-request watches** each keep their own schedule and backoff. A client read renews a watch,
+  and the reading connection listens for it while it stays connected: a PR page relies on pushed
+  checks and never reads them again, so a watch with a listening connection never expires and is
+  polled every 5 minutes once its time to live passed. Each connection listens for its 20 most
+  recently read PRs only. With nobody listening a watch ends 30 minutes after the last read once
+  checks have finished (6 hours at most while they run). A PR a read found merged or closed is not
+  polled, and a watch ends with its account.
+- **Terminals** with no viewer are closed after 60 seconds once the shell exited and after an
+  hour while it runs, long enough for a client that lost its connection to attach again.
+- **Snapshots** are kept for each thread's last 100 turns and 30 days, pruned a few minutes after
+  start and daily. Unreferenced snapshot blobs older than a day are removed; attachments in the
+  same folder have a different file name and are never touched. Nothing is pruned while a restore
+  journal exists, and a blob write or reuse and the prune's delete share a lock.
+- **Small maps**: a deleted schedule drops its lock and rate window; committed uploads are swept
+  after the blob grace; Claude Code's touched paths stop at 512 (as ACP and Antigravity do) and
+  are copied only when one is added; Codex drops unanswered approvals when the turn ends; memory
+  forgets a thread whose writes left the hour.
+
+**Not done.** Finished subagent records stay in memory: cancel, delete and the worktree-ownership
+check look them up by id, and loading them on demand would change those answers for a few KB per
+record.
+
+**Rejected.** Killing idle sessions that cannot resume (the next message would start a blank
+conversation); a TTL that ignores who is still listening (an open PR page would stop updating); deleting
+snapshot blobs by scanning without a lock (a capture can reuse a blob the scan judged unused).
+
 ## ADR-125: Helper processes are bounded, shared and never on a socket's loop
 
 **Status:** Accepted (2026-12-08).

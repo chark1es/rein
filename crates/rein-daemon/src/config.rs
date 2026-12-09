@@ -294,6 +294,32 @@ pub fn create_private_dir(path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// The environment variable that sets how many minutes an agent session may
+/// sit idle before the daemon ends it (ADR-123). `0` never ends one.
+pub const IDLE_SESSION_ENV: &str = "REIN_IDLE_SESSION_MINUTES";
+
+/// The idle-session timeout from [`IDLE_SESSION_ENV`]'s value.
+///
+/// Unset, empty or unreadable falls back to the default (with a warning for a
+/// value that is not a whole number of minutes); `0` turns the timeout off.
+pub fn idle_session_timeout(value: Option<&str>) -> Option<std::time::Duration> {
+    let default = Some(crate::threads::DEFAULT_IDLE_SESSION_TIMEOUT);
+    let Some(value) = value.map(str::trim).filter(|value| !value.is_empty()) else {
+        return default;
+    };
+    match value.parse::<u64>() {
+        Ok(0) => None,
+        Ok(minutes) => Some(std::time::Duration::from_secs(minutes.saturating_mul(60))),
+        Err(_) => {
+            tracing::warn!(
+                value,
+                "{IDLE_SESSION_ENV} is not a whole number of minutes; using the default"
+            );
+            default
+        }
+    }
+}
+
 /// Parses a listen address, accepting a bare port for convenience.
 pub fn parse_addr(value: &str) -> Result<SocketAddr> {
     let value = value.trim();
@@ -309,6 +335,19 @@ pub fn parse_addr(value: &str) -> Result<SocketAddr> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn idle_session_timeout_reads_minutes_and_zero_turns_it_off() {
+        let default = Some(crate::threads::DEFAULT_IDLE_SESSION_TIMEOUT);
+        assert_eq!(idle_session_timeout(None), default);
+        assert_eq!(idle_session_timeout(Some("  ")), default);
+        assert_eq!(idle_session_timeout(Some("soon")), default);
+        assert_eq!(idle_session_timeout(Some("0")), None);
+        assert_eq!(
+            idle_session_timeout(Some(" 30 ")),
+            Some(std::time::Duration::from_secs(30 * 60))
+        );
+    }
 
     #[test]
     fn parses_full_and_bare_ports() {
