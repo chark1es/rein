@@ -21,8 +21,8 @@ use tokio::sync::{Mutex, broadcast, oneshot};
 use tokio::task::JoinHandle;
 
 use super::{
-    ConnectedUpstream, Upstream, UpstreamError, UpstreamEvent, UpstreamLimits, discover,
-    initialize_params,
+    ConnectedUpstream, MAX_MESSAGE_BYTES, Upstream, UpstreamError, UpstreamEvent, UpstreamLimits,
+    discover, initialize_params,
 };
 use crate::jsonrpc::{self, Incoming};
 use crate::types::ServerCapabilities;
@@ -281,7 +281,9 @@ async fn parse_http_response(
 ) -> Result<Value, UpstreamError> {
     let status = response.status();
     if !status.is_success() {
-        let body = response.text().await.unwrap_or_default();
+        let body = read_body(response, 4 * 1024, true)
+            .await
+            .unwrap_or_default();
         return Err(UpstreamError::Transport(format!(
             "the upstream answered HTTP {status}: {}",
             body.chars().take(512).collect::<String>()
@@ -294,12 +296,9 @@ async fn parse_http_response(
         .unwrap_or_default()
         .to_owned();
     if content_type.contains("text/event-stream") {
-        let text = tokio::time::timeout(timeout, response.text())
+        let text = tokio::time::timeout(timeout, read_body(response, MAX_MESSAGE_BYTES, false))
             .await
-            .map_err(|_| UpstreamError::Timeout)?
-            .map_err(|error| {
-                UpstreamError::Transport(format!("could not read the event stream: {error}"))
-            })?;
+            .map_err(|_| UpstreamError::Timeout)??;
         let mut decoder = SseDecoder::default();
         for event in decoder.push(&text) {
             let value: Value = match serde_json::from_str(&event.data) {
@@ -314,12 +313,9 @@ async fn parse_http_response(
             "the event stream ended without a response for request {id}"
         )));
     }
-    let text = tokio::time::timeout(timeout, response.text())
+    let text = tokio::time::timeout(timeout, read_body(response, MAX_MESSAGE_BYTES, false))
         .await
-        .map_err(|_| UpstreamError::Timeout)?
-        .map_err(|error| {
-            UpstreamError::Transport(format!("could not read the response body: {error}"))
-        })?;
+        .map_err(|_| UpstreamError::Timeout)??;
     let value: Value = serde_json::from_str(&text).map_err(|error| {
         UpstreamError::Protocol(format!("the upstream returned invalid JSON: {error}"))
     })?;
@@ -612,6 +608,43 @@ impl SseChunks {
     }
 }
 
+/// Reads a response body as text, holding at most `max` bytes (ADR-127).
+/// Past the limit it fails, or with `truncate` keeps what fit.
+async fn read_body(
+    mut response: reqwest::Response,
+    max: usize,
+    truncate: bool,
+) -> Result<String, UpstreamError> {
+    if !truncate
+        && response
+            .content_length()
+            .is_some_and(|length| length > max as u64)
+    {
+        return Err(too_large(max));
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(|error| {
+        UpstreamError::Transport(format!("could not read the response body: {error}"))
+    })? {
+        if body.len() + chunk.len() > max {
+            if truncate {
+                body.extend_from_slice(&chunk[..max - body.len()]);
+                break;
+            }
+            return Err(too_large(max));
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(String::from_utf8_lossy(&body).into_owned())
+}
+
+fn too_large(max: usize) -> UpstreamError {
+    UpstreamError::Transport(format!(
+        "the upstream's response is larger than {} MiB",
+        max / (1024 * 1024)
+    ))
+}
+
 async fn read_sse_stream(
     response: reqwest::Response,
     pending: Pending,
@@ -626,7 +659,18 @@ async fn read_sse_stream(
     let mut finished = false;
     loop {
         let complete = match stream.next().await {
-            Some(Ok(chunk)) => chunks.push(&chunk),
+            Some(Ok(chunk)) => {
+                let complete = chunks.push(&chunk);
+                // An event that never ends would otherwise buffer forever.
+                if chunks.decoder.pending().len() > MAX_MESSAGE_BYTES {
+                    tracing::warn!(server = %name, "an SSE event grew past the message limit");
+                    if let Some(sender) = endpoint_tx.take() {
+                        let _ = sender.send(Err(too_large(MAX_MESSAGE_BYTES)));
+                    }
+                    break;
+                }
+                complete
+            }
             Some(Err(error)) => {
                 if let Some(sender) = endpoint_tx.take() {
                     let _ = sender.send(Err(UpstreamError::Transport(error.to_string())));
@@ -723,6 +767,47 @@ fn resolve_endpoint(base_url: &str, endpoint: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn an_upstream_body_past_the_limit_is_refused_or_truncated() {
+        let app = axum::Router::new()
+            .route("/big", axum::routing::get(|| async { "x".repeat(10_000) }))
+            .route(
+                "/stream",
+                axum::routing::get(|| async {
+                    let chunks = futures::stream::iter(
+                        (0..100).map(|_| Ok::<_, std::io::Error>("y".repeat(1_000))),
+                    );
+                    axum::body::Body::from_stream(chunks)
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await });
+        let client = reqwest::Client::new();
+        let get = |path: &str| client.get(format!("http://{address}{path}")).send();
+        // A declared length past the limit is refused before reading it.
+        assert!(
+            read_body(get("/big").await.unwrap(), 1_000, false)
+                .await
+                .is_err()
+        );
+        // A chunked body is refused as soon as it passes the limit.
+        assert!(
+            read_body(get("/stream").await.unwrap(), 5_000, false)
+                .await
+                .is_err()
+        );
+        let kept = read_body(get("/stream").await.unwrap(), 5_000, true)
+            .await
+            .unwrap();
+        assert_eq!(kept.len(), 5_000);
+        let whole = read_body(get("/big").await.unwrap(), 20_000, false)
+            .await
+            .unwrap();
+        assert_eq!(whole.len(), 10_000);
+        server.abort();
+    }
 
     #[test]
     fn sse_decoder_survives_split_chunks() {

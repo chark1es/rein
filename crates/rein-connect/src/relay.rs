@@ -18,7 +18,7 @@
 //! Logging is metadata-only: conn ids and machine ids are fine, payloads are
 //! never formatted.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -161,12 +161,19 @@ pub struct Unregistered {
     pub sessions: Vec<Session>,
 }
 
-/// The connected sockets, by connection and by device.
+/// The connected sockets, by connection, device, account and machine.
+///
+/// Every lookup a frame, a presence broadcast or a machine list makes goes
+/// through an index, never a scan of every peer on the relay (ADR-127).
 #[derive(Debug, Default)]
 struct PeerTable {
     by_connection: HashMap<Uuid, Peer>,
     /// Each device's sockets, oldest first.
     by_device: HashMap<Uuid, Vec<Uuid>>,
+    /// Each account's sockets.
+    by_user: HashMap<Uuid, HashSet<Uuid>>,
+    /// Each machine's daemon sockets, oldest first.
+    by_machine: HashMap<Uuid, Vec<Uuid>>,
 }
 
 impl PeerTable {
@@ -181,28 +188,88 @@ impl PeerTable {
         } else {
             MAX_CLIENT_SOCKETS_PER_DEVICE - 1
         };
-        let connections = self.by_device.entry(peer.device_id).or_default();
         let mut evicted = Vec::new();
-        while connections.len() > keep {
-            let oldest = connections.remove(0);
-            if let Some(old) = self.by_connection.remove(&oldest) {
+        loop {
+            let oldest = match self.by_device.get(&peer.device_id) {
+                Some(connections) if connections.len() > keep => connections[0],
+                _ => break,
+            };
+            if let Some(old) = self.remove(oldest) {
                 evicted.push(old);
             }
         }
-        connections.push(peer.connection_id);
+        self.by_device
+            .entry(peer.device_id)
+            .or_default()
+            .push(peer.connection_id);
+        self.by_user
+            .entry(peer.user_id)
+            .or_default()
+            .insert(peer.connection_id);
+        if let Some(machine_id) = peer.machine_id {
+            self.by_machine
+                .entry(machine_id)
+                .or_default()
+                .push(peer.connection_id);
+        }
         self.by_connection.insert(peer.connection_id, peer);
         evicted
     }
 
     fn remove(&mut self, connection: Uuid) -> Option<Peer> {
         let peer = self.by_connection.remove(&connection)?;
-        if let Some(connections) = self.by_device.get_mut(&peer.device_id) {
-            connections.retain(|known| *known != connection);
+        fn forget<K: std::hash::Hash + Eq>(
+            map: &mut HashMap<K, Vec<Uuid>>,
+            key: K,
+            connection: Uuid,
+        ) {
+            if let Some(connections) = map.get_mut(&key) {
+                connections.retain(|known| *known != connection);
+                if connections.is_empty() {
+                    map.remove(&key);
+                }
+            }
+        }
+        forget(&mut self.by_device, peer.device_id, connection);
+        if let Some(machine_id) = peer.machine_id {
+            forget(&mut self.by_machine, machine_id, connection);
+        }
+        if let Some(connections) = self.by_user.get_mut(&peer.user_id) {
+            connections.remove(&connection);
             if connections.is_empty() {
-                self.by_device.remove(&peer.device_id);
+                self.by_user.remove(&peer.user_id);
             }
         }
         Some(peer)
+    }
+
+    /// Every socket of one account.
+    fn of_user(&self, user_id: Uuid) -> impl Iterator<Item = &Peer> {
+        self.by_user
+            .get(&user_id)
+            .into_iter()
+            .flatten()
+            .filter_map(|connection| self.by_connection.get(connection))
+    }
+
+    /// The newest daemon socket serving one machine.
+    fn of_machine(&self, machine_id: Uuid) -> Option<&Peer> {
+        self.by_machine
+            .get(&machine_id)?
+            .last()
+            .and_then(|connection| self.by_connection.get(connection))
+    }
+
+    /// How many entries the indexes hold, for tests: each must shrink back
+    /// to nothing once every socket is gone.
+    #[cfg(test)]
+    fn index_sizes(&self) -> [usize; 4] {
+        [
+            self.by_connection.len(),
+            self.by_device.len(),
+            self.by_user.len(),
+            self.by_machine.len(),
+        ]
     }
 
     fn get(&self, connection: Uuid) -> Option<&Peer> {
@@ -222,10 +289,6 @@ impl PeerTable {
             .get(&device_id)?
             .last()
             .and_then(|connection| self.by_connection.get(connection))
-    }
-
-    fn values(&self) -> impl Iterator<Item = &Peer> {
-        self.by_connection.values()
     }
 }
 
@@ -299,14 +362,19 @@ impl Drop for SocketGuard {
 pub struct RelayHub {
     peers: RwLock<PeerTable>,
     sessions: RwLock<HashMap<String, Session>>,
-    /// The generation of each device's current connection, bumped on every
-    /// register. A presence write reads it under the device's lock, so a socket
-    /// a reconnect already replaced cannot report the device offline after the
-    /// replacement published it online.
+    /// The generation of each connected device's current connection, set on
+    /// every register. A presence write reads it under the device's lock, so
+    /// a socket a reconnect already replaced cannot report the device offline
+    /// after the replacement published it online. Generations come from one
+    /// relay-wide counter and are never reused, so a device's entry is dropped
+    /// with its last socket (ADR-127) without a later socket ever matching an
+    /// older one's number.
     generations: RwLock<HashMap<Uuid, u64>>,
+    next_generation: AtomicU64,
     /// One presence lock per device: presence is read, checked and written as
-    /// one step, so online and offline updates cannot pass each other.
-    presence_locks: std::sync::Mutex<HashMap<Uuid, Arc<tokio::sync::Mutex<()>>>>,
+    /// one step, so online and offline updates cannot pass each other. An
+    /// entry lives only while a guard holds or waits for it.
+    presence_locks: PresenceLocks,
     /// Guest HTTP exchanges: the browser request waiting on a daemon's answer
     /// and any answer whose body is still arriving in chunks.
     ///
@@ -330,6 +398,9 @@ pub struct RelayHub {
     snapshots: SnapshotLocks,
     /// A test's hold on the next device-list publication.
     publication_hold: std::sync::Mutex<Option<PublicationHold>>,
+    /// A test's hold on the next socket, after it authenticated and before
+    /// it registers.
+    registration_hold: std::sync::Mutex<Option<PublicationHold>>,
     /// Wakes every guest exchange that is waiting for a peer's hello.
     greeted_now: Notify,
     /// Data frames dropped because their target was too slow.
@@ -345,6 +416,10 @@ pub struct RelayHub {
     /// Holds `/relay` upgrades just after they are counted, for tests.
     #[cfg(test)]
     auth_gate: std::sync::Mutex<Option<AuthGate>>,
+    /// Skips the credential re-check after registering, for unit tests that
+    /// serve sockets without a database.
+    #[cfg(test)]
+    pub(crate) assume_credentials_live: std::sync::atomic::AtomicBool,
 }
 
 /// A test's hold on one publication: `reached` fires once it read its list,
@@ -360,6 +435,17 @@ pub struct PublicationHold {
 
 /// The per-machine snapshot locks; see [`RelayHub::snapshot_guard`].
 type SnapshotLocks = Arc<std::sync::Mutex<HashMap<Uuid, Arc<tokio::sync::Mutex<()>>>>>;
+
+/// The per-device presence locks; see [`RelayHub::presence_guard`].
+type PresenceLocks = SnapshotLocks;
+
+/// One device's presence lock, held. Like [`SnapshotGuard`], dropping it
+/// forgets the device when nobody else holds or waits for the lock, so the
+/// map does not grow with every device that ever connected.
+#[derive(Debug)]
+pub struct PresenceGuard {
+    _held: SnapshotGuard,
+}
 
 /// One machine's snapshot lock, held. Dropping it releases the lock and,
 /// when nobody else holds or waits for it, forgets the machine, so the map
@@ -407,11 +493,13 @@ impl Default for RelayHub {
             peers: RwLock::default(),
             sessions: RwLock::default(),
             generations: RwLock::default(),
-            presence_locks: std::sync::Mutex::default(),
+            next_generation: AtomicU64::new(0),
+            presence_locks: PresenceLocks::default(),
             guests: RwLock::default(),
             features: RwLock::default(),
             snapshots: SnapshotLocks::default(),
             publication_hold: std::sync::Mutex::default(),
+            registration_hold: std::sync::Mutex::default(),
             greeted_now: Notify::new(),
             dropped: AtomicU64::new(0),
             heartbeats: AtomicU64::new(0),
@@ -420,6 +508,8 @@ impl Default for RelayHub {
             sockets: Arc::new(watch::Sender::new(0)),
             #[cfg(test)]
             auth_gate: std::sync::Mutex::default(),
+            #[cfg(test)]
+            assume_credentials_live: std::sync::atomic::AtomicBool::new(false),
         }
     }
 }
@@ -557,19 +647,22 @@ impl RelayHub {
                 .await
                 .insert(device_id, PeerHello { connection, state });
         }
-        let evicted = self.peers.write().await.insert(peer);
+        let generation = self.next_generation.fetch_add(1, Ordering::Relaxed) + 1;
+        let evicted = {
+            // The generation is published in the same critical section as the
+            // socket, so a disconnect cannot fall between them and leave a
+            // generation behind for a socket it already dropped.
+            let mut peers = self.peers.write().await;
+            let evicted = peers.insert(peer);
+            self.generations.write().await.insert(device_id, generation);
+            evicted
+        };
         // A replaced socket is let go explicitly: its writer stops and any
         // guest exchange parked on its queue fails at once, even though that
         // exchange still holds a clone of its sender.
         for old in evicted {
             old.tx.release();
         }
-        let generation = {
-            let mut generations = self.generations.write().await;
-            let generation = generations.get(&device_id).copied().unwrap_or(0) + 1;
-            generations.insert(device_id, generation);
-            generation
-        };
         // A waiter for the previous connection re-reads the new one, which
         // starts from what its own handshake promised.
         self.greeted_now.notify_waiters();
@@ -595,24 +688,47 @@ impl RelayHub {
         self.generation(device_id).await == generation
     }
 
+    /// Whether the closing connection `generation` may report the device
+    /// offline: it is still the current one, or the device has no connection
+    /// left at all (its entry went with its last socket). A replacement holds
+    /// a newer generation, so its online state is never overwritten.
+    pub async fn may_publish_offline(&self, device_id: Uuid, generation: u64) -> bool {
+        self.generations
+            .read()
+            .await
+            .get(&device_id)
+            .is_none_or(|current| *current == generation)
+    }
+
+    /// Drops a device's generation once it has no socket left.
+    async fn forget_generation_if_gone(&self, device_id: Uuid, peers: &PeerTable) {
+        if peers.newest(device_id).is_none() {
+            self.generations.write().await.remove(&device_id);
+        }
+    }
+
     /// Waits for the device's presence lock.
     ///
     /// The caller holds it across the presence read, its generation check and
     /// the write, so a closing socket and its replacement cannot interleave
     /// their online/offline updates.
-    pub async fn presence_guard(&self, device_id: Uuid) -> tokio::sync::OwnedMutexGuard<()> {
-        let lock = {
-            let mut locks = self
-                .presence_locks
+    pub async fn presence_guard(&self, device_id: Uuid) -> PresenceGuard {
+        let lock = Arc::clone(
+            self.presence_locks
                 .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            Arc::clone(
-                locks
-                    .entry(device_id)
-                    .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
-            )
-        };
-        lock.lock_owned().await
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .entry(device_id)
+                .or_default(),
+        );
+        let held = Arc::clone(&lock).lock_owned().await;
+        PresenceGuard {
+            _held: SnapshotGuard {
+                held: Some(held),
+                lock,
+                machine_id: device_id,
+                locks: Arc::clone(&self.presence_locks),
+            },
+        }
     }
 
     /// Removes a peer and the sessions opened on its socket. Returns what that
@@ -627,7 +743,14 @@ impl RelayHub {
     pub async fn unregister(&self, device_id: Uuid, connection: Uuid) -> Unregistered {
         // The check and the removal are one critical section, so a socket that
         // reconnects in this instant cannot be erased by the old one closing.
-        let removed = self.peers.write().await.remove(connection);
+        let removed = {
+            let mut peers = self.peers.write().await;
+            let removed = peers.remove(connection);
+            if removed.is_some() {
+                self.forget_generation_if_gone(device_id, &peers).await;
+            }
+            removed
+        };
         if let Some(peer) = &removed {
             peer.tx.release();
         }
@@ -721,14 +844,87 @@ impl RelayHub {
     /// and writes no presence or audit row for the deleted account. Returns
     /// how many sockets were dropped.
     pub async fn disconnect_user(&self, user_id: Uuid) -> usize {
+        let dropped = self
+            .drop_peers(|peers| {
+                peers
+                    .of_user(user_id)
+                    .map(|peer| peer.connection_id)
+                    .collect()
+            })
+            .await;
+        self.sessions
+            .write()
+            .await
+            .retain(|_, session| session.user_id != user_id);
+        dropped.len()
+    }
+
+    /// Drops every socket of these devices and every relay session they are
+    /// part of, telling each session's other end (ADR-127).
+    ///
+    /// Used when a device is revoked or signs out: the token it connected
+    /// with is dead, so its open sockets must not keep relaying frames,
+    /// pinging, or (for a daemon) sending alerts and holding its machine
+    /// online. Its sockets' own cleanup finds them gone and writes no
+    /// presence; the revocation already recorded the device offline. Returns
+    /// the dropped sockets.
+    pub async fn disconnect_devices(&self, device_ids: &[Uuid]) -> Vec<Peer> {
+        if device_ids.is_empty() {
+            return Vec::new();
+        }
+        let dropped = self
+            .drop_peers(|peers| {
+                device_ids
+                    .iter()
+                    .flat_map(|device| peers.of_device(*device))
+                    .map(|peer| peer.connection_id)
+                    .collect()
+            })
+            .await;
+        let closed: Vec<Session> = {
+            let mut sessions = self.sessions.write().await;
+            let ids: Vec<String> = sessions
+                .iter()
+                .filter(|(_, session)| {
+                    device_ids.contains(&session.client_device_id)
+                        || device_ids.contains(&session.daemon_device_id)
+                })
+                .map(|(conn_id, _)| conn_id.clone())
+                .collect();
+            ids.into_iter()
+                .filter_map(|conn_id| sessions.remove(&conn_id))
+                .collect()
+        };
+        for session in closed {
+            let survivor = if device_ids.contains(&session.client_device_id) {
+                session.daemon_connection
+            } else {
+                session.client_connection
+            };
+            let _ = self
+                .send_to(
+                    survivor,
+                    RelayServerEvent::Frame {
+                        frame: RelayFrame::close(session.conn_id.clone()),
+                    },
+                )
+                .await;
+        }
+        dropped
+    }
+
+    /// Removes the sockets `select` names, lets their writers go and forgets
+    /// their hello state and, for a device with no socket left, its
+    /// generation.
+    async fn drop_peers(&self, select: impl FnOnce(&PeerTable) -> Vec<Uuid>) -> Vec<Peer> {
         let dropped: Vec<Peer> = {
             let mut peers = self.peers.write().await;
-            let ids: Vec<Uuid> = peers
-                .values()
-                .filter(|peer| peer.user_id == user_id)
-                .map(|peer| peer.connection_id)
-                .collect();
-            ids.into_iter().filter_map(|id| peers.remove(id)).collect()
+            let ids = select(&peers);
+            let dropped: Vec<Peer> = ids.into_iter().filter_map(|id| peers.remove(id)).collect();
+            for peer in &dropped {
+                self.forget_generation_if_gone(peer.device_id, &peers).await;
+            }
+            dropped
         };
         for peer in &dropped {
             peer.tx.release();
@@ -745,11 +941,7 @@ impl RelayHub {
             }
         }
         self.greeted_now.notify_waiters();
-        self.sessions
-            .write()
-            .await
-            .retain(|_, session| session.user_id != user_id);
-        dropped.len()
+        dropped
     }
 
     /// Whether a device has at least one connected socket.
@@ -794,6 +986,31 @@ impl RelayHub {
     }
 
     /// Where a publication parks when a test asked it to.
+    /// Holds the next relay socket after it authenticated and before it
+    /// registers, for tests that race a revocation against it.
+    #[doc(hidden)]
+    pub fn hold_next_registration(&self) -> PublicationHold {
+        let hold = PublicationHold::default();
+        *self
+            .registration_hold
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(hold.clone());
+        hold
+    }
+
+    /// Where a socket parks before registering when a test asked it to.
+    async fn registration_checkpoint(&self) {
+        let hold = self
+            .registration_hold
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+        if let Some(hold) = hold {
+            hold.reached.notify_one();
+            hold.release.notified().await;
+        }
+    }
+
     pub(crate) async fn publication_checkpoint(&self) {
         let hold = self
             .publication_hold
@@ -955,8 +1172,7 @@ impl RelayHub {
         self.peers
             .read()
             .await
-            .values()
-            .find(|peer| peer.machine_id == Some(machine_id))
+            .of_machine(machine_id)
             .map(|peer| peer.connected_at)
     }
 
@@ -965,8 +1181,7 @@ impl RelayHub {
         self.peers
             .read()
             .await
-            .values()
-            .filter(|peer| peer.user_id == user_id)
+            .of_user(user_id)
             .filter_map(|peer| peer.machine_id.map(|machine| (machine, peer.connected_at)))
             .collect()
     }
@@ -1281,8 +1496,7 @@ impl RelayHub {
             .peers
             .read()
             .await
-            .values()
-            .filter(|peer| peer.user_id == user_id)
+            .of_user(user_id)
             .map(|peer| peer.tx.clone())
             .collect();
         for tx in targets {
@@ -1300,8 +1514,7 @@ impl RelayHub {
         self.peers
             .read()
             .await
-            .values()
-            .find(|peer| peer.machine_id == Some(machine_id))
+            .of_machine(machine_id)
             .map(|peer| peer.device_id)
     }
 
@@ -1722,6 +1935,34 @@ async fn upgrade_inner(
     }))
 }
 
+/// Whether a just-registered socket's device and session are still live.
+///
+/// Fails closed: if the database cannot answer (after one retry), the socket
+/// is dropped and its client reconnects with backoff, rather than a socket
+/// that may have been revoked staying up.
+async fn credential_still_live(state: &AppState, device_id: Uuid, session_id: Uuid) -> bool {
+    #[cfg(test)]
+    if state
+        .relay
+        .assume_credentials_live
+        .load(std::sync::atomic::Ordering::Relaxed)
+    {
+        return true;
+    }
+    for attempt in 0..2 {
+        match state.store.credential_live(device_id, session_id).await {
+            Ok(live) => return live,
+            Err(error) => {
+                tracing::warn!(%device_id, %error, attempt, "could not re-check a relay socket's credential");
+                if attempt == 0 {
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                }
+            }
+        }
+    }
+    false
+}
+
 /// The current time at the precision Postgres stores (microseconds), so a
 /// time the relay pushes equals the one `/v1/machines` later reads back.
 fn stored_now() -> DateTime<Utc> {
@@ -2018,6 +2259,7 @@ where
     );
     let overloaded = tx.overloaded();
     let connected_at = stored_now();
+    state.relay.registration_checkpoint().await;
     let generation = state
         .relay
         .register(Peer {
@@ -2037,6 +2279,23 @@ where
         liveness.ping_every,
         state.relay.shutdown_signal(),
     ));
+
+    // The credential was checked before the upgrade. A revocation or sign-out
+    // that committed since then may have run its disconnect before this
+    // socket was registered, so read it again now that the socket is
+    // reachable (ADR-127): either that disconnect saw this socket, or it ran
+    // after the commit this read sees.
+    if !credential_still_live(&state, device.id, authed.session.id).await {
+        let closed = state.relay.unregister(device.id, connection).await;
+        state
+            .relay
+            .close_partners(connection, closed.sessions)
+            .await;
+        // Its queue is released, so the writer sends a close and ends.
+        let _ = tokio::time::timeout(CLOSE_TIMEOUT * 2, writer).await;
+        tracing::info!(device_id = %device.id, "closed a relay socket revoked while it connected");
+        return SocketEnd::Released;
+    }
 
     let _ = state.store.touch_device(device.id).await;
     if is_daemon {
@@ -2173,7 +2432,7 @@ where
     // online) since `unregister` must not be overwritten by this socket's
     // close, and one that registers now publishes after this write.
     let _presence = state.relay.presence_guard(device.id).await;
-    if !state.relay.owns_presence(device.id, generation).await {
+    if !state.relay.may_publish_offline(device.id, generation).await {
         return end;
     }
     let _ = state
@@ -2700,11 +2959,17 @@ mod tests {
         let http = reqwest::Client::new();
         let push = Arc::new(FcmClient::new(&config, http.clone()));
         let apns = Arc::new(crate::apns::ApnsClient::new(&config, http.clone()));
+        // These sockets are served without a database to re-check them
+        // against; the one test of that check turns it back on.
+        let relay = Arc::new(RelayHub::new());
+        relay
+            .assume_credentials_live
+            .store(true, std::sync::atomic::Ordering::Relaxed);
         AppState {
             keystore: Keystore::from_config(&config).expect("signing key"),
             envelope: Envelope::from_config(&config).expect("kek"),
             oidc: Arc::new(OidcRegistry::new(Arc::clone(&config)).expect("oidc")),
-            relay: Arc::new(RelayHub::new()),
+            relay,
             rate: Arc::new(RateLimiter::new()),
             replay: Arc::new(ReplayCache::default()),
             alerts: Arc::new(AlertService::new(
@@ -3348,6 +3613,119 @@ mod tests {
         assert!(queues[1].recv().await.is_none());
         assert!(queues[2].try_recv().is_err());
         assert!(!queues[2].is_closed());
+    }
+
+    #[tokio::test]
+    async fn a_revoked_devices_sockets_close_and_its_sessions_end_on_the_other_side() {
+        let hub = RelayHub::new();
+        let user = Uuid::now_v7();
+        let machine = Uuid::now_v7();
+        let (daemon, mut daemon_rx) = peer(Uuid::now_v7(), user, Some(machine), 16);
+        let (phone, mut phone_rx) = peer(Uuid::now_v7(), user, None, 16);
+        let (tab, mut tab_rx) = peer(phone.device_id, user, None, 16);
+        let (laptop, mut laptop_rx) = peer(Uuid::now_v7(), user, None, 16);
+        for registered in [&daemon, &phone, &tab, &laptop] {
+            hub.register(registered.clone()).await;
+        }
+        let session = |conn_id: &str, client: &Peer| Session {
+            conn_id: conn_id.to_owned(),
+            client_device_id: client.device_id,
+            daemon_device_id: daemon.device_id,
+            machine_id: machine,
+            user_id: user,
+            client_connection: client.connection_id,
+            daemon_connection: daemon.connection_id,
+        };
+        {
+            let mut sessions = hub.sessions.write().await;
+            sessions.insert("phone".into(), session("phone", &phone));
+            sessions.insert("tab".into(), session("tab", &tab));
+            sessions.insert("laptop".into(), session("laptop", &laptop));
+        }
+        let (phone_id, laptop_id, daemon_id) =
+            (phone.device_id, laptop.device_id, daemon.device_id);
+        drop((daemon, phone, tab, laptop));
+
+        let dropped = hub.disconnect_devices(&[phone_id]).await;
+        assert_eq!(dropped.len(), 2, "both of the phone's sockets close");
+        drop(dropped);
+        assert!(!hub.online(phone_id).await);
+        assert!(hub.online(laptop_id).await && hub.online(daemon_id).await);
+        // The phone's writers end, so its sockets close.
+        assert!(phone_rx.recv().await.is_none());
+        assert!(tab_rx.recv().await.is_none());
+        // The daemon hears that both of the phone's sessions ended; the
+        // laptop's session and socket are untouched.
+        let mut closed = Vec::new();
+        while let Ok(event) = daemon_rx.try_recv() {
+            if let RelayServerEvent::Frame { frame } = event
+                && frame.kind == RelayFrameKind::Close
+            {
+                closed.push(frame.conn_id);
+            }
+        }
+        closed.sort();
+        assert_eq!(closed, vec!["phone".to_owned(), "tab".to_owned()]);
+        let sessions = hub.sessions.read().await;
+        assert_eq!(sessions.keys().collect::<Vec<_>>(), vec!["laptop"]);
+        drop(sessions);
+        assert!(laptop_rx.try_recv().is_err() && !laptop_rx.is_closed());
+        // A revoked phone's generation is gone, so a socket that registered
+        // just before the revoke cannot publish itself online afterwards.
+        assert!(!hub.generations.read().await.contains_key(&phone_id));
+
+        // Revoking the computer drops its daemon and tells the laptop.
+        hub.disconnect_devices(&[daemon_id]).await;
+        assert!(daemon_rx.recv().await.is_none());
+        assert!(matches!(
+            laptop_rx.recv().await,
+            Some(RelayServerEvent::Frame { frame }) if frame.kind == RelayFrameKind::Close
+        ));
+        assert!(hub.sessions.read().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn the_peer_indexes_generations_and_presence_locks_empty_with_the_last_socket() {
+        let hub = RelayHub::new();
+        let mut live = Vec::new();
+        let mut outboxes = Vec::new();
+        for index in 0..50 {
+            let user = Uuid::now_v7();
+            let machine = (index % 2 == 0).then(Uuid::now_v7);
+            let (socket, rx) = peer(Uuid::now_v7(), user, machine, 4);
+            let generation = hub.register(socket.clone()).await;
+            {
+                let _guard = hub.presence_guard(socket.device_id).await;
+                assert!(hub.owns_presence(socket.device_id, generation).await);
+            }
+            live.push((socket.device_id, socket.connection_id, generation));
+            outboxes.push(rx);
+        }
+        assert_eq!(hub.peers.read().await.index_sizes(), [50, 50, 50, 25]);
+        for (device, connection, generation) in live {
+            assert!(hub.unregister(device, connection).await.live);
+            // The closing socket may still report the device offline.
+            assert!(hub.may_publish_offline(device, generation).await);
+        }
+        assert_eq!(hub.peers.read().await.index_sizes(), [0, 0, 0, 0]);
+        assert!(hub.generations.read().await.is_empty());
+        assert!(hub.presence_locks.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_replaced_socket_cannot_report_offline_once_the_device_is_gone_and_back() {
+        let hub = RelayHub::new();
+        let (device, user, machine) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
+        let (first, _first_rx) = peer(device, user, Some(machine), 4);
+        let old = hub.register(first.clone()).await;
+        hub.unregister(device, first.connection_id).await;
+        // A new socket registers before the old one's offline write runs.
+        let (second, _second_rx) = peer(device, user, Some(machine), 4);
+        let new = hub.register(second).await;
+        assert_ne!(old, new, "generations are never reused");
+        assert!(!hub.may_publish_offline(device, old).await);
+        assert!(hub.owns_presence(device, new).await);
+        assert_eq!(hub.daemon_for_machine(machine).await, Some(device));
     }
 
     /// The link one registered daemon socket represents.
@@ -5045,6 +5423,33 @@ mod tests {
                 return;
             }
         }
+    }
+
+    #[tokio::test]
+    async fn a_socket_whose_credential_cannot_be_rechecked_is_dropped() {
+        // No database answers, so the re-check after registering fails
+        // twice: the socket closes rather than staying up unchecked.
+        let state = inert_state();
+        state
+            .relay
+            .assume_credentials_live
+            .store(false, std::sync::atomic::Ordering::Relaxed);
+        let phone = authed("mobile");
+        let device = phone.device.id;
+        let (mut socket, task) = spawn_peer(&state, phone);
+        let end = tokio::time::timeout(Duration::from_secs(10), task)
+            .await
+            .expect("the socket ends")
+            .unwrap();
+        assert_eq!(end, SocketEnd::Released);
+        assert!(!state.relay.online(device).await);
+        assert!(
+            socket
+                .written()
+                .iter()
+                .any(|message| matches!(message, Message::Close(_))),
+            "the client is told to go"
+        );
     }
 
     #[tokio::test(start_paused = true)]

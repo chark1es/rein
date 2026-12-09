@@ -85,12 +85,14 @@ pub struct ClientConfig {
     pub engine: EngineConfig,
     /// Paths to probe in parallel.
     pub paths: Vec<ClientPath>,
-    /// How often the engine ticks (probes, retransmits and selection).
+    /// The shortest gap between two engine ticks. The supervisor otherwise
+    /// sleeps until [`TransportEngine::next_deadline`], so an idle session
+    /// does not wake on a timer.
     pub tick: Duration,
 }
 
 impl ClientConfig {
-    /// A config with a 25 ms tick, fast enough for sub-second failover.
+    /// A config whose ticks are at least 25 ms apart.
     pub fn new(engine: EngineConfig, paths: Vec<ClientPath>) -> Self {
         Self {
             engine,
@@ -294,8 +296,10 @@ async fn supervise(
         );
     }
 
-    let mut interval = tokio::time::interval(tick);
-    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    // The engine says when it next has work; sleep until then, but never tick
+    // closer together than `tick`, so a deadline that keeps landing in the
+    // past cannot spin.
+    let mut last_tick = 0u64;
     let mut open = true;
 
     if !emit_status(&mut engine, &events).await {
@@ -303,6 +307,13 @@ async fn supervise(
     }
 
     while open {
+        let wake = {
+            let current = now();
+            let floor = last_tick.saturating_add(tick.as_millis() as u64);
+            // A closed engine has no deadline; the loop is about to end.
+            let due = engine.next_deadline(current).unwrap_or(current + 60_000);
+            tokio::time::Instant::from_std(start + Duration::from_millis(due.max(floor)))
+        };
         tokio::select! {
             event = path_rx.recv() => {
                 let Some(event) = event else { break; };
@@ -383,8 +394,9 @@ async fn supervise(
                     }
                 }
             }
-            _ = interval.tick() => {
-                let effects = engine.tick(now());
+            _ = tokio::time::sleep_until(wake) => {
+                last_tick = now();
+                let effects = engine.tick(last_tick);
                 open = apply(effects, &mut tasks, session_id, &path_tx, &events).await
                     && engine.state() != TransportSessionState::Offline;
             }

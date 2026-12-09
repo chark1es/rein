@@ -9,8 +9,12 @@
 //! Path policy (ADR-009):
 //!
 //! - every candidate is probed in parallel with a Noise handshake;
-//! - all ready paths are pinged every `probe_interval_ms` so a standby relay
-//!   stays warm and its RTT is known;
+//! - the active path is pinged only once it has been silent for a third of its
+//!   timeout (any authenticated packet, data and acks included, proves it
+//!   alive); every standby is pinged every `standby_probe_interval_ms` so it
+//!   stays warm and its RTT is known (ADR-127). [`TransportEngine::next_deadline`]
+//!   tells the caller when the next tick has work, so an idle session does
+//!   not wake on a fixed timer;
 //! - the active path is the lowest-ranked ready path (direct, then Tailscale,
 //!   then relay), tie-broken by smoothed RTT;
 //! - losing the active path fails over immediately (the session layer
@@ -75,8 +79,15 @@ pub struct EngineConfig {
     pub max_queued_bytes: usize,
     /// Retransmit timeout.
     pub rto_ms: u64,
-    /// How often a ready path is pinged.
-    pub probe_interval_ms: u64,
+    /// How often a standby (ready, not active) path is pinged. Below the
+    /// daemon's own idle cut (`SecureOptions::path_timeout`, 5 s in every
+    /// shipped daemon), so a standby is never closed for being quiet.
+    pub standby_probe_interval_ms: u64,
+    /// The active path is pinged once it has carried no authenticated packet
+    /// for its kind's timeout divided by this. Traffic and acknowledgements
+    /// count, so a busy session sends no probes on its active path beyond an
+    /// RTT refresh every `standby_probe_interval_ms`.
+    pub active_probe_divisor: u64,
     /// How long a direct path may go without any authenticated packet before
     /// it is declared dead. Also the floor for the other kinds, so raising it
     /// raises every path's limit.
@@ -128,7 +139,8 @@ impl EngineConfig {
             max_queued_frames: 1024,
             max_queued_bytes: 8 * 1024 * 1024,
             rto_ms: 250,
-            probe_interval_ms: 250,
+            standby_probe_interval_ms: 3_000,
+            active_probe_divisor: 3,
             path_timeout_ms: 1_500,
             tailscale_path_timeout_ms: 3_000,
             relay_path_timeout_ms: 4_000,
@@ -142,6 +154,12 @@ impl EngineConfig {
             switch_margin_ms: 40,
             switch_confirmations: 2,
         }
+    }
+
+    /// How long the active path of `kind` may stay silent before it is
+    /// probed.
+    pub fn active_probe_after(&self, kind: TransportPathKind) -> u64 {
+        (self.path_timeout_for(kind) / self.active_probe_divisor.max(1)).max(1)
     }
 
     /// How long a path of `kind` may stay silent before it is declared dead.
@@ -200,6 +218,10 @@ pub const RELAY_RESTARTING_DETAIL: &str = "relay_restarting";
 /// The longest wait before re-dialing a restarting relay.
 const RELAY_RESTART_JITTER_MS: u64 = 3_000;
 
+/// While a better path is waiting for its switch-back confirmations, how soon
+/// the next evaluation runs.
+const SWITCH_EVALUATE_MS: u64 = 25;
+
 /// The close reason when no path came back within the resume grace.
 pub const RESUME_GRACE_EXPIRED_REASON: &str = "no path came back within the resume grace";
 
@@ -236,6 +258,9 @@ struct PathRuntime {
     /// The scheduled re-dial time was asked for (a restarting relay) and is
     /// not pulled forward by the backoff.
     redial_pinned: bool,
+    /// When this path last became the active path. A standby is probed only
+    /// every few seconds, so its silence is counted from here once promoted.
+    active_since_ms: u64,
 }
 
 /// One client transport session across several paths.
@@ -349,6 +374,7 @@ impl TransportEngine {
                 awaiting_welcome: false,
                 open_had_ticket: false,
                 redial_pinned: false,
+                active_since_ms: 0,
             },
         );
         id
@@ -961,6 +987,11 @@ impl TransportEngine {
                 for frame in self.session.take_deliveries() {
                     effects.push(Effect::Frame(frame));
                 }
+                // An acknowledgement may have freed room for frames waiting
+                // outside the window; send them now, not at the next tick.
+                if !self.queued.is_empty() {
+                    self.flush(now_ms, false, &mut effects);
+                }
             }
             RecordKind::Control => {
                 let control = Control::decode(&record.payload)?;
@@ -1040,6 +1071,9 @@ impl TransportEngine {
                     });
                     runtime.pending_ping = None;
                     runtime.failure = None;
+                    // The RTT is part of the status; report it now rather
+                    // than at the next tick, which may be seconds away.
+                    self.maybe_emit_status(effects, false, None, false);
                 }
             }
             Control::Close { code } => {
@@ -1162,18 +1196,148 @@ impl TransportEngine {
     fn probe(&mut self, now_ms: u64, effects: &mut Vec<Effect>) {
         let paths: Vec<PathId> = self.ready_paths();
         for path in paths {
-            let should_probe = {
-                let Some(runtime) = self.paths.get(&path) else {
-                    continue;
-                };
-                runtime.pending_ping.is_none()
-                    && now_ms.saturating_sub(runtime.last_probe_ms) >= self.config.probe_interval_ms
-            };
-            if !should_probe {
-                continue;
+            let due = self.probe_due_at(path);
+            if due.is_some_and(|due| due <= now_ms) {
+                self.send_probe(path, now_ms, effects);
             }
-            self.send_probe(path, now_ms, effects);
         }
+    }
+
+    /// When a ready path is next pinged, or `None` while a ping is in flight
+    /// (its answer, or its timeout, comes first).
+    ///
+    /// The active path is pinged only after it has been silent for a third of
+    /// its timeout, so a ping answers well within the timeout; data and acks
+    /// keep it alive without any ping, apart from an RTT refresh at the
+    /// standby cadence. A standby is pinged every `standby_probe_interval_ms`.
+    fn probe_due_at(&self, path: PathId) -> Option<u64> {
+        let runtime = self.paths.get(&path)?;
+        if runtime.pending_ping.is_some()
+            || !matches!(
+                runtime.state,
+                TransportPathState::Ready | TransportPathState::Active
+            )
+        {
+            return None;
+        }
+        if runtime.rtt_ms.is_none() {
+            // Never measured: ping at once, so selection knows its RTT.
+            return Some(0);
+        }
+        let refresh = runtime
+            .last_probe_ms
+            .saturating_add(self.config.standby_probe_interval_ms);
+        if self.active == Some(path) {
+            let heard = runtime.last_packet_ms.max(runtime.active_since_ms);
+            let idle = heard.saturating_add(self.config.active_probe_after(runtime.spec.kind));
+            Some(idle.min(refresh))
+        } else {
+            Some(refresh)
+        }
+    }
+
+    /// When this path is declared dead if nothing else happens, or `None`
+    /// when no limit applies (failed, disabled, or idle without a socket).
+    fn liveness_deadline(&self, id: PathId, runtime: &PathRuntime) -> Option<u64> {
+        if matches!(
+            runtime.state,
+            TransportPathState::Failed | TransportPathState::Disabled
+        ) {
+            return None;
+        }
+        let path_limit = self.config.path_timeout_for(runtime.spec.kind);
+        let establish_limit = self.config.establish_timeout_ms.max(path_limit);
+        if let Some(since) = runtime.dialing_since {
+            // The caller is opening a socket for a re-dial. Bound it, so a
+            // dial that never resolves cannot stall recovery.
+            return Some(since.saturating_add(establish_limit));
+        }
+        // A handshake in flight is bounded too: a peer that accepts the
+        // socket and never answers must not hold the path.
+        let silence = if runtime.channel.is_none() && runtime.handshake.is_none() {
+            None
+        } else if !runtime.confirmed {
+            Some(runtime.last_packet_ms.saturating_add(establish_limit))
+        } else if self.active == Some(id) {
+            // Pinged after a third of the limit, so a live path always
+            // answers in time. Counted from the promotion too: a standby that
+            // was quiet between its pings is not dead the moment it is chosen
+            // (a stale one gets a wake deadline instead, in `switch_to`). A
+            // ping still owed from its standby days counts as well.
+            let heard = runtime
+                .last_packet_ms
+                .max(runtime.active_since_ms)
+                .saturating_add(path_limit);
+            let ping = runtime
+                .pending_ping
+                .map(|(_, sent)| sent.saturating_add(path_limit));
+            Some(ping.map_or(heard, |ping| ping.min(heard)))
+        } else {
+            // A standby is quiet between its pings: an unanswered ping fails
+            // it after the limit, and long silence is a backstop.
+            let ping = runtime
+                .pending_ping
+                .map(|(_, sent)| sent.saturating_add(path_limit));
+            let backstop = runtime
+                .last_packet_ms
+                .saturating_add(self.config.standby_probe_interval_ms)
+                .saturating_add(path_limit);
+            Some(ping.map_or(backstop, |ping| ping.min(backstop)))
+        };
+        [silence, runtime.wake_deadline].into_iter().flatten().min()
+    }
+
+    /// The earliest time at which [`Self::tick`] has work: a ping, a
+    /// retransmit, a coalesced ack, a re-dial, a path or wake timeout, a
+    /// switch-back confirmation or the end of the resume grace. `None` once
+    /// the session is closed. Packets, sends and `redial_now` can only make it
+    /// earlier, so a caller reads it again after each of them and otherwise
+    /// sleeps until it instead of ticking on a fixed timer.
+    pub fn next_deadline(&self, now_ms: u64) -> Option<u64> {
+        if self.closed {
+            return None;
+        }
+        let mut next: Option<u64> = None;
+        let mut consider = |at: u64| next = Some(next.map_or(at, |next: u64| next.min(at)));
+        for (id, runtime) in &self.paths {
+            // Strictly past the limit, as `check_liveness` compares.
+            if let Some(at) = self.liveness_deadline(*id, runtime) {
+                consider(at.saturating_add(1));
+            }
+            if let Some(at) = runtime.redial_at {
+                consider(at);
+            }
+            if let Some(at) = self.probe_due_at(*id) {
+                consider(at);
+            }
+        }
+        if self.established {
+            if self.ranked_ready_paths().is_empty() {
+                consider(
+                    self.last_authenticated_ms
+                        .saturating_add(self.config.resume_grace_ms),
+                );
+            }
+            if self.active.is_some() {
+                if let Some(at) = self
+                    .session
+                    .next_deadline(self.config.rto_ms, self.config.ack_delay_ms)
+                {
+                    consider(at);
+                }
+                if self
+                    .queued
+                    .front()
+                    .is_some_and(|frame| self.session.has_room_for(frame.payload.len()))
+                {
+                    consider(now_ms);
+                }
+            }
+            if self.better_candidate.is_some() {
+                consider(now_ms.saturating_add(SWITCH_EVALUATE_MS));
+            }
+        }
+        next.map(|at| at.max(now_ms))
     }
 
     fn send_probe(&mut self, path: PathId, now_ms: u64, effects: &mut Vec<Effect>) {
@@ -1270,37 +1434,9 @@ impl TransportEngine {
             .paths
             .iter()
             .filter_map(|(id, runtime)| {
-                let silent = now_ms.saturating_sub(runtime.last_packet_ms);
-                if runtime.state == TransportPathState::Failed
-                    || runtime.state == TransportPathState::Disabled
-                {
-                    return None;
-                }
-                let path_limit = self.config.path_timeout_for(runtime.spec.kind);
-                let establish_limit = self.config.establish_timeout_ms.max(path_limit);
-                if let Some(since) = runtime.dialing_since {
-                    // The caller is opening a socket for a re-dial. Bound it,
-                    // so a dial that never resolves cannot stall recovery.
-                    return (now_ms.saturating_sub(since) > establish_limit).then_some(*id);
-                }
-                if runtime
-                    .wake_deadline
+                self.liveness_deadline(*id, runtime)
                     .is_some_and(|deadline| now_ms > deadline)
-                {
-                    return Some(*id);
-                }
-                let limit = if runtime.confirmed {
-                    path_limit
-                } else {
-                    establish_limit
-                };
-                // A handshake in flight is bounded too: a peer that accepts
-                // the socket and never answers must not hold the path.
-                if (runtime.channel.is_some() || runtime.handshake.is_some()) && silent > limit {
-                    Some(*id)
-                } else {
-                    None
-                }
+                    .then_some(*id)
             })
             .collect();
         for path in &dead {
@@ -1397,8 +1533,29 @@ impl TransportEngine {
                 runtime.state = TransportPathState::Ready;
             }
         }
+        let mut probe_now = false;
         if let Some(runtime) = self.paths.get_mut(&path) {
             runtime.state = TransportPathState::Active;
+            runtime.active_since_ms = now_ms;
+            // A standby is pinged only every few seconds, so it may have died
+            // since it last answered. One quiet for longer than an active
+            // path may be must prove itself like a wake probe, instead of
+            // being trusted for its whole timeout (ADR-127). Any packet on it
+            // clears the deadline.
+            let limit = self.config.path_timeout_for(runtime.spec.kind);
+            let quiet = now_ms.saturating_sub(runtime.last_packet_ms);
+            if quiet >= self.config.active_probe_after(runtime.spec.kind) {
+                let deadline = now_ms + self.config.wake_probe_timeout_ms.min(limit);
+                runtime.wake_deadline = Some(
+                    runtime
+                        .wake_deadline
+                        .map_or(deadline, |current| current.min(deadline)),
+                );
+                probe_now = runtime.pending_ping.is_none();
+            }
+        }
+        if probe_now {
+            self.send_probe(path, now_ms, effects);
         }
         self.flush(now_ms, true, effects);
         self.maybe_emit_status(effects, true, Some(reason), true);

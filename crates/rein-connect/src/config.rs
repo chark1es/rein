@@ -188,6 +188,14 @@ pub struct Config {
     pub bind: SocketAddr,
     /// Postgres URL.
     pub database_url: String,
+    /// Most Postgres connections the relay holds
+    /// (`REIN_CONNECT_DATABASE_MAX_CONNECTIONS`, 16 by default).
+    pub database_max_connections: u32,
+    /// How long one statement may run before Postgres cancels it
+    /// (`REIN_CONNECT_DATABASE_STATEMENT_TIMEOUT_SECS`, 30 by default, 0 for no
+    /// limit). A stuck query then frees its connection instead of holding
+    /// one of the pool's few for good. Migrations run without it.
+    pub database_statement_timeout_secs: u64,
     /// Base64 or hex encoded 32-byte key-encryption key (ADR-016).
     pub kek: String,
     /// Base64 or hex encoded 32-byte Ed25519 seed for rein session tokens.
@@ -277,8 +285,8 @@ pub struct Config {
     /// (`REIN_CONNECT_RETENTION_SWEEP_SECS`, ADR-070). Zero turns the sweep
     /// off.
     pub retention_sweep_secs: u64,
-    /// Days to keep audit-log rows (`REIN_CONNECT_AUDIT_RETENTION_DAYS`).
-    /// Zero keeps them while the account exists.
+    /// Days to keep audit-log rows (`REIN_CONNECT_AUDIT_RETENTION_DAYS`,
+    /// 90 by default). Zero keeps them while the account exists.
     pub audit_retention_days: u64,
     /// Days to keep synced usage rows (`REIN_CONNECT_USAGE_RETENTION_DAYS`).
     /// Zero keeps them while the account exists.
@@ -292,6 +300,8 @@ impl Default for Config {
             public_base_url_aliases: Vec::new(),
             bind: crate::default_addr(),
             database_url: String::new(),
+            database_max_connections: 16,
+            database_statement_timeout_secs: 30,
             kek: String::new(),
             signing_key: None,
             mode: Mode::SelfHosted,
@@ -323,7 +333,7 @@ impl Default for Config {
             push_completion_max_age_secs: 120,
             guest_answer_timeout_secs: 120,
             retention_sweep_secs: 3600,
-            audit_retention_days: 0,
+            audit_retention_days: 90,
             usage_retention_days: 0,
         }
     }
@@ -457,6 +467,14 @@ impl Config {
         }
         if let Some(value) = env("REIN_CONNECT_DATABASE_URL").or_else(|| env("DATABASE_URL")) {
             self.database_url = value;
+        }
+        if let Some(value) = env("REIN_CONNECT_DATABASE_MAX_CONNECTIONS") {
+            self.database_max_connections =
+                parse_u64("REIN_CONNECT_DATABASE_MAX_CONNECTIONS", &value)?.clamp(1, 1_000) as u32;
+        }
+        if let Some(value) = env("REIN_CONNECT_DATABASE_STATEMENT_TIMEOUT_SECS") {
+            self.database_statement_timeout_secs =
+                parse_u64("REIN_CONNECT_DATABASE_STATEMENT_TIMEOUT_SECS", &value)?;
         }
         if let Some(value) = env("REIN_CONNECT_KEK") {
             self.kek = value;
@@ -936,19 +954,26 @@ mod tests {
         // other test reads them.
         unsafe {
             std::env::set_var("REIN_CONNECT_RETENTION_SWEEP_SECS", "0");
-            std::env::set_var("REIN_CONNECT_AUDIT_RETENTION_DAYS", "90");
+            std::env::set_var("REIN_CONNECT_DATABASE_MAX_CONNECTIONS", "40");
+            std::env::set_var("REIN_CONNECT_DATABASE_STATEMENT_TIMEOUT_SECS", "0");
+            std::env::set_var("REIN_CONNECT_AUDIT_RETENTION_DAYS", "0");
             std::env::set_var("REIN_CONNECT_USAGE_RETENTION_DAYS", "400");
         }
         let mut config = base();
         let applied = config.apply_env();
         unsafe {
             std::env::remove_var("REIN_CONNECT_RETENTION_SWEEP_SECS");
+            std::env::remove_var("REIN_CONNECT_DATABASE_MAX_CONNECTIONS");
+            std::env::remove_var("REIN_CONNECT_DATABASE_STATEMENT_TIMEOUT_SECS");
             std::env::remove_var("REIN_CONNECT_AUDIT_RETENTION_DAYS");
             std::env::remove_var("REIN_CONNECT_USAGE_RETENTION_DAYS");
         }
         applied.expect("apply env");
         assert_eq!(config.retention_sweep_secs, 0);
-        assert_eq!(config.audit_retention_days, 90);
+        assert_eq!(config.database_max_connections, 40);
+        assert_eq!(config.database_statement_timeout_secs, 0);
+        // Zero still keeps the audit log for good.
+        assert_eq!(config.audit_retention_days, 0);
         assert_eq!(config.usage_retention_days, 400);
     }
 

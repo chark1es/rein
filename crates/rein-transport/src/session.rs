@@ -424,6 +424,32 @@ impl SessionLayer {
         }
     }
 
+    /// The earliest time [`Self::sendable`] or [`Self::should_ack`] will have
+    /// something to do with these timers, or `None` when nothing is pending.
+    ///
+    /// A driver sleeps until this instead of polling on a fixed tick. A record
+    /// that was never sent is due at once (`0`).
+    pub fn next_deadline(&self, rto_ms: u64, ack_delay_ms: u64) -> Option<u64> {
+        let retransmit = self
+            .send
+            .iter()
+            .map(|slot| {
+                if slot.sent {
+                    slot.last_sent_ms.saturating_add(rto_ms)
+                } else {
+                    0
+                }
+            })
+            .min();
+        let ack = self
+            .ack_due
+            .then(|| self.last_ack_at_ms.saturating_add(ack_delay_ms));
+        match (retransmit, ack) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
+    }
+
     /// Drains frames that are ready for the application.
     pub fn take_deliveries(&mut self) -> Vec<AppFrame> {
         std::mem::take(&mut self.deliveries)

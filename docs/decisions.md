@@ -8303,3 +8303,86 @@ cache save redacted and stringified the whole transcript, and the secure transpo
 exactly that time. Dropping a workspace's unsaved edits to save memory. A fixed slow transport
 tick: delayed acks (40 ms) and retransmits (250 ms) need the fast tick while data moves.
 
+## ADR-127: The relay and the connection stop burning work while idle
+
+**Status:** Accepted (2026-12-08).
+
+**Problem.** An audit of the relay and the transport (perf batch, 2026-12-08) found work that ran
+whether or not anything happened. The client engine pinged every ready path every 250 ms (the
+relay included), and both the native client and each daemon path task woke every 25 ms. The relay
+kept a month of rotated refresh-token rows per device (about 4,500), had no index for its expiry
+sweep or the `replaced_by` self-reference, kept audit rows for good and wrote one per token
+refresh. Revoking a device or signing it out left its open relay sockets up. Several in-memory maps
+were walked in full per request or per lookup, or never shrank: the proof replay cache and the rate
+limiter (which also pruned hourly counters with a minute window), the peer table, per-device
+generations and presence locks, an account's push queue, the MCP hub's in-flight calls, and the
+desktop shell's log file.
+
+**Decision.**
+
+- **Pings where they buy something.** The active path is pinged only after a third of its timeout
+  without an authenticated packet; data and acks count, and a busy path gets an RTT refresh every
+  `standby_probe_interval_ms` (3 s). A standby is pinged every 3 s and failed when a ping goes
+  unanswered for its timeout. 3 s, not the 5–15 s first proposed, because every shipped daemon
+  closes a path after 5 s of silence (`SecureOptions::path_timeout`), and a phone or web app can
+  be newer than the daemon it talks to. A promoted standby's silence counts from its promotion;
+  one quiet for longer than an active path may be is pinged at once and given the wake-probe
+  deadline (1.5 s, or its timeout if shorter), and a ping it still owes counts too, so a standby
+  that died between its slow pings is caught about as fast as before rather than after its whole
+  4 s relay timeout. The trade is the one `redial_now` already makes: a stale standby slower than
+  1.5 s is re-dialed rather than kept.
+  Failover from a silent LAN path stays under 2 s; a closed socket still fails over at once.
+- **Sleep until the next deadline.** `TransportEngine::next_deadline` (wasm `next_deadline`) is the
+  earliest time `tick` has work. The native client sleeps until it, with `ClientConfig::tick` only
+  as the shortest gap; each daemon path task sleeps until its next retransmit, coalesced ack or
+  idle cut (`SessionLayer::next_deadline`). The browser transport can adopt it separately.
+- **Relay retention.** One migration adds indexes on `sessions (expires_at)` and `(replaced_by)`,
+  on the rotated sessions not yet slimmed, on `device_authorizations (session_id)`,
+  `audit_log (actor_device_id)` and `push_thread_states (updated_at)`. They are
+  built inside the migration, not `CONCURRENTLY`: a concurrent build waits on every open
+  transaction, including other migrators queued on sqlx's lock, and deadlocks when several start
+  at once (the test suite does). At a relay's sizes the SHARE lock lasts well under a second and
+  never blocks reads. A rotated row is kept until its own token expires, because a replay of a
+  rotated token is how theft is detected (ADR-011): a thief who used a copied token first leaves
+  the real device holding the old one, and when the device presents it, even weeks later, the
+  family must be revoked rather than the device told quietly that its token is unknown. Past the
+  refresh grace the row is slimmed to a tombstone: its sealed successor token, IP address and user
+  agent are cleared, leaving the hash, family and expiry the check needs. The expiry sweep then
+  deletes it a day after the token expires, like any session. Audit rows default to 90 days (`0` keeps them), routine
+  refreshes are not audited, a family revoked for reuse is (`auth.refresh_reused`), and push
+  de-duplication rows go after 30 days. Large deletes run in batches of 5,000 so they fit the new
+  30 s statement timeout; migrations run without it. The pool size is configurable.
+- **Revocation closes sockets.** `RelayHub::disconnect_devices` drops every socket of the revoked
+  devices and every session they are part of, telling each session's other end. `revoke_device`
+  calls it for every device it revoked (a computer's desktop app with its daemon), and `logout`
+  for the signing-out device. A socket also re-reads its device and session right after it
+  registers, so a revocation that commits while it is connecting still closes it; if the database
+  cannot answer (after one retry) the socket is dropped and its client reconnects, rather than
+  staying up unchecked. Before, a revoked device on an open socket kept relaying frames on
+  its open sessions until the daemon dropped the Noise session, a revoked daemon kept sending
+  activity frames (phone alerts) and heartbeats, and its machine stayed online; new `Open`s were
+  already refused.
+- **Bounded maps.** The peer table indexes sockets by device, account and machine. Generations
+  come from one relay-wide counter, so a device's entry is dropped with its last socket without a
+  later socket ever matching an older number; a closing socket may report offline when its
+  generation is current or the device has none. Presence locks are dropped once unused. The replay
+  cache and rate limiter sweep at most every 10 s, each counter by its own window, with hard caps
+  (past the cap a new key is refused rather than a live counter forgotten). An account's push
+  queue holds 64 jobs, merging adjacent group flushes (dropping the oldest job only when nothing
+  merges), and a collecting group holds one entry per thread, at most 256. A worker task that
+  ends without emptying its queue (aborted) leaves the queue marked as having no worker, so the
+  next job starts one. Each worker holds a token in its queue, and its guard clears only that
+  token (and is disarmed under the lock that removes an emptied queue), so a finished worker can
+  never let a second worker loose on an account whose new queue already has one. The MCP hub's in-flight
+  calls are keyed by session and request id and owned by a drop guard; stdio lines, HTTP bodies
+  and SSE events from an upstream are capped at 32 MiB. The desktop shell keeps one log handle and
+  rotates `shell.log` to `shell.log.1` at 512 KiB as it writes.
+- **Daemon relay backoff.** The first relay restart since the link was last stable reconnects
+  within 0–5 s (was 0–3 s) and is not a failure; a repeat before the link is stable again backs
+  off like one. A failed token refresh waits at least 5 s.
+
+**Rejected.** Probing standbys every 5–15 s (older daemons would close them); `CREATE INDEX
+CONCURRENTLY` (deadlocks parallel migrators); deleting rotated sessions before their token expires,
+at the 30 s grace or after a shorter reuse window (loses reuse detection for the rest of the
+token's life); evicting live rate-limit counters at the cap (resets someone's limit); dropping
+alerts outright when a push queue is full (merging keeps every thread's latest transition).

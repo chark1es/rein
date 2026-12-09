@@ -44,6 +44,8 @@ struct Peer {
     dropped: Vec<PathId>,
     /// Closes these paths at `Open`, whatever it carries.
     drop_open_on: HashSet<PathId>,
+    /// Health pings received, per path.
+    pings: HashMap<PathId, usize>,
 }
 
 impl Peer {
@@ -60,6 +62,7 @@ impl Peer {
             drop_on_open: false,
             dropped: Vec::new(),
             drop_open_on: HashSet::new(),
+            pings: HashMap::new(),
         }
     }
 
@@ -176,6 +179,7 @@ impl Peer {
                             }
                         }
                         Control::Ping { nonce, sent_ms } => {
+                            *self.pings.entry(path_id).or_default() += 1;
                             let session = self.session.as_ref().expect("session attached");
                             let (ack, ack_bits) = session.ack_state();
                             let mut reply = Record::control(&Control::Pong { nonce, sent_ms });
@@ -1351,4 +1355,255 @@ fn a_replacement_ready_before_a_slow_old_socket_answers_wins() {
     // The old socket's late copy of the frame is not delivered twice.
     harness.advance(harness.now + 1_000);
     assert_eq!(harness.peer_texts(), vec!["in-flight"]);
+}
+
+/// Drives the harness only at the engine's own deadlines, the way a caller
+/// that sleeps until `next_deadline` does. Returns how many ticks ran.
+fn run_on_deadlines(harness: &mut Harness, until: u64) -> usize {
+    let mut ticks = 0;
+    loop {
+        let next = harness
+            .engine
+            .next_deadline(harness.now)
+            .expect("an open session always has a deadline");
+        assert!(next >= harness.now, "deadline in the past");
+        if next > until {
+            harness.now = until;
+            harness.pump(until);
+            return ticks;
+        }
+        // Deliver what lands before the deadline first, as a socket would.
+        harness.pump(next);
+        let next = harness.engine.next_deadline(harness.now.max(next)).unwrap();
+        harness.tick(next.max(harness.now));
+        ticks += 1;
+        assert!(ticks < 100_000, "the engine never went quiet");
+    }
+}
+
+#[test]
+fn an_idle_session_pings_its_active_path_only_when_silent_and_standbys_rarely() {
+    let (client, daemon) = identities();
+    let peer = Peer::new(daemon.clone(), client.public().noise_public);
+    let mut harness = Harness::start(
+        config(&client, &daemon, None),
+        &[TransportPathKind::Direct, TransportPathKind::Relay],
+        peer,
+    );
+    harness.establish();
+    let direct = harness.active();
+    let relay = *harness.paths.iter().find(|id| **id != direct).unwrap();
+    harness.peer.pings.clear();
+    let start = harness.now;
+    harness.advance(start + 60_000);
+    let config = EngineConfig::new(CLIENT_SESSION, client.clone(), [1; 32]);
+    let active_pings = harness.peer.pings.get(&direct).copied().unwrap_or(0);
+    let standby_pings = harness.peer.pings.get(&relay).copied().unwrap_or(0);
+    // Every 250 ms on each path used to be 240 pings a minute per path.
+    let active_budget =
+        (60_000 / config.active_probe_after(TransportPathKind::Direct)) as usize + 1;
+    let standby_budget = (60_000 / config.standby_probe_interval_ms) as usize + 1;
+    assert!(
+        active_pings <= active_budget,
+        "active path pinged {active_pings} times in a minute, budget {active_budget}"
+    );
+    assert!(
+        standby_pings <= standby_budget,
+        "standby pinged {standby_pings} times in a minute, budget {standby_budget}"
+    );
+    // Still warm: both paths answered recently and the session never moved.
+    assert_eq!(harness.active(), direct);
+    assert_eq!(
+        harness.engine.path_state(relay),
+        Some(TransportPathState::Ready)
+    );
+}
+
+#[test]
+fn traffic_on_the_active_path_replaces_its_pings() {
+    let (client, daemon) = identities();
+    let peer = Peer::new(daemon.clone(), client.public().noise_public);
+    let mut harness = Harness::start(
+        config(&client, &daemon, None),
+        &[TransportPathKind::Relay],
+        peer,
+    );
+    harness.establish();
+    let relay = harness.active();
+    harness.advance(harness.now + 100);
+    harness.peer.pings.clear();
+    let start = harness.now;
+    // A frame every 200 ms, each acknowledged by the daemon.
+    let mut index = 0;
+    while harness.now < start + 30_000 {
+        harness.send(&format!("frame-{index}"));
+        index += 1;
+        harness.advance(harness.now + 200);
+    }
+    let pings = harness.peer.pings.get(&relay).copied().unwrap_or(0);
+    let config = EngineConfig::new(CLIENT_SESSION, client.clone(), [1; 32]);
+    // Only the RTT refresh remains.
+    let budget = (30_000 / config.standby_probe_interval_ms) as usize + 1;
+    assert!(
+        pings <= budget,
+        "{pings} pings on a busy path, budget {budget}"
+    );
+    assert_eq!(harness.peer_texts().len(), index);
+}
+
+#[test]
+fn a_caller_sleeping_until_the_next_deadline_wakes_rarely_when_idle() {
+    let (client, daemon) = identities();
+    let peer = Peer::new(daemon.clone(), client.public().noise_public);
+    let mut harness = Harness::start(
+        config(&client, &daemon, None),
+        &[TransportPathKind::Direct, TransportPathKind::Relay],
+        peer,
+    );
+    harness.establish();
+    harness.advance(harness.now + 100);
+    let start = harness.now;
+    let ticks = run_on_deadlines(&mut harness, start + 60_000);
+    // A fixed 25 ms tick is 2,400 wake-ups a minute; one per ping plus the
+    // odd ack is what is left.
+    assert!(ticks <= 200, "{ticks} wake-ups in an idle minute");
+    assert_eq!(harness.state(), TransportSessionState::Online);
+}
+
+#[test]
+fn failover_driven_by_deadlines_alone_stays_under_two_seconds() {
+    let (client, daemon) = identities();
+    let mut peer = Peer::new(daemon.clone(), client.public().noise_public);
+    peer.ack_data = false;
+    let mut harness = Harness::start(
+        config(&client, &daemon, None),
+        &[TransportPathKind::Direct, TransportPathKind::Relay],
+        peer,
+    );
+    harness.establish();
+    // Let the standby settle into its slow cadence first.
+    let until = harness.now + 10_000;
+    run_on_deadlines(&mut harness, until);
+    let direct = harness.active();
+    harness.delays.insert(direct, 60_000);
+    harness.send("after the cut");
+    let cut = harness.now;
+    while harness.engine.active_path() == Some(direct) {
+        let until = harness.now + 25;
+        run_on_deadlines(&mut harness, until);
+        assert!(harness.now - cut < 10_000, "never failed over");
+    }
+    let failover_ms = harness.now - cut;
+    assert!(failover_ms < 2_000, "failover took {failover_ms} ms");
+    // The promoted standby carries the frame and is not failed for having
+    // been quiet between its slow pings.
+    let until = harness.now + 5_000;
+    run_on_deadlines(&mut harness, until);
+    assert_eq!(harness.peer_texts(), vec!["after the cut".to_owned()]);
+    assert_ne!(harness.engine.active_path(), Some(direct));
+    assert_eq!(harness.state(), TransportSessionState::Online);
+}
+
+#[test]
+fn a_standby_that_stops_answering_its_ping_is_failed_within_its_timeout() {
+    let (client, daemon) = identities();
+    let peer = Peer::new(daemon.clone(), client.public().noise_public);
+    let mut harness = Harness::start(
+        config(&client, &daemon, None),
+        &[TransportPathKind::Direct, TransportPathKind::Relay],
+        peer,
+    );
+    harness.establish();
+    harness.advance(harness.now + 100);
+    let direct = harness.active();
+    let relay = *harness.paths.iter().find(|id| **id != direct).unwrap();
+    harness.down.insert(relay);
+    let cut = harness.now;
+    harness.allow_close = false;
+    while harness.engine.path_state(relay) == Some(TransportPathState::Ready) {
+        harness.tick(harness.now + 25);
+        assert!(harness.now - cut < 20_000, "dead standby never noticed");
+    }
+    let config = EngineConfig::new(CLIENT_SESSION, client.clone(), [1; 32]);
+    let bound =
+        config.standby_probe_interval_ms + config.path_timeout_for(TransportPathKind::Relay) + 100;
+    assert!(
+        harness.now - cut <= bound,
+        "standby failed after {} ms, bound {bound}",
+        harness.now - cut
+    );
+    assert_eq!(harness.active(), direct);
+}
+
+#[test]
+fn a_dead_standby_promoted_after_the_active_path_fails_is_caught_within_the_wake_bound() {
+    let (client, daemon) = identities();
+    let peer = Peer::new(daemon.clone(), client.public().noise_public);
+    let mut harness = Harness::start(
+        config(&client, &daemon, None),
+        &[TransportPathKind::Direct, TransportPathKind::Relay],
+        peer,
+    );
+    harness.establish();
+    let direct = harness.active();
+    let relay = *harness.paths.iter().find(|id| **id != direct).unwrap();
+    // Let the relay answer one slow standby ping, then die silently.
+    harness.advance(harness.now + 3_100);
+    harness.down.insert(relay);
+    harness.advance(harness.now + 1_500);
+    // Now the LAN path goes silent too.
+    harness.delays.insert(direct, 60_000);
+    let mut guard = 0;
+    while harness.engine.active_path() == Some(direct) {
+        harness.tick(harness.now + 25);
+        guard += 1;
+        assert!(guard < 400, "the LAN path never failed");
+    }
+    // The relay was quiet for longer than an active path may be: it is
+    // probed at once on promotion and must answer like a wake probe, instead
+    // of being trusted for its whole 4 s timeout.
+    let promoted = harness.now;
+    while harness.engine.path_state(relay) != Some(TransportPathState::Failed) {
+        harness.tick(harness.now + 25);
+        assert!(
+            harness.now - promoted < 10_000,
+            "the dead standby was never noticed"
+        );
+    }
+    let config = EngineConfig::new(CLIENT_SESSION, client.clone(), [1; 32]);
+    let waited = harness.now - promoted;
+    assert!(
+        waited <= config.wake_probe_timeout_ms + 100,
+        "a dead promoted standby took {waited} ms to notice"
+    );
+    assert_eq!(harness.state(), TransportSessionState::Degraded);
+}
+
+#[test]
+fn a_promoted_standby_that_answers_keeps_the_session() {
+    let (client, daemon) = identities();
+    let mut peer = Peer::new(daemon.clone(), client.public().noise_public);
+    peer.ack_data = true;
+    let mut harness = Harness::start(
+        config(&client, &daemon, None),
+        &[TransportPathKind::Direct, TransportPathKind::Relay],
+        peer,
+    );
+    harness.establish();
+    let direct = harness.active();
+    let relay = *harness.paths.iter().find(|id| **id != direct).unwrap();
+    harness.advance(harness.now + 4_600);
+    harness.delays.insert(direct, 60_000);
+    // The relay is alive but slow, well inside its own timeout.
+    harness.delays.insert(relay, 400);
+    harness.send("over the relay");
+    let mut guard = 0;
+    while harness.engine.active_path() != Some(relay) {
+        harness.tick(harness.now + 25);
+        guard += 1;
+        assert!(guard < 400, "never failed over");
+    }
+    harness.advance(harness.now + 6_000);
+    assert_eq!(harness.engine.active_path(), Some(relay));
+    assert_eq!(harness.peer_texts(), vec!["over the relay".to_owned()]);
 }

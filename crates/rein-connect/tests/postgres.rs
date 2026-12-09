@@ -296,6 +296,187 @@ async fn refresh_rotation_replays_within_grace_then_revokes_the_family() {
     .await
     .unwrap();
     assert_eq!(revoked, 1, "the successor must be revoked with the family");
+
+    // Routine refreshes leave no audit row (ADR-127); the reuse that revoked
+    // the family does.
+    let audited = |action: &'static str| {
+        let state = &state;
+        let device = actor.device.id;
+        async move {
+            sqlx::query_scalar::<_, i64>(
+                "SELECT COUNT(*) FROM audit_log WHERE actor_device_id = $1 AND action = $2",
+            )
+            .bind(device)
+            .bind(action)
+            .fetch_one(state.store.pool())
+            .await
+            .unwrap()
+        }
+    };
+    assert_eq!(audited("auth.refreshed").await, 0);
+    assert_eq!(audited("auth.refresh_reused").await, 1);
+}
+
+#[tokio::test]
+#[ignore = "requires REIN_TEST_DATABASE_URL (use ./scripts/test-connect.sh)"]
+async fn the_pool_is_sized_by_config_and_cancels_a_hung_statement() {
+    let state = test_state_with(|config| {
+        config.database_max_connections = 3;
+        config.database_statement_timeout_secs = 1;
+    })
+    .await;
+    let pool = state.store.pool();
+    assert_eq!(pool.options().get_max_connections(), 3);
+    let timeout: String = sqlx::query_scalar("SHOW statement_timeout")
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    assert_eq!(timeout, "1s");
+    let hung = sqlx::query("SELECT pg_sleep(3)").execute(pool).await;
+    assert!(hung.is_err(), "a statement past the timeout is cancelled");
+    // The connection is usable again at once.
+    let one: i32 = sqlx::query_scalar("SELECT 1")
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    assert_eq!(one, 1);
+}
+
+#[tokio::test]
+#[ignore = "requires REIN_TEST_DATABASE_URL (use ./scripts/test-connect.sh)"]
+async fn a_rotated_token_is_slimmed_but_still_catches_a_replay_until_it_expires() {
+    use chrono::TimeZone as _;
+
+    let state = test_state().await;
+    let phone = actor(&state, ConnectDeviceKind::Mobile, None).await;
+    let pool = state.store.pool();
+    let refresh = |token: String| {
+        let state = &state;
+        async move {
+            send(
+                state,
+                request(
+                    Method::POST,
+                    "/v1/auth/refresh",
+                    None,
+                    Some(serde_json::json!({"refresh_token": token})),
+                ),
+            )
+            .await
+        }
+    };
+
+    // A thief who copied the phone's refresh token uses it first.
+    let (status, stolen) = refresh(phone.refresh.clone()).await;
+    assert_eq!(status, StatusCode::OK);
+    let thief = stolen["refresh_token"].as_str().unwrap().to_owned();
+    let old_hash = rein_connect::crypto::hash_refresh_token(&phone.refresh);
+    // Eight days pass; the rotated row still carries what it was written with.
+    sqlx::query(
+        "UPDATE sessions SET rotated_at = now() - interval '8 days',
+                ip = '192.0.2.1', user_agent = 'rotation-test'
+         WHERE refresh_hash = $1",
+    )
+    .bind(&old_hash)
+    .execute(pool)
+    .await
+    .unwrap();
+
+    // The sweep's own cut-off; the whole sweep would also delete far-past rows
+    // other tests plant while they run.
+    let cut = rein_connect::retention::Cutoffs::at(Utc::now(), &state.config);
+    let tombstoned = state
+        .store
+        .tombstone_rotated_sessions(cut.tombstone_before)
+        .await
+        .unwrap();
+    assert!(tombstoned >= 1);
+    // A tombstone: the hash, family and expiry stay; the successor token, the
+    // address and the user agent are gone.
+    let (secret, ip, user_agent, still_valid): (
+        Option<Vec<u8>>,
+        Option<String>,
+        Option<String>,
+        bool,
+    ) = sqlx::query_as(
+        "SELECT successor_secret, ip, user_agent, expires_at > now()
+             FROM sessions WHERE refresh_hash = $1",
+    )
+    .bind(&old_hash)
+    .fetch_one(pool)
+    .await
+    .expect("a rotated row stays while its token could still be presented");
+    assert_eq!((secret, ip, user_agent), (None, None, None));
+    assert!(still_valid);
+
+    // On day eight the real phone presents its old token: that is a replay,
+    // and the thief's session family is revoked rather than the phone being
+    // told quietly that its token is unknown.
+    let (status, body) = refresh(phone.refresh.clone()).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert_eq!(body["code"], "refresh_reused");
+    let (status, _) = refresh(thief).await;
+    assert_eq!(
+        status,
+        StatusCode::UNAUTHORIZED,
+        "the thief's token is dead"
+    );
+
+    // A rotated row whose own token has expired goes with the expiry sweep,
+    // like any session; `the_retention_sweep_deletes_only_expired_state...`
+    // covers that.
+
+    let marker = Uuid::now_v7().to_string();
+    let rotated_long_ago = Utc.with_ymd_and_hms(1999, 6, 1, 0, 0, 0).unwrap();
+    let grace_cutoff = Utc.with_ymd_and_hms(2001, 1, 1, 0, 0, 0).unwrap();
+    // Push de-duplication rows go after a month untouched.
+    sqlx::query(
+        "INSERT INTO push_thread_states (user_id, thread_id, state, transition, updated_at)
+         VALUES ($1, $2, 'completed', 't', $3), ($1, $4, 'completed', 't', now())",
+    )
+    .bind(phone.user.id)
+    .bind(format!("{marker}-stale"))
+    .bind(rotated_long_ago)
+    .bind(format!("{marker}-fresh"))
+    .execute(pool)
+    .await
+    .unwrap();
+    assert!(
+        state
+            .store
+            .sweep_push_thread_states(grace_cutoff)
+            .await
+            .unwrap()
+            >= 1
+    );
+    let left: Vec<String> = sqlx::query_scalar(
+        "SELECT thread_id FROM push_thread_states WHERE thread_id LIKE $1 ORDER BY thread_id",
+    )
+    .bind(format!("{marker}%"))
+    .fetch_all(pool)
+    .await
+    .unwrap();
+    assert_eq!(left, vec![format!("{marker}-fresh")]);
+
+    // The indexes the sweep leans on exist and are valid.
+    for index in [
+        "sessions_expires_idx",
+        "sessions_replaced_by_idx",
+        "sessions_untombstoned_idx",
+        "device_authorizations_session_idx",
+        "audit_log_actor_device_idx",
+        "push_thread_states_updated_idx",
+    ] {
+        let valid: Option<bool> = sqlx::query_scalar(
+            "SELECT i.indisvalid FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid
+             WHERE c.relname = $1",
+        )
+        .bind(index)
+        .fetch_optional(pool)
+        .await
+        .unwrap();
+        assert_eq!(valid, Some(true), "{index} must exist and be valid");
+    }
 }
 
 #[tokio::test]
@@ -4357,6 +4538,191 @@ fn is_open(event: &rein_protocol::RelayServerEvent) -> bool {
 
 fn is_error(event: &rein_protocol::RelayServerEvent) -> bool {
     matches!(event, rein_protocol::RelayServerEvent::Error { .. })
+}
+
+/// Waits for the relay to close `socket`, skipping whatever it still sends.
+async fn closed_by_relay<S>(socket: &mut S) -> bool
+where
+    S: futures::Stream<
+            Item = Result<
+                tokio_tungstenite::tungstenite::Message,
+                tokio_tungstenite::tungstenite::Error,
+            >,
+        > + Unpin,
+{
+    use futures::StreamExt as _;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        match tokio::time::timeout_at(deadline, socket.next()).await {
+            Err(_) => return false,
+            Ok(None | Some(Err(_))) => return true,
+            Ok(Some(Ok(tokio_tungstenite::tungstenite::Message::Close(_)))) => return true,
+            Ok(Some(Ok(_))) => {}
+        }
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires REIN_TEST_DATABASE_URL (use ./scripts/test-connect.sh)"]
+async fn revoking_or_signing_out_a_device_closes_its_open_relay_sockets() {
+    use rein_protocol::{RelayFrame, RelayFrameKind, RelayServerEvent, RelayService};
+
+    let state = test_state().await;
+    let subject = Uuid::now_v7().to_string();
+    let owner = actor_with_subject(&state, ConnectDeviceKind::Daemon, Some("rv-a"), &subject).await;
+    let peer = actor_with_subject(&state, ConnectDeviceKind::Daemon, Some("rv-b"), &subject).await;
+    let phone = actor_with_subject(&state, ConnectDeviceKind::Mobile, None, &subject).await;
+    let laptop = actor_with_subject(&state, ConnectDeviceKind::Desktop, None, &subject).await;
+    let machine_a = owner.device.machine_id.expect("machine a");
+    let (base, server) = serve_relay(&state, std::future::pending()).await;
+    let mut a = relay_socket(&base, &owner).await;
+    let mut b = relay_socket(&base, &peer).await;
+    for socket in [&mut a, &mut b] {
+        next_event(socket, |event| {
+            matches!(event, RelayServerEvent::Snapshot { .. })
+        })
+        .await;
+    }
+    send_frame(
+        &mut b,
+        &RelayFrame::open_service(
+            "conn-revoked",
+            machine_a.to_string(),
+            RelayService::SecureMcp,
+        ),
+    )
+    .await;
+    next_event(&mut a, is_open).await;
+
+    // The phone removes computer B. Its socket closes at once, and A hears
+    // that the session B opened is over, instead of B relaying on with a
+    // revoked credential.
+    let (status, _) = send(
+        &state,
+        request(
+            Method::DELETE,
+            &format!("/v1/devices/{}", peer.device.id),
+            Some(&phone),
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert!(
+        closed_by_relay(&mut b).await,
+        "a revoked daemon's socket must close"
+    );
+    let closed = next_event(&mut a, |event| {
+        matches!(event, RelayServerEvent::Frame { frame } if frame.kind == RelayFrameKind::Close)
+    })
+    .await;
+    let RelayServerEvent::Frame { frame } = closed else {
+        unreachable!()
+    };
+    assert_eq!(frame.conn_id, "conn-revoked");
+    assert!(!state.relay.online(peer.device.id).await);
+    // Its old access token cannot reconnect.
+    let timestamp = Utc::now().timestamp();
+    let nonce = random_b64(16);
+    let proof = SigningKey::from_bytes(&peer.seed)
+        .sign(canonical_proof("GET", "/relay", timestamp, &nonce).as_bytes())
+        .to_bytes();
+    let again = tokio_tungstenite::connect_async(format!(
+        "{base}/relay?access_token={}&proof={}&timestamp={timestamp}&nonce={nonce}",
+        peer.access,
+        b64(&proof),
+    ))
+    .await;
+    assert!(again.is_err(), "a revoked device cannot open a new socket");
+
+    // Signing out closes the device's own sockets too, and nobody else's.
+    let mut laptop_socket = relay_socket(&base, &laptop).await;
+    let _phone_socket = relay_socket(&base, &phone).await;
+    for device in [laptop.device.id, phone.device.id] {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !state.relay.online(device).await {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the socket registers");
+    }
+    let (status, _) = send(
+        &state,
+        request(
+            Method::POST,
+            "/v1/auth/logout",
+            Some(&laptop),
+            Some(serde_json::json!({})),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert!(
+        closed_by_relay(&mut laptop_socket).await,
+        "a signed-out device's socket must close"
+    );
+    assert!(state.relay.online(phone.device.id).await);
+    assert!(state.relay.online(owner.device.id).await);
+    server.abort();
+}
+
+#[tokio::test]
+#[ignore = "requires REIN_TEST_DATABASE_URL (use ./scripts/test-connect.sh)"]
+async fn a_socket_revoked_between_its_check_and_its_registration_still_closes() {
+    let state = test_state().await;
+    let subject = Uuid::now_v7().to_string();
+    let phone = actor_with_subject(&state, ConnectDeviceKind::Mobile, None, &subject).await;
+    let laptop = actor_with_subject(&state, ConnectDeviceKind::Desktop, None, &subject).await;
+    let (base, server) = serve_relay(&state, std::future::pending()).await;
+
+    // The laptop's socket passes its credential check, then waits before it
+    // registers: the window a revocation can fall into.
+    let hold = state.relay.hold_next_registration();
+    let connecting = tokio::spawn({
+        let base = base.clone();
+        let laptop_seed = laptop.seed;
+        let access = laptop.access.clone();
+        async move {
+            let timestamp = Utc::now().timestamp();
+            let nonce = random_b64(16);
+            let proof = SigningKey::from_bytes(&laptop_seed)
+                .sign(canonical_proof("GET", "/relay", timestamp, &nonce).as_bytes())
+                .to_bytes();
+            tokio_tungstenite::connect_async(format!(
+                "{base}/relay?access_token={access}&proof={}&timestamp={timestamp}&nonce={nonce}",
+                b64(&proof),
+            ))
+            .await
+            .expect("the upgrade itself succeeds")
+            .0
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(5), hold.reached.notified())
+        .await
+        .expect("the socket reached registration");
+
+    // The phone removes the laptop now; its disconnect finds no socket yet.
+    let (status, _) = send(
+        &state,
+        request(
+            Method::DELETE,
+            &format!("/v1/devices/{}", laptop.device.id),
+            Some(&phone),
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    hold.release.notify_one();
+
+    let mut socket = connecting.await.unwrap();
+    assert!(
+        closed_by_relay(&mut socket).await,
+        "a socket revoked before it registered must still close"
+    );
+    assert!(!state.relay.online(laptop.device.id).await);
+    server.abort();
 }
 
 #[tokio::test]
