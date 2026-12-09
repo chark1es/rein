@@ -11,8 +11,10 @@ import {
   MAX_INDEXED_FILES,
   readWorkspaceFilesCache,
   useWorkspaceFiles,
+  WORKSPACE_INDEXES_MAX,
   WorkspaceFilesContext,
   walkWorkspace,
+  workspaceIndexCount,
 } from "./workspaceFiles";
 
 function file(path: string): FileEntry {
@@ -303,5 +305,24 @@ describe("workspace file hook", () => {
     expect(states[firstNewRender]).toMatchObject({ files: [], loading: true, error: null });
     await waitFor(() => expect(result.current.files).toEqual(["only-in-two.ts"]));
     expect(result.current.loading).toBe(false);
+  });
+});
+
+describe("workspace indexes kept", () => {
+  it("keeps the most recently indexed few, not every workspace ever opened", async () => {
+    clearWorkspaceFilesCache();
+    const lister = async ({ path }: { path: string }): Promise<FsListing> => ({
+      workspace: "/w",
+      path,
+      entries: path === "" ? [file("a.ts")] : [],
+      truncated: false,
+    });
+    for (let index = 0; index < WORKSPACE_INDEXES_MAX * 3; index += 1) {
+      await loadWorkspaceFiles({ host: "h", workspace: `/w${index}` }, lister);
+    }
+    expect(workspaceIndexCount()).toBe(WORKSPACE_INDEXES_MAX);
+    const newest = `/w${WORKSPACE_INDEXES_MAX * 3 - 1}`;
+    expect(readWorkspaceFilesCache({ host: "h", workspace: newest })?.files).toEqual(["a.ts"]);
+    expect(readWorkspaceFilesCache({ host: "h", workspace: "/w0" })).toBeNull();
   });
 });

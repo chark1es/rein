@@ -10,6 +10,7 @@ import {
   mergeReferences,
   parseReferences,
   readReferences,
+  referenceMemorySizes,
   referencesKey,
   resetReferenceMemory,
   serializeMessage,
@@ -154,6 +155,25 @@ describe("chips with the draft", () => {
       url: `u${index}`,
     }));
     expect(mergeReferences([threadRef], many)).toHaveLength(MAX_REFERENCES);
+  });
+
+  it("forgets a draft with no chips once no composer shows it", () => {
+    resetReferenceMemory();
+    const before = referenceMemorySizes();
+    for (let index = 0; index < 50; index += 1) {
+      const key = referencesKey("thread", "h", `thr_visit_${index}`);
+      const unsubscribe = subscribeReferences(key, () => undefined);
+      readReferences(key);
+      unsubscribe();
+    }
+    expect(referenceMemorySizes()).toEqual(before);
+
+    // A draft with chips keeps them: storage may have refused the write.
+    const kept = referencesKey("thread", "h", "thr_kept");
+    const unsubscribe = subscribeReferences(kept, () => undefined);
+    writeReferences(kept, [threadRef]);
+    unsubscribe();
+    expect(readReferences(kept)).toEqual([threadRef]);
   });
 
   it("follow another tab's write and a cleared storage", () => {

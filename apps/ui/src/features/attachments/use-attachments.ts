@@ -113,6 +113,38 @@ export type AttachmentDrafts = {
 const draftsByThread = new Map<string, DraftTask[]>();
 /** Keys this session already read from storage; memory is the truth after that. */
 const hydrated = new Set<string>();
+
+/**
+ * Keys remembered as read. Past this, the oldest key with nothing in memory
+ * and no write on its way is forgotten: storage holds nothing for it either,
+ * so reading it again later finds the same nothing.
+ */
+export const HYDRATED_KEYS_MAX = 500;
+
+/** No tray: one shared empty list, so an empty tray keeps its identity. */
+const NO_TASKS: DraftTask[] = [];
+
+function markHydrated(key: string): void {
+  hydrated.delete(key);
+  hydrated.add(key);
+  if (hydrated.size <= HYDRATED_KEYS_MAX) return;
+  for (const old of hydrated) {
+    if (hydrated.size <= HYDRATED_KEYS_MAX) break;
+    if (old === key || draftsByThread.has(old) || persistTimers.has(old)) continue;
+    hydrated.delete(old);
+  }
+}
+
+/** A tray's tasks, or no entry at all once it is empty. */
+function putTray(key: string, tasks: DraftTask[]): void {
+  if (tasks.length === 0) draftsByThread.delete(key);
+  else draftsByThread.set(key, tasks);
+}
+
+/** Trays held and keys remembered as read; for tests. */
+export function trayMemorySizes(): { trays: number; hydrated: number } {
+  return { trays: draftsByThread.size, hydrated: hydrated.size };
+}
 let taskCounter = 0;
 /** Mounted trays, told when a tray changes from outside (a clear, a move, a check). */
 const trayListeners = new Set<() => void>();
@@ -438,7 +470,7 @@ export function discardAttachmentDrafts(trayKey: string, keys: readonly string[]
     kept.push(task);
   }
   if (kept.length === tasks.length) return;
-  draftsByThread.set(trayKey, kept);
+  putTray(trayKey, kept);
   persistNow(trayKey);
   notifyTrays();
 }
@@ -451,7 +483,7 @@ export function discardAttachmentDrafts(trayKey: string, keys: readonly string[]
  */
 function hydrate(key: string): void {
   if (hydrated.has(key)) return;
-  hydrated.add(key);
+  markHydrated(key);
   if (draftsByThread.has(key) || !isPersistentTrayKey(key)) return;
   const stored = store.read(key);
   if (!stored) return;
@@ -520,7 +552,7 @@ export function clearAttachmentDrafts(match: (key: string) => boolean): void {
     if (timer !== undefined) clearTimeout(timer);
     persistTimers.delete(key);
     store.remove(key);
-    hydrated.add(key);
+    markHydrated(key);
   }
   if (changed) notifyTrays();
 }
@@ -548,7 +580,7 @@ export function useAttachmentDrafts(
   const [, setRevision] = useState(0);
   const inputRef = useRef<HTMLInputElement | null>(null);
   hydrate(threadId);
-  const tasks = draftsByThread.get(threadId) ?? [];
+  const tasks = draftsByThread.get(threadId) ?? NO_TASKS;
   const refresh = useCallback(() => setRevision((value) => value + 1), []);
   useEffect(() => {
     trayListeners.add(refresh);
@@ -569,8 +601,8 @@ export function useAttachmentDrafts(
 
   const setTasks = useCallback(
     (next: DraftTask[] | ((current: DraftTask[]) => DraftTask[])) => {
-      const current = draftsByThread.get(threadId) ?? [];
-      draftsByThread.set(threadId, typeof next === "function" ? next(current) : next);
+      const current = draftsByThread.get(threadId) ?? NO_TASKS;
+      putTray(threadId, typeof next === "function" ? next(current) : next);
       schedulePersist(threadId);
       refresh();
     },

@@ -4,7 +4,13 @@ import { act, cleanup, render } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import type { Attachment } from "@/gen";
-import { clearAttachmentDrafts, useAttachmentDrafts } from "./use-attachments";
+import {
+  clearAttachmentDrafts,
+  discardAttachmentDrafts,
+  HYDRATED_KEYS_MAX,
+  trayMemorySizes,
+  useAttachmentDrafts,
+} from "./use-attachments";
 
 const picker = vi.hoisted(() => ({ answer: null as null | ((files: File[]) => void) }));
 
@@ -106,5 +112,26 @@ describe("separate trays", () => {
     expect(latest?.tasks).toHaveLength(0);
     view.rerender(<Probe threadId="new-thread:host_a/slot" />);
     expect(latest?.tasks).toHaveLength(0);
+  });
+});
+
+describe("tray memory", () => {
+  it("holds no entry for a tray once it is empty", () => {
+    render(<Probe threadId="thread_tray_empty" />);
+    act(() => {
+      latest?.restore([attachment(1)]);
+    });
+    const held = trayMemorySizes().trays;
+    const key = latest?.tasks[0]?.key;
+    act(() => discardAttachmentDrafts("thread_tray_empty", key ? [key] : []));
+    expect(trayMemorySizes().trays).toBe(held - 1);
+  });
+
+  it("remembers a bounded number of trays it looked up and found empty", () => {
+    const view = render(<Probe threadId="thread_visit_0" />);
+    for (let index = 1; index < HYDRATED_KEYS_MAX * 2; index += 1) {
+      view.rerender(<Probe threadId={`thread_visit_${index}`} />);
+    }
+    expect(trayMemorySizes().hydrated).toBeLessThanOrEqual(HYDRATED_KEYS_MAX);
   });
 });

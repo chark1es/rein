@@ -14,6 +14,11 @@ is a test or a CI check that fails when a change makes it worse (ADR-114).
 | Daemon write path | `crates/rein-daemon/src/threads/tests/write_path.rs` | A reply streamed as 10,000 chunks costs over 100 journal commits, 20 thread-row writes or 20 summaries, or the journaled text differs from what was streamed (ADR-124). |
 | Idle threads on the tick | `write_path.rs` (`a_quiet_settled_thread_is_left_to_the_slow_lane`) | A settled thread that waits on nothing is re-checked on a tick between slow-lane passes. |
 | Journal storage | `crates/rein-core/src/store/sqlite.rs`, `crates/rein-daemon/src/journal.rs` tests | The journal opens without write-ahead logging, an unchanged thread row is rewritten, a replaced summary below the horizon survives compaction, or the auto-resume check decodes finished schedules. |
+| Hidden-window event queue | `apps/ui/src/lib/store/appStore.flush.test.ts` | A hidden window waits for an animation frame to fold live events, or its queue passes 512 events. |
+| Unclaimed binary frames | `apps/ui/src/features/attachments/frames.test.ts` | Terminal output is held for no listener, or held frames pass 2,048 frames, 32 MB or 10 seconds per connection. |
+| Saving a streaming thread | `apps/ui/src/lib/store/cache/threadCache.test.ts` | A save redacts more than the turns that changed, or its byte count differs from the saved JSON. |
+| Fork lookup | `apps/ui/src/lib/fork.test.ts` | Finding the newest forkable turn reads each row more than a fixed number of times. |
+| Secure transport tick | `apps/ui/src/lib/client/secure.test.ts` | A quiet connection ticks faster than every 250 ms (500 ms hidden), or traffic does not bring the 50 ms tick back. |
 | Startup bundle | `apps/ui/scripts/bundle-report.mjs`, budget in `apps/ui/scripts/bundle-budget.json`; tested by `apps/ui/src/test/bundleReport.test.ts` | What `index.html` loads before the app draws passes the gzip budget, or the report could not find the files it names. |
 
 Run the bundle report after a build:
@@ -54,11 +59,15 @@ otherwise load it lazily (see below).
   (ADR-101). A thread waiting on the person (an approval, a question, a guest, a queued edit, a
   message not yet confirmed) is never dropped. A dropped thread opens from the device's saved copy
   while the live copy loads.
+- **Nothing grows while the app is left open (ADR-126).** A hidden window folds live events on a
+  timer instead of waiting for frames it never gets. Binary frames, IDE workspaces, the saved
+  copy's bookkeeping and the small per-thread memories are capped or dropped with what they
+  describe, and clocks, polls and the secure transport's tick slow down or stop when nothing is
+  shown or moving.
 - **A thread opens where you left it.** The stream is keyed by thread: another thread opens at its
   end, and one you go back to lands on the turn you left, measured rows included. Places are kept
   per computer and anchored to a row, so a thread whose log changed meanwhile never lands on
   another turn or past its end.
-
 - **The daemon writes in batches.** Streamed text is gathered for up to 50 ms before it is
   journaled, so a reply costs a few commits a second; the journal runs in write-ahead-log mode
   and does not wait for the disk on every commit; a thread row and its summary are written only

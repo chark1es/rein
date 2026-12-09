@@ -140,14 +140,18 @@ export function IdePane() {
   const threads = useApp((state) => state.threads);
   const hosts = useApp((state) => state.hosts);
   const route = useApp((state) => state.ui.route);
-  const logs = useApp((state) => state.logs);
   const selectedThread = useApp((state) => state.ui.selectedThreadId);
   const connection = useApp((state) => state.connection.status);
   const terminalOpen = useApp((state) => state.ui.layout.terminalOpen);
   const offline = connection !== "online";
 
   const thread = activeThread(threads, selectedThread);
-  const latestTurn = thread ? (latestRealTurn(logs[thread.thread_id]?.turns)?.id ?? null) : null;
+  // Only the newest turn's id: a streamed token changes a log, not this, so
+  // the IDE is not drawn again for it.
+  const threadId = thread?.thread_id ?? null;
+  const latestTurn = useApp((state) =>
+    threadId ? (latestRealTurn(state.logs[threadId]?.turns)?.id ?? null) : null,
+  );
   const workspace = useMemo(() => workspaceFor(thread, latestTurn), [thread, latestTurn]);
 
   const session = useIdeSession(workspace);

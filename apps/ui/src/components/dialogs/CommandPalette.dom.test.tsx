@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { Profiler } from "react";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 
 import type { ThreadSummary } from "@/gen";
@@ -166,6 +167,44 @@ describe("CommandPalette fork from latest turn", () => {
     expect(item.hasAttribute("data-disabled")).toBe(false);
     fireEvent.click(item);
     await waitFor(() => expect(forkThread).toHaveBeenCalledWith("thread_1", "turn_1"));
+  });
+});
+
+describe("CommandPalette while closed", () => {
+  afterEach(cleanup);
+
+  it("draws nothing again while a reply streams into the open thread", () => {
+    store.setState({
+      ...getState(),
+      threads: { thread_1: summary },
+      logs: { thread_1: { ...createThreadLog(), loaded: true, turns: [turn()] } },
+      ui: { ...getState().ui, route: { kind: "thread", threadId: "thread_1" }, paletteOpen: false },
+    });
+    let commits = 0;
+    render(
+      <Profiler id="palette" onRender={() => (commits += 1)}>
+        <CommandPalette />
+      </Profiler>,
+    );
+    const before = commits;
+    act(() => {
+      for (let token = 0; token < 20; token += 1) {
+        const state = getState();
+        const log = state.logs.thread_1;
+        if (!log) throw new Error("no log");
+        store.setState({
+          ...state,
+          threads: { thread_1: { ...summary, last_activity: `2026-01-01T00:00:${token}Z` } },
+          logs: { thread_1: { ...log, turns: [turn({ status: "running" })] } },
+        });
+      }
+    });
+    expect(commits).toBe(before);
+
+    // Opening it shows the thread as it is now.
+    act(() => store.setState({ ...getState(), ui: { ...getState().ui, paletteOpen: true } }));
+    expect(commits).toBeGreaterThan(before);
+    expect(forkItem().hasAttribute("data-disabled")).toBe(true);
   });
 });
 

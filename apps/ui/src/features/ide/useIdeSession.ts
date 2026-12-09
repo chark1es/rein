@@ -32,6 +32,7 @@ import {
   type TabState,
   updateTab,
 } from "./tabs";
+import { IdeWorkspaceCache } from "./workspaceCache";
 
 export type WorkspaceOption = {
   path: string;
@@ -205,7 +206,12 @@ const PREFERRED_FILES = [
 ];
 
 /** Open tabs belong to a project, not to the editor component's lifetime. */
-const IDE_CACHE = new Map<string, IdeState>();
+const IDE_CACHE = new IdeWorkspaceCache();
+
+/** The IDE's remembered workspaces; for tests. */
+export function ideCacheForTests(): IdeWorkspaceCache {
+  return IDE_CACHE;
+}
 const projectKey = (host: string, path: string) => `${host}\u0000${path}`;
 
 /**
@@ -305,13 +311,15 @@ export function useIdeSession(workspace: WorkspaceOption | null) {
   // -------------------------------------------------------------------
 
   const readInto = useCallback(
-    async (path: string, line: number | null = null) => {
+    async (path: string, line: number | null = null, activate = true) => {
       const target = workspaceRef.current;
       if (!target) return;
-      setState((current) => ({
-        ...current,
-        tabs: openTab(current.tabs, path),
-      }));
+      if (activate) {
+        setState((current) => ({
+          ...current,
+          tabs: openTab(current.tabs, path),
+        }));
+      }
       try {
         const response = await getClient().request({
           type: "fs_read",
@@ -1221,6 +1229,11 @@ export function useIdeSession(workspace: WorkspaceOption | null) {
         treeError: null,
       });
       if (cached.listings[""] === undefined) void loadListing("");
+      // A workspace left long enough ago kept only its tabs: their files are
+      // read again, in place, without changing which one is in front.
+      for (const tab of cached.tabs.tabs) {
+        if (tab.loading && !tab.error) void readInto(tab.path, null, false);
+      }
       if (interrupted) {
         const resume = resumeDiffRef.current;
         // A list that was still out resumes the file it was started for. Its
@@ -1262,7 +1275,7 @@ export function useIdeSession(workspace: WorkspaceOption | null) {
     }
     const release = retainWorkspaceWatch(workspaceHost, workspacePath);
     return release;
-  }, [workspaceKey, workspacePath, workspaceHost, loadListing]);
+  }, [workspaceKey, workspacePath, workspaceHost, loadListing, readInto]);
 
   useEffect(() => {
     if (!workspace?.threadId || !workspace.turnId) {

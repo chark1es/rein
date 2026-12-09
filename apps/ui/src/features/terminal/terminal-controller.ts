@@ -56,6 +56,13 @@ export type TerminalControllerOptions = {
 const RESIZE_DEBOUNCE_MS = 120;
 
 /**
+ * Output frames held while the terminal opens, before the attach says where
+ * the stream starts. The attach snapshot carries the screen, so frames past
+ * this are dropped and a resync snapshot draws it whole again.
+ */
+export const PENDING_FRAMES_MAX = 512;
+
+/**
  * Owns one xterm instance and its daemon session (ADR-007).
  *
  * Input and output use binary frames; resize is a JSON request so the daemon
@@ -81,6 +88,8 @@ export class TerminalController {
   private resizeTimer: ReturnType<typeof setTimeout> | null = null;
   private ackTimer: ReturnType<typeof setTimeout> | null = null;
   private disposed = false;
+  /** Opening failed: nothing will apply held frames, so none are held. */
+  private failed = false;
   private onStatus: ((status: TerminalStatus) => void) | undefined;
   private onShell: ((shell: string) => void) | undefined;
   private onTitle: ((title: string) => void) | undefined;
@@ -173,9 +182,18 @@ export class TerminalController {
         cols,
         rows,
       });
-      if (this.disposed) return;
+      if (this.disposed) {
+        // The view went away while the terminal was being opened: the
+        // daemon's terminal has no viewer to close it later, so close it now.
+        void options.client
+          .request({ type: "terminal_close", terminal_id: opened.terminal.terminal_id })
+          .catch(() => undefined);
+        return;
+      }
       this.terminalId = opened.terminal.terminal_id;
       this.streamId = opened.terminal.stream_id;
+      // Frames of another stream were held before this one was known.
+      this.pending = this.pending.filter((frame) => frame.streamId === this.streamId);
       this.onShell?.(opened.terminal.shell);
 
       const attached = await options.client.request({
@@ -199,9 +217,16 @@ export class TerminalController {
       this.emit({ phase: "attached", message: attached.terminal.shell });
       term.focus();
     } catch (error) {
+      this.pending = [];
       if (this.disposed) return;
+      this.failed = true;
       this.fail(error);
     }
+  }
+
+  /** Frames held for the attach; for tests. */
+  pendingFrameCount(): number {
+    return this.pending.length;
   }
 
   /**
@@ -265,6 +290,7 @@ export class TerminalController {
     this.resizeObserver = null;
     this.themeObserver = null;
 
+    this.pending = [];
     const client = this.client;
     const terminalId = this.terminalId;
     this.term?.dispose();
@@ -330,12 +356,28 @@ export class TerminalController {
         const frame = decodeBinaryFrame(data);
         if (!frame) return;
         if (!this.tracker) {
-          this.pending.push(frame);
+          this.hold(frame);
           return;
         }
         this.applyFrame(frame);
       }),
     );
+  }
+
+  /**
+   * Holds a frame that arrived before the attach. The socket carries every
+   * binary stream (other terminals, attachments), so only this terminal's
+   * output is held, and only while the open can still succeed.
+   */
+  private hold(frame: BinaryFrame): void {
+    if (this.disposed || this.failed) return;
+    if (frame.kind !== BinaryKind.PtyOutput && frame.kind !== BinaryKind.PtySnapshot) return;
+    // Before the open answers, the stream id is not known yet.
+    if (this.streamId !== 0 && frame.streamId !== this.streamId) return;
+    this.pending.push(frame);
+    if (this.pending.length > PENDING_FRAMES_MAX) {
+      this.pending.splice(0, this.pending.length - PENDING_FRAMES_MAX);
+    }
   }
 
   private bindTerminalEvents(): void {
