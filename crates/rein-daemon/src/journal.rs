@@ -3054,9 +3054,10 @@ impl Journal for SqliteJournal {
         }
         // The table's rows are the current ones; an older daemon's map in the
         // row only fills in turns the table does not have yet.
-        let turns = sqlx::query("SELECT thread_id, turn_id, record_json FROM daemon_provider_turns")
-            .fetch_all(&self.pool)
-            .await?;
+        let turns =
+            sqlx::query("SELECT thread_id, turn_id, record_json FROM daemon_provider_turns")
+                .fetch_all(&self.pool)
+                .await?;
         if !turns.is_empty() {
             let index: HashMap<String, usize> = metas
                 .iter()
@@ -5408,10 +5409,16 @@ mod tests {
     async fn an_append_with_unchanged_metadata_writes_no_thread_row() {
         let journal = SqliteJournal::in_memory().await.unwrap();
         let mut one = meta("th_rows_once");
-        journal.append(&one, &[], &[delta("th_rows_once", "a")]).await.unwrap();
+        journal
+            .append(&one, &[], &[delta("th_rows_once", "a")])
+            .await
+            .unwrap();
         let before = journal.write_counts();
         for _ in 0..50 {
-            journal.append(&one, &[], &[delta("th_rows_once", "b")]).await.unwrap();
+            journal
+                .append(&one, &[], &[delta("th_rows_once", "b")])
+                .await
+                .unwrap();
         }
         let after = journal.write_counts();
         assert_eq!(after.thread_rows, before.thread_rows, "no row rewrites");
@@ -5438,7 +5445,12 @@ mod tests {
         let mut one = meta("th_direct");
         one.handoff_pending = true;
         journal.upsert_thread(&one).await.unwrap();
-        assert!(journal.clear_handoff_pending(&one.thread_id, 0).await.unwrap());
+        assert!(
+            journal
+                .clear_handoff_pending(&one.thread_id, 0)
+                .await
+                .unwrap()
+        );
         let rows = journal.write_counts().thread_rows;
         journal.append(&one, &[], &[]).await.unwrap();
         assert_eq!(journal.write_counts().thread_rows, rows + 1);
@@ -5489,13 +5501,17 @@ mod tests {
             .unwrap();
 
         // A restarted daemon: nothing cached.
-        let restarted = SqliteJournal::from_store(journal.store.clone()).await.unwrap();
+        let restarted = SqliteJournal::from_store(journal.store.clone())
+            .await
+            .unwrap();
         let mut loaded = restarted.list_threads().await.unwrap().remove(0);
         assert_eq!(loaded.provider_turns, one.provider_turns);
         loaded.provider_turns.insert("t3".into(), boundary("t3"));
         restarted.upsert_thread(&loaded).await.unwrap();
         assert_eq!(stored_row_turns(&restarted, "th_legacy_turns").await, None);
-        let again = SqliteJournal::from_store(journal.store.clone()).await.unwrap();
+        let again = SqliteJournal::from_store(journal.store.clone())
+            .await
+            .unwrap();
         assert_eq!(
             again.list_threads().await.unwrap()[0].provider_turns,
             loaded.provider_turns
@@ -5561,7 +5577,10 @@ mod tests {
                 _ => None,
             })
             .collect();
-        assert_eq!(text, "text 0 text 1 text 2 text 3 text 4 ", "no text is lost");
+        assert_eq!(
+            text, "text 0 text 1 text 2 text 3 text 4 ",
+            "no text is lost"
+        );
         let titles: Vec<&str> = one_events
             .iter()
             .filter_map(|wire| match &wire.event {
@@ -5579,15 +5598,12 @@ mod tests {
 
         // A replay from any cursor still ends at each thread's newest summary.
         let replay = journal.read_wire_since_global(0).await.unwrap();
-        let last_one = replay
-            .iter()
-            .rev()
-            .find_map(|wire| match &wire.event {
-                Event::ThreadUpserted(summary) if summary.thread_id.as_str() == "th_compact_one" => {
-                    Some(summary.title.clone())
-                }
-                _ => None,
-            });
+        let last_one = replay.iter().rev().find_map(|wire| match &wire.event {
+            Event::ThreadUpserted(summary) if summary.thread_id.as_str() == "th_compact_one" => {
+                Some(summary.title.clone())
+            }
+            _ => None,
+        });
         assert_eq!(last_one.as_deref(), Some("one latest"));
     }
 
@@ -5599,9 +5615,9 @@ mod tests {
         let rows = sqlx::query(&format!("EXPLAIN QUERY PLAN {REPLACED_SUMMARIES}"))
             .bind(10_i64)
             .bind(5_i64)
-        .fetch_all(&journal.pool)
-        .await
-        .unwrap();
+            .fetch_all(&journal.pool)
+            .await
+            .unwrap();
         let details: Vec<String> = rows
             .iter()
             .map(|row| row.try_get::<String, _>("detail").unwrap())

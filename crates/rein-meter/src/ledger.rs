@@ -1681,7 +1681,10 @@ mod tests {
             } else {
                 ResumeState::Cancelled
             };
-            store.upsert_schedule(&schedule(index, state)).await.unwrap();
+            store
+                .upsert_schedule(&schedule(index, state))
+                .await
+                .unwrap();
         }
         let live = schedule(1000, ResumeState::Waiting);
         store.upsert_schedule(&live).await.unwrap();
