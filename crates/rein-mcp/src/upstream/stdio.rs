@@ -16,7 +16,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use serde_json::{Value, json};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, Command};
 use tokio::sync::{Mutex, broadcast, oneshot};
 use tokio::task::JoinHandle;
@@ -242,10 +242,20 @@ async fn read_stdout(
     name: String,
     events: broadcast::Sender<UpstreamEvent>,
 ) {
-    let mut lines = BufReader::new(stdout).lines();
+    let mut reader = BufReader::new(stdout);
+    let mut buffer = Vec::new();
     loop {
-        match lines.next_line().await {
-            Ok(Some(line)) => {
+        match super::read_bounded_line(&mut reader, &mut buffer, super::MAX_MESSAGE_BYTES).await {
+            Ok(super::BoundedLine::TooLong) => {
+                // Not buffered: a request waiting for it times out as usual.
+                tracing::warn!(
+                    server = %name,
+                    max = super::MAX_MESSAGE_BYTES,
+                    "dropped a message from the child that was too large"
+                );
+            }
+            Ok(super::BoundedLine::Line) => {
+                let line = String::from_utf8_lossy(&buffer);
                 if line.trim().is_empty() {
                     continue;
                 }
@@ -289,7 +299,7 @@ async fn read_stdout(
                     }
                 }
             }
-            Ok(None) => break,
+            Ok(super::BoundedLine::End) => break,
             Err(error) => {
                 tracing::debug!(server = %name, %error, "child stdout read failed");
                 break;
@@ -318,8 +328,18 @@ fn emit_list_changed(events: &broadcast::Sender<UpstreamEvent>, name: &str, meth
 }
 
 async fn read_stderr(stderr: tokio::process::ChildStderr, name: String) {
-    let mut lines = BufReader::new(stderr).lines();
-    while let Ok(Some(line)) = lines.next_line().await {
-        tracing::debug!(server = %name, "mcp stderr: {line}");
+    // Only logged, so a line is capped far lower than a message.
+    let mut reader = BufReader::new(stderr);
+    let mut buffer = Vec::new();
+    loop {
+        match super::read_bounded_line(&mut reader, &mut buffer, 16 * 1024).await {
+            Ok(super::BoundedLine::Line) => {
+                tracing::debug!(server = %name, "mcp stderr: {}", String::from_utf8_lossy(&buffer));
+            }
+            Ok(super::BoundedLine::TooLong) => {
+                tracing::debug!(server = %name, "mcp stderr: (a line too long to log)");
+            }
+            Ok(super::BoundedLine::End) | Err(_) => break,
+        }
     }
 }

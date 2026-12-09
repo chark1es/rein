@@ -22,7 +22,6 @@ use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use serde_json::{Value, json};
-use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 
 use crate::hub::{HubError, McpHub};
@@ -42,8 +41,8 @@ pub type ResourceMetadata = Arc<dyn Fn() -> Option<String> + Send + Sync>;
 pub struct McpServerState {
     /// The hub that owns every operation.
     pub hub: Arc<McpHub>,
-    /// Cancellation tokens for in-flight tool calls, keyed by request id.
-    inflight: Arc<Mutex<HashMap<String, CancellationToken>>>,
+    /// Cancellation tokens for in-flight tool calls.
+    inflight: Inflight,
     /// The protected-resource metadata to name on a `401`, when this daemon
     /// serves OAuth. The supplier reads the switch and the bound address when
     /// the request is answered, so it follows both.
@@ -57,7 +56,7 @@ impl McpServerState {
     pub fn new(hub: Arc<McpHub>) -> Self {
         Self {
             hub,
-            inflight: Arc::new(Mutex::new(HashMap::new())),
+            inflight: Inflight::default(),
             resource_metadata: Arc::new(RwLock::new(None)),
             tool_admission: Arc::new(RwLock::new(None)),
         }
@@ -294,8 +293,10 @@ async fn dispatch(
     };
     match incoming {
         jsonrpc::Incoming::Notification { method, params } => {
-            if method == "notifications/cancelled" {
-                cancel(&state.inflight, &params).await;
+            if method == "notifications/cancelled"
+                && let Some(request_id) = params.get("requestId")
+            {
+                state.inflight.cancel(&session.session_id, request_id);
             }
             None
         }
@@ -313,13 +314,89 @@ async fn dispatch(
     }
 }
 
-async fn cancel(inflight: &Mutex<HashMap<String, CancellationToken>>, params: &Value) {
-    let Some(request_id) = params.get("requestId") else {
-        return;
-    };
-    let key = request_id.to_string();
-    if let Some(token) = inflight.lock().await.remove(&key) {
-        token.cancel();
+/// In-flight tool calls, keyed by session and JSON-RPC id (ADR-127).
+///
+/// Two sessions may both use id `1`, so the id alone would let one cancel or
+/// overwrite the other's call. Each entry is owned by an [`InflightGuard`]
+/// that removes it when the call ends, including when the HTTP request is
+/// dropped mid-call (the client went away), which used to leave the entry
+/// behind for good.
+#[derive(Clone, Default)]
+struct Inflight {
+    calls: Arc<std::sync::Mutex<HashMap<(String, String), (u64, CancellationToken)>>>,
+    next: Arc<std::sync::atomic::AtomicU64>,
+}
+
+impl Inflight {
+    fn calls(
+        &self,
+    ) -> std::sync::MutexGuard<'_, HashMap<(String, String), (u64, CancellationToken)>> {
+        self.calls
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Records a call and returns its token and the guard that forgets it.
+    fn register(&self, session: &str, id: &Value) -> (CancellationToken, InflightGuard) {
+        let token = CancellationToken::new();
+        let key = (session.to_owned(), id.to_string());
+        let generation = self.next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.calls()
+            .insert(key.clone(), (generation, token.clone()));
+        let guard = InflightGuard {
+            inflight: self.clone(),
+            key,
+            generation,
+            token: token.clone(),
+            finished: false,
+        };
+        (token, guard)
+    }
+
+    /// Cancels one session's call, if it is still running.
+    fn cancel(&self, session: &str, id: &Value) {
+        let key = (session.to_owned(), id.to_string());
+        if let Some((_, token)) = self.calls().remove(&key) {
+            token.cancel();
+        }
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.calls().len()
+    }
+}
+
+/// Forgets one in-flight call when dropped. A call that did not finish (its
+/// request was dropped) is cancelled too, so work it started stops.
+struct InflightGuard {
+    inflight: Inflight,
+    key: (String, String),
+    generation: u64,
+    token: CancellationToken,
+    finished: bool,
+}
+
+impl InflightGuard {
+    fn finish(mut self) {
+        self.finished = true;
+    }
+}
+
+impl Drop for InflightGuard {
+    fn drop(&mut self) {
+        let mut calls = self.inflight.calls();
+        // A later call that reused the key owns the entry now.
+        if calls
+            .get(&self.key)
+            .is_some_and(|(generation, _)| *generation == self.generation)
+        {
+            calls.remove(&self.key);
+        }
+        drop(calls);
+        if !self.finished {
+            self.token.cancel();
+        }
     }
 }
 
@@ -431,13 +508,7 @@ async fn call_tool(
         .unwrap_or_else(|| json!({}));
     let scope = session.scope.clone();
     let (server, _) = names::split_qualified(name).unwrap_or(("", name));
-    let cancel = CancellationToken::new();
-    let key = id.to_string();
-    state
-        .inflight
-        .lock()
-        .await
-        .insert(key.clone(), cancel.clone());
+    let (cancel, guard) = state.inflight.register(&session.session_id, id);
     let mut context = ToolCallContext::new(scope.clone(), server, TOOL_TIMEOUT)
         .with_cancel(cancel)
         .with_admission(admission);
@@ -450,7 +521,7 @@ async fn call_tool(
         // completes in one HTTP response, which is what Streamable HTTP allows.
     }
     let result = state.hub.call_tool(&scope, name, arguments, &context).await;
-    state.inflight.lock().await.remove(&key);
+    guard.finish();
     if let Some(progress) = context.progress.take() {
         drop(progress);
     }
@@ -467,5 +538,53 @@ fn hub_error(error: HubError) -> RpcErrorObject {
         HubError::Tool(error) => RpcErrorObject::new(error.code, error.message),
         HubError::Upstream(crate::upstream::UpstreamError::Rpc(error)) => error,
         other => RpcErrorObject::new(jsonrpc::INTERNAL_ERROR, other.to_string()),
+    }
+}
+
+#[cfg(test)]
+mod inflight_tests {
+    use super::*;
+
+    #[test]
+    fn a_dropped_request_forgets_and_cancels_its_call() {
+        let inflight = Inflight::default();
+        let (token, guard) = inflight.register("session-a", &json!(1));
+        assert_eq!(inflight.len(), 1);
+        // The HTTP request went away mid-call: its future, and the guard
+        // with it, is dropped without finishing.
+        drop(guard);
+        assert_eq!(inflight.len(), 0);
+        assert!(token.is_cancelled());
+    }
+
+    #[test]
+    fn a_finished_call_is_forgotten_without_being_cancelled() {
+        let inflight = Inflight::default();
+        let (token, guard) = inflight.register("session-a", &json!("x"));
+        guard.finish();
+        assert_eq!(inflight.len(), 0);
+        assert!(!token.is_cancelled());
+    }
+
+    #[test]
+    fn two_sessions_with_the_same_id_never_touch_each_others_call() {
+        let inflight = Inflight::default();
+        let (first, _first_guard) = inflight.register("session-a", &json!(1));
+        let (second, _second_guard) = inflight.register("session-b", &json!(1));
+        assert_eq!(inflight.len(), 2);
+        inflight.cancel("session-b", &json!(1));
+        assert!(second.is_cancelled());
+        assert!(!first.is_cancelled());
+        assert_eq!(inflight.len(), 1);
+    }
+
+    #[test]
+    fn an_old_guard_never_removes_the_call_that_reused_its_key() {
+        let inflight = Inflight::default();
+        let (_, old) = inflight.register("session-a", &json!(7));
+        let (newer, _newer_guard) = inflight.register("session-a", &json!(7));
+        drop(old);
+        assert_eq!(inflight.len(), 1);
+        assert!(!newer.is_cancelled());
     }
 }

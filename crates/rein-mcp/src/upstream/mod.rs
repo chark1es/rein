@@ -50,6 +50,73 @@ pub const DEFAULT_HEALTH_TIMEOUT: Duration = Duration::from_secs(10);
 pub const DEFAULT_MAX_OUTPUT_BYTES: usize = 256 * 1024;
 /// Default cap on tools listed from one server.
 pub const DEFAULT_MAX_TOOLS: usize = 512;
+/// The largest single message read from an upstream: one stdio line, one
+/// HTTP response body or one SSE event (ADR-127). Results are truncated to
+/// `max_output_bytes` later; this bounds what is buffered before that, so a
+/// server that never ends a line cannot grow the daemon without limit.
+pub const MAX_MESSAGE_BYTES: usize = 32 * 1024 * 1024;
+
+/// What one bounded line read found.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum BoundedLine {
+    /// A complete line (without its newline) is in the buffer.
+    Line,
+    /// The line ran past the limit; it was read to its end and discarded.
+    TooLong,
+    /// The stream ended with nothing left.
+    End,
+}
+
+/// Reads one `\n`-terminated line into `buffer`, holding at most `max` bytes
+/// of it. A longer line is consumed and dropped rather than buffered.
+pub(crate) async fn read_bounded_line<R>(
+    reader: &mut R,
+    buffer: &mut Vec<u8>,
+    max: usize,
+) -> std::io::Result<BoundedLine>
+where
+    R: tokio::io::AsyncBufRead + Unpin,
+{
+    use tokio::io::AsyncBufReadExt as _;
+    buffer.clear();
+    let mut too_long = false;
+    loop {
+        let available = reader.fill_buf().await?;
+        if available.is_empty() {
+            return Ok(if too_long {
+                BoundedLine::TooLong
+            } else if buffer.is_empty() {
+                BoundedLine::End
+            } else {
+                BoundedLine::Line
+            });
+        }
+        let (chunk, found) = match available.iter().position(|byte| *byte == b'\n') {
+            Some(index) => (&available[..index], Some(index)),
+            None => (available, None),
+        };
+        if !too_long {
+            if buffer.len() + chunk.len() > max {
+                too_long = true;
+                buffer.clear();
+            } else {
+                buffer.extend_from_slice(chunk);
+            }
+        }
+        let consumed = found.map_or(available.len(), |index| index + 1);
+        reader.consume(consumed);
+        if found.is_some() {
+            if buffer.last() == Some(&b'\r') {
+                buffer.pop();
+            }
+            return Ok(if too_long {
+                BoundedLine::TooLong
+            } else {
+                BoundedLine::Line
+            });
+        }
+    }
+}
 
 /// Tuning for every upstream.
 #[derive(Clone, Debug)]
@@ -1132,6 +1199,36 @@ impl ProgressBridge {
 /// A cancellation token attached to a tool call.
 pub fn call_token(context: &ToolCallContext) -> CancellationToken {
     context.cancel.clone()
+}
+
+#[cfg(test)]
+mod bounded_line_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_line_past_the_limit_is_skipped_without_being_buffered() {
+        let mut input = Vec::new();
+        input.extend_from_slice(b"{\"ok\":1}\n");
+        input.extend(std::iter::repeat_n(b'x', 10_000));
+        input.extend_from_slice(b"\n{\"ok\":2}\r\nlast");
+        let mut reader = tokio::io::BufReader::with_capacity(64, input.as_slice());
+        let mut buffer = Vec::new();
+        let mut seen = Vec::new();
+        loop {
+            match read_bounded_line(&mut reader, &mut buffer, 100)
+                .await
+                .unwrap()
+            {
+                BoundedLine::Line => seen.push(String::from_utf8(buffer.clone()).unwrap()),
+                BoundedLine::TooLong => {
+                    assert!(buffer.capacity() <= 256, "a long line was buffered");
+                    seen.push("<too long>".into());
+                }
+                BoundedLine::End => break,
+            }
+        }
+        assert_eq!(seen, ["{\"ok\":1}", "<too long>", "{\"ok\":2}", "last"]);
+    }
 }
 
 #[cfg(test)]
