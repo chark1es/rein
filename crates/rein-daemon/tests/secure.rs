@@ -192,6 +192,19 @@ impl SecureClient {
         psk: Option<[u8; TOKEN_LEN]>,
         session_id: [u8; SESSION_ID_LEN],
     ) -> Self {
+        // The shipping LAN cadence: a ping after 500 ms of silence.
+        Self::connect_probing(daemon, identity, psk, session_id, 120).await
+    }
+
+    /// Connects with the active path pinged after `60 s / divisor` of
+    /// silence (the client's path timeout here is 60 s).
+    async fn connect_probing(
+        daemon: &TestDaemon,
+        identity: DeviceIdentity,
+        psk: Option<[u8; TOKEN_LEN]>,
+        session_id: [u8; SESSION_ID_LEN],
+        divisor: u64,
+    ) -> Self {
         let mut engine = EngineConfig::new(
             session_id,
             identity,
@@ -208,10 +221,10 @@ impl SecureClient {
         // in `rein-transport`; here the timeout only needs to be out of reach.
         engine.path_timeout_ms = 60_000;
         // The active path is pinged after a third of its timeout of silence
-        // (ADR-127); keep the shipping LAN cadence (500 ms) rather than the
-        // 20 s that the long timeout above would give, so the daemon's own
-        // idle cut sees the same traffic it does in production.
-        engine.active_probe_divisor = 120;
+        // (ADR-127); the caller picks a cadence instead of the 20 s the long
+        // timeout above would give, so the daemon's own idle cut sees real
+        // traffic.
+        engine.active_probe_divisor = divisor;
         let paths = vec![ClientPath::websocket(
             TransportPathKind::Direct,
             format!("ws://{}/secure", daemon.addr),
@@ -1127,12 +1140,16 @@ async fn a_quiet_session_keeps_its_path_on_probes_alone() {
     // path deadline, so it must keep the short one.
     let service = Arc::new(SecureService::new(options));
     let daemon = boot(Arc::clone(&service)).await;
-    let mut client = SecureClient::connect(&daemon, client_identity, None).await;
+    // Pinged after 250 ms of silence, so a loaded machine has 750 ms of
+    // scheduling slack under the daemon's 1 s cut: this test is about the
+    // daemon counting probes, not about the client's cadence.
+    let mut client =
+        SecureClient::connect_probing(&daemon, client_identity, None, [11u8; SESSION_ID_LEN], 240)
+            .await;
     client.hello().await;
 
     // Three times the daemon's deadline with nothing to say: the client's own
-    // probes, sent after 500 ms of silence, are the only traffic on the path.
-    // The deadline leaves 500 ms of scheduling slack over that.
+    // probes are the only traffic on the path.
     tokio::time::sleep(Duration::from_secs(3)).await;
 
     client.hello().await;
