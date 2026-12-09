@@ -69,6 +69,14 @@ async fn restamp_line_ending_checksums(pool: &SqlitePool) -> Result<(), sqlx::Er
 /// statement fails with "database is locked".
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// How long a write waits for the one writer connection before it fails.
+///
+/// sqlx's default is 30 seconds. The writer can be held far longer than any
+/// commit by a one-time job, the daemon building an index over an older
+/// daemon's very large journal (ADR-124); a streamed reply waits behind it
+/// instead of failing its appends with a pool timeout.
+pub const WRITER_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+
 /// How many read-only connections a file-backed store keeps for reads.
 const READ_CONNECTIONS: u32 = 4;
 
@@ -91,6 +99,7 @@ impl SqliteEventStore {
         let options = file_options(path.as_ref());
         let pool = SqlitePoolOptions::new()
             .max_connections(1)
+            .acquire_timeout(WRITER_ACQUIRE_TIMEOUT)
             .connect_with(options.clone())
             .await?;
         Self::migrate(&pool).await?;
@@ -330,6 +339,11 @@ mod tests {
         assert_eq!(pragma(store.pool(), "busy_timeout").await, "5000");
         assert_eq!(pragma(store.reader(), "journal_mode").await, "wal");
         assert_eq!(pragma(store.reader(), "query_only").await, "1");
+        assert_eq!(
+            store.pool().options().get_acquire_timeout(),
+            WRITER_ACQUIRE_TIMEOUT,
+            "a long one-time job on the writer makes appends wait, not fail"
+        );
     }
 
     #[tokio::test]

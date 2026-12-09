@@ -291,6 +291,14 @@ const TEXT_GATHER_WINDOW: Duration = Duration::from_millis(50);
 /// The most text one gathered event carries.
 const TEXT_GATHER_BYTES: usize = 16 * 1024;
 
+/// A fingerprint of a summary as clients receive it, or `None` when it cannot
+/// be serialised (then it is always published).
+fn summary_print(summary: &ThreadSummary) -> Option<[u8; 16]> {
+    serde_json::to_vec(summary)
+        .ok()
+        .map(|bytes| crate::journal::fingerprint(&bytes))
+}
+
 /// How long a shutdown waits for pumps to apply the text they were
 /// gathering, so a reply cut off by a restart keeps every word it streamed
 /// (ADR-124).
@@ -1604,12 +1612,12 @@ struct ThreadRecord {
     pump: Option<JoinHandle<()>>,
     pending_approvals: BTreeMap<String, PendingApproval>,
     last_signature: Option<SummarySignature>,
-    /// The summary this thread last published, in full (ADR-124).
+    /// A fingerprint of the summary this thread last published (ADR-124).
     ///
-    /// An append whose summary is exactly this one (every streamed delta, for
+    /// An append whose summary prints the same (every streamed delta, for
     /// one) publishes no `ThreadUpserted`: a client already has it. `None`
     /// until the first publish after a start, so that one always goes out.
-    last_published: Option<ThreadSummary>,
+    last_published: Option<[u8; 16]>,
     /// The quiet epoch the tick last found this thread unchanged under, while
     /// it was quiet (see [`ThreadRecord::is_quiet`]).
     quiet_since_epoch: Option<u64>,
@@ -7619,7 +7627,7 @@ impl ThreadManager {
         // thread that never exists. The record starts with the signature of the
         // summary it is about to publish, so only this fork publishes it.
         record.last_signature = Some(SummarySignature::of(&summary));
-        record.last_published = Some(summary.clone());
+        record.last_published = summary_print(&summary);
         wire.push(Event::ThreadUpserted(summary.clone()));
         let fork_meta = record.meta.clone();
         let handle: ThreadHandle = Arc::new(Mutex::new(record));
@@ -12907,7 +12915,9 @@ impl ThreadManager {
 
     /// Stops the ticker, interrupts live turns and shuts every harness session.
     pub async fn shutdown(&self) {
-        self.inner.closed.store(true, Ordering::Relaxed);
+        // SeqCst, paired with the pump's count-then-check in the gather path:
+        // either the pump sees `closed`, or this shutdown sees its hold.
+        self.inner.closed.store(true, Ordering::SeqCst);
         // A pump in the middle of a text window applies what it gathered
         // before its turn is settled and its session stopped below: the reply
         // the next start continues (ADR-117) keeps every word it streamed.
@@ -13824,7 +13834,8 @@ impl Inner {
         // A client already holds an identical summary: a streamed delta, a
         // tool update or a plan that moved nothing in the thread row sends
         // none (ADR-124). The tick still publishes anything the clock moves.
-        let publish = record.last_published.as_ref() != Some(&summary);
+        let print = summary_print(&summary);
+        let publish = print.is_none() || record.last_published != print;
         if publish {
             wire.push(Event::ThreadUpserted(summary.clone()));
         }
@@ -13873,7 +13884,7 @@ impl Inner {
         // next tick before the thread can be quiet.
         record.quiet_since_epoch = None;
         if publish {
-            record.last_published = Some(summary.clone());
+            record.last_published = print;
         }
         let seq = seqs.last().copied().unwrap_or(0);
         Ok((summary, seq))
@@ -17966,9 +17977,18 @@ impl Inner {
                             // so a reply costs a journal commit per window,
                             // not per token (ADR-124).
                             Some(HarnessEvent::TextDelta { text }) if !dying => {
+                                // Counted first, then `closed` read (both
+                                // SeqCst): a shutdown that already looked at
+                                // the count is seen here, and this chunk is
+                                // applied at once instead of gathering on.
                                 let hold = self.gathering.enter();
+                                let shutting_down = self.closed.load(Ordering::SeqCst);
                                 let read_at = self.now();
-                                let window = self.gather_window();
+                                let window = if shutting_down {
+                                    Duration::ZERO
+                                } else {
+                                    self.gather_window()
+                                };
                                 let event = Self::gather_text(
                                     &mut stream,
                                     text,
@@ -18655,7 +18675,10 @@ impl Inner {
                             text,
                         });
                     }
-                    if record.state.agent_state != AgentState::Thinking {
+                    // Text no turn owns (late output after a settle, or a
+                    // chunk a shutdown left behind) changes nothing: it is
+                    // not shown, so the thread does not start "thinking".
+                    if record.active.is_some() && record.state.agent_state != AgentState::Thinking {
                         domain.push(ThreadEvent::AgentStateChanged {
                             state: AgentState::Thinking,
                             at: now,
@@ -21447,7 +21470,7 @@ impl Inner {
                 Ok(seqs) => {
                     self.broadcast(&record.meta.thread_id, &wire, &seqs);
                     record.last_signature = Some(signature);
-                    record.last_published = Some(summary);
+                    record.last_published = summary_print(&summary);
                 }
                 Err(error) => tracing::warn!(%error, "failed to append derived tab change"),
             }

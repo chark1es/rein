@@ -334,3 +334,163 @@ async fn a_settled_threads_snooze_end_is_published_on_the_next_tick() {
     assert_eq!(summary.snoozed_until, None);
     manager.shutdown().await;
 }
+
+/// A manager on a hand-moved clock whose harness says nothing on its own,
+/// with a thread whose prompt is on the wire and accepted.
+async fn live_turn_on_clock(
+    workspace: &std::path::Path,
+) -> (
+    ThreadManager,
+    Arc<ManualClock>,
+    rein_harness::EventInjector,
+    CreatedThread,
+    broadcast::Receiver<WireEvent>,
+) {
+    let (harness, injector) = FakeHarness::with_events(Vec::new()).with_event_injector();
+    let (harness, sends) = harness.with_send_count();
+    let host = HostId::new("host_write_path");
+    let clock = Arc::new(ManualClock::new());
+    let journal: Arc<dyn Journal> = Arc::new(SqliteJournal::in_memory().await.expect("journal"));
+    let manager = open_test_manager_with_clock(
+        harness,
+        host.clone(),
+        journal,
+        Some(Arc::clone(&clock) as Arc<dyn Clock>),
+    )
+    .await;
+    let events = manager.subscribe();
+    let created = manager
+        .create_thread(new_thread(host, workspace, "talk"))
+        .await
+        .expect("create");
+    tokio::time::timeout(Duration::from_secs(10), sends.wait_for(1))
+        .await
+        .expect("the prompt reached the fake");
+    let handle = manager
+        .inner
+        .handle(&created.thread_id)
+        .await
+        .expect("handle");
+    let dispatch = {
+        let record = handle.lock().await;
+        Arc::clone(&record.active.as_ref().expect("a running turn").dispatch)
+    };
+    assert!(
+        wait_until(|| dispatch.write_durable()).await,
+        "the prompt's acceptance was recorded"
+    );
+    (manager, clock, injector, created, events)
+}
+
+/// The first-token time is when the first chunk was read, not when its text
+/// window closed (ADR-124).
+#[tokio::test]
+async fn time_to_first_token_is_read_when_the_first_chunk_arrives() {
+    let workspace = tempfile::tempdir().expect("workspace");
+    let (manager, clock, injector, created, mut events) =
+        live_turn_on_clock(workspace.path()).await;
+    *manager
+        .inner
+        .gather_window
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(Duration::from_secs(30));
+
+    // The first chunk arrives a second into the turn.
+    clock.advance(chrono::Duration::seconds(1));
+    injector
+        .send(HarnessEvent::TextDelta {
+            text: "hello".into(),
+        })
+        .await;
+    assert!(
+        wait_until(|| manager.inner.gathering.holding.load(Ordering::SeqCst) > 0).await,
+        "the pump is gathering"
+    );
+    // The window stays open while five more seconds pass; the completion
+    // ends it.
+    clock.advance(chrono::Duration::seconds(5));
+    injector
+        .send(HarnessEvent::TurnCompleted {
+            status: TurnStatus::Completed,
+            usage: Usage::default(),
+        })
+        .await;
+    assert_eq!(next_turn_status(&mut events).await, TurnStatus::Completed);
+
+    let handle = manager
+        .inner
+        .handle(&created.thread_id)
+        .await
+        .expect("handle");
+    assert_eq!(handle.lock().await.ttft_ms, Some(1_000));
+    manager.shutdown().await;
+}
+
+/// Text that arrives when no turn is running is not shown, so it does not
+/// make the thread look busy either.
+#[tokio::test]
+async fn text_with_no_turn_does_not_set_the_thread_thinking() {
+    let workspace = tempfile::tempdir().expect("workspace");
+    let (manager, _clock, injector, created, mut events) =
+        live_turn_on_clock(workspace.path()).await;
+    injector
+        .send(HarnessEvent::TurnCompleted {
+            status: TurnStatus::Completed,
+            usage: Usage::default(),
+        })
+        .await;
+    assert_eq!(next_turn_status(&mut events).await, TurnStatus::Completed);
+    let handle = manager
+        .inner
+        .handle(&created.thread_id)
+        .await
+        .expect("handle");
+    assert!(handle.lock().await.active.is_none(), "the turn is over");
+
+    // Late text, then a plan: once the plan is out, the text was handled.
+    injector
+        .send(HarnessEvent::TextDelta {
+            text: "late".into(),
+        })
+        .await;
+    injector
+        .send(HarnessEvent::Plan {
+            entries: Vec::new(),
+        })
+        .await;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if let Event::Plan { .. } = next_event(&mut events).await.event {
+                return;
+            }
+        }
+    })
+    .await
+    .expect("the plan after the late text was applied");
+    assert_ne!(
+        handle.lock().await.state.agent_state,
+        AgentState::Thinking,
+        "late text did not start the thread thinking"
+    );
+    let domain = manager
+        .inner
+        .journal
+        .read_domain(&created.thread_id)
+        .await
+        .expect("domain");
+    let completed = domain
+        .iter()
+        .rposition(|event| matches!(event, ThreadEvent::TurnCompleted { .. }))
+        .expect("the completion");
+    assert!(
+        !domain[completed..].iter().any(|event| matches!(
+            event,
+            ThreadEvent::AgentStateChanged {
+                state: AgentState::Thinking,
+                ..
+            }
+        )),
+        "no thinking state was journaled after the turn ended"
+    );
+    manager.shutdown().await;
+}

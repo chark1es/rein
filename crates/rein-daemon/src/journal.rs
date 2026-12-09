@@ -1751,6 +1751,9 @@ pub struct SqliteJournal {
     counts: std::sync::Arc<WriteCounts>,
     /// Whether this journal has made sure the summary index exists.
     summary_index: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// A pause the next append takes after its commit (tests).
+    #[cfg(test)]
+    after_commit: std::sync::Arc<std::sync::Mutex<Option<std::sync::Arc<CommitPause>>>>,
     /// Identifies this journal in tests, so a page hook fires only for its own
     /// read.
     #[cfg(test)]
@@ -1791,6 +1794,8 @@ impl SqliteJournal {
             written: Default::default(),
             counts: Default::default(),
             summary_index: Default::default(),
+            #[cfg(test)]
+            after_commit: Default::default(),
             #[cfg(test)]
             instance: page_hook::next_instance(),
         };
@@ -2713,7 +2718,7 @@ impl ThreadRowValues {
 ///
 /// Two different rows sharing one is not a practical concern, and the cache
 /// it serves only ever skips a write when the fingerprints are equal.
-fn fingerprint(value: &impl std::hash::Hash) -> [u8; 16] {
+pub(crate) fn fingerprint(value: &impl std::hash::Hash) -> [u8; 16] {
     use sha2::{Digest, Sha256};
     struct Sha(Sha256);
     impl std::hash::Hasher for Sha {
@@ -2771,6 +2776,14 @@ impl RowPlan {
     }
 }
 
+/// A pause between an append's commit and its cache update (tests).
+#[cfg(test)]
+#[derive(Debug, Default)]
+pub(crate) struct CommitPause {
+    committed: tokio::sync::Notify,
+    resume: tokio::sync::Notify,
+}
+
 /// The row cache: each thread's [`RowPrint`] as last committed.
 type WrittenRows = HashMap<ThreadId, RowPrint>;
 
@@ -2784,7 +2797,8 @@ enum RowOutcome {
     Failed,
 }
 
-/// Writes the planned row unless `written` says the disk already holds it.
+/// Writes the planned row unless `previous`, the cached fingerprint, says the
+/// disk already holds it.
 ///
 /// Returns whether the row's own columns were written. The provider turns
 /// are written as a difference from the cached fingerprints; with none
@@ -2792,11 +2806,10 @@ enum RowOutcome {
 /// map into its table.
 async fn write_thread_row_on(
     conn: &mut sqlx::SqliteConnection,
-    written: &WrittenRows,
+    previous: Option<&RowPrint>,
     thread_id: &ThreadId,
     plan: &RowPlan,
 ) -> Result<bool, JournalError> {
-    let previous = written.get(thread_id);
     if previous == Some(&plan.print) {
         return Ok(false);
     }
@@ -3059,9 +3072,13 @@ impl Journal for SqliteJournal {
     async fn upsert_thread(&self, meta: &ThreadMeta) -> Result<(), JournalError> {
         let plan = RowPlan::of(meta)?;
         let mut written = self.written.lock().await;
+        // Taken out for the write (see `settle_row`): a write dropped
+        // midway leaves no fingerprint that could be stale.
+        let previous = written.remove(&meta.thread_id);
         let result = async {
             let mut tx = self.pool.begin().await?;
-            let row = write_thread_row_on(&mut tx, &written, &meta.thread_id, &plan).await?;
+            let row =
+                write_thread_row_on(&mut tx, previous.as_ref(), &meta.thread_id, &plan).await?;
             tx.commit().await?;
             Ok::<_, JournalError>(row)
         }
@@ -3070,7 +3087,7 @@ impl Journal for SqliteJournal {
             Ok(row) => RowOutcome::Committed { row: *row },
             Err(_) => RowOutcome::Failed,
         };
-        self.settle_row(&mut written, &meta.thread_id, plan.print, outcome);
+        self.settle_row(&mut written, &meta.thread_id, plan.print, previous, outcome);
         result.map(|_| ())
     }
 
@@ -4620,15 +4637,16 @@ impl Journal for SqliteJournal {
         // the retry is still the conversation's first import.
         let plan = RowPlan::of(meta)?;
         let mut written = self.written.lock().await;
+        let previous = written.remove(&meta.thread_id);
         let result = self
-            .import_in_one_commit(&written, &plan, claim, meta, domain, wire)
+            .import_in_one_commit(previous.as_ref(), &plan, claim, meta, domain, wire)
             .await;
         let outcome = match &result {
             Ok(Some((_, row))) => RowOutcome::Committed { row: *row },
             Ok(None) => RowOutcome::Untouched,
             Err(_) => RowOutcome::Failed,
         };
-        self.settle_row(&mut written, &meta.thread_id, plan.print, outcome);
+        self.settle_row(&mut written, &meta.thread_id, plan.print, previous, outcome);
         let seqs = result?.map(|(seqs, _)| seqs);
         if let Some(seqs) = &seqs {
             self.count_commit(seqs.len());
@@ -4642,7 +4660,7 @@ impl SqliteJournal {
     /// held by the caller.
     async fn import_in_one_commit(
         &self,
-        written: &WrittenRows,
+        previous: Option<&RowPrint>,
         plan: &RowPlan,
         claim: &ImportedSourceRecord,
         meta: &ThreadMeta,
@@ -4665,7 +4683,7 @@ impl SqliteJournal {
             tx.rollback().await?;
             return Ok(None);
         }
-        let row = write_thread_row_on(&mut tx, written, &meta.thread_id, plan).await?;
+        let row = write_thread_row_on(&mut tx, previous, &meta.thread_id, plan).await?;
         if !domain.is_empty() {
             SqliteEventStore::append_in(&mut tx, &meta.thread_id, domain).await?;
         }
@@ -4818,9 +4836,10 @@ impl SqliteJournal {
         {
             return Ok(Vec::new());
         }
+        let previous = written.remove(&meta.thread_id);
         let result = self
             .append_in_one_commit(
-                &written,
+                previous.as_ref(),
                 &plan,
                 meta,
                 domain,
@@ -4834,7 +4853,11 @@ impl SqliteJournal {
             Ok((_, row)) => RowOutcome::Committed { row: *row },
             Err(_) => RowOutcome::Failed,
         };
-        self.settle_row(&mut written, &meta.thread_id, plan.print, outcome);
+        // A test can drop this write here, after its commit and before the
+        // cache is settled.
+        #[cfg(test)]
+        self.pause_after_commit().await;
+        self.settle_row(&mut written, &meta.thread_id, plan.print, previous, outcome);
         let (seqs, _) = result?;
         self.count_commit(seqs.len());
         Ok(seqs)
@@ -4845,7 +4868,7 @@ impl SqliteJournal {
     #[allow(clippy::too_many_arguments)]
     async fn append_in_one_commit(
         &self,
-        written: &WrittenRows,
+        previous: Option<&RowPrint>,
         plan: &RowPlan,
         meta: &ThreadMeta,
         domain: &[ThreadEvent],
@@ -4855,7 +4878,7 @@ impl SqliteJournal {
         receipt: Option<&SendReceipt>,
     ) -> Result<(Vec<u64>, bool), JournalError> {
         let mut tx = self.pool.begin().await?;
-        let row = write_thread_row_on(&mut tx, written, &meta.thread_id, plan).await?;
+        let row = write_thread_row_on(&mut tx, previous, &meta.thread_id, plan).await?;
         if !domain.is_empty() {
             SqliteEventStore::append_in(&mut tx, &meta.thread_id, domain).await?;
         }
@@ -4881,12 +4904,17 @@ impl SqliteJournal {
         Ok((seqs, row))
     }
 
-    /// Brings the row cache in line with a finished write.
+    /// Puts a thread's fingerprint back after a write (ADR-124).
+    ///
+    /// The entry was taken out before the write began, so a write whose
+    /// future is dropped anywhere (even after its commit) leaves no entry,
+    /// and the next write is a full one instead of trusting a stale print.
     fn settle_row(
         &self,
         written: &mut WrittenRows,
         thread_id: &ThreadId,
         print: RowPrint,
+        previous: Option<RowPrint>,
         outcome: RowOutcome,
     ) {
         match outcome {
@@ -4896,10 +4924,26 @@ impl SqliteJournal {
                 }
                 written.insert(thread_id.clone(), print);
             }
-            RowOutcome::Untouched => {}
-            RowOutcome::Failed => {
-                written.remove(thread_id);
+            RowOutcome::Untouched => {
+                if let Some(previous) = previous {
+                    written.insert(thread_id.clone(), previous);
+                }
             }
+            RowOutcome::Failed => {}
+        }
+    }
+
+    /// Waits after an append's commit, when a test installed a pause.
+    #[cfg(test)]
+    async fn pause_after_commit(&self) {
+        let pause = self
+            .after_commit
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+        if let Some(pause) = pause {
+            pause.committed.notify_one();
+            pause.resume.notified().await;
         }
     }
 
@@ -5819,6 +5863,65 @@ mod tests {
                 >= 2,
             "{details:?}"
         );
+    }
+
+    async fn has_summary_index(journal: &SqliteJournal) -> bool {
+        sqlx::query_scalar::<_, i64>(
+            "SELECT COUNT(*) FROM sqlite_master
+              WHERE type = 'index' AND name = 'idx_daemon_wire_events_summaries'",
+        )
+        .fetch_one(&journal.pool)
+        .await
+        .unwrap()
+            > 0
+    }
+
+    /// Opening a journal never builds the summary index: on an older
+    /// daemon's large journal that parses every row. The first compaction
+    /// builds it, and later opens find it (ADR-124).
+    #[tokio::test]
+    async fn the_summary_index_is_built_by_the_first_compaction_not_at_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("journal.sqlite");
+        let journal = SqliteJournal::connect(&path).await.unwrap();
+        assert!(!has_summary_index(&journal).await, "open builds no index");
+        journal.compact_summaries(0, 10).await.unwrap();
+        assert!(has_summary_index(&journal).await, "compaction built it");
+        drop(journal);
+        let reopened = SqliteJournal::connect(&path).await.unwrap();
+        assert!(has_summary_index(&reopened).await, "it lasts");
+    }
+
+    /// An append dropped after its commit but before the cache is updated
+    /// leaves no fingerprint behind: the next append of the old metadata
+    /// writes the row instead of trusting a print that no longer matches the
+    /// disk (ADR-124).
+    #[tokio::test]
+    async fn an_append_dropped_after_its_commit_leaves_no_stale_fingerprint() {
+        let journal = SqliteJournal::in_memory().await.unwrap();
+        let old = meta("th_dropped");
+        journal.upsert_thread(&old).await.unwrap();
+        let mut new = old.clone();
+        new.title = "committed, then dropped".into();
+
+        let pause = std::sync::Arc::new(CommitPause::default());
+        *journal
+            .after_commit
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(std::sync::Arc::clone(&pause));
+        let writer = {
+            let journal = journal.clone();
+            let new = new.clone();
+            tokio::spawn(async move { journal.append(&new, &[], &[]).await })
+        };
+        pause.committed.notified().await;
+        writer.abort();
+        let _ = writer.await;
+        assert_eq!(journal.list_threads().await.unwrap()[0].title, new.title);
+
+        // Back to the old metadata: the row must be rewritten.
+        journal.append(&old, &[], &[]).await.unwrap();
+        assert_eq!(journal.list_threads().await.unwrap()[0].title, old.title);
     }
 
     #[tokio::test]
