@@ -14133,7 +14133,6 @@ impl Inner {
                 last_signature: None,
                 last_published: None,
                 quiet_since_epoch: None,
-            quiet_since_epoch: None,
                 transport_error_reported: None,
                 queue_revision: 0,
                 held_promotions: Vec::new(),

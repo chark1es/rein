@@ -79,7 +79,7 @@ async fn a_streamed_reply_costs_a_few_commits_not_one_per_chunk() {
         Event::ItemCompleted {
             item: Item::Message { role, text, .. },
             ..
-        } if *role == rein_protocol::Role::Assistant => Some(text.clone()),
+        } if *role == rein_protocol::MessageRole::Assistant => Some(text.clone()),
         _ => None,
     });
     assert_eq!(completed.as_deref(), Some(expected.as_str()));

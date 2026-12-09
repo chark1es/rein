@@ -2829,25 +2829,30 @@ fn turn_index(turns: &mut Vec<JournaledTurn>, turn_id: &rein_protocol::TurnId) -
     }
 }
 
+/// The summaries at or below `?1` that a newer summary of the same thread
+/// replaced, at most `?2` of them (ADR-124).
+///
+/// Both conditions repeat the partial index's own `WHERE`, and the outer walk
+/// names it, so SQLite reads only summaries: left to itself it would walk
+/// every event below the horizon by key and parse each one. The newer-one
+/// probe is one index seek per summary.
+const REPLACED_SUMMARIES: &str = "SELECT old.seq FROM daemon_wire_events AS old
+           INDEXED BY idx_daemon_wire_events_summaries
+     WHERE json_extract(old.event_json, '$.type') = 'thread_upserted'
+       AND old.seq <= ?1
+       AND EXISTS (
+         SELECT 1 FROM daemon_wire_events AS newer
+          WHERE newer.thread_id = old.thread_id
+            AND newer.seq > old.seq
+            AND json_extract(newer.event_json, '$.type') = 'thread_upserted')
+     LIMIT ?2";
+
 #[async_trait]
 impl Journal for SqliteJournal {
     async fn compact_summaries(&self, through: u64, limit: usize) -> Result<u64, JournalError> {
-        // Both conditions repeat the partial index's own `WHERE`, so SQLite
-        // walks only summaries: the outer scan over the index, the newer-one
-        // probe as one index seek per row.
-        let removed = sqlx::query(
-            "DELETE FROM daemon_wire_events
-              WHERE seq IN (
-                SELECT old.seq FROM daemon_wire_events AS old
-                 WHERE json_extract(old.event_json, '$.type') = 'thread_upserted'
-                   AND old.seq <= ?1
-                   AND EXISTS (
-                     SELECT 1 FROM daemon_wire_events AS newer
-                      WHERE newer.thread_id = old.thread_id
-                        AND newer.seq > old.seq
-                        AND json_extract(newer.event_json, '$.type') = 'thread_upserted')
-                 LIMIT ?2)",
-        )
+        let removed = sqlx::query(&format!(
+            "DELETE FROM daemon_wire_events WHERE seq IN ({REPLACED_SUMMARIES})"
+        ))
         .bind(i64::try_from(through).unwrap_or(i64::MAX))
         .bind(i64::try_from(limit).unwrap_or(i64::MAX))
         .execute(&self.pool)
@@ -5591,18 +5596,9 @@ mod tests {
     #[tokio::test]
     async fn compaction_walks_the_summary_index() {
         let journal = SqliteJournal::in_memory().await.unwrap();
-        let rows = sqlx::query(
-            "EXPLAIN QUERY PLAN
-             SELECT old.seq FROM daemon_wire_events AS old
-              WHERE json_extract(old.event_json, '$.type') = 'thread_upserted'
-                AND old.seq <= 10
-                AND EXISTS (
-                  SELECT 1 FROM daemon_wire_events AS newer
-                   WHERE newer.thread_id = old.thread_id
-                     AND newer.seq > old.seq
-                     AND json_extract(newer.event_json, '$.type') = 'thread_upserted')
-              LIMIT 5",
-        )
+        let rows = sqlx::query(&format!("EXPLAIN QUERY PLAN {REPLACED_SUMMARIES}"))
+            .bind(10_i64)
+            .bind(5_i64)
         .fetch_all(&journal.pool)
         .await
         .unwrap();
@@ -5613,8 +5609,9 @@ mod tests {
         assert!(
             details
                 .iter()
-                .all(|detail| !detail.starts_with("SCAN") || detail.contains("idx_daemon_wire_events_summaries")),
-            "{details:?}"
+                .filter(|detail| detail.starts_with("SCAN") || detail.starts_with("SEARCH"))
+                .all(|detail| detail.contains("idx_daemon_wire_events_summaries")),
+            "only the summary index is walked: {details:?}"
         );
         assert!(
             details
