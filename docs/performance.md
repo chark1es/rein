@@ -14,12 +14,20 @@ is a test or a CI check that fails when a change makes it worse (ADR-114).
 | Daemon write path | `crates/rein-daemon/src/threads/tests/write_path.rs` | A reply streamed as 10,000 chunks costs over 100 journal commits, 20 thread-row writes or 20 summaries, or the journaled text differs from what was streamed (ADR-124). |
 | Idle threads on the tick | `write_path.rs` (`a_quiet_settled_thread_is_left_to_the_slow_lane`) | A settled thread that waits on nothing is re-checked on a tick between slow-lane passes. |
 | Journal storage | `crates/rein-core/src/store/sqlite.rs`, `crates/rein-daemon/src/journal.rs` tests | The journal opens without write-ahead logging, an unchanged thread row is rewritten, a replaced summary below the horizon survives compaction, or the auto-resume check decodes finished schedules. |
+| Worktree listing git | `crates/rein-daemon/src/worktrees/tests.rs` (`a_burst_of_worktree_listings_runs_git_once`) | Ten concurrent listings run more git than one, a repeat with nothing changed runs any, or a workspace probe takes more than one git (ADR-125). |
+| Git status reads | `crates/rein-daemon/src/git_actions/tests.rs` (`a_burst_of_status_requests_shares_its_git_reads`) | Ten concurrent status requests cost more than two reads, or a write right after a read is missed. |
+| Restore git | `crates/rein-daemon/src/threads.rs` (`restoring_fifty_threads_runs_no_git`) | Restoring 50 threads over 5 checkouts runs any git. |
+| Helper deadlines | `process_tree.rs`, `fs/git_diff.rs`, `worktrees/tests.rs`, `tests/daemon.rs` (`a_wedged_git_status_never_holds_the_file_tree`) | A git, `kill` or streaming listing outlives its deadline, or a folder listing waits on a stuck `git status`. |
+| Background starts | `rein-harness` `versions.rs`, `rein-mcp` `upstream/mod.rs`, `account_limits/poller.rs` | A session start re-runs `--version` within a minute, a broken MCP server restarts more than 5 times on its own, or account limits are read with no client connected. |
 | Hidden-window event queue | `apps/ui/src/lib/store/appStore.flush.test.ts` | A hidden window waits for an animation frame to fold live events, or its queue passes 512 events. |
 | Unclaimed binary frames | `apps/ui/src/features/attachments/frames.test.ts` | Terminal output is held for no listener, or held frames pass 2,048 frames, 32 MB or 10 seconds per connection. |
 | Saving a streaming thread | `apps/ui/src/lib/store/cache/threadCache.test.ts` | A save redacts more than the turns that changed, or its byte count differs from the saved JSON. |
 | Fork lookup | `apps/ui/src/lib/fork.test.ts` | Finding the newest forkable turn reads each row more than a fixed number of times. |
 | Secure transport tick | `apps/ui/src/lib/client/secure.test.ts` | A quiet connection ticks faster than every 250 ms (500 ms hidden), or traffic does not bring the 50 ms tick back. |
 | Startup bundle | `apps/ui/scripts/bundle-report.mjs`, budget in `apps/ui/scripts/bundle-budget.json`; tested by `apps/ui/src/test/bundleReport.test.ts` | What `index.html` loads before the app draws passes the gzip budget, or the report could not find the files it names. |
+| Idle connection pings | `crates/rein-transport/tests/multipath.rs` (`an_idle_session_pings_its_active_path_only_when_silent_and_standbys_rarely`, `traffic_on_the_active_path_replaces_its_pings`) | An idle minute pings the active LAN path more than once per 500 ms of silence or a standby more than once per 3 s, or a busy path is pinged beyond its 3 s RTT refresh (ADR-127). |
+| Idle connection wake-ups | `multipath.rs` (`a_caller_sleeping_until_the_next_deadline_wakes_rarely_when_idle`), `crates/rein-transport/src/server.rs` (`an_idle_path_sleeps_until_its_deadline_instead_of_ticking`) | A client driven by `next_deadline` wakes more than 200 times in an idle minute (a 25 ms tick is 2,400), or a daemon path task wakes more than twice in four idle seconds (it was 160). |
+| Failover with slow pings | `multipath.rs` (`failover_driven_by_deadlines_alone_stays_under_two_seconds`) | A LAN path that goes silent fails over in 2 s or more, or the promoted standby is failed for having been quiet between its pings. |
 
 Run the bundle report after a build:
 
@@ -59,6 +67,13 @@ otherwise load it lazily (see below).
   (ADR-101). A thread waiting on the person (an approval, a question, a guest, a queued edit, a
   message not yet confirmed) is never dropped. A dropped thread opens from the device's saved copy
   while the live copy loads.
+- **The daemon's helper processes are bounded (ADR-125).** Every git, `wsl.exe`, `kill` and
+  `taskkill` it waits on runs as its own process tree with an empty stdin and a deadline
+  (`process_tree::run_bounded`); a streaming one (a `cat-file` batch, an untracked listing) has a
+  watchdog. A timeout ends the whole tree. Work that runs git answers from its own task, never the
+  connection's loop. A burst of identical requests shares one computation
+  (`coalesce::Coalescer`); the worktree listing is reused for 20 s while nothing it reads outside
+  git changed.
 - **Nothing grows while the app is left open (ADR-126).** A hidden window folds live events on a
   timer instead of waiting for frames it never gets. Binary frames, IDE workspaces, the saved
   copy's bookkeeping and the small per-thread memories are capped or dropped with what they
@@ -87,3 +102,15 @@ absolute terms; the ratios hold.
 | Message bodies redrawn for 20 tokens, 4 turns on screen | 80 | 20 |
 | Render per flush, 15.6 KB reply streaming | 40 ms | 3.3 ms |
 | Startup bundle (gzip) | 1,100.6 KB | 843.7 KB |
+
+Git spawned, measured by ADR-125's tests (a repository with three linked worktrees, one thread in
+each; the status repository has an `origin`):
+
+| | Before | After |
+| --- | --- | --- |
+| One worktree listing | 18 | 12 |
+| Ten concurrent worktree listings | 180 | 12 |
+| Settings reopened, nothing changed | 18 | 0 |
+| One git status | 26 | 19 |
+| Ten concurrent git statuses | 260 | at most 38 |
+| Restore of 50 threads over 5 checkouts | 150, one after another on the async workers | 0 (files read once per checkout, 8 at a time, off the workers) |

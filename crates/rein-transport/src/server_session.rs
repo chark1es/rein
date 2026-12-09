@@ -20,6 +20,9 @@ use crate::noise::{Handshake, HandshakeConfig, NoiseError, RekeyLimits, SecureCh
 use crate::session::{AppFrame, Incoming, Outgoing, SessionError, SessionLayer};
 use crate::wire::{Control, RejectReason, SessionId, TOKEN_LEN};
 
+/// The daemon's retransmit timeout.
+const SERVER_RTO_MS: u64 = 250;
+
 /// Daemon policy for accepting a device key.
 #[derive(Clone, Debug, Default)]
 pub struct PairingPolicy {
@@ -381,7 +384,13 @@ impl ServerSession {
 
     /// Records to send on the active path now.
     pub fn sendable(&mut self, now_ms: u64, all: bool) -> Vec<Outgoing> {
-        self.layer.sendable(now_ms, 250, all)
+        self.layer.sendable(now_ms, SERVER_RTO_MS, all)
+    }
+
+    /// When a retransmit or a coalesced acknowledgement is next due, so a
+    /// path task sleeps until then instead of waking on a fixed tick.
+    pub fn next_deadline(&self, ack_delay_ms: u64) -> Option<u64> {
+        self.layer.next_deadline(SERVER_RTO_MS, ack_delay_ms)
     }
 
     /// Whether a bare acknowledgement is due.

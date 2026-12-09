@@ -5,16 +5,18 @@
 //! stderr and appended to the platform log directory. Callers must never pass
 //! access tokens, endpoint query strings or other secrets to these functions.
 
-use std::io::Write;
-use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::path::Path;
+use std::sync::{Mutex, OnceLock};
 
 use tauri::Manager;
 
-/// Start a fresh file once the log grows past this size.
+use crate::log_file::RotatingLog;
+
+/// Rotate the log once it would grow past this size; one previous file is
+/// kept beside it (ADR-127).
 const MAX_LOG_BYTES: u64 = 512 * 1024;
 
-static LOG_FILE: OnceLock<Option<PathBuf>> = OnceLock::new();
+static LOG_FILE: OnceLock<Option<Mutex<RotatingLog>>> = OnceLock::new();
 
 /// Points diagnostics at the platform log directory.
 ///
@@ -38,30 +40,23 @@ pub fn warn(message: &str) {
     record("warn", message);
 }
 
-fn prepare(directory: &Path) -> Option<PathBuf> {
+fn prepare(directory: &Path) -> Option<Mutex<RotatingLog>> {
     std::fs::create_dir_all(directory).ok()?;
-    let path = directory.join("shell.log");
-    if std::fs::metadata(&path)
-        .map(|metadata| metadata.len() > MAX_LOG_BYTES)
-        .unwrap_or(false)
-    {
-        let _ = std::fs::remove_file(&path);
-    }
-    Some(path)
+    Some(Mutex::new(RotatingLog::new(
+        directory.join("shell.log"),
+        MAX_LOG_BYTES,
+    )))
 }
 
 fn record(level: &str, message: &str) {
     eprintln!("[rein] {level}: {message}");
 
-    let Some(Some(path)) = LOG_FILE.get() else {
+    let Some(Some(log)) = LOG_FILE.get() else {
         return;
     };
-    let Ok(mut file) = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)
-    else {
-        return;
-    };
-    let _ = writeln!(file, "{level}\t{message}");
+    // One handle for every line, rotated by size as it is written; the
+    // bundled daemon's output arrives here line by line.
+    log.lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .write_line(&format!("{level}\t{message}"));
 }

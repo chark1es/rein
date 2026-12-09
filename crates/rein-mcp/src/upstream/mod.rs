@@ -8,7 +8,10 @@
 //! - **health**: a ready server is pinged on the hub's background tick and a
 //!   failed ping restarts it;
 //! - **restart with backoff**: failures double from 500 ms up to 30 s, and a
-//!   successful handshake resets the counter;
+//!   successful handshake resets the counter. After
+//!   [`MAX_BACKGROUND_STARTS`] failed starts in a row the background tick
+//!   stops restarting it (it stays in `error` with its last message); an
+//!   agent using it, or a change to its settings, tries again;
 //! - **capability caching**: tools, resources and prompts are cached after
 //!   `initialize` and refreshed when the server sends `list_changed`;
 //! - **timeouts and output caps**: every request has a deadline, every tool
@@ -50,6 +53,73 @@ pub const DEFAULT_HEALTH_TIMEOUT: Duration = Duration::from_secs(10);
 pub const DEFAULT_MAX_OUTPUT_BYTES: usize = 256 * 1024;
 /// Default cap on tools listed from one server.
 pub const DEFAULT_MAX_TOOLS: usize = 512;
+/// The largest single message read from an upstream: one stdio line, one
+/// HTTP response body or one SSE event (ADR-127). Results are truncated to
+/// `max_output_bytes` later; this bounds what is buffered before that, so a
+/// server that never ends a line cannot grow the daemon without limit.
+pub const MAX_MESSAGE_BYTES: usize = 32 * 1024 * 1024;
+
+/// What one bounded line read found.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum BoundedLine {
+    /// A complete line (without its newline) is in the buffer.
+    Line,
+    /// The line ran past the limit; it was read to its end and discarded.
+    TooLong,
+    /// The stream ended with nothing left.
+    End,
+}
+
+/// Reads one `\n`-terminated line into `buffer`, holding at most `max` bytes
+/// of it. A longer line is consumed and dropped rather than buffered.
+pub(crate) async fn read_bounded_line<R>(
+    reader: &mut R,
+    buffer: &mut Vec<u8>,
+    max: usize,
+) -> std::io::Result<BoundedLine>
+where
+    R: tokio::io::AsyncBufRead + Unpin,
+{
+    use tokio::io::AsyncBufReadExt as _;
+    buffer.clear();
+    let mut too_long = false;
+    loop {
+        let available = reader.fill_buf().await?;
+        if available.is_empty() {
+            return Ok(if too_long {
+                BoundedLine::TooLong
+            } else if buffer.is_empty() {
+                BoundedLine::End
+            } else {
+                BoundedLine::Line
+            });
+        }
+        let (chunk, found) = match available.iter().position(|byte| *byte == b'\n') {
+            Some(index) => (&available[..index], Some(index)),
+            None => (available, None),
+        };
+        if !too_long {
+            if buffer.len() + chunk.len() > max {
+                too_long = true;
+                buffer.clear();
+            } else {
+                buffer.extend_from_slice(chunk);
+            }
+        }
+        let consumed = found.map_or(available.len(), |index| index + 1);
+        reader.consume(consumed);
+        if found.is_some() {
+            if buffer.last() == Some(&b'\r') {
+                buffer.pop();
+            }
+            return Ok(if too_long {
+                BoundedLine::TooLong
+            } else {
+                BoundedLine::Line
+            });
+        }
+    }
+}
 
 /// Tuning for every upstream.
 #[derive(Clone, Debug)]
@@ -69,6 +139,11 @@ pub struct UpstreamLimits {
     /// Maximum restart delay.
     pub restart_max: Duration,
 }
+
+/// Failed starts in a row after which the health tick stops restarting a
+/// server on its own (ADR-125). A broken command or URL would otherwise
+/// spawn a process every 30 s for as long as the daemon runs.
+pub const MAX_BACKGROUND_STARTS: u32 = 5;
 
 impl Default for UpstreamLimits {
     fn default() -> Self {
@@ -655,6 +730,10 @@ impl UpstreamManager {
                 let state = entry.state.lock().await;
                 state.upstream.clone()
             };
+            if ready.is_none() && entry.gave_up().await {
+                // Only a use or a settings change starts it again.
+                continue;
+            }
             if let Some(upstream) = ready {
                 if tokio::time::timeout(
                     self.limits.health_timeout,
@@ -809,7 +888,14 @@ impl Managed {
                 state.next_retry = Some(Instant::now() + delay);
                 state.status = McpServerStatusKind::Error;
                 state.last_error = Some(error.to_string());
-                let message = format!("{} (retrying in {}s)", error, delay.as_secs().max(1));
+                let message = if state.attempts >= MAX_BACKGROUND_STARTS {
+                    format!(
+                        "{error} (stopped retrying after {} failed starts; it is tried again when an agent uses it or its settings change)",
+                        state.attempts
+                    )
+                } else {
+                    format!("{} (retrying in {}s)", error, delay.as_secs().max(1))
+                };
                 let attempts = state.attempts;
                 drop(state);
                 self.emit(
@@ -824,6 +910,12 @@ impl Managed {
                 )))
             }
         }
+    }
+
+    /// Whether the background tick gave up restarting this server.
+    async fn gave_up(&self) -> bool {
+        let state = self.state.lock().await;
+        state.upstream.is_none() && state.attempts >= MAX_BACKGROUND_STARTS
     }
 
     async fn mark_failure(&self, manager: &UpstreamManager, message: &str) {
@@ -1135,6 +1227,36 @@ pub fn call_token(context: &ToolCallContext) -> CancellationToken {
 }
 
 #[cfg(test)]
+mod bounded_line_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_line_past_the_limit_is_skipped_without_being_buffered() {
+        let mut input = Vec::new();
+        input.extend_from_slice(b"{\"ok\":1}\n");
+        input.extend(std::iter::repeat_n(b'x', 10_000));
+        input.extend_from_slice(b"\n{\"ok\":2}\r\nlast");
+        let mut reader = tokio::io::BufReader::with_capacity(64, input.as_slice());
+        let mut buffer = Vec::new();
+        let mut seen = Vec::new();
+        loop {
+            match read_bounded_line(&mut reader, &mut buffer, 100)
+                .await
+                .unwrap()
+            {
+                BoundedLine::Line => seen.push(String::from_utf8(buffer.clone()).unwrap()),
+                BoundedLine::TooLong => {
+                    assert!(buffer.capacity() <= 256, "a long line was buffered");
+                    seen.push("<too long>".into());
+                }
+                BoundedLine::End => break,
+            }
+        }
+        assert_eq!(seen, ["{\"ok\":1}", "<too long>", "{\"ok\":2}", "last"]);
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -1245,6 +1367,83 @@ mod tests {
 
         factory.release.notify_one();
         assert!(starting.await.unwrap().is_some());
+    }
+
+    /// Fails every start and counts them.
+    struct FailingFactory {
+        starts: std::sync::atomic::AtomicU32,
+    }
+
+    #[async_trait]
+    impl UpstreamFactory for FailingFactory {
+        async fn connect(
+            &self,
+            _name: &str,
+            _config: &UpstreamConfig,
+            _limits: &UpstreamLimits,
+            _events: broadcast::Sender<UpstreamEvent>,
+        ) -> Result<ConnectedUpstream, UpstreamError> {
+            self.starts
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Err(UpstreamError::Transport("no such command".into()))
+        }
+    }
+
+    /// A server that never starts is restarted by the health tick only
+    /// [`MAX_BACKGROUND_STARTS`] times, then left in `error` with the reason;
+    /// using it, or changing its settings, tries again (ADR-125). Before, it
+    /// was spawned every 30 s for as long as the daemon ran.
+    #[tokio::test]
+    async fn a_broken_server_stops_restarting_in_the_background() {
+        use std::sync::atomic::Ordering;
+        let factory = Arc::new(FailingFactory {
+            starts: std::sync::atomic::AtomicU32::new(0),
+        });
+        let limits = UpstreamLimits {
+            restart_base: Duration::ZERO,
+            restart_max: Duration::ZERO,
+            ..UpstreamLimits::default()
+        };
+        let manager = UpstreamManager::with_factory(factory.clone(), limits);
+        let config = || UpstreamConfig::Stdio {
+            command: "missing".into(),
+            args: Vec::new(),
+            cwd: None,
+            env: BTreeMap::new(),
+        };
+        manager.upsert("broken", config()).await;
+        for _ in 0..50 {
+            manager.health_tick().await;
+        }
+        assert_eq!(
+            factory.starts.load(Ordering::SeqCst),
+            MAX_BACKGROUND_STARTS,
+            "fifty ticks, five starts"
+        );
+        let status = manager.status("broken").await;
+        assert_eq!(status.status, McpServerStatusKind::Error);
+
+        // An agent using it tries again.
+        assert!(manager.ensure("broken").await.is_err());
+        assert_eq!(
+            factory.starts.load(Ordering::SeqCst),
+            MAX_BACKGROUND_STARTS + 1
+        );
+        for _ in 0..10 {
+            manager.health_tick().await;
+        }
+        assert_eq!(
+            factory.starts.load(Ordering::SeqCst),
+            MAX_BACKGROUND_STARTS + 1
+        );
+
+        // New settings start the count over.
+        manager.upsert("broken", config()).await;
+        manager.health_tick().await;
+        assert_eq!(
+            factory.starts.load(Ordering::SeqCst),
+            MAX_BACKGROUND_STARTS + 2
+        );
     }
 
     #[test]

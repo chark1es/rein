@@ -64,8 +64,15 @@ const STABLE_AFTER: Duration = Duration::from_secs(30);
 ///
 /// Close code 1012 means the relay is restarting on purpose: every daemon
 /// comes back within this window, spread so they do not arrive at once, and
-/// the restart is not counted as a failure.
-const RESTART_JITTER: Duration = Duration::from_secs(3);
+/// the first restart since the link was last stable is not counted as a
+/// failure. Another one before the link is stable again (the new relay is
+/// still starting and answers 503) counts as a failure and backs off, so a
+/// relay stuck restarting is not dialled every couple of seconds (ADR-127).
+const RESTART_JITTER: Duration = Duration::from_secs(5);
+
+/// The shortest wait after a failed token refresh. Connect being down or
+/// slow is not helped by asking again within a second.
+const REFRESH_RETRY_FLOOR: Duration = Duration::from_secs(5);
 
 /// How often a signed-out daemon looks for a `reind login`, and a connected
 /// one for a `reind logout`, made by another process.
@@ -1231,6 +1238,8 @@ impl From<DialFailure> for LinkEnd {
 struct Backoff {
     /// Failures since the link was last stable.
     failures: u32,
+    /// Relay restarts since the link was last stable.
+    restarts: u32,
 }
 
 impl Backoff {
@@ -1241,20 +1250,36 @@ impl Backoff {
     fn next_delay(&mut self, end: LinkEnd, connected_for: Option<Duration>, unit: f64) -> Duration {
         if connected_for.is_some_and(|up| up >= STABLE_AFTER) {
             self.failures = 0;
+            self.restarts = 0;
         }
         match end {
-            LinkEnd::Restarting => RESTART_JITTER.mul_f64(unit),
+            LinkEnd::Restarting if self.restarts == 0 => {
+                self.restarts = 1;
+                RESTART_JITTER.mul_f64(unit)
+            }
+            // A relay that is still restarting: back off like any failure,
+            // but never sooner than a first restart could have been.
+            LinkEnd::Restarting => {
+                self.restarts = self.restarts.saturating_add(1);
+                self.failure_delay(unit).max(RESTART_JITTER.mul_f64(unit))
+            }
             LinkEnd::CredentialsChanged | LinkEnd::NotSignedIn | LinkEnd::SignedOut => {
                 Duration::ZERO
             }
-            LinkEnd::Failed(..) => {
-                let base = MIN_BACKOFF
-                    .saturating_mul(1u32 << self.failures.min(16))
-                    .min(MAX_BACKOFF);
-                self.failures = self.failures.saturating_add(1);
-                base / 2 + (base / 2).mul_f64(unit)
+            LinkEnd::Failed(RelayLinkError::RefreshFailed, _) => {
+                self.failure_delay(unit).max(REFRESH_RETRY_FLOOR)
             }
+            LinkEnd::Failed(..) => self.failure_delay(unit),
         }
+    }
+
+    /// The half-jittered exponential delay for one more failure.
+    fn failure_delay(&mut self, unit: f64) -> Duration {
+        let base = MIN_BACKOFF
+            .saturating_mul(1u32 << self.failures.min(16))
+            .min(MAX_BACKOFF);
+        self.failures = self.failures.saturating_add(1);
+        base / 2 + (base / 2).mul_f64(unit)
     }
 }
 
@@ -3665,6 +3690,7 @@ mod tests {
         for base in expected {
             let mut low = Backoff {
                 failures: backoff.failures,
+                restarts: 0,
             };
             let lowest = low.next_delay(failed, None, 0.0);
             let highest = backoff.next_delay(failed, None, 0.999_999);
@@ -3680,7 +3706,10 @@ mod tests {
         let after_stable = backoff.next_delay(failed, Some(STABLE_AFTER), 0.999_999);
         assert!(after_stable < MIN_BACKOFF, "{after_stable:?}");
         // A short connection keeps growing.
-        let mut short = Backoff { failures: 2 };
+        let mut short = Backoff {
+            failures: 2,
+            restarts: 0,
+        };
         assert_eq!(
             short.next_delay(failed, Some(Duration::from_secs(5)), 0.0),
             Duration::from_secs(2)
@@ -3688,13 +3717,54 @@ mod tests {
     }
 
     #[test]
-    fn a_relay_restart_reconnects_within_three_seconds_and_counts_no_failure() {
-        let mut backoff = Backoff { failures: 4 };
+    fn a_relay_restart_reconnects_within_the_jitter_and_counts_no_failure() {
         for unit in [0.0, 0.5, 0.999_999] {
+            let mut backoff = Backoff {
+                failures: 4,
+                restarts: 0,
+            };
             let delay = backoff.next_delay(LinkEnd::Restarting, Some(Duration::from_secs(1)), unit);
             assert!(delay <= RESTART_JITTER, "{delay:?}");
+            assert_eq!(backoff.failures, 4, "a restart is not a failure");
         }
-        assert_eq!(backoff.failures, 4, "a restart is not a failure");
+    }
+
+    #[test]
+    fn a_relay_that_keeps_restarting_is_backed_off_like_a_failure() {
+        let mut backoff = Backoff::default();
+        let mut delays = Vec::new();
+        // The relay closes with 1012, then answers every redial with a 503
+        // "restarting" for a while.
+        for _ in 0..8 {
+            delays.push(backoff.next_delay(LinkEnd::Restarting, None, 0.999_999));
+        }
+        assert!(delays[0] <= RESTART_JITTER);
+        assert!(
+            delays.last().unwrap() >= &(MAX_BACKOFF / 2),
+            "repeated restarts must grow the delay: {delays:?}"
+        );
+        assert!(
+            delays.windows(2).all(|pair| pair[1] >= pair[0]),
+            "{delays:?}"
+        );
+        // A stable connection starts over: the next restart is a restart.
+        let after = backoff.next_delay(LinkEnd::Restarting, Some(STABLE_AFTER), 0.0);
+        assert_eq!(after, Duration::ZERO);
+        assert_eq!(backoff.failures, 0);
+    }
+
+    #[test]
+    fn a_failed_refresh_waits_at_least_the_floor() {
+        let mut backoff = Backoff::default();
+        let refresh = LinkEnd::Failed(RelayLinkError::RefreshFailed, None);
+        for _ in 0..3 {
+            assert!(backoff.next_delay(refresh, None, 0.0) >= REFRESH_RETRY_FLOOR);
+        }
+        // It still grows past the floor.
+        for _ in 0..4 {
+            backoff.next_delay(refresh, None, 0.0);
+        }
+        assert!(backoff.next_delay(refresh, None, 0.0) >= MAX_BACKOFF / 2);
     }
 
     #[test]

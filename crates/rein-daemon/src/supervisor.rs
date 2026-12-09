@@ -68,6 +68,10 @@ impl ProcessSupervisor {
     }
 }
 
+/// How long `kill` or `taskkill` may take before it is ended itself.
+#[cfg(any(unix, windows))]
+const SIGNAL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
 #[derive(Clone, Copy)]
 enum Signal {
     Term,
@@ -83,25 +87,31 @@ fn signal_group(pgid: u32, signal: Signal) {
         };
         // `kill -TERM -<pgid>` signals the whole group; `sh` handles the
         // negative argument without a `--` portability question.
-        let status = std::process::Command::new("sh")
-            .arg("-c")
-            .arg(format!("kill {flag} -- -{pgid}"))
-            .stdin(std::process::Stdio::null())
-            .status();
+        // Bounded like every helper the daemon waits on (ADR-125).
+        let status = crate::process_tree::run_bounded(
+            std::process::Command::new("sh")
+                .arg("-c")
+                .arg(format!("kill {flag} -- -{pgid}")),
+            None,
+            SIGNAL_TIMEOUT,
+            std::process::Command::spawn,
+        );
         if let Err(error) = status {
-            tracing::warn!(pgid, %error, "could not signal harness process group");
+            tracing::warn!(pgid, ?error, "could not signal harness process group");
         }
     }
 
     #[cfg(windows)]
     {
         let _ = signal;
-        let status = std::process::Command::new("taskkill")
-            .args(["/PID", &pgid.to_string(), "/T", "/F"])
-            .stdin(std::process::Stdio::null())
-            .status();
+        let status = crate::process_tree::run_bounded(
+            std::process::Command::new("taskkill").args(["/PID", &pgid.to_string(), "/T", "/F"]),
+            None,
+            SIGNAL_TIMEOUT,
+            std::process::Command::spawn,
+        );
         if let Err(error) = status {
-            tracing::warn!(pgid, %error, "could not terminate harness process tree");
+            tracing::warn!(pgid, ?error, "could not terminate harness process tree");
         }
     }
 

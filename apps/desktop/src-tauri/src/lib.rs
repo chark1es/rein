@@ -30,6 +30,7 @@ mod keychain;
 mod leftovers;
 mod legacy;
 mod lifecycle;
+mod log_file;
 mod platform;
 mod preview;
 mod remote_update;

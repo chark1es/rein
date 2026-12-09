@@ -10,6 +10,7 @@ export const pairing_sas: (a: number, b: number, c: number, d: number) => [numbe
 export const parse_pairing: (a: number, b: number) => [number, number, number, number];
 export const securetransport_add_path: (a: number, b: number, c: number, d: number, e: number) => [number, number, number];
 export const securetransport_close: (a: number, b: number) => void;
+export const securetransport_next_deadline: (a: number, b: number) => [number, number];
 export const securetransport_on_closed: (a: number, b: any) => void;
 export const securetransport_on_frame: (a: number, b: any) => void;
 export const securetransport_on_packet: (a: number, b: any) => void;

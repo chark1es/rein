@@ -8,7 +8,12 @@
 //! runs at the smallest attached viewport so a phone never sees wrapped output.
 //!
 //! A terminal outlives its viewers: detaching (closing the socket) never kills
-//! the process. Only `TerminalClose` or daemon shutdown does.
+//! the process at once, so a client can attach again. A terminal nobody views
+//! is closed after a grace period (ADR-123): [`EXITED_TERMINAL_GRACE`] once its
+//! shell has exited, [`UNVIEWED_TERMINAL_GRACE`] while it still runs. Before
+//! that, every terminal whose client went away without `TerminalClose` (the
+//! app never attaches to an old terminal again; it opens a new one) kept its
+//! process and scrollback until the daemon stopped.
 
 pub mod audit;
 pub mod session;
@@ -139,6 +144,16 @@ pub type ShellDetector = Arc<dyn Fn() -> BoxFuture<'static, Vec<TerminalShell>> 
 /// and `PATH`, and on Windows forks `wsl.exe`, so it is not redone for every
 /// menu open; a shell installed meanwhile shows up within this time.
 pub const SHELLS_TTL: Duration = Duration::from_secs(30);
+
+/// How long a terminal whose shell exited stays open with no viewer.
+pub const EXITED_TERMINAL_GRACE: Duration = Duration::from_secs(60);
+
+/// How long a running terminal stays open with no viewer. Long enough for a
+/// client that lost its connection to come back and attach again.
+pub const UNVIEWED_TERMINAL_GRACE: Duration = Duration::from_secs(60 * 60);
+
+/// How often the reaper looks for terminals nobody views.
+const TERMINAL_REAP_INTERVAL: Duration = Duration::from_secs(30);
 
 /// Owns every PTY on this daemon.
 pub struct TerminalManager {
@@ -427,6 +442,63 @@ impl TerminalManager {
         session.close_viewers();
         session.kill_with_grace().await;
         Ok(())
+    }
+
+    /// Closes the terminals nobody has viewed for their grace period at `now`
+    /// and returns how many it closed (ADR-123).
+    ///
+    /// Each terminal is judged again under the session map lock right before
+    /// it is removed, so one a client attached to meanwhile is kept.
+    pub async fn reap_unviewed(&self, now: std::time::Instant) -> usize {
+        let unviewed = |session: &Session| {
+            let grace = if session.is_alive() {
+                UNVIEWED_TERMINAL_GRACE
+            } else {
+                EXITED_TERMINAL_GRACE
+            };
+            session.unviewed_for(now).is_some_and(|idle| idle >= grace)
+        };
+        let due: Vec<TerminalId> = lock(&self.sessions)
+            .values()
+            .filter(|session| unviewed(session))
+            .map(|session| session.id().clone())
+            .collect();
+        let mut closed = 0;
+        for terminal_id in due {
+            let session = {
+                let mut sessions = lock(&self.sessions);
+                match sessions.get(&terminal_id) {
+                    Some(session) if unviewed(session) => sessions.remove(&terminal_id),
+                    Some(_) | None => None,
+                }
+            };
+            let Some(session) = session else {
+                continue;
+            };
+            lock(&self.stream_ids).retain(|_, id| *id != terminal_id);
+            tracing::info!(terminal = %terminal_id, alive = session.is_alive(), "closed a terminal nobody viewed");
+            session.close_viewers();
+            session.kill_with_grace().await;
+            closed += 1;
+        }
+        closed
+    }
+
+    /// Starts the task that closes terminals nobody views. It ends when the
+    /// manager is dropped.
+    pub fn spawn_reaper(self: &Arc<Self>) -> tokio::task::JoinHandle<()> {
+        let manager = Arc::downgrade(self);
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(TERMINAL_REAP_INTERVAL);
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                ticker.tick().await;
+                let Some(manager) = manager.upgrade() else {
+                    return;
+                };
+                manager.reap_unviewed(std::time::Instant::now()).await;
+            }
+        })
     }
 
     /// Removes every viewer belonging to one connection (socket closed).

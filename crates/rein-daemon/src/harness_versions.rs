@@ -184,6 +184,8 @@ impl HarnessVersionService {
 
     /// Clears the cached listing for the next caller.
     async fn invalidate(&self) {
+        // A session start must see the updated CLI too (ADR-125).
+        rein_harness::versions::forget_start_detections();
         let mut cache = self.cache.lock().await;
         *cache = None;
         self.generation.fetch_add(1, Ordering::SeqCst);

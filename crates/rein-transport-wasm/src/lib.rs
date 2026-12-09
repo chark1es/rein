@@ -13,6 +13,7 @@
 //! pathOpen(index, now)   the socket opened
 //! receive(index, bytes)  one binary frame from the socket
 //! tick(now)              probes, retransmits and path selection
+//! nextDeadline(now)      when `tick` next has work (sleep until then)
 //! send(bytes, binary)    queue an application frame
 //! redialNow(now)         wake: probe live paths, re-dial failed ones at once
 //! addPath(kind, url)     a newly advertised path; returns its index
@@ -519,6 +520,17 @@ impl SecureTransport {
     pub fn tick(&mut self, now_ms: f64) {
         self.core.tick(now_ms as u64);
         self.flush();
+    }
+
+    /// When `tick` next has work, on the same clock as `now_ms`, or
+    /// `undefined` once the session is closed. Read it again after every
+    /// call into this object and sleep until it instead of ticking on a
+    /// fixed timer (ADR-127).
+    pub fn next_deadline(&self, now_ms: f64) -> Option<f64> {
+        self.core
+            .engine
+            .next_deadline(now_ms as u64)
+            .map(|deadline| deadline as f64)
     }
 
     /// Probes every ready path now and re-dials failed ones without waiting

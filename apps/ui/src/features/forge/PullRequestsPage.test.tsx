@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 
-import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ClientRequest, ForgeChecks, ForgeRepoRef, ResponseBody } from "@/gen";
 import { setLocalePreference } from "@/lib/i18n";
@@ -19,6 +19,7 @@ const mock = vi.hoisted(() => {
     hosts: {},
     ui: { theme: "light" },
     listeners: [] as Array<(payload: { event: unknown }) => void>,
+    readyListeners: [] as Array<(info: { reconnected: boolean }) => void>,
   };
   const checksPayload = (repo: ForgeRepoRef): ForgeChecks => ({
     repo,
@@ -148,6 +149,12 @@ const mock = vi.hoisted(() => {
   };
   const client = {
     request: vi.fn(defaultRequest),
+    onReady: vi.fn((listener: (info: { reconnected: boolean }) => void) => {
+      state.readyListeners.push(listener);
+      return () => {
+        state.readyListeners = state.readyListeners.filter((entry) => entry !== listener);
+      };
+    }),
     onEvent: vi.fn((listener: (payload: { event: unknown }) => void) => {
       state.listeners.push(listener);
       return () => {
@@ -180,6 +187,7 @@ beforeEach(() => {
 afterEach(() => {
   cleanup();
   mock.state.listeners = [];
+  mock.state.readyListeners = [];
   mock.client.request.mockReset();
   mock.client.request.mockImplementation(mock.defaultRequest);
   window.history.replaceState({}, "", "/");
@@ -406,6 +414,20 @@ describe("PR detail tabs", () => {
 
     expect(screen.getAllByText("deploy").length).toBeGreaterThan(0);
     expect(screen.queryByText("build")).toBeNull();
+  });
+
+  it("reads the checks again after a reconnect, and not on a first connect", async () => {
+    await openPr();
+    await waitFor(() => expect(requestsOfType("forge_list_checks")).toBe(1));
+    act(() => {
+      for (const listener of mock.state.readyListeners) listener({ reconnected: false });
+    });
+    expect(requestsOfType("forge_list_checks")).toBe(1);
+    act(() => {
+      for (const listener of mock.state.readyListeners) listener({ reconnected: true });
+    });
+    await waitFor(() => expect(requestsOfType("forge_list_checks")).toBe(2));
+    expect(requestsOfType("forge_get_pr")).toBe(1);
   });
 
   it("re-runs only the tab's own request on Retry and keeps the header", async () => {

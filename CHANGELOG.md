@@ -171,6 +171,29 @@ All notable changes to rein are recorded here. The format follows
   replaced are cleared from the journal every ten minutes, so it stops growing by a row per
   event. Settled threads cost the daemon's 250 ms timer almost nothing, and the auto-resume check
   reads only live schedules (ADR-124).
+- **An idle connection does far less work.** A phone or browser used to ping every path to a
+  computer four times a second; now the path in use is pinged only after it has been quiet for a
+  third of its timeout (any reply or acknowledgement counts), and a standby path every 3 s. An idle
+  minute on a LAN with a relay standby is about 140 pings instead of 480, and failing over from a
+  path that goes silent still takes under 2 s. The daemon's side and the native client sleep until
+  their next retransmit, acknowledgement or timeout instead of waking every 25 ms, and the browser
+  transport can read the same deadline (`next_deadline`). See [docs/transport.md](docs/transport.md)
+  (ADR-127).
+- **The relay keeps less and looks things up faster.** Refresh sessions and audit rows are indexed
+  for the hourly sweep. Once the 30 s refresh grace has passed, a rotated refresh token's row is
+  slimmed to what replay detection needs (its sealed successor, IP address and user agent are
+  cleared) and goes when the token expires. The audit log keeps 90 days by default (`REIN_CONNECT_AUDIT_RETENTION_DAYS`,
+  `0` still keeps it for good), and a routine token refresh no longer writes an audit row; a
+  replayed token that revoked its session family does. Push de-duplication rows go after a month.
+  Socket lookups by account and machine use indexes instead of walking every connection, and the
+  proof replay cache and rate limiter are swept every 10 s with a hard cap instead of per request.
+  The Postgres pool size (`REIN_CONNECT_DATABASE_MAX_CONNECTIONS`) and a 30 s statement timeout
+  (`REIN_CONNECT_DATABASE_STATEMENT_TIMEOUT_SECS`) are configurable. See
+  [docs/self-hosting.md](docs/self-hosting.md).
+- **Computers back off a relay that keeps restarting.** A relay restart still brings every
+  computer back within a few seconds (now spread over 5 s instead of 3 s), but a relay that is
+  still starting counts as a failure and backs off, and a failed token refresh waits at least 5 s
+  before the next try.
 - **The app stays light when left open for days.** A hidden or minimised window folds live events
   every quarter second instead of saving them all for the moment you come back, and never holds
   more than a few hundred. Terminal output is no longer kept in memory by the attachment
@@ -222,6 +245,48 @@ All notable changes to rein are recorded here. The format follows
 
 ### Fixed
 
+- **Removing a device or signing out closes its live relay connections.** A revoked or
+  signed-out device's open relay sockets used to stay up until they dropped on their own: it kept
+  relaying on sessions it had open, and a removed computer kept sending alerts and showing online.
+  They now close at once, the other end of each session hears that it ended, and the old token
+  cannot reconnect (ADR-127).
+- **The relay's hourly rate limits could reset early.** Once the limiter held many addresses, a
+  sweep with a one-minute window wiped hourly counters (pairing, approvals) too. Each counter now
+  expires by its own window.
+- **Long-running processes no longer grow.** An account's push queue behind a slow push provider
+  is bounded (group alerts merge), the MCP hub forgets a tool call whose request was dropped and
+  keys calls by session, an MCP server can no longer make the hub buffer an unbounded line or
+  response (32 MiB per message), and the desktop app's `shell.log` keeps one handle and rotates at
+  512 KiB as it is written instead of growing for the whole session.
+- **git and other helpers can no longer pile up or hold the daemon.** Every git the daemon runs,
+  and `wsl.exe`, `kill` and `taskkill`, now has a deadline and is ended with everything it
+  started, so a stuck repository no longer leaves processes behind. Opening a folder in the file
+  tree waits at most 3 s for its git badges and then shows the folder without them, and it, the
+  review panes and git status never hold other requests on the same connection. Settings'
+  worktree list, git status and the file tree's badges run git once for a burst of requests
+  instead of once each (ten Settings windows: 180 git down to 12), and reopening Settings with
+  nothing changed runs none. Starting the daemon reads each project's branch from its git files
+  once, instead of running three git per thread one after another (50 threads: 150 down to 0).
+  Starting a thread reuses the agent CLI it found within the last minute instead of running
+  `--version` again. Account limits are read in the background only while an app is connected,
+  and once one connects after a while. An MCP server that fails to start 5 times in a row stays
+  in **error** with its message instead of being restarted every 30 s forever; using it or
+  changing its settings tries again (ADR-125).
+- **The daemon lets go of what it no longer needs.** An agent (Claude Code, Codex, an ACP agent,
+  OpenCode, Antigravity) used to keep running after its turn for every thread ever used; now one
+  that sits idle for 10 minutes, or whose thread you settle, is shut down, and your next message
+  resumes the same conversation in a new one (it may take a moment longer to start). An agent
+  that is mid-turn, waiting on an approval, holding background work or a working subagent, or
+  that cannot resume its conversation is never ended. Set `REIN_IDLE_SESSION_MINUTES` (`0` turns
+  it off). Also: a workspace's file watcher stops when no window watches it any more and no longer
+  watches `.git`, `node_modules` or a Rust `target` folder; pull-request checks stop being polled
+  30 minutes after nobody looked at the PR (6 hours while checks still run) unless a connected app
+  read it recently (then every 5 minutes), once it is merged or closed, or when its account is
+  removed, and a PR whose reads fail no longer slows the others; a terminal whose
+  window went away is closed after an hour with nobody viewing it (a minute once its shell
+  exited); and turn snapshots for **Diff vs agent changes** and **Revert files too** are kept for
+  each thread's last 100 turns and 30 days, so the data folder stops growing without bound. See
+  [docs/rewind.md](docs/rewind.md) (ADR-123).
 - **Settings → Voice opens again.** It was a blank page on every platform: the page read its
   list of generators in a way that made React redraw forever. Memory's project list had the same
   latent shape and is fixed too.

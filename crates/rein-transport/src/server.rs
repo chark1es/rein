@@ -72,7 +72,9 @@ pub struct SecureOptions {
     pub path_timeout: Duration,
     /// How long acknowledgements are coalesced.
     pub ack_delay_ms: u64,
-    /// How often retransmits and acknowledgements run.
+    /// The shortest gap between two timer wake-ups of a path. A path sleeps
+    /// until its next retransmit, coalesced ack or idle cut (ADR-127), so an
+    /// idle path does not wake on a timer.
     pub tick: Duration,
     /// Largest application frame accepted from a client.
     pub max_frame_bytes: usize,
@@ -348,6 +350,8 @@ pub struct SecureService {
     sessions: Mutex<HashMap<SessionId, Arc<SessionEndpoint>>>,
     next_path: AtomicU32,
     started: Instant,
+    /// Timer wake-ups across every path task, for diagnostics and tests.
+    timer_wakes: std::sync::atomic::AtomicU64,
 }
 
 impl SecureService {
@@ -365,7 +369,14 @@ impl SecureService {
             sessions: Mutex::new(HashMap::new()),
             next_path: AtomicU32::new(1),
             started: Instant::now(),
+            timer_wakes: std::sync::atomic::AtomicU64::new(0),
         }
+    }
+
+    /// How many times path tasks woke on a timer rather than on a packet or a
+    /// queued frame. An idle path wakes only for its idle cut (ADR-127).
+    pub fn path_timer_wakes(&self) -> u64 {
+        self.timer_wakes.load(Ordering::Relaxed)
     }
 
     /// The effective options.
@@ -1187,19 +1198,36 @@ impl SecureService {
             inner: link,
             timeout: self.options.path_timeout * 2,
         });
-        let mut ticker = tokio::time::interval(self.options.tick);
-        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut idle_since = self.now_ms();
+        let mut last_wake = 0u64;
         let session_id = session_id_of(&endpoint.session);
+        let tick_ms = self.options.tick.as_millis() as u64;
+        let path_timeout_ms = self.options.path_timeout.as_millis() as u64;
 
         loop {
+            // Register for the wake-up before reading any state, so a frame
+            // queued or a close signalled in between is never missed: the
+            // path sleeps until its next deadline, not on a fixed tick.
+            let notified = endpoint.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
             if endpoint.closed.load(Ordering::SeqCst) {
                 break;
             }
+            // The next retransmit or coalesced ack, or the idle cut, never
+            // closer together than `tick` so a due record cannot spin.
+            let wake = {
+                let idle_cut = idle_since.saturating_add(path_timeout_ms).saturating_add(1);
+                let due = lock(&endpoint.session)
+                    .next_deadline(self.options.ack_delay_ms)
+                    .map_or(idle_cut, |due| due.min(idle_cut));
+                let floor = last_wake.saturating_add(tick_ms);
+                self.started + Duration::from_millis(due.max(floor))
+            };
             let keep_going = tokio::select! {
                 // The session command loop queued a frame, or the session was
                 // closed/revoked. Either way, wake up and flush promptly.
-                _ = endpoint.notify.notified() => true,
+                _ = &mut notified => true,
                 packet = link.recv_packet() => {
                     self.on_packet(
                         &endpoint.session,
@@ -1212,10 +1240,11 @@ impl SecureService {
                     )
                     .await
                 }
-                _ = ticker.tick() => {
+                _ = tokio::time::sleep_until(wake) => {
                     let now = self.now_ms();
-                    now.saturating_sub(idle_since)
-                        <= self.options.path_timeout.as_millis() as u64
+                    last_wake = now;
+                    self.timer_wakes.fetch_add(1, Ordering::Relaxed);
+                    now.saturating_sub(idle_since) <= path_timeout_ms
                 }
             };
 
@@ -2159,6 +2188,57 @@ mod tests {
         for _ in 0..20 {
             tokio::task::yield_now().await;
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_idle_path_sleeps_until_its_deadline_instead_of_ticking() {
+        let device = DeviceIdentity::generate().unwrap();
+        let service = allowed_service(&device);
+        let session = [29u8; SESSION_ID_LEN];
+        let (mut client, mut channel, outcome, welcome) =
+            attach(&service, &device, session, None).await;
+        assert!(matches!(outcome, Ok(AcceptOutcome::New(_))));
+        welcome_token(&mut channel, &welcome.unwrap());
+        settle().await;
+        let before = service.path_timer_wakes();
+        // Four quiet seconds, under the five-second idle cut: a 25 ms tick
+        // woke 160 times here.
+        for _ in 0..40 {
+            tokio::time::advance(Duration::from_millis(100)).await;
+            settle().await;
+        }
+        let wakes = service.path_timer_wakes() - before;
+        assert!(wakes <= 2, "an idle path woke {wakes} times in 4 s");
+        // Still alive: a ping is answered.
+        let ping = Record::control(&Control::Ping {
+            nonce: 9,
+            sent_ms: 1,
+        });
+        let sealed = channel.seal(&ping.encode_plaintext().unwrap()).unwrap();
+        client
+            .send_packet(
+                Packet {
+                    kind: PacketKind::Record,
+                    session_id: session,
+                    body: sealed,
+                }
+                .encode(),
+            )
+            .await
+            .unwrap();
+        let reply = tokio::time::timeout(Duration::from_secs(1), client.recv_packet())
+            .await
+            .expect("the path answers")
+            .unwrap()
+            .unwrap();
+        let reply = Packet::decode(&reply).unwrap();
+        let plaintext = channel.open(&reply.body).unwrap();
+        let record = Record::decode_plaintext(&plaintext).unwrap();
+        assert!(matches!(
+            Control::decode(&record.payload).unwrap(),
+            Control::Pong { nonce: 9, .. }
+        ));
+        assert_eq!(service.attached_path_count(&session), Some(1));
     }
 
     #[tokio::test(start_paused = true)]

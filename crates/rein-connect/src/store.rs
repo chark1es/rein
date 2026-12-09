@@ -604,6 +604,10 @@ pub struct SweepCounts {
     pub limit_snapshots: u64,
     pub audit: u64,
     pub usage: u64,
+    /// Rotated refresh-token rows slimmed to a tombstone after the grace.
+    pub tombstoned_sessions: u64,
+    /// Push alert de-duplication rows nobody touched for a month.
+    pub push_thread_states: u64,
 }
 
 impl SweepCounts {
@@ -616,8 +620,12 @@ impl SweepCounts {
             + self.limit_snapshots
             + self.audit
             + self.usage
+            + self.push_thread_states
     }
 }
+
+/// Rows one sweep statement touches at most.
+const SWEEP_BATCH: i64 = 5_000;
 
 /// The relay's Postgres handle.
 #[derive(Clone, Debug)]
@@ -676,10 +684,25 @@ impl Relinked {
 impl Store {
     /// Connects and applies migrations.
     pub async fn connect(config: &Config) -> Result<Self> {
+        let mut options: sqlx::postgres::PgConnectOptions =
+            config.database_url.parse().map_err(|error| {
+                AppError::unavailable(
+                    "database_unavailable",
+                    format!("the Postgres URL is not valid: {error}"),
+                )
+            })?;
+        if config.database_statement_timeout_secs > 0 {
+            // Set for every pooled connection at start-up, so a hung query
+            // gives its connection back instead of pinning it (ADR-127).
+            options = options.options([(
+                "statement_timeout",
+                format!("{}s", config.database_statement_timeout_secs),
+            )]);
+        }
         let pool = PgPoolOptions::new()
-            .max_connections(16)
+            .max_connections(config.database_max_connections.max(1))
             .acquire_timeout(std::time::Duration::from_secs(10))
-            .connect(&config.database_url)
+            .connect_with(options)
             .await
             .map_err(|error| {
                 AppError::unavailable(
@@ -719,10 +742,22 @@ impl Store {
 
     /// Applies embedded migrations.
     pub async fn migrate(&self) -> Result<()> {
-        sqlx::migrate!("./migrations")
-            .run(&self.pool)
+        let mut connection = self.pool.acquire().await?;
+        // An index build on a large table may take longer than the pool's
+        // statement timeout; migrations run without one.
+        sqlx::query("SET statement_timeout = 0")
+            .execute(&mut *connection)
+            .await?;
+        let result = sqlx::migrate!("./migrations")
+            .run(&mut *connection)
             .await
-            .map_err(|error| AppError::internal(format!("migration failed: {error}")))
+            .map_err(|error| AppError::internal(format!("migration failed: {error}")));
+        // Back to the connection's start-up value before the pool reuses it.
+        sqlx::query("RESET statement_timeout")
+            .execute(&mut *connection)
+            .await
+            .ok();
+        result
     }
 
     /// Liveness of the database.
@@ -848,9 +883,19 @@ impl Store {
             .await?,
             audit: 0,
             usage: 0,
+            tombstoned_sessions: 0,
+            push_thread_states: 0,
         };
         if let Some(before) = audit_before {
-            counts.audit = delete("DELETE FROM audit_log WHERE at < $1", before).await?;
+            // Batched: the first sweep after the 90-day default arrived may
+            // find a long history (ADR-127).
+            counts.audit = self
+                .in_batches(
+                    "DELETE FROM audit_log WHERE id IN (
+                         SELECT id FROM audit_log WHERE at < $1 LIMIT $2)",
+                    before,
+                )
+                .await?;
         }
         if let Some(before) = usage_before {
             counts.usage = delete("DELETE FROM usage_events WHERE ts < $1", before).await?;
@@ -869,6 +914,61 @@ impl Store {
             self.reconcile_account_links(user_id).await?;
         }
         Ok(counts)
+    }
+
+    /// Slims rotated refresh-token rows to a tombstone (ADR-127).
+    ///
+    /// Every refresh rotates the token and keeps the old row so a replay can
+    /// be recognised: inside the grace window it gets the same successor back,
+    /// after it the whole family is revoked (ADR-011). That check needs only
+    /// the row's hash, family and expiry, and must keep working for as long
+    /// as the old token itself would be accepted, so the row stays until its
+    /// own `expires_at` (the expiry sweep then deletes it). Past the grace,
+    /// the sealed successor token, the IP address and the user agent have no
+    /// use and are cleared.
+    pub async fn tombstone_rotated_sessions(&self, before: DateTime<Utc>) -> Result<u64> {
+        self.in_batches(
+            "UPDATE sessions SET successor_secret = NULL, ip = NULL, user_agent = NULL
+             WHERE id IN (
+                 SELECT id FROM sessions
+                 WHERE rotated_at IS NOT NULL AND rotated_at < $1
+                   AND (successor_secret IS NOT NULL OR ip IS NOT NULL OR user_agent IS NOT NULL)
+                 LIMIT $2)",
+            before,
+        )
+        .await
+    }
+
+    /// Runs a `... LIMIT $2` statement over rows before `$1` until it touches
+    /// nothing, so the first sweep of a large backlog is many short
+    /// statements, each well inside the statement timeout, instead of one
+    /// long one that is cancelled every time.
+    async fn in_batches(&self, sql: &'static str, before: DateTime<Utc>) -> Result<u64> {
+        let mut total = 0;
+        loop {
+            let done = sqlx::query(sql)
+                .bind(before)
+                .bind(SWEEP_BATCH)
+                .execute(&self.pool)
+                .await?
+                .rows_affected();
+            total += done;
+            if done < SWEEP_BATCH as u64 {
+                return Ok(total);
+            }
+        }
+    }
+
+    /// Deletes push de-duplication rows not touched since `before`. A
+    /// transition that old is never sent again, so its row guards nothing.
+    pub async fn sweep_push_thread_states(&self, before: DateTime<Utc>) -> Result<u64> {
+        Ok(
+            sqlx::query("DELETE FROM push_thread_states WHERE updated_at < $1")
+                .bind(before)
+                .execute(&self.pool)
+                .await?
+                .rows_affected(),
+        )
     }
 
     /// Upserts the identity and device for a successful login.
@@ -1455,6 +1555,22 @@ impl Store {
         tx.commit().await?;
         self.relinked.mark(relinked);
         Ok(revoked)
+    }
+
+    /// Whether a device and the session it signed in with are both still
+    /// live: neither revoked, and the session still exists. A relay socket
+    /// re-checks this once it is registered (ADR-127).
+    pub async fn credential_live(&self, device_id: Uuid, session_id: Uuid) -> Result<bool> {
+        let live: Option<bool> = sqlx::query_scalar(
+            "SELECT d.revoked_at IS NULL AND s.revoked_at IS NULL
+             FROM devices d JOIN sessions s ON s.device_id = d.id
+             WHERE d.id = $1 AND s.id = $2",
+        )
+        .bind(device_id)
+        .bind(session_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(live.unwrap_or(false))
     }
 
     /// Records the name and platform an app reports for its device on a token
@@ -2809,6 +2925,18 @@ impl Store {
                 .execute(&mut *tx)
                 .await?;
                 tx.commit().await?;
+                // Routine refreshes are not audited (ADR-127); a replayed
+                // token that revoked a family is.
+                self.audit(
+                    Some(current.user_id),
+                    Some(current.device_id),
+                    "auth.refresh_reused",
+                    Some("session"),
+                    Some(&current.family_id.to_string()),
+                    serde_json::json!({}),
+                )
+                .await
+                .ok();
                 // The family may have been the device's last live session:
                 // its account links go, and their daemons are told. If
                 // another session keeps them, their expiry may move.

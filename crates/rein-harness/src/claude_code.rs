@@ -251,9 +251,10 @@ impl Harness for ClaudeCodeHarness {
                 feature: "that rewind boundary; Claude Code resumes at a message id".into(),
             });
         }
-        let install = self
-            .detect()
-            .ok_or(HarnessError::NotDetected { kind: self.kind() })?;
+        let install =
+            crate::versions::detect_for_start(self.kind(), self.install.clone(), detect_claude)
+                .await
+                .ok_or(HarnessError::NotDetected { kind: self.kind() })?;
         if !spec.workspace.is_dir() {
             return Err(HarnessError::Spawn {
                 harness: self.kind(),
@@ -938,7 +939,10 @@ fn spawn_stdout_reader(
                 state.model = parser.model().map(str::to_string);
                 state.tools = parser.tools().to_vec();
                 state.state = parser.agent_state();
-                state.touched_paths = parser.touched_paths().to_vec();
+                // Append-only: copied only when a path was added.
+                if state.touched_paths.len() != parser.touched_paths().len() {
+                    state.touched_paths = parser.touched_paths().to_vec();
+                }
                 state.last_turn = parser.last_turn().cloned();
                 let assistant = parser.last_assistant_uuid().map(str::to_string);
                 if assistant != state.last_assistant_uuid {

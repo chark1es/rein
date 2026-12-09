@@ -399,6 +399,8 @@ impl DaemonBuilder {
             terminals = terminals.with_shell_detector(detector);
         }
         let terminals = Arc::new(terminals);
+        // Terminals nobody views are closed after a grace period (ADR-123).
+        terminals.spawn_reaper();
         let blobs = Arc::new(
             BlobStore::open(
                 self.config.blob_dir(),
@@ -557,6 +559,9 @@ impl DaemonBuilder {
             }
         }
         manager.set_snapshot_store(fs.snapshots());
+        // Turn snapshots past the retention are removed a few minutes after
+        // start and once a day (ADR-123).
+        crate::fs::snapshots::spawn_pruner(fs.snapshots());
         // An interrupted restore is finished or rolled back here. A journal
         // that cannot be read is reported on its thread and kept on disk; it
         // never stops the daemon from starting.
@@ -905,6 +910,13 @@ impl DaemonBuilder {
         manager.set_reported_efforts(
             Arc::clone(&harness_models) as Arc<dyn crate::threads::ReportedEfforts>
         );
+        // How long an agent process may sit idle before it is ended and
+        // resumed on the next message (ADR-123).
+        manager.set_idle_session_timeout(crate::config::idle_session_timeout(
+            std::env::var(crate::config::IDLE_SESSION_ENV)
+                .ok()
+                .as_deref(),
+        ));
         // Installing and signing in harnesses from the Welcome page (ADR-116).
         let harness_setup = Arc::new(crate::harness_setup::HarnessSetupService::new(
             Arc::clone(&catalog),

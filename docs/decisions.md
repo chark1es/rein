@@ -8111,6 +8111,71 @@ need it); 44 px for every phone button (settings rows and header rows like "Mach
 · Refresh" stop fitting at 360 px); a separate phone component set (the phone renders the same
 React UI as the desktop).
 
+## ADR-123: The daemon lets go of what it no longer needs
+
+**Status:** Accepted (2026-12-08).
+
+**Problem.** A daemon left running for days kept everything it ever started. Every thread ever
+used kept its agent process (Claude Code, a Codex app-server, an ACP agent) alive after its turn,
+and settling the thread did not end it. A recursive file watcher and its thread ran for every
+workspace ever opened, including `node_modules` and `target`. Every pull request ever opened was
+polled every 30 seconds forever, and one failing read doubled the wait for all of them. A
+terminal whose window went away without closing it kept its shell and scrollback (the app never
+attaches to an old terminal; it opens a new one). Turn snapshots under `snapshots/` and `blobs/`
+were never deleted. A few maps (schedule locks and rate windows, committed uploads, Claude's
+touched paths, Codex's unanswered approvals, memory's write windows) only grew.
+
+**Decision.**
+
+- **Idle agents.** The tick looks at every live session at most every 5 seconds. A session that
+  stays idle for the timeout (10 minutes; `REIN_IDLE_SESSION_MINUTES`, `0` off) is detached under
+  its record lock and shut down off the tick, and settling a thread ends an idle session at once.
+  Idle means no turn (an approval or question belongs to a turn), nothing queued, parked or
+  claimed, no harness background work, wake-up or agent mark, and no working subagent child; the
+  idle stretch restarts whenever the session, the last turn or the thread's last event changes
+  between looks. Only a session the next start can resume is ended (`resumes_natively`, and not one
+  holding a native fork's copy); one that cannot resume is kept, since ending it would lose the
+  conversation. The next send finds the slot empty and starts a session with the stored resume id,
+  waiting (up to 10 seconds) for the old process to exit so two processes never hold one provider
+  conversation. Those shutdowns are tracked, and the manager's shutdown waits for them (up to 10
+  seconds) so the daemon never stops with an ended agent still exiting.
+- **File watchers.** Each `FsWatch` holds a lease on its root's watcher; `FsUnwatch`, a replacing
+  `FsWatch` and the connection's close drop it, and the last lease stops the watcher and its
+  thread. `.git`, `node_modules` and a `target` folder with a `Cargo.toml` beside it are never
+  reported; on Linux they are not watched at all (one inotify watch per directory, added as
+  directories appear). A `target` in any other project is watched as usual. The rule is read when
+  a folder is first watched: on Linux, a `target` that existed before its `Cargo.toml` stays
+  watched until the workspace's watcher next starts (events are hints, so this only costs
+  inotify watches), and `target` events on other platforms are judged as they arrive. A PR page
+  reads its checks again after a reconnect, so the new connection listens for the PR and an
+  update sent while the socket was down is not lost. A lagging subscriber keeps
+  its watch instead of silently ending it.
+- **Pull-request watches** each keep their own schedule and backoff. A client read renews a watch,
+  and the reading connection listens for it while it stays connected: a PR page relies on pushed
+  checks and never reads them again, so a watch with a listening connection never expires and is
+  polled every 5 minutes once its time to live passed. Each connection listens for its 20 most
+  recently read PRs only. With nobody listening a watch ends 30 minutes after the last read once
+  checks have finished (6 hours at most while they run). A PR a read found merged or closed is not
+  polled, and a watch ends with its account.
+- **Terminals** with no viewer are closed after 60 seconds once the shell exited and after an
+  hour while it runs, long enough for a client that lost its connection to attach again.
+- **Snapshots** are kept for each thread's last 100 turns and 30 days, pruned a few minutes after
+  start and daily. Unreferenced snapshot blobs older than a day are removed; attachments in the
+  same folder have a different file name and are never touched. Nothing is pruned while a restore
+  journal exists, and a blob write or reuse and the prune's delete share a lock.
+- **Small maps**: a deleted schedule drops its lock and rate window; committed uploads are swept
+  after the blob grace; Claude Code's touched paths stop at 512 (as ACP and Antigravity do) and
+  are copied only when one is added; Codex drops unanswered approvals when the turn ends; memory
+  forgets a thread whose writes left the hour.
+
+**Not done.** Finished subagent records stay in memory: cancel, delete and the worktree-ownership
+check look them up by id, and loading them on demand would change those answers for a few KB per
+record.
+
+**Rejected.** Killing idle sessions that cannot resume (the next message would start a blank
+conversation); a TTL that ignores who is still listening (an open PR page would stop updating); deleting
+snapshot blobs by scanning without a lock (a capture can reuse a blob the scan judged unused).
+
 ## ADR-124: Streaming text costs a few journal commits a second, not one per token
 
 **Status:** Accepted (2026-12-08).
@@ -8174,6 +8239,85 @@ file).
 column for threads written since, so their next rewind falls back to a handoff instead of a
 native rewind. Nothing else changes for it.
 
+## ADR-125: Helper processes are bounded, shared and never on a socket's loop
+
+**Status:** Accepted (2026-12-08).
+
+**Problem.** After ADR-099 the worktree git helper had a deadline and ended its whole process
+tree, but most of the daemon's other helpers did not: `is_git_repo`, the subagent `worktree add`,
+the file tree's `git status --untracked-files=all` and every review read (`fs/git.rs`,
+`fs/git_diff.rs`) used `Command::output()` with no deadline, and `wsl.exe -l -q`, `kill` and
+`taskkill` the same. The file tree's status ran inline on the connection's request loop, so a
+stuck git held every other request on that socket. Each worktree listing ran ~3 git per thread
+workspace plus a status per entry, with no sharing between the windows that ask for it at once;
+each git status ran 26 git. Startup ran 3 git per thread, one after another, on the async
+workers, and every turn start ran git while holding its thread's lock. Every session start ran
+the CLI's `--version` again, polling with a blocking sleep on an async worker. The account-limits
+poller started CLIs every 5 minutes with nobody connected, and a broken MCP server was restarted
+every 30 s for as long as the daemon ran.
+
+**Decision.**
+
+- **One bounded runner.** `process_tree::run_bounded` holds the loop ADR-099 wrote for git:
+  empty stdin (or the given bytes on a writer thread), both pipes drained, the child in its own
+  process group or job, and the whole tree ended at the deadline. git, `wsl.exe` (10 s), `kill`
+  and `taskkill` (10 s) use it. A caller that streams output (the review `cat-file --batch`, the
+  capped untracked listing) arms `ChildTree::watchdog`, which ends the tree through the registry,
+  so a child its owner already reaped is never signalled. Read-only git for the editor and
+  reviews uses `git::read_command`: `GIT_OPTIONAL_LOCKS=0`, no prompt, otherwise the person's own
+  configuration so the editor agrees with their terminal. Deadlines: 10 s for probes, 30 s for the
+  file tree's status, 60 s for a review read, 120 s for `worktree add`.
+- **Off the loop.** `FsList`, `FsDiff`, `FsDiffFiles`, `FsDiffCommits` and `FsBranches` answer
+  from their own task, as git actions and worktree requests already did.
+- **Shared computations.** `coalesce::Coalescer` runs one computation per key at a time. A
+  request takes a ticket; a run covers the tickets handed out before it started, so its answer is
+  exact for them. A request that arrives during a run waits for it and then shares one more, so a
+  burst costs at most two runs and nobody gets an answer older than their request. A key may also
+  keep its answer for a `ttl`; `invalidate` makes every earlier answer unusable for later requests.
+  - The file tree's status is exact (no ttl). A listing waits for it 3 s at most, then goes without
+    badges; the status finishes and serves the listings it covers.
+  - Git status is exact too. The app re-reads it after each turn and on focus; a time window would
+    hand that re-read a status from before the agent's last write and leave the Git button wrong
+    until something else changed. One status also remembers each answer for its own length, so a
+    question it and the repository naming both ask runs once, and the four `--git-path` probes
+    are one call (26 git down to 19).
+  - The worktree listing is keyed by a fingerprint of everything it reads outside git (threads,
+    their working state and activity, subagents, recorded observations) and reused for 20 s while
+    that is unchanged; a clear and a settings save start over. A thread starting or settling
+    changes the fingerprint, so it shows at once without depending on the order events arrive in;
+    only what git alone reports (dirtiness, a branch, a checkout removed by hand) can be 20 s old.
+    A listing that timed out is never reused. The per-workspace probe is one
+    `rev-parse --git-dir --git-common-dir --show-toplevel`, falling back to separate calls when
+    the answer is not exactly one line per path (a path with a newline).
+- **No git where files answer.** `fs::git::head_facts` reads `.git` (folder or `gitdir:` file) in
+  the workspace or the nearest folder above, then that git dir's `HEAD` with the bounded,
+  FIFO-safe reader; a git dir with a `commondir` file is a linked worktree's. Restore probes each
+  distinct workspace once, 8 at a time on blocking threads, and asks git (bounded) only when the
+  files do not settle it (a reftable `HEAD`). A turn start reads the branch from the files and
+  never runs git under the thread lock; when they do not settle it the thread keeps the branch it
+  knew.
+- **Detection.** A session start uses `versions::detect_for_start`: the install found for that
+  harness within 60 s whose binary is still there, else detection on a blocking thread. A harness
+  update clears it.
+- **Account limits** are read in the background only while a client is connected (each
+  connection's forwarder holds a guard). The schedule pauses with no client and resumes where it
+  stood, so the first client after a quiet spell longer than the interval gets a read at once.
+- **MCP.** After 5 failed starts in a row the health tick stops restarting a server; it stays
+  `error` with its message, which says so. A use (`ensure`) tries again, and new settings replace
+  the entry and its count.
+
+**Measured** (tests named in `docs/performance.md`): one worktree listing 18 → 12 git, ten
+concurrent 180 → 12, Settings reopened with nothing changed 18 → 0; one git status 26 → 19, ten
+concurrent 260 → at most 38; restore of 50 threads over 5 checkouts 150 → 0.
+
+**Rejected.** A time window for git status and the file tree's badges (stale answers to the read
+that follows a change, with nothing to refresh them); invalidating the worktree listing on thread
+events (a client asking right after `TurnCompleted` could beat the tracker to the event and get
+the old listing for 20 s); killing a timed-out streaming git from the reader thread (the read is
+blocked); adding a tree-kill dependency to `rein-memory`, whose git calls already have deadlines
+and `kill_on_drop` with an empty stdin; a new MCP status value for "gave up" (the existing `error`
+with its message already says what happened and needs no protocol change).
+
 ## ADR-126: The app stays light when left open for days
 
 **Status:** Accepted (2026-12-08).
@@ -8222,3 +8366,86 @@ cache save redacted and stringified the whole transcript, and the secure transpo
 exactly that time. Dropping a workspace's unsaved edits to save memory. A fixed slow transport
 tick: delayed acks (40 ms) and retransmits (250 ms) need the fast tick while data moves.
 
+## ADR-127: The relay and the connection stop burning work while idle
+
+**Status:** Accepted (2026-12-08).
+
+**Problem.** An audit of the relay and the transport (perf batch, 2026-12-08) found work that ran
+whether or not anything happened. The client engine pinged every ready path every 250 ms (the
+relay included), and both the native client and each daemon path task woke every 25 ms. The relay
+kept a month of rotated refresh-token rows per device (about 4,500), had no index for its expiry
+sweep or the `replaced_by` self-reference, kept audit rows for good and wrote one per token
+refresh. Revoking a device or signing it out left its open relay sockets up. Several in-memory maps
+were walked in full per request or per lookup, or never shrank: the proof replay cache and the rate
+limiter (which also pruned hourly counters with a minute window), the peer table, per-device
+generations and presence locks, an account's push queue, the MCP hub's in-flight calls, and the
+desktop shell's log file.
+
+**Decision.**
+
+- **Pings where they buy something.** The active path is pinged only after a third of its timeout
+  without an authenticated packet; data and acks count, and a busy path gets an RTT refresh every
+  `standby_probe_interval_ms` (3 s). A standby is pinged every 3 s and failed when a ping goes
+  unanswered for its timeout. 3 s, not the 5–15 s first proposed, because every shipped daemon
+  closes a path after 5 s of silence (`SecureOptions::path_timeout`), and a phone or web app can
+  be newer than the daemon it talks to. A promoted standby's silence counts from its promotion;
+  one quiet for longer than an active path may be is pinged at once and given the wake-probe
+  deadline (1.5 s, or its timeout if shorter), and a ping it still owes counts too, so a standby
+  that died between its slow pings is caught about as fast as before rather than after its whole
+  4 s relay timeout. The trade is the one `redial_now` already makes: a stale standby slower than
+  1.5 s is re-dialed rather than kept.
+  Failover from a silent LAN path stays under 2 s; a closed socket still fails over at once.
+- **Sleep until the next deadline.** `TransportEngine::next_deadline` (wasm `next_deadline`) is the
+  earliest time `tick` has work. The native client sleeps until it, with `ClientConfig::tick` only
+  as the shortest gap; each daemon path task sleeps until its next retransmit, coalesced ack or
+  idle cut (`SessionLayer::next_deadline`). The browser transport can adopt it separately.
+- **Relay retention.** One migration adds indexes on `sessions (expires_at)` and `(replaced_by)`,
+  on the rotated sessions not yet slimmed, on `device_authorizations (session_id)`,
+  `audit_log (actor_device_id)` and `push_thread_states (updated_at)`. They are
+  built inside the migration, not `CONCURRENTLY`: a concurrent build waits on every open
+  transaction, including other migrators queued on sqlx's lock, and deadlocks when several start
+  at once (the test suite does). At a relay's sizes the SHARE lock lasts well under a second and
+  never blocks reads. A rotated row is kept until its own token expires, because a replay of a
+  rotated token is how theft is detected (ADR-011): a thief who used a copied token first leaves
+  the real device holding the old one, and when the device presents it, even weeks later, the
+  family must be revoked rather than the device told quietly that its token is unknown. Past the
+  refresh grace the row is slimmed to a tombstone: its sealed successor token, IP address and user
+  agent are cleared, leaving the hash, family and expiry the check needs. The expiry sweep then
+  deletes it a day after the token expires, like any session. Audit rows default to 90 days (`0` keeps them), routine
+  refreshes are not audited, a family revoked for reuse is (`auth.refresh_reused`), and push
+  de-duplication rows go after 30 days. Large deletes run in batches of 5,000 so they fit the new
+  30 s statement timeout; migrations run without it. The pool size is configurable.
+- **Revocation closes sockets.** `RelayHub::disconnect_devices` drops every socket of the revoked
+  devices and every session they are part of, telling each session's other end. `revoke_device`
+  calls it for every device it revoked (a computer's desktop app with its daemon), and `logout`
+  for the signing-out device. A socket also re-reads its device and session right after it
+  registers, so a revocation that commits while it is connecting still closes it; if the database
+  cannot answer (after one retry) the socket is dropped and its client reconnects, rather than
+  staying up unchecked. Before, a revoked device on an open socket kept relaying frames on
+  its open sessions until the daemon dropped the Noise session, a revoked daemon kept sending
+  activity frames (phone alerts) and heartbeats, and its machine stayed online; new `Open`s were
+  already refused.
+- **Bounded maps.** The peer table indexes sockets by device, account and machine. Generations
+  come from one relay-wide counter, so a device's entry is dropped with its last socket without a
+  later socket ever matching an older number; a closing socket may report offline when its
+  generation is current or the device has none. Presence locks are dropped once unused. The replay
+  cache and rate limiter sweep at most every 10 s, each counter by its own window, with hard caps
+  (past the cap a new key is refused rather than a live counter forgotten). An account's push
+  queue holds 64 jobs, merging adjacent group flushes (dropping the oldest job only when nothing
+  merges), and a collecting group holds one entry per thread, at most 256. A worker task that
+  ends without emptying its queue (aborted) leaves the queue marked as having no worker, so the
+  next job starts one. Each worker holds a token in its queue, and its guard clears only that
+  token (and is disarmed under the lock that removes an emptied queue), so a finished worker can
+  never let a second worker loose on an account whose new queue already has one. The MCP hub's in-flight
+  calls are keyed by session and request id and owned by a drop guard; stdio lines, HTTP bodies
+  and SSE events from an upstream are capped at 32 MiB. The desktop shell keeps one log handle and
+  rotates `shell.log` to `shell.log.1` at 512 KiB as it writes.
+- **Daemon relay backoff.** The first relay restart since the link was last stable reconnects
+  within 0–5 s (was 0–3 s) and is not a failure; a repeat before the link is stable again backs
+  off like one. A failed token refresh waits at least 5 s.
+
+**Rejected.** Probing standbys every 5–15 s (older daemons would close them); `CREATE INDEX
+CONCURRENTLY` (deadlocks parallel migrators); deleting rotated sessions before their token expires,
+at the 30 s grace or after a shorter reuse window (loses reuse detection for the rest of the
+token's life); evicting live rate-limit counters at the cap (resets someone's limit); dropping
+alerts outright when a push queue is full (merging keeps every thread's latest transition).

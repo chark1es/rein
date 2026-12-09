@@ -17,7 +17,7 @@
 //! The selection functions are pure so the dedupe, cutoff and grouping rules
 //! are tested without a database or a network.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::panic::AssertUnwindSafe;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
@@ -26,7 +26,7 @@ use std::time::Duration;
 use chrono::{DateTime, Utc};
 use futures::FutureExt as _;
 use rein_protocol::{AgentActivity, AgentAlertState};
-use tokio::sync::{Mutex, mpsc, oneshot};
+use tokio::sync::{Mutex, oneshot};
 use uuid::Uuid;
 
 use crate::apns::ApnsClient;
@@ -357,6 +357,16 @@ pub fn group_activities(activities: &[AgentActivity]) -> Vec<PushAlert> {
     alerts
 }
 
+/// The most threads one collecting group holds. Past it the oldest is
+/// dropped: an alert for hundreds of threads says "N agents finished" either
+/// way.
+const MAX_GROUP_THREADS: usize = 256;
+
+/// The most delivery jobs one account's queue holds while its worker waits
+/// on a slow push provider. Past it the oldest two adjacent group flushes are
+/// merged into one, and failing that the oldest job is dropped (ADR-127).
+const MAX_QUEUED_JOBS: usize = 64;
+
 #[derive(Default)]
 struct PendingGroup {
     activities: Vec<AgentActivity>,
@@ -383,7 +393,22 @@ impl PendingGroup {
         auto_flush: bool,
         next_window: impl FnOnce() -> u64,
     ) -> Option<u64> {
-        self.activities.push(activity);
+        // A thread contributes only its latest transition to a group (see
+        // `latest_per_thread`), so a repeat replaces it in place and the
+        // group is bounded by its threads, then by `MAX_GROUP_THREADS`
+        // (ADR-127).
+        if let Some(existing) = self
+            .activities
+            .iter_mut()
+            .find(|queued| queued.thread_id == activity.thread_id)
+        {
+            *existing = activity;
+        } else {
+            if self.activities.len() >= MAX_GROUP_THREADS {
+                self.activities.remove(0);
+            }
+            self.activities.push(activity);
+        }
         if !auto_flush || self.window.is_some() {
             return None;
         }
@@ -428,6 +453,74 @@ fn take_group_with(
         return None;
     }
     pending.remove(&user_id).map(|group| group.activities)
+}
+
+/// Makes room in a full delivery queue without reordering it.
+///
+/// Two adjacent group flushes become one (the phone gets one grouped alert
+/// instead of two, each thread still with its latest transition). With no
+/// such pair, the oldest job goes: under a provider this slow it would arrive
+/// stale anyway. Whoever waits on a dropped flush is let go.
+fn bound_queue(queue: &mut VecDeque<DeliveryJob>) {
+    let pair = queue
+        .iter()
+        .zip(queue.iter().skip(1))
+        .position(|pair| matches!(pair, (DeliveryJob::Flush { .. }, DeliveryJob::Flush { .. })));
+    if let Some(index) = pair
+        && let Some(DeliveryJob::Flush {
+            activities: later,
+            done: later_done,
+        }) = queue.remove(index + 1)
+        && let Some(DeliveryJob::Flush { activities, done }) = queue.get_mut(index)
+    {
+        activities.extend(later);
+        done.extend(later_done);
+        return;
+    }
+    if queue.pop_front().is_some() {
+        tracing::warn!("an account's push queue is full; dropped its oldest delivery");
+    }
+}
+
+/// One account's waiting deliveries.
+#[derive(Default)]
+struct AccountQueue {
+    jobs: VecDeque<DeliveryJob>,
+    /// The token of the worker draining it, if any. Cleared by that worker's
+    /// guard if its task ends any way but finding the queue empty (it was
+    /// aborted), so the next job starts a new worker instead of waiting in a
+    /// queue nobody drains.
+    worker: Option<u64>,
+}
+
+/// Marks an account's queue as having no worker if the worker's task ends
+/// without removing it.
+///
+/// It only ever clears its own worker's token: once a worker has removed its
+/// empty queue (disarming the guard under the same lock), a new queue for the
+/// account may already have a new worker, whose token must survive.
+struct WorkerGuard<'a> {
+    workers: &'a StdMutex<HashMap<Uuid, AccountQueue>>,
+    user_id: Uuid,
+    token: u64,
+    armed: bool,
+}
+
+impl Drop for WorkerGuard<'_> {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let mut workers = self
+            .workers
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        if let Some(queue) = workers.get_mut(&self.user_id)
+            && queue.worker == Some(self.token)
+        {
+            queue.worker = None;
+        }
+    }
 }
 
 /// The platform a stored device row is for (ADR-052).
@@ -502,7 +595,7 @@ enum DeliveryJob {
     /// been delivered, so a caller can wait for the queue to drain.
     Flush {
         activities: Vec<AgentActivity>,
-        done: Option<oneshot::Sender<()>>,
+        done: Vec<oneshot::Sender<()>>,
     },
     /// Send one turn-start update, after the collecting group that held the
     /// same thread when the update arrived.
@@ -536,8 +629,11 @@ pub struct AlertService {
     /// `working` frame would replace the ongoing entry while the agent is still
     /// running (ADR-053). Senders only enqueue, so nothing on the relay loop
     /// waits for FCM or APNs. A worker removes its own entry once its queue is
-    /// empty, so the map holds only accounts with deliveries in flight.
-    workers: StdMutex<HashMap<Uuid, mpsc::UnboundedSender<DeliveryJob>>>,
+    /// empty, so the map holds only accounts with deliveries in flight. Each
+    /// queue is bounded by [`MAX_QUEUED_JOBS`].
+    workers: StdMutex<HashMap<Uuid, AccountQueue>>,
+    /// The token the next delivery worker gets.
+    next_worker: AtomicU64,
     /// How many transitions reached `ingest`, so a relay test can prove a
     /// gated frame never got this far.
     #[cfg(test)]
@@ -563,6 +659,7 @@ impl AlertService {
             pending: Mutex::new(HashMap::new()),
             next_window: AtomicU64::new(0),
             workers: StdMutex::new(HashMap::new()),
+            next_worker: AtomicU64::new(1),
             #[cfg(test)]
             ingested: std::sync::atomic::AtomicUsize::new(0),
         }
@@ -661,7 +758,7 @@ impl AlertService {
                 user_id,
                 DeliveryJob::Flush {
                     activities,
-                    done: None,
+                    done: Vec::new(),
                 },
             );
         }
@@ -683,7 +780,7 @@ impl AlertService {
             user_id,
             DeliveryJob::Flush {
                 activities,
-                done: Some(done),
+                done: vec![done],
             },
         );
     }
@@ -700,53 +797,61 @@ impl AlertService {
 
     /// Hands a job to the account's delivery worker, starting one if needed.
     ///
-    /// The send happens under the map lock, and a worker only removes itself
-    /// under the same lock after finding its queue empty, so a job is never
-    /// left in a queue nobody drains.
+    /// The job is queued under the map lock, and a worker only removes the
+    /// queue under the same lock after finding it empty, so a job is never
+    /// left in a queue nobody drains: a queue whose worker was aborted is
+    /// marked as having none and gets a new one here. A full queue is bounded
+    /// first.
     fn enqueue(self: &Arc<Self>, user_id: Uuid, job: DeliveryJob) {
         let mut workers = self
             .workers
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
-        let job = match workers.get(&user_id) {
-            Some(sender) => match sender.send(job) {
-                Ok(()) => return,
-                // The worker stopped without removing itself (its task was
-                // aborted); start a fresh one below.
-                Err(mpsc::error::SendError(job)) => job,
-            },
-            None => job,
-        };
-        let (sender, receiver) = mpsc::unbounded_channel();
-        // A new channel's receiver is alive, so this send cannot fail.
-        let _ = sender.send(job);
-        workers.insert(user_id, sender);
+        let queue = workers.entry(user_id).or_default();
+        if queue.jobs.len() >= MAX_QUEUED_JOBS {
+            bound_queue(&mut queue.jobs);
+        }
+        queue.jobs.push_back(job);
+        if queue.worker.is_some() {
+            return;
+        }
+        let token = self.next_worker.fetch_add(1, Ordering::Relaxed);
+        queue.worker = Some(token);
         drop(workers);
         let service = Arc::clone(self);
-        tokio::spawn(async move { service.run_worker(user_id, receiver).await });
+        tokio::spawn(async move { service.run_worker(user_id, token).await });
     }
 
-    /// Drains one account's queue in order, then removes its own entry.
-    ///
-    /// While this worker holds its receiver, a send to its entry cannot fail,
-    /// so no other worker can have replaced it: the entry it removes is its own.
-    async fn run_worker(&self, user_id: Uuid, mut queue: mpsc::UnboundedReceiver<DeliveryJob>) {
+    /// Drains one account's queue in order, then removes it.
+    async fn run_worker(&self, user_id: Uuid, token: u64) {
+        let mut guard = WorkerGuard {
+            workers: &self.workers,
+            user_id,
+            token,
+            armed: true,
+        };
         loop {
             let job = {
                 let mut workers = self
                     .workers
                     .lock()
                     .unwrap_or_else(|poison| poison.into_inner());
-                match queue.try_recv() {
-                    Ok(job) => job,
-                    Err(_) => {
+                match workers
+                    .get_mut(&user_id)
+                    .and_then(|queue| queue.jobs.pop_front())
+                {
+                    Some(job) => job,
+                    None => {
+                        // Disarmed under the lock that removes the queue: a
+                        // queue made after this is another worker's.
+                        guard.armed = false;
                         workers.remove(&user_id);
                         return;
                     }
                 }
             };
             // A panic in one delivery must not end the worker: the jobs
-            // queued behind it would sit in a channel nobody drains.
+            // queued behind it would sit in a queue nobody drains.
             if let Err(panic) = AssertUnwindSafe(self.run_job(user_id, job))
                 .catch_unwind()
                 .await
@@ -761,13 +866,23 @@ impl AlertService {
         }
     }
 
+    /// Jobs waiting in one account's queue, for tests.
+    #[cfg(test)]
+    fn queued_jobs(&self, user_id: Uuid) -> usize {
+        self.workers
+            .lock()
+            .unwrap()
+            .get(&user_id)
+            .map_or(0, |queue| queue.jobs.len())
+    }
+
     async fn run_job(&self, user_id: Uuid, job: DeliveryJob) {
         match job {
             DeliveryJob::Flush { activities, done } => {
                 if !activities.is_empty() {
                     self.deliver_group(user_id, &activities).await;
                 }
-                if let Some(done) = done {
+                for done in done {
                     let _ = done.send(());
                 }
             }
@@ -1383,7 +1498,7 @@ mod tests {
             user_id,
             DeliveryJob::Flush {
                 activities: Vec::new(),
-                done: Some(done),
+                done: vec![done],
             },
         );
         let delivered = tokio::time::timeout(Duration::from_secs(5), finished).await;
@@ -1391,5 +1506,243 @@ mod tests {
             matches!(delivered, Ok(Ok(()))),
             "the job after a panic was never run"
         );
+    }
+
+    #[test]
+    fn a_collecting_group_keeps_one_entry_per_thread_and_a_bounded_count() {
+        let mut group = PendingGroup::default();
+        let first = activity(AgentAlertState::Approval, "one");
+        let mut again = first.clone();
+        again.state = AgentAlertState::Completed;
+        group.push(first, false, || 0);
+        group.push(again, false, || 0);
+        assert_eq!(group.activities.len(), 1);
+        assert_eq!(group.activities[0].state, AgentAlertState::Completed);
+        for index in 0..MAX_GROUP_THREADS + 50 {
+            group.push(
+                activity(AgentAlertState::Completed, &format!("t{index}")),
+                false,
+                || 0,
+            );
+        }
+        assert_eq!(group.activities.len(), MAX_GROUP_THREADS);
+        assert_eq!(
+            group.activities.last().unwrap().thread_title,
+            format!("t{}", MAX_GROUP_THREADS + 49)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_slow_provider_never_grows_an_accounts_queue_past_its_cap() {
+        let service = offline_service();
+        let user_id = Uuid::now_v7();
+        // Hold the worker: the first job blocks until released.
+        let (release, hold) = oneshot::channel::<()>();
+        let (started, running) = oneshot::channel::<()>();
+        {
+            let mut workers = service.workers.lock().unwrap();
+            workers.insert(
+                user_id,
+                AccountQueue {
+                    jobs: VecDeque::new(),
+                    worker: Some(0),
+                },
+            );
+        }
+        let worker = {
+            let service = Arc::clone(&service);
+            tokio::spawn(async move {
+                let _ = started.send(());
+                let _ = hold.await;
+                service.run_worker(user_id, 0).await;
+            })
+        };
+        running.await.unwrap();
+        let mut waiters = Vec::new();
+        let first_thread = activity(AgentAlertState::Completed, "first");
+        for index in 0..1_000 {
+            let (done, finished) = oneshot::channel();
+            waiters.push(finished);
+            let activities = if index == 0 {
+                vec![first_thread.clone()]
+            } else {
+                vec![activity(AgentAlertState::Completed, &format!("t{index}"))]
+            };
+            service.enqueue(
+                user_id,
+                DeliveryJob::Flush {
+                    activities,
+                    done: vec![done],
+                },
+            );
+            assert!(service.queued_jobs(user_id) <= MAX_QUEUED_JOBS);
+        }
+        // Flushes were merged, not dropped: the first thread is still queued.
+        {
+            let workers = service.workers.lock().unwrap();
+            let queue = &workers[&user_id].jobs;
+            let DeliveryJob::Flush { activities, .. } = &queue[0] else {
+                panic!("a flush")
+            };
+            assert_eq!(activities[0].thread_id, first_thread.thread_id);
+            let total: usize = queue
+                .iter()
+                .map(|job| match job {
+                    DeliveryJob::Flush { activities, .. } => activities.len(),
+                    _ => 0,
+                })
+                .sum();
+            assert_eq!(total, 1_000, "every transition is still on its way");
+        }
+        // This service has no database to deliver with; empty the groups so
+        // the drain below only proves every waiter is answered.
+        for job in &mut service
+            .workers
+            .lock()
+            .unwrap()
+            .get_mut(&user_id)
+            .unwrap()
+            .jobs
+        {
+            if let DeliveryJob::Flush { activities, .. } = job {
+                activities.clear();
+            }
+        }
+        let _ = release.send(());
+        for finished in waiters {
+            tokio::time::timeout(Duration::from_secs(5), finished)
+                .await
+                .expect("every waiter is answered")
+                .expect("delivered, not dropped");
+        }
+        worker.await.unwrap();
+        assert!(!service.delivery_in_flight(user_id));
+    }
+
+    #[tokio::test]
+    async fn an_aborted_worker_leaves_no_queue_that_nobody_drains() {
+        let service = offline_service();
+        let user_id = Uuid::now_v7();
+        // A worker stuck on a delivery is aborted (as at shutdown).
+        let (_release, hold) = oneshot::channel::<()>();
+        service.workers.lock().unwrap().insert(
+            user_id,
+            AccountQueue {
+                jobs: VecDeque::new(),
+                worker: Some(0),
+            },
+        );
+        let stuck = {
+            let service = Arc::clone(&service);
+            tokio::spawn(async move {
+                let _guard = WorkerGuard {
+                    workers: &service.workers,
+                    user_id,
+                    token: 0,
+                    armed: true,
+                };
+                let _ = hold.await;
+            })
+        };
+        tokio::task::yield_now().await;
+        stuck.abort();
+        let _ = stuck.await;
+        assert_eq!(service.workers.lock().unwrap()[&user_id].worker, None);
+
+        // The next job starts a new worker, which drains it.
+        let (done, finished) = oneshot::channel();
+        service.enqueue(
+            user_id,
+            DeliveryJob::Flush {
+                activities: Vec::new(),
+                done: vec![done],
+            },
+        );
+        tokio::time::timeout(Duration::from_secs(5), finished)
+            .await
+            .expect("a job after an aborted worker is delivered")
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while service.delivery_in_flight(user_id) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the queue goes once drained");
+    }
+
+    #[tokio::test]
+    async fn a_finished_workers_guard_never_clears_the_next_workers_claim() {
+        let service = offline_service();
+        let user_id = Uuid::now_v7();
+        // Worker A drains its queue and removes it, and before its guard
+        // runs, a new job makes a new queue with worker B.
+        let (done, finished) = oneshot::channel();
+        service.enqueue(
+            user_id,
+            DeliveryJob::Flush {
+                activities: Vec::new(),
+                done: vec![done],
+            },
+        );
+        finished.await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while service.delivery_in_flight(user_id) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        service.workers.lock().unwrap().insert(
+            user_id,
+            AccountQueue {
+                jobs: VecDeque::new(),
+                worker: Some(42),
+            },
+        );
+        // A's guard, even still armed, only clears its own token...
+        drop(WorkerGuard {
+            workers: &service.workers,
+            user_id,
+            token: 1,
+            armed: true,
+        });
+        assert_eq!(service.workers.lock().unwrap()[&user_id].worker, Some(42));
+        // ...and a disarmed one (a clean exit) touches nothing at all.
+        drop(WorkerGuard {
+            workers: &service.workers,
+            user_id,
+            token: 42,
+            armed: false,
+        });
+        assert_eq!(service.workers.lock().unwrap()[&user_id].worker, Some(42));
+        // So the next job joins B's queue instead of starting a second
+        // worker that would pop the same queue out of order.
+        service.enqueue(
+            user_id,
+            DeliveryJob::Flush {
+                activities: Vec::new(),
+                done: Vec::new(),
+            },
+        );
+        let workers = service.workers.lock().unwrap();
+        assert_eq!(workers[&user_id].worker, Some(42));
+        assert_eq!(workers[&user_id].jobs.len(), 1);
+    }
+
+    #[test]
+    fn a_full_queue_with_nothing_to_merge_drops_its_oldest_job() {
+        let mut queue: VecDeque<DeliveryJob> = (0..MAX_QUEUED_JOBS)
+            .map(|index| DeliveryJob::Working {
+                activity: activity(AgentAlertState::Working, &format!("w{index}")),
+                before: None,
+            })
+            .collect();
+        bound_queue(&mut queue);
+        assert_eq!(queue.len(), MAX_QUEUED_JOBS - 1);
+        let DeliveryJob::Working { activity, .. } = &queue[0] else {
+            panic!("a working update")
+        };
+        assert_eq!(activity.thread_title, "w1");
     }
 }

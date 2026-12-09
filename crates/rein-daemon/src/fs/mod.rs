@@ -34,8 +34,8 @@ use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, RwLock};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use chrono::{DateTime, Utc};
 use rein_protocol::{
@@ -54,6 +54,19 @@ pub use paths::{
 pub use snapshots::{SnapshotEntry, SnapshotStore};
 pub use watcher::{FsChange, WatcherHub};
 
+use crate::coalesce::Coalescer;
+
+/// Runs blocking filesystem work off the async workers.
+async fn blocking<T, F>(work: F) -> Result<T, FsError>
+where
+    T: Send + 'static,
+    F: FnOnce() -> Result<T, FsError> + Send + 'static,
+{
+    tokio::task::spawn_blocking(work)
+        .await
+        .map_err(|error| FsError::Io(format!("filesystem task failed: {error}")))?
+}
+
 use search::SearchOptions;
 
 /// One authorisation rule: a canonical workspace root the daemon may serve.
@@ -71,7 +84,16 @@ pub struct FsService {
     trash: trash::TrashStore,
     audit_lock: Mutex<()>,
     search_seq: AtomicU64,
+    /// One `git status` per repository at a time for folder listings, shared
+    /// by every listing it covers (ADR-125). Exact: a listing never gets
+    /// badges from a status that began before it arrived.
+    statuses: Arc<Coalescer<PathBuf, Arc<git::StatusMap>>>,
 }
+
+/// How long a folder listing waits for its git status badges. Past it the
+/// listing is sent without badges; the status still finishes (within
+/// [`git::STATUS_TIMEOUT`]) and serves the listings that arrived before it began.
+pub const LIST_STATUS_WAIT: Duration = Duration::from_secs(3);
 
 impl FsService {
     /// Opens the service under the daemon data directory.
@@ -88,6 +110,7 @@ impl FsService {
             trash,
             audit_lock: Mutex::new(()),
             search_seq: AtomicU64::new(0),
+            statuses: Arc::new(Coalescer::new(Duration::ZERO, 64)),
         })
     }
 
@@ -180,13 +203,55 @@ impl FsService {
     // ------------------------------------------------------------------
 
     /// Lists one directory, respecting `.gitignore` and annotating git status.
+    ///
+    /// Blocking: waits for the git status inline. The daemon's own requests
+    /// use [`Self::list_async`].
     pub fn list(&self, workspace: &str, rel: &str) -> Result<FsListing, FsError> {
         let root = self.workspace(workspace)?;
+        let statuses = git::status_map(&root);
+        self.list_in(&root, rel, &statuses)
+    }
+
+    /// [`Self::list`] for the connection: the walk runs on a blocking thread,
+    /// and the git status is shared with every listing of the same repository
+    /// that it covers and waited for at most `wait`. A status that takes
+    /// longer leaves this listing without badges instead of holding it.
+    pub async fn list_async(
+        self: &Arc<Self>,
+        workspace: String,
+        rel: String,
+        wait: Duration,
+    ) -> Result<FsListing, FsError> {
+        let this = Arc::clone(self);
+        let root = blocking(move || this.workspace(&workspace)).await?;
+        let status_root = root.clone();
+        let statuses = self
+            .statuses
+            .get_within(root.clone(), Some(wait), move || {
+                let root = status_root.clone();
+                async move {
+                    tokio::task::spawn_blocking(move || Arc::new(git::status_map(&root)))
+                        .await
+                        .unwrap_or_default()
+                }
+            })
+            .await
+            .unwrap_or_default();
+        let this = Arc::clone(self);
+        blocking(move || this.list_in(&root, &rel, &statuses)).await
+    }
+
+    fn list_in(
+        &self,
+        root: &Path,
+        rel: &str,
+        statuses: &git::StatusMap,
+    ) -> Result<FsListing, FsError> {
+        let root = root.to_path_buf();
         let dir = resolve_inside(&root, rel, ResolveMode::Existing)?;
         if !dir.is_dir() {
             return Err(FsError::Invalid(format!("{rel:?} is not a directory")));
         }
-        let statuses = git::status_map(&root);
         let walker = ignore::WalkBuilder::new(&dir)
             .max_depth(Some(1))
             .hidden(false)
@@ -1001,11 +1066,17 @@ impl FsService {
         self.watcher.subscribe()
     }
 
-    /// Ensures a recursive watcher is running for the workspace.
-    pub fn watch(&self, workspace: &str) -> Result<PathBuf, FsError> {
+    /// Ensures a recursive watcher is running for the workspace, and returns
+    /// the lease that keeps it running (ADR-123).
+    pub fn watch(&self, workspace: &str) -> Result<(PathBuf, watcher::WatchLease), FsError> {
         let root = self.workspace(workspace)?;
-        self.watcher.ensure(&root)?;
-        Ok(root)
+        let lease = self.watcher.ensure(&root)?;
+        Ok((root, lease))
+    }
+
+    /// How many workspace roots are being watched right now.
+    pub fn watched_roots(&self) -> usize {
+        self.watcher.watched_roots()
     }
 
     /// Appends one line to the daemon's audit log.

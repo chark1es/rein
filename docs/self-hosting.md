@@ -153,6 +153,8 @@ both, using the snake_case names shown below.
 | `REIN_CONNECT_PUBLIC_BASE_URL_ALIASES` | empty | Comma-separated further URLs that reach this relay, such as its domain before a rename. Pairings and login callbacks on them are accepted. Same scheme as the base URL. See "Renaming your relay's domain". |
 | `REIN_CONNECT_BIND` | `127.0.0.1:8787` | Listen address. Containers set `0.0.0.0:8787`. |
 | `REIN_CONNECT_DATABASE_URL` (or `DATABASE_URL`) | required | Postgres connection string. |
+| `REIN_CONNECT_DATABASE_MAX_CONNECTIONS` | `16` | Most Postgres connections the relay holds. |
+| `REIN_CONNECT_DATABASE_STATEMENT_TIMEOUT_SECS` | `30` | Postgres cancels a statement that runs longer, so a hung query gives its connection back. `0` turns the limit off. Migrations run without it, and the retention sweep deletes in batches of 5,000 rows to stay inside it. |
 | `REIN_CONNECT_KEK` | required | 32 bytes, base64 or hex. Envelope-encrypts provider refresh tokens and the refresh-successor window (ADR-016). |
 | `REIN_CONNECT_SIGNING_KEY` | generated per boot in self-hosted mode | 32-byte Ed25519 seed for rein access tokens. Required in hosted mode so sessions survive a restart. |
 | `REIN_CONNECT_MODE` | `self_hosted` | `self_hosted` or `hosted`. Hosted requires HTTPS and a stable signing key. |
@@ -187,7 +189,7 @@ both, using the snake_case names shown below.
 | `REIN_CONNECT_RELAY_QUEUE_DEPTH` | `1024` | How many data frames (session data, guest requests and chunks) one relay socket may have waiting to be written. |
 | `REIN_CONNECT_RELAY_QUEUE_BYTES` | `4194304` | How many bytes of those frames one relay socket may have waiting (4 MiB; at least 64 KiB). Session data for a device that is further behind is dropped at once, never waited for; the encrypted session resends it, and the session stays open. A guest link's request is different: its own request task waits for room (10 s for a request, 30 s for an upload chunk) and fails if the computer's socket goes away meanwhile. Errors, presence, session opens and closes have their own small reserves and still get through; a device that lets its error or close reserve fill has stopped reading and is disconnected, while an open past its reserve is refused on its own (ADR-089). |
 | `REIN_CONNECT_RETENTION_SWEEP_SECS` | `3600` | How often the retention sweep deletes expired sign-in state (ADR-070). `0` turns it off. |
-| `REIN_CONNECT_AUDIT_RETENTION_DAYS` | `0` | Audit-log rows older than this many days are deleted by the sweep. `0` keeps them while the account exists. |
+| `REIN_CONNECT_AUDIT_RETENTION_DAYS` | `90` | Audit-log rows older than this many days are deleted by the sweep. `0` keeps them while the account exists. |
 | `REIN_CONNECT_USAGE_RETENTION_DAYS` | `0` | Synced usage rows older than this many days are deleted by the sweep. `0` keeps them while the account exists. |
 
 `RUST_LOG` controls tracing. The relay logs metadata (ids, status,
@@ -390,12 +392,19 @@ It describes the hosted service at rein.spwnd.dev, so most self-hosted relays le
 - **Retention:** a background sweep runs hourly, first a minute after start (ADR-070). It
   deletes login flows, device grants and unclaimed pairings a day after they expire, refresh
   sessions (with the IP address and user agent of their last renewal) a day after their token
-  expires, and account-limit snapshots older than 24 hours. Audit and usage rows stay while the
-  account exists unless `REIN_CONNECT_AUDIT_RETENTION_DAYS` or
-  `REIN_CONNECT_USAGE_RETENTION_DAYS` sets a window; if you set one, say so in your privacy
-  policy. Each sweep that deletes anything logs the counts per table.
+  expires, and account-limit snapshots older than 24 hours. Every refresh rotates the token and
+  keeps the old row, so a replay of the old token revokes the whole session family (ADR-011).
+  Once the 30 s refresh grace has passed, the old row keeps only what that check needs: its sealed
+  successor token, IP address and user agent are cleared, and it goes with the expiry sweep a day
+  after its token expires. Push de-duplication rows go
+  after 30 days untouched. Audit rows are kept 90 days (`REIN_CONNECT_AUDIT_RETENTION_DAYS`;
+  `0` keeps them while the account exists) and usage rows while the account exists unless
+  `REIN_CONNECT_USAGE_RETENTION_DAYS` sets a window; if you change either, say so in your
+  privacy policy. Each sweep that deletes anything logs the counts per table.
 - **Audit:** `/v1/audit` is metadata-only and cursor-paged (`before_id`, `limit`). Pairing,
-  device, host and logout events are recorded; payloads and secrets never are. A signed-in
+  device, host and logout events are recorded, and so is a replayed refresh token that revoked
+  its session family; a routine token refresh is not (it happens every ten minutes per device).
+  Payloads and secrets never are. A signed-in
   daemon also mirrors remote-action records (`thread.created`, `terminal.opened`,
   `file.written`) to `POST /v1/audit`, and keeps a local first copy even when offline.
 - **Usage:** `POST /v1/usage` appends to the durable ledger (ADR-024).
