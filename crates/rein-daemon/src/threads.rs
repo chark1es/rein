@@ -36269,12 +36269,19 @@ mod tests {
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(pause.clone());
 
         // The first event is read while nothing is held, so it is taken by the
-        // hold without reaching the test's window.
+        // hold without reaching the test's window. Text that arrives together
+        // is gathered into one event (ADR-124), so the second is sent only
+        // once the first is held.
+        let holds = dispatch.held_holds();
         injector
             .send(HarnessEvent::TextDelta {
                 text: "held".into(),
             })
             .await;
+        assert!(
+            wait_until(|| dispatch.held_holds() > holds).await,
+            "the first event was never held"
+        );
         // The second event is read while the hold is non-empty: the pump stops
         // between reading it and applying it, which is the window this test
         // needs.
