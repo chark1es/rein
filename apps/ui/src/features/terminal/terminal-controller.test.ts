@@ -105,7 +105,7 @@ vi.mock("@xterm/addon-search", () => ({ SearchAddon: class {} }));
 vi.mock("@xterm/addon-web-links", () => ({ WebLinksAddon: class {} }));
 vi.mock("@xterm/addon-webgl", () => ({ WebglAddon: class {} }));
 
-const { TerminalController } = await import("./terminal-controller");
+const { PENDING_FRAMES_MAX, TerminalController } = await import("./terminal-controller");
 
 const TERMINAL_INFO = {
   terminal_id: "term_test",
@@ -520,5 +520,107 @@ describe("terminal controller query replies", () => {
       [ptyInputReplySeq(6), "\x1b[?25;2$y"],
     ]);
     controller.dispose();
+  });
+
+  describe("while the terminal opens", () => {
+    /** A client whose `terminal_open` answers only when the test says so. */
+    function slowOpenClient(requests: Array<Record<string, unknown>>, binary: BinarySink) {
+      let answer: (ok: boolean) => void = () => undefined;
+      const opened = new Promise<boolean>((resolve) => {
+        answer = resolve;
+      });
+      const base = fakeClient([], binary, 0, requests);
+      const client = {
+        ...base,
+        request: async (body: { type: string }) => {
+          if (body.type === "terminal_open") {
+            requests.push(body);
+            if (!(await opened)) throw new Error("the daemon refused the terminal");
+            return { type: "terminal_opened", terminal: TERMINAL_INFO };
+          }
+          return base.request(body as never);
+        },
+      } as unknown as ReinClient;
+      return { client, answer: (ok: boolean) => answer(ok) };
+    }
+
+    function frame(kind: BinaryFrame["kind"], streamId: number, seq: number): ArrayBuffer {
+      const bytes = encodeBinaryFrame({ kind, streamId, seq, payload: new Uint8Array(32) });
+      return bytes.slice().buffer as ArrayBuffer;
+    }
+
+    function begin(client: ReinClient) {
+      const controller = new TerminalController();
+      const started = controller.start({
+        client,
+        threadId: null,
+        host: "host_test",
+        cwd: "/tmp",
+        element: { clientWidth: 0, clientHeight: 0 } as HTMLElement,
+      });
+      return { controller, started };
+    }
+
+    it("holds only terminal output, and only its own once the stream is known", async () => {
+      const binary: BinarySink = { handler: null };
+      const { client, answer } = slowOpenClient([], binary);
+      const { controller, started } = begin(client);
+      await Promise.resolve();
+      binary.handler?.(frame(BinaryKind.BlobChunk, 99, 1));
+      binary.handler?.(frame(BinaryKind.Ack, 99, 1));
+      binary.handler?.(frame(BinaryKind.PtyOutput, 3, 1));
+      binary.handler?.(frame(BinaryKind.PtyOutput, TERMINAL_INFO.stream_id, 1));
+      expect(controller.pendingFrameCount()).toBe(2);
+      answer(true);
+      await started;
+      // Attached: nothing is held any more.
+      expect(controller.pendingFrameCount()).toBe(0);
+      controller.dispose();
+    });
+
+    it("bounds what it holds while the open is slow", async () => {
+      const binary: BinarySink = { handler: null };
+      const { client, answer } = slowOpenClient([], binary);
+      const { controller, started } = begin(client);
+      await Promise.resolve();
+      for (let seq = 1; seq <= PENDING_FRAMES_MAX * 4; seq += 1) {
+        binary.handler?.(frame(BinaryKind.PtyOutput, 3, seq));
+      }
+      expect(controller.pendingFrameCount()).toBe(PENDING_FRAMES_MAX);
+      answer(false);
+      await started;
+      controller.dispose();
+    });
+
+    it("stops holding frames once the open fails", async () => {
+      const binary: BinarySink = { handler: null };
+      const { client, answer } = slowOpenClient([], binary);
+      const { controller, started } = begin(client);
+      await Promise.resolve();
+      binary.handler?.(frame(BinaryKind.PtyOutput, 3, 1));
+      answer(false);
+      await started;
+      expect(controller.currentStatus.phase).toBe("error");
+      binary.handler?.(frame(BinaryKind.PtyOutput, TERMINAL_INFO.stream_id, 2));
+      expect(controller.pendingFrameCount()).toBe(0);
+      controller.dispose();
+    });
+
+    it("closes the daemon's terminal when the view goes away before the open answers", async () => {
+      const requests: Array<Record<string, unknown>> = [];
+      const binary: BinarySink = { handler: null };
+      const { client, answer } = slowOpenClient(requests, binary);
+      const { controller, started } = begin(client);
+      await Promise.resolve();
+      controller.dispose();
+      answer(true);
+      await started;
+      await Promise.resolve();
+      expect(requests.filter((body) => body.type === "terminal_close")).toEqual([
+        { type: "terminal_close", terminal_id: TERMINAL_INFO.terminal_id },
+      ]);
+      // Never attached.
+      expect(requests.some((body) => body.type === "terminal_attach")).toBe(false);
+    });
   });
 });

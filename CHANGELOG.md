@@ -185,7 +185,16 @@ All notable changes to rein are recorded here. The format follows
   computer back within a few seconds (now spread over 5 s instead of 3 s), but a relay that is
   still starting counts as a failure and backs off, and a failed token refresh waits at least 5 s
   before the next try.
-
+- **The app stays light when left open for days.** A hidden or minimised window folds live events
+  every quarter second instead of saving them all for the moment you come back, and never holds
+  more than a few hundred. Terminal output is no longer kept in memory by the attachment
+  downloader, and what it does keep for a moment is capped and expires. Threads dropped from
+  memory no longer stay alive through the saved copy's bookkeeping, and saving a streaming thread
+  redacts only the turn that changed. The IDE keeps file contents for the four workspaces you used
+  last (tabs and unsaved edits of the others stay). A secure connection with nothing moving wakes
+  the page 4 times a second instead of 20, settings pages and the latency figure stop polling while
+  hidden, the closed command palette no longer redraws while a reply streams, and a terminal closed
+  while it was still opening is closed on the computer too (ADR-126).
 - **Your phone stops downloading threads you are not looking at.** With a daemon from this release,
   the phone, the web app and the desktop receive the live text and tool calls only of the threads
   they hold open (the one on screen, recent ones and ones read ahead). Every other thread still

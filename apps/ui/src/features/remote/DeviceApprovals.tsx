@@ -8,6 +8,7 @@ import { useTranslation } from "react-i18next";
 
 import type { ConnectDevice, DeviceApproval } from "@/gen";
 import { useNow } from "@/hooks/use-now";
+import { useVisibleInterval } from "@/hooks/use-visible-interval";
 import {
   devicesSeenAt,
   markDevicesSeen,
@@ -41,10 +42,7 @@ export function WaitingForApproval({ wait }: { wait: DeviceApproval }) {
   const now = useNow(1_000);
   const account = user ? (user.email ?? user.display_name ?? user.id) : "";
 
-  useEffect(() => {
-    const timer = window.setInterval(() => void refresh(), WAITING_POLL_MS);
-    return () => window.clearInterval(timer);
-  }, []);
+  useVisibleInterval(() => void refresh(), WAITING_POLL_MS);
 
   return (
     <main className="q-main" aria-label={t("devices.approval.waitingTitle")}>
@@ -76,17 +74,19 @@ export function NewDeviceNotice() {
   const devices = useRemote((state) => state.devices);
   const waiting = useRemote((state) => state.waiting);
   const selfId = useRemote((state) => state.device?.id ?? null);
-  const now = useNow(1_000);
   const signedIn = phase === "signed_in" && user !== null;
+  // The countdown only runs while another device is waiting to be let in.
+  const counting =
+    signedIn &&
+    waiting.some(
+      (entry) => entry.device_id !== selfId && Date.parse(entry.expires_at) > Date.now(),
+    );
+  const now = useNow(counting ? 1_000 : null);
   const userId = user?.id ?? null;
   // "It's me" writes the mark to storage; this re-reads it.
   const [, setSeenVersion] = useState(0);
 
-  useEffect(() => {
-    if (!signedIn) return;
-    const timer = window.setInterval(() => void refresh(), ACCOUNT_POLL_MS);
-    return () => window.clearInterval(timer);
-  }, [signedIn]);
+  useVisibleInterval(() => void refresh(), ACCOUNT_POLL_MS, signedIn);
 
   // The first time this app sees the account, everything on it is known.
   useEffect(() => {

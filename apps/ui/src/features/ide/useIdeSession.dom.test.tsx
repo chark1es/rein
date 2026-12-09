@@ -16,7 +16,13 @@ import type {
   TurnId,
 } from "@/gen";
 
-import { type IdeSession, useIdeSession, type WorkspaceOption } from "./useIdeSession";
+import {
+  type IdeSession,
+  ideCacheForTests,
+  useIdeSession,
+  type WorkspaceOption,
+} from "./useIdeSession";
+import { IDE_WORKSPACES_FULL } from "./workspaceCache";
 
 type Request = { type: string; path?: string; against?: FsDiff["against"] };
 
@@ -1295,5 +1301,108 @@ describe("a workspace change advances the branch generation", () => {
     expect(latest?.state.diffFiles).toBeNull();
     expect(latest?.state.diffBase).toBeNull();
     expect(state.requests.filter((request) => request.type === "fs_diff")).toHaveLength(0);
+  });
+});
+
+describe("the IDE remembers only a few workspaces whole", () => {
+  it("drops the file contents of a workspace left long ago, keeps its unsaved edits, and reads the rest again", async () => {
+    const first = workspace.path;
+    await mount();
+    await waitFor(() => latest?.active?.path === "a.ts" && latest.active.loading === false);
+    await act(async () => latest?.openFile("b.ts"));
+    await waitFor(
+      () => latest?.state.tabs.tabs.find((tab) => tab.path === "b.ts")?.loading === false,
+    );
+    await act(async () => latest?.setTabContent("a.ts", "my unsaved edit\n"));
+    await act(async () => latest?.activateTab("b.ts"));
+
+    // Visit more workspaces than are kept whole.
+    for (let index = 0; index < IDE_WORKSPACES_FULL + 1; index += 1) {
+      await switchWorkspace(`${first}-other-${index}`);
+      await waitFor(() => latest?.state.listings[""] !== undefined);
+    }
+    const cache = ideCacheForTests();
+    const left = cache.get(`host_1\u0000${first}`);
+    expect(left?.listings).toEqual({});
+    expect(left?.tabs.tabs.find((tab) => tab.path === "b.ts")?.content).toBe("");
+    expect(left?.tabs.tabs.find((tab) => tab.path === "a.ts")?.content).toBe("my unsaved edit\n");
+
+    state.requests = [];
+    await switchWorkspace(first);
+    await waitFor(
+      () => latest?.state.tabs.tabs.find((tab) => tab.path === "b.ts")?.content === "b.ts\n",
+    );
+    expect(latest?.state.tabs.activePath).toBe("b.ts");
+    expect(latest?.state.tabs.tabs.find((tab) => tab.path === "a.ts")?.content).toBe(
+      "my unsaved edit\n",
+    );
+    // Only the file whose contents were dropped is read again.
+    expect(state.requests.filter((request) => request.type === "fs_read")).toEqual([
+      expect.objectContaining({ path: "b.ts" }),
+    ]);
+  });
+});
+
+describe("a review left long ago comes back on return", () => {
+  /** Visits enough other workspaces that `home` keeps only its tabs. */
+  async function evict(home: string): Promise<void> {
+    for (let index = 0; index < IDE_WORKSPACES_FULL + 1; index += 1) {
+      await switchWorkspace(`${home}-away-${index}`);
+      await waitFor(() => latest?.state.listings[""] !== undefined);
+    }
+    expect(ideCacheForTests().get(`host_1\u0000${home}`)?.diff).toBeNull();
+  }
+
+  it("reads the open diff again", async () => {
+    const home = workspace.path;
+    await mount();
+    await waitFor(() => latest?.active?.path === "a.ts");
+    await act(async () => {
+      await latest?.openDiff("a.ts", "head");
+    });
+    await waitFor(() => latest?.state.diff?.path === "a.ts");
+
+    await evict(home);
+    state.requests = [];
+    await switchWorkspace(home);
+    await waitFor(() => latest?.state.diff?.path === "a.ts");
+    expect(state.requests.filter((request) => request.type === "fs_diff")).toHaveLength(1);
+  });
+
+  it("reads the Branch review's lists and diff again", async () => {
+    const home = workspace.path;
+    await mount();
+    await waitFor(() => latest?.active?.path === "a.ts");
+    await act(async () => {
+      await latest?.selectDiffSource("branch");
+    });
+    await waitFor(() => latest?.state.diffFiles !== null && latest?.state.diff !== null);
+
+    await evict(home);
+    state.requests = [];
+    await switchWorkspace(home);
+    await waitFor(() => latest?.state.diffFiles !== null && latest?.state.diff !== null);
+    const types = state.requests.map((request) => request.type);
+    expect(types).toContain("fs_diff_files");
+    expect(types).toContain("fs_branches");
+    expect(types).toContain("fs_diff");
+    expect(latest?.state.diffSource).toBe("branch");
+  });
+
+  it("reads the Commits review's list again", async () => {
+    const home = workspace.path;
+    await mount();
+    await waitFor(() => latest?.active?.path === "a.ts");
+    await act(async () => {
+      await latest?.selectDiffSource("commit");
+    });
+    await waitFor(() => latest?.state.diffCommits !== null && latest?.state.diff !== null);
+
+    await evict(home);
+    state.requests = [];
+    await switchWorkspace(home);
+    await waitFor(() => latest?.state.diffCommits !== null && latest?.state.diff !== null);
+    expect(state.requests.map((request) => request.type)).toContain("fs_diff_commits");
+    expect(latest?.state.diffSource).toBe("commit");
   });
 });

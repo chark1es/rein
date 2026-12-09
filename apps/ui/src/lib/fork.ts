@@ -16,7 +16,7 @@ export function forkableTurn(turn: StreamTurn, turns: StreamTurn[]): string | nu
   if (turn.divider) return null;
   if (turn.forkTurnId) {
     if (turn.imported) return turn.forkTurnId;
-    const daemonTurn = turns.find((candidate) => candidate.id === turn.forkTurnId);
+    const daemonTurn = turnById(turns, turn.forkTurnId);
     if (!daemonTurn || daemonTurn.status === "running") return null;
     return turn.forkTurnId;
   }
@@ -27,6 +27,25 @@ export function forkableTurn(turn: StreamTurn, turns: StreamTurn[]): string | nu
   if (turn.status === "running") return null;
   if (turn.items.length === 0) return null;
   return turn.id;
+}
+
+/**
+ * Each turns array's rows by id (the first row with an id wins, as `find`
+ * would). Every cue row of a thread asks this of the same array, so one
+ * index per array keeps a redraw linear instead of a scan per row.
+ */
+const turnIndexes = new WeakMap<StreamTurn[], Map<string, StreamTurn>>();
+
+function turnById(turns: StreamTurn[], id: string): StreamTurn | undefined {
+  let index = turnIndexes.get(turns);
+  if (!index) {
+    index = new Map();
+    for (const candidate of turns) {
+      if (!index.has(candidate.id)) index.set(candidate.id, candidate);
+    }
+    turnIndexes.set(turns, index);
+  }
+  return index.get(id);
 }
 
 /**
@@ -41,14 +60,28 @@ export function forkableTurn(turn: StreamTurn, turns: StreamTurn[]): string | nu
  * or a move) is never a turn, so the newest real turn before it is named.
  */
 export function latestForkableTurn(turns: StreamTurn[]): string | null {
+  // Turn arrays are copy-on-write (ADR-114): the same array has the same answer.
+  const known = latestCache.get(turns);
+  if (known !== undefined) return known;
+  const answer = findLatestForkableTurn(turns);
+  latestCache.set(turns, answer);
+  return answer;
+}
+
+const latestCache = new WeakMap<StreamTurn[], string | null>();
+
+/** One pass over the rows, plus one lookup for the winner's own daemon row. */
+function findLatestForkableTurn(turns: StreamTurn[]): string | null {
+  // Where the first cue naming each daemon turn sits.
+  const cueAt = new Map<string, number>();
+  turns.forEach((turn, index) => {
+    if (turn.forkTurnId && !cueAt.has(turn.forkTurnId)) cueAt.set(turn.forkTurnId, index);
+  });
   let best: StreamTurn | null = null;
   let bestPosition = -1;
   turns.forEach((turn, index) => {
     if (turn.divider) return;
-    const cueIndex = turn.forkTurnId
-      ? index
-      : turns.findIndex((candidate) => candidate.forkTurnId === turn.id);
-    const position = cueIndex >= 0 ? cueIndex : index;
+    const position = turn.forkTurnId ? index : (cueAt.get(turn.id) ?? index);
     const cue = turn.id.startsWith("cue:");
     if (position > bestPosition || (position === bestPosition && cue)) {
       best = turn;
