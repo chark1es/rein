@@ -42,8 +42,14 @@ pub enum Poll {
 ///
 /// `poll` performs one read and answers how long until the failed sources
 /// are due for a retry, or `None` when nothing is to be retried.
+///
+/// `clients` counts the connected clients. With none, nothing reads: the
+/// CLIs a read starts cost the machine, and nobody would see the answer
+/// (ADR-125). A client connecting resumes the schedule where it stood, so
+/// the first one after a quiet spell longer than the interval reads at once.
 pub async fn run<F, Fut>(
     mut interval: watch::Receiver<AccountLimitsInterval>,
+    mut clients: watch::Receiver<usize>,
     first_delay: Duration,
     mut poll: F,
 ) where
@@ -61,6 +67,21 @@ pub async fn run<F, Fut>(
             }
             continue;
         };
+        if *clients.borrow_and_update() == 0 {
+            tokio::select! {
+                changed = clients.changed() => {
+                    if changed.is_err() {
+                        return;
+                    }
+                }
+                changed = interval.changed() => {
+                    if changed.is_err() {
+                        return;
+                    }
+                }
+            }
+            continue;
+        }
         // Re-planned from the setting as it is now, including a change made
         // while the last read was running (`changed` is not watched then).
         if let Some(last) = last_poll {
@@ -80,6 +101,11 @@ pub async fn run<F, Fut>(
                 retry_at = retry.map(|after| now + after);
             }
             changed = interval.changed() => {
+                if changed.is_err() {
+                    return;
+                }
+            }
+            changed = clients.changed() => {
                 if changed.is_err() {
                     return;
                 }
@@ -106,7 +132,7 @@ mod tests {
         let log = Arc::new(Mutex::new(Vec::new()));
         let started = Instant::now();
         let record = Arc::clone(&log);
-        tokio::spawn(run(receiver, FIRST_POLL_DELAY, move |kind| {
+        tokio::spawn(run(receiver, one_client(), FIRST_POLL_DELAY, move |kind| {
             let mut log = record.lock().expect("log");
             let index = log.len();
             log.push((started.elapsed().as_secs(), kind));
@@ -114,6 +140,13 @@ mod tests {
             async move { failed }
         }));
         (sender, log)
+    }
+
+    /// One client connected for the whole test.
+    fn one_client() -> watch::Receiver<usize> {
+        let (sender, receiver) = watch::channel(1);
+        std::mem::forget(sender);
+        receiver
     }
 
     fn taken(log: &Log) -> Vec<(u64, Poll)> {
@@ -204,7 +237,7 @@ mod tests {
         let log = Arc::new(Mutex::new(Vec::new()));
         let started = Instant::now();
         let record = Arc::clone(&log);
-        tokio::spawn(run(receiver, FIRST_POLL_DELAY, move |kind| {
+        tokio::spawn(run(receiver, one_client(), FIRST_POLL_DELAY, move |kind| {
             record
                 .lock()
                 .expect("log")
@@ -238,6 +271,42 @@ mod tests {
         assert_eq!(taken(&log).len(), 2, "never early: {:?}", taken(&log));
         wait(30).await;
         assert_eq!(taken(&log).last(), Some(&(135 + 900, Poll::Full)));
+    }
+
+    /// With no client connected nothing reads (no CLI is started); the
+    /// first client after a long quiet spell gets a read at once, then the
+    /// interval resumes, and it stops again when the last one leaves.
+    #[tokio::test(start_paused = true)]
+    async fn nothing_reads_without_a_client_and_a_client_gets_a_fresh_read() {
+        let (_interval, receiver) = watch::channel(AccountLimitsInterval::FiveMinutes);
+        let (clients, watching) = watch::channel(0usize);
+        let log: Log = Arc::new(Mutex::new(Vec::new()));
+        let started = Instant::now();
+        let record = Arc::clone(&log);
+        tokio::spawn(run(receiver, watching, FIRST_POLL_DELAY, move |kind| {
+            record
+                .lock()
+                .expect("log")
+                .push((started.elapsed().as_secs(), kind));
+            async { None }
+        }));
+        wait(3600).await;
+        assert!(taken(&log).is_empty(), "no client, no reads: {:?}", taken(&log));
+
+        clients.send_replace(1);
+        wait(1).await;
+        assert_eq!(taken(&log), [(3600, Poll::Full)], "a fresh read on connect");
+        wait(300).await;
+        assert_eq!(taken(&log).len(), 2, "then every interval");
+
+        // A second client while the last read is recent: no extra read.
+        clients.send_replace(2);
+        wait(1).await;
+        assert_eq!(taken(&log).len(), 2);
+
+        clients.send_replace(0);
+        wait(3600).await;
+        assert_eq!(taken(&log).len(), 2, "the last client left: no more reads");
     }
 
     #[tokio::test(start_paused = true)]

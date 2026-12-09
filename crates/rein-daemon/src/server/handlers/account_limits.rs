@@ -83,7 +83,10 @@ pub(super) async fn handle(
 
 /// Spawns the report forwarder for one connection.
 pub(super) fn spawn(conn: &Connection) -> JoinHandle<()> {
-    tokio::spawn(forward_loop(
+    // The connection counts as a client while its forwarder runs, so the
+    // background reads run only while someone is connected (ADR-125).
+    let client = conn.state.account_limits.client_connected();
+    let forward = forward_loop(
         conn.state.account_limits.subscribe(),
         ForwardContext::for_connection(conn),
         // Each frame is a whole report, so a missed one is repaired by the
@@ -100,5 +103,9 @@ pub(super) fn spawn(conn: &Connection) -> JoinHandle<()> {
                 report,
             }))
         },
-    ))
+    );
+    tokio::spawn(async move {
+        let _client = client;
+        forward.await;
+    })
 }
