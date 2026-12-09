@@ -7042,7 +7042,10 @@ async fn a_wedged_git_status_never_holds_the_file_tree() {
                 .iter()
                 .find(|entry| entry.name == "new.txt")
                 .expect("listed");
-            assert_eq!(entry.git_status, Some(rein_protocol::GitFileStatus::Untracked));
+            assert_eq!(
+                entry.git_status,
+                Some(rein_protocol::GitFileStatus::Untracked)
+            );
         }
         other => panic!("unexpected FsList response: {other:?}"),
     }
@@ -7069,7 +7072,10 @@ async fn a_wedged_git_status_never_holds_the_file_tree() {
             break id;
         }
     };
-    assert_eq!(first_reply, threads, "the thread list must not wait for git");
+    assert_eq!(
+        first_reply, threads,
+        "the thread list must not wait for git"
+    );
     let listed = tokio::time::timeout(Duration::from_secs(15), client.response(folder))
         .await
         .expect("the file tree answers while git is wedged")
@@ -7081,7 +7087,10 @@ async fn a_wedged_git_status_never_holds_the_file_tree() {
                 "the folder is still listed: {listing:?}"
             );
             assert!(
-                listing.entries.iter().all(|entry| entry.git_status.is_none()),
+                listing
+                    .entries
+                    .iter()
+                    .all(|entry| entry.git_status.is_none()),
                 "no badges from a status that never finished: {listing:?}"
             );
         }

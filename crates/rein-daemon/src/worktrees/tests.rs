@@ -4266,10 +4266,17 @@ async fn a_burst_of_worktree_listings_runs_git_once() {
     assert!(git::is_linked_worktree(&checkouts[0]));
     assert_eq!(spawned() - before, 1, "both directories in one call");
     let before = spawned();
-    assert_eq!(git::linked_toplevel(&checkouts[0]), Some(checkouts[0].clone()));
+    assert_eq!(
+        git::linked_toplevel(&checkouts[0]),
+        Some(checkouts[0].clone())
+    );
     let combined = spawned() - before;
     assert_eq!(combined, 1);
-    assert_eq!(git::linked_toplevel(&fixture.repo), None, "the main checkout");
+    assert_eq!(
+        git::linked_toplevel(&fixture.repo),
+        None,
+        "the main checkout"
+    );
 
     let before = spawned();
     let first = tracker.list().await;
@@ -4280,8 +4287,7 @@ async fn a_burst_of_worktree_listings_runs_git_once() {
     // Ten windows ask at once: one computation between them.
     tracker.invalidate_listing();
     let before = spawned();
-    let answers =
-        futures::future::join_all((0..10).map(|_| tracker.list())).await;
+    let answers = futures::future::join_all((0..10).map(|_| tracker.list())).await;
     let burst = spawned() - before;
     assert!(answers.iter().all(|answer| answer == &first));
     assert_eq!(burst, one, "ten concurrent listings cost one listing's git");
@@ -4297,7 +4303,10 @@ async fn a_burst_of_worktree_listings_runs_git_once() {
     wait_idle(&threads, &busy).await;
     let before = spawned();
     let again = tracker.list().await;
-    assert!(spawned() - before > 0, "a changed thread list computes afresh");
+    assert!(
+        spawned() - before > 0,
+        "a changed thread list computes afresh"
+    );
     assert_eq!(again.len(), 3);
     eprintln!(
         "worktree listing git spawns: one listing {one}, ten concurrent {burst} (was {}), repeat 0 (was {one}); workspace probe {combined} (was {separate})",
@@ -4517,7 +4526,10 @@ fn is_git_repo_gives_up_after_its_deadline() {
     git::GIT_PROGRAM.with(|program| *program.borrow_mut() = None);
     assert!(!repo, "a git that never answers is not a yes");
     assert!(elapsed < Duration::from_secs(5), "took {elapsed:?}");
-    assert!(git::is_git_repo(&fixture.repo), "the real git still answers");
+    assert!(
+        git::is_git_repo(&fixture.repo),
+        "the real git still answers"
+    );
 }
 
 #[cfg(unix)]

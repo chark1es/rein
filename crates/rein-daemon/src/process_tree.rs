@@ -337,8 +337,10 @@ impl ChildTree {
         let thread = std::thread::Builder::new()
             .name("child-tree-deadline".into())
             .spawn(move || {
-                if matches!(cancelled.recv_timeout(limit), Err(RecvTimeoutError::Timeout))
-                    && registry.kill_if_live(id)
+                if matches!(
+                    cancelled.recv_timeout(limit),
+                    Err(RecvTimeoutError::Timeout)
+                ) && registry.kill_if_live(id)
                 {
                     flag.store(true, Ordering::SeqCst);
                 }
@@ -902,11 +904,8 @@ mod tests {
         assert!(watchdog.fired());
 
         // Disarmed in time: never fires.
-        let mut quick = ChildTree::spawn(
-            Command::new("true").stdin(Stdio::null()),
-            Command::spawn,
-        )
-        .expect("spawn");
+        let mut quick = ChildTree::spawn(Command::new("true").stdin(Stdio::null()), Command::spawn)
+            .expect("spawn");
         let watchdog = quick.watchdog(Duration::from_secs(30));
         quick.wait().expect("reaped");
         assert!(!watchdog.fired());

@@ -200,9 +200,10 @@ impl Harness for CodexHarness {
                 feature: "that rewind boundary; Codex reverts to a provider turn".into(),
             });
         }
-        let install = crate::versions::detect_for_start(self.kind(), self.install.clone(), detect_codex)
-            .await
-            .ok_or(HarnessError::NotDetected { kind: self.kind() })?;
+        let install =
+            crate::versions::detect_for_start(self.kind(), self.install.clone(), detect_codex)
+                .await
+                .ok_or(HarnessError::NotDetected { kind: self.kind() })?;
         if !spec.workspace.is_dir() {
             return Err(HarnessError::Spawn {
                 harness: self.kind(),

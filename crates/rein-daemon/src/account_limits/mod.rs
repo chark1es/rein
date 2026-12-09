@@ -2360,6 +2360,7 @@ mod tests {
             state: Mutex::new(State::default()),
             settings: AccountLimitsSettingsStore::open(dir.path()),
             interval: watch::channel(AccountLimitsInterval::FiveMinutes).0,
+            clients: watch::channel(0).0,
             changes: broadcast::channel(CHANGES_CAPACITY).0,
             remote: None,
             remote_read: tokio::sync::Mutex::new(None),

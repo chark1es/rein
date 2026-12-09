@@ -751,7 +751,12 @@ pub(crate) fn status_blocking(workspace: &Path) -> Result<GitThreadStatus, GitAc
 
     let [rebase_merge, rebase_apply, merge, cherry_pick] = git_paths_exist(
         workspace,
-        ["rebase-merge", "rebase-apply", "MERGE_HEAD", "CHERRY_PICK_HEAD"],
+        [
+            "rebase-merge",
+            "rebase-apply",
+            "MERGE_HEAD",
+            "CHERRY_PICK_HEAD",
+        ],
     );
     let operation = if rebase_merge || rebase_apply {
         Some(GitOperation::Rebase)

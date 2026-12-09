@@ -21308,7 +21308,6 @@ fn expand_home(path: &str) -> String {
     }
 }
 
-
 /// How many workspaces startup probes at once.
 const RESTORE_PROBES: usize = 8;
 
@@ -21370,7 +21369,14 @@ mod restore_probe_tests {
             let path = root.path().join(format!("wt-{n}"));
             git(
                 &repo,
-                &["worktree", "add", "-q", "-b", &format!("b{n}"), path.to_str().unwrap()],
+                &[
+                    "worktree",
+                    "add",
+                    "-q",
+                    "-b",
+                    &format!("b{n}"),
+                    path.to_str().unwrap(),
+                ],
             );
             checkouts.push(path);
         }

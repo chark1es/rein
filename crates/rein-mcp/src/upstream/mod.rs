@@ -1328,16 +1328,25 @@ mod tests {
 
         // An agent using it tries again.
         assert!(manager.ensure("broken").await.is_err());
-        assert_eq!(factory.starts.load(Ordering::SeqCst), MAX_BACKGROUND_STARTS + 1);
+        assert_eq!(
+            factory.starts.load(Ordering::SeqCst),
+            MAX_BACKGROUND_STARTS + 1
+        );
         for _ in 0..10 {
             manager.health_tick().await;
         }
-        assert_eq!(factory.starts.load(Ordering::SeqCst), MAX_BACKGROUND_STARTS + 1);
+        assert_eq!(
+            factory.starts.load(Ordering::SeqCst),
+            MAX_BACKGROUND_STARTS + 1
+        );
 
         // New settings start the count over.
         manager.upsert("broken", config()).await;
         manager.health_tick().await;
-        assert_eq!(factory.starts.load(Ordering::SeqCst), MAX_BACKGROUND_STARTS + 2);
+        assert_eq!(
+            factory.starts.load(Ordering::SeqCst),
+            MAX_BACKGROUND_STARTS + 2
+        );
     }
 
     #[test]

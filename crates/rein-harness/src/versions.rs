@@ -977,7 +977,11 @@ mod tests {
         std::fs::remove_file(&binary).unwrap();
         assert!(detect_for_start(kind, None, detect).await.is_none());
         assert!(detect_for_start(kind, None, detect).await.is_none());
-        assert_eq!(PROBES.load(Ordering::SeqCst), 3, "a missing CLI is looked for again");
+        assert_eq!(
+            PROBES.load(Ordering::SeqCst),
+            3,
+            "a missing CLI is looked for again"
+        );
 
         let explicit = crate::HarnessInstall {
             path: dir.path().join("given"),

@@ -379,9 +379,7 @@ pub(crate) fn run_command(command: &mut Command, limit: Duration) -> Result<Vec<
 /// Spawns a [`read_command`] as a [`crate::process_tree::ChildTree`] for a
 /// caller that streams its output (a large listing, a `cat-file` batch).
 /// The caller arms a [`crate::process_tree::ChildTree::watchdog`].
-pub(crate) fn spawn_tree(
-    command: &mut Command,
-) -> std::io::Result<crate::process_tree::ChildTree> {
+pub(crate) fn spawn_tree(command: &mut Command) -> std::io::Result<crate::process_tree::ChildTree> {
     crate::process_tree::ChildTree::spawn(command, spawn)
 }
 
@@ -412,20 +410,6 @@ const SPAWN_ATTEMPTS: u32 = 5;
 /// other tests run in parallel (the budgets in `docs/performance.md`).
 #[cfg(test)]
 static SPAWN_LOG: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
-
-/// Test-only: the git calls that named a path under `root`, as
-/// NUL-separated arguments.
-#[cfg(test)]
-pub(crate) fn spawn_log_under(root: &Path) -> Vec<String> {
-    let root = root.to_string_lossy().into_owned();
-    SPAWN_LOG
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .iter()
-        .filter(|line| line.contains(&root))
-        .cloned()
-        .collect()
-}
 
 /// Test-only: how many git processes named a path under `root` (as an
 /// argument or their working directory).
@@ -1178,7 +1162,12 @@ pub fn is_linked_worktree(workspace: &Path) -> bool {
 pub fn linked_toplevel(workspace: &Path) -> Option<PathBuf> {
     let combined = run_bytes_with_timeout(
         workspace,
-        ["rev-parse", "--git-dir", "--git-common-dir", "--show-toplevel"],
+        [
+            "rev-parse",
+            "--git-dir",
+            "--git-common-dir",
+            "--show-toplevel",
+        ],
         OBSERVATION_GIT_TIMEOUT,
     )
     .ok()

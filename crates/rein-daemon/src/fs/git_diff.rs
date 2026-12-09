@@ -25,11 +25,11 @@ use chrono::{DateTime, Utc};
 use rein_protocol::{FsDiffCommit, FsDiffCommitList, FsDiffFile, GitFileStatus};
 
 use super::git::repository_root;
-use crate::process_tree::{ChildTree, Watchdog};
-use crate::worktrees::git;
 use super::line_count::{self, count_lines};
 use super::paths::{FsError, MAX_READ_BYTES, TreeEntry, tree_entry};
 use super::text;
+use crate::process_tree::{ChildTree, Watchdog};
+use crate::worktrees::git;
 
 /// The most files one range list returns.
 pub const MAX_DIFF_FILES: usize = 2_000;
@@ -100,14 +100,15 @@ fn git_in(dir: &Path) -> Command {
 
 fn run_git(dir: &Path, args: &[&str]) -> Result<Vec<u8>, FsError> {
     let (status, stdout, stderr) =
-        git::run_raw_command_with_input(git_in(dir).args(args), None, review_timeout())
-            .map_err(|error| {
+        git::run_raw_command_with_input(git_in(dir).args(args), None, review_timeout()).map_err(
+            |error| {
                 if git::timed_out(&error) {
                     FsError::Io(format!("git {} took too long: {error}", args.join(" ")))
                 } else {
                     FsError::Io(format!("run git: {error}"))
                 }
-            })?;
+            },
+        )?;
     if status.success() {
         Ok(stdout)
     } else {
@@ -1440,7 +1441,8 @@ mod tests {
         let program = dir.path().join("hung-git");
         {
             let mut file = std::fs::File::create(&program).expect("script");
-            file.write_all(b"#!/bin/sh\nexec sleep 30\n").expect("write");
+            file.write_all(b"#!/bin/sh\nexec sleep 30\n")
+                .expect("write");
             file.sync_all().expect("sync");
         }
         std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).expect("chmod");
@@ -1465,7 +1467,10 @@ mod tests {
             assert_eq!(stream.next(), None, "the stream ends at its deadline");
             drop(stream);
             let listing = untracked_changes(dir, "").expect_err("cut at the deadline");
-            assert!(format!("{listing:?}").contains("took too long"), "{listing:?}");
+            assert!(
+                format!("{listing:?}").contains("took too long"),
+                "{listing:?}"
+            );
             let elapsed = started.elapsed();
             assert!(elapsed < Duration::from_secs(10), "took {elapsed:?}");
         });

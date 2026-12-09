@@ -291,7 +291,11 @@ mod tests {
             async { None }
         }));
         wait(3600).await;
-        assert!(taken(&log).is_empty(), "no client, no reads: {:?}", taken(&log));
+        assert!(
+            taken(&log).is_empty(),
+            "no client, no reads: {:?}",
+            taken(&log)
+        );
 
         clients.send_replace(1);
         wait(1).await;

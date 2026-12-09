@@ -192,7 +192,9 @@ pub fn head_facts(workspace: &Path) -> Option<(Option<String>, bool)> {
             dot_git
         } else if meta.is_file() {
             let text = String::from_utf8(read_bounded(&dot_git)?).ok()?;
-            let target = text.trim_end_matches(['\n', '\r']).strip_prefix("gitdir: ")?;
+            let target = text
+                .trim_end_matches(['\n', '\r'])
+                .strip_prefix("gitdir: ")?;
             dir.join(target)
         } else {
             return None;
@@ -225,7 +227,11 @@ pub fn branch_and_linked(workspace: &Path) -> (Option<String>, bool) {
 /// and no optional locks, and a call that outlives the observation deadline
 /// is ended with everything it started and reads as no answer.
 fn run_git(workspace: &Path, args: &[&str]) -> Option<Vec<u8>> {
-    run_git_within(workspace, args, crate::worktrees::git::observation_timeout())
+    run_git_within(
+        workspace,
+        args,
+        crate::worktrees::git::observation_timeout(),
+    )
 }
 
 fn run_git_within(workspace: &Path, args: &[&str], limit: Duration) -> Option<Vec<u8>> {
@@ -313,15 +319,32 @@ mod tests {
         git(&repo, &["config", "user.name", "t"]);
         git(&repo, &["commit", "-q", "--allow-empty", "-m", "init"]);
         let linked = root.path().join("wt");
-        git(&repo, &["worktree", "add", "-q", "-b", "other", linked.to_str().unwrap()]);
+        git(
+            &repo,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "other",
+                linked.to_str().unwrap(),
+            ],
+        );
 
         let before = crate::worktrees::git::spawns_under(root.path());
         assert_eq!(head_facts(&repo), Some((Some("main".into()), false)));
-        assert_eq!(head_facts(&repo.join("src")), Some((Some("main".into()), false)));
+        assert_eq!(
+            head_facts(&repo.join("src")),
+            Some((Some("main".into()), false))
+        );
         assert_eq!(head_facts(&linked), Some((Some("other".into()), true)));
         let elsewhere = tempfile::tempdir().expect("dir");
         assert_eq!(head_facts(elsewhere.path()), Some((None, false)));
-        assert_eq!(crate::worktrees::git::spawns_under(root.path()), before, "no git ran");
+        assert_eq!(
+            crate::worktrees::git::spawns_under(root.path()),
+            before,
+            "no git ran"
+        );
 
         // They agree with git.
         assert_eq!(branch(&repo).as_deref(), Some("main"));

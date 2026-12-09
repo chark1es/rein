@@ -351,7 +351,10 @@ mod tests {
         let (runs, answers) = burst(Duration::ZERO).await;
         assert_eq!(runs, 2, "{answers:?}");
         assert_eq!(answers[0], 1);
-        assert!(answers[1..].iter().all(|answer| *answer == 2), "{answers:?}");
+        assert!(
+            answers[1..].iter().all(|answer| *answer == 2),
+            "{answers:?}"
+        );
         // With a ttl, an answer from a run started moments ago is fine for
         // everyone: one run.
         let (runs, answers) = burst(Duration::from_secs(5)).await;
@@ -380,7 +383,11 @@ mod tests {
         for answer in late {
             assert_eq!(answer.unwrap(), 2, "a run that began after the request");
         }
-        assert_eq!(runs.load(Ordering::SeqCst), 2, "the late burst shares one run");
+        assert_eq!(
+            runs.load(Ordering::SeqCst),
+            2,
+            "the late burst shares one run"
+        );
     }
 
     #[tokio::test]
