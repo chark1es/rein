@@ -845,6 +845,75 @@ mod tests {
     }
 
     #[test]
+    fn a_bounded_run_answers_or_ends_at_its_deadline() {
+        let done = run_bounded(
+            Command::new("sh").args(["-c", "echo out; echo err >&2; exit 3"]),
+            None,
+            Duration::from_secs(10),
+            Command::spawn,
+        )
+        .expect("finished");
+        assert_eq!(done.status.code(), Some(3));
+        assert_eq!(done.stdout, b"out\n");
+        assert_eq!(done.stderr, b"err\n");
+
+        let echoed = run_bounded(
+            &mut Command::new("cat"),
+            Some(b"fed"),
+            Duration::from_secs(10),
+            Command::spawn,
+        )
+        .expect("finished");
+        assert_eq!(echoed.stdout, b"fed");
+
+        let started = Instant::now();
+        let hung = run_bounded(
+            Command::new("sh").args(["-c", "sleep 30 & wait"]),
+            None,
+            Duration::from_millis(200),
+            Command::spawn,
+        );
+        assert!(matches!(hung, Err(RunError::TimedOut)), "{hung:?}");
+        assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
+    #[test]
+    fn a_watchdog_ends_a_streaming_tree_at_its_deadline() {
+        let mut tree = ChildTree::spawn(
+            Command::new("sh")
+                .args(["-c", "echo first; sleep 30"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped()),
+            Command::spawn,
+        )
+        .expect("spawn");
+        let watchdog = tree.watchdog(Duration::from_millis(200));
+        let mut out = String::new();
+        let started = Instant::now();
+        tree.child()
+            .stdout
+            .take()
+            .expect("stdout")
+            .read_to_string(&mut out)
+            .expect("read");
+        assert_eq!(out, "first\n");
+        assert!(started.elapsed() < Duration::from_secs(5), "the read ended");
+        tree.wait().expect("reaped");
+        assert!(watchdog.fired());
+
+        // Disarmed in time: never fires.
+        let mut quick = ChildTree::spawn(
+            Command::new("true").stdin(Stdio::null()),
+            Command::spawn,
+        )
+        .expect("spawn");
+        let watchdog = quick.watchdog(Duration::from_secs(30));
+        quick.wait().expect("reaped");
+        assert!(!watchdog.fired());
+        drop(watchdog);
+    }
+
+    #[test]
     fn a_killed_tree_takes_its_grandchildren_with_it() {
         let dir = tempfile::tempdir().expect("dir");
         let marker = dir.path().join("grandchild.pid");
