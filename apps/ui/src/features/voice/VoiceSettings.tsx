@@ -57,7 +57,7 @@ function DeviceGroup() {
               <SegmentedControlItem
                 key={value}
                 value={value}
-                className="phone:min-w-0 phone:flex-1"
+                className="phone:min-w-0 phone:flex-auto"
               >
                 {t(`voice.engines.${value}`)}
               </SegmentedControlItem>

@@ -220,7 +220,7 @@ export function MachineRows({
           />
         </div>
       </div>
-      <table className="q-tbl">
+      <table className="q-tbl q-tbl-pairs">
         <thead>
           <tr>
             <th>{t("hosts.table.machine")}</th>

@@ -6262,11 +6262,12 @@ dl.q-tool-io-in {
     overflow: hidden;
     text-overflow: ellipsis;
   }
+  /* Follows the harness on the same line, or starts the second line at the
+     left edge when it wraps, like every other phone meta line. */
   .q-ph-th-status {
     display: flex;
     align-items: center;
     gap: 6px;
-    margin-left: auto;
   }
   .q-th-state {
     font-size: 14px;

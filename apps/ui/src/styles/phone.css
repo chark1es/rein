@@ -152,6 +152,11 @@
     text-align: start;
     overflow-wrap: anywhere;
   }
+  /* Machines have four stats (Connection, Presence, Version, Latency), so
+     they sit in two halves instead of three thirds and a lone Latency. */
+  .q-ph .q-tbl.q-tbl-pairs td[data-label] {
+    flex-basis: calc((100% - 12px) / 2);
+  }
   /* A stat stays in its column even when it ends the row. */
   .q-ph .q-tbl tr > td[data-label]:not(:first-child) {
     margin-left: 0;

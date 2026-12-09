@@ -1454,19 +1454,25 @@ function PrDetail({
               {"\u00a0→ "}
               <span className="mono">{pr.summary.base_branch}</span>
               {[
-                t("detail.commits", { count: pr.commits }),
-                isNow(pr.created_at)
-                  ? t("detail.openedByNow", { author: pr.summary.author })
-                  : t("detail.openedBy", {
-                      author: pr.summary.author,
-                      when: formatRelativeTime(pr.created_at),
-                    }),
-                t("detail.onForge", {
-                  repo: `${repo.owner}/${repo.repo}`,
-                  forge: forgeLabel(repo.forge),
-                }),
-              ].map((item) => (
-                <span key={item}>
+                ["commits", t("detail.commits", { count: pr.commits })],
+                [
+                  "opened",
+                  isNow(pr.created_at)
+                    ? t("detail.openedByNow", { author: pr.summary.author })
+                    : t("detail.openedBy", {
+                        author: pr.summary.author,
+                        when: formatRelativeTime(pr.created_at),
+                      }),
+                ],
+                [
+                  "forge",
+                  t("detail.onForge", {
+                    repo: `${repo.owner}/${repo.repo}`,
+                    forge: forgeLabel(repo.forge),
+                  }),
+                ],
+              ].map(([key, item]) => (
+                <span key={key}>
                   {"\u00a0· "}
                   {item}
                 </span>
