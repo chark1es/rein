@@ -41,14 +41,28 @@ export function forkableTurn(turn: StreamTurn, turns: StreamTurn[]): string | nu
  * or a move) is never a turn, so the newest real turn before it is named.
  */
 export function latestForkableTurn(turns: StreamTurn[]): string | null {
+  // Turn arrays are copy-on-write (ADR-114): the same array has the same answer.
+  const known = latestCache.get(turns);
+  if (known !== undefined) return known;
+  const answer = findLatestForkableTurn(turns);
+  latestCache.set(turns, answer);
+  return answer;
+}
+
+const latestCache = new WeakMap<StreamTurn[], string | null>();
+
+/** One pass over the rows, plus one lookup for the winner's own daemon row. */
+function findLatestForkableTurn(turns: StreamTurn[]): string | null {
+  // Where the first cue naming each daemon turn sits.
+  const cueAt = new Map<string, number>();
+  turns.forEach((turn, index) => {
+    if (turn.forkTurnId && !cueAt.has(turn.forkTurnId)) cueAt.set(turn.forkTurnId, index);
+  });
   let best: StreamTurn | null = null;
   let bestPosition = -1;
   turns.forEach((turn, index) => {
     if (turn.divider) return;
-    const cueIndex = turn.forkTurnId
-      ? index
-      : turns.findIndex((candidate) => candidate.forkTurnId === turn.id);
-    const position = cueIndex >= 0 ? cueIndex : index;
+    const position = turn.forkTurnId ? index : (cueAt.get(turn.id) ?? index);
     const cue = turn.id.startsWith("cue:");
     if (position > bestPosition || (position === bestPosition && cue)) {
       best = turn;

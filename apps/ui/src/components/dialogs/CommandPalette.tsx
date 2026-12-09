@@ -44,6 +44,7 @@ import {
   type ReactNode,
   useEffect,
   useMemo,
+  useRef,
   useState,
   useSyncExternalStore,
 } from "react";
@@ -88,6 +89,7 @@ import { paletteScore } from "@/lib/palette";
 import { threadUrl } from "@/lib/router";
 import { pickSnoozePreset, resolveSnoozePresets } from "@/lib/snooze";
 import {
+  type AppState,
   closePalette,
   forkThread,
   getClient,
@@ -123,6 +125,22 @@ import {
 } from "@/lib/threadSearch";
 
 const NO_TURNS: StreamTurn[] = [];
+
+/**
+ * Reads the store like `useApp`, but only while the palette is open. Closed,
+ * it keeps the last value, so a streamed token or a list change redraws
+ * nothing the person cannot see, and the closing animation still shows what
+ * was there.
+ */
+function useWhileOpen<T>(selector: (state: AppState) => T): T {
+  const last = useRef<{ value: T } | null>(null);
+  return useApp((state) => {
+    if (!state.ui.paletteOpen && last.current !== null) return last.current.value;
+    const value = selector(state);
+    last.current = { value };
+    return value;
+  });
+}
 
 /** Threads a search lists by their own fields. */
 const THREAD_RESULTS = 12;
@@ -241,15 +259,15 @@ export function rankGroups(groups: PaletteGroup[], query: string): PaletteGroup[
 
 export function CommandPalette() {
   const open = useApp((state) => state.ui.paletteOpen);
-  const route = useApp((state) => state.ui.route);
-  const threads = useApp((state) => state.threads);
-  const hosts = useApp((state) => state.hosts);
+  const route = useWhileOpen((state) => state.ui.route);
+  const threads = useWhileOpen((state) => state.threads);
+  const hosts = useWhileOpen((state) => state.hosts);
   const memoryOn = useMemoryOn();
-  const connection = useApp((state) => state.connection.status);
-  const sidebarOpen = useApp((state) => state.ui.layout.sidebarOpen);
-  const panelOpen = useApp((state) => state.ui.layout.panelOpen);
-  const terminalOpen = useApp((state) => state.ui.layout.terminalOpen);
-  const approvalId = useApp((state) =>
+  const connection = useWhileOpen((state) => state.connection.status);
+  const sidebarOpen = useWhileOpen((state) => state.ui.layout.sidebarOpen);
+  const panelOpen = useWhileOpen((state) => state.ui.layout.panelOpen);
+  const terminalOpen = useWhileOpen((state) => state.ui.layout.terminalOpen);
+  const approvalId = useWhileOpen((state) =>
     state.ui.route.kind === "thread"
       ? pendingApprovalIn(state.logs[state.ui.route.threadId])
       : null,
@@ -261,12 +279,12 @@ export function CommandPalette() {
 
   const currentId = route.kind === "thread" ? route.threadId : null;
   const current = currentId ? threads[currentId] : undefined;
-  const currentTurns = useApp((state) =>
+  const currentTurns = useWhileOpen((state) =>
     currentId ? (state.logs[currentId]?.turns ?? NO_TURNS) : NO_TURNS,
   );
   const forkTurn = latestForkableTurn(currentTurns);
   const threadExtras = useThreadExtras();
-  const lifecycle = useApp((state) => threadLifecycleSupported(state));
+  const lifecycle = useWhileOpen((state) => threadLifecycleSupported(state));
   const now = Date.now();
   const currentMenu = current ? threadMenuModel(current, { now, lifecycle }) : null;
   const configuredSnooze = useSnoozePresets();

@@ -151,3 +151,37 @@ describe("latestForkableTurn", () => {
     expect(latestForkableTurn([settled, moved, switched])).toBe("turn_1");
   });
 });
+
+describe("latestForkableTurn cost", () => {
+  /** Turns whose `forkTurnId` reads are counted. */
+  function counted(count: number): { turns: StreamTurn[]; reads: () => number } {
+    let reads = 0;
+    const turns = Array.from({ length: count }, (_, index) => {
+      const row = turn({ id: `turn_${index}` });
+      Object.defineProperty(row, "forkTurnId", {
+        enumerable: true,
+        get() {
+          reads += 1;
+          return undefined;
+        },
+      });
+      return row;
+    });
+    return { turns, reads: () => reads };
+  }
+
+  it("reads each row a fixed number of times, however long the thread", () => {
+    const { turns, reads } = counted(2_000);
+    expect(latestForkableTurn(turns)).toBe("turn_1999");
+    // A scan per row would read 2,000 × 2,000 times.
+    expect(reads()).toBeLessThanOrEqual(turns.length * 4);
+  });
+
+  it("answers the same rows again without reading them", () => {
+    const { turns, reads } = counted(100);
+    latestForkableTurn(turns);
+    const first = reads();
+    expect(latestForkableTurn(turns)).toBe("turn_99");
+    expect(reads()).toBe(first);
+  });
+});
