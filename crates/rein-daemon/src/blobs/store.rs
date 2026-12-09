@@ -764,12 +764,15 @@ impl BlobStore {
             removed += 1;
         }
 
-        // In-memory uploads that lost their client before committing.
+        // In-memory uploads that lost their client before committing, and
+        // committed ones past the grace (ADR-123): a committed session is
+        // kept only so a retried commit answers the same blob, which a client
+        // does within moments, not for the life of the daemon.
         let stale: Vec<String> = {
             let book = self.book();
             book.by_id
                 .iter()
-                .filter(|(_, session)| session.committed.is_none() && session.created_at < cutoff)
+                .filter(|(_, session)| session.created_at < cutoff)
                 .map(|(id, _)| id.to_owned())
                 .collect()
         };
@@ -1302,6 +1305,44 @@ mod tests {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(&path, b"abc").unwrap();
         path
+    }
+
+    #[tokio::test]
+    async fn the_sweep_forgets_committed_uploads_past_the_grace() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = BlobStore::open(
+            dir.path().join("blobs"),
+            dir.path().join("attachments"),
+            1 << 20,
+            Duration::ZERO,
+        )
+        .await
+        .unwrap();
+        let bytes = b"shot";
+        let upload = store
+            .begin_upload(UploadOwner::Local, "shot.txt", bytes.len() as u64, None)
+            .unwrap();
+        store
+            .append_chunk(UploadOwner::Local, upload.stream_id, 0, bytes)
+            .unwrap();
+        store
+            .commit_upload(
+                UploadOwner::Local,
+                &upload.upload_id,
+                blake3::hash(bytes).to_hex().as_str(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            store.book().by_id.len(),
+            1,
+            "a retried commit still answers"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        store.gc().await.unwrap();
+        let book = store.book();
+        assert!(book.by_id.is_empty(), "the committed session is gone");
+        assert!(book.by_stream.is_empty());
     }
 
     #[tokio::test]

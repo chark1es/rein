@@ -115,6 +115,17 @@ impl ThreadWaits {
             .is_some_and(|native| Some(native.generation) == generation)
     }
 
+    /// Whether anything here still needs the harness session `generation`
+    /// alive: background work or a wake-up it reported, or a task the agent
+    /// marked. The idle reaper (ADR-123) leaves such a session running.
+    pub fn holds_session(&self, generation: u64) -> bool {
+        !self.marked.is_empty()
+            || self.native.as_ref().is_some_and(|native| {
+                native.generation == generation
+                    && (!native.tasks.is_empty() || native.wakeup_at.is_some())
+            })
+    }
+
     /// Marks or clears tasks the agent waits on.
     ///
     /// A task the harness reports is marked as its own: the mark ends when the

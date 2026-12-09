@@ -807,7 +807,8 @@ async fn watcher_reports_a_change_once_a_watch_exists() {
     let fixture = Fixture::new();
     fixture.write("watched.txt", "before\n");
     let mut changes = fixture.service.subscribe();
-    fixture
+    // The watcher runs while the lease is held.
+    let _watch = fixture
         .service
         .watch(fixture.workspace())
         .expect("watch workspace");

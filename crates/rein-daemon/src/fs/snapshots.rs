@@ -11,11 +11,17 @@
 //! `<data>/snapshots/<thread>/<turn>/manifest.json`. Snapshots are append-only
 //! within a turn (the first observation wins), so a later tool call cannot
 //! overwrite the base the diff needs.
+//!
+//! Snapshots are kept for each thread's last [`KEEP_TURNS_PER_THREAD`] turns
+//! and for [`MAX_SNAPSHOT_AGE`] (ADR-123): [`SnapshotStore::prune`] removes
+//! older manifests, then the blobs no remaining manifest names.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::SystemTime;
 
 use chrono::{DateTime, Utc};
 use rein_protocol::{FsTurnChanges, FsTurnFile, ThreadId, TurnId};
@@ -93,10 +99,56 @@ struct Manifest {
 #[derive(Clone, Debug)]
 pub struct SnapshotStore {
     root: PathBuf,
+    /// Held while a blob is written or reused and while the prune decides
+    /// to delete one, so a capture that reuses an old blob cannot lose it to a
+    /// prune that judged it unreferenced a moment before.
+    blob_lock: Arc<Mutex<()>>,
 }
 
 /// Largest file captured into a snapshot.
 const MAX_SNAPSHOT_BYTES: u64 = 8 * 1024 * 1024;
+
+/// How many of a thread's most recent turns keep their snapshots. Older turns
+/// can still be rewound, but no longer with their files (ADR-123).
+pub const KEEP_TURNS_PER_THREAD: usize = 100;
+
+/// How long a turn's snapshot is kept at most.
+pub const MAX_SNAPSHOT_AGE: std::time::Duration = std::time::Duration::from_secs(30 * 24 * 60 * 60);
+
+/// How old an unreferenced blob must be before the prune removes it. A
+/// capture writes its blob before its manifest; this keeps a blob a capture
+/// has just written (or reused) out of reach until its manifest exists.
+const BLOB_GRACE: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
+
+/// What one prune removed.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PruneReport {
+    /// Turn manifests removed.
+    pub turns: usize,
+    /// Blob files removed.
+    pub blobs: usize,
+}
+
+/// What the prune keeps and for how long.
+#[derive(Clone, Copy, Debug)]
+pub struct Retention {
+    /// Turns kept per thread, newest first.
+    pub turns_per_thread: usize,
+    /// The oldest a kept turn may be.
+    pub max_age: std::time::Duration,
+    /// How old an unreferenced blob must be before it is removed.
+    pub blob_grace: std::time::Duration,
+}
+
+impl Default for Retention {
+    fn default() -> Self {
+        Self {
+            turns_per_thread: KEEP_TURNS_PER_THREAD,
+            max_age: MAX_SNAPSHOT_AGE,
+            blob_grace: BLOB_GRACE,
+        }
+    }
+}
 
 impl SnapshotStore {
     /// Opens (and creates) the store under the daemon data directory.
@@ -105,7 +157,137 @@ impl SnapshotStore {
         fs::create_dir_all(&root).map_err(|error| FsError::Io(error.to_string()))?;
         fs::create_dir_all(data_dir.join("blobs"))
             .map_err(|error| FsError::Io(error.to_string()))?;
-        Ok(Self { root })
+        Ok(Self {
+            root,
+            blob_lock: Arc::new(Mutex::new(())),
+        })
+    }
+
+    /// Removes the snapshots past the retention: every turn but each thread's
+    /// newest [`Retention::turns_per_thread`], every turn older than
+    /// [`Retention::max_age`], then the blobs no remaining manifest names
+    /// (ADR-123).
+    ///
+    /// Nothing is removed while a restore journal exists: a rewind in flight,
+    /// or one a crash interrupted, may still need any of it. Only snapshot
+    /// blobs are considered; attachments share the `blobs` folder under a
+    /// different file name and are never touched.
+    pub fn prune(&self, now: SystemTime, retention: Retention) -> PruneReport {
+        let mut report = PruneReport::default();
+        let journals = fs::read_dir(self.restores_dir())
+            .map(|entries| entries.flatten().next().is_some())
+            .unwrap_or(false);
+        if journals {
+            return report;
+        }
+        let Ok(threads) = fs::read_dir(&self.root) else {
+            return report;
+        };
+        let cutoff: DateTime<Utc> = DateTime::<Utc>::from(now)
+            - chrono::Duration::from_std(retention.max_age).unwrap_or_default();
+        let mut referenced: HashSet<String> = HashSet::new();
+        for thread in threads.flatten() {
+            let thread_dir = thread.path();
+            let Ok(turns) = fs::read_dir(&thread_dir) else {
+                continue;
+            };
+            let mut kept: Vec<(DateTime<Utc>, String, PathBuf, Option<Manifest>)> = turns
+                .flatten()
+                .filter(|turn| turn.file_type().is_ok_and(|kind| kind.is_dir()))
+                .map(|turn| {
+                    let manifest = self.load_manifest(&turn.path().join("manifest.json"));
+                    let captured = manifest
+                        .as_ref()
+                        .map(|manifest| manifest.captured_at)
+                        .or_else(|| {
+                            turn.metadata()
+                                .and_then(|meta| meta.modified())
+                                .ok()
+                                .map(DateTime::<Utc>::from)
+                        })
+                        .unwrap_or(DateTime::<Utc>::MIN_UTC);
+                    let name = turn.file_name().to_string_lossy().into_owned();
+                    (captured, name, turn.path(), manifest)
+                })
+                .collect();
+            // Newest first; turn ids are time-ordered, so they break a tie.
+            kept.sort_by(|left, right| right.0.cmp(&left.0).then(right.1.cmp(&left.1)));
+            for (index, (captured, _, path, manifest)) in kept.into_iter().enumerate() {
+                if index < retention.turns_per_thread && captured >= cutoff {
+                    if let Some(manifest) = manifest {
+                        referenced
+                            .extend(manifest.files.into_values().filter_map(|entry| entry.blob));
+                    }
+                    continue;
+                }
+                match fs::remove_dir_all(&path) {
+                    Ok(()) => report.turns += 1,
+                    Err(error) => {
+                        tracing::debug!(%error, path = %path.display(), "a turn snapshot could not be removed");
+                        // Still on disk, so its blobs are still needed.
+                        if let Some(manifest) = manifest {
+                            referenced.extend(
+                                manifest.files.into_values().filter_map(|entry| entry.blob),
+                            );
+                        }
+                    }
+                }
+            }
+            // An empty thread folder is gone too (fails harmlessly otherwise).
+            let _ = fs::remove_dir(&thread_dir);
+        }
+        report.blobs = self.prune_blobs(&referenced, now, retention.blob_grace);
+        report
+    }
+
+    /// Removes snapshot blobs that no kept manifest names and that are older
+    /// than `grace`.
+    fn prune_blobs(
+        &self,
+        referenced: &HashSet<String>,
+        now: SystemTime,
+        grace: std::time::Duration,
+    ) -> usize {
+        let blobs = self.root.parent().unwrap_or(&self.root).join("blobs");
+        let Ok(shards) = fs::read_dir(&blobs) else {
+            return 0;
+        };
+        let mut removed = 0;
+        for shard in shards.flatten() {
+            let shard_name = shard.file_name().to_string_lossy().into_owned();
+            if shard_name.len() != 2 || !shard.file_type().is_ok_and(|kind| kind.is_dir()) {
+                continue;
+            }
+            let Ok(files) = fs::read_dir(shard.path()) else {
+                continue;
+            };
+            for file in files.flatten() {
+                let name = file.file_name().to_string_lossy().into_owned();
+                // A snapshot blob is named by its whole address under the
+                // shard of its first two characters; an attachment is named
+                // by the rest of its id, so it never matches.
+                let snapshot_blob = name.len() == 64
+                    && name.starts_with(&shard_name)
+                    && name.bytes().all(|byte| byte.is_ascii_hexdigit());
+                if !snapshot_blob || referenced.contains(&name) {
+                    continue;
+                }
+                let _guard = self
+                    .blob_lock
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                let old = file
+                    .metadata()
+                    .and_then(|meta| meta.modified())
+                    .is_ok_and(|modified| {
+                        now.duration_since(modified).is_ok_and(|age| age >= grace)
+                    });
+                if old && fs::remove_file(file.path()).is_ok() {
+                    removed += 1;
+                }
+            }
+        }
+        removed
     }
 
     /// Records the current bytes of `paths` for one turn.
@@ -462,7 +644,16 @@ impl SnapshotStore {
 
     fn write_blob(&self, address: &str, bytes: &[u8]) -> Result<(), FsError> {
         let path = self.blob_path(address);
+        let _guard = self
+            .blob_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         if path.exists() {
+            // Reused: its age restarts, so a prune keeps it until the
+            // manifest that names it again is on disk.
+            if let Ok(file) = fs::File::options().append(true).open(&path) {
+                let _ = file.set_modified(SystemTime::now());
+            }
             return Ok(());
         }
         let Some(parent) = path.parent() else {
@@ -502,6 +693,37 @@ impl SnapshotStore {
         let bytes = fs::read(path).ok()?;
         serde_json::from_slice(&bytes).ok()
     }
+}
+
+/// How long after start the first prune runs, and then how often.
+const PRUNE_DELAY: std::time::Duration = std::time::Duration::from_secs(5 * 60);
+const PRUNE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
+
+/// Prunes the store a few minutes after start and once a day after that, off
+/// the async workers.
+pub fn spawn_pruner(store: Arc<SnapshotStore>) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut ticker =
+            tokio::time::interval_at(tokio::time::Instant::now() + PRUNE_DELAY, PRUNE_INTERVAL);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            ticker.tick().await;
+            let store = Arc::clone(&store);
+            match tokio::task::spawn_blocking(move || {
+                store.prune(SystemTime::now(), Retention::default())
+            })
+            .await
+            {
+                Ok(report) if report != PruneReport::default() => tracing::info!(
+                    turns = report.turns,
+                    blobs = report.blobs,
+                    "removed turn snapshots past their retention"
+                ),
+                Ok(_) => {}
+                Err(error) => tracing::warn!(%error, "the snapshot prune stopped"),
+            }
+        }
+    })
 }
 
 /// Makes a folder's own entries durable (a file created in it, a rename into
@@ -590,6 +812,102 @@ mod tests {
             store.read_blob(entry.blob.as_deref().unwrap()).unwrap(),
             b"before"
         );
+    }
+
+    #[test]
+    fn prune_keeps_each_threads_newest_turns_and_the_blobs_they_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = dir.path().join("ws");
+        fs::create_dir_all(&workspace).unwrap();
+        let store = SnapshotStore::new(dir.path()).unwrap();
+        let thread = ThreadId::new("th_1");
+        fs::write(workspace.join("shared.txt"), "same in every turn").unwrap();
+        for turn in 0..5 {
+            fs::write(workspace.join("own.txt"), format!("turn {turn}")).unwrap();
+            store
+                .capture(
+                    &workspace,
+                    &thread,
+                    &TurnId::new(format!("turn_{turn:03}")),
+                    &["own.txt".into(), "shared.txt".into()],
+                )
+                .unwrap();
+        }
+        // An attachment shares the folder under its own file name.
+        let attachment = "ab".to_owned() + &"c".repeat(62);
+        let attachment_path = dir.path().join("blobs").join("ab").join(&attachment[2..]);
+        fs::create_dir_all(attachment_path.parent().unwrap()).unwrap();
+        fs::write(&attachment_path, "attachment").unwrap();
+        let blob_files = || {
+            fs::read_dir(dir.path().join("blobs"))
+                .unwrap()
+                .flatten()
+                .flat_map(|shard| fs::read_dir(shard.path()).unwrap().flatten())
+                .count()
+        };
+        assert_eq!(
+            blob_files(),
+            7,
+            "five own blobs, one shared, one attachment"
+        );
+
+        let retention = Retention {
+            turns_per_thread: 2,
+            max_age: MAX_SNAPSHOT_AGE,
+            blob_grace: std::time::Duration::ZERO,
+        };
+        let report = store.prune(SystemTime::now(), retention);
+        assert_eq!(report, PruneReport { turns: 3, blobs: 3 });
+        for turn in 0..5 {
+            let kept = !store
+                .entries(&thread, &TurnId::new(format!("turn_{turn:03}")))
+                .is_empty();
+            assert_eq!(kept, turn >= 3, "turn {turn}");
+        }
+        let newest = store
+            .entry(&thread, &TurnId::new("turn_004"), "shared.txt")
+            .unwrap();
+        assert!(store.read_blob(newest.blob.as_deref().unwrap()).is_some());
+        assert!(attachment_path.exists(), "attachments are never touched");
+        assert_eq!(blob_files(), 4);
+    }
+
+    #[test]
+    fn prune_drops_old_turns_but_keeps_fresh_blobs_and_waits_for_restores() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = dir.path().join("ws");
+        fs::create_dir_all(&workspace).unwrap();
+        fs::write(workspace.join("a.txt"), "a").unwrap();
+        let store = SnapshotStore::new(dir.path()).unwrap();
+        let thread = ThreadId::new("th_1");
+        let turn = TurnId::new("turn_1");
+        store
+            .capture(&workspace, &thread, &turn, &["a.txt".into()])
+            .unwrap();
+        let later = SystemTime::now() + MAX_SNAPSHOT_AGE + std::time::Duration::from_secs(60);
+
+        // A restore journal on disk holds everything back.
+        fs::create_dir_all(store.restores_dir()).unwrap();
+        let journal = store.restores_dir().join("r1.th_1.json");
+        fs::write(&journal, "{}").unwrap();
+        assert_eq!(
+            store.prune(later, Retention::default()),
+            PruneReport::default()
+        );
+        fs::remove_file(&journal).unwrap();
+
+        // Past the age cap the turn goes. Its blob was written just now, so
+        // the grace keeps it for a later prune.
+        let report = store.prune(
+            SystemTime::now() + MAX_SNAPSHOT_AGE + std::time::Duration::from_secs(60),
+            Retention {
+                blob_grace: std::time::Duration::from_secs(365 * 24 * 60 * 60),
+                ..Retention::default()
+            },
+        );
+        assert_eq!(report, PruneReport { turns: 1, blobs: 0 });
+        assert!(store.entries(&thread, &turn).is_empty());
+        assert!(!dir.path().join("snapshots").join("th_1").exists());
     }
 
     #[test]

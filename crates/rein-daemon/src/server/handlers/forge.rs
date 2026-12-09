@@ -152,13 +152,20 @@ pub(super) async fn handle(
             account_id,
             repo,
             number,
-        } => conn
-            .state
-            .forge
-            .get_pr(account_id.as_deref(), &repo, number)
-            .await
-            .map(|pr| ResponseBody::ForgePr { pr })
-            .map_err(ForgeServiceError::into_proto),
+        } => {
+            let read = conn
+                .state
+                .forge
+                .get_pr(account_id.as_deref(), &repo, number)
+                .await;
+            if read.is_ok() {
+                // This connection now listens for the PR's pushed checks
+                // (ADR-123).
+                conn.state.forge.note_reader(conn.viewer_id, &repo, number);
+            }
+            read.map(|pr| ResponseBody::ForgePr { pr })
+                .map_err(ForgeServiceError::into_proto)
+        }
         ClientRequest::ForgeGetPrDiff {
             account_id,
             repo,
@@ -176,24 +183,38 @@ pub(super) async fn handle(
             account_id,
             repo,
             number,
-        } => conn
-            .state
-            .forge
-            .list_comments(account_id.as_deref(), &repo, number)
-            .await
-            .map(|page| ResponseBody::ForgeComments { page })
-            .map_err(ForgeServiceError::into_proto),
+        } => {
+            let read = conn
+                .state
+                .forge
+                .list_comments(account_id.as_deref(), &repo, number)
+                .await;
+            if read.is_ok() {
+                // This connection now listens for the PR's pushed checks
+                // (ADR-123).
+                conn.state.forge.note_reader(conn.viewer_id, &repo, number);
+            }
+            read.map(|page| ResponseBody::ForgeComments { page })
+                .map_err(ForgeServiceError::into_proto)
+        }
         ClientRequest::ForgeListChecks {
             account_id,
             repo,
             number,
-        } => conn
-            .state
-            .forge
-            .list_checks(account_id.as_deref(), &repo, number)
-            .await
-            .map(|checks| ResponseBody::ForgeChecks { checks })
-            .map_err(ForgeServiceError::into_proto),
+        } => {
+            let read = conn
+                .state
+                .forge
+                .list_checks(account_id.as_deref(), &repo, number)
+                .await;
+            if read.is_ok() {
+                // This connection now listens for the PR's pushed checks
+                // (ADR-123).
+                conn.state.forge.note_reader(conn.viewer_id, &repo, number);
+            }
+            read.map(|checks| ResponseBody::ForgeChecks { checks })
+                .map_err(ForgeServiceError::into_proto)
+        }
         ClientRequest::ForgeListPrCommits {
             account_id,
             repo,
@@ -209,13 +230,20 @@ pub(super) async fn handle(
             account_id,
             repo,
             number,
-        } => conn
-            .state
-            .forge
-            .rerun_checks(account_id.as_deref(), &repo, number)
-            .await
-            .map(|checks| ResponseBody::ForgeChecks { checks })
-            .map_err(ForgeServiceError::into_proto),
+        } => {
+            let read = conn
+                .state
+                .forge
+                .rerun_checks(account_id.as_deref(), &repo, number)
+                .await;
+            if read.is_ok() {
+                // This connection now listens for the PR's pushed checks
+                // (ADR-123).
+                conn.state.forge.note_reader(conn.viewer_id, &repo, number);
+            }
+            read.map(|checks| ResponseBody::ForgeChecks { checks })
+                .map_err(ForgeServiceError::into_proto)
+        }
         ClientRequest::ForgeReply {
             account_id,
             repo,
@@ -726,8 +754,12 @@ async fn project_is_known(conn: &Connection, project_id: &str) -> bool {
 }
 
 /// Spawns this service's transient-event forwarder for one connection.
+///
+/// The task holds the connection's [`crate::forge::ForgeListener`]: while it
+/// runs, PRs this connection read keep being polled (ADR-123).
 pub(super) fn spawn(conn: &Connection) -> JoinHandle<()> {
-    tokio::spawn(forward_loop(
+    let listener = conn.state.forge.listen(conn.viewer_id);
+    let forward = forward_loop(
         conn.state.forge.subscribe(),
         ForwardContext::for_connection(conn),
         ForwardConfig {
@@ -749,7 +781,11 @@ pub(super) fn spawn(conn: &Connection) -> JoinHandle<()> {
                 },
             }))
         },
-    ))
+    );
+    tokio::spawn(async move {
+        let _listener = listener;
+        forward.await;
+    })
 }
 
 #[cfg(test)]
