@@ -905,6 +905,13 @@ impl DaemonBuilder {
         manager.set_reported_efforts(
             Arc::clone(&harness_models) as Arc<dyn crate::threads::ReportedEfforts>
         );
+        // How long an agent process may sit idle before it is ended and
+        // resumed on the next message (ADR-123).
+        manager.set_idle_session_timeout(crate::config::idle_session_timeout(
+            std::env::var(crate::config::IDLE_SESSION_ENV)
+                .ok()
+                .as_deref(),
+        ));
         // Installing and signing in harnesses from the Welcome page (ADR-116).
         let harness_setup = Arc::new(crate::harness_setup::HarnessSetupService::new(
             Arc::clone(&catalog),

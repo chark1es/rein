@@ -914,6 +914,11 @@ struct Inner {
     /// How many working subagent children each parent has, by thread id, as
     /// the last tick counted them.
     working_children: std::sync::Mutex<HashMap<String, u32>>,
+    /// How long a live harness session may sit idle before the tick ends it
+    /// (ADR-123); `None` keeps every session until its thread needs a new one.
+    idle_session_timeout: std::sync::Mutex<Option<Duration>>,
+    /// When the tick last looked for idle sessions (monotonic).
+    last_idle_check: std::sync::Mutex<Option<Instant>>,
     /// Threads whose wait the person ended with Stop, until the phone alert
     /// reads it.
     waits_stopped: std::sync::Mutex<HashSet<String>>,
@@ -1447,6 +1452,14 @@ struct ThreadRecord {
     /// fresh, larger number so a startup that returns late can prove the slot
     /// is still the one it claimed.
     session_gen: u64,
+    /// When the live session was first seen idle, and what it looked like
+    /// then (ADR-123). Reset whenever the session, its last turn or the
+    /// thread's last event changes, so only an unbroken idle stretch counts.
+    session_idle: Option<SessionIdle>,
+    /// Set while an idle session the daemon ended is still shutting down
+    /// (ADR-123). The next startup waits for it, so two processes never hold
+    /// the same provider conversation at once.
+    retiring: Option<tokio::sync::watch::Receiver<bool>>,
     /// Bumped when the harness compacts the conversation: what memory a
     /// session received before is gone from its context, so memory session
     /// keys change and the core tier is sent again (ADR-087).
@@ -2474,6 +2487,30 @@ impl IdleTransportReport {
         self.message = merge_transport_detail(held, self.retryable, message, retryable);
         self.retryable &= retryable;
     }
+}
+
+/// The default for how long a live harness session may sit idle before the
+/// daemon ends it (ADR-123). The next message resumes the same conversation.
+pub const DEFAULT_IDLE_SESSION_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+
+/// How often the tick looks for idle sessions. An idle stretch is measured
+/// between looks, so this is also the precision of the timeout.
+const IDLE_SESSION_CHECK_INTERVAL: Duration = Duration::from_secs(5);
+
+/// The longest a new startup waits for the idle session it replaces to exit.
+const RETIRING_SESSION_WAIT: Duration = Duration::from_secs(10);
+
+/// One observation of an idle live session (ADR-123).
+///
+/// `key` is what the session looked like when it was first seen idle: its
+/// generation, the thread's last turn and the thread's last event. A turn,
+/// an approval or any other event between two looks changes the key, so a
+/// session that did work between looks starts a fresh idle stretch rather
+/// than being ended for an idle time it never had.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SessionIdle {
+    key: (u64, Option<TurnId>, DateTime<Utc>),
+    since: Instant,
 }
 
 /// A session whose transport died between turns, detached from the slot for
@@ -4332,6 +4369,79 @@ impl ThreadRecord {
         self.dying_notify.notify_one();
     }
 
+    /// The live session's generation when nothing needs it right now, so it
+    /// may be ended and resumed on the next message (ADR-123).
+    ///
+    /// Nothing needs a session when no turn runs (a turn waiting on an
+    /// approval or a question is still running), no message is queued, parked
+    /// or claimed, the harness reports no background work and no wake-up, the
+    /// agent marked nothing to wait on, and no subagent child is working. The
+    /// session must also be resumable: the thread holds a resume id and the
+    /// session does not hold a native fork's copied history that the journal
+    /// would otherwise have to hand over again. A session that cannot be
+    /// resumed is kept, because ending it would lose the conversation.
+    fn idle_session(&self, working_children: u32) -> Option<u64> {
+        let SessionSlot::Live { generation, .. } = &self.session else {
+            return None;
+        };
+        let generation = *generation;
+        let busy = self.closed
+            || self.active.is_some()
+            || !self.pending_approvals.is_empty()
+            || !self.meta.queued.is_empty()
+            || self.meta.parked.is_some()
+            || !self.meta.claimed.is_empty()
+            || self.native_memory.is_some()
+            || working_children > 0
+            || self.waits.holds_session(generation);
+        let resumable = self.resumes_natively()
+            && self.handoff_satisfied_by != Some(generation)
+            && self.meta.pending_rewind.is_none();
+        (!busy && resumable).then_some(generation)
+    }
+
+    /// Notes one look at the session for the idle reaper, and returns the
+    /// generation to end when it has been idle for `timeout` without a break.
+    fn observe_idle(
+        &mut self,
+        working_children: u32,
+        now: Instant,
+        timeout: Duration,
+    ) -> Option<u64> {
+        let Some(generation) = self.idle_session(working_children) else {
+            self.session_idle = None;
+            return None;
+        };
+        let key = (
+            generation,
+            self.last_turn_id.clone(),
+            self.state.last_event_at,
+        );
+        match &self.session_idle {
+            Some(idle) if idle.key == key => {
+                (now.saturating_duration_since(idle.since) >= timeout).then_some(generation)
+            }
+            Some(_) | None => {
+                self.session_idle = Some(SessionIdle { key, since: now });
+                None
+            }
+        }
+    }
+
+    /// Detaches the idle session `generation` and marks it retiring: the
+    /// caller shuts it down outside the record lock and then signals the
+    /// returned sender, which releases the next startup (ADR-123).
+    fn retire_idle_session(
+        &mut self,
+        generation: u64,
+    ) -> Option<(SharedSession, tokio::sync::watch::Sender<bool>)> {
+        let session = self.detach_session(generation)?;
+        self.session_idle = None;
+        let (done, retiring) = tokio::sync::watch::channel(false);
+        self.retiring = Some(retiring);
+        Some((session, done))
+    }
+
     /// Whether `generation`'s session is one the pump detached as dying.
     fn is_dying_session(&self, generation: u64) -> bool {
         self.dying_sessions.contains_key(&generation)
@@ -5073,6 +5183,8 @@ impl ThreadManager {
             link_facts: std::sync::OnceLock::new(),
             wakeups: std::sync::OnceLock::new(),
             working_children: std::sync::Mutex::new(HashMap::new()),
+            idle_session_timeout: std::sync::Mutex::new(Some(DEFAULT_IDLE_SESSION_TIMEOUT)),
+            last_idle_check: std::sync::Mutex::new(None),
             waits_stopped: std::sync::Mutex::new(HashSet::new()),
             last_settlement_sweep: std::sync::Mutex::new(None),
             settlement_sweep_requested: AtomicBool::new(false),
@@ -5268,6 +5380,17 @@ impl ThreadManager {
             .filter(|entry| entry.harness == harness && entry.agent_id.as_deref() == agent_id)
             .max_by_key(|entry| entry.serial)
             .map(|entry| entry.commands.clone())
+    }
+
+    /// Sets how long a live harness session may sit idle before the daemon
+    /// ends it (ADR-123); `None` never ends an idle session. The next message
+    /// resumes the conversation in a new session.
+    pub fn set_idle_session_timeout(&self, timeout: Option<Duration>) {
+        *self
+            .inner
+            .idle_session_timeout
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = timeout;
     }
 
     /// Installs the detected model lists whose effort levels a thread may
@@ -6408,6 +6531,8 @@ impl ThreadManager {
             next_receipt: None,
             session: SessionSlot::None,
             session_gen: 0,
+            session_idle: None,
+            retiring: None,
             memory_epoch: 0,
             native_memory: None,
             skip_native_memory: false,
@@ -6685,6 +6810,8 @@ impl ThreadManager {
             next_receipt: None,
             session: SessionSlot::None,
             session_gen: 0,
+            session_idle: None,
+            retiring: None,
             memory_epoch: 0,
             native_memory: None,
             skip_native_memory: false,
@@ -7236,6 +7363,8 @@ impl ThreadManager {
             next_receipt: None,
             session: SessionSlot::None,
             session_gen: 0,
+            session_idle: None,
+            retiring: None,
             memory_epoch: 0,
             native_memory: None,
             skip_native_memory: false,
@@ -13952,6 +14081,8 @@ impl Inner {
                 next_receipt: None,
                 session: SessionSlot::None,
                 session_gen: 0,
+                session_idle: None,
+                retiring: None,
                 memory_epoch: 0,
                 native_memory: None,
                 skip_native_memory: false,
@@ -14854,6 +14985,14 @@ impl Inner {
         let Some(generation) = self.claim_startup(&handle).await else {
             return;
         };
+        // An idle session the daemon just ended may still be exiting. Its
+        // replacement resumes the same provider conversation, so it waits
+        // (bounded) until the old process is gone (ADR-123).
+        let retiring = handle.lock().await.retiring.take();
+        if let Some(mut retiring) = retiring {
+            let _ =
+                tokio::time::timeout(RETIRING_SESSION_WAIT, retiring.wait_for(|done| *done)).await;
+        }
         // A fork's one native attempt is decided when the fork is made, and
         // re-checked here, at its first start: a native fork is a copy of the
         // source's own conversation, so it must still stop at the chosen turn.
@@ -20215,6 +20354,7 @@ impl Inner {
 
     /// Tells every settle hook that `thread_id` settled.
     async fn fire_settle_hooks(&self, thread_id: &ThreadId) {
+        self.end_settled_session(thread_id).await;
         let hooks: Vec<Arc<dyn SettleHook>> = self
             .settle_hooks
             .read()
@@ -20222,6 +20362,95 @@ impl Inner {
             .clone();
         for hook in hooks {
             hook.settled(thread_id).await;
+        }
+    }
+
+    /// The idle-session timeout, when idle sessions are ended at all.
+    fn idle_session_timeout(&self) -> Option<Duration> {
+        *self
+            .idle_session_timeout
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// How many working subagent children `thread_id` had at the last count.
+    fn working_children_of(&self, thread_id: &ThreadId) -> u32 {
+        self.working_children
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(thread_id.as_str())
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// Ends the live harness sessions that sat idle past the timeout
+    /// (ADR-123).
+    ///
+    /// A harness process stays up after its turn so the next message answers
+    /// at once, but a daemon that never ended one kept a process (and its
+    /// memory) for every thread ever used. Each session is judged under its
+    /// record lock and detached in the same step, so a Send that arrives
+    /// after the detach finds no session and starts one that resumes the
+    /// conversation; a Send that got the lock first made the session busy,
+    /// and it is kept. Looks at most every [`IDLE_SESSION_CHECK_INTERVAL`].
+    async fn reap_idle_sessions(&self, handles: &[ThreadHandle]) {
+        let Some(timeout) = self.idle_session_timeout() else {
+            return;
+        };
+        let now = self.clock.monotonic();
+        {
+            let mut last = self
+                .last_idle_check
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if last.is_some_and(|last| {
+                now.saturating_duration_since(last) < IDLE_SESSION_CHECK_INTERVAL
+            }) {
+                return;
+            }
+            *last = Some(now);
+        }
+        for handle in handles {
+            if self.closed.load(Ordering::Relaxed) {
+                return;
+            }
+            let retired = {
+                let mut record = handle.lock().await;
+                let working = self.working_children_of(&record.meta.thread_id);
+                record
+                    .observe_idle(working, now, timeout)
+                    .and_then(|generation| record.retire_idle_session(generation))
+                    .map(|retired| (record.meta.thread_id.clone(), retired))
+            };
+            if let Some((thread_id, (session, done))) = retired {
+                tracing::info!(thread = %thread_id, "ended an idle agent session; the next message resumes it");
+                retire_in_background(thread_id, session, done);
+            }
+        }
+    }
+
+    /// Ends a settled thread's session at once, when nothing needs it
+    /// (ADR-123): a settled thread is put away, and its next message resumes
+    /// the conversation as after an idle timeout.
+    async fn end_settled_session(&self, thread_id: &ThreadId) {
+        if self.idle_session_timeout().is_none() {
+            return;
+        }
+        let Ok(handle) = self.handle(thread_id).await else {
+            return;
+        };
+        let retired = {
+            let mut record = handle.lock().await;
+            if !record.state.is_settled() {
+                return;
+            }
+            let working = self.working_children_of(thread_id);
+            record
+                .idle_session(working)
+                .and_then(|generation| record.retire_idle_session(generation))
+        };
+        if let Some((session, done)) = retired {
+            retire_in_background(thread_id.clone(), session, done);
         }
     }
 
@@ -20683,6 +20912,7 @@ impl Inner {
             .settle_hooks_after_restart
             .swap(false, Ordering::Relaxed);
         self.count_working_children(&handles).await;
+        self.reap_idle_sessions(&handles).await;
 
         for handle in handles {
             if self.closed.load(Ordering::Relaxed) {
@@ -20729,6 +20959,21 @@ impl Inner {
         self.emit_usage_ticks().await;
         self.fire_due_schedules().await;
     }
+}
+
+/// Shuts an ended idle session down off the tick, then releases the startup
+/// that waits for it (ADR-123).
+fn retire_in_background(
+    thread_id: ThreadId,
+    session: SharedSession,
+    done: tokio::sync::watch::Sender<bool>,
+) {
+    tokio::spawn(async move {
+        if let Err(error) = session.lock().await.shutdown().await {
+            tracing::warn!(thread = %thread_id, %error, "an idle agent session did not shut down cleanly");
+        }
+        let _ = done.send(true);
+    });
 }
 
 /// Keeps a stored session id only while the ACP command line is unchanged.
@@ -33501,6 +33746,194 @@ mod tests {
             .await,
             "the first turn never finished"
         );
+    }
+
+    /// A manager on a hand-moved clock whose fake agent resumes sessions,
+    /// with one idle thread whose first turn finished (ADR-123).
+    async fn idle_session_manager(
+        harness: FakeHarness,
+    ) -> (ThreadManager, Arc<ManualClock>, ThreadId, tempfile::TempDir) {
+        let workspace = tempfile::tempdir().expect("tempdir");
+        let host = HostId::new("host_test");
+        let clock = Arc::new(ManualClock::new());
+        let journal: Arc<dyn Journal> =
+            Arc::new(SqliteJournal::in_memory().await.expect("journal"));
+        let manager = open_test_manager_with_clock(
+            harness,
+            host.clone(),
+            journal,
+            Some(Arc::clone(&clock) as Arc<dyn Clock>),
+        )
+        .await;
+        let created = manager
+            .create_thread(new_thread(host, workspace.path(), "first"))
+            .await
+            .expect("create");
+        wait_for_idle(&manager, &created.thread_id).await;
+        (manager, clock, created.thread_id, workspace)
+    }
+
+    async fn session_is_live(manager: &ThreadManager, thread_id: &ThreadId) -> bool {
+        let handle = manager.inner.handle(thread_id).await.expect("handle");
+        matches!(handle.lock().await.session, SessionSlot::Live { .. })
+    }
+
+    #[tokio::test]
+    async fn an_idle_session_is_ended_and_the_next_message_resumes_it() {
+        let (harness, shutdowns) = FakeHarness::new()
+            .with_resumable_sessions()
+            .with_shutdown_count();
+        let (harness, starts) = harness.with_session_starts();
+        let (manager, clock, thread_id, _workspace) = idle_session_manager(harness).await;
+        let resume_id = {
+            let handle = manager.inner.handle(&thread_id).await.expect("handle");
+            handle.lock().await.meta.resume_id.clone()
+        };
+        assert!(resume_id.is_some(), "the fake session is resumable");
+
+        manager.inner.tick().await;
+        clock.advance(chrono::Duration::minutes(9));
+        manager.inner.tick().await;
+        assert!(
+            session_is_live(&manager, &thread_id).await,
+            "a session idle for less than the timeout is kept"
+        );
+        assert_eq!(shutdowns.get(), 0);
+
+        clock.advance(chrono::Duration::minutes(2));
+        manager.inner.tick().await;
+        assert!(
+            !session_is_live(&manager, &thread_id).await,
+            "a session idle past the timeout is ended"
+        );
+        shutdowns.wait_for(1).await;
+
+        manager
+            .send_message(&thread_id, "again".into(), Vec::new())
+            .await
+            .expect("send after the idle end");
+        wait_for_idle(&manager, &thread_id).await;
+        let starts = starts.get();
+        assert_eq!(starts.len(), 2, "the next message started one session");
+        assert_eq!(
+            starts[1].resume_id, resume_id,
+            "the new session resumes the same conversation"
+        );
+        assert!(session_is_live(&manager, &thread_id).await);
+    }
+
+    #[tokio::test]
+    async fn work_between_two_looks_restarts_the_idle_time() {
+        let (harness, shutdowns) = FakeHarness::new()
+            .with_resumable_sessions()
+            .with_shutdown_count();
+        let (manager, clock, thread_id, _workspace) = idle_session_manager(harness).await;
+        manager.inner.tick().await;
+        clock.advance(chrono::Duration::minutes(11));
+        // A turn runs and ends between two looks: the session was not idle
+        // for those eleven minutes.
+        manager
+            .send_message(&thread_id, "busy".into(), Vec::new())
+            .await
+            .expect("send");
+        wait_for_idle(&manager, &thread_id).await;
+        manager.inner.tick().await;
+        assert!(
+            session_is_live(&manager, &thread_id).await,
+            "a session that just worked is kept"
+        );
+        assert_eq!(shutdowns.get(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_running_turn_keeps_its_session_however_long_it_takes() {
+        let (harness, completion) = FakeHarness::new()
+            .with_resumable_sessions()
+            .with_later_completion_gate();
+        let (harness, shutdowns) = harness.with_shutdown_count();
+        let (manager, clock, thread_id, _workspace) = idle_session_manager(harness).await;
+        manager
+            .send_message(&thread_id, "long".into(), Vec::new())
+            .await
+            .expect("send");
+        manager.inner.tick().await;
+        clock.advance(chrono::Duration::minutes(30));
+        manager.inner.tick().await;
+        clock.advance(chrono::Duration::minutes(30));
+        manager.inner.tick().await;
+        assert!(
+            session_is_live(&manager, &thread_id).await,
+            "a session mid-turn is never ended"
+        );
+        assert_eq!(shutdowns.get(), 0);
+        completion.release();
+        wait_for_idle(&manager, &thread_id).await;
+    }
+
+    #[tokio::test]
+    async fn a_session_that_cannot_resume_is_kept() {
+        // An ACP agent that advertises neither `session/load` nor
+        // `session/resume` starts every session blank.
+        let (harness, shutdowns) = FakeHarness::new()
+            .with_kind(HarnessKind::Acp)
+            .with_instance("demo")
+            .with_shutdown_count();
+        let workspace = tempfile::tempdir().expect("tempdir");
+        let host = HostId::new("host_test");
+        let clock = Arc::new(ManualClock::new());
+        let journal: Arc<dyn Journal> =
+            Arc::new(SqliteJournal::in_memory().await.expect("journal"));
+        let manager = open_test_manager_with_clock(
+            harness,
+            host.clone(),
+            journal,
+            Some(Arc::clone(&clock) as Arc<dyn Clock>),
+        )
+        .await;
+        let mut request = new_thread(host, workspace.path(), "first");
+        request.harness = HarnessKind::Acp;
+        request.agent_id = Some("demo".into());
+        let thread_id = manager
+            .create_thread(request)
+            .await
+            .expect("create")
+            .thread_id;
+        wait_for_idle(&manager, &thread_id).await;
+        assert!(session_is_live(&manager, &thread_id).await);
+        manager.inner.tick().await;
+        clock.advance(chrono::Duration::hours(2));
+        manager.inner.tick().await;
+        assert!(
+            session_is_live(&manager, &thread_id).await,
+            "ending it would lose the conversation"
+        );
+        assert_eq!(shutdowns.get(), 0);
+    }
+
+    #[tokio::test]
+    async fn settling_a_thread_ends_its_idle_session_at_once() {
+        let (harness, shutdowns) = FakeHarness::new()
+            .with_resumable_sessions()
+            .with_shutdown_count();
+        let (manager, _clock, thread_id, _workspace) = idle_session_manager(harness).await;
+        manager.settle_thread(&thread_id).await.expect("settle");
+        assert!(!session_is_live(&manager, &thread_id).await);
+        shutdowns.wait_for(1).await;
+    }
+
+    #[tokio::test]
+    async fn a_zero_timeout_setting_keeps_idle_sessions() {
+        let (harness, shutdowns) = FakeHarness::new()
+            .with_resumable_sessions()
+            .with_shutdown_count();
+        let (manager, clock, thread_id, _workspace) = idle_session_manager(harness).await;
+        manager.set_idle_session_timeout(None);
+        manager.inner.tick().await;
+        clock.advance(chrono::Duration::hours(2));
+        manager.inner.tick().await;
+        manager.settle_thread(&thread_id).await.expect("settle");
+        assert!(session_is_live(&manager, &thread_id).await);
+        assert_eq!(shutdowns.get(), 0);
     }
 
     #[tokio::test]
