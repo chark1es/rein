@@ -1557,6 +1557,22 @@ impl Store {
         Ok(revoked)
     }
 
+    /// Whether a device and the session it signed in with are both still
+    /// live: neither revoked, and the session still exists. A relay socket
+    /// re-checks this once it is registered (ADR-127).
+    pub async fn credential_live(&self, device_id: Uuid, session_id: Uuid) -> Result<bool> {
+        let live: Option<bool> = sqlx::query_scalar(
+            "SELECT d.revoked_at IS NULL AND s.revoked_at IS NULL
+             FROM devices d JOIN sessions s ON s.device_id = d.id
+             WHERE d.id = $1 AND s.id = $2",
+        )
+        .bind(device_id)
+        .bind(session_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(live.unwrap_or(false))
+    }
+
     /// Records the name and platform an app reports for its device on a token
     /// refresh (ADR-100), unless a person renamed it. A blank or over-long
     /// name changes nothing; a daemon's name is its machine's and never

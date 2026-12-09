@@ -398,6 +398,9 @@ pub struct RelayHub {
     snapshots: SnapshotLocks,
     /// A test's hold on the next device-list publication.
     publication_hold: std::sync::Mutex<Option<PublicationHold>>,
+    /// A test's hold on the next socket, after it authenticated and before
+    /// it registers.
+    registration_hold: std::sync::Mutex<Option<PublicationHold>>,
     /// Wakes every guest exchange that is waiting for a peer's hello.
     greeted_now: Notify,
     /// Data frames dropped because their target was too slow.
@@ -492,6 +495,7 @@ impl Default for RelayHub {
             features: RwLock::default(),
             snapshots: SnapshotLocks::default(),
             publication_hold: std::sync::Mutex::default(),
+            registration_hold: std::sync::Mutex::default(),
             greeted_now: Notify::new(),
             dropped: AtomicU64::new(0),
             heartbeats: AtomicU64::new(0),
@@ -976,6 +980,31 @@ impl RelayHub {
     }
 
     /// Where a publication parks when a test asked it to.
+    /// Holds the next relay socket after it authenticated and before it
+    /// registers, for tests that race a revocation against it.
+    #[doc(hidden)]
+    pub fn hold_next_registration(&self) -> PublicationHold {
+        let hold = PublicationHold::default();
+        *self
+            .registration_hold
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(hold.clone());
+        hold
+    }
+
+    /// Where a socket parks before registering when a test asked it to.
+    async fn registration_checkpoint(&self) {
+        let hold = self
+            .registration_hold
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+        if let Some(hold) = hold {
+            hold.reached.notify_one();
+            hold.release.notified().await;
+        }
+    }
+
     pub(crate) async fn publication_checkpoint(&self) {
         let hold = self
             .publication_hold
@@ -2196,6 +2225,7 @@ where
     );
     let overloaded = tx.overloaded();
     let connected_at = stored_now();
+    state.relay.registration_checkpoint().await;
     let generation = state
         .relay
         .register(Peer {
@@ -2215,6 +2245,33 @@ where
         liveness.ping_every,
         state.relay.shutdown_signal(),
     ));
+
+    // The credential was checked before the upgrade. A revocation or sign-out
+    // that committed since then may have run its disconnect before this
+    // socket was registered, so read it again now that the socket is
+    // reachable (ADR-127): either that disconnect saw this socket, or it ran
+    // after the commit this read sees.
+    let live = state
+        .store
+        .credential_live(device.id, authed.session.id)
+        .await
+        .unwrap_or_else(|error| {
+            // It authenticated against the database moments ago; a read
+            // failing now is the database, not the credential.
+            tracing::warn!(%error, "could not re-check a relay socket's credential");
+            true
+        });
+    if !live {
+        let closed = state.relay.unregister(device.id, connection).await;
+        state
+            .relay
+            .close_partners(connection, closed.sessions)
+            .await;
+        // Its queue is released, so the writer sends a close and ends.
+        let _ = tokio::time::timeout(CLOSE_TIMEOUT * 2, writer).await;
+        tracing::info!(device_id = %device.id, "closed a relay socket revoked while it connected");
+        return SocketEnd::Released;
+    }
 
     let _ = state.store.touch_device(device.id).await;
     if is_daemon {

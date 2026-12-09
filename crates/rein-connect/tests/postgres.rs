@@ -4669,6 +4669,64 @@ async fn revoking_or_signing_out_a_device_closes_its_open_relay_sockets() {
 
 #[tokio::test]
 #[ignore = "requires REIN_TEST_DATABASE_URL (use ./scripts/test-connect.sh)"]
+async fn a_socket_revoked_between_its_check_and_its_registration_still_closes() {
+    let state = test_state().await;
+    let subject = Uuid::now_v7().to_string();
+    let phone = actor_with_subject(&state, ConnectDeviceKind::Mobile, None, &subject).await;
+    let laptop = actor_with_subject(&state, ConnectDeviceKind::Desktop, None, &subject).await;
+    let (base, server) = serve_relay(&state, std::future::pending()).await;
+
+    // The laptop's socket passes its credential check, then waits before it
+    // registers: the window a revocation can fall into.
+    let hold = state.relay.hold_next_registration();
+    let connecting = tokio::spawn({
+        let base = base.clone();
+        let laptop_seed = laptop.seed;
+        let access = laptop.access.clone();
+        async move {
+            let timestamp = Utc::now().timestamp();
+            let nonce = random_b64(16);
+            let proof = SigningKey::from_bytes(&laptop_seed)
+                .sign(canonical_proof("GET", "/relay", timestamp, &nonce).as_bytes())
+                .to_bytes();
+            tokio_tungstenite::connect_async(format!(
+                "{base}/relay?access_token={access}&proof={}&timestamp={timestamp}&nonce={nonce}",
+                b64(&proof),
+            ))
+            .await
+            .expect("the upgrade itself succeeds")
+            .0
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(5), hold.reached.notified())
+        .await
+        .expect("the socket reached registration");
+
+    // The phone removes the laptop now; its disconnect finds no socket yet.
+    let (status, _) = send(
+        &state,
+        request(
+            Method::DELETE,
+            &format!("/v1/devices/{}", laptop.device.id),
+            Some(&phone),
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    hold.release.notify_one();
+
+    let mut socket = connecting.await.unwrap();
+    assert!(
+        closed_by_relay(&mut socket).await,
+        "a socket revoked before it registered must still close"
+    );
+    assert!(!state.relay.online(laptop.device.id).await);
+    server.abort();
+}
+
+#[tokio::test]
+#[ignore = "requires REIN_TEST_DATABASE_URL (use ./scripts/test-connect.sh)"]
 async fn a_switched_off_machine_takes_no_relay_sessions_and_sends_no_alerts() {
     use rein_protocol::{
         AgentAlertState, RelayFrame, RelayFrameKind, RelayServerEvent, RelayService, ThreadId,
