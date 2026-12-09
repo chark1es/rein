@@ -314,6 +314,9 @@ async fn dispatch(
     }
 }
 
+/// Each running call by (session, request id): its generation and token.
+type InflightCalls = HashMap<(String, String), (u64, CancellationToken)>;
+
 /// In-flight tool calls, keyed by session and JSON-RPC id (ADR-127).
 ///
 /// Two sessions may both use id `1`, so the id alone would let one cancel or
@@ -321,9 +324,6 @@ async fn dispatch(
 /// that removes it when the call ends, including when the HTTP request is
 /// dropped mid-call (the client went away), which used to leave the entry
 /// behind for good.
-/// Each running call by (session, request id): its generation and token.
-type InflightCalls = HashMap<(String, String), (u64, CancellationToken)>;
-
 #[derive(Clone, Default)]
 struct Inflight {
     calls: Arc<std::sync::Mutex<InflightCalls>>,

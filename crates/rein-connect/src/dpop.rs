@@ -121,6 +121,8 @@ pub struct ReplayCache {
 struct ReplayState {
     seen: HashMap<String, i64>,
     last_sweep: i64,
+    /// Sweeps run so far, for tests.
+    sweeps: u64,
 }
 
 /// How long a proof is remembered: longer than any accepted clock skew.
@@ -134,9 +136,11 @@ impl ReplayCache {
     /// Records a proof and returns `true` the first time it is seen.
     pub fn first_use(&self, proof: &str, timestamp: i64, now: i64) -> bool {
         let mut state = self.inner.lock().expect("replay cache poisoned");
-        let full = state.seen.len() >= REPLAY_CACHE_CAP;
-        if full || now - state.last_sweep >= REPLAY_SWEEP_SECS {
+        // Only the timer sweeps: a full cache refuses new proofs below, so it
+        // stays bounded without a scan per request.
+        if now - state.last_sweep >= REPLAY_SWEEP_SECS {
             state.last_sweep = now;
+            state.sweeps += 1;
             state
                 .seen
                 .retain(|_, seen_at| *seen_at + REPLAY_TTL_SECS >= now);
@@ -317,5 +321,24 @@ mod tests {
         let later = now + REPLAY_TTL_SECS + 1;
         assert!(cache.first_use("one-more", later, later));
         assert_eq!(cache.len(), 1);
+    }
+
+    #[test]
+    fn a_full_cache_is_not_swept_per_request() {
+        let cache = ReplayCache::default();
+        let now = 1_000_000;
+        {
+            let mut state = cache.inner.lock().unwrap();
+            for index in 0..REPLAY_CACHE_CAP {
+                state.seen.insert(format!("live-{index}"), now);
+            }
+            state.last_sweep = now;
+        }
+        for index in 0..100 {
+            assert!(!cache.first_use(&format!("new-{index}"), now, now));
+        }
+        assert_eq!(cache.inner.lock().unwrap().sweeps, 0);
+        assert!(!cache.first_use("timer", now, now + REPLAY_SWEEP_SECS));
+        assert_eq!(cache.inner.lock().unwrap().sweeps, 1);
     }
 }

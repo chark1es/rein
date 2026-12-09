@@ -32,6 +32,8 @@ pub const MAX_BUCKETS: usize = 200_000;
 struct Buckets {
     map: HashMap<String, Bucket>,
     last_sweep: Instant,
+    /// Sweeps run so far, for tests.
+    sweeps: u64,
 }
 
 /// Counters keyed by `bucket:key`.
@@ -46,6 +48,7 @@ impl Default for RateLimiter {
             buckets: Mutex::new(Buckets {
                 map: HashMap::new(),
                 last_sweep: Instant::now(),
+                sweeps: 0,
             }),
         }
     }
@@ -82,9 +85,11 @@ impl RateLimiter {
         // Expired counters are swept on a timer, each by its own window, so
         // a long-lived process does not grow when clients rotate addresses
         // and a busy one does not walk the whole map per request (ADR-127).
-        let full = buckets.map.len() >= MAX_BUCKETS;
-        if full || now.saturating_duration_since(buckets.last_sweep) >= SWEEP_EVERY {
+        // Only the timer sweeps: a full map refuses new keys below, so it
+        // stays bounded without a scan per request.
+        if now.saturating_duration_since(buckets.last_sweep) >= SWEEP_EVERY {
             buckets.last_sweep = now;
+            buckets.sweeps += 1;
             buckets.map.retain(|_, bucket| {
                 now.saturating_duration_since(bucket.window_start) < bucket.window
             });
@@ -223,5 +228,33 @@ mod tests {
         assert!(limiter.check_at("auth", "new", 5, minute, now).is_err());
         assert!(limiter.check_at("auth", "7", 5, minute, now).is_ok());
         assert_eq!(limiter.len(), MAX_BUCKETS);
+    }
+
+    #[test]
+    fn a_full_limiter_is_not_swept_per_request() {
+        let limiter = RateLimiter::new();
+        let minute = Duration::from_secs(60);
+        let now = Instant::now();
+        {
+            let mut buckets = limiter.buckets.lock().unwrap();
+            for index in 0..MAX_BUCKETS {
+                buckets.map.insert(
+                    format!("auth:{index}"),
+                    Bucket {
+                        window_start: now,
+                        window: minute,
+                        count: 1,
+                    },
+                );
+            }
+            buckets.last_sweep = now;
+        }
+        for index in 0..100 {
+            let _ = limiter.check_at("auth", &format!("new-{index}"), 5, minute, now);
+        }
+        assert_eq!(limiter.buckets.lock().unwrap().sweeps, 0);
+        // The timer still sweeps once its gap has passed.
+        let _ = limiter.check_at("auth", "later", 5, minute, now + SWEEP_EVERY);
+        assert_eq!(limiter.buckets.lock().unwrap().sweeps, 1);
     }
 }
