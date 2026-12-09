@@ -602,7 +602,9 @@ frame at all for 30 s is treated as dead and redialled, and a dial gives up
 after 10 s. Reconnects back off from 1 s to 30 s with half jitter, starting
 over after a connection that lasted 30 s; a close with code 1012 (the relay
 restarting), or a 503 `relay_restarting` answer to the upgrade, reconnects
-within 0–3 s without counting as a failure. A relay error only ends the
+within 0–5 s without counting as a failure; another one before the link is
+stable again (a relay still starting) counts as a failure and backs off, and a
+failed token refresh is never retried sooner than 5 s (ADR-127). A relay error only ends the
 session it names when it says the session is over
 (`peer_offline`, `session_not_found` and the like); `relay_backpressure` and
 unknown codes leave it running, and a session whose queue is full loses that

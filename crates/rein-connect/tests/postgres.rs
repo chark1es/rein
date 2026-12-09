@@ -319,6 +319,31 @@ async fn refresh_rotation_replays_within_grace_then_revokes_the_family() {
 
 #[tokio::test]
 #[ignore = "requires REIN_TEST_DATABASE_URL (use ./scripts/test-connect.sh)"]
+async fn the_pool_is_sized_by_config_and_cancels_a_hung_statement() {
+    let state = test_state_with(|config| {
+        config.database_max_connections = 3;
+        config.database_statement_timeout_secs = 1;
+    })
+    .await;
+    let pool = state.store.pool();
+    assert_eq!(pool.options().get_max_connections(), 3);
+    let timeout: String = sqlx::query_scalar("SHOW statement_timeout")
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    assert_eq!(timeout, "1s");
+    let hung = sqlx::query("SELECT pg_sleep(3)").execute(pool).await;
+    assert!(hung.is_err(), "a statement past the timeout is cancelled");
+    // The connection is usable again at once.
+    let one: i32 = sqlx::query_scalar("SELECT 1")
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    assert_eq!(one, 1);
+}
+
+#[tokio::test]
+#[ignore = "requires REIN_TEST_DATABASE_URL (use ./scripts/test-connect.sh)"]
 async fn rotated_sessions_lose_their_successor_after_the_grace_and_go_after_the_reuse_window() {
     use chrono::TimeZone as _;
 

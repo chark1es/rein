@@ -153,6 +153,8 @@ both, using the snake_case names shown below.
 | `REIN_CONNECT_PUBLIC_BASE_URL_ALIASES` | empty | Comma-separated further URLs that reach this relay, such as its domain before a rename. Pairings and login callbacks on them are accepted. Same scheme as the base URL. See "Renaming your relay's domain". |
 | `REIN_CONNECT_BIND` | `127.0.0.1:8787` | Listen address. Containers set `0.0.0.0:8787`. |
 | `REIN_CONNECT_DATABASE_URL` (or `DATABASE_URL`) | required | Postgres connection string. |
+| `REIN_CONNECT_DATABASE_MAX_CONNECTIONS` | `16` | Most Postgres connections the relay holds. |
+| `REIN_CONNECT_DATABASE_STATEMENT_TIMEOUT_SECS` | `30` | Postgres cancels a statement that runs longer, so a hung query gives its connection back. `0` turns the limit off. Migrations run without it, and the retention sweep deletes in batches of 5,000 rows to stay inside it. |
 | `REIN_CONNECT_KEK` | required | 32 bytes, base64 or hex. Envelope-encrypts provider refresh tokens and the refresh-successor window (ADR-016). |
 | `REIN_CONNECT_SIGNING_KEY` | generated per boot in self-hosted mode | 32-byte Ed25519 seed for rein access tokens. Required in hosted mode so sessions survive a restart. |
 | `REIN_CONNECT_MODE` | `self_hosted` | `self_hosted` or `hosted`. Hosted requires HTTPS and a stable signing key. |

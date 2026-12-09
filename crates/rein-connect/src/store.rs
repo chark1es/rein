@@ -627,6 +627,9 @@ impl SweepCounts {
     }
 }
 
+/// Rows one sweep statement touches at most.
+const SWEEP_BATCH: i64 = 5_000;
+
 /// The relay's Postgres handle.
 #[derive(Clone, Debug)]
 pub struct Store {
@@ -684,10 +687,25 @@ impl Relinked {
 impl Store {
     /// Connects and applies migrations.
     pub async fn connect(config: &Config) -> Result<Self> {
+        let mut options: sqlx::postgres::PgConnectOptions =
+            config.database_url.parse().map_err(|error| {
+                AppError::unavailable(
+                    "database_unavailable",
+                    format!("the Postgres URL is not valid: {error}"),
+                )
+            })?;
+        if config.database_statement_timeout_secs > 0 {
+            // Set for every pooled connection at start-up, so a hung query
+            // gives its connection back instead of pinning it (ADR-127).
+            options = options.options([(
+                "statement_timeout",
+                format!("{}s", config.database_statement_timeout_secs),
+            )]);
+        }
         let pool = PgPoolOptions::new()
-            .max_connections(16)
+            .max_connections(config.database_max_connections.max(1))
             .acquire_timeout(std::time::Duration::from_secs(10))
-            .connect(&config.database_url)
+            .connect_with(options)
             .await
             .map_err(|error| {
                 AppError::unavailable(
@@ -727,10 +745,22 @@ impl Store {
 
     /// Applies embedded migrations.
     pub async fn migrate(&self) -> Result<()> {
-        sqlx::migrate!("./migrations")
-            .run(&self.pool)
+        let mut connection = self.pool.acquire().await?;
+        // An index build on a large table may take longer than the pool's
+        // statement timeout; migrations run without one.
+        sqlx::query("SET statement_timeout = 0")
+            .execute(&mut *connection)
+            .await?;
+        let result = sqlx::migrate!("./migrations")
+            .run(&mut *connection)
             .await
-            .map_err(|error| AppError::internal(format!("migration failed: {error}")))
+            .map_err(|error| AppError::internal(format!("migration failed: {error}")));
+        // Back to the connection's start-up value before the pool reuses it.
+        sqlx::query("RESET statement_timeout")
+            .execute(&mut *connection)
+            .await
+            .ok();
+        result
     }
 
     /// Liveness of the database.
@@ -861,7 +891,15 @@ impl Store {
             push_thread_states: 0,
         };
         if let Some(before) = audit_before {
-            counts.audit = delete("DELETE FROM audit_log WHERE at < $1", before).await?;
+            // Batched: the first sweep after the 90-day default arrived may
+            // find a long history (ADR-127).
+            counts.audit = self
+                .in_batches(
+                    "DELETE FROM audit_log WHERE id IN (
+                         SELECT id FROM audit_log WHERE at < $1 LIMIT $2)",
+                    before,
+                )
+                .await?;
         }
         if let Some(before) = usage_before {
             counts.usage = delete("DELETE FROM usage_events WHERE ts < $1", before).await?;
@@ -897,20 +935,42 @@ impl Store {
         successor_before: DateTime<Utc>,
         rotated_before: DateTime<Utc>,
     ) -> Result<(u64, u64)> {
-        let cleared = sqlx::query(
-            "UPDATE sessions SET successor_secret = NULL
-             WHERE rotated_at < $1 AND successor_secret IS NOT NULL",
-        )
-        .bind(successor_before)
-        .execute(&self.pool)
-        .await?
-        .rows_affected();
-        let deleted = sqlx::query("DELETE FROM sessions WHERE rotated_at < $1")
-            .bind(rotated_before)
-            .execute(&self.pool)
-            .await?
-            .rows_affected();
+        let cleared = self
+            .in_batches(
+                "UPDATE sessions SET successor_secret = NULL WHERE id IN (
+                     SELECT id FROM sessions
+                     WHERE rotated_at < $1 AND successor_secret IS NOT NULL LIMIT $2)",
+                successor_before,
+            )
+            .await?;
+        let deleted = self
+            .in_batches(
+                "DELETE FROM sessions WHERE id IN (
+                     SELECT id FROM sessions WHERE rotated_at < $1 LIMIT $2)",
+                rotated_before,
+            )
+            .await?;
         Ok((deleted, cleared))
+    }
+
+    /// Runs a `... LIMIT $2` statement over rows before `$1` until it touches
+    /// nothing, so the first sweep of a large backlog is many short
+    /// statements, each well inside the statement timeout, instead of one
+    /// long one that is cancelled every time.
+    async fn in_batches(&self, sql: &'static str, before: DateTime<Utc>) -> Result<u64> {
+        let mut total = 0;
+        loop {
+            let done = sqlx::query(sql)
+                .bind(before)
+                .bind(SWEEP_BATCH)
+                .execute(&self.pool)
+                .await?
+                .rows_affected();
+            total += done;
+            if done < SWEEP_BATCH as u64 {
+                return Ok(total);
+            }
+        }
     }
 
     /// Deletes push de-duplication rows not touched since `before`. A
