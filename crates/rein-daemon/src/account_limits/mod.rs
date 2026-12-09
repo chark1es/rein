@@ -259,6 +259,19 @@ const LAST_GOOD_MAX_AGE: chrono::Duration = chrono::Duration::hours(24);
 /// matters.
 const CHANGES_CAPACITY: usize = 8;
 
+/// One connected client, for as long as it is held (see
+/// [`AccountLimitService::client_connected`]).
+pub struct ClientGuard {
+    clients: watch::Sender<usize>,
+}
+
+impl Drop for ClientGuard {
+    fn drop(&mut self) {
+        self.clients
+            .send_modify(|count| *count = count.saturating_sub(1));
+    }
+}
+
 /// Reads and caches account limits for the Usage page.
 pub struct AccountLimitService {
     catalog: Arc<dyn HarnessCatalog>,
@@ -267,6 +280,8 @@ pub struct AccountLimitService {
     state: Mutex<State>,
     settings: AccountLimitsSettingsStore,
     interval: watch::Sender<AccountLimitsInterval>,
+    /// Connected clients: the background reads run only while there is one.
+    clients: watch::Sender<usize>,
     changes: broadcast::Sender<AccountLimitsReport>,
     remote: Option<Arc<dyn RemoteLimits>>,
     /// Held across a connect read, so concurrent reports share one.
@@ -305,6 +320,7 @@ impl AccountLimitService {
             state: Mutex::new(State::default()),
             settings,
             interval,
+            clients: watch::channel(0).0,
             changes,
             remote,
             remote_read: tokio::sync::Mutex::new(None),
@@ -472,11 +488,21 @@ impl AccountLimitService {
         Ok(saved)
     }
 
+    /// Counts one connected client until the guard is dropped; background
+    /// reads run only while one is connected (see [`poller::run`]).
+    pub fn client_connected(&self) -> ClientGuard {
+        self.clients.send_modify(|count| *count += 1);
+        ClientGuard {
+            clients: self.clients.clone(),
+        }
+    }
+
     /// Starts the background reads (see [`poller`]).
     pub fn start_polling(self: &Arc<Self>) -> JoinHandle<()> {
         let weak = Arc::downgrade(self);
         tokio::spawn(poller::run(
             self.interval.subscribe(),
+            self.clients.subscribe(),
             poller::FIRST_POLL_DELAY,
             move |kind| {
                 let weak = weak.clone();
@@ -2254,8 +2280,10 @@ mod tests {
         let weak = Arc::downgrade(&service);
         // The real loop over the real service; a spin is cut short after 50
         // polls so the test ends either way.
+        let _client = service.client_connected();
         let _poller = tokio::spawn(poller::run(
             service.interval.subscribe(),
+            service.clients.subscribe(),
             Duration::ZERO,
             move |kind| {
                 let weak = weak.clone();
@@ -2332,6 +2360,7 @@ mod tests {
             state: Mutex::new(State::default()),
             settings: AccountLimitsSettingsStore::open(dir.path()),
             interval: watch::channel(AccountLimitsInterval::FiveMinutes).0,
+            clients: watch::channel(0).0,
             changes: broadcast::channel(CHANGES_CAPACITY).0,
             remote: None,
             remote_read: tokio::sync::Mutex::new(None),

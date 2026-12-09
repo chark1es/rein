@@ -15,7 +15,7 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::time::Duration;
 
 use rein_protocol::GitFileStatus;
 
@@ -92,9 +92,10 @@ pub fn status_map(workspace: &Path) -> StatusMap {
         Some(root) => root,
         None => return StatusMap::default(),
     };
-    let Some(stdout) = run_git(
+    let Some(stdout) = run_git_within(
         workspace,
         &["status", "--porcelain=v1", "-z", "--untracked-files=all"],
+        status_timeout(),
     ) else {
         return StatusMap::default();
     };
@@ -170,15 +171,93 @@ pub fn branch(workspace: &Path) -> Option<String> {
     }
 }
 
+/// What a workspace's git files say without running git: the current branch
+/// (`None` when detached) and whether the checkout is a linked worktree.
+///
+/// Reads `.git` (a folder, or a file naming the git dir) in the workspace or
+/// the nearest folder above it, then that git dir's `HEAD`, the way git finds
+/// them; a git dir holding a `commondir` file is a linked worktree's. Reads
+/// are bounded and never block on a FIFO. `None` when the files do not
+/// settle it (no `HEAD` to read, a reftable repository whose `HEAD` is a
+/// placeholder, an unreadable `.git` file): the caller asks git then.
+/// Outside any repository, or for a workspace that no longer exists: no
+/// branch, not linked.
+pub fn head_facts(workspace: &Path) -> Option<(Option<String>, bool)> {
+    use crate::worktrees::git::{Head, read_bounded, read_head};
+    // A workspace that is gone has no branch, as `git -C` would say; walking
+    // up from it would report whatever repository holds its old parent
+    // (`~/.git`, say).
+    if !workspace.is_dir() {
+        return Some((None, false));
+    }
+    for dir in workspace.ancestors() {
+        let dot_git = dir.join(".git");
+        let Ok(meta) = dot_git.symlink_metadata() else {
+            continue;
+        };
+        let git_dir = if meta.is_dir() {
+            dot_git
+        } else if meta.is_file() {
+            let text = String::from_utf8(read_bounded(&dot_git)?).ok()?;
+            let target = text
+                .trim_end_matches(['\n', '\r'])
+                .strip_prefix("gitdir: ")?;
+            dir.join(target)
+        } else {
+            return None;
+        };
+        let linked = git_dir.join("commondir").is_file();
+        return match read_head(&git_dir.join("HEAD")) {
+            // Reftable keeps the real `HEAD` elsewhere; this is a placeholder.
+            Head::Branch(name) if name == ".invalid" => None,
+            Head::Branch(name) => Some((Some(name), linked)),
+            Head::Detached(_) => Some((None, linked)),
+            Head::Unknown => None,
+        };
+    }
+    Some((None, false))
+}
+
+/// [`head_facts`], asking git (bounded) when the files do not settle it.
+pub fn branch_and_linked(workspace: &Path) -> (Option<String>, bool) {
+    head_facts(workspace).unwrap_or_else(|| {
+        (
+            branch(workspace),
+            crate::worktrees::git::is_linked_worktree(workspace),
+        )
+    })
+}
+
 /// Runs `git` in `workspace` and returns its stdout when it succeeds.
+///
+/// Bounded (ADR-125): git runs as its own process tree with an empty stdin
+/// and no optional locks, and a call that outlives the observation deadline
+/// is ended with everything it started and reads as no answer.
 fn run_git(workspace: &Path, args: &[&str]) -> Option<Vec<u8>> {
-    let output = Command::new("git")
-        .arg("-C")
-        .arg(workspace)
-        .args(args)
-        .output()
-        .ok()?;
-    output.status.success().then_some(output.stdout)
+    run_git_within(
+        workspace,
+        args,
+        crate::worktrees::git::observation_timeout(),
+    )
+}
+
+fn run_git_within(workspace: &Path, args: &[&str], limit: Duration) -> Option<Vec<u8>> {
+    let mut command = crate::worktrees::git::read_command(workspace);
+    command.args(args);
+    crate::worktrees::git::run_command(&mut command, limit).ok()
+}
+
+/// How long the status behind a folder listing's badges may take. A large
+/// repository can need a while to list every untracked file; past this the
+/// listing has no badges.
+pub const STATUS_TIMEOUT: Duration = Duration::from_secs(30);
+
+fn status_timeout() -> Duration {
+    #[cfg(test)]
+    if let Some(limit) = crate::worktrees::git::OBSERVATION_LIMIT.with(std::cell::Cell::get) {
+        return limit;
+    }
+    STATUS_TIMEOUT
 }
 
 fn strip_prefix(path: &str, prefix: &str) -> String {
@@ -222,6 +301,89 @@ fn parse_xy(x: char, y: char) -> Option<GitFileStatus> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn git(dir: &Path, args: &[&str]) {
+        let status = std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .expect("git");
+        assert!(status.success(), "git {args:?}");
+    }
+
+    /// The files answer what `git` answers, with no git run.
+    #[test]
+    fn head_files_answer_branch_and_linked_without_git() {
+        let root = tempfile::tempdir().expect("dir");
+        let repo = root.path().join("repo");
+        std::fs::create_dir_all(repo.join("src")).expect("mkdir");
+        git(&repo, &["init", "-q", "-b", "main"]);
+        git(&repo, &["config", "user.email", "t@rein.invalid"]);
+        git(&repo, &["config", "user.name", "t"]);
+        git(&repo, &["commit", "-q", "--allow-empty", "-m", "init"]);
+        let linked = root.path().join("wt");
+        git(
+            &repo,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "other",
+                linked.to_str().unwrap(),
+            ],
+        );
+
+        let before = crate::worktrees::git::spawns_under(root.path());
+        assert_eq!(head_facts(&repo), Some((Some("main".into()), false)));
+        assert_eq!(
+            head_facts(&repo.join("src")),
+            Some((Some("main".into()), false))
+        );
+        assert_eq!(head_facts(&linked), Some((Some("other".into()), true)));
+        let elsewhere = tempfile::tempdir().expect("dir");
+        assert_eq!(head_facts(elsewhere.path()), Some((None, false)));
+        assert_eq!(
+            crate::worktrees::git::spawns_under(root.path()),
+            before,
+            "no git ran"
+        );
+
+        // They agree with git.
+        assert_eq!(branch(&repo).as_deref(), Some("main"));
+        assert_eq!(branch(&linked).as_deref(), Some("other"));
+        assert!(crate::worktrees::git::is_linked_worktree(&linked));
+        assert!(!crate::worktrees::git::is_linked_worktree(&repo));
+
+        git(&linked, &["checkout", "-q", "--detach"]);
+        assert_eq!(head_facts(&linked), Some((None, true)));
+
+        // A workspace that was deleted is not its parent's repository.
+        let gone = repo.join("removed-folder");
+        assert_eq!(head_facts(&gone), Some((None, false)));
+        assert_eq!(branch_and_linked(&gone), (None, false));
+    }
+
+    /// A `HEAD` that is a FIFO answers at once instead of blocking.
+    #[cfg(unix)]
+    #[test]
+    fn a_fifo_head_is_unknown_at_once() {
+        let root = tempfile::tempdir().expect("dir");
+        std::fs::create_dir_all(root.path().join(".git")).expect("mkdir");
+        let head = root.path().join(".git/HEAD");
+        let made = std::process::Command::new("mkfifo")
+            .arg(&head)
+            .status()
+            .expect("mkfifo");
+        assert!(made.success());
+        let started = std::time::Instant::now();
+        assert_eq!(head_facts(root.path()), None);
+        assert!(started.elapsed() < std::time::Duration::from_secs(2));
+    }
 
     #[test]
     fn porcelain_letters_map_to_badges() {

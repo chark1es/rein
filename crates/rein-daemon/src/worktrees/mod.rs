@@ -42,6 +42,7 @@ use store::{StoredWorktree, WorktreeStore};
 use tokio::sync::{Mutex, broadcast};
 use tokio::task::JoinHandle;
 
+use crate::coalesce::Coalescer;
 use crate::journal::WireEvent;
 use crate::subagents::SubagentManager;
 use crate::threads::ThreadManager;
@@ -118,7 +119,22 @@ struct Inner {
     schedules: std::sync::Mutex<Option<Arc<crate::schedules::ScheduleService>>>,
     watcher: std::sync::Mutex<Option<JoinHandle<()>>>,
     closed: AtomicBool,
+    /// The Settings listing, keyed by a fingerprint of everything it reads
+    /// outside git (threads, their state, subagents, recorded observations):
+    /// one computation at a time, reused for [`LISTING_TTL`] while those are
+    /// unchanged (ADR-125). The flag says the computation finished; a
+    /// timed-out one is never reused.
+    listing: Arc<Coalescer<u64, (Vec<TrackedWorktree>, bool)>>,
 }
+
+/// How long a worktree listing is reused while nothing it reads outside git
+/// changed. Each one runs git in every tracked checkout, and Settings, every
+/// window and every reconnect ask for it. A thread starting, settling or
+/// moving, a subagent, or a new observation changes the fingerprint and so
+/// computes a new listing at once; only what git alone reports (a checkout's
+/// dirtiness, a branch, a checkout removed by hand) can be this old. Clearing
+/// and saving the settings start over.
+const LISTING_TTL: Duration = Duration::from_secs(20);
 
 #[derive(Clone)]
 struct ThreadRepo {
@@ -239,6 +255,24 @@ pub(crate) struct ListInput {
     pub threads: Vec<ThreadInfo>,
     pub stored: Vec<StoredWorktree>,
     pub subagents_root: PathBuf,
+}
+
+impl ListInput {
+    /// A hash of everything here, so a cached listing is reused only while
+    /// none of it changed. Maps are hashed in key order.
+    fn fingerprint(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        format!("{:?}", self.subagents).hash(&mut hasher);
+        let parents: std::collections::BTreeMap<_, _> = self.parent_workspaces.iter().collect();
+        parents.hash(&mut hasher);
+        let repos: std::collections::BTreeMap<_, _> = self.subagent_repos.iter().collect();
+        repos.hash(&mut hasher);
+        format!("{:?}", self.threads).hash(&mut hasher);
+        format!("{:?}", self.stored).hash(&mut hasher);
+        self.subagents_root.hash(&mut hasher);
+        hasher.finish()
+    }
 }
 
 /// One thread as the listing sees it.
@@ -404,6 +438,10 @@ impl WorktreeTracker {
                 schedules: std::sync::Mutex::new(None),
                 watcher: std::sync::Mutex::new(None),
                 closed: AtomicBool::new(false),
+                // A listing that timed out or failed is never reused.
+                listing: Arc::new(Coalescer::with_reusable(LISTING_TTL, 4, |(_, complete)| {
+                    *complete
+                })),
             }),
         }
     }
@@ -508,12 +546,36 @@ impl WorktreeTracker {
         }
     }
 
-    /// Lists every tracked worktree, computed fresh.
+    /// Lists every tracked worktree.
     ///
     /// Active first, then orphaned, then settled; newest `last_seen` first
-    /// within each group.
+    /// within each group. Concurrent requests share one computation, and its
+    /// answer is reused for [`LISTING_TTL`] until something it shows changes
+    /// (see [`Self::invalidate_listing`]).
     pub async fn list(&self) -> Vec<TrackedWorktree> {
-        self.list_with(true).await.0
+        let input = Arc::new(self.inner.list_input().await);
+        let key = input.fingerprint();
+        let this = self.clone();
+        let (entries, _complete) = self
+            .inner
+            .listing
+            .get(key, move || {
+                let this = this.clone();
+                let input = Arc::clone(&input);
+                async move {
+                    match this.list_once(true, Some(input)).await {
+                        Some((entries, _)) => (entries, true),
+                        None => (Vec::new(), false),
+                    }
+                }
+            })
+            .await;
+        entries
+    }
+
+    /// Makes the next [`Self::list`] compute again.
+    pub fn invalidate_listing(&self) {
+        self.inner.listing.invalidate_all();
     }
 
     /// [`Self::list`], optionally without the dirty check.
@@ -525,7 +587,20 @@ impl WorktreeTracker {
     /// Also returns every thread workspace (and its checkout's top level),
     /// which clearing everything must leave alone whatever row names it.
     async fn list_with(&self, with_dirty: bool) -> (Vec<TrackedWorktree>, Vec<ThreadWorkspace>) {
-        let input = self.inner.list_input().await;
+        self.list_once(with_dirty, None).await.unwrap_or_default()
+    }
+
+    /// [`Self::list_with`] over `input` (read now when `None`); `None` when
+    /// the listing failed or timed out.
+    async fn list_once(
+        &self,
+        with_dirty: bool,
+        input: Option<Arc<ListInput>>,
+    ) -> Option<(Vec<TrackedWorktree>, Vec<ThreadWorkspace>)> {
+        let input = match input {
+            Some(input) => input,
+            None => Arc::new(self.inner.list_input().await),
+        };
         let inner = Arc::clone(&self.inner);
         let computed = tokio::time::timeout(
             GIT_BUDGET,
@@ -536,11 +611,11 @@ impl WorktreeTracker {
             Ok(Ok(result)) => result,
             Ok(Err(error)) => {
                 tracing::warn!(%error, "worktree listing task failed");
-                return (Vec::new(), Vec::new());
+                return None;
             }
             Err(_) => {
                 tracing::warn!("worktree listing timed out");
-                return (Vec::new(), Vec::new());
+                return None;
             }
         };
         // A harness worktree whose directory is gone has nothing left to clear.
@@ -549,7 +624,7 @@ impl WorktreeTracker {
                 tracing::warn!(%error, %path, "could not forget a vanished worktree");
             }
         }
-        (entries, thread_workspaces)
+        Some((entries, thread_workspaces))
     }
 
     /// Removes tracked worktrees from disk.
@@ -621,6 +696,7 @@ impl WorktreeTracker {
             }
         }
         self.inner.repo_cache.clear();
+        self.invalidate_listing();
         let worktrees = self.list().await;
         ClearOutcome {
             removed,
@@ -1417,11 +1493,7 @@ pub(crate) fn compute_listing(
         if !workspace.starts_with(&input.subagents_root) && workspace.is_dir() {
             let top = tops
                 .entry(workspace.clone())
-                .or_insert_with(|| {
-                    git::is_linked_worktree(&workspace)
-                        .then(|| git::toplevel(&workspace))
-                        .flatten()
-                })
+                .or_insert_with(|| git::linked_toplevel(&workspace))
                 .clone();
             if let Some(top) = top {
                 if !forms.contains(&top) {

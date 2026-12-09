@@ -42,6 +42,7 @@ pub mod auth;
 pub mod blobs;
 pub mod chats;
 pub mod cli;
+pub(crate) mod coalesce;
 pub mod config;
 pub mod daemon;
 pub mod doctor;

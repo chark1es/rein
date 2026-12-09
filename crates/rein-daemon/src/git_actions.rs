@@ -27,6 +27,7 @@ use rein_protocol::{
     GitPushTarget, GitTarget, GitThreadStatus, ProtoError, ProtoErrorCode, ThreadId,
 };
 
+use crate::coalesce::Coalescer;
 use crate::threads::ThreadManager;
 use crate::worktrees::git;
 
@@ -240,12 +241,51 @@ pub async fn status_with_repo(
     naming: RepoNaming,
 ) -> Result<GitThreadStatus, GitActionError> {
     let workspace = workspace(manager, thread_id).await?;
-    blocking(move || {
-        let mut status = status_blocking(&workspace)?;
-        name_repo(&workspace, &mut status, Some(&naming));
-        Ok(status)
-    })
-    .await
+    status_coalesced(workspace, naming).await
+}
+
+/// What one shared status read is for: the workspace and how its push target
+/// is named (the fork switch and a digest of the forge host table).
+type StatusKey = (PathBuf, bool, u64);
+
+/// One status read per workspace at a time (ADR-125). Every panel, dialog
+/// and window of a thread asks for its status after each turn and on focus;
+/// a burst of them shares a read. Exact (no reuse window): a request never
+/// gets a status that began before it arrived, so the read that follows an
+/// agent's last write always sees it.
+static STATUSES: std::sync::LazyLock<
+    Arc<Coalescer<StatusKey, Result<GitThreadStatus, GitActionError>>>,
+> = std::sync::LazyLock::new(|| Arc::new(Coalescer::new(Duration::ZERO, 64)));
+
+/// [`status_blocking`] plus the repository naming, shared through
+/// [`STATUSES`].
+async fn status_coalesced(
+    workspace: PathBuf,
+    naming: RepoNaming,
+) -> Result<GitThreadStatus, GitActionError> {
+    let hosts = {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        format!("{:?}", naming.hosts).hash(&mut hasher);
+        hasher.finish()
+    };
+    let key = (workspace.clone(), naming.fork_prs, hosts);
+    STATUSES
+        .get(key, move || {
+            let workspace = workspace.clone();
+            let naming = naming.clone();
+            async move {
+                blocking(move || {
+                    with_read_memo(|| {
+                        let mut status = status_blocking(&workspace)?;
+                        name_repo(&workspace, &mut status, Some(&naming));
+                        Ok(status)
+                    })
+                })
+                .await
+            }
+        })
+        .await
 }
 
 /// Stages what was asked and commits the index.
@@ -496,20 +536,84 @@ where
         .map_err(|error| GitActionError::Local(format!("git action task failed: {error}")))?
 }
 
+thread_local! {
+    /// Answers already read during one status, by workspace and arguments
+    /// (see [`with_read_memo`]); `None` outside one.
+    static READ_MEMO: std::cell::RefCell<Option<ReadMemo>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Git answers read during one status read.
+type ReadMemo = std::collections::HashMap<(PathBuf, Vec<String>), Result<Vec<u8>, String>>;
+
+/// Runs `read` with every git answer it gets remembered for its own length,
+/// so a question asked twice (the remotes, the push URL, a remote's `HEAD`:
+/// the status and its repository naming each ask) runs git once (ADR-125).
+/// Only for reads: nothing in `read` may change the repository, or a later
+/// question would get the answer from before the change.
+fn with_read_memo<T>(read: impl FnOnce() -> T) -> T {
+    struct Reset(bool);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            if self.0 {
+                READ_MEMO.with(|memo| *memo.borrow_mut() = None);
+            }
+        }
+    }
+    let started = READ_MEMO.with(|memo| {
+        let mut memo = memo.borrow_mut();
+        if memo.is_some() {
+            return false;
+        }
+        *memo = Some(ReadMemo::new());
+        true
+    });
+    let _reset = Reset(started);
+    read()
+}
+
+/// [`git::run_bytes_with_timeout`], answered from the read memo when one is
+/// active and the same question was asked.
+fn git_read(workspace: &Path, args: &[&str], limit: Duration) -> Result<Vec<u8>, String> {
+    let key = || {
+        (
+            workspace.to_path_buf(),
+            args.iter().map(|arg| (*arg).to_owned()).collect::<Vec<_>>(),
+        )
+    };
+    let remembered = READ_MEMO.with(|memo| {
+        memo.borrow()
+            .as_ref()
+            .and_then(|memo| memo.get(&key()).cloned())
+    });
+    if let Some(answer) = remembered {
+        return answer;
+    }
+    let answer = git::run_bytes_with_timeout(workspace, args, limit);
+    READ_MEMO.with(|memo| {
+        if let Some(memo) = memo.borrow_mut().as_mut() {
+            memo.insert(key(), answer.clone());
+        }
+    });
+    answer
+}
+
 /// `git` with the worktree's environment and a deadline, stdout trimmed.
 fn git_text(workspace: &Path, args: &[&str], limit: Duration) -> Result<String, GitActionError> {
-    git::run_with_timeout(workspace, args, limit).map_err(GitActionError::Git)
+    git_read(workspace, args, limit)
+        .map(|stdout| String::from_utf8_lossy(&stdout).trim().to_owned())
+        .map_err(GitActionError::Git)
 }
 
 /// `git` as above, but `None` when it fails; for questions git answers with an
 /// exit status (`@{upstream}` on a branch that has none).
 fn git_opt(workspace: &Path, args: &[&str], limit: Duration) -> Option<String> {
-    git::run_with_timeout(workspace, args, limit).ok()
+    git_text(workspace, args, limit).ok()
 }
 
 /// `git` keeping stdout byte-exact, for NUL-delimited paths.
 fn git_bytes(workspace: &Path, args: &[&str], limit: Duration) -> Result<Vec<u8>, GitActionError> {
-    git::run_bytes_with_timeout(workspace, args, limit).map_err(GitActionError::Git)
+    git_read(workspace, args, limit).map_err(GitActionError::Git)
 }
 
 /// Whether `path` names an in-progress git operation, resolved by git itself.
@@ -521,6 +625,26 @@ fn git_path_exists(workspace: &Path, name: &str) -> bool {
     )
     .map(|value| workspace.join(value.trim()).exists())
     .unwrap_or(false)
+}
+
+/// [`git_path_exists`] for several names in one git call. Git prints one
+/// path per line; an answer that is not one line per name (a git directory
+/// whose path holds a newline) is asked again one name at a time.
+fn git_paths_exist<const N: usize>(workspace: &Path, names: [&str; N]) -> [bool; N] {
+    let mut args = vec!["rev-parse"];
+    for name in names {
+        args.extend(["--git-path", name]);
+    }
+    if let Some(out) = git_read(workspace, &args, STATUS_TIMEOUT)
+        .ok()
+        .and_then(|bytes| String::from_utf8(bytes).ok())
+    {
+        let lines: Vec<&str> = out.strip_suffix('\n').unwrap_or(&out).split('\n').collect();
+        if lines.len() == N {
+            return std::array::from_fn(|index| workspace.join(lines[index].trim()).exists());
+        }
+    }
+    names.map(|name| git_path_exists(workspace, name))
 }
 
 /// The branch a pull request should target by default.
@@ -625,13 +749,20 @@ pub(crate) fn status_blocking(workspace: &Path) -> Result<GitThreadStatus, GitAc
         STATUS_TIMEOUT,
     )?);
 
-    let operation = if git_path_exists(workspace, "rebase-merge")
-        || git_path_exists(workspace, "rebase-apply")
-    {
+    let [rebase_merge, rebase_apply, merge, cherry_pick] = git_paths_exist(
+        workspace,
+        [
+            "rebase-merge",
+            "rebase-apply",
+            "MERGE_HEAD",
+            "CHERRY_PICK_HEAD",
+        ],
+    );
+    let operation = if rebase_merge || rebase_apply {
         Some(GitOperation::Rebase)
-    } else if git_path_exists(workspace, "MERGE_HEAD") {
+    } else if merge {
         Some(GitOperation::Merge)
-    } else if git_path_exists(workspace, "CHERRY_PICK_HEAD") {
+    } else if cherry_pick {
         Some(GitOperation::CherryPick)
     } else {
         None

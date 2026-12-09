@@ -251,9 +251,10 @@ impl Harness for ClaudeCodeHarness {
                 feature: "that rewind boundary; Claude Code resumes at a message id".into(),
             });
         }
-        let install = self
-            .detect()
-            .ok_or(HarnessError::NotDetected { kind: self.kind() })?;
+        let install =
+            crate::versions::detect_for_start(self.kind(), self.install.clone(), detect_claude)
+                .await
+                .ok_or(HarnessError::NotDetected { kind: self.kind() })?;
         if !spec.workspace.is_dir() {
             return Err(HarnessError::Spawn {
                 harness: self.kind(),

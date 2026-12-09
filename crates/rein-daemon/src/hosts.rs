@@ -417,6 +417,9 @@ pub fn is_wsl() -> bool {
     wsl_distro_name().is_some()
 }
 
+/// How long `wsl.exe -l -q` may take.
+const WSL_LIST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
 /// Lists installed WSL distributions via `wsl.exe -l -q` on Windows.
 ///
 /// `wsl.exe` writes UTF-16LE on most builds and UTF-8 on some, so the decoder
@@ -425,7 +428,15 @@ pub fn windows_wsl_distros() -> Vec<String> {
     if !cfg!(windows) {
         return Vec::new();
     }
-    let output = Command::new("wsl.exe").args(["-l", "-q"]).output();
+    // Bounded (ADR-125): `wsl.exe` can wait on a WSL service that is
+    // starting or wedged; past the deadline it is ended and no distros are
+    // listed.
+    let output = crate::process_tree::run_bounded(
+        Command::new("wsl.exe").args(["-l", "-q"]),
+        None,
+        WSL_LIST_TIMEOUT,
+        Command::spawn,
+    );
     let Ok(output) = output else {
         return Vec::new();
     };
