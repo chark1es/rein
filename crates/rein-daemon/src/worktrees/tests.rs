@@ -4440,6 +4440,24 @@ fn a_symlink_where_a_checkout_was_is_prunable_in_the_metadata_fallback() {
 
 #[cfg(unix)]
 #[test]
+fn is_git_repo_gives_up_after_its_deadline() {
+    let fixture = Fixture::new();
+    let bin = tempfile::tempdir().expect("bin dir");
+    let fake = fake_git(bin.path(), "exec sleep 30");
+    git::GIT_PROGRAM.with(|program| *program.borrow_mut() = Some(fake));
+    git::OBSERVATION_LIMIT.with(|limit| limit.set(Some(Duration::from_millis(200))));
+    let started = std::time::Instant::now();
+    let repo = git::is_git_repo(&fixture.repo);
+    let elapsed = started.elapsed();
+    git::OBSERVATION_LIMIT.with(|limit| limit.set(None));
+    git::GIT_PROGRAM.with(|program| *program.borrow_mut() = None);
+    assert!(!repo, "a git that never answers is not a yes");
+    assert!(elapsed < Duration::from_secs(5), "took {elapsed:?}");
+    assert!(git::is_git_repo(&fixture.repo), "the real git still answers");
+}
+
+#[cfg(unix)]
+#[test]
 fn is_dirty_gives_up_after_its_deadline() {
     let fixture = Fixture::new();
     let linked = fixture.add_worktree("wt-slow-status", "slow-status-branch");

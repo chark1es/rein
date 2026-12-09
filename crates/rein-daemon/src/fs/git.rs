@@ -15,7 +15,6 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 use rein_protocol::GitFileStatus;
 
@@ -171,14 +170,15 @@ pub fn branch(workspace: &Path) -> Option<String> {
 }
 
 /// Runs `git` in `workspace` and returns its stdout when it succeeds.
+///
+/// Bounded (ADR-125): git runs as its own process tree with an empty stdin
+/// and no optional locks, and a call that outlives the observation deadline
+/// is ended with everything it started and reads as no answer.
 fn run_git(workspace: &Path, args: &[&str]) -> Option<Vec<u8>> {
-    let output = Command::new("git")
-        .arg("-C")
-        .arg(workspace)
-        .args(args)
-        .output()
-        .ok()?;
-    output.status.success().then_some(output.stdout)
+    let mut command = crate::worktrees::git::read_command(workspace);
+    command.args(args);
+    crate::worktrees::git::run_command(&mut command, crate::worktrees::git::observation_timeout())
+        .ok()
 }
 
 fn strip_prefix(path: &str, prefix: &str) -> String {

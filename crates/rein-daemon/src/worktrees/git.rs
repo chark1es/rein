@@ -5,18 +5,13 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::OsStr;
-use std::io::Write;
+
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicU8, Ordering};
-use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
-use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
-
-/// How often a bounded git call checks whether its child has exited.
-const POLL_INTERVAL: Duration = Duration::from_millis(20);
 
 /// Deadline for every git call the observation watcher makes.
 ///
@@ -354,15 +349,52 @@ pub(crate) fn git_command() -> Command {
     command
 }
 
-/// Whether `path` is inside a git work tree.
-pub(crate) fn is_git_repo(path: &Path) -> bool {
-    git_command()
+/// A plain read-only `git` for the editor and review features, which must
+/// agree with what the person's own terminal shows: no forced safety config
+/// or C locale, just an empty stdin (ADR-099), no prompt, and no optional
+/// locks, so a status never takes `index.lock` from the person's own git.
+pub(crate) fn read_command(dir: &Path) -> Command {
+    let mut command = Command::new(program());
+    command
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .stdin(Stdio::null())
         .arg("-C")
-        .arg(path)
-        .args(["rev-parse", "--is-inside-work-tree"])
-        .output()
-        .map(|output| output.status.success())
-        .unwrap_or(false)
+        .arg(dir);
+    command
+}
+
+/// [`run_raw_command_with_input`] for a [`read_command`] (or any prepared git
+/// command): `Ok(stdout)` on success, `Err` with git's message, or the
+/// timeout message ([`timed_out`]) once `limit` passed.
+pub(crate) fn run_command(command: &mut Command, limit: Duration) -> Result<Vec<u8>, String> {
+    let (status, stdout, stderr) = run_raw_command_with_input(command, None, limit)?;
+    if status.success() {
+        Ok(stdout)
+    } else {
+        Err(failure_message(status, &stderr))
+    }
+}
+
+/// Spawns a [`read_command`] as a [`crate::process_tree::ChildTree`] for a
+/// caller that streams its output (a large listing, a `cat-file` batch).
+/// The caller arms a [`crate::process_tree::ChildTree::watchdog`].
+pub(crate) fn spawn_tree(
+    command: &mut Command,
+) -> std::io::Result<crate::process_tree::ChildTree> {
+    crate::process_tree::ChildTree::spawn(command, spawn)
+}
+
+/// Whether `path` is inside a git work tree. Bounded by
+/// [`OBSERVATION_GIT_TIMEOUT`]: a wedged checkout reads as "not a repository"
+/// instead of holding a settings save or a subagent start forever.
+pub(crate) fn is_git_repo(path: &Path) -> bool {
+    run_raw(
+        path,
+        ["rev-parse", "--is-inside-work-tree"],
+        observation_timeout(),
+    )
+    .is_ok_and(|(status, _, _)| status.success())
 }
 
 /// `ETXTBSY`: the program file is still open for writing somewhere.
@@ -375,8 +407,45 @@ const ETXTBSY: i32 = 26;
 /// How many times a spawn that hit [`ETXTBSY`] is tried in all.
 const SPAWN_ATTEMPTS: u32 = 5;
 
+/// Test-only: the arguments and directory of every git process spawned, so a
+/// test can count the ones that touched its own scratch repositories while
+/// other tests run in parallel (the budgets in `docs/performance.md`).
+#[cfg(test)]
+static SPAWN_LOG: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+/// Test-only: how many git processes named a path under `root` (as an
+/// argument or their working directory).
+#[cfg(test)]
+pub(crate) fn spawns_under(root: &Path) -> usize {
+    let root = root.to_string_lossy().into_owned();
+    SPAWN_LOG
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .iter()
+        .filter(|line| line.contains(&root))
+        .count()
+}
+
+#[cfg(test)]
+fn log_spawn(command: &Command) {
+    let mut line = command
+        .get_current_dir()
+        .map(|dir| dir.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    for arg in command.get_args() {
+        line.push('\0');
+        line.push_str(&arg.to_string_lossy());
+    }
+    SPAWN_LOG
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .push(line);
+}
+
 /// Spawns `command`, retrying a few times with a short sleep on [`ETXTBSY`].
-fn spawn(command: &mut Command) -> std::io::Result<std::process::Child> {
+pub(crate) fn spawn(command: &mut Command) -> std::io::Result<std::process::Child> {
+    #[cfg(test)]
+    log_spawn(command);
     let mut attempt = 1;
     loop {
         match command.spawn() {
@@ -526,77 +595,22 @@ fn run_raw_command(
 
 /// [`run_raw_command`] with bytes handed to the child's stdin.
 ///
-/// The write runs on its own thread: a child that fills its stdout pipe before
-/// reading all of stdin would otherwise deadlock both sides.
-fn run_raw_command_with_input(
+/// A [`crate::process_tree::run_bounded`] call: its own process group or job,
+/// so a timeout ends the real `git.exe` behind Git for Windows' launcher too,
+/// and never the daemon's own stdin (ADR-099).
+pub(crate) fn run_raw_command_with_input(
     command: &mut Command,
     input: Option<&[u8]>,
     limit: Duration,
 ) -> Result<(ExitStatus, Vec<u8>, Vec<u8>), String> {
-    command.stdout(Stdio::piped()).stderr(Stdio::piped());
-    // Never the daemon's own stdin (ADR-099).
-    command.stdin(if input.is_some() {
-        Stdio::piped()
-    } else {
-        Stdio::null()
-    });
-    // Its own process group or job: on Windows `git` is a launcher that
-    // starts the real git, and a timeout must end both.
-    let mut tree = crate::process_tree::ChildTree::spawn(command, spawn)
-        .map_err(|error| format!("could not run git: {error}"))?;
-    let child = tree.child();
-    let writer = match (input, child.stdin.take()) {
-        (Some(bytes), Some(mut pipe)) => {
-            let bytes = bytes.to_vec();
-            Some(std::thread::spawn(move || {
-                let _ = pipe.write_all(&bytes);
-            }))
+    use crate::process_tree::{RunError, run_bounded};
+    match run_bounded(command, input, limit, spawn) {
+        Ok(finished) => Ok((finished.status, finished.stdout, finished.stderr)),
+        Err(RunError::Spawn(error) | RunError::Wait(error)) => {
+            Err(format!("could not run git: {error}"))
         }
-        _ => None,
-    };
-    // Drain both pipes while the child runs: a command whose output fills the
-    // pipe buffer would otherwise never exit and look like a timeout. Each
-    // reader sends its bytes back when the pipe closes.
-    let stdout = child.stdout.take().map(spawn_reader);
-    let stderr = child.stderr.take().map(spawn_reader);
-    let deadline = Instant::now() + limit;
-    let mut timed_out = false;
-    let status = loop {
-        match tree.try_wait() {
-            Ok(Some(status)) => break Some(status),
-            Ok(None) if Instant::now() >= deadline => {
-                tree.kill();
-                timed_out = true;
-                break None;
-            }
-            Ok(None) => std::thread::sleep(POLL_INTERVAL),
-            Err(error) => {
-                tree.kill();
-                return Err(format!("could not run git: {error}"));
-            }
-        }
-    };
-    // The child is gone, so its stdin pipe is closed and the writer finishes.
-    if let Some(writer) = writer {
-        let _ = writer.join();
+        Err(RunError::TimedOut) => Err(timeout_message(limit)),
     }
-    // Collecting output is bounded too: a descendant (a background process a
-    // git alias left running) can keep the pipes open long after git exited.
-    // Wait for each reader with the deadline left plus a short grace, then
-    // detach it and report the timeout instead of hanging.
-    let output_deadline =
-        Instant::now() + deadline.saturating_duration_since(Instant::now()) + OUTPUT_GRACE;
-    let stdout = read_output(stdout, output_deadline);
-    let stderr = read_output(stderr, output_deadline);
-    if timed_out || stdout.is_err() || stderr.is_err() {
-        return Err(timeout_message(limit));
-    }
-    let stdout = stdout.unwrap_or_default();
-    let stderr = stderr.unwrap_or_default();
-    let Some(status) = status else {
-        return Err(timeout_message(limit));
-    };
-    Ok((status, stdout, stderr))
 }
 
 /// Runs git for one path-valued answer (`rev-parse --show-toplevel` and the
@@ -622,48 +636,6 @@ fn path_output(mut bytes: Vec<u8>) -> Result<PathBuf, String> {
     String::from_utf8(bytes)
         .map(PathBuf::from)
         .map_err(|_| "git printed a path that is not valid UTF-8".to_owned())
-}
-
-/// How long output may still be arriving after the child is gone.
-const OUTPUT_GRACE: Duration = Duration::from_secs(1);
-
-/// Reads one pipe to the end on its own thread and sends the bytes back.
-///
-/// The sender drops when the pipe closes, so the receiver can tell "no more
-/// output" from "a descendant still holds the pipe".
-fn spawn_reader(
-    mut pipe: impl std::io::Read + Send + 'static,
-) -> (JoinHandle<()>, Receiver<Vec<u8>>) {
-    let (sender, receiver) = channel();
-    let handle = std::thread::spawn(move || {
-        let mut buffer = Vec::new();
-        let _ = pipe.read_to_end(&mut buffer);
-        let _ = sender.send(buffer);
-    });
-    (handle, receiver)
-}
-
-/// Waits for one reader's output until `deadline`; then detaches the thread.
-///
-/// `Err(())` means the bound passed with the pipe still open, which is a
-/// timeout for the whole call rather than empty output.
-fn read_output(
-    reader: Option<(JoinHandle<()>, Receiver<Vec<u8>>)>,
-    deadline: Instant,
-) -> Result<Vec<u8>, ()> {
-    let Some((handle, receiver)) = reader else {
-        return Ok(Vec::new());
-    };
-    let wait = deadline.saturating_duration_since(Instant::now());
-    let output = match receiver.recv_timeout(wait) {
-        Ok(buffer) => Ok(buffer),
-        Err(RecvTimeoutError::Timeout) => Err(()),
-        // The reader thread panicked; treat it as no output.
-        Err(RecvTimeoutError::Disconnected) => Ok(Vec::new()),
-    };
-    // Dropping the handle detaches a stuck reader instead of joining it.
-    drop(handle);
-    output
 }
 
 fn timeout_message(limit: Duration) -> String {
@@ -2915,7 +2887,7 @@ thread_local! {
 }
 
 /// [`OBSERVATION_GIT_TIMEOUT`], or a test's shorter one.
-fn observation_timeout() -> Duration {
+pub(crate) fn observation_timeout() -> Duration {
     #[cfg(test)]
     if let Some(limit) = OBSERVATION_LIMIT.with(std::cell::Cell::get) {
         return limit;

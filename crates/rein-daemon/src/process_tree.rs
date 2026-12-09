@@ -18,10 +18,11 @@
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::io;
-use std::process::{Child, Command};
-#[cfg(windows)]
-use std::sync::Arc;
-use std::sync::Mutex;
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 #[cfg(windows)]
 use rein_harness::process_job::Job;
@@ -132,10 +133,6 @@ impl Registry {
         self.lock().live.remove(&id);
     }
 }
-
-/// How often [`ChildTree::wait`] looks again.
-#[cfg(all(test, unix))]
-const WAIT_POLL: std::time::Duration = std::time::Duration::from_millis(20);
 
 /// Every tree this daemon runs.
 static RUNNING: Registry = Registry::new();
@@ -270,17 +267,6 @@ impl ChildTree {
         Ok(status)
     }
 
-    /// Waits for the child to exit, leaving the registry as it is reaped.
-    #[cfg(all(test, unix))]
-    pub(crate) fn wait(&mut self) -> io::Result<std::process::ExitStatus> {
-        loop {
-            if let Some(status) = self.try_wait()? {
-                return Ok(status);
-            }
-            std::thread::sleep(WAIT_POLL);
-        }
-    }
-
     /// Ends the child and every process it started, then reaps the child.
     pub(crate) fn kill(&mut self) {
         // Leave the registry first, while the child is not reaped yet.
@@ -311,6 +297,234 @@ impl Drop for ChildTree {
             self.registry.remove(id);
         }
     }
+}
+
+impl Registry {
+    /// Ends the tree registered as `id`, if its owner has not reaped (and
+    /// so unregistered) it yet. Under the lock, like [`Self::close`].
+    fn kill_if_live(&self, id: u64) -> bool {
+        let mut inner = self.lock();
+        match inner.live.remove(&id) {
+            Some(killer) => {
+                killer.kill();
+                true
+            }
+            None => false,
+        }
+    }
+}
+
+impl ChildTree {
+    /// Ends this tree from another thread once `limit` passes, unless the
+    /// returned guard is dropped first.
+    ///
+    /// For a caller that streams the child's output on its own thread and so
+    /// cannot poll [`Self::try_wait`] against a deadline: the blocked read
+    /// sees end-of-file when the tree is ended. The kill goes through the
+    /// registry, so a child its owner already reaped is never signalled.
+    pub(crate) fn watchdog(&self, limit: Duration) -> Watchdog {
+        let fired = Arc::new(AtomicBool::new(false));
+        let Some(id) = self.id else {
+            return Watchdog {
+                cancel: None,
+                fired,
+                thread: None,
+            };
+        };
+        let registry = self.registry;
+        let (cancel, cancelled) = channel::<()>();
+        let flag = Arc::clone(&fired);
+        let thread = std::thread::Builder::new()
+            .name("child-tree-deadline".into())
+            .spawn(move || {
+                if matches!(cancelled.recv_timeout(limit), Err(RecvTimeoutError::Timeout))
+                    && registry.kill_if_live(id)
+                {
+                    flag.store(true, Ordering::SeqCst);
+                }
+            })
+            .ok();
+        Watchdog {
+            cancel: Some(cancel),
+            fired,
+            thread,
+        }
+    }
+
+    /// Waits for the child to exit, leaving the registry as it is reaped.
+    ///
+    /// Only bounded when something ends the tree: a [`Self::watchdog`], or a
+    /// child that is known to be finishing.
+    pub(crate) fn wait(&mut self) -> io::Result<std::process::ExitStatus> {
+        loop {
+            if let Some(status) = self.try_wait()? {
+                return Ok(status);
+            }
+            std::thread::sleep(POLL_INTERVAL);
+        }
+    }
+}
+
+/// Ends a [`ChildTree`] at its deadline; dropping it disarms the deadline.
+pub(crate) struct Watchdog {
+    cancel: Option<Sender<()>>,
+    fired: Arc<AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Watchdog {
+    /// Whether the deadline passed and ended the tree.
+    pub(crate) fn fired(&self) -> bool {
+        self.fired.load(Ordering::SeqCst)
+    }
+}
+
+impl Drop for Watchdog {
+    fn drop(&mut self) {
+        // Disconnecting wakes the deadline thread at once.
+        drop(self.cancel.take());
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+/// How often a bounded run checks whether its child has exited.
+const POLL_INTERVAL: Duration = Duration::from_millis(20);
+
+/// How long output may still be arriving after the child is gone.
+const OUTPUT_GRACE: Duration = Duration::from_secs(1);
+
+/// What a bounded run printed, and how it ended.
+#[derive(Debug)]
+pub(crate) struct Finished {
+    pub(crate) status: std::process::ExitStatus,
+    pub(crate) stdout: Vec<u8>,
+    pub(crate) stderr: Vec<u8>,
+}
+
+/// Why a bounded run gave no answer.
+#[derive(Debug)]
+pub(crate) enum RunError {
+    /// The program could not be started (or the daemon is stopping).
+    Spawn(io::Error),
+    /// Waiting for it failed; the tree was ended.
+    Wait(io::Error),
+    /// The deadline passed (or a descendant held its output open past it);
+    /// the tree was ended.
+    TimedOut,
+}
+
+/// Runs `command` as a [`ChildTree`] with an empty (or the given) stdin,
+/// collecting its output, and ends the whole tree once `limit` passes.
+///
+/// Every helper process the daemon waits on goes through this: git, `wsl.exe`,
+/// `kill`, `taskkill`. Nothing it runs can inherit the daemon's own stdin
+/// (ADR-099), and a hung child costs at most `limit` plus a second of grace.
+pub(crate) fn run_bounded(
+    command: &mut Command,
+    input: Option<&[u8]>,
+    limit: Duration,
+    spawn: impl FnMut(&mut Command) -> io::Result<Child>,
+) -> Result<Finished, RunError> {
+    use std::io::Write as _;
+    command.stdout(Stdio::piped()).stderr(Stdio::piped());
+    command.stdin(if input.is_some() {
+        Stdio::piped()
+    } else {
+        Stdio::null()
+    });
+    let mut tree = ChildTree::spawn(command, spawn).map_err(RunError::Spawn)?;
+    let child = tree.child();
+    // The write runs on its own thread: a child that fills its stdout pipe
+    // before reading all of stdin would otherwise deadlock both sides.
+    let writer = match (input, child.stdin.take()) {
+        (Some(bytes), Some(mut pipe)) => {
+            let bytes = bytes.to_vec();
+            Some(std::thread::spawn(move || {
+                let _ = pipe.write_all(&bytes);
+            }))
+        }
+        _ => None,
+    };
+    // Drain both pipes while the child runs: a command whose output fills the
+    // pipe buffer would otherwise never exit and look like a timeout.
+    let stdout = child.stdout.take().map(spawn_reader);
+    let stderr = child.stderr.take().map(spawn_reader);
+    let deadline = Instant::now() + limit;
+    let status = loop {
+        match tree.try_wait() {
+            Ok(Some(status)) => break Some(status),
+            Ok(None) if Instant::now() >= deadline => {
+                tree.kill();
+                break None;
+            }
+            Ok(None) => std::thread::sleep(POLL_INTERVAL),
+            Err(error) => {
+                tree.kill();
+                return Err(RunError::Wait(error));
+            }
+        }
+    };
+    // The child is gone, so its stdin pipe is closed and the writer finishes.
+    if let Some(writer) = writer {
+        let _ = writer.join();
+    }
+    // Collecting output is bounded too: a descendant (a background process a
+    // git alias left running) can keep the pipes open long after the child
+    // exited. Wait for each reader with the deadline left plus a short grace,
+    // then detach it and report the timeout instead of hanging.
+    let output_deadline =
+        Instant::now() + deadline.saturating_duration_since(Instant::now()) + OUTPUT_GRACE;
+    let stdout = read_output(stdout, output_deadline);
+    let stderr = read_output(stderr, output_deadline);
+    match (status, stdout, stderr) {
+        (Some(status), Ok(stdout), Ok(stderr)) => Ok(Finished {
+            status,
+            stdout,
+            stderr,
+        }),
+        _ => Err(RunError::TimedOut),
+    }
+}
+
+/// Reads one pipe to the end on its own thread and sends the bytes back.
+///
+/// The sender drops when the pipe closes, so the receiver can tell "no more
+/// output" from "a descendant still holds the pipe".
+fn spawn_reader(
+    mut pipe: impl std::io::Read + Send + 'static,
+) -> (std::thread::JoinHandle<()>, Receiver<Vec<u8>>) {
+    let (sender, receiver) = channel();
+    let handle = std::thread::spawn(move || {
+        let mut buffer = Vec::new();
+        let _ = pipe.read_to_end(&mut buffer);
+        let _ = sender.send(buffer);
+    });
+    (handle, receiver)
+}
+
+/// Waits for one reader's output until `deadline`; then detaches the thread.
+///
+/// `Err(())` means the bound passed with the pipe still open, which is a
+/// timeout for the whole call rather than empty output.
+fn read_output(
+    reader: Option<(std::thread::JoinHandle<()>, Receiver<Vec<u8>>)>,
+    deadline: Instant,
+) -> Result<Vec<u8>, ()> {
+    let Some((handle, receiver)) = reader else {
+        return Ok(Vec::new());
+    };
+    let wait = deadline.saturating_duration_since(Instant::now());
+    let output = match receiver.recv_timeout(wait) {
+        Ok(buffer) => Ok(buffer),
+        Err(RecvTimeoutError::Timeout) => Err(()),
+        // The reader thread panicked; treat it as no output.
+        Err(RecvTimeoutError::Disconnected) => Ok(Vec::new()),
+    };
+    // Dropping the handle detaches a stuck reader instead of joining it.
+    drop(handle);
+    output
 }
 
 #[cfg(unix)]
