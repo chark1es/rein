@@ -486,28 +486,39 @@ fn bound_queue(queue: &mut VecDeque<DeliveryJob>) {
 #[derive(Default)]
 struct AccountQueue {
     jobs: VecDeque<DeliveryJob>,
-    /// Whether a worker is draining it. Cleared by the worker's guard if its
-    /// task ends any way but finding the queue empty (it was aborted), so the
-    /// next job starts a new worker instead of waiting in a queue nobody
-    /// drains.
-    running: bool,
+    /// The token of the worker draining it, if any. Cleared by that worker's
+    /// guard if its task ends any way but finding the queue empty (it was
+    /// aborted), so the next job starts a new worker instead of waiting in a
+    /// queue nobody drains.
+    worker: Option<u64>,
 }
 
 /// Marks an account's queue as having no worker if the worker's task ends
 /// without removing it.
+///
+/// It only ever clears its own worker's token: once a worker has removed its
+/// empty queue (disarming the guard under the same lock), a new queue for the
+/// account may already have a new worker, whose token must survive.
 struct WorkerGuard<'a> {
     workers: &'a StdMutex<HashMap<Uuid, AccountQueue>>,
     user_id: Uuid,
+    token: u64,
+    armed: bool,
 }
 
 impl Drop for WorkerGuard<'_> {
     fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
         let mut workers = self
             .workers
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
-        if let Some(queue) = workers.get_mut(&self.user_id) {
-            queue.running = false;
+        if let Some(queue) = workers.get_mut(&self.user_id)
+            && queue.worker == Some(self.token)
+        {
+            queue.worker = None;
         }
     }
 }
@@ -621,6 +632,8 @@ pub struct AlertService {
     /// empty, so the map holds only accounts with deliveries in flight. Each
     /// queue is bounded by [`MAX_QUEUED_JOBS`].
     workers: StdMutex<HashMap<Uuid, AccountQueue>>,
+    /// The token the next delivery worker gets.
+    next_worker: AtomicU64,
     /// How many transitions reached `ingest`, so a relay test can prove a
     /// gated frame never got this far.
     #[cfg(test)]
@@ -646,6 +659,7 @@ impl AlertService {
             pending: Mutex::new(HashMap::new()),
             next_window: AtomicU64::new(0),
             workers: StdMutex::new(HashMap::new()),
+            next_worker: AtomicU64::new(1),
             #[cfg(test)]
             ingested: std::sync::atomic::AtomicUsize::new(0),
         }
@@ -798,20 +812,23 @@ impl AlertService {
             bound_queue(&mut queue.jobs);
         }
         queue.jobs.push_back(job);
-        if queue.running {
+        if queue.worker.is_some() {
             return;
         }
-        queue.running = true;
+        let token = self.next_worker.fetch_add(1, Ordering::Relaxed);
+        queue.worker = Some(token);
         drop(workers);
         let service = Arc::clone(self);
-        tokio::spawn(async move { service.run_worker(user_id).await });
+        tokio::spawn(async move { service.run_worker(user_id, token).await });
     }
 
     /// Drains one account's queue in order, then removes it.
-    async fn run_worker(&self, user_id: Uuid) {
-        let _guard = WorkerGuard {
+    async fn run_worker(&self, user_id: Uuid, token: u64) {
+        let mut guard = WorkerGuard {
             workers: &self.workers,
             user_id,
+            token,
+            armed: true,
         };
         loop {
             let job = {
@@ -825,6 +842,9 @@ impl AlertService {
                 {
                     Some(job) => job,
                     None => {
+                        // Disarmed under the lock that removes the queue: a
+                        // queue made after this is another worker's.
+                        guard.armed = false;
                         workers.remove(&user_id);
                         return;
                     }
@@ -1525,7 +1545,7 @@ mod tests {
                 user_id,
                 AccountQueue {
                     jobs: VecDeque::new(),
-                    running: true,
+                    worker: Some(0),
                 },
             );
         }
@@ -1534,7 +1554,7 @@ mod tests {
             tokio::spawn(async move {
                 let _ = started.send(());
                 let _ = hold.await;
-                service.run_worker(user_id).await;
+                service.run_worker(user_id, 0).await;
             })
         };
         running.await.unwrap();
@@ -1609,7 +1629,7 @@ mod tests {
             user_id,
             AccountQueue {
                 jobs: VecDeque::new(),
-                running: true,
+                worker: Some(0),
             },
         );
         let stuck = {
@@ -1618,6 +1638,8 @@ mod tests {
                 let _guard = WorkerGuard {
                     workers: &service.workers,
                     user_id,
+                    token: 0,
+                    armed: true,
                 };
                 let _ = hold.await;
             })
@@ -1625,7 +1647,7 @@ mod tests {
         tokio::task::yield_now().await;
         stuck.abort();
         let _ = stuck.await;
-        assert!(!service.workers.lock().unwrap()[&user_id].running);
+        assert_eq!(service.workers.lock().unwrap()[&user_id].worker, None);
 
         // The next job starts a new worker, which drains it.
         let (done, finished) = oneshot::channel();
@@ -1647,6 +1669,65 @@ mod tests {
         })
         .await
         .expect("the queue goes once drained");
+    }
+
+    #[tokio::test]
+    async fn a_finished_workers_guard_never_clears_the_next_workers_claim() {
+        let service = offline_service();
+        let user_id = Uuid::now_v7();
+        // Worker A drains its queue and removes it, and before its guard
+        // runs, a new job makes a new queue with worker B.
+        let (done, finished) = oneshot::channel();
+        service.enqueue(
+            user_id,
+            DeliveryJob::Flush {
+                activities: Vec::new(),
+                done: vec![done],
+            },
+        );
+        finished.await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while service.delivery_in_flight(user_id) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        service.workers.lock().unwrap().insert(
+            user_id,
+            AccountQueue {
+                jobs: VecDeque::new(),
+                worker: Some(42),
+            },
+        );
+        // A's guard, even still armed, only clears its own token...
+        drop(WorkerGuard {
+            workers: &service.workers,
+            user_id,
+            token: 1,
+            armed: true,
+        });
+        assert_eq!(service.workers.lock().unwrap()[&user_id].worker, Some(42));
+        // ...and a disarmed one (a clean exit) touches nothing at all.
+        drop(WorkerGuard {
+            workers: &service.workers,
+            user_id,
+            token: 42,
+            armed: false,
+        });
+        assert_eq!(service.workers.lock().unwrap()[&user_id].worker, Some(42));
+        // So the next job joins B's queue instead of starting a second
+        // worker that would pop the same queue out of order.
+        service.enqueue(
+            user_id,
+            DeliveryJob::Flush {
+                activities: Vec::new(),
+                done: Vec::new(),
+            },
+        );
+        let workers = service.workers.lock().unwrap();
+        assert_eq!(workers[&user_id].worker, Some(42));
+        assert_eq!(workers[&user_id].jobs.len(), 1);
     }
 
     #[test]
