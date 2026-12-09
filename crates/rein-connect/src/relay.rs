@@ -416,6 +416,10 @@ pub struct RelayHub {
     /// Holds `/relay` upgrades just after they are counted, for tests.
     #[cfg(test)]
     auth_gate: std::sync::Mutex<Option<AuthGate>>,
+    /// Skips the credential re-check after registering, for unit tests that
+    /// serve sockets without a database.
+    #[cfg(test)]
+    pub(crate) assume_credentials_live: std::sync::atomic::AtomicBool,
 }
 
 /// A test's hold on one publication: `reached` fires once it read its list,
@@ -504,6 +508,8 @@ impl Default for RelayHub {
             sockets: Arc::new(watch::Sender::new(0)),
             #[cfg(test)]
             auth_gate: std::sync::Mutex::default(),
+            #[cfg(test)]
+            assume_credentials_live: std::sync::atomic::AtomicBool::new(false),
         }
     }
 }
@@ -1929,6 +1935,34 @@ async fn upgrade_inner(
     }))
 }
 
+/// Whether a just-registered socket's device and session are still live.
+///
+/// Fails closed: if the database cannot answer (after one retry), the socket
+/// is dropped and its client reconnects with backoff, rather than a socket
+/// that may have been revoked staying up.
+async fn credential_still_live(state: &AppState, device_id: Uuid, session_id: Uuid) -> bool {
+    #[cfg(test)]
+    if state
+        .relay
+        .assume_credentials_live
+        .load(std::sync::atomic::Ordering::Relaxed)
+    {
+        return true;
+    }
+    for attempt in 0..2 {
+        match state.store.credential_live(device_id, session_id).await {
+            Ok(live) => return live,
+            Err(error) => {
+                tracing::warn!(%device_id, %error, attempt, "could not re-check a relay socket's credential");
+                if attempt == 0 {
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                }
+            }
+        }
+    }
+    false
+}
+
 /// The current time at the precision Postgres stores (microseconds), so a
 /// time the relay pushes equals the one `/v1/machines` later reads back.
 fn stored_now() -> DateTime<Utc> {
@@ -2251,17 +2285,7 @@ where
     // socket was registered, so read it again now that the socket is
     // reachable (ADR-127): either that disconnect saw this socket, or it ran
     // after the commit this read sees.
-    let live = state
-        .store
-        .credential_live(device.id, authed.session.id)
-        .await
-        .unwrap_or_else(|error| {
-            // It authenticated against the database moments ago; a read
-            // failing now is the database, not the credential.
-            tracing::warn!(%error, "could not re-check a relay socket's credential");
-            true
-        });
-    if !live {
+    if !credential_still_live(&state, device.id, authed.session.id).await {
         let closed = state.relay.unregister(device.id, connection).await;
         state
             .relay
@@ -2935,11 +2959,17 @@ mod tests {
         let http = reqwest::Client::new();
         let push = Arc::new(FcmClient::new(&config, http.clone()));
         let apns = Arc::new(crate::apns::ApnsClient::new(&config, http.clone()));
+        // These sockets are served without a database to re-check them
+        // against; the one test of that check turns it back on.
+        let relay = Arc::new(RelayHub::new());
+        relay
+            .assume_credentials_live
+            .store(true, std::sync::atomic::Ordering::Relaxed);
         AppState {
             keystore: Keystore::from_config(&config).expect("signing key"),
             envelope: Envelope::from_config(&config).expect("kek"),
             oidc: Arc::new(OidcRegistry::new(Arc::clone(&config)).expect("oidc")),
-            relay: Arc::new(RelayHub::new()),
+            relay,
             rate: Arc::new(RateLimiter::new()),
             replay: Arc::new(ReplayCache::default()),
             alerts: Arc::new(AlertService::new(
@@ -5393,6 +5423,33 @@ mod tests {
                 return;
             }
         }
+    }
+
+    #[tokio::test]
+    async fn a_socket_whose_credential_cannot_be_rechecked_is_dropped() {
+        // No database answers, so the re-check after registering fails
+        // twice: the socket closes rather than staying up unchecked.
+        let state = inert_state();
+        state
+            .relay
+            .assume_credentials_live
+            .store(false, std::sync::atomic::Ordering::Relaxed);
+        let phone = authed("mobile");
+        let device = phone.device.id;
+        let (mut socket, task) = spawn_peer(&state, phone);
+        let end = tokio::time::timeout(Duration::from_secs(10), task)
+            .await
+            .expect("the socket ends")
+            .unwrap();
+        assert_eq!(end, SocketEnd::Released);
+        assert!(!state.relay.online(device).await);
+        assert!(
+            socket
+                .written()
+                .iter()
+                .any(|message| matches!(message, Message::Close(_))),
+            "the client is told to go"
+        );
     }
 
     #[tokio::test(start_paused = true)]

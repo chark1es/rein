@@ -8276,7 +8276,10 @@ desktop shell's log file.
 - **Revocation closes sockets.** `RelayHub::disconnect_devices` drops every socket of the revoked
   devices and every session they are part of, telling each session's other end. `revoke_device`
   calls it for every device it revoked (a computer's desktop app with its daemon), and `logout`
-  for the signing-out device. Before, a revoked device on an open socket kept relaying frames on
+  for the signing-out device. A socket also re-reads its device and session right after it
+  registers, so a revocation that commits while it is connecting still closes it; if the database
+  cannot answer (after one retry) the socket is dropped and its client reconnects, rather than
+  staying up unchecked. Before, a revoked device on an open socket kept relaying frames on
   its open sessions until the daemon dropped the Noise session, a revoked daemon kept sending
   activity frames (phone alerts) and heartbeats, and its machine stayed online; new `Open`s were
   already refused.
@@ -8289,7 +8292,9 @@ desktop shell's log file.
   queue holds 64 jobs, merging adjacent group flushes (dropping the oldest job only when nothing
   merges), and a collecting group holds one entry per thread, at most 256. A worker task that
   ends without emptying its queue (aborted) leaves the queue marked as having no worker, so the
-  next job starts one. The MCP hub's in-flight
+  next job starts one. Each worker holds a token in its queue, and its guard clears only that
+  token (and is disarmed under the lock that removes an emptied queue), so a finished worker can
+  never let a second worker loose on an account whose new queue already has one. The MCP hub's in-flight
   calls are keyed by session and request id and owned by a drop guard; stdio lines, HTTP bodies
   and SSE events from an upstream are capped at 32 MiB. The desktop shell keeps one log handle and
   rotates `shell.log` to `shell.log.1` at 512 KiB as it writes.
