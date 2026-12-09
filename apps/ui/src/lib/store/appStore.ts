@@ -1372,7 +1372,30 @@ function startOrPark(app: ReinClient): void {
 /** Events with the client they came on, so each lands on its own computer. */
 const eventQueue: Array<{ envelope: EventEnvelope; app: ReinClient | null }> = [];
 const appEventListeners = new Set<(event: EventEnvelope) => void>();
-let flushScheduled = false;
+/** The flush waiting to run: on the next frame, or on a timer. */
+let pendingFlush:
+  | { kind: "frame"; handle: number }
+  | { kind: "timer"; handle: ReturnType<typeof setTimeout> }
+  | null = null;
+
+/**
+ * Events queued before a flush runs whether or not a frame comes. A burst
+ * (a replay, a fast stream) folds in slices of at most this many instead of
+ * one long frame.
+ */
+export const EVENT_QUEUE_FLUSH_AT = 512;
+
+/**
+ * How often queued events are folded while the window is hidden. A hidden
+ * or minimised window gets no animation frames, so frames alone would let
+ * the queue grow for as long as it stays away and land in one long frame on
+ * return.
+ */
+export const HIDDEN_FLUSH_MS = 250;
+
+function documentHidden(): boolean {
+  return typeof document !== "undefined" && document.visibilityState === "hidden";
+}
 
 /**
  * Subscribes to raw protocol events before projection.
@@ -1386,18 +1409,52 @@ export function onAppEvent(listener: (event: EventEnvelope) => void): () => void
   return () => appEventListeners.delete(listener);
 }
 
+/**
+ * Folds queued events on the next frame while the window is visible, so a
+ * stream redraws once per frame. A hidden window, which gets no frames, folds
+ * them on a timer instead, and a queue past {@link EVENT_QUEUE_FLUSH_AT} is
+ * folded at once either way.
+ */
 function scheduleFlush(): void {
-  if (flushScheduled) return;
-  flushScheduled = true;
+  const hidden = documentHidden();
+  const full = eventQueue.length >= EVENT_QUEUE_FLUSH_AT;
+  if (hidden && full) {
+    // A background window's timers can be held back for a minute; nothing is
+    // drawn while it is hidden, so the fold runs now and the queue stays short.
+    cancelPendingFlush();
+    flushEvents();
+    return;
+  }
+  const urgent = hidden || full;
+  if (pendingFlush !== null) {
+    // A timer already set runs soon enough; a frame that may never come
+    // (the window was hidden since) or that is too far for this queue is
+    // replaced by one.
+    if (!urgent || pendingFlush.kind === "timer") return;
+    cancelPendingFlush();
+  }
   const run = () => {
-    flushScheduled = false;
+    pendingFlush = null;
     flushEvents();
   };
-  if (typeof requestAnimationFrame === "function") {
-    requestAnimationFrame(run);
-  } else {
-    setTimeout(run, 16);
+  if (!urgent && typeof requestAnimationFrame === "function") {
+    pendingFlush = { kind: "frame", handle: requestAnimationFrame(run) };
+    return;
   }
+  const delay = full ? 0 : hidden ? HIDDEN_FLUSH_MS : 16;
+  pendingFlush = { kind: "timer", handle: setTimeout(run, delay) };
+}
+
+function cancelPendingFlush(): void {
+  if (pendingFlush === null) return;
+  if (pendingFlush.kind === "timer") clearTimeout(pendingFlush.handle);
+  else if (typeof cancelAnimationFrame === "function") cancelAnimationFrame(pendingFlush.handle);
+  pendingFlush = null;
+}
+
+/** Events waiting for the next flush; for tests and budgets. */
+export function queuedEventCountForTests(): number {
+  return eventQueue.length;
 }
 
 /** Exposed for tests and for the pause/resume path. */
