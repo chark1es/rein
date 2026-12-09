@@ -10,6 +10,7 @@
  */
 import { createContext, useContext, useEffect, useState } from "react";
 import type { FsListing, HostId } from "@/gen";
+import { setBounded } from "@/lib/boundedMap";
 import { i18n } from "@/lib/i18n";
 import { getClient } from "@/lib/store/appStore";
 
@@ -153,6 +154,9 @@ type CacheEntry = {
 
 const cache = new Map<string, CacheEntry>();
 
+/** Workspaces whose file index is kept; the least recently indexed goes first. */
+export const WORKSPACE_INDEXES_MAX = 8;
+
 function cacheKey(target: WorkspaceTarget): string {
   return `${target.host}\u0000${target.workspace}`;
 }
@@ -176,19 +180,25 @@ export async function loadWorkspaceFiles(
   if (hit && Date.now() - hit.at < CACHE_TTL_MS) return hit.index;
 
   const pending = walkWorkspace(target, lister);
-  cache.set(key, {
-    index: hit?.index ?? { files: [], truncated: false },
-    at: hit?.at ?? 0,
-    pending,
-  });
+  setBounded(
+    cache,
+    key,
+    { index: hit?.index ?? { files: [], truncated: false }, at: hit?.at ?? 0, pending },
+    WORKSPACE_INDEXES_MAX,
+  );
   try {
     const index = await pending;
-    cache.set(key, { index, at: Date.now(), pending: null });
+    setBounded(cache, key, { index, at: Date.now(), pending: null }, WORKSPACE_INDEXES_MAX);
     return index;
   } catch (error) {
     cache.delete(key);
     throw error;
   }
+}
+
+/** Workspaces indexed; for tests. */
+export function workspaceIndexCount(): number {
+  return cache.size;
 }
 
 /** Clears every indexed workspace; tests use this to start clean. */

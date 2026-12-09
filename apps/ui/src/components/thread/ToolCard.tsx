@@ -24,6 +24,7 @@ import {
 import { useTranslation } from "react-i18next";
 
 import type { ToolCall } from "@/gen";
+import { setBounded } from "@/lib/boundedMap";
 import { toolStatsLabel } from "@/lib/format";
 import { formatDuration } from "@/lib/i18n";
 import { toolFindKey } from "@/lib/threadFind";
@@ -50,6 +51,21 @@ const KIND_ICON: Record<ToolKind, LucideIcon> = {
  */
 const openRows = new Map<string, boolean>();
 
+/**
+ * Rows remembered at most. Far more than any screen of threads shows; the
+ * oldest choice is forgotten first, and its row opens as it would at first.
+ */
+export const OPEN_ROWS_MAX = 2_000;
+
+function rememberRow(key: string, open: boolean): void {
+  setBounded(openRows, key, open, OPEN_ROWS_MAX);
+}
+
+/** Rows remembered; for tests. */
+export function openRowCount(): number {
+  return openRows.size;
+}
+
 /** Forget every remembered row. For tests. */
 export function resetOpenRows() {
   openRows.clear();
@@ -65,10 +81,10 @@ function useOpenRow(key: string, fallback: () => boolean = () => false) {
     open = fallback();
     // A row opened by its fallback stays open until the person closes it,
     // even when what made the fallback true changes later.
-    if (open) openRows.set(key, true);
+    if (open) rememberRow(key, true);
   }
   const toggle = () => {
-    openRows.set(key, !open);
+    rememberRow(key, !open);
     rerender();
   };
   return [open, toggle] as const;
