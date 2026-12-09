@@ -4,15 +4,23 @@
 //! record for relay-owned data. Writes are serialised through a single pool
 //! connection because SQLite has one writer anyway, and that removes the
 //! read-max-then-insert race on sequence assignment.
+//!
+//! A file-backed store runs in write-ahead-log mode with `synchronous=NORMAL`
+//! (ADR-124): a commit appends to the log and does not wait for the disk, and
+//! the log is synced at each checkpoint. A power cut can lose the last commits
+//! (never corrupt the file); a crash of the daemon alone loses nothing. Reads
+//! that only look (replays, pages, searches) can use a small pool of their own,
+//! so they never queue behind a write.
 
 use std::path::Path;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use rein_protocol::ThreadId;
 use sha2::{Digest, Sha384};
 use sqlx::migrate::Migrator;
-use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
+use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
 use sqlx::{SqlitePool, Transaction};
 
 use crate::lifecycle::ThreadEvent;
@@ -57,20 +65,43 @@ async fn restamp_line_ending_checksums(pool: &SqlitePool) -> Result<(), sqlx::Er
     Ok(())
 }
 
+/// How long a connection waits for another writer (or a checkpoint) before a
+/// statement fails with "database is locked".
+const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// How many read-only connections a file-backed store keeps for reads.
+const READ_CONNECTIONS: u32 = 4;
+
 /// Durable SQLite-backed event log.
 #[derive(Debug, Clone)]
 pub struct SqliteEventStore {
     pool: SqlitePool,
+    /// Connections for reads only. A file-backed store has its own few, so a
+    /// replay never waits for a commit; an in-memory store shares `pool`,
+    /// because a second connection would open a different, empty database.
+    reader: SqlitePool,
 }
 
 impl SqliteEventStore {
     /// Opens (or creates) a database file and applies migrations.
+    ///
+    /// The file is switched to write-ahead logging on open, so a database an
+    /// older daemon wrote in rollback mode converts the first time it opens.
     pub async fn connect(path: impl AsRef<Path>) -> Result<Self, StoreError> {
-        let options = SqliteConnectOptions::new()
-            .filename(path)
-            .create_if_missing(true)
-            .foreign_keys(true);
-        Self::from_options(options).await
+        let options = file_options(path.as_ref());
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(options.clone())
+            .await?;
+        Self::migrate(&pool).await?;
+        // Created after the migrations, so a reader never sees a half-built
+        // schema. `query_only` makes a write sent here by mistake fail loudly
+        // instead of racing the writer.
+        let reader = SqlitePoolOptions::new()
+            .max_connections(READ_CONNECTIONS)
+            .connect_with(options.pragma("query_only", "ON"))
+            .await?;
+        Ok(Self { pool, reader })
     }
 
     /// Opens an in-memory database and applies migrations.
@@ -79,17 +110,21 @@ impl SqliteEventStore {
     /// destroyed when the pool recycles a connection.
     pub async fn in_memory() -> Result<Self, StoreError> {
         let options = SqliteConnectOptions::new().in_memory(true);
-        Self::from_options(options).await
-    }
-
-    async fn from_options(options: SqliteConnectOptions) -> Result<Self, StoreError> {
         let pool = SqlitePoolOptions::new()
             .max_connections(1)
             .connect_with(options)
             .await?;
-        restamp_line_ending_checksums(&pool).await?;
-        MIGRATOR.run(&pool).await?;
-        Ok(Self { pool })
+        Self::migrate(&pool).await?;
+        Ok(Self {
+            reader: pool.clone(),
+            pool,
+        })
+    }
+
+    async fn migrate(pool: &SqlitePool) -> Result<(), StoreError> {
+        restamp_line_ending_checksums(pool).await?;
+        MIGRATOR.run(pool).await?;
+        Ok(())
     }
 
     /// Appends `events` inside a caller-owned transaction, so a caller can make
@@ -115,9 +150,31 @@ impl SqliteEventStore {
     }
 
     /// Borrows the underlying pool for projections and diagnostics.
+    ///
+    /// This is the one writer connection: every write goes through it.
     pub fn pool(&self) -> &SqlitePool {
         &self.pool
     }
+
+    /// Borrows the pool for reads that write nothing.
+    ///
+    /// A read here sees every commit the writer finished before it started,
+    /// and never waits for one in progress.
+    pub fn reader(&self) -> &SqlitePool {
+        &self.reader
+    }
+}
+
+/// Connection settings for a database file: write-ahead logging, a commit
+/// that does not wait for the disk, and a bounded wait for the write lock.
+fn file_options(path: &Path) -> SqliteConnectOptions {
+    SqliteConnectOptions::new()
+        .filename(path)
+        .create_if_missing(true)
+        .foreign_keys(true)
+        .journal_mode(SqliteJournalMode::Wal)
+        .synchronous(SqliteSynchronous::Normal)
+        .busy_timeout(BUSY_TIMEOUT)
 }
 
 #[async_trait]
@@ -148,7 +205,7 @@ impl EventStore for SqliteEventStore {
         )
         .bind(thread_id.as_str())
         .bind(after as i64)
-        .fetch_all(&self.pool)
+        .fetch_all(&self.reader)
         .await?;
 
         let mut events = Vec::with_capacity(rows.len());
@@ -248,6 +305,76 @@ mod tests {
         let all = reopened.read_since(&thread, 0).await.unwrap();
         assert_eq!(all.len(), 3, "the log survives a daemon restart");
         assert_eq!(all[2].seq, 3);
+    }
+
+    async fn pragma(pool: &SqlitePool, name: &str) -> String {
+        let row = sqlx::query(&format!("PRAGMA {name}"))
+            .fetch_one(pool)
+            .await
+            .unwrap();
+        use sqlx::Row;
+        row.try_get::<String, _>(0)
+            .or_else(|_| row.try_get::<i64, _>(0).map(|value| value.to_string()))
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_file_store_writes_ahead_and_does_not_wait_for_the_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SqliteEventStore::connect(dir.path().join("events.db"))
+            .await
+            .unwrap();
+        assert_eq!(pragma(store.pool(), "journal_mode").await, "wal");
+        // 1 is NORMAL: a commit is not an fsync.
+        assert_eq!(pragma(store.pool(), "synchronous").await, "1");
+        assert_eq!(pragma(store.pool(), "busy_timeout").await, "5000");
+        assert_eq!(pragma(store.reader(), "journal_mode").await, "wal");
+        assert_eq!(pragma(store.reader(), "query_only").await, "1");
+    }
+
+    #[tokio::test]
+    async fn a_rollback_journal_database_converts_on_open_and_keeps_its_events() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("events.db");
+        let thread = ThreadId::new("th_convert");
+        {
+            // What an older daemon left: the default rollback journal.
+            let options = SqliteConnectOptions::new()
+                .filename(&path)
+                .create_if_missing(true)
+                .journal_mode(SqliteJournalMode::Delete);
+            let pool = SqlitePoolOptions::new()
+                .max_connections(1)
+                .connect_with(options)
+                .await
+                .unwrap();
+            SqliteEventStore::migrate(&pool).await.unwrap();
+            let store = SqliteEventStore {
+                reader: pool.clone(),
+                pool,
+            };
+            assert_eq!(pragma(store.pool(), "journal_mode").await, "delete");
+            store.append(&thread, &events()).await.unwrap();
+            store.pool().close().await;
+        }
+        let store = SqliteEventStore::connect(&path).await.unwrap();
+        assert_eq!(pragma(store.pool(), "journal_mode").await, "wal");
+        assert_eq!(store.read_since(&thread, 0).await.unwrap().len(), 3);
+    }
+
+    #[tokio::test]
+    async fn a_read_sees_a_commit_at_once_and_a_reader_cannot_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SqliteEventStore::connect(dir.path().join("events.db"))
+            .await
+            .unwrap();
+        let thread = ThreadId::new("th_reader");
+        store.append(&thread, &events()).await.unwrap();
+        assert_eq!(store.read_since(&thread, 0).await.unwrap().len(), 3);
+        let write = sqlx::query("DELETE FROM thread_events")
+            .execute(store.reader())
+            .await;
+        assert!(write.is_err(), "the read pool refuses writes");
     }
 
     /// Stamps migration 1 with `checksum`, as another build would have.
