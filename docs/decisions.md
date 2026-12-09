@@ -8143,7 +8143,12 @@ touched paths, Codex's unanswered approvals, memory's write windows) only grew.
   `FsWatch` and the connection's close drop it, and the last lease stops the watcher and its
   thread. `.git`, `node_modules` and a `target` folder with a `Cargo.toml` beside it are never
   reported; on Linux they are not watched at all (one inotify watch per directory, added as
-  directories appear). A `target` in any other project is watched as usual. A lagging subscriber keeps
+  directories appear). A `target` in any other project is watched as usual. The rule is read when
+  a folder is first watched: on Linux, a `target` that existed before its `Cargo.toml` stays
+  watched until the workspace's watcher next starts (events are hints, so this only costs
+  inotify watches), and `target` events on other platforms are judged as they arrive. A PR page
+  reads its checks again after a reconnect, so the new connection listens for the PR and an
+  update sent while the socket was down is not lost. A lagging subscriber keeps
   its watch instead of silently ending it.
 - **Pull-request watches** each keep their own schedule and backoff. A client read renews a watch,
   and the reading connection listens for it while it stays connected: a PR page relies on pushed
