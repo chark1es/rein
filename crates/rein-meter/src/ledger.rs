@@ -188,6 +188,9 @@ pub struct MeterStore {
     /// Test-only: how many `limits` reads were attempted, so a test can prove
     /// the retry actually ran.
     limit_reads: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    /// Test-only: how many schedule rows the due check decoded, so a test can
+    /// prove a finished schedule costs the per-second check nothing.
+    due_rows_read: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     /// Test-only: pauses the next merge save between its read and its writes
     /// (it says so on the first channel and waits on the second), so a test
     /// can record a turn on another connection in between.
@@ -231,6 +234,7 @@ impl MeterStore {
             fail_schedule_reads: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             fail_schedule_queries: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             limit_reads: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            due_rows_read: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         };
         store.ensure_schema().await?;
         Ok(store)
@@ -443,6 +447,14 @@ impl MeterStore {
                 mode_ceiling  TEXT,
                 grant_json    TEXT
             )",
+        )
+        .execute(&self.pool)
+        .await?;
+        // The due check runs every second and only ever wants the live rows;
+        // fired and cancelled ones accumulate, so it must not walk them.
+        sqlx::query(
+            "CREATE INDEX IF NOT EXISTS meter_schedules_due_idx
+             ON meter_schedules (state, resume_at)",
         )
         .execute(&self.pool)
         .await?;
@@ -1126,6 +1138,15 @@ impl MeterStore {
 
     /// Every schedule, soonest first.
     pub async fn schedules(&self) -> Result<Vec<ResumeSchedule>, StoreError> {
+        self.injected_schedule_read_failure()?;
+        let rows = sqlx::query("SELECT * FROM meter_schedules ORDER BY resume_at ASC")
+            .fetch_all(&self.pool)
+            .await?;
+        rows.iter().map(schedule_from_sql).collect()
+    }
+
+    /// The failure a test asked the next schedule read to report, if any.
+    fn injected_schedule_read_failure(&self) -> Result<(), StoreError> {
         if self
             .fail_schedule_reads
             .load(std::sync::atomic::Ordering::SeqCst)
@@ -1137,10 +1158,7 @@ impl MeterStore {
                 "injected schedule read failure".to_owned(),
             ));
         }
-        let rows = sqlx::query("SELECT * FROM meter_schedules ORDER BY resume_at ASC")
-            .fetch_all(&self.pool)
-            .await?;
-        rows.iter().map(schedule_from_sql).collect()
+        Ok(())
     }
 
     /// One schedule by its ledger id, if the row still exists.
@@ -1169,13 +1187,28 @@ impl MeterStore {
     }
 
     /// Schedules due at `now`, soonest first.
+    ///
+    /// Runs every second, so only live rows are read: the index on state
+    /// skips every fired and cancelled schedule. The time is compared after
+    /// decoding, exactly as before, so a stored time in any spelling counts.
     pub async fn due_schedules(
         &self,
         now: DateTime<Utc>,
     ) -> Result<Vec<ResumeSchedule>, StoreError> {
-        Ok(self
-            .schedules()
-            .await?
+        self.injected_schedule_read_failure()?;
+        let rows = sqlx::query(
+            "SELECT * FROM meter_schedules WHERE state IN (?, ?) ORDER BY resume_at ASC",
+        )
+        .bind(state_str(ResumeState::Scheduled))
+        .bind(state_str(ResumeState::Waiting))
+        .fetch_all(&self.pool)
+        .await?;
+        self.due_rows_read
+            .fetch_add(rows.len(), std::sync::atomic::Ordering::Relaxed);
+        Ok(rows
+            .iter()
+            .map(schedule_from_sql)
+            .collect::<Result<Vec<_>, _>>()?
             .into_iter()
             .filter(|schedule| {
                 matches!(
@@ -1619,6 +1652,52 @@ mod tests {
                 .await
                 .unwrap(),
             vec![schedule]
+        );
+    }
+
+    /// The per-second due check reads only live schedules: a history of
+    /// fired and cancelled ones costs it nothing (ADR-124).
+    #[tokio::test]
+    async fn the_due_check_reads_only_live_schedules() {
+        let store = MeterStore::in_memory().await.unwrap();
+        let now = Utc::now();
+        let schedule = |index: usize, state: ResumeState| ResumeSchedule {
+            schedule_id: format!("sched_{index}"),
+            thread_id: ThreadId::new(format!("th_{index}")),
+            scheduled_at: now,
+            resume_at: now - chrono::Duration::seconds(60),
+            attempt: 0,
+            state,
+            reason: "reset".into(),
+            prompt: "continue".into(),
+            mode_ceiling: None,
+            grant: None,
+            failover: None,
+            last_error: None,
+        };
+        for index in 0..200 {
+            let state = if index % 2 == 0 {
+                ResumeState::Fired
+            } else {
+                ResumeState::Cancelled
+            };
+            store.upsert_schedule(&schedule(index, state)).await.unwrap();
+        }
+        let live = schedule(1000, ResumeState::Waiting);
+        store.upsert_schedule(&live).await.unwrap();
+        store
+            .upsert_schedule(&schedule(1001, ResumeState::Scheduled))
+            .await
+            .unwrap();
+
+        let due = store.due_schedules(now).await.unwrap();
+        assert_eq!(due.len(), 2);
+        assert_eq!(
+            store
+                .due_rows_read
+                .load(std::sync::atomic::Ordering::Relaxed),
+            2,
+            "only the two live rows are decoded"
         );
     }
 }

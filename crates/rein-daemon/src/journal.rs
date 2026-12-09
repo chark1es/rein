@@ -1583,6 +1583,19 @@ pub trait Journal: Send + Sync {
         Ok(Vec::new())
     }
 
+    /// Removes thread summaries a later summary of the same thread replaced,
+    /// among the events at or below `through` (ADR-124). At most `limit` are
+    /// removed per call; returns how many were.
+    ///
+    /// A summary is a projection, not history: a client that replays past one
+    /// always reaches the newer summary that replaced it, which is never
+    /// removed. Transcripts never read summaries. The caller keeps recent
+    /// events whole, so a client that was briefly away replays exactly what
+    /// it missed.
+    async fn compact_summaries(&self, _through: u64, _limit: usize) -> Result<u64, JournalError> {
+        Ok(0)
+    }
+
     /// The SQLite pool backing this journal, when it has one.
     ///
     /// Guest links live in the same database file as the thread journal
@@ -1928,6 +1941,16 @@ impl SqliteJournal {
         sqlx::query(
             "CREATE INDEX IF NOT EXISTS idx_daemon_wire_events_thread_seq
              ON daemon_wire_events (thread_id, seq)",
+        )
+        .execute(&self.pool)
+        .await?;
+
+        // Compaction (ADR-124) walks a thread's summaries only, newest last,
+        // so it never reads the streamed text around them.
+        sqlx::query(
+            "CREATE INDEX IF NOT EXISTS idx_daemon_wire_events_summaries
+             ON daemon_wire_events (thread_id, seq)
+             WHERE json_extract(event_json, '$.type') = 'thread_upserted'",
         )
         .execute(&self.pool)
         .await?;
@@ -2808,6 +2831,32 @@ fn turn_index(turns: &mut Vec<JournaledTurn>, turn_id: &rein_protocol::TurnId) -
 
 #[async_trait]
 impl Journal for SqliteJournal {
+    async fn compact_summaries(&self, through: u64, limit: usize) -> Result<u64, JournalError> {
+        // Both conditions repeat the partial index's own `WHERE`, so SQLite
+        // walks only summaries: the outer scan over the index, the newer-one
+        // probe as one index seek per row.
+        let removed = sqlx::query(
+            "DELETE FROM daemon_wire_events
+              WHERE seq IN (
+                SELECT old.seq FROM daemon_wire_events AS old
+                 WHERE json_extract(old.event_json, '$.type') = 'thread_upserted'
+                   AND old.seq <= ?1
+                   AND EXISTS (
+                     SELECT 1 FROM daemon_wire_events AS newer
+                      WHERE newer.thread_id = old.thread_id
+                        AND newer.seq > old.seq
+                        AND json_extract(newer.event_json, '$.type') = 'thread_upserted')
+                 LIMIT ?2)",
+        )
+        .bind(i64::try_from(through).unwrap_or(i64::MAX))
+        .bind(i64::try_from(limit).unwrap_or(i64::MAX))
+        .execute(&self.pool)
+        .await?
+        .rows_affected();
+        WriteCounts::add(&self.counts.pruned_wire_events, removed);
+        Ok(removed)
+    }
+
     fn sql_pool(&self) -> Option<&SqlitePool> {
         Some(&self.pool)
     }
@@ -5445,6 +5494,135 @@ mod tests {
         assert_eq!(
             again.list_threads().await.unwrap()[0].provider_turns,
             loaded.provider_turns
+        );
+    }
+
+    fn summary_for(thread_id: &str, title: &str) -> Event {
+        let mut summary = summary();
+        summary.thread_id = ThreadId::new(thread_id);
+        summary.title = title.into();
+        Event::ThreadUpserted(summary)
+    }
+
+    /// Replaced summaries go; the newest summary of every thread, every other
+    /// event and everything above the horizon stay (ADR-124).
+    #[tokio::test]
+    async fn compaction_removes_only_replaced_summaries_below_the_horizon() {
+        let journal = SqliteJournal::in_memory().await.unwrap();
+        let (one, two) = (meta("th_compact_one"), meta("th_compact_two"));
+        for round in 0..5 {
+            journal
+                .append(
+                    &one,
+                    &[],
+                    &[
+                        delta("th_compact_one", &format!("text {round} ")),
+                        summary_for("th_compact_one", &format!("one {round}")),
+                    ],
+                )
+                .await
+                .unwrap();
+        }
+        journal
+            .append(&two, &[], &[summary_for("th_compact_two", "two")])
+            .await
+            .unwrap();
+        let horizon = journal.head().await.unwrap();
+        journal
+            .append(&one, &[], &[summary_for("th_compact_one", "one late")])
+            .await
+            .unwrap();
+        journal
+            .append(&one, &[], &[summary_for("th_compact_one", "one latest")])
+            .await
+            .unwrap();
+        let head = journal.head().await.unwrap();
+
+        // In batches: the first takes two, the rest the remaining three.
+        assert_eq!(journal.compact_summaries(horizon, 2).await.unwrap(), 2);
+        assert_eq!(journal.compact_summaries(horizon, 100).await.unwrap(), 3);
+        assert_eq!(journal.compact_summaries(horizon, 100).await.unwrap(), 0);
+        assert_eq!(journal.write_counts().pruned_wire_events, 5);
+        assert_eq!(journal.head().await.unwrap(), head, "the head never moves");
+
+        let one_events = journal
+            .read_wire_since(&ThreadId::new("th_compact_one"), 0)
+            .await
+            .unwrap();
+        let text: String = one_events
+            .iter()
+            .filter_map(|wire| match &wire.event {
+                Event::MessageDelta { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(text, "text 0 text 1 text 2 text 3 text 4 ", "no text is lost");
+        let titles: Vec<&str> = one_events
+            .iter()
+            .filter_map(|wire| match &wire.event {
+                Event::ThreadUpserted(summary) => Some(summary.title.as_str()),
+                _ => None,
+            })
+            .collect();
+        // Above the horizon both stay, even though "one late" is replaced.
+        assert_eq!(titles, vec!["one late", "one latest"]);
+        let two_events = journal
+            .read_wire_since(&ThreadId::new("th_compact_two"), 0)
+            .await
+            .unwrap();
+        assert_eq!(two_events.len(), 1, "a thread's only summary stays");
+
+        // A replay from any cursor still ends at each thread's newest summary.
+        let replay = journal.read_wire_since_global(0).await.unwrap();
+        let last_one = replay
+            .iter()
+            .rev()
+            .find_map(|wire| match &wire.event {
+                Event::ThreadUpserted(summary) if summary.thread_id.as_str() == "th_compact_one" => {
+                    Some(summary.title.clone())
+                }
+                _ => None,
+            });
+        assert_eq!(last_one.as_deref(), Some("one latest"));
+    }
+
+    /// The compaction walk reads summaries through their partial index, not
+    /// every streamed delta in the table.
+    #[tokio::test]
+    async fn compaction_walks_the_summary_index() {
+        let journal = SqliteJournal::in_memory().await.unwrap();
+        let rows = sqlx::query(
+            "EXPLAIN QUERY PLAN
+             SELECT old.seq FROM daemon_wire_events AS old
+              WHERE json_extract(old.event_json, '$.type') = 'thread_upserted'
+                AND old.seq <= 10
+                AND EXISTS (
+                  SELECT 1 FROM daemon_wire_events AS newer
+                   WHERE newer.thread_id = old.thread_id
+                     AND newer.seq > old.seq
+                     AND json_extract(newer.event_json, '$.type') = 'thread_upserted')
+              LIMIT 5",
+        )
+        .fetch_all(&journal.pool)
+        .await
+        .unwrap();
+        let details: Vec<String> = rows
+            .iter()
+            .map(|row| row.try_get::<String, _>("detail").unwrap())
+            .collect();
+        assert!(
+            details
+                .iter()
+                .all(|detail| !detail.starts_with("SCAN") || detail.contains("idx_daemon_wire_events_summaries")),
+            "{details:?}"
+        );
+        assert!(
+            details
+                .iter()
+                .filter(|detail| detail.contains("idx_daemon_wire_events_summaries"))
+                .count()
+                >= 2,
+            "{details:?}"
         );
     }
 
