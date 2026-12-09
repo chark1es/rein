@@ -151,3 +151,65 @@ describe("latestForkableTurn", () => {
     expect(latestForkableTurn([settled, moved, switched])).toBe("turn_1");
   });
 });
+
+describe("latestForkableTurn cost", () => {
+  /** Turns whose `forkTurnId` reads are counted. */
+  function counted(count: number): { turns: StreamTurn[]; reads: () => number } {
+    let reads = 0;
+    const turns = Array.from({ length: count }, (_, index) => {
+      const row = turn({ id: `turn_${index}` });
+      Object.defineProperty(row, "forkTurnId", {
+        enumerable: true,
+        get() {
+          reads += 1;
+          return undefined;
+        },
+      });
+      return row;
+    });
+    return { turns, reads: () => reads };
+  }
+
+  it("reads each row a fixed number of times, however long the thread", () => {
+    const { turns, reads } = counted(2_000);
+    expect(latestForkableTurn(turns)).toBe("turn_1999");
+    // A scan per row would read 2,000 × 2,000 times.
+    expect(reads()).toBeLessThanOrEqual(turns.length * 4);
+  });
+
+  it("answers the same rows again without reading them", () => {
+    const { turns, reads } = counted(100);
+    latestForkableTurn(turns);
+    const first = reads();
+    expect(latestForkableTurn(turns)).toBe("turn_99");
+    expect(reads()).toBe(first);
+  });
+});
+
+describe("forkableTurn cost", () => {
+  it("looks a cue's daemon turn up without scanning the rows for every cue", () => {
+    let reads = 0;
+    const counted = (id: string): StreamTurn => {
+      const row = turn({ id: "placeholder" });
+      Object.defineProperty(row, "id", {
+        enumerable: true,
+        get() {
+          reads += 1;
+          return id;
+        },
+      });
+      return row;
+    };
+    const count = 1_000;
+    const cues = Array.from({ length: count }, (_, index) =>
+      cue({ id: `item_${index}`, turnId: `turn_${index}` }),
+    );
+    const turns = [
+      ...cues,
+      ...Array.from({ length: count }, (_, index) => counted(`turn_${index}`)),
+    ];
+    for (const row of cues) expect(forkableTurn(row, turns)).toBe(row.forkTurnId);
+    // One index of the rows, not a scan per cue (1,000 × 1,000 reads).
+    expect(reads).toBeLessThanOrEqual(count * 3);
+  });
+});

@@ -3,7 +3,7 @@ import type { ReinClient } from "@/lib/client/client";
 import { toProtoError } from "@/lib/client/errors";
 import { i18n } from "@/lib/i18n";
 
-import { BinaryKind, binaryRouter } from "./frames";
+import { BinaryKind, binaryRouterFor } from "./frames";
 
 export type DownloadedBlob = {
   bytes: Uint8Array;
@@ -26,7 +26,7 @@ export async function downloadBlob(
   id: AttachmentId,
   options: { thumbnail?: boolean; signal?: AbortSignal; range?: BlobRange } = {},
 ): Promise<DownloadedBlob> {
-  binaryRouter.attach(client);
+  const router = binaryRouterFor(client);
   const response = await client.request({
     type: "get_blob",
     id,
@@ -52,6 +52,9 @@ export async function downloadBlob(
       settled = true;
       if (timer) clearTimeout(timer);
       off();
+      // Chunks still on their way for a finished, cancelled or stalled
+      // download have no one to claim them.
+      router.close(download.stream_id);
       options.signal?.removeEventListener("abort", abort);
       if (error) {
         reject(error);
@@ -72,7 +75,7 @@ export async function downloadBlob(
       return;
     }
 
-    off = binaryRouter.listen(download.stream_id, (frame) => {
+    off = router.listen(download.stream_id, (frame) => {
       if (frame.kind !== BinaryKind.BlobChunk) return;
       if (frame.payload.length > 0) {
         chunks.push(frame.payload.slice());

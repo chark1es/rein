@@ -567,6 +567,36 @@ describe("saving a live view", () => {
     expect(await cache.loadLog("journal:jrn_a", "elsewhere")).toBeNull();
   });
 
+  it("writes only the cursor when nothing in the list changed", async () => {
+    vi.useFakeTimers();
+    const cache = new ThreadCache(memoryBackend());
+    const saveHost = vi.spyOn(cache, "saveHost");
+    const saveCursor = vi.spyOn(cache, "saveCursor");
+    const app = await boot(cache);
+    connect(ready());
+    await flush();
+    fake.cursor.seq = 50;
+    await vi.advanceTimersByTimeAsync(5_000);
+    await flush();
+    expect(saveHost).toHaveBeenCalledTimes(1);
+
+    // Events that moved the cursor but left every summary as it was.
+    fake.cursor.seq = 60;
+    app.store.setState({ ...app.getState() });
+    await vi.advanceTimersByTimeAsync(5_000);
+    await flush();
+    expect(saveHost).toHaveBeenCalledTimes(1);
+    expect(saveCursor).toHaveBeenCalledTimes(1);
+    expect((await cache.loadTarget("machine:m_1"))?.cursor).toBe(60);
+
+    // A changed summary writes the list again.
+    const threads = app.getState().threads;
+    app.store.setState({ ...app.getState(), threads: { ...threads } });
+    await vi.advanceTimersByTimeAsync(5_000);
+    await flush();
+    expect(saveHost).toHaveBeenCalledTimes(2);
+  });
+
   it("saves nothing for a daemon without an identity", async () => {
     vi.useFakeTimers();
     const cache = new ThreadCache(memoryBackend());
@@ -1005,6 +1035,24 @@ describe("reading ahead (ADR-101, round 1)", () => {
     expect(sent("get_thread")).toHaveLength(1);
     expect(app.getState().logs.w0?.loaded).toBe(true);
     expect(Object.keys(app.getState().logs)).toHaveLength(app.OPEN_LOGS_MAX);
+  });
+
+  it("lets go of a saved log once the cap drops it from memory", async () => {
+    vi.useFakeTimers();
+    const ids = listMany(40);
+    const app = await boot(new ThreadCache(memoryBackend()));
+    connect(ready());
+    await flush();
+
+    for (const id of ids) {
+      app.openThread(id);
+      await flush();
+      // Each opened log is written to the saved copy before the next opens.
+      await vi.advanceTimersByTimeAsync(5_000);
+      await flush();
+    }
+    expect(Object.keys(app.getState().logs)).toHaveLength(app.OPEN_LOGS_MAX);
+    expect(app.savedLogRefCountForTests()).toBeLessThanOrEqual(app.OPEN_LOGS_MAX);
   });
 
   it("never counts a thread dropped from the read-ahead set as opened", async () => {

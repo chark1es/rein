@@ -14,6 +14,7 @@ import type {
   HostId,
   ResponseBody,
 } from "@/gen";
+import { setBounded } from "@/lib/boundedMap";
 import { getClient } from "@/lib/store/appStore";
 
 const COMMANDS_TTL_MS = 30_000;
@@ -32,6 +33,9 @@ type Cached<T> = { at: number; value: T } | { at: number; pending: Promise<T> };
 
 const commandCache = new Map<string, Cached<HarnessCommand[]>>();
 const pullCache = new Map<string, Cached<ForgePrSummary[]>>();
+
+/** Harness command lists and pull request lists kept, per cache. */
+export const MENU_CACHE_MAX = 32;
 
 function commandKey(target: CommandTarget): string {
   return JSON.stringify([
@@ -53,10 +57,10 @@ async function readCached<T>(
   if (hit && "value" in hit && Date.now() - hit.at < ttl) return hit.value;
   if (hit && "pending" in hit) return hit.pending;
   const pending = load();
-  cache.set(key, { at: Date.now(), pending });
+  setBounded(cache, key, { at: Date.now(), pending }, MENU_CACHE_MAX);
   try {
     const value = await pending;
-    cache.set(key, { at: Date.now(), value });
+    setBounded(cache, key, { at: Date.now(), value }, MENU_CACHE_MAX);
     return value;
   } catch (error) {
     cache.delete(key);
@@ -196,6 +200,11 @@ export function useWorkspacePulls(
     error: current ? state.error : null,
     loading: enabled && loading,
   };
+}
+
+/** Entries held; for tests. */
+export function menuCacheSizes(): { commands: number; pulls: number } {
+  return { commands: commandCache.size, pulls: pullCache.size };
 }
 
 /** Test hook. */
