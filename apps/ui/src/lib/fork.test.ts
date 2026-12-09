@@ -185,3 +185,31 @@ describe("latestForkableTurn cost", () => {
     expect(reads()).toBe(first);
   });
 });
+
+describe("forkableTurn cost", () => {
+  it("looks a cue's daemon turn up without scanning the rows for every cue", () => {
+    let reads = 0;
+    const counted = (id: string): StreamTurn => {
+      const row = turn({ id: "placeholder" });
+      Object.defineProperty(row, "id", {
+        enumerable: true,
+        get() {
+          reads += 1;
+          return id;
+        },
+      });
+      return row;
+    };
+    const count = 1_000;
+    const cues = Array.from({ length: count }, (_, index) =>
+      cue({ id: `item_${index}`, turnId: `turn_${index}` }),
+    );
+    const turns = [
+      ...cues,
+      ...Array.from({ length: count }, (_, index) => counted(`turn_${index}`)),
+    ];
+    for (const row of cues) expect(forkableTurn(row, turns)).toBe(row.forkTurnId);
+    // One index of the rows, not a scan per cue (1,000 × 1,000 reads).
+    expect(reads).toBeLessThanOrEqual(count * 3);
+  });
+});

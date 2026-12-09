@@ -16,7 +16,7 @@ export function forkableTurn(turn: StreamTurn, turns: StreamTurn[]): string | nu
   if (turn.divider) return null;
   if (turn.forkTurnId) {
     if (turn.imported) return turn.forkTurnId;
-    const daemonTurn = turns.find((candidate) => candidate.id === turn.forkTurnId);
+    const daemonTurn = turnById(turns, turn.forkTurnId);
     if (!daemonTurn || daemonTurn.status === "running") return null;
     return turn.forkTurnId;
   }
@@ -27,6 +27,25 @@ export function forkableTurn(turn: StreamTurn, turns: StreamTurn[]): string | nu
   if (turn.status === "running") return null;
   if (turn.items.length === 0) return null;
   return turn.id;
+}
+
+/**
+ * Each turns array's rows by id (the first row with an id wins, as `find`
+ * would). Every cue row of a thread asks this of the same array, so one
+ * index per array keeps a redraw linear instead of a scan per row.
+ */
+const turnIndexes = new WeakMap<StreamTurn[], Map<string, StreamTurn>>();
+
+function turnById(turns: StreamTurn[], id: string): StreamTurn | undefined {
+  let index = turnIndexes.get(turns);
+  if (!index) {
+    index = new Map();
+    for (const candidate of turns) {
+      if (!index.has(candidate.id)) index.set(candidate.id, candidate);
+    }
+    turnIndexes.set(turns, index);
+  }
+  return index.get(id);
 }
 
 /**
