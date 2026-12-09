@@ -18,12 +18,15 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
 use std::path::Path;
-use std::process::{Child, Command, ExitStatus, Stdio};
+use std::process::{Command, ExitStatus, Stdio};
+use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use rein_protocol::{FsDiffCommit, FsDiffCommitList, FsDiffFile, GitFileStatus};
 
 use super::git::repository_root;
+use crate::process_tree::{ChildTree, Watchdog};
+use crate::worktrees::git;
 use super::line_count::{self, count_lines};
 use super::paths::{FsError, MAX_READ_BYTES, TreeEntry, tree_entry};
 use super::text;
@@ -70,17 +73,45 @@ pub enum Blob {
     Bytes(Vec<u8>),
 }
 
+/// How long one review git call may take before it and everything it
+/// started is ended (ADR-125). Long enough for a large branch diff; a git
+/// that never answers fails the review read instead of holding a thread.
+const REVIEW_GIT_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// The review deadline, or a test's shorter one.
+fn review_timeout() -> Duration {
+    #[cfg(test)]
+    if let Some(limit) = REVIEW_LIMIT.with(std::cell::Cell::get) {
+        return limit;
+    }
+    REVIEW_GIT_TIMEOUT
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Test-only: a shorter [`REVIEW_GIT_TIMEOUT`] on this thread.
+    static REVIEW_LIMIT: std::cell::Cell<Option<Duration>> = const { std::cell::Cell::new(None) };
+}
+
+/// A read-only git in `dir` (see [`git::read_command`]).
+fn git_in(dir: &Path) -> Command {
+    git::read_command(dir)
+}
+
 fn run_git(dir: &Path, args: &[&str]) -> Result<Vec<u8>, FsError> {
-    let output = Command::new("git")
-        .arg("-C")
-        .arg(dir)
-        .args(args)
-        .output()
-        .map_err(|error| FsError::Io(format!("run git: {error}")))?;
-    if output.status.success() {
-        Ok(output.stdout)
+    let (status, stdout, stderr) =
+        git::run_raw_command_with_input(git_in(dir).args(args), None, review_timeout())
+            .map_err(|error| {
+                if git::timed_out(&error) {
+                    FsError::Io(format!("git {} took too long: {error}", args.join(" ")))
+                } else {
+                    FsError::Io(format!("run git: {error}"))
+                }
+            })?;
+    if status.success() {
+        Ok(stdout)
     } else {
-        let message = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+        let message = String::from_utf8_lossy(&stderr).trim().to_owned();
         Err(FsError::Invalid(if message.is_empty() {
             format!("git {} failed", args.join(" "))
         } else {
@@ -90,13 +121,7 @@ fn run_git(dir: &Path, args: &[&str]) -> Result<Vec<u8>, FsError> {
 }
 
 fn run_git_ok(dir: &Path, args: &[&str]) -> Option<Vec<u8>> {
-    let output = Command::new("git")
-        .arg("-C")
-        .arg(dir)
-        .args(args)
-        .output()
-        .ok()?;
-    output.status.success().then_some(output.stdout)
+    git::run_command(git_in(dir).args(args), review_timeout()).ok()
 }
 
 fn text_of(bytes: &[u8]) -> String {
@@ -746,27 +771,17 @@ const BOM_PATHSPEC_CHUNK: usize = 200;
 
 /// Runs one `git cat-file` batch over `specs`, one per line.
 fn cat_file_batch(repo: &Path, mode: &str, specs: &[&str]) -> Option<Vec<u8>> {
-    use std::io::Write;
     if specs.is_empty() {
         return Some(Vec::new());
     }
-    let mut child = Command::new("git")
-        .arg("-C")
-        .arg(repo)
-        .args(["cat-file", mode])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .ok()?;
     let input: String = specs.iter().map(|spec| format!("{spec}\n")).collect();
-    let mut stdin = child.stdin.take()?;
-    // Written from another thread: git answers while it reads, and a full
-    // stdout pipe would otherwise stall both sides.
-    let writer = std::thread::spawn(move || stdin.write_all(input.as_bytes()));
-    let output = child.wait_with_output().ok()?;
-    let _ = writer.join();
-    output.status.success().then_some(output.stdout)
+    let (status, stdout, _) = git::run_raw_command_with_input(
+        git_in(repo).args(["cat-file", mode]),
+        Some(input.as_bytes()),
+        review_timeout(),
+    )
+    .ok()?;
+    status.success().then_some(stdout)
 }
 
 /// Blob sizes for `rev:path` specs, in order, from one `--batch-check`.
@@ -802,7 +817,9 @@ fn blob_sizes(repo: &Path, specs: &[Option<String>]) -> Vec<Size> {
 /// Blob contents for `rev:path` specs, read one at a time from a single
 /// `git cat-file --batch`: only the blob being counted is in memory.
 struct BlobStream {
-    child: std::process::Child,
+    /// Declared first so it is dropped (disarmed) before the tree is ended.
+    _deadline: Watchdog,
+    tree: ChildTree,
     reader: std::io::BufReader<std::process::ChildStdout>,
     writer: Option<std::thread::JoinHandle<()>>,
     broken: bool,
@@ -814,15 +831,18 @@ impl BlobStream {
         if specs.is_empty() {
             return None;
         }
-        let mut child = Command::new("git")
-            .arg("-C")
-            .arg(repo)
-            .args(["cat-file", "--batch"])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .ok()?;
+        let mut tree = git::spawn_tree(
+            git_in(repo)
+                .args(["cat-file", "--batch"])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null()),
+        )
+        .ok()?;
+        // The whole stream shares one deadline: a git that stops answering
+        // ends, the blocked read sees end-of-file, and the rest is unknown.
+        let deadline = tree.watchdog(review_timeout());
+        let child = tree.child();
         let mut stdin = child.stdin.take()?;
         let stdout = child.stdout.take()?;
         let input: String = specs.iter().map(|spec| format!("{spec}\n")).collect();
@@ -831,7 +851,8 @@ impl BlobStream {
             let _ = stdin.write_all(input.as_bytes());
         });
         Some(Self {
-            child,
+            _deadline: deadline,
+            tree,
             reader: std::io::BufReader::new(stdout),
             writer: Some(writer),
             broken: false,
@@ -877,8 +898,7 @@ impl BlobStream {
 
 impl Drop for BlobStream {
     fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        self.tree.kill();
         if let Some(writer) = self.writer.take() {
             let _ = writer.join();
         }
@@ -955,28 +975,27 @@ fn take_untracked_paths<R: Read>(
 ///
 /// Git may close stdout a moment before it exits. Killing a process that is
 /// already finishing would report a signal death for a listing that succeeded,
-/// so a complete listing is always waited for.
-fn finish_listing(child: &mut Child, truncated: bool) -> std::io::Result<ExitStatus> {
+/// so a complete listing is always waited for (its watchdog bounds the wait).
+fn finish_listing(tree: &mut ChildTree, truncated: bool) -> std::io::Result<ExitStatus> {
     if truncated {
-        let _ = child.kill();
+        tree.kill();
     }
-    child.wait()
+    tree.wait()
 }
 
 /// The untracked files inside `prefix`, and whether the cap cut the list.
 fn untracked_changes(repo: &Path, prefix: &str) -> Result<(Vec<RawChange>, bool), FsError> {
-    let mut child = Command::new("git")
-        .arg("-C")
-        .arg(repo)
-        .args(["ls-files", "--others", "--exclude-standard", "-z"])
-        // Never the daemon's own stdin, the desktop app's control channel
-        // (ADR-099).
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|error| FsError::Io(format!("run git: {error}")))?;
-    let scanned = child
+    let mut tree = git::spawn_tree(
+        git_in(repo)
+            .args(["ls-files", "--others", "--exclude-standard", "-z"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null()),
+    )
+    .map_err(|error| FsError::Io(format!("run git: {error}")))?;
+    // A listing that never ends is cut at the deadline (ADR-125).
+    let deadline = tree.watchdog(review_timeout());
+    let scanned = tree
+        .child()
         .stdout
         .take()
         .ok_or_else(|| FsError::Io("git ls-files produced no output to read".into()))
@@ -985,7 +1004,13 @@ fn untracked_changes(repo: &Path, prefix: &str) -> Result<(Vec<RawChange>, bool)
                 .map_err(|error| FsError::Io(format!("read git ls-files: {error}")))
         });
     let truncated = matches!(&scanned, Ok((_, true)));
-    let status = finish_listing(&mut child, truncated);
+    let status = finish_listing(&mut tree, truncated);
+    if deadline.fired() {
+        return Err(FsError::Io(
+            "git ls-files --others took too long in this repository.".into(),
+        ));
+    }
+    drop(deadline);
     let (paths, truncated) = scanned?;
     if !truncated {
         if let Ok(status) = status {
@@ -1384,22 +1409,66 @@ mod tests {
         // Stands in for git: writes its list, closes stdout, then takes a
         // moment to exit. Killing it in that gap would report a signal death
         // for a listing that was already complete.
-        let mut child = Command::new("sh")
-            .arg("-c")
-            .arg("printf 'a\\000b\\000'; exec 1>&-; sleep 0.2; exit 0")
-            .stdout(Stdio::piped())
-            .spawn()
-            .expect("spawn a stand-in for git");
-        let stdout = child.stdout.take().expect("stdout");
+        let mut tree = ChildTree::spawn(
+            Command::new("sh")
+                .arg("-c")
+                .arg("printf 'a\\000b\\000'; exec 1>&-; sleep 0.2; exit 0")
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped()),
+            Command::spawn,
+        )
+        .expect("spawn a stand-in for git");
+        let stdout = tree.child().stdout.take().expect("stdout");
         let (paths, truncated) = take_untracked_paths(stdout, "").expect("scan");
         assert_eq!(paths, vec!["a".to_owned(), "b".to_owned()]);
         assert!(!truncated);
 
-        let status = finish_listing(&mut child, truncated).expect("reap");
+        let status = finish_listing(&mut tree, truncated).expect("reap");
         assert!(
             status.success(),
             "a listing that closed its own stdout was killed: {status:?}"
         );
+    }
+
+    /// Points this thread's git at a script that never answers, with a short
+    /// review deadline, for the length of `body`.
+    #[cfg(unix)]
+    fn with_hung_git<T>(body: impl FnOnce(&Path) -> T) -> T {
+        use std::io::Write as _;
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().expect("dir");
+        let program = dir.path().join("hung-git");
+        {
+            let mut file = std::fs::File::create(&program).expect("script");
+            file.write_all(b"#!/bin/sh\nexec sleep 30\n").expect("write");
+            file.sync_all().expect("sync");
+        }
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        git::GIT_PROGRAM.with(|slot| *slot.borrow_mut() = Some(program));
+        REVIEW_LIMIT.with(|limit| limit.set(Some(Duration::from_millis(200))));
+        let out = body(dir.path());
+        REVIEW_LIMIT.with(|limit| limit.set(None));
+        git::GIT_PROGRAM.with(|slot| *slot.borrow_mut() = None);
+        out
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn every_review_git_call_ends_at_its_deadline() {
+        with_hung_git(|dir| {
+            let started = std::time::Instant::now();
+            let error = run_git(dir, &["rev-parse", "HEAD"]).expect_err("no answer");
+            assert!(format!("{error:?}").contains("took too long"), "{error:?}");
+            assert_eq!(run_git_ok(dir, &["rev-parse", "HEAD"]), None);
+            assert_eq!(cat_file_batch(dir, "--batch-check", &["HEAD"]), None);
+            let mut stream = BlobStream::open(dir, &["HEAD:a".to_owned()]).expect("spawned");
+            assert_eq!(stream.next(), None, "the stream ends at its deadline");
+            drop(stream);
+            let listing = untracked_changes(dir, "").expect_err("cut at the deadline");
+            assert!(format!("{listing:?}").contains("took too long"), "{listing:?}");
+            let elapsed = started.elapsed();
+            assert!(elapsed < Duration::from_secs(10), "took {elapsed:?}");
+        });
     }
 
     #[test]
