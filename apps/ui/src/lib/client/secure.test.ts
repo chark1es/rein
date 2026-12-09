@@ -5,9 +5,12 @@ import { fileURLToPath } from "node:url";
 import { describe, expect, it, vi } from "vitest";
 
 import {
+  ACTIVE_TICK_WINDOW_MS,
   createSecureTransportFactory,
   directEndpointUrl,
   ensureDeviceIdentity,
+  HIDDEN_TICK_MS,
+  IDLE_TICK_MS,
   kindForEndpoint,
   normalizeSecureUrl,
   noSecurePathClose,
@@ -56,13 +59,15 @@ type FakeCore = {
   calls: Array<[string, ...unknown[]]>;
   /** Runs inside `path_closed`, like the engine ending the session there. */
   onPathClosed?: () => void;
+  /** How many times the adapter ticked the core. */
+  ticks: number;
 };
 
 const cores = vi.hoisted(() => [] as FakeCore[]);
 
 vi.mock("@/gen/transport-wasm/rein_transport_wasm", () => ({
   connect: (json: string) => {
-    const core: FakeCore = { config: JSON.parse(json), callbacks: {}, calls: [] };
+    const core: FakeCore = { config: JSON.parse(json), callbacks: {}, calls: [], ticks: 0 };
     cores.push(core);
     const record =
       (name: string) =>
@@ -76,7 +81,9 @@ vi.mock("@/gen/transport-wasm/rein_transport_wasm", () => ({
     return {
       status_json: () => "{}",
       send: record("send"),
-      tick: () => undefined,
+      tick: () => {
+        core.ticks += 1;
+      },
       path_open: record("path_open"),
       path_closed: (...args: unknown[]) => {
         core.calls.push(["path_closed", ...args]);
@@ -876,6 +883,60 @@ describe("secure transport on resume (ADR-113)", () => {
 
   const answer = (socket: FakeSocket) => socket.onmessage?.({ data: new ArrayBuffer(8) });
   const added = (core: FakeCore) => core.calls.filter(([name]) => name === "add_path");
+
+  it("ticks the core fast only while frames move, slower when quiet or hidden", async () => {
+    await withSockets(async () => {
+      let visibility: DocumentVisibilityState = "visible";
+      vi.stubGlobal("document", {
+        get visibilityState() {
+          return visibility;
+        },
+      });
+      try {
+        vi.useFakeTimers({
+          toFake: [
+            "setTimeout",
+            "clearTimeout",
+            "setInterval",
+            "clearInterval",
+            "Date",
+            "performance",
+          ],
+        });
+        const { transport, core } = await established("test.tick.idle");
+        // Just set up: fast.
+        expect(transport.tickDelayForTests()).toBe(50);
+
+        // A quiet minute wakes the page at the idle rate, not 20 times a second.
+        await vi.advanceTimersByTimeAsync(ACTIVE_TICK_WINDOW_MS);
+        const before = core.ticks;
+        await vi.advanceTimersByTimeAsync(60_000);
+        expect(transport.tickDelayForTests()).toBe(IDLE_TICK_MS);
+        expect(core.ticks - before).toBeLessThanOrEqual(60_000 / IDLE_TICK_MS + 1);
+
+        // A frame out brings the fast tick back at once.
+        transport.send("{}");
+        expect(transport.tickDelayForTests()).toBe(50);
+        await vi.advanceTimersByTimeAsync(ACTIVE_TICK_WINDOW_MS + IDLE_TICK_MS);
+        expect(transport.tickDelayForTests()).toBe(IDLE_TICK_MS);
+
+        // A frame in does too.
+        (core.callbacks.frame as (value: string) => void)("{}");
+        expect(transport.tickDelayForTests()).toBe(50);
+
+        // Hidden and quiet: slower still.
+        visibility = "hidden";
+        await vi.advanceTimersByTimeAsync(ACTIVE_TICK_WINDOW_MS + IDLE_TICK_MS);
+        expect(transport.tickDelayForTests()).toBe(HIDDEN_TICK_MS);
+
+        transport.close();
+        expect(transport.tickDelayForTests()).toBeNull();
+      } finally {
+        vi.useRealTimers();
+        vi.unstubAllGlobals();
+      }
+    });
+  });
 
   it("dials nothing more when the socket answers within 150 ms (140 ms)", async () => {
     await withSockets(async () => {
