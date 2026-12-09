@@ -1130,6 +1130,46 @@ pub fn is_linked_worktree(workspace: &Path) -> bool {
     norm(&workspace.join(dir)) != norm(&workspace.join(common))
 }
 
+/// The top level of the checkout at `workspace` when it is a linked
+/// worktree, else `None`: [`is_linked_worktree`] then [`toplevel`], asked of
+/// git in one call (ADR-125).
+///
+/// The three paths come back one per line. A path holding a newline would
+/// make that ambiguous, so any answer that is not exactly three lines (or a
+/// failure, as in a bare repository, which has no top level) is asked again
+/// the separate, byte-exact way.
+pub fn linked_toplevel(workspace: &Path) -> Option<PathBuf> {
+    let combined = run_bytes_with_timeout(
+        workspace,
+        ["rev-parse", "--git-dir", "--git-common-dir", "--show-toplevel"],
+        OBSERVATION_GIT_TIMEOUT,
+    )
+    .ok()
+    .and_then(|mut bytes| {
+        if bytes.last() == Some(&b'\n') {
+            bytes.pop();
+        }
+        let text = String::from_utf8(bytes).ok()?;
+        let lines: Vec<&str> = text.split('\n').collect();
+        match lines.as_slice() {
+            [dir, common, top] => Some((
+                PathBuf::from(dir),
+                PathBuf::from(common),
+                PathBuf::from(top),
+            )),
+            _ => None,
+        }
+    });
+    match combined {
+        Some((dir, common, top)) => {
+            (norm(&workspace.join(dir)) != norm(&workspace.join(common))).then(|| norm(&top))
+        }
+        None => is_linked_worktree(workspace)
+            .then(|| toplevel(workspace))
+            .flatten(),
+    }
+}
+
 /// One complete pre-turn checkpoint of a worktree.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Checkpoint {

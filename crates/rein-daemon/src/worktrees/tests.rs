@@ -4241,6 +4241,69 @@ async fn an_owned_row_whose_recorded_path_became_a_symlink_is_never_followed() {
     let _ = threads.interrupt(&parent).await;
 }
 
+/// One listing's git cost is paid once for a burst of requests, and a repeat
+/// while nothing changed costs no git at all (ADR-125). The numbers are the
+/// ones `docs/performance.md` records.
+#[tokio::test]
+async fn a_burst_of_worktree_listings_runs_git_once() {
+    let fixture = Fixture::new();
+    let checkouts: Vec<PathBuf> = (0..3)
+        .map(|n| fixture.add_worktree(&format!("wt-burst-{n}"), &format!("burst-{n}")))
+        .collect();
+    let (tracker, threads, _subagents) =
+        managers(&fixture, vec![Arc::new(FakeHarness::new())]).await;
+    for checkout in &checkouts {
+        let thread = start_thread(&threads, checkout, "look around").await;
+        wait_idle(&threads, &thread).await;
+    }
+    let root = fixture.root.path();
+    let spawned = || git::spawns_under(root);
+
+    // The per-workspace probe: one git where it used to take three.
+    let before = spawned();
+    assert!(git::is_linked_worktree(&checkouts[0]));
+    assert!(git::toplevel(&checkouts[0]).is_some());
+    let separate = spawned() - before;
+    let before = spawned();
+    assert_eq!(git::linked_toplevel(&checkouts[0]), Some(checkouts[0].clone()));
+    let combined = spawned() - before;
+    assert_eq!((separate, combined), (3, 1));
+    assert_eq!(git::linked_toplevel(&fixture.repo), None, "the main checkout");
+
+    let before = spawned();
+    let first = tracker.list().await;
+    let one = spawned() - before;
+    assert_eq!(first.len(), 3, "{first:?}");
+    assert!(one > 0);
+
+    // Ten windows ask at once: one computation between them.
+    tracker.invalidate_listing();
+    let before = spawned();
+    let answers =
+        futures::future::join_all((0..10).map(|_| tracker.list())).await;
+    let burst = spawned() - before;
+    assert!(answers.iter().all(|answer| answer == &first));
+    assert_eq!(burst, one, "ten concurrent listings cost one listing's git");
+
+    // Settings opened again a moment later: nothing changed, no git.
+    let before = spawned();
+    assert_eq!(tracker.list().await, first);
+    assert_eq!(spawned() - before, 0);
+
+    // A thread starting changes what the listing reads: it is computed again
+    // at once, without waiting for the reuse window to pass.
+    let busy = start_thread(&threads, &checkouts[1], "again").await;
+    wait_idle(&threads, &busy).await;
+    let before = spawned();
+    let again = tracker.list().await;
+    assert!(spawned() - before > 0, "a changed thread list computes afresh");
+    assert_eq!(again.len(), 3);
+    eprintln!(
+        "worktree listing git spawns: one listing {one}, ten concurrent {burst} (was {}), repeat 0 (was {one}); workspace probe {combined} (was {separate})",
+        one * 10
+    );
+}
+
 #[tokio::test]
 async fn a_bulk_clear_skips_a_row_that_became_a_thread_workspace() {
     let fixture = Fixture::new();
