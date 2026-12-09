@@ -10,6 +10,7 @@ import {
   hostKeyFor,
   jsonBytes,
   savedLogFrom,
+  savedTurnStats,
   ThreadCache,
 } from "./threadCache";
 
@@ -351,6 +352,27 @@ describe("savedLogFrom", () => {
     expect(saved?.log.truncated).toBe(true);
     expect(saved?.log.nextSeq).toBe(99);
     expect(saved?.log.turns.map((kept) => kept.id)).toEqual(["t7", "t8", "t9"]);
+  });
+
+  it("counts exactly the bytes it saves, whole or trimmed", () => {
+    const turns = Array.from({ length: 6 }, (_, index) => turn(`t${index}`, "y".repeat(300)));
+    const whole = savedLogFrom(log(turns));
+    expect(whole?.bytes).toBe(jsonBytes(whole?.log));
+    const trimmed = savedLogFrom(log(turns), jsonBytes(whole?.log) - 10);
+    expect(trimmed?.log.truncated).toBe(true);
+    expect(trimmed?.bytes).toBe(jsonBytes(trimmed?.log));
+  });
+
+  it("redacts only the turns that changed since the last save", () => {
+    const turns = Array.from({ length: 200 }, (_, index) => turn(`t${index}`, "z".repeat(100)));
+    savedLogFrom(log(turns));
+    const before = savedTurnStats.redacted;
+    // A streamed token replaces the newest turn only (copy-on-write).
+    const streamed = [...turns.slice(0, -1), turn("t199", "z".repeat(101))];
+    const saved = savedLogFrom(log(streamed));
+    expect(savedTurnStats.redacted - before).toBe(1);
+    expect(saved?.log.turns).toHaveLength(200);
+    expect(saved?.bytes).toBe(jsonBytes(saved?.log));
   });
 
   it("saves nothing when the newest turn alone is over the budget", () => {

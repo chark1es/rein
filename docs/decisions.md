@@ -8164,3 +8164,52 @@ record.
 **Rejected.** Killing idle sessions that cannot resume (the next message would start a blank
 conversation); a TTL with no renewal on read (an open PR page would stop updating); deleting
 snapshot blobs by scanning without a lock (a capture can reuse a blob the scan judged unused).
+
+## ADR-126: The app stays light when left open for days
+
+**Status:** Accepted (2026-12-08).
+
+**Problem.** The UI is left open for days on desktops and phones. An audit found state that grew
+with time rather than with what is on screen: the attachment frame router held up to 1,024 frames
+of every binary stream nobody listened to, terminal output included, forever, and bound only the
+first client; the event queue flushed only on animation frames, which a hidden window never gets;
+the saved-copy bookkeeping kept a reference to every log ever saved; the IDE kept file contents of
+every workspace; and several small maps (tool rows, menu caches, file indexes, chip listeners,
+attachment trays) grew by one entry per thread or workspace seen. Some hot paths ran per flush for
+nothing: `latestForkableTurn` was quadratic and ran in the closed command palette, the 5-second
+cache save redacted and stringified the whole transcript, and the secure transport ticked every
+50 ms per connection whatever was happening.
+
+**Decision.**
+
+- **Binary frames.** Each connection has its own router (`binaryRouterFor(client)`), so a replaced
+  client or a second computer routes its own streams. Only blob chunks and acks are held for a
+  stream with no listener, at most 1,024 per stream, 2,048 frames and 32 MB per connection, for
+  10 seconds; a finished, cancelled or stalled transfer drops its leftovers at once.
+- **Event queue.** Visible, it folds once per animation frame as before. Hidden, it folds on a
+  250 ms timer, and at 512 queued events it folds at once (synchronously while hidden, since a
+  background window's timers can be held back for a minute).
+- **Saved copy.** A saved-log mark is dropped with its log. Each turn's redacted form and size is
+  cached by turn identity (the projection is copy-on-write, ADR-114), so a save while streaming
+  redacts one turn and never stringifies the transcript as a whole; its byte count is exact. When
+  only the journal cursor moved, only the host row's cursor is written, not the list.
+- **IDE.** The four most recently used workspaces keep everything; older ones keep their tabs,
+  choices and unsaved edits and read files again when opened; past 24 the oldest without an
+  unsaved edit is forgotten.
+- **Secure transport.** The core ticks every 50 ms while frames move (5 seconds after the last
+  one) and during setup, every 250 ms (the engine's probe interval) when quiet, and every 500 ms
+  when quiet and hidden, still well inside the 1.5 s path timeout. P5 may expose the engine's next
+  deadline later; the tick can then follow it.
+- **Terminal.** Before the attach, only terminal output of this terminal's stream is held, at most
+  512 frames, and nothing after a failed open; a view that unmounts while `terminal_open` is in
+  flight closes the terminal it opened.
+- **Smaller.** `latestForkableTurn` is one pass and memoised per turns array; the closed palette
+  keeps its last values. Clocks tick only while a countdown shows and stop while hidden; settings
+  pages' polls, the host update probe and the latency ping pause while hidden and catch up on
+  return. Notification seeding skips an unchanged thread map. Tool rows (2,000), menu caches (32),
+  file indexes (8), empty chip lists and empty attachment trays are bounded or dropped.
+
+**Rejected.** Pausing the notification host poll while hidden: host-offline alerts exist for
+exactly that time. Dropping a workspace's unsaved edits to save memory. A fixed slow transport
+tick: delayed acks (40 ms) and retransmits (250 ms) need the fast tick while data moves.
+

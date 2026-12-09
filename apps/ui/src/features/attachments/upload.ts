@@ -4,7 +4,7 @@ import { toProtoError } from "@/lib/client/errors";
 import { formatNumber, i18n } from "@/lib/i18n";
 
 import { blake3Hex, chunkBytes, MAX_ATTACHMENT_BYTES } from "./chunker";
-import { BinaryKind, binaryRouter, encodeFrame } from "./frames";
+import { BinaryKind, binaryRouterFor, encodeFrame } from "./frames";
 
 export type UploadPhase =
   | "queued"
@@ -185,7 +185,8 @@ export class AttachmentUploader {
     readonly file: File,
   ) {
     this.snapshot = createUploadSnapshot(file.size);
-    binaryRouter.attach(client);
+    // Listen from the start: an ack can overtake the reply naming its stream.
+    binaryRouterFor(client);
   }
 
   get name(): string {
@@ -325,7 +326,8 @@ export class AttachmentUploader {
 
       const startSeq = this.snapshot.nextSeq;
       const chunks = chunkBytes(this.bytes, chunkSize);
-      const off = binaryRouter.listen(streamId, (frame) => {
+      const router = binaryRouterFor(this.client);
+      const off = router.listen(streamId, (frame) => {
         if (frame.kind !== BinaryKind.Ack) return;
         const waiter = this.ackWaiters.get(`${frame.streamId}:${frame.seq}`);
         if (waiter) waiter();
@@ -351,6 +353,7 @@ export class AttachmentUploader {
         }
       } finally {
         off();
+        router.close(streamId);
       }
 
       this.transition({ type: "commit_started" });

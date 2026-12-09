@@ -18,6 +18,7 @@ import { absoluteDateTime } from "@/lib/format";
 import { formatRelativeTime } from "@/lib/i18n";
 import { useApp } from "@/lib/store/appStore";
 import { cn } from "@/lib/utils";
+import { visibleInterval } from "@/lib/visibleInterval";
 import {
   levelDescription,
   levelLabel,
@@ -199,8 +200,8 @@ export function AccessSettings() {
   useEffect(() => {
     if (!online) return;
     void loadAccess();
-    const timer = window.setInterval(() => void loadAccess(true), 3000);
-    return () => window.clearInterval(timer);
+    // Polls only while the page is on screen; showing it again reads at once.
+    return visibleInterval(() => void loadAccess(true), 3000);
   }, [online]);
 
   if (!online) {

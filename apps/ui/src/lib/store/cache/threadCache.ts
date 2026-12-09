@@ -211,6 +211,7 @@ function savedItem(item: TurnItem): TurnItem {
 }
 
 function savedTurn(turn: StreamTurn): StreamTurn {
+  savedTurnStats.redacted += 1;
   const changes = turn.changes && {
     ...turn.changes,
     note: turn.changes.note === null ? null : redactSecrets(turn.changes.note),
@@ -223,6 +224,39 @@ function savedTurn(turn: StreamTurn): StreamTurn {
   };
   return { ...turn, items: turn.items.map(savedItem), changes };
 }
+
+/**
+ * Each turn as saved, with its JSON size, by the turn's identity. The
+ * projection is copy-on-write (ADR-114): a turn no event touched is the same
+ * object, so a save while a reply streams redacts and sizes only the turn
+ * that changed, not the whole transcript.
+ */
+const savedTurns = new WeakMap<StreamTurn, { turn: StreamTurn; bytes: number }>();
+
+function savedTurnSized(turn: StreamTurn): { turn: StreamTurn; bytes: number } {
+  let saved = savedTurns.get(turn);
+  if (!saved) {
+    const redacted = savedTurn(turn);
+    saved = { turn: redacted, bytes: jsonBytes(redacted) };
+    savedTurns.set(turn, saved);
+  }
+  return saved;
+}
+
+/** Each summary as saved, by identity: only rows that changed are redacted again. */
+const savedSummaries = new WeakMap<ThreadSummary, ThreadSummary>();
+
+function savedSummaryOnce(summary: ThreadSummary): ThreadSummary {
+  let saved = savedSummaries.get(summary);
+  if (!saved) {
+    saved = savedSummary(summary);
+    savedSummaries.set(summary, saved);
+  }
+  return saved;
+}
+
+/** Turns redacted for a save so far; for tests. */
+export const savedTurnStats = { redacted: 0 };
 
 /** A summary as it is saved: its title can be the first words of a prompt. */
 export function savedSummary(summary: ThreadSummary): ThreadSummary {
@@ -271,26 +305,33 @@ export function savedLogFrom(
     guestRequests: [],
     cutTurns: log.cutTurns,
   };
-  let turns = log.turns.map(savedTurn);
-  let saved: SavedLog = { ...base, turns, truncated: false };
-  let bytes = jsonBytes(saved);
-  if (bytes <= budget) return { log: saved, bytes };
+  const sized = log.turns.map(savedTurnSized);
+  const turns = sized.map((entry) => entry.turn);
+  // JSON joins array items with commas, so the whole size is the frame's
+  // plus each turn's: the transcript is never stringified as one.
+  const turnsBytes = (from: number) => {
+    let total = Math.max(0, sized.length - from - 1);
+    for (let index = from; index < sized.length; index += 1) total += sized[index]?.bytes ?? 0;
+    return total;
+  };
+  const whole = jsonBytes({ ...base, turns: [], truncated: false }) + turnsBytes(0);
+  if (whole <= budget) return { log: { ...base, turns, truncated: false }, bytes: whole };
 
-  // Keep the newest turns that fit. Sizing each turn once keeps this linear.
+  // Keep the newest turns that fit.
   const fixed = jsonBytes({ ...base, turns: [], truncated: true });
   let total = fixed;
-  let first = turns.length;
+  let first = sized.length;
   while (first > 0) {
-    const size = jsonBytes(turns[first - 1]) + 1;
+    const size = (sized[first - 1]?.bytes ?? 0) + (first === sized.length ? 0 : 1);
     if (total + size > budget) break;
     total += size;
     first -= 1;
   }
-  if (first === turns.length) return null;
-  turns = turns.slice(first);
-  saved = { ...base, turns, truncated: true };
-  bytes = jsonBytes(saved);
-  return { log: saved, bytes };
+  if (first === sized.length) return null;
+  return {
+    log: { ...base, turns: turns.slice(first), truncated: true },
+    bytes: fixed + turnsBytes(first),
+  };
 }
 
 /** The newest `limit` summaries, most recently active first. */
@@ -413,6 +454,29 @@ export class ThreadCache {
   }
 
   /**
+   * Moves a saved host's cursor on when its list did not change: only the
+   * small host row is written, never the list again.
+   */
+  saveCursor(
+    hostKey: string,
+    cursor: number,
+    stillWanted: () => boolean = () => true,
+  ): Promise<void> {
+    return this.serial(async () => {
+      if (!stillWanted()) return;
+      const row = await this.backend.get<HostRow>("hosts", hostKey);
+      if (!row) return;
+      const now = this.now();
+      await this.backend.put("hosts", {
+        ...row,
+        cursor,
+        savedAt: now,
+        usedAt: now,
+      } satisfies HostRow);
+    });
+  }
+
+  /**
    * Saves opened threads' logs for a host already saved with {@link saveHost}.
    * A log that no longer fits its budget is removed rather than kept stale.
    */
@@ -452,7 +516,7 @@ export class ThreadCache {
    * `listThreads` of them and within `listBytes`, with their sequences.
    */
   private listWithin(snapshot: HostSnapshot): ListRow {
-    let threads = newestThreads(snapshot.threads, this.limits.listThreads).map(savedSummary);
+    let threads = newestThreads(snapshot.threads, this.limits.listThreads).map(savedSummaryOnce);
     const build = (kept: ThreadSummary[]): ListRow => {
       const ids = new Set(kept.map((thread) => thread.thread_id));
       const threadSeqs: Record<ThreadId, number> = {};

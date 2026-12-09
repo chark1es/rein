@@ -271,6 +271,12 @@ export function subscribeReferences(key: string, listener: Listener): () => void
   set.add(listener);
   return () => {
     set?.delete(listener);
+    // The last composer showing this draft left: forget its set, and an
+    // empty list too (storage has nothing for it, so a later read is free).
+    if (set && set.size === 0 && listeners.get(key) === set) {
+      listeners.delete(key);
+      if (memory.get(key) === EMPTY) memory.delete(key);
+    }
   };
 }
 
@@ -288,6 +294,11 @@ if (typeof window !== "undefined") {
     memory.delete(event.key);
     for (const listener of listeners.get(event.key) ?? []) listener();
   });
+}
+
+/** Drafts with listeners and drafts held in memory; for tests. */
+export function referenceMemorySizes(): { listeners: number; memory: number } {
+  return { listeners: listeners.size, memory: memory.size };
 }
 
 /** Test hook: forget what this module read. */
