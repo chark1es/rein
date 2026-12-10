@@ -108,6 +108,24 @@ pub struct SkillsService {
     content_keys: Mutex<HashMap<String, String>>,
     /// How the background sync paces itself.
     timing: SyncTiming,
+    /// skills.sh package adds whose CLI is still running.
+    packages_running: std::sync::atomic::AtomicUsize,
+}
+
+/// Counts one running package add for as long as it lives.
+struct PackageRun<'a>(&'a std::sync::atomic::AtomicUsize);
+
+impl<'a> PackageRun<'a> {
+    fn start(counter: &'a std::sync::atomic::AtomicUsize) -> Self {
+        counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Self(counter)
+    }
+}
+
+impl Drop for PackageRun<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
 }
 
 /// How the background sync paces itself.
@@ -225,6 +243,7 @@ impl SkillsService {
             npx: Mutex::new(None),
             content_keys: Mutex::new(HashMap::new()),
             timing: SyncTiming::default(),
+            packages_running: std::sync::atomic::AtomicUsize::new(0),
         })
     }
 
@@ -704,7 +723,12 @@ impl SkillsService {
                 .iter()
                 .filter_map(|harness| skillssh::agent_name(*harness))
                 .collect();
-            let installed = cli.add(&package, &skills, &agents).await?;
+            let installed = {
+                // While the CLI writes into the shared folder (up to minutes)
+                // the periodic scan stays away from half-written folders.
+                let _running = PackageRun::start(&self.packages_running);
+                cli.add(&package, &skills, &agents).await?
+            };
             let _fs = self.fs.lock().await;
             let lock = self
                 .skills_sh_lock
@@ -724,7 +748,24 @@ impl SkillsService {
                         skill_path: entry.and_then(|entry| entry.skill_path.clone()),
                     },
                 };
-                summaries.push(self.add_loaded(loaded, &detected).await?);
+                // The CLI already rewrote its folder: a newer version of a
+                // skill rein has is an update, not a conflict.
+                match self
+                    .registry
+                    .find_by_name(&loaded.bundle.manifest.name)
+                    .await?
+                {
+                    Some(existing) if existing.version != loaded.bundle.version() => {
+                        let record = self
+                            .registry
+                            .update(&existing.id, &loaded.bundle, &loaded.source, Utc::now())
+                            .await?;
+                        self.reconcile_skill_locked(&record.id).await?;
+                        self.emit_changed();
+                        summaries.push(self.summary_now(&record.id).await?);
+                    }
+                    _ => summaries.push(self.add_loaded(loaded, &detected).await?),
+                }
             }
             return Ok((summaries, SkillPackageTool::Npx));
         }
@@ -1481,6 +1522,15 @@ impl SkillsService {
 
     /// One periodic rescan, skipped while another change holds the folders.
     async fn scan_tick(&self) {
+        // A package add is writing into the shared folder; the next tick
+        // scans once it is done.
+        if self
+            .packages_running
+            .load(std::sync::atomic::Ordering::SeqCst)
+            > 0
+        {
+            return;
+        }
         let Ok(_fs) = self.fs.try_lock() else {
             return;
         };

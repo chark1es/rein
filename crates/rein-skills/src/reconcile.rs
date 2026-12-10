@@ -1697,8 +1697,11 @@ mod tests {
 printf '%s\n' "$@" > "$HOME/npx-args"
 name=web-design-guidelines
 mkdir -p "$HOME/.agents/skills/$name" "$HOME/.claude/skills"
-printf -- '---\nname: %s\ndescription: Review UI code\n---\n\nBody\n' "$name" > "$HOME/.agents/skills/$name/SKILL.md"
-ln -s "../../.agents/skills/$name" "$HOME/.claude/skills/$name"
+body=$(cat "$HOME/npx-body" 2>/dev/null || echo Body)
+rm -rf "$HOME/.agents/skills/$name"
+mkdir -p "$HOME/.agents/skills/$name"
+printf -- '---\nname: %s\ndescription: Review UI code\n---\n\n%s\n' "$name" "$body" > "$HOME/.agents/skills/$name/SKILL.md"
+[ -e "$HOME/.claude/skills/$name" ] || ln -s "../../.agents/skills/$name" "$HOME/.claude/skills/$name"
 printf '{"version":3,"skills":{"%s":{"source":"vercel-labs/agent-skills","skillPath":"skills/%s/SKILL.md"}}}' "$name" "$name" > "$HOME/.agents/.skill-lock.json"
 echo 'Installation Summary'
 printf '[\n {"name": "%s", "status": "installed", "path": "%s"}\n]\n' "$name" "$HOME/.agents/skills/$name"
@@ -1958,5 +1961,58 @@ printf '[\n {"name": "%s", "status": "installed", "path": "%s"}\n]\n' "$name" "$
             "theirs"
         );
         assert!(is_link(&home.claude("unslop")), "the link is untouched");
+    }
+
+    // R1 P2-4: adding a package again after it moved on is an update; the
+    // CLI already rewrote its folder.
+    #[tokio::test]
+    async fn re_adding_a_newer_package_updates_instead_of_conflicting() {
+        let home = home().await;
+        let bin = tempfile::tempdir().unwrap();
+        home.service.set_npx(Some(fake_npx(bin.path())));
+        let skills = ["web-design-guidelines".to_owned()];
+        let (first, _) = home
+            .service
+            .add_package("vercel-labs/agent-skills", &skills)
+            .await
+            .unwrap();
+        std::fs::write(home.path("npx-body"), "Body v2").unwrap();
+        let (second, _) = home
+            .service
+            .add_package("vercel-labs/agent-skills", &skills)
+            .await
+            .unwrap();
+        assert_eq!(second[0].id, first[0].id);
+        assert_ne!(second[0].version, first[0].version);
+        assert!(home.service.conflicts().await.unwrap().is_empty());
+        seen_once_everywhere(&second[0]);
+    }
+
+    // R1 P2-5: the periodic scan stays out of the shared folder while the
+    // skills CLI is still writing into it.
+    #[tokio::test]
+    async fn the_scan_waits_while_a_package_add_runs() {
+        let home = home().await;
+        let running = crate::PackageRun::start(&home.service.packages_running);
+        write_skill(&home.shared("half"), "half", "being written");
+        home.service.scan_tick().await;
+        assert!(
+            home.service
+                .registry
+                .find_by_name("half")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        drop(running);
+        home.service.scan_tick().await;
+        assert!(
+            home.service
+                .registry
+                .find_by_name("half")
+                .await
+                .unwrap()
+                .is_some()
+        );
     }
 }
