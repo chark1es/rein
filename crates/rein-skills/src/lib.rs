@@ -1,11 +1,13 @@
-//! Skills: one registry per user, content-addressed versions, per-harness
-//! installers and cross-machine sync.
+//! Skills: one registry per user, content-addressed versions, placement in
+//! every harness's skill folders and cross-machine sync.
 //!
 //! The crate is deliberately split into small modules:
 //! - [`frontmatter`] reads the flat YAML head of `SKILL.md`;
 //! - [`model`] canonicalises a directory into a bundle and a version hash;
 //! - [`store`] keeps metadata in SQLite and bytes under `skills/bundles`;
-//! - [`install`] owns the four harness layouts and the `.rein-managed` marker;
+//! - [`install`] owns the harness layouts and the file operations in them;
+//! - [`placement`] decides where a skill goes so each harness sees it once;
+//! - [`skillssh`] runs the skills.sh CLI (`npx skills add`) and reads its lock;
 //! - [`import`] previews and commits skills already on disk;
 //! - [`secret`] refuses to upload credentials;
 //! - [`sync`] speaks the connect push/pull protocol;
@@ -13,8 +15,8 @@
 //!   is on (ADR-076).
 //!
 //! [`SkillsService`] is the object the daemon holds. It is the only place that
-//! mutates the registry and installed copies, so every change emits exactly one
-//! `skills_changed` notification (ADR-034, ADR-035).
+//! mutates the registry and the harness folders, so every change emits one
+//! `skills_changed` notification (ADR-034, ADR-035, ADR-130).
 
 #![deny(missing_docs)]
 
@@ -24,23 +26,27 @@ pub mod import;
 pub mod install;
 pub mod managed;
 pub mod model;
+pub mod placement;
+mod reconcile;
 pub mod secret;
+pub mod skillssh;
 pub mod source;
 pub mod store;
 pub mod sync;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::Duration;
 
 use chrono::Utc;
 use rein_protocol::{
     HarnessKind, HostId, SkillConflict, SkillConflictResolution, SkillDetail, SkillDiff,
-    SkillDisabledAction, SkillForeignEntry, SkillForeignKind, SkillImportPreview,
-    SkillInstallState, SkillInventory, SkillManagedAction, SkillManagedChoice, SkillManagedPreview,
-    SkillSource, SkillSummary, SkillSyncState, SkillSyncStatus,
+    SkillDisabledAction, SkillForeignEntry, SkillForeignKind, SkillImportPreview, SkillInventory,
+    SkillManagedAction, SkillManagedChoice, SkillManagedPreview, SkillPackageEntry,
+    SkillPackageTool, SkillSource, SkillSummary, SkillSyncState, SkillSyncStatus,
 };
-use tokio::sync::broadcast;
+use tokio::sync::{Notify, broadcast};
 
 pub use error::SkillError;
 pub use install::{ManagedMarker, SkillLayout, detect_layouts};
@@ -49,6 +55,19 @@ pub use sync::SkillSyncApi;
 
 /// Crate name, used by skeleton tests and startup diagnostics.
 pub const CRATE_NAME: &str = "rein-skills";
+
+/// How long after a change the daemon waits before syncing, so a burst of
+/// changes is pushed once.
+pub const SYNC_DEBOUNCE: Duration = Duration::from_secs(2);
+/// How often the daemon syncs when nothing changed.
+pub const SYNC_PERIOD: Duration = Duration::from_secs(5 * 60);
+/// First retry after the relay could not be reached; doubles up to
+/// [`SYNC_MAX_BACKOFF`].
+pub const SYNC_FIRST_BACKOFF: Duration = Duration::from_secs(30);
+/// Longest wait between retries while offline.
+pub const SYNC_MAX_BACKOFF: Duration = Duration::from_secs(10 * 60);
+/// Every how many maintenance ticks the harness folders are rescanned.
+const SCAN_EVERY_TICKS: u64 = 2;
 
 /// A change the daemon should forward to subscribed clients.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -63,8 +82,15 @@ pub enum SkillNotice {
 pub struct SkillsService {
     registry: store::Registry,
     layouts: Vec<SkillLayout>,
+    /// The shared `~/.agents/skills` folder, when any harness reads it.
+    shared: Option<PathBuf>,
+    /// The skills.sh CLI's lock file.
+    skills_sh_lock: Option<PathBuf>,
+    /// Whether folder links work on this computer.
+    links: bool,
     machine_id: String,
     host: HostId,
+    data_dir: PathBuf,
     sync_api: Option<Arc<dyn SkillSyncApi>>,
     notify: broadcast::Sender<SkillNotice>,
     status: RwLock<SkillSyncStatus>,
@@ -72,6 +98,14 @@ pub struct SkillsService {
     /// Serialises every change to the harness directories, so the managed
     /// sweep never sees a copy whose install row is not written yet.
     fs: tokio::sync::Mutex<()>,
+    /// Never two syncs at once.
+    sync_gate: tokio::sync::Mutex<()>,
+    /// Wakes the background sync after a registry change.
+    sync_wake: Notify,
+    /// `npx` for skills.sh packages; `None` falls back to git.
+    npx: Mutex<Option<PathBuf>>,
+    /// Content keys by version, for twin detection.
+    content_keys: Mutex<HashMap<String, String>>,
 }
 
 impl std::fmt::Debug for SkillsService {
@@ -94,10 +128,16 @@ impl SkillsService {
         let home = home_dir().ok_or_else(|| {
             SkillError::InvalidSource("could not resolve the user home directory".to_owned())
         })?;
-        Self::with_layouts(data_dir, host, detect_layouts(&home, None), sync_api).await
+        let mut service =
+            Self::with_layouts(data_dir, host, detect_layouts(&home, None), sync_api).await?;
+        service.skills_sh_lock = Some(install::skills_sh_lock(&home));
+        *service.npx.get_mut().unwrap_or_else(|p| p.into_inner()) = skillssh::find_npx();
+        Ok(service)
     }
 
     /// Opens the registry with explicit layouts (tests and alternate homes).
+    /// The shared folder is the one the layouts name; the skills.sh lock file
+    /// sits next to it, and `npx` is not used until [`Self::set_npx`].
     pub async fn with_layouts(
         data_dir: &Path,
         host: HostId,
@@ -123,17 +163,39 @@ impl SkillsService {
         } else {
             signed_out_status(&idle)
         };
+        let shared = layouts
+            .iter()
+            .find_map(|layout| layout.shared_root.clone());
+        let skills_sh_lock = shared
+            .as_ref()
+            .and_then(|shared| shared.parent())
+            .map(|agents| agents.join(".skill-lock.json"));
+        let links = install::links_work(&data_dir.join("skills").join(".link-probe"));
         Ok(Self {
             registry,
             layouts,
+            shared,
+            skills_sh_lock,
+            links,
             machine_id,
             host,
+            data_dir: data_dir.to_path_buf(),
             sync_api,
             notify,
             status: RwLock::new(status),
             stash: managed::Stash::new(data_dir),
             fs: tokio::sync::Mutex::new(()),
+            sync_gate: tokio::sync::Mutex::new(()),
+            sync_wake: Notify::new(),
+            npx: Mutex::new(None),
+            content_keys: Mutex::new(HashMap::new()),
         })
+    }
+
+    /// Uses `program` as `npx` for skills.sh packages (`None`: rein's git
+    /// download).
+    pub fn set_npx(&self, program: Option<PathBuf>) {
+        *self.npx.lock().unwrap_or_else(|p| p.into_inner()) = program;
     }
 
     /// Subscribes to change notifications.
@@ -165,7 +227,8 @@ impl SkillsService {
     }
 
     /// Re-reads the connect session and, when sign-in changed since the last
-    /// look, publishes the new status. Returns the current status.
+    /// look, publishes the new status. Returns the current status. Signing in
+    /// starts a sync.
     pub fn refresh_session(&self) -> SkillSyncStatus {
         let signed_in = self.signed_in();
         let current = self.sync_status();
@@ -183,6 +246,9 @@ impl SkillsService {
         };
         self.set_status(next.clone());
         self.emit_sync(next.clone());
+        if signed_in {
+            self.sync_wake.notify_one();
+        }
         next
     }
 
@@ -230,23 +296,16 @@ impl SkillsService {
         self.list().await
     }
 
-    /// The registry and the install matrix.
+    /// The registry, what each harness sees, duplicates and sync state.
     pub async fn list(&self) -> Result<SkillInventory, SkillError> {
         let records = self.registry.list().await?;
         let installs = self.registry.installs(&self.machine_id).await?;
         let conflicts = self.registry.conflicts().await?;
-        let mut skills = Vec::with_capacity(records.len());
-        for record in &records {
-            let skill_conflicts = conflicts
-                .iter()
-                .filter(|conflict| conflict.conflict.skill_id == record.id)
-                .count() as u32;
-            let mut states = Vec::with_capacity(self.layouts.len());
-            for layout in &self.layouts {
-                states.push(self.install_state(layout, record, &installs));
-            }
-            skills.push(record.summary(states, skill_conflicts));
-        }
+        let disk = self.disk().await?;
+        let skills = records
+            .iter()
+            .map(|record| self.summary_with(&disk, record, &installs, &conflicts))
+            .collect();
         Ok(SkillInventory {
             skills,
             harnesses: self
@@ -263,7 +322,25 @@ impl SkillsService {
                         .project_root
                         .as_ref()
                         .map(|path| path.display().to_string()),
-                    also_reads: layout.also_reads.clone(),
+                    also_reads: self
+                        .layouts
+                        .iter()
+                        .filter(|other| {
+                            other.harness != layout.harness
+                                && other.user_root.as_ref().is_some_and(|root| {
+                                    layout
+                                        .reads_other
+                                        .iter()
+                                        .any(|read| install::same_dir(read, root))
+                                })
+                        })
+                        .map(|other| other.harness)
+                        .collect(),
+                    reads: layout
+                        .reads()
+                        .iter()
+                        .map(|path| path.display().to_string())
+                        .collect(),
                 })
                 .collect(),
             sync: Some(self.refresh_session()),
@@ -273,54 +350,35 @@ impl SkillsService {
                 .stash
                 .list()
                 .iter()
+                .filter(|record| record.hidden_for.is_none())
                 .map(managed::StashRecord::to_entry)
                 .collect(),
+            shared_root: self.shared.as_ref().map(|path| path.display().to_string()),
+            links: self.links,
+            duplicates: self.duplicates(&disk, &records),
+            twins: self.twins(&records).await,
         })
     }
 
-    fn install_state(
+    fn summary_with(
         &self,
-        layout: &SkillLayout,
+        disk: &reconcile::Disk,
         record: &store::SkillRecord,
         installs: &[store::InstallRow],
-    ) -> SkillInstallState {
-        let row = installs
+        conflicts: &[store::ConflictRow],
+    ) -> SkillSummary {
+        let count = conflicts
             .iter()
-            .find(|row| row.skill_id == record.id && row.harness == layout.harness);
-        let candidate = row
-            .filter(|row| !row.path.is_empty())
-            .map(|row| PathBuf::from(&row.path))
-            .or_else(|| {
-                let name = install::skill_dir_name(&record.name).ok()?;
-                layout.user_root.as_ref().map(|root| root.join(name))
-            });
-        let marker = candidate.as_deref().and_then(install::read_marker);
-        let managed = marker
-            .as_ref()
-            .is_some_and(|marker| marker.skill_id == record.id);
-        let installed = candidate.as_deref().is_some_and(|path| path.is_dir())
-            && (managed
-                || layout.user_root.as_ref().is_some_and(|root| {
-                    candidate
-                        .as_deref()
-                        .is_some_and(|path| path.starts_with(root))
-                }));
-        SkillInstallState {
-            harness: layout.harness,
-            installed,
-            managed,
-            enabled: row.is_some_and(|row| row.enabled),
-            version: marker.as_ref().map(|marker| marker.version.clone()),
-            path: installed.then(|| {
-                candidate
-                    .as_ref()
-                    .map(|path| path.display().to_string())
-                    .unwrap_or_default()
-            }),
-        }
+            .filter(|conflict| conflict.conflict.skill_id == record.id)
+            .count() as u32;
+        let states = self.install_states(disk, record, installs);
+        let mut summary = record.summary(states, count);
+        summary.skills_sh = self.skills_sh_source(disk, &record.name);
+        summary
     }
 
-    /// Adds a skill and installs it into the selected harnesses.
+    /// Adds a skill and turns it on for the selected harnesses (off for the
+    /// other detected ones; none selected adds it to the registry only).
     pub async fn add(
         &self,
         source: &SkillSource,
@@ -385,17 +443,24 @@ impl SkillsService {
                     .await?
             }
         };
-
-        for harness in harnesses {
-            self.install_into(*harness, &record, &loaded.bundle).await?;
+        for layout in &self.layouts {
+            self.registry
+                .set_install(
+                    &record.id,
+                    layout.harness,
+                    &self.machine_id,
+                    "",
+                    harnesses.contains(&layout.harness),
+                    now,
+                )
+                .await?;
         }
+        self.reconcile_skill_locked(&record.id).await?;
         self.emit_changed();
-        let installs = self.registry.installs(&self.machine_id).await?;
-        let conflicts = self.registry.conflicts().await?;
-        self.summary(&record, &installs, &conflicts)
+        self.summary_now(&record.id).await
     }
 
-    /// Replaces the current version and refreshes managed copies.
+    /// Replaces the current version and refreshes rein's copies.
     pub async fn update(
         &self,
         skill_id: &str,
@@ -405,52 +470,70 @@ impl SkillsService {
         let loaded = source::load_source_async(source).await?;
         let _fs = self.fs.lock().await;
         if loaded.bundle.version() == existing.version {
-            return self.summary_now(&existing).await;
+            return self.summary_now(&existing.id).await;
         }
         let record = self
             .registry
             .update(skill_id, &loaded.bundle, &loaded.source, Utc::now())
             .await?;
-        self.reinstall_enabled(&record, &loaded.bundle).await?;
+        self.reconcile_skill_locked(&record.id).await?;
         self.emit_changed();
-        self.summary_now(&record).await
+        self.summary_now(&record.id).await
     }
 
-    /// Removes a skill and only its managed copies.
+    /// Removes a skill: rein's copies and links are deleted (when rein can
+    /// rebuild them), anyone else's folder is set aside and listed under
+    /// Moved aside, and the registry row becomes a tombstone that sync
+    /// carries to other machines.
     pub async fn remove(&self, skill_id: &str) -> Result<(), SkillError> {
         let _fs = self.fs.lock().await;
         let record = self.registry.get(skill_id).await?;
-        self.uninstall_managed(&record.id).await?;
-        self.registry.remove(&record.id, Utc::now()).await?;
+        let now = Utc::now();
+        for layout in &self.layouts {
+            self.registry
+                .set_install(&record.id, layout.harness, &self.machine_id, "", false, now)
+                .await?;
+        }
+        self.reconcile_skill_locked(&record.id).await?;
+        self.drop_placements_locked(&record.id).await?;
+        for layout in &self.layouts {
+            self.registry
+                .clear_install(&record.id, layout.harness, &self.machine_id)
+                .await?;
+        }
+        self.registry.remove(&record.id, now).await?;
         self.emit_changed();
         Ok(())
     }
 
-    /// Removes every managed copy of one skill on this machine. A copy rein
-    /// cannot rebuild is set aside instead of deleted.
-    async fn uninstall_managed(&self, skill_id: &str) -> Result<(), SkillError> {
-        let installs = self.registry.installs(&self.machine_id).await?;
-        for row in installs.iter().filter(|row| row.skill_id == skill_id) {
-            if let Some(root) = self
-                .layout(row.harness)
-                .and_then(|layout| layout.user_root.clone())
-                && let Err(error) = self.drop_copy(&root, row.harness, skill_id).await
-            {
-                tracing::warn!(
-                    skill = %skill_id,
-                    harness = ?row.harness,
-                    %error,
-                    "could not remove an installed copy"
-                );
-            }
+    /// Turns one skill on (every detected harness sees it exactly once) or
+    /// off (none does) on this machine.
+    pub async fn set_on(&self, skill_id: &str, on: bool) -> Result<SkillSummary, SkillError> {
+        let _fs = self.fs.lock().await;
+        let record = self.registry.get(skill_id).await?;
+        let now = Utc::now();
+        if on {
+            self.restore_hidden_locked(&record.id).await?;
+        }
+        for layout in &self.layouts {
             self.registry
-                .clear_install(skill_id, row.harness, &self.machine_id)
+                .set_install(
+                    &record.id,
+                    layout.harness,
+                    &self.machine_id,
+                    "",
+                    on && layout.detected,
+                    now,
+                )
                 .await?;
         }
-        Ok(())
+        self.reconcile_skill_locked(&record.id).await?;
+        self.emit_changed();
+        self.summary_now(&record.id).await
     }
 
-    /// Enables or disables one harness for one skill.
+    /// Turns one skill on or off for one harness on this machine (the
+    /// per-harness choice in the details dialog).
     pub async fn set_enabled(
         &self,
         skill_id: &str,
@@ -459,40 +542,220 @@ impl SkillsService {
     ) -> Result<SkillSummary, SkillError> {
         let _fs = self.fs.lock().await;
         let record = self.registry.get(skill_id).await?;
-        let layout = self
-            .layout(harness)
-            .cloned()
-            .ok_or_else(|| SkillError::InvalidSource(format!("{harness:?} is not installed")))?;
-        let root = layout.user_root.as_ref().ok_or_else(|| {
-            SkillError::InvalidSource(format!("{harness:?} has no user skill directory"))
-        })?;
-        let now = Utc::now();
+        if self.layout(harness).is_none() {
+            return Err(SkillError::InvalidSource(format!(
+                "{harness:?} is not installed"
+            )));
+        }
         if enabled {
-            let bundle = self.registry.bundle(&record.version).await?;
-            let copy = self.place_copy(root, harness, &record.id, &bundle).await?;
-            self.registry
-                .set_install(
-                    &record.id,
-                    harness,
-                    &self.machine_id,
-                    &copy.path.display().to_string(),
-                    true,
-                    now,
-                )
-                .await?;
-        } else {
-            let outcome = self.drop_copy(root, harness, &record.id).await?;
-            let path = outcome
-                .path
-                .as_ref()
-                .map(|path| path.display().to_string())
-                .unwrap_or_default();
-            self.registry
-                .set_install(&record.id, harness, &self.machine_id, &path, false, now)
-                .await?;
+            // What the switch set aside comes back; the placement then sets
+            // aside again only what is still off.
+            self.restore_hidden_locked(&record.id).await?;
+        }
+        self.registry
+            .set_install(&record.id, harness, &self.machine_id, "", enabled, Utc::now())
+            .await?;
+        self.reconcile_skill_locked(&record.id).await?;
+        self.emit_changed();
+        self.summary_now(&record.id).await
+    }
+
+    /// Keeps one folder of a duplicated skill: every other folder with that
+    /// name is removed when rein placed it (and can rebuild it) and set aside
+    /// otherwise. A kept folder with another version becomes the registry
+    /// version.
+    pub async fn resolve_duplicate(
+        &self,
+        name: &str,
+        keep_path: &str,
+    ) -> Result<SkillInventory, SkillError> {
+        {
+            let _fs = self.fs.lock().await;
+            let disk = self.disk().await?;
+            let keep = disk
+                .entries
+                .iter()
+                .find(|entry| entry.name == name && entry.path.display().to_string() == keep_path)
+                .cloned()
+                .ok_or_else(|| SkillError::NotFound(keep_path.to_owned()))?;
+            for entry in disk
+                .entries
+                .iter()
+                .filter(|entry| entry.name == name && entry.identity != keep.identity)
+            {
+                match disk.placements.get(&entry.path.display().to_string()) {
+                    Some(row) => self.remove_placed(&entry.path, row).await?,
+                    None => {
+                        install::remove_marker(&entry.path).ok();
+                        self.stash_path(&entry.path, &entry.readers)?;
+                    }
+                }
+            }
+            let now = Utc::now();
+            if let Some(record) = self.registry.find_by_name(name).await?
+                && keep.version.as_deref() != Some(record.version.as_str())
+            {
+                let bundle = model::read_bundle(&keep.path)?;
+                let source = match disk.lock.get(name) {
+                    Some(lock) if keep.shared => SkillSource::SkillsSh {
+                        package: lock.source.clone(),
+                        skill: name.to_owned(),
+                        skill_path: lock.skill_path.clone(),
+                    },
+                    _ => record.source.clone(),
+                };
+                self.registry
+                    .update(&record.id, &bundle, &source, now)
+                    .await?;
+            }
+            if let Some(record) = self.registry.find_by_name(name).await? {
+                self.reconcile_skill_locked(&record.id).await?;
+            } else {
+                self.reconcile_all_locked().await?;
+            }
         }
         self.emit_changed();
-        self.summary_now(&record).await
+        self.list().await
+    }
+
+    /// The skills a skills.sh package offers.
+    pub async fn list_package(&self, package: &str) -> Result<Vec<SkillPackageEntry>, SkillError> {
+        let package = skillssh::validate_package(package)?;
+        if let Some(cli) = self.cli() {
+            match cli.list(&package).await {
+                Ok(entries) if !entries.is_empty() => return Ok(entries),
+                Ok(_) => {}
+                Err(error) => tracing::info!(%error, "skills CLI listing failed; trying git"),
+            }
+        }
+        let checkout = self.clone_package(&package).await?;
+        let found = skillssh::find_in_repo(&checkout.dir, &[]);
+        let entries = found
+            .into_iter()
+            .map(|(name, path)| SkillPackageEntry {
+                description: model::read_bundle(&path)
+                    .map(|bundle| bundle.manifest.description)
+                    .unwrap_or_default(),
+                name,
+            })
+            .collect();
+        Ok(entries)
+    }
+
+    /// Installs skills from a skills.sh package with the real CLI (so the
+    /// layout matches `npx skills add` in a terminal), or with rein's git
+    /// download when Node.js is missing, and turns them on.
+    pub async fn add_package(
+        &self,
+        package: &str,
+        skills: &[String],
+    ) -> Result<(Vec<SkillSummary>, SkillPackageTool), SkillError> {
+        let package = skillssh::validate_package(package)?;
+        let skills: Vec<String> = skills
+            .iter()
+            .map(|skill| skillssh::validate_skill(skill))
+            .collect::<Result<_, _>>()?;
+        let detected = self.detected_harnesses();
+        if let Some(cli) = self.cli() {
+            let agents: Vec<&str> = detected
+                .iter()
+                .filter_map(|harness| skillssh::agent_name(*harness))
+                .collect();
+            let installed = cli.add(&package, &skills, &agents).await?;
+            let _fs = self.fs.lock().await;
+            let lock = self
+                .skills_sh_lock
+                .as_deref()
+                .map(skillssh::read_lock)
+                .unwrap_or_default();
+            let mut summaries = Vec::new();
+            for skill in installed {
+                let bundle = model::read_bundle(&skill.path)?;
+                let entry = lock.get(&skill.name);
+                let loaded = source::LoadedSource {
+                    bundle,
+                    source: SkillSource::SkillsSh {
+                        package: entry.map_or_else(|| package.clone(), |entry| entry.source.clone()),
+                        skill: skill.name.clone(),
+                        skill_path: entry.and_then(|entry| entry.skill_path.clone()),
+                    },
+                };
+                summaries.push(self.add_loaded(loaded, &detected).await?);
+            }
+            return Ok((summaries, SkillPackageTool::Npx));
+        }
+        let checkout = self.clone_package(&package).await?;
+        let found = skillssh::find_in_repo(&checkout.dir, &skills);
+        if found.is_empty() {
+            return Err(SkillError::InvalidSource(format!(
+                "{package} has no skill {}",
+                if skills.is_empty() {
+                    String::new()
+                } else {
+                    skills.join(", ")
+                }
+            )));
+        }
+        if skills.is_empty() && found.len() > 1 {
+            return Err(SkillError::InvalidSource(format!(
+                "{package} has {} skills; choose which to add",
+                found.len()
+            )));
+        }
+        let _fs = self.fs.lock().await;
+        let mut summaries = Vec::new();
+        for (name, path) in found {
+            let subdir = path
+                .strip_prefix(&checkout.dir)
+                .ok()
+                .map(|relative| relative.to_string_lossy().replace('\\', "/"))
+                .filter(|relative| !relative.is_empty());
+            let loaded = source::LoadedSource {
+                bundle: model::read_bundle(&path)?,
+                source: SkillSource::Git {
+                    url: skillssh::git_url(&package),
+                    commit: checkout.commit.clone(),
+                    subdir,
+                },
+            };
+            let _ = name;
+            summaries.push(self.add_loaded(loaded, &detected).await?);
+        }
+        Ok((summaries, SkillPackageTool::Git))
+    }
+
+    fn cli(&self) -> Option<skillssh::SkillsCli> {
+        let program = self.npx.lock().unwrap_or_else(|p| p.into_inner()).clone()?;
+        Some(skillssh::SkillsCli {
+            program,
+            home: self
+                .shared
+                .as_ref()
+                .and_then(|shared| shared.parent())
+                .and_then(Path::parent)
+                .map(Path::to_path_buf),
+            workdir: self.data_dir.join("skills").join("cli"),
+            timeout: skillssh::CLI_TIMEOUT,
+        })
+    }
+
+    async fn clone_package(&self, package: &str) -> Result<Checkout, SkillError> {
+        let dir = std::env::temp_dir().join(format!("rein-skill-pkg-{}", uuid::Uuid::now_v7()));
+        match source::clone_head(&skillssh::git_url(package), &dir).await {
+            Ok(commit) => Ok(Checkout { dir, commit }),
+            Err(error) => {
+                let _ = std::fs::remove_dir_all(&dir);
+                Err(error)
+            }
+        }
+    }
+
+    fn detected_harnesses(&self) -> Vec<HarnessKind> {
+        self.layouts
+            .iter()
+            .filter(|layout| layout.detected)
+            .map(|layout| layout.harness)
+            .collect()
     }
 
     /// Scans harness directories for importable skills.
@@ -501,10 +764,9 @@ impl SkillsService {
     }
 
     /// Imports the selected candidates. With `manage`, each imported or
-    /// already-present folder whose files match the registry version is
-    /// adopted: rein writes its marker there and records the install, so sync
-    /// keeps the copy current. Returns how many candidates were imported plus
-    /// adopted.
+    /// already-present plain folder whose files match the registry version
+    /// is recorded as rein's copy, so later versions replace it. Returns how
+    /// many candidates were imported plus adopted.
     pub async fn import_commit(
         &self,
         candidate_ids: &[String],
@@ -525,6 +787,7 @@ impl SkillsService {
         let now = Utc::now();
         let outcomes = import::commit(&self.layouts, &self.registry, candidate_ids, now).await?;
         let mut count = 0u32;
+        let mut touched = BTreeSet::new();
         for outcome in &outcomes {
             let (skill_id, target, added) = match outcome {
                 import::CommitOutcome::Added { skill_id, target } => (skill_id, target, true),
@@ -535,29 +798,41 @@ impl SkillsService {
             if added || adopted {
                 count += 1;
             }
+            touched.insert(skill_id.clone());
+        }
+        for skill_id in touched {
+            if let Err(error) = self.reconcile_skill_locked(&skill_id).await {
+                tracing::warn!(skill = %skill_id, %error, "could not place an imported skill");
+            }
         }
         self.emit_changed();
         Ok(count)
     }
 
-    /// Adopts one imported folder; returns whether rein now manages it.
+    /// Records one imported plain folder as rein's copy; returns whether
+    /// rein now manages it. The harnesses reading it are turned on.
     async fn adopt(
         &self,
         skill_id: &str,
         target: &import::ImportTarget,
         now: chrono::DateTime<Utc>,
     ) -> Result<bool, SkillError> {
-        let Some(root) = self
-            .layout(target.harness)
-            .and_then(|layout| layout.user_root.clone())
-        else {
+        let Some(root) = target.path.parent().map(Path::to_path_buf) else {
             return Ok(false);
         };
+        // A folder in the shared root belongs to whoever put it there (the
+        // skills CLI); rein reuses it without taking it over.
+        if self
+            .shared
+            .as_deref()
+            .is_some_and(|shared| install::same_dir(shared, &root))
+        {
+            return Ok(false);
+        }
         let record = self.registry.get(skill_id).await?;
         let outcome = install::adopt_folder(
             &root,
             &target.path,
-            target.harness,
             &record.id,
             &record.name,
             &record.version,
@@ -571,31 +846,21 @@ impl SkillsService {
             );
             return Ok(false);
         }
-        // Every harness that reads this root shares the copy (Codex and
-        // OpenCode can point at the same folder), so record each of them.
-        for layout in &self.layouts {
-            if layout.user_root.as_deref() != Some(root.as_path()) {
-                continue;
-            }
-            if layout.harness != target.harness {
-                install::adopt_folder(
-                    &root,
-                    &target.path,
-                    layout.harness,
-                    &record.id,
-                    &record.name,
-                    &record.version,
-                )?;
-            }
+        self.registry
+            .set_placement(
+                &self.machine_id,
+                &store::PlacementRow {
+                    path: target.path.display().to_string(),
+                    skill_id: record.id.clone(),
+                    kind: store::PlacementKind::Copy,
+                    version: record.version.clone(),
+                },
+                now,
+            )
+            .await?;
+        for harness in self.root_harnesses_of(&target.path) {
             self.registry
-                .set_install(
-                    &record.id,
-                    layout.harness,
-                    &self.machine_id,
-                    &target.path.display().to_string(),
-                    true,
-                    now,
-                )
+                .set_install(&record.id, harness, &self.machine_id, "", true, now)
                 .await?;
         }
         Ok(true)
@@ -634,12 +899,14 @@ impl SkillsService {
                             .registry
                             .update(&existing.id, &candidate, &row.candidate_source, now)
                             .await?;
-                        self.reinstall_enabled(&record, &candidate).await?;
+                        self.reconcile_skill_locked(&record.id).await?;
                     }
                     Err(SkillError::NotFound(_)) => {
-                        self.registry
+                        let record = self
+                            .registry
                             .insert(&candidate, &row.candidate_source, now)
                             .await?;
+                        self.reconcile_skill_locked(&record.id).await?;
                     }
                     Err(error) => return Err(error),
                 }
@@ -651,9 +918,11 @@ impl SkillsService {
                     &mut renamed,
                     &format!("{}-{suffix}", candidate.manifest.name),
                 )?;
-                self.registry
+                let record = self
+                    .registry
                     .insert(&renamed, &row.candidate_source, now)
                     .await?;
+                self.reconcile_skill_locked(&record.id).await?;
             }
         }
         self.registry.resolve_conflict(conflict_id, now).await?;
@@ -687,11 +956,13 @@ impl SkillsService {
     pub async fn detail(&self, skill_id: &str) -> Result<SkillDetail, SkillError> {
         let record = self.registry.get(skill_id).await?;
         let manifest = self.registry.bundle(&record.version).await?.manifest;
-        let summary = self.summary_now(&record).await?;
+        let summary = self.summary_now(&record.id).await?;
         Ok(SkillDetail { summary, manifest })
     }
 
-    /// Pushes and pulls through connect.
+    /// Pushes (when the registry changed since the last push) and pulls
+    /// through connect. Never two at once; the daemon also runs this on its
+    /// own (see [`Self::run_maintenance`]).
     pub async fn sync_now(&self) -> Result<SkillSyncStatus, SkillError> {
         let api = match self.sync_api.clone() {
             Some(api) if api.signed_in() => api,
@@ -705,6 +976,7 @@ impl SkillsService {
                 return Ok(status);
             }
         };
+        let _gate = self.sync_gate.lock().await;
         let _fs = self.fs.lock().await;
 
         self.set_status(SkillSyncStatus {
@@ -712,21 +984,23 @@ impl SkillsService {
             ..self.sync_status()
         });
         let cursor = self.registry.state("sync_etag").await?;
+        let fingerprint = self.registry.sync_fingerprint().await?;
+        let push = self.registry.state(SYNC_PUSHED_KEY).await?.as_deref() != Some(fingerprint.as_str());
         let machine_id = self.machine_id.clone();
-        let report = sync::sync_now(&self.registry, api.as_ref(), &machine_id, cursor).await;
+        let report = sync::sync_now(&self.registry, api.as_ref(), &machine_id, cursor, push).await;
         let status = match report {
             Ok(report) => {
                 for skill_id in &report.applied {
                     match self.registry.get(skill_id).await {
                         Ok(record) => {
-                            if let Ok(bundle) = self.registry.bundle(&record.version).await {
-                                let _ = self.reinstall_enabled(&record, &bundle).await;
+                            if let Err(error) = self.reconcile_skill_locked(&record.id).await {
+                                tracing::warn!(skill = %record.name, %error, "could not place a synced skill");
                             }
                         }
                         // The entry was a tombstone: the registry row is gone,
-                        // so only the managed copies remain to clean up.
+                        // so only rein's copies remain to clean up.
                         Err(SkillError::NotFound(_)) => {
-                            let _ = self.uninstall_managed(skill_id).await;
+                            let _ = self.drop_placements_locked(skill_id).await;
                         }
                         Err(error) => tracing::warn!(
                             skill = %skill_id,
@@ -734,6 +1008,16 @@ impl SkillsService {
                             "could not read a synced skill"
                         ),
                     }
+                }
+                if report.status.state == SkillSyncState::Synced {
+                    // What is in the registry now is on the relay (or came
+                    // from it), so nothing needs pushing until it changes.
+                    let after = self.registry.sync_fingerprint().await?;
+                    self.registry.set_state(SYNC_PUSHED_KEY, &after).await?;
+                }
+                if !report.applied.is_empty() {
+                    // Not `emit_changed`: what sync applied needs no push.
+                    let _ = self.notify.send(SkillNotice::Changed);
                 }
                 report.status
             }
@@ -756,165 +1040,26 @@ impl SkillsService {
         Ok(status)
     }
 
-    async fn summary_now(&self, record: &store::SkillRecord) -> Result<SkillSummary, SkillError> {
+    async fn summary_now(&self, skill_id: &str) -> Result<SkillSummary, SkillError> {
+        let record = self.registry.get(skill_id).await?;
         let installs = self.registry.installs(&self.machine_id).await?;
         let conflicts = self.registry.conflicts().await?;
-        self.summary(record, &installs, &conflicts)
+        let disk = self.disk().await?;
+        Ok(self.summary_with(&disk, &record, &installs, &conflicts))
     }
 
-    fn summary(
-        &self,
-        record: &store::SkillRecord,
-        installs: &[store::InstallRow],
-        conflicts: &[store::ConflictRow],
-    ) -> Result<SkillSummary, SkillError> {
-        let count = conflicts
-            .iter()
-            .filter(|conflict| conflict.conflict.skill_id == record.id)
-            .count() as u32;
-        let states = self
-            .layouts
-            .iter()
-            .map(|layout| self.install_state(layout, record, installs))
-            .collect();
-        Ok(record.summary(states, count))
-    }
-
-    async fn install_into(
-        &self,
-        harness: HarnessKind,
-        record: &store::SkillRecord,
-        bundle: &SkillBundle,
-    ) -> Result<bool, SkillError> {
-        let layout = self.layout(harness).ok_or_else(|| {
-            SkillError::InvalidSource(format!("{harness:?} has no skill directory"))
-        })?;
-        let root = layout.user_root.clone().ok_or_else(|| {
-            SkillError::InvalidSource(format!("{harness:?} has no user skill directory"))
-        })?;
-        let copy = self.place_copy(&root, harness, &record.id, bundle).await?;
-        self.registry
-            .set_install(
-                &record.id,
-                harness,
-                &self.machine_id,
-                &copy.path.display().to_string(),
-                true,
-                Utc::now(),
-            )
-            .await?;
-        Ok(true)
-    }
-
-    async fn reinstall_enabled(
-        &self,
-        record: &store::SkillRecord,
-        bundle: &SkillBundle,
-    ) -> Result<(), SkillError> {
-        let installs = self.registry.installs(&self.machine_id).await?;
-        for row in installs
-            .iter()
-            .filter(|row| row.skill_id == record.id && row.enabled)
-        {
-            let Some(root) = self
-                .layout(row.harness)
-                .and_then(|layout| layout.user_root.clone())
-            else {
-                continue;
-            };
-            match self
-                .place_copy(&root, row.harness, &record.id, bundle)
-                .await
-            {
-                Ok(copy) => {
-                    self.registry
-                        .set_install(
-                            &record.id,
-                            row.harness,
-                            &self.machine_id,
-                            &copy.path.display().to_string(),
-                            true,
-                            Utc::now(),
-                        )
-                        .await?;
-                }
-                Err(SkillError::UserOwned { path }) => {
-                    tracing::warn!(%path, "refusing to replace a user-owned skill copy");
-                }
-                Err(error) => return Err(error),
-            }
-        }
-        Ok(())
-    }
-
-    /// Installs rein's copy for one harness. A managed copy in the way that
-    /// holds files rein cannot rebuild (the user added a `.git`, say) is set
-    /// aside first, never overwritten.
-    async fn place_copy(
-        &self,
-        root: &Path,
-        harness: HarnessKind,
-        skill_id: &str,
-        bundle: &SkillBundle,
-    ) -> Result<install::InstalledCopy, SkillError> {
-        let destination = root.join(install::skill_dir_name(&bundle.manifest.name)?);
-        let previous = match install::read_marker(&destination) {
-            Some(marker) if marker.skill_id == skill_id && marker.version != bundle.version() => {
-                self.registry
-                    .bundle(&marker.version)
-                    .await
-                    .ok()
-                    .map(|bundle| bundle.manifest)
-            }
-            _ => None,
+    /// Brings every skill folder in line with the registry now: picks up
+    /// skills and edits that appeared on disk and places every skill. The
+    /// daemon also does this periodically.
+    pub async fn rescan(&self) -> Result<bool, SkillError> {
+        let changed = {
+            let _fs = self.fs.lock().await;
+            self.reconcile_all_locked().await?
         };
-        match install::install_bundle(root, harness, skill_id, bundle, previous.as_ref()) {
-            Err(SkillError::Retire { path }) => {
-                let path = PathBuf::from(path);
-                install::remove_marker(&path)?;
-                self.stash_path(&path, &self.root_harnesses(root))?;
-                install::install_bundle(root, harness, skill_id, bundle, None)
-            }
-            other => other,
+        if changed {
+            self.emit_changed();
         }
-    }
-
-    /// Takes one harness off a managed copy. When no harness owns it any more
-    /// it is deleted only if rein can rebuild it; otherwise it is set aside.
-    async fn drop_copy(
-        &self,
-        root: &Path,
-        harness: HarnessKind,
-        skill_id: &str,
-    ) -> Result<install::UninstalledCopy, SkillError> {
-        let version = install::scan_root(root, harness)?
-            .into_iter()
-            .filter_map(|entry| entry.marker)
-            .find(|marker| marker.skill_id == skill_id)
-            .map(|marker| marker.version);
-        let manifest = match version {
-            Some(version) => self
-                .registry
-                .bundle(&version)
-                .await
-                .ok()
-                .map(|bundle| bundle.manifest),
-            None => None,
-        };
-        let outcome = install::uninstall_bundle(root, harness, skill_id, manifest.as_ref())?;
-        if let Some(path) = &outcome.retire {
-            self.stash_path(path, &self.root_harnesses(root))?;
-        }
-        Ok(outcome)
-    }
-
-    /// The harnesses that read `root`.
-    fn root_harnesses(&self, root: &Path) -> Vec<HarnessKind> {
-        managed::user_roots(&self.layouts)
-            .into_iter()
-            .find(|(candidate, _)| candidate == root)
-            .map(|(_, harnesses)| harnesses)
-            .unwrap_or_default()
+        Ok(changed)
     }
 
     // ------------------------------------------------------------------
@@ -926,10 +1071,12 @@ impl SkillsService {
     async fn survey(&self) -> Result<Vec<Surveyed>, SkillError> {
         let records = self.registry.list().await?;
         let installs = self.registry.installs(&self.machine_id).await?;
+        let placements = self.registry.placements(&self.machine_id).await?;
         let mut surveyed = Vec::new();
         for (root, harnesses) in managed::user_roots(&self.layouts) {
             for entry in managed::scan_entries(&root)? {
-                let verdict = verdict(&root, &harnesses, &entry, &records, &installs);
+                let owned = self.owner_of(&entry, &placements, &records);
+                let verdict = verdict(&root, &harnesses, &entry, &records, &installs, owned.as_deref());
                 surveyed.push(Surveyed {
                     root: root.clone(),
                     harnesses: harnesses.clone(),
@@ -1022,7 +1169,8 @@ impl SkillsService {
         for record in self.stash.list() {
             // The original of a skill brought into rein stays aside: putting
             // it back would show it twice.
-            if record.imported_as.is_some() {
+            // Folders a skill's switch set aside follow that switch.
+            if record.imported_as.is_some() || record.hidden_for.is_some() {
                 continue;
             }
             if let Err(error) = self.stash.restore(&record) {
@@ -1129,24 +1277,27 @@ impl SkillsService {
     async fn keep_folder(&self, skill_id: &str, item: &Surveyed) -> Result<(), SkillError> {
         let record = self.registry.get(skill_id).await?;
         let now = Utc::now();
-        let mut adopted = !item.entry.link;
+        let adopted = !item.entry.link
+            && install::adopt_folder(
+                &item.root,
+                &item.entry.path,
+                &record.id,
+                &record.name,
+                &record.version,
+            )? == install::AdoptOutcome::Adopted;
         if adopted {
-            for harness in &item.harnesses {
-                let outcome = install::adopt_folder(
-                    &item.root,
-                    &item.entry.path,
-                    *harness,
-                    &record.id,
-                    &record.name,
-                    &record.version,
-                )?;
-                if outcome != install::AdoptOutcome::Adopted {
-                    adopted = false;
-                    break;
-                }
-            }
-        }
-        if adopted {
+            self.registry
+                .set_placement(
+                    &self.machine_id,
+                    &store::PlacementRow {
+                        path: item.entry.path.display().to_string(),
+                        skill_id: record.id.clone(),
+                        kind: store::PlacementKind::Copy,
+                        version: record.version.clone(),
+                    },
+                    now,
+                )
+                .await?;
             for harness in &item.harnesses {
                 self.registry
                     .set_install(
@@ -1252,16 +1403,84 @@ impl SkillsService {
         Ok(changed)
     }
 
-    /// Re-reads sign-in and runs the managed sweep every `period`, forever.
-    pub async fn run_maintenance(self: Arc<Self>, period: std::time::Duration) {
+    /// Runs the background work every `period`, forever: re-reads sign-in,
+    /// rescans the harness folders (new skills, local edits, placement) every
+    /// other tick, runs the managed sweep, and keeps skills synced with
+    /// rein-connect on its own ([`Self::run_sync`]).
+    pub async fn run_maintenance(self: Arc<Self>, period: Duration) {
+        tokio::spawn(Arc::clone(&self).run_sync());
         let mut ticker = tokio::time::interval(period);
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut tick = 0u64;
         loop {
             ticker.tick().await;
             self.refresh_session();
             if let Err(error) = self.enforce().await {
                 tracing::warn!(%error, "could not apply managed skills");
             }
+            if tick % SCAN_EVERY_TICKS == 0 {
+                self.scan_tick().await;
+            }
+            tick = tick.wrapping_add(1);
+        }
+    }
+
+    /// One periodic rescan, skipped while another change holds the folders.
+    async fn scan_tick(&self) {
+        let Ok(_fs) = self.fs.try_lock() else {
+            return;
+        };
+        match self.reconcile_all_locked().await {
+            Ok(true) => {
+                drop(_fs);
+                self.emit_changed();
+            }
+            Ok(false) => {}
+            Err(error) => tracing::warn!(%error, "could not rescan the skill folders"),
+        }
+    }
+
+    /// Syncs on its own: [`SYNC_DEBOUNCE`] after a registry change (a burst
+    /// is one sync), every [`SYNC_PERIOD`], and right after sign-in. Signed
+    /// out it waits; offline it backs off from [`SYNC_FIRST_BACKOFF`] to
+    /// [`SYNC_MAX_BACKOFF`]. A sync blocked by the secret scanner is retried
+    /// only when something changes.
+    pub async fn run_sync(self: Arc<Self>) {
+        let mut backoff = SYNC_FIRST_BACKOFF;
+        let mut next = tokio::time::Instant::now() + SYNC_DEBOUNCE;
+        loop {
+            tokio::select! {
+                () = self.sync_wake.notified() => {
+                    tokio::time::sleep(SYNC_DEBOUNCE).await;
+                    // Changes during the wait are part of this sync.
+                    let _ = tokio::time::timeout(Duration::ZERO, self.sync_wake.notified()).await;
+                }
+                () = tokio::time::sleep_until(next) => {}
+            }
+            if !self.signed_in() {
+                // Sign-in wakes the loop (see `refresh_session`).
+                next = tokio::time::Instant::now() + SYNC_PERIOD;
+                continue;
+            }
+            let state = match self.sync_now().await {
+                Ok(status) => status.state,
+                Err(error) => {
+                    tracing::warn!(%error, "skill sync failed");
+                    SkillSyncState::Offline
+                }
+            };
+            next = tokio::time::Instant::now()
+                + match state {
+                    SkillSyncState::Offline => {
+                        let wait = backoff;
+                        backoff = (backoff * 2).min(SYNC_MAX_BACKOFF);
+                        wait
+                    }
+                    _ => {
+                        backoff = SYNC_FIRST_BACKOFF;
+                        SYNC_PERIOD
+                    }
+                };
         }
     }
 
@@ -1279,10 +1498,10 @@ impl SkillsService {
             match &item.verdict {
                 Verdict::Keep => {}
                 Verdict::NotSelected { skill_id } => {
-                    for harness in &item.harnesses {
-                        self.drop_copy(&item.root, *harness, skill_id).await?;
-                    }
-                    // A marker naming other harnesses would keep it visible.
+                    // The placement pass removes rein's copy (or link) of a
+                    // skill no harness here has on.
+                    self.reconcile_skill_locked(skill_id).await?;
+                    // A legacy copy the registry does not track yet.
                     if managed::exists(&item.entry.path) {
                         install::remove_marker(&item.entry.path)?;
                         self.stash_path(&item.entry.path, &item.harnesses)?;
@@ -1294,15 +1513,19 @@ impl SkillsService {
                     enabled_for,
                 } if !enabled_for.is_empty() => {
                     let record = self.registry.get(skill_id).await?;
+                    self.registry
+                        .set_placement(
+                            &self.machine_id,
+                            &store::PlacementRow {
+                                path: item.entry.path.display().to_string(),
+                                skill_id: record.id.clone(),
+                                kind: store::PlacementKind::Copy,
+                                version: record.version.clone(),
+                            },
+                            now,
+                        )
+                        .await?;
                     for harness in enabled_for {
-                        install::adopt_folder(
-                            &item.root,
-                            &item.entry.path,
-                            *harness,
-                            &record.id,
-                            &record.name,
-                            &record.version,
-                        )?;
                         self.registry
                             .set_install(
                                 &record.id,
@@ -1349,57 +1572,43 @@ impl SkillsService {
         Ok(())
     }
 
-    /// Installs every enabled skill whose managed copy is missing.
+    /// Places every skill that is on but missing somewhere.
     async fn install_missing(&self) -> Result<bool, SkillError> {
-        let installs = self.registry.installs(&self.machine_id).await?;
         let mut changed = false;
-        for row in installs.iter().filter(|row| row.enabled) {
-            let Some(root) = self
-                .layout(row.harness)
-                .and_then(|layout| layout.user_root.clone())
-            else {
-                continue;
-            };
-            let record = match self.registry.get(&row.skill_id).await {
-                Ok(record) => record,
-                Err(SkillError::NotFound(_)) => continue,
-                Err(error) => return Err(error),
-            };
-            let expected = root.join(install::skill_dir_name(&record.name)?);
-            let present = !managed::is_link(&expected)
-                && install::read_marker(&expected).is_some_and(|marker| {
-                    marker.skill_id == record.id && marker.harnesses.contains(&row.harness)
-                });
-            if present {
-                continue;
-            }
-            let bundle = self.registry.bundle(&record.version).await?;
-            match self
-                .place_copy(&root, row.harness, &record.id, &bundle)
-                .await
-            {
-                Ok(copy) => {
-                    self.registry
-                        .set_install(
-                            &record.id,
-                            row.harness,
-                            &self.machine_id,
-                            &copy.path.display().to_string(),
-                            true,
-                            Utc::now(),
-                        )
-                        .await?;
-                    changed = true;
-                }
+        for record in self.registry.list().await? {
+            match self.reconcile_skill_locked(&record.id).await {
+                Ok(moved) => changed |= moved,
                 Err(error) => tracing::warn!(
                     skill = %record.name,
-                    harness = ?row.harness,
                     %error,
-                    "could not install a selected skill"
+                    "could not place a selected skill"
                 ),
             }
         }
         Ok(changed)
+    }
+
+    /// Which registry skill rein placed at a surveyed folder: from the
+    /// registry's placements, a legacy marker on a plain folder, or a link
+    /// into the shared folder of a registry skill with that name.
+    fn owner_of(
+        &self,
+        entry: &managed::RootEntry,
+        placements: &[store::PlacementRow],
+        records: &[store::SkillRecord],
+    ) -> Option<String> {
+        let key = entry.path.display().to_string();
+        if let Some(row) = placements.iter().find(|row| row.path == key) {
+            return Some(row.skill_id.clone());
+        }
+        if !entry.link {
+            return entry.marker.as_ref().map(|marker| marker.skill_id.clone());
+        }
+        let shared = self.shared.as_ref()?;
+        let record = records.iter().find(|record| record.name == entry.name)?;
+        let dir = install::skill_dir_name(&record.name).ok()?;
+        let target = std::fs::canonicalize(&entry.path).ok()?;
+        (std::fs::canonicalize(shared.join(dir)).ok()? == target).then(|| record.id.clone())
     }
 
     fn layout(&self, harness: HarnessKind) -> Option<&SkillLayout> {
@@ -1413,8 +1622,10 @@ impl SkillsService {
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = status;
     }
 
+    /// Tells clients the skills changed and wakes the background sync.
     fn emit_changed(&self) {
         let _ = self.notify.send(SkillNotice::Changed);
+        self.sync_wake.notify_one();
     }
 
     fn emit_sync(&self, status: SkillSyncStatus) {
@@ -1500,6 +1711,7 @@ fn verdict(
     entry: &managed::RootEntry,
     records: &[store::SkillRecord],
     installs: &[store::InstallRow],
+    owned: Option<&str>,
 ) -> Verdict {
     let enabled_for = |skill_id: &str| -> Vec<HarnessKind> {
         harnesses
@@ -1512,14 +1724,15 @@ fn verdict(
             })
             .collect()
     };
-    // A link is never treated as rein's, whatever marker sits behind it.
-    if !entry.link
-        && let Some(marker) = &entry.marker
-        && records.iter().any(|record| record.id == marker.skill_id)
+    // rein's own copy or link (a marker behind someone else's link does not
+    // count: the caller only reports a link it placed, or one into the
+    // shared folder of the skill with that name).
+    if let Some(skill_id) = owned
+        && records.iter().any(|record| record.id == skill_id)
     {
-        return if enabled_for(&marker.skill_id).is_empty() {
+        return if enabled_for(skill_id).is_empty() {
             Verdict::NotSelected {
-                skill_id: marker.skill_id.clone(),
+                skill_id: skill_id.to_owned(),
             }
         } else {
             Verdict::Keep
@@ -1548,6 +1761,21 @@ fn verdict(
     Verdict::Foreign {
         kind,
         same_version_of: same_version.map(|record| record.id.clone()),
+    }
+}
+
+/// Registry state key: the sync fingerprint as of the last successful sync.
+const SYNC_PUSHED_KEY: &str = "sync_pushed_fingerprint";
+
+/// A temporary clone of a skills.sh package, removed when dropped.
+struct Checkout {
+    dir: PathBuf,
+    commit: String,
+}
+
+impl Drop for Checkout {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
     }
 }
 

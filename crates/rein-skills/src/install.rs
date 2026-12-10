@@ -1,13 +1,14 @@
-//! Per-harness installers.
+//! Harness skill folders and the file operations rein performs in them.
 //!
-//! Every harness reads a directory containing `SKILL.md`, but the parent
-//! directory differs. rein never guesses a path it has not verified (ADR-034):
-//! the table below mirrors the layouts recorded in `docs/skills.md`. Installs
-//! are copies, not symlinks, because the `.rein-managed` marker must travel
-//! with the copy and because Codex and Antigravity can share the project
-//! `.agents/skills` directory.
+//! Every harness reads a directory containing `SKILL.md`, but which parent
+//! directories it reads differs. rein never guesses a path it has not
+//! verified (ADR-034): the layouts below mirror the table in
+//! `docs/skills.md`. Where a skill goes is decided by [`crate::placement`];
+//! this module writes copies, makes links and removes only what rein can
+//! rebuild. Since ADR-130 rein records what it placed in the registry instead
+//! of a `.rein-managed` marker inside the folder; older markers are still
+//! read so existing copies are recognised.
 
-use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use chrono::{DateTime, Utc};
@@ -56,7 +57,7 @@ pub struct SkillLayout {
     /// (OpenCode reads Claude Code's), in its lookup order.
     pub reads_other: Vec<PathBuf>,
     /// The shared `~/.agents/skills` folder, when this harness reads it
-    /// (ADR-128).
+    /// (ADR-130).
     pub shared_root: Option<PathBuf>,
 }
 
@@ -103,7 +104,7 @@ pub fn skills_sh_lock(home: &Path) -> PathBuf {
 
 /// Builds the four layouts for one home directory and optional workspace.
 ///
-/// Which user folders each harness reads (docs/skills.md, ADR-128):
+/// Which user folders each harness reads (docs/skills.md, ADR-130):
 /// - Claude Code: `~/.claude/skills` only;
 /// - Codex: `$CODEX_HOME/skills` and `~/.agents/skills`;
 /// - OpenCode: its own folder, `~/.claude/skills` and `~/.agents/skills`;
@@ -195,6 +196,19 @@ fn command_exists(name: &str) -> bool {
     })
 }
 
+/// A skill discovered in a harness directory.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InstalledSkill {
+    /// Directory that holds `SKILL.md`.
+    pub path: PathBuf,
+    /// Harness that owns the layout.
+    pub harness: HarnessKind,
+    /// Parsed legacy marker, when an older rein installed it.
+    pub marker: Option<ManagedMarker>,
+    /// Content version when it can be read.
+    pub version: Option<String>,
+}
+
 /// Turns a skill name into a safe directory name.
 pub fn skill_dir_name(name: &str) -> Result<String, SkillError> {
     let mut safe = String::new();
@@ -242,97 +256,59 @@ fn marker_is_link(directory: &Path) -> bool {
         .any(|name| is_link(&directory.join(name)))
 }
 
-/// Installs a bundle for one harness under `root`.
-///
-/// A matching managed copy is updated in place and its marker gains the
-/// harness. A directory without a marker is user-owned and is never touched.
-///
-/// Replacing an older managed copy deletes it only when its files are exactly
-/// `previous` (the version its marker names); otherwise the copy holds
-/// something rein cannot rebuild and [`SkillError::Retire`] asks the caller
-/// to stash it first. A link at the destination is never written through.
-pub fn install_bundle(
-    root: &Path,
-    harness: HarnessKind,
-    skill_id: &str,
-    bundle: &SkillBundle,
-    previous: Option<&SkillManifest>,
-) -> Result<InstalledCopy, SkillError> {
+/// Writes a fresh copy of `bundle` to `root/<dir>` (ADR-130). Refuses when
+/// anything, even a broken link, is already there. No marker is written:
+/// the registry records what rein placed.
+pub fn write_copy(root: &Path, dir: &str, bundle: &SkillBundle) -> Result<PathBuf, SkillError> {
     std::fs::create_dir_all(root)?;
-    let version = bundle.version();
-    let name = skill_dir_name(&bundle.manifest.name)?;
-    let destination = root.join(&name);
-
-    if is_link(&destination) {
+    let destination = root.join(dir);
+    if std::fs::symlink_metadata(&destination).is_ok() {
         return Err(SkillError::UserOwned {
             path: destination.display().to_string(),
         });
     }
-    if destination.exists() {
-        let Some(marker) = read_marker(&destination) else {
-            return Err(SkillError::UserOwned {
-                path: destination.display().to_string(),
-            });
-        };
-        if marker.skill_id != skill_id {
-            return Err(SkillError::UserOwned {
-                path: destination.display().to_string(),
-            });
-        }
-        if marker.version == version {
-            let mut marker = marker;
-            if !marker.harnesses.contains(&harness) {
-                marker.harnesses.push(harness);
-                write_marker(&destination, &marker)?;
-            }
-            return Ok(InstalledCopy {
-                path: destination,
-                version,
-            });
-        }
-        if !previous.is_some_and(|manifest| is_pristine(&destination, manifest)) {
-            return Err(SkillError::Retire {
-                path: destination.display().to_string(),
-            });
-        }
+    let staging = root.join(format!(".rein-tmp-{}", uuid::Uuid::now_v7().simple()));
+    let result = write_bundle(&staging, bundle).and_then(|()| {
+        std::fs::rename(&staging, &destination)?;
+        Ok(())
+    });
+    if result.is_err() && staging.exists() {
+        let _ = std::fs::remove_dir_all(&staging);
     }
+    result.map(|()| destination)
+}
 
-    let staging = root.join(format!(".rein-tmp-{}", uuid::Uuid::now_v7()));
+/// Brings rein's copy at `path` to `bundle`. A copy already holding exactly
+/// those files is left alone. Otherwise the copy must be exactly `previous`
+/// (the version rein wrote); anything else holds edits rein cannot rebuild
+/// and [`SkillError::Retire`] asks the caller to set it aside first.
+pub fn rewrite_copy(
+    path: &Path,
+    bundle: &SkillBundle,
+    previous: Option<&SkillManifest>,
+) -> Result<(), SkillError> {
+    if is_link(path) {
+        return Err(SkillError::UserOwned {
+            path: path.display().to_string(),
+        });
+    }
+    if is_pristine(path, &bundle.manifest) {
+        return Ok(());
+    }
+    let parent = path.parent().ok_or_else(|| SkillError::InvalidSkill {
+        path: path.display().to_string(),
+        reason: "the folder has no parent".to_owned(),
+    })?;
+    let staging = parent.join(format!(".rein-tmp-{}", uuid::Uuid::now_v7().simple()));
     let result = (|| {
         write_bundle(&staging, bundle)?;
-        let mut harnesses = if destination.exists() {
-            read_marker(&destination)
-                .map(|marker| marker.harnesses)
-                .unwrap_or_default()
-        } else {
-            Vec::new()
-        };
-        if !harnesses.contains(&harness) {
-            harnesses.push(harness);
-        }
-        write_marker(
-            &staging,
-            &ManagedMarker {
-                managed_by: MANAGED_BY.to_owned(),
-                skill_id: skill_id.to_owned(),
-                skill_name: bundle.manifest.name.clone(),
-                version: version.clone(),
-                harnesses,
-                installed_at: Utc::now(),
-            },
-        )?;
-        // The old copy is parked, checked, and deleted only if it is still
-        // exactly `previous`; anything a harness added meanwhile keeps it.
-        if destination.exists() && !delete_if_pristine(&destination, previous)? {
+        if !delete_if_pristine(path, previous)? {
             return Err(SkillError::Retire {
-                path: destination.display().to_string(),
+                path: path.display().to_string(),
             });
         }
-        std::fs::rename(&staging, &destination)?;
-        Ok(InstalledCopy {
-            path: destination.clone(),
-            version: version.clone(),
-        })
+        std::fs::rename(&staging, path)?;
+        Ok(())
     })();
     if result.is_err() && staging.exists() {
         let _ = std::fs::remove_dir_all(&staging);
@@ -340,43 +316,94 @@ pub fn install_bundle(
     result
 }
 
-/// Writes rein's marker into `directory`.
-///
-/// rein never writes through a link: not when the folder is a link, and not
-/// when a marker entry in it is one. The marker is written to a new file that
-/// cannot already exist and renamed into place, so a crash leaves the old
-/// marker or the new one, and the rename replaces the entry itself.
-fn write_marker(directory: &Path, marker: &ManagedMarker) -> Result<(), SkillError> {
+/// Makes a folder link at `at` pointing to `target`, the way the `skills`
+/// CLI does: relative on Unix (`../../.agents/skills/<name>`), absolute on
+/// Windows, where a directory link needs Developer Mode or an elevated
+/// process.
+pub fn make_link(target: &Path, at: &Path) -> std::io::Result<()> {
+    if let Some(parent) = at.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    #[cfg(unix)]
+    {
+        let relative = at
+            .parent()
+            .and_then(|parent| relative_path(parent, target))
+            .unwrap_or_else(|| target.to_path_buf());
+        std::os::unix::fs::symlink(relative, at)
+    }
+    #[cfg(windows)]
+    {
+        std::os::windows::fs::symlink_dir(target, at)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (target, at);
+        Err(std::io::Error::other("links are not supported here"))
+    }
+}
+
+/// `to` relative to the directory `from`, when both are absolute and share
+/// a prefix.
+#[cfg_attr(not(unix), allow(dead_code))]
+fn relative_path(from: &Path, to: &Path) -> Option<PathBuf> {
+    if !from.is_absolute() || !to.is_absolute() {
+        return None;
+    }
+    let from: Vec<_> = from.components().collect();
+    let to: Vec<_> = to.components().collect();
+    let common = from.iter().zip(&to).take_while(|(a, b)| a == b).count();
+    if common == 0 {
+        return None;
+    }
+    let mut out = PathBuf::new();
+    for _ in common..from.len() {
+        out.push("..");
+    }
+    for part in &to[common..] {
+        out.push(part.as_os_str());
+    }
+    Some(out)
+}
+
+/// Removes a link (never its target).
+pub fn remove_link(path: &Path) -> std::io::Result<()> {
+    if !is_link(path) {
+        return Err(std::io::Error::other(format!(
+            "{} is not a link",
+            path.display()
+        )));
+    }
+    std::fs::remove_file(path).or_else(|_| std::fs::remove_dir(path))
+}
+
+/// Whether this process can make folder links under `dir` (on Windows a
+/// directory link needs Developer Mode or an elevated process).
+pub fn links_work(dir: &Path) -> bool {
+    if std::fs::create_dir_all(dir).is_err() {
+        return false;
+    }
+    let target = dir.join(format!(".rein-link-target-{}", uuid::Uuid::now_v7().simple()));
+    let link = dir.join(format!(".rein-link-probe-{}", uuid::Uuid::now_v7().simple()));
+    if std::fs::create_dir(&target).is_err() {
+        return false;
+    }
+    let works = make_link(&target, &link).is_ok() && link.is_dir();
+    let _ = remove_link(&link);
+    let _ = std::fs::remove_dir(&target);
+    works
+}
+
+/// Writes a legacy `.rein-managed` marker (tests simulate copies an older
+/// rein installed).
+#[cfg(test)]
+pub(crate) fn write_marker(directory: &Path, marker: &ManagedMarker) -> Result<(), SkillError> {
     if is_link(directory) || marker_is_link(directory) {
         return Err(SkillError::UserOwned {
             path: directory.display().to_string(),
         });
     }
-    let bytes = serde_json::to_vec_pretty(marker)?;
-    let staged = directory.join(format!(
-        ".rein-managed.tmp-{}",
-        uuid::Uuid::now_v7().simple()
-    ));
-    let written = (|| {
-        use std::io::Write as _;
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&staged)?;
-        file.write_all(&bytes)?;
-        file.sync_all()?;
-        std::fs::rename(&staged, directory.join(MARKER_FILE))
-    })();
-    if let Err(error) = written {
-        let _ = std::fs::remove_file(&staged);
-        return Err(error.into());
-    }
-    // The new marker is in place; only now does the pre-rename one go.
-    match std::fs::remove_file(directory.join(rein_protocol::legacy::LEGACY_SKILL_MARKER_FILE)) {
-        Ok(()) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error.into()),
-    }
+    std::fs::write(directory.join(MARKER_FILE), serde_json::to_vec_pretty(marker)?)?;
     Ok(())
 }
 
@@ -434,28 +461,27 @@ pub fn delete_if_pristine(
 /// Why [`adopt_folder`] left a folder alone.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AdoptOutcome {
-    /// The marker was written (or the harness added to an existing one).
+    /// rein may record the folder as its copy.
     Adopted,
     /// Another registry skill already owns the folder.
     OwnedByOther,
     /// The folder's files differ from the registry version.
     ContentDiffers,
-    /// The folder is not where rein installs this skill for the harness
+    /// The folder is not where rein places this skill for the harness
     /// (a project-scope folder, or a directory name that does not match the
-    /// skill name), so later installs would not replace it.
+    /// skill name), so later updates would not reach it.
     NotInstallPath,
     /// The folder is a link; rein never writes through one.
     Linked,
 }
 
-/// Takes ownership of a user-installed skill folder without touching its
-/// files: when its content matches `version` and it sits where
-/// [`install_bundle`] would put the skill, rein writes its marker so the copy
-/// is updated by later versions and removed with the skill.
+/// Whether rein may take a user-installed skill folder over as its own copy
+/// without touching its files: it must be a plain folder where rein places
+/// the skill, holding exactly `version`. Nothing is written (ADR-130: the
+/// registry records the placement, not a marker in the folder).
 pub fn adopt_folder(
     root: &Path,
     directory: &Path,
-    harness: HarnessKind,
     skill_id: &str,
     skill_name: &str,
     version: &str,
@@ -467,114 +493,19 @@ pub fn adopt_folder(
     if is_link(&expected) {
         return Ok(AdoptOutcome::Linked);
     }
-    let same = match (
-        std::fs::canonicalize(&expected),
-        std::fs::canonicalize(directory),
-    ) {
-        (Ok(left), Ok(right)) => left == right,
-        _ => false,
-    };
-    if !same {
+    if !same_dir(&expected, directory) {
         return Ok(AdoptOutcome::NotInstallPath);
     }
-    if let Some(mut marker) = read_marker(directory) {
-        if marker.skill_id != skill_id {
-            return Ok(AdoptOutcome::OwnedByOther);
-        }
-        if !marker.harnesses.contains(&harness) {
-            marker.harnesses.push(harness);
-            write_marker(directory, &marker)?;
-        }
-        return Ok(AdoptOutcome::Adopted);
+    if let Some(marker) = read_marker(directory)
+        && marker.skill_id != skill_id
+    {
+        return Ok(AdoptOutcome::OwnedByOther);
     }
     let bundle = crate::model::read_bundle(directory)?;
     if bundle.version() != version {
         return Ok(AdoptOutcome::ContentDiffers);
     }
-    write_marker(
-        directory,
-        &ManagedMarker {
-            managed_by: MANAGED_BY.to_owned(),
-            skill_id: skill_id.to_owned(),
-            skill_name: bundle.manifest.name.clone(),
-            version: version.to_owned(),
-            harnesses: vec![harness],
-            installed_at: Utc::now(),
-        },
-    )?;
     Ok(AdoptOutcome::Adopted)
-}
-
-/// Removes one harness's ownership of a managed copy.
-///
-/// When no harness owns the copy any more it is deleted only if it is a copy
-/// rein can rebuild (its files are exactly `manifest`); otherwise rein's
-/// marker is taken off and [`UninstalledCopy::retire`] names the folder for
-/// the caller to stash. A link is never written through or deleted here.
-pub fn uninstall_bundle(
-    root: &Path,
-    harness: HarnessKind,
-    skill_id: &str,
-    manifest: Option<&SkillManifest>,
-) -> Result<UninstalledCopy, SkillError> {
-    let installed = scan_root(root, harness)?;
-    let Some(mut entry) = installed.into_iter().find(|entry| {
-        entry
-            .marker
-            .as_ref()
-            .is_some_and(|marker| marker.skill_id == skill_id)
-    }) else {
-        return Ok(UninstalledCopy {
-            found: false,
-            removed_directory: false,
-            path: None,
-            retire: None,
-        });
-    };
-    let marker = entry.marker.take().expect("filtered to managed copies");
-    let mut harnesses = marker.harnesses;
-    harnesses.retain(|owner| *owner != harness);
-    if is_link(&entry.path) {
-        // A marker behind a link (from an older adopt) is left alone; the
-        // link itself is the caller's to stash.
-        return Ok(UninstalledCopy {
-            found: true,
-            removed_directory: false,
-            retire: harnesses.is_empty().then(|| entry.path.clone()),
-            path: Some(entry.path),
-        });
-    }
-    if harnesses.is_empty() {
-        if delete_if_pristine(&entry.path, manifest)? {
-            return Ok(UninstalledCopy {
-                found: true,
-                removed_directory: true,
-                path: Some(entry.path),
-                retire: None,
-            });
-        }
-        // Something rein did not put there: give the folder back to the
-        // user unmarked and let the caller stash it.
-        remove_marker(&entry.path)?;
-        Ok(UninstalledCopy {
-            found: true,
-            removed_directory: false,
-            retire: Some(entry.path.clone()),
-            path: Some(entry.path),
-        })
-    } else {
-        let marker = ManagedMarker {
-            harnesses,
-            ..marker
-        };
-        write_marker(&entry.path, &marker)?;
-        Ok(UninstalledCopy {
-            found: true,
-            removed_directory: false,
-            path: Some(entry.path),
-            retire: None,
-        })
-    }
 }
 
 /// Removes rein's own marker files from a folder (never through a link).
@@ -656,7 +587,7 @@ fn collect_files(
     Ok(())
 }
 
-fn is_link(path: &Path) -> bool {
+pub(crate) fn is_link(path: &Path) -> bool {
     std::fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink())
 }
 
@@ -704,367 +635,140 @@ pub fn scan_root(root: &Path, harness: HarnessKind) -> Result<Vec<InstalledSkill
     Ok(found)
 }
 
-/// All managed skill ids under one root, regardless of harness.
-pub fn managed_ids(root: &Path) -> BTreeSet<String> {
-    scan_root(root, HarnessKind::ClaudeCode)
-        .unwrap_or_default()
-        .into_iter()
-        .filter_map(|entry| entry.marker.map(|marker| marker.skill_id))
-        .collect()
-}
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{SKILL_FILE, read_bundle};
+    use crate::model::read_bundle;
 
-    fn make_bundle(dir: &Path, name: &str, version_note: &str) -> SkillBundle {
-        let root = dir.join(format!("source-{version_note}"));
+    fn make_bundle(dir: &Path, name: &str, note: &str) -> SkillBundle {
+        let root = dir.join(format!("source-{note}"));
         std::fs::create_dir_all(&root).unwrap();
         std::fs::write(
             root.join(SKILL_FILE),
-            format!("---\nname: {name}\ndescription: Demo skill\n---\n\n{version_note}\n"),
+            format!("---\nname: {name}\ndescription: Demo skill\n---\n\n{note}\n"),
         )
         .unwrap();
         read_bundle(&root).unwrap()
     }
 
     #[test]
-    fn installs_copy_into_all_four_harness_roots() {
-        let home = tempfile::tempdir().unwrap();
-        let workspace = tempfile::tempdir().unwrap();
-        let layouts = detect_layouts(home.path(), Some(workspace.path()));
-        assert_eq!(layouts.len(), 4);
-        let source = tempfile::tempdir().unwrap();
-        let bundle = make_bundle(source.path(), "demo", "one");
-        for layout in &layouts {
-            let root = layout.user_root.as_ref().unwrap();
-            let installed = install_bundle(root, layout.harness, "sk_1", &bundle, None).unwrap();
-            assert!(installed.path.join(SKILL_FILE).is_file());
-            let marker = read_marker(&installed.path).unwrap();
-            assert_eq!(marker.skill_id, "sk_1");
-            assert_eq!(marker.harnesses, vec![layout.harness]);
-        }
-    }
-
-    #[test]
-    fn never_overwrites_a_user_owned_directory() {
-        let home = tempfile::tempdir().unwrap();
-        let layout = &detect_layouts(home.path(), None)[0];
-        let root = layout.user_root.as_ref().unwrap();
-        let user = root.join("demo");
-        std::fs::create_dir_all(&user).unwrap();
-        std::fs::write(user.join(SKILL_FILE), "# mine\n").unwrap();
-
-        let source = tempfile::tempdir().unwrap();
-        let bundle = make_bundle(source.path(), "demo", "one");
-        let error = install_bundle(root, layout.harness, "sk_1", &bundle, None).unwrap_err();
-        assert!(matches!(error, SkillError::UserOwned { .. }));
-        assert_eq!(
-            std::fs::read_to_string(user.join(SKILL_FILE)).unwrap(),
-            "# mine\n"
-        );
-    }
-
-    #[test]
-    fn a_shared_root_records_both_harnesses_and_uninstalls_one() {
+    fn a_copy_never_lands_on_something_already_there() {
         let root = tempfile::tempdir().unwrap();
         let source = tempfile::tempdir().unwrap();
         let bundle = make_bundle(source.path(), "demo", "one");
-        let first = install_bundle(root.path(), HarnessKind::Codex, "sk_1", &bundle, None).unwrap();
-        let second =
-            install_bundle(root.path(), HarnessKind::Antigravity, "sk_1", &bundle, None).unwrap();
-        assert_eq!(first.path, second.path);
-        let marker = read_marker(&first.path).unwrap();
-        assert_eq!(
-            marker.harnesses,
-            vec![HarnessKind::Codex, HarnessKind::Antigravity]
-        );
-
-        let outcome = uninstall_bundle(
-            root.path(),
-            HarnessKind::Codex,
-            "sk_1",
-            Some(&bundle.manifest),
-        )
-        .unwrap();
-        assert!(outcome.found);
-        assert!(!outcome.removed_directory);
-        let marker = read_marker(&first.path).unwrap();
-        assert_eq!(marker.harnesses, vec![HarnessKind::Antigravity]);
-
-        let outcome = uninstall_bundle(
-            root.path(),
-            HarnessKind::Antigravity,
-            "sk_1",
-            Some(&bundle.manifest),
-        )
-        .unwrap();
-        assert!(outcome.removed_directory);
-        assert!(!first.path.exists());
-    }
-
-    #[test]
-    fn uninstall_refuses_a_user_owned_copy() {
-        let root = tempfile::tempdir().unwrap();
         let user = root.path().join("demo");
         std::fs::create_dir_all(&user).unwrap();
         std::fs::write(user.join(SKILL_FILE), "# mine\n").unwrap();
-        let outcome = uninstall_bundle(root.path(), HarnessKind::ClaudeCode, "sk_1", None).unwrap();
-        assert!(!outcome.found);
-        assert!(user.exists());
+        assert!(matches!(
+            write_copy(root.path(), "demo", &bundle),
+            Err(SkillError::UserOwned { .. })
+        ));
+        assert_eq!(std::fs::read_to_string(user.join(SKILL_FILE)).unwrap(), "# mine\n");
+        let fresh = write_copy(root.path(), "other", &bundle).unwrap();
+        assert!(is_pristine(&fresh, &bundle.manifest));
+        // No marker is written any more.
+        assert!(read_marker(&fresh).is_none());
     }
 
     #[test]
-    fn upgrading_keeps_the_marker_harness_list() {
+    fn a_rewrite_replaces_only_a_copy_rein_can_rebuild() {
         let root = tempfile::tempdir().unwrap();
         let source = tempfile::tempdir().unwrap();
         let one = make_bundle(source.path(), "demo", "one");
         let two = make_bundle(source.path(), "demo", "two");
-        install_bundle(root.path(), HarnessKind::Codex, "sk_1", &one, None).unwrap();
-        install_bundle(root.path(), HarnessKind::Antigravity, "sk_1", &one, None).unwrap();
-        let installed = install_bundle(
-            root.path(),
-            HarnessKind::Codex,
-            "sk_1",
-            &two,
-            Some(&one.manifest),
-        )
-        .unwrap();
-        let marker = read_marker(&installed.path).unwrap();
-        assert_eq!(marker.version, two.version());
-        assert_eq!(
-            marker.harnesses,
-            vec![HarnessKind::Codex, HarnessKind::Antigravity]
-        );
-    }
+        let path = write_copy(root.path(), "demo", &one).unwrap();
+        rewrite_copy(&path, &two, Some(&one.manifest)).unwrap();
+        assert!(is_pristine(&path, &two.manifest));
+        let names: Vec<String> = std::fs::read_dir(root.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, vec!["demo".to_owned()]);
 
-    #[test]
-    fn a_skill_installed_before_the_rename_stays_managed_and_moves_to_the_new_marker() {
-        let root = tempfile::tempdir().unwrap();
-        let source = tempfile::tempdir().unwrap();
-        let one = make_bundle(source.path(), "demo", "one");
-        let two = make_bundle(source.path(), "demo", "two");
-        let installed =
-            install_bundle(root.path(), HarnessKind::Codex, "sk_1", &one, None).unwrap();
-        // Rewrite the copy the way a 1.x daemon left it.
-        std::fs::rename(
-            installed.path.join(MARKER_FILE),
-            installed.path.join(".h4rn-managed"),
-        )
-        .unwrap();
-        let marker = read_marker(&installed.path).expect("the legacy marker is read");
-        assert_eq!(marker.skill_id, "sk_1");
-        // The legacy marker does not count as a bundle file.
-        assert_eq!(
-            read_bundle(&installed.path).unwrap().version(),
-            one.version()
-        );
-
-        let upgraded = install_bundle(
-            root.path(),
-            HarnessKind::Codex,
-            "sk_1",
-            &two,
-            Some(&one.manifest),
-        )
-        .unwrap();
-        assert!(upgraded.path.join(MARKER_FILE).is_file());
-        assert!(!upgraded.path.join(".h4rn-managed").exists());
-        assert_eq!(read_marker(&upgraded.path).unwrap().version, two.version());
-
-        // Adding a harness to an unchanged legacy copy also replaces the marker.
-        std::fs::rename(
-            upgraded.path.join(MARKER_FILE),
-            upgraded.path.join(".h4rn-managed"),
-        )
-        .unwrap();
-        install_bundle(root.path(), HarnessKind::Antigravity, "sk_1", &two, None).unwrap();
-        assert!(upgraded.path.join(MARKER_FILE).is_file());
-        assert!(!upgraded.path.join(".h4rn-managed").exists());
-
-        let outcome =
-            uninstall_bundle(root.path(), HarnessKind::Codex, "sk_1", Some(&two.manifest)).unwrap();
-        assert!(outcome.found);
-    }
-
-    // The rule: rein deletes only a copy it can rebuild. An adopted folder
-    // that gained a .git (or any extra file) is handed back for stashing.
-    #[test]
-    fn a_copy_with_extra_files_is_retired_not_deleted() {
-        let root = tempfile::tempdir().unwrap();
-        let source = tempfile::tempdir().unwrap();
-        let one = make_bundle(source.path(), "demo", "one");
-        let two = make_bundle(source.path(), "demo", "two");
-        let installed =
-            install_bundle(root.path(), HarnessKind::Codex, "sk_1", &one, None).unwrap();
-        std::fs::create_dir_all(installed.path.join(".git")).unwrap();
-        std::fs::write(installed.path.join(".git").join("HEAD"), "x").unwrap();
-        assert!(!is_pristine(&installed.path, &one.manifest));
-
-        // An upgrade refuses to replace it.
-        let error = install_bundle(
-            root.path(),
-            HarnessKind::Codex,
-            "sk_1",
-            &two,
-            Some(&one.manifest),
-        )
-        .unwrap_err();
-        assert!(matches!(error, SkillError::Retire { .. }));
-        assert!(installed.path.join(".git").join("HEAD").is_file());
-
-        // The last uninstall keeps the files, unmarked, for the caller.
-        let outcome =
-            uninstall_bundle(root.path(), HarnessKind::Codex, "sk_1", Some(&one.manifest)).unwrap();
-        assert!(!outcome.removed_directory);
-        assert_eq!(outcome.retire.as_deref(), Some(installed.path.as_path()));
-        assert!(installed.path.join(".git").join("HEAD").is_file());
-        assert!(read_marker(&installed.path).is_none());
+        // Someone added a file: rein cannot rebuild it, so it is not replaced.
+        std::fs::write(path.join("notes.md"), "mine").unwrap();
+        assert!(matches!(
+            rewrite_copy(&path, &one, Some(&two.manifest)),
+            Err(SkillError::Retire { .. })
+        ));
+        assert_eq!(std::fs::read_to_string(path.join("notes.md")).unwrap(), "mine");
     }
 
     #[cfg(unix)]
     #[test]
-    fn nothing_is_written_through_a_link() {
+    fn links_are_relative_like_the_skills_cli_makes_them() {
         let home = tempfile::tempdir().unwrap();
-        let root = home.path().join("skills");
-        let shared = home.path().join("shared").join("demo");
+        let shared = home.path().join(".agents/skills/demo");
+        std::fs::create_dir_all(&shared).unwrap();
+        let at = home.path().join(".claude/skills/demo");
+        make_link(&shared, &at).unwrap();
+        assert_eq!(
+            std::fs::read_link(&at).unwrap(),
+            PathBuf::from("../../.agents/skills/demo")
+        );
+        assert!(at.is_dir());
+        assert!(links_work(&home.path().join("probe")));
+        remove_link(&at).unwrap();
+        assert!(shared.is_dir(), "the target is untouched");
+        assert!(remove_link(&shared).is_err(), "a folder is never removed as a link");
+    }
+
+    #[test]
+    fn a_legacy_marker_is_still_read() {
+        let root = tempfile::tempdir().unwrap();
         let source = tempfile::tempdir().unwrap();
         let bundle = make_bundle(source.path(), "demo", "one");
-        crate::model::write_bundle(&shared, &bundle).unwrap();
-        std::fs::create_dir_all(&root).unwrap();
-        std::os::unix::fs::symlink(&shared, root.join("demo")).unwrap();
-
-        let adopted = adopt_folder(
-            &root,
-            &root.join("demo"),
-            HarnessKind::ClaudeCode,
-            "sk_1",
-            "demo",
-            &bundle.version(),
+        let path = write_copy(root.path(), "demo", &bundle).unwrap();
+        std::fs::write(
+            path.join(".h4rn-managed"),
+            serde_json::to_vec(&ManagedMarker {
+                managed_by: MANAGED_BY.to_owned(),
+                skill_id: "sk_1".into(),
+                skill_name: "demo".into(),
+                version: bundle.version(),
+                harnesses: vec![HarnessKind::Codex],
+                installed_at: Utc::now(),
+            })
+            .unwrap(),
         )
         .unwrap();
-        assert_eq!(adopted, AdoptOutcome::Linked);
-        assert!(read_marker(&shared).is_none());
-        let error =
-            install_bundle(&root, HarnessKind::ClaudeCode, "sk_1", &bundle, None).unwrap_err();
-        assert!(matches!(error, SkillError::UserOwned { .. }));
-        assert!(read_marker(&shared).is_none());
-        assert!(
-            std::fs::symlink_metadata(root.join("demo"))
-                .unwrap()
-                .file_type()
-                .is_symlink()
-        );
+        assert_eq!(read_marker(&path).unwrap().skill_id, "sk_1");
+        assert!(is_pristine(&path, &bundle.manifest));
+        remove_marker(&path).unwrap();
+        assert!(read_marker(&path).is_none());
     }
 
-    // P0 (round 2): a real folder whose `.rein-managed` is a link to someone
-    // else's file. rein must not read it as its marker or write through it.
     #[cfg(unix)]
     #[test]
-    fn a_linked_marker_is_never_read_or_written_through() {
+    fn a_linked_marker_is_never_read_or_removed_through() {
         let home = tempfile::tempdir().unwrap();
-        let root = home.path().join("skills");
-        let folder = root.join("demo");
+        let folder = home.path().join("skills").join("demo");
         let source = tempfile::tempdir().unwrap();
         let bundle = make_bundle(source.path(), "demo", "one");
         crate::model::write_bundle(&folder, &bundle).unwrap();
         let victim = home.path().join("victim.json");
         std::fs::write(&victim, "precious").unwrap();
         std::os::unix::fs::symlink(&victim, folder.join(MARKER_FILE)).unwrap();
-
         assert!(read_marker(&folder).is_none());
-        let adopted = adopt_folder(
-            &root,
-            &folder,
-            HarnessKind::ClaudeCode,
-            "sk_1",
-            "demo",
-            &bundle.version(),
-        )
-        .unwrap();
-        assert_eq!(adopted, AdoptOutcome::Linked);
-        let error =
-            install_bundle(&root, HarnessKind::ClaudeCode, "sk_1", &bundle, None).unwrap_err();
-        assert!(matches!(error, SkillError::UserOwned { .. }));
         remove_marker(&folder).unwrap();
-        assert!(
-            std::fs::symlink_metadata(folder.join(MARKER_FILE))
-                .unwrap()
-                .file_type()
-                .is_symlink()
-        );
+        assert!(is_link(&folder.join(MARKER_FILE)));
         assert_eq!(std::fs::read_to_string(&victim).unwrap(), "precious");
-        // A legacy-named linked marker is treated the same way.
-        std::fs::remove_file(folder.join(MARKER_FILE)).unwrap();
-        std::os::unix::fs::symlink(&victim, folder.join(".h4rn-managed")).unwrap();
-        assert!(read_marker(&folder).is_none());
-        assert!(matches!(
-            write_marker(
-                &folder,
-                &ManagedMarker {
-                    managed_by: MANAGED_BY.to_owned(),
-                    skill_id: "sk_1".into(),
-                    skill_name: "demo".into(),
-                    version: bundle.version(),
-                    harnesses: vec![HarnessKind::ClaudeCode],
-                    installed_at: Utc::now(),
-                }
-            ),
-            Err(SkillError::UserOwned { .. })
-        ));
-        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "precious");
-    }
-
-    #[test]
-    fn a_marker_is_written_to_a_new_file_and_renamed_into_place() {
-        let root = tempfile::tempdir().unwrap();
-        let source = tempfile::tempdir().unwrap();
-        let bundle = make_bundle(source.path(), "demo", "one");
-        let installed =
-            install_bundle(root.path(), HarnessKind::Codex, "sk_1", &bundle, None).unwrap();
-        install_bundle(root.path(), HarnessKind::Antigravity, "sk_1", &bundle, None).unwrap();
-        let leftovers: Vec<_> = std::fs::read_dir(&installed.path)
-            .unwrap()
-            .filter_map(|entry| entry.ok())
-            .filter(|entry| entry.file_name().to_string_lossy().contains(".tmp-"))
-            .collect();
-        assert!(leftovers.is_empty());
         assert_eq!(
-            read_marker(&installed.path).unwrap().harnesses,
-            vec![HarnessKind::Codex, HarnessKind::Antigravity]
+            adopt_folder(&home.path().join("skills"), &folder, "sk_1", "demo", &bundle.version())
+                .unwrap(),
+            AdoptOutcome::Linked
         );
     }
 
-    // An upgrade parks the old copy and deletes it only after re-checking it
-    // there; a pristine copy is replaced, and nothing is left behind.
     #[test]
-    fn an_upgrade_deletes_the_old_copy_only_after_parking_and_checking_it() {
-        let root = tempfile::tempdir().unwrap();
-        let source = tempfile::tempdir().unwrap();
-        let one = make_bundle(source.path(), "demo", "one");
-        let two = make_bundle(source.path(), "demo", "two");
-        install_bundle(root.path(), HarnessKind::Codex, "sk_1", &one, None).unwrap();
-        install_bundle(
-            root.path(),
-            HarnessKind::Codex,
-            "sk_1",
-            &two,
-            Some(&one.manifest),
-        )
-        .unwrap();
-        let names: Vec<String> = std::fs::read_dir(root.path())
-            .unwrap()
-            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
-            .collect();
-        assert_eq!(names, vec!["demo".to_owned()]);
-        assert!(!delete_if_pristine(&root.path().join("demo"), None).unwrap());
-        assert!(root.path().join("demo").is_dir());
+    fn version_ids_keep_the_pre_rename_manifest_format() {
+        assert_eq!(
+            rein_protocol::legacy::LEGACY_SKILL_MANIFEST_FORMAT,
+            "h4rn-skill-manifest-v1"
+        );
     }
 
-    // A failed delete of the parked copy puts what is left back where it was,
-    // so nothing hides in a `.rein-old-*` folder, and the caller gets an
-    // error instead of a success.
     #[cfg(unix)]
     #[test]
     fn a_failed_delete_puts_the_parked_copy_back() {
@@ -1076,44 +780,14 @@ mod tests {
         std::fs::write(src.join(SKILL_FILE), "---\nname: demo\n---\n").unwrap();
         std::fs::write(src.join("refs").join("a.md"), "a").unwrap();
         let bundle = read_bundle(&src).unwrap();
-        let installed =
-            install_bundle(root.path(), HarnessKind::Codex, "sk_1", &bundle, None).unwrap();
-        // The subfolder's file cannot be unlinked.
-        std::fs::set_permissions(
-            installed.path.join("refs"),
-            std::fs::Permissions::from_mode(0o500),
-        )
-        .unwrap();
-
-        let result = delete_if_pristine(&installed.path, Some(&bundle.manifest));
-        std::fs::set_permissions(
-            installed.path.join("refs"),
-            std::fs::Permissions::from_mode(0o700),
-        )
-        .unwrap();
-
+        let path = write_copy(root.path(), "demo", &bundle).unwrap();
+        std::fs::set_permissions(path.join("refs"), std::fs::Permissions::from_mode(0o500))
+            .unwrap();
+        let result = delete_if_pristine(&path, Some(&bundle.manifest));
+        std::fs::set_permissions(path.join("refs"), std::fs::Permissions::from_mode(0o700))
+            .unwrap();
         assert!(matches!(result, Err(SkillError::Blocked { .. })));
-        assert!(installed.path.join("refs").join("a.md").is_file());
-        let parked: Vec<_> = std::fs::read_dir(root.path())
-            .unwrap()
-            .filter_map(|entry| entry.ok())
-            .filter(|entry| {
-                entry
-                    .file_name()
-                    .to_string_lossy()
-                    .starts_with(".rein-old-")
-            })
-            .collect();
-        assert!(parked.is_empty());
-    }
-
-    #[test]
-    fn version_ids_keep_the_pre_rename_manifest_format() {
-        // Changing the format would change every stored version id.
-        assert_eq!(
-            rein_protocol::legacy::LEGACY_SKILL_MANIFEST_FORMAT,
-            "h4rn-skill-manifest-v1"
-        );
+        assert!(path.join("refs").join("a.md").is_file());
     }
 
     #[cfg(unix)]
@@ -1126,7 +800,6 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         std::os::unix::fs::symlink(&linked, root.path().join("linked")).unwrap();
         std::os::unix::fs::symlink(shared.path().join("gone"), root.path().join("gone")).unwrap();
-
         let found = scan_root(root.path(), HarnessKind::ClaudeCode).unwrap();
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].path, root.path().join("linked"));

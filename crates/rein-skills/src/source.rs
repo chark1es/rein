@@ -79,6 +79,9 @@ pub fn load_source(source: &SkillSource) -> Result<LoadedSource, SkillError> {
         SkillSource::Connect { .. } => Err(SkillError::InvalidSource(
             "a connect version is applied by sync, not read as a local source".to_owned(),
         )),
+        SkillSource::SkillsSh { .. } => Err(SkillError::InvalidSource(
+            "a skills.sh package is installed with SkillsAddPackage".to_owned(),
+        )),
     }
 }
 
@@ -186,7 +189,7 @@ fn git_command() -> Command {
 }
 
 /// Puts the child in its own process group so a timeout can kill its helpers.
-fn own_process_group(command: &mut Command) {
+pub(crate) fn own_process_group(command: &mut Command) {
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
@@ -204,7 +207,7 @@ fn own_process_group(command: &mut Command) {
 ///
 /// A timed-out `git clone` leaves `git-remote-http` (or `ssh`) behind, and the
 /// helper is what keeps the connection and the temporary directory alive.
-fn kill_process_tree(pid: u32) {
+pub(crate) fn kill_process_tree(pid: u32) {
     #[cfg(unix)]
     {
         if pid == 0 {
@@ -359,6 +362,24 @@ async fn run_git_async(
         )));
     }
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+/// Clones the default branch of `url` (shallow) into `directory` and
+/// returns the full commit id it checked out. Used by the skills.sh fallback
+/// when Node.js is missing.
+pub(crate) async fn clone_head(url: &str, directory: &Path) -> Result<String, SkillError> {
+    let limit = GIT_LOAD_TIMEOUT * 3;
+    let deadline = tokio::time::Instant::now() + limit;
+    let destination = directory.display().to_string();
+    run_git_async(
+        None,
+        &["clone", "--quiet", "--depth", "1", url, &destination],
+        deadline,
+        limit,
+    )
+    .await?;
+    let head = run_git_async(Some(directory), &["rev-parse", "HEAD"], deadline, limit).await?;
+    Ok(head.trim().to_owned())
 }
 
 fn absolute(path: &Path) -> String {

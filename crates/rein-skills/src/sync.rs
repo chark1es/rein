@@ -93,12 +93,15 @@ pub async fn build_entries(
     Ok(entries)
 }
 
-/// Runs one push/pull cycle.
+/// Runs one push/pull cycle. With `push` false (nothing changed locally
+/// since the last push) only the pull runs, so a periodic sync costs the
+/// relay one small request.
 pub async fn sync_now(
     registry: &Registry,
     api: &dyn SkillSyncApi,
     machine_id: &str,
     cursor: Option<String>,
+    push: bool,
 ) -> Result<SyncReport, SkillError> {
     let entries = match build_entries(registry, machine_id, true).await {
         Ok(entries) => entries,
@@ -121,11 +124,20 @@ pub async fn sync_now(
         Err(error) => return Err(error),
     };
 
-    let push = api
-        .push(SkillSyncPush {
+    let push = if push {
+        api.push(SkillSyncPush {
             entries: entries.clone(),
         })
-        .await?;
+        .await?
+    } else {
+        SkillSyncPushResponse {
+            accepted: Vec::new(),
+            rejected: Vec::new(),
+            conflicts: Vec::new(),
+            etag: None,
+            server_time: Utc::now(),
+        }
+    };
     let accepted = push.accepted.len() as u32;
     let rejected = push.rejected.len() as u32;
 
@@ -407,7 +419,7 @@ mod tests {
             pushed: Mutex::new(Vec::new()),
             pull: Mutex::new(empty_pull()),
         };
-        let report = sync_now(&registry, &api, "machine-a", None).await.unwrap();
+        let report = sync_now(&registry, &api, "machine-a", None, true).await.unwrap();
         assert_eq!(report.status.state, SkillSyncState::Synced);
         assert_eq!(report.status.pushed, 1);
         assert_eq!(api.pushed.lock().unwrap().len(), 1);
@@ -437,7 +449,7 @@ mod tests {
             pushed: Mutex::new(Vec::new()),
             pull: Mutex::new(empty_pull()),
         };
-        let report = sync_now(&registry, &api, "machine-a", None).await.unwrap();
+        let report = sync_now(&registry, &api, "machine-a", None, true).await.unwrap();
         assert_eq!(report.status.state, SkillSyncState::Blocked);
         assert!(report.status.hint.unwrap().contains("SKILL.md"));
         assert!(api.pushed.lock().unwrap().is_empty());

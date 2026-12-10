@@ -1,0 +1,1000 @@
+//! Keeping the harness folders in line with the registry (ADR-130).
+//!
+//! One pass, run after every change and periodically:
+//!
+//! 1. **Migrate.** Copies an older rein marked with `.rein-managed` are
+//!    recorded as rein's placements; a marker that an older rein wrote
+//!    through a link into the shared folder (someone else's) is removed.
+//! 2. **Import.** A skill that appears in any folder a detected harness reads
+//!    (`npx skills add` in a terminal, say) joins the registry on its own,
+//!    on for the harnesses that already see it.
+//! 3. **Pick up edits.** A folder rein tracks that now holds a version the
+//!    registry never had (`npx skills update`, a hand edit) becomes the new
+//!    registry version, which sync then pushes.
+//! 4. **Place.** [`crate::placement::plan`] decides, per skill, what each
+//!    folder should hold so every harness it is on for sees it exactly once,
+//!    and the pass applies that: copies and links rein made are written or
+//!    removed; someone else's folder is only ever set aside, restorably.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::path::{Path, PathBuf};
+
+use chrono::{DateTime, Utc};
+use rein_protocol::{
+    HarnessKind, SkillDuplicate, SkillInstallState, SkillPlace, SkillPlaceKind, SkillPlaceOwner,
+    SkillSource, SkillTwin,
+};
+
+use crate::error::SkillError;
+use crate::install;
+use crate::model::{self, SKILL_FILE, SkillBundle};
+use crate::placement::{self, Action, Identity, Placed, RootSlot, Slot};
+use crate::skillssh::{self, LockEntry};
+use crate::store::{InstallRow, PlacementKind, PlacementRow, SkillRecord};
+use crate::{SkillsService, managed};
+
+/// One root rein looks at.
+#[derive(Clone, Debug)]
+pub(crate) struct Root {
+    pub path: PathBuf,
+    pub shared: bool,
+    /// Detected harnesses that read it.
+    pub readers: Vec<HarnessKind>,
+}
+
+/// One skill folder (or link to one) directly under a root.
+#[derive(Clone, Debug)]
+pub(crate) struct DiskEntry {
+    pub root: PathBuf,
+    pub shared: bool,
+    pub path: PathBuf,
+    /// Folder name.
+    pub dir: String,
+    pub link: bool,
+    /// The real folder it resolves to.
+    pub identity: PathBuf,
+    pub name: String,
+    pub version: Option<String>,
+    pub modified: Option<DateTime<Utc>>,
+    pub readers: Vec<HarnessKind>,
+}
+
+/// Everything one pass reads from disk and the registry.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Disk {
+    pub entries: Vec<DiskEntry>,
+    pub placements: HashMap<String, PlacementRow>,
+    pub lock: BTreeMap<String, LockEntry>,
+}
+
+impl Disk {
+    fn named<'a>(&'a self, name: &'a str) -> impl Iterator<Item = &'a DiskEntry> + 'a {
+        self.entries.iter().filter(move |entry| entry.name == name)
+    }
+}
+
+fn path_key(path: &Path) -> String {
+    path.display().to_string()
+}
+
+fn canonical(path: &Path) -> Option<PathBuf> {
+    std::fs::canonicalize(path).ok()
+}
+
+impl SkillsService {
+    /// Every root any harness reads, the shared folder first.
+    pub(crate) fn roots(&self) -> Vec<Root> {
+        let mut roots: Vec<Root> = Vec::new();
+        let mut push = |path: &Path, shared: bool| {
+            if roots.iter().any(|root| install::same_dir(&root.path, path)) {
+                return;
+            }
+            let readers = self
+                .layouts
+                .iter()
+                .filter(|layout| layout.detected && layout.reads_root(path))
+                .map(|layout| layout.harness)
+                .collect();
+            roots.push(Root {
+                path: path.to_path_buf(),
+                shared,
+                readers,
+            });
+        };
+        if let Some(shared) = &self.shared {
+            push(shared, true);
+        }
+        for layout in &self.layouts {
+            for root in layout.reads() {
+                let shared = self.shared.as_deref() == Some(root.as_path());
+                push(&root, shared);
+            }
+        }
+        roots
+    }
+
+    fn detected(&self) -> Vec<HarnessKind> {
+        self.layouts
+            .iter()
+            .filter(|layout| layout.detected)
+            .map(|layout| layout.harness)
+            .collect()
+    }
+
+    /// Reads every root, rein's placements and the skills.sh lock file.
+    pub(crate) async fn disk(&self) -> Result<Disk, SkillError> {
+        let mut entries = Vec::new();
+        for root in self.roots() {
+            let Ok(read) = std::fs::read_dir(&root.path) else {
+                continue;
+            };
+            let mut children: Vec<_> = read.filter_map(Result::ok).collect();
+            children.sort_by_key(|entry| entry.file_name());
+            for child in children {
+                let dir = child.file_name().to_string_lossy().into_owned();
+                // Hidden folders (Codex's `.system`, rein's staging) are not
+                // skills a person installed.
+                if dir.starts_with('.') {
+                    continue;
+                }
+                let path = child.path();
+                // Following links: a broken link is skipped.
+                if !path.is_dir() || !path.join(SKILL_FILE).is_file() {
+                    continue;
+                }
+                let Some(identity) = canonical(&path) else {
+                    continue;
+                };
+                let (name, version) = match model::read_bundle(&path) {
+                    Ok(bundle) => (bundle.manifest.name.clone(), Some(bundle.version())),
+                    Err(error) => {
+                        tracing::debug!(path = %path.display(), %error, "could not read a skill folder");
+                        (dir.clone(), None)
+                    }
+                };
+                let modified = std::fs::metadata(path.join(SKILL_FILE))
+                    .and_then(|meta| meta.modified())
+                    .ok()
+                    .map(DateTime::<Utc>::from);
+                entries.push(DiskEntry {
+                    root: root.path.clone(),
+                    shared: root.shared,
+                    link: install::is_link(&path),
+                    path,
+                    dir,
+                    identity,
+                    name,
+                    version,
+                    modified,
+                    readers: root.readers.clone(),
+                });
+            }
+        }
+        let placements = self
+            .registry
+            .placements(&self.machine_id)
+            .await?
+            .into_iter()
+            .map(|row| (row.path.clone(), row))
+            .collect();
+        let lock = self
+            .skills_sh_lock
+            .as_deref()
+            .map(skillssh::read_lock)
+            .unwrap_or_default();
+        Ok(Disk {
+            entries,
+            placements,
+            lock,
+        })
+    }
+
+    /// The canonical path of a skill's folder in the shared root.
+    fn shared_identity(&self, dir: &str) -> Option<PathBuf> {
+        self.shared.as_ref().and_then(|shared| canonical(&shared.join(dir)))
+    }
+
+    /// How one folder is shown: kind and owner.
+    pub(crate) fn place_of(&self, disk: &Disk, entry: &DiskEntry) -> SkillPlace {
+        let placed = disk.placements.get(&path_key(&entry.path));
+        let in_shared = entry.shared || self.shared_identity(&entry.dir).as_ref() == Some(&entry.identity);
+        let kind = match placed.map(|row| row.kind) {
+            _ if entry.shared => SkillPlaceKind::Shared,
+            Some(PlacementKind::Link) => SkillPlaceKind::Link,
+            Some(PlacementKind::Copy) => SkillPlaceKind::Copy,
+            None if entry.link && in_shared => SkillPlaceKind::Link,
+            None => SkillPlaceKind::Folder,
+        };
+        let owner = if placed.is_some() {
+            SkillPlaceOwner::Rein
+        } else if in_shared && disk.lock.contains_key(&entry.name) {
+            SkillPlaceOwner::SkillsSh
+        } else {
+            SkillPlaceOwner::Other
+        };
+        SkillPlace {
+            path: entry.path.display().to_string(),
+            kind,
+            owner,
+            version: entry.version.clone(),
+            modified_at: entry.modified,
+            harnesses: entry.readers.clone(),
+        }
+    }
+
+    /// Per-harness state for one skill, from what is on disk.
+    pub(crate) fn install_states(
+        &self,
+        disk: &Disk,
+        record: &SkillRecord,
+        installs: &[InstallRow],
+    ) -> Vec<SkillInstallState> {
+        self.layouts
+            .iter()
+            .map(|layout| {
+                let row = installs
+                    .iter()
+                    .find(|row| row.skill_id == record.id && row.harness == layout.harness);
+                // In the harness's own lookup order.
+                let mut seen: Vec<&DiskEntry> = Vec::new();
+                for root in layout.reads() {
+                    for entry in disk.named(&record.name) {
+                        if install::same_dir(&entry.root, &root)
+                            && !seen.iter().any(|other| other.identity == entry.identity)
+                        {
+                            seen.push(entry);
+                        }
+                    }
+                }
+                let from = seen.first().map(|entry| self.place_of(disk, entry));
+                let copy_fallback = !self.links
+                    && layout.shared_root.is_none()
+                    && from.as_ref().is_some_and(|place| {
+                        place.owner == SkillPlaceOwner::Rein && place.kind == SkillPlaceKind::Copy
+                    })
+                    && disk.named(&record.name).any(|entry| entry.shared);
+                SkillInstallState {
+                    harness: layout.harness,
+                    installed: !seen.is_empty(),
+                    managed: from
+                        .as_ref()
+                        .is_some_and(|place| place.owner == SkillPlaceOwner::Rein),
+                    enabled: row.is_some_and(|row| row.enabled),
+                    version: from.as_ref().and_then(|place| place.version.clone()),
+                    path: from.as_ref().map(|place| place.path.clone()),
+                    from,
+                    seen: seen.len() as u32,
+                    copy_fallback,
+                }
+            })
+            .collect()
+    }
+
+    /// The package the skills.sh CLI installed a skill from, when its folder
+    /// in the shared root is the CLI's.
+    pub(crate) fn skills_sh_source(&self, disk: &Disk, name: &str) -> Option<String> {
+        let entry = disk.lock.get(name)?;
+        disk.named(name)
+            .any(|found| found.shared)
+            .then(|| entry.source.clone())
+    }
+
+    // ------------------------------------------------------------------
+    // The pass
+    // ------------------------------------------------------------------
+
+    /// One full pass over every skill. Returns whether anything changed.
+    /// The caller holds the folder lock.
+    pub(crate) async fn reconcile_all_locked(&self) -> Result<bool, SkillError> {
+        let mut changed = false;
+        let disk = self.disk().await?;
+        changed |= self.migrate_locked(&disk).await?;
+        if !self.managed().await? {
+            changed |= self.auto_import_locked(&disk).await?;
+        }
+        for record in self.registry.list().await? {
+            match self.reconcile_skill_locked(&record.id).await {
+                Ok(moved) => changed |= moved,
+                Err(error) => {
+                    tracing::warn!(skill = %record.name, %error, "could not place a skill");
+                }
+            }
+        }
+        Ok(changed)
+    }
+
+    /// Records copies an older rein marked, and takes stale markers out of
+    /// folders that are not rein's.
+    async fn migrate_locked(&self, disk: &Disk) -> Result<bool, SkillError> {
+        let records = self.registry.list().await?;
+        let mut changed = false;
+        for entry in &disk.entries {
+            if entry.link {
+                continue;
+            }
+            let Some(marker) = install::read_marker(&entry.path) else {
+                continue;
+            };
+            if entry.shared {
+                // An older rein adopted a link into here and wrote its marker
+                // through it: this folder is someone else's (the skills CLI's).
+                install::remove_marker(&entry.path)?;
+                changed = true;
+                continue;
+            }
+            let key = path_key(&entry.path);
+            if disk.placements.contains_key(&key)
+                || !records.iter().any(|record| record.id == marker.skill_id)
+            {
+                continue;
+            }
+            self.registry
+                .set_placement(
+                    &self.machine_id,
+                    &PlacementRow {
+                        path: key,
+                        skill_id: marker.skill_id.clone(),
+                        kind: PlacementKind::Copy,
+                        version: marker.version.clone(),
+                    },
+                    Utc::now(),
+                )
+                .await?;
+            changed = true;
+        }
+        Ok(changed)
+    }
+
+    /// Brings skills that appeared in a harness folder into the registry.
+    async fn auto_import_locked(&self, disk: &Disk) -> Result<bool, SkillError> {
+        let mut by_name: BTreeMap<&str, Vec<&DiskEntry>> = BTreeMap::new();
+        for entry in &disk.entries {
+            // Only folders where rein would place the skill, readable, and
+            // read by a harness on this machine.
+            let at_install_path =
+                install::skill_dir_name(&entry.name).is_ok_and(|dir| dir == entry.dir);
+            if entry.version.is_none() || entry.readers.is_empty() || !at_install_path {
+                continue;
+            }
+            by_name.entry(entry.name.as_str()).or_default().push(entry);
+        }
+        let mut changed = false;
+        for (name, mut found) in by_name {
+            if self.registry.find_by_name(name).await?.is_some() {
+                continue;
+            }
+            // The shared folder first (the skills CLI keeps it current), then
+            // the newest.
+            found.sort_by(|left, right| {
+                right
+                    .shared
+                    .cmp(&left.shared)
+                    .then_with(|| right.modified.cmp(&left.modified))
+            });
+            let preferred = found[0];
+            let bundle = match model::read_bundle(&preferred.path) {
+                Ok(bundle) => bundle,
+                Err(error) => {
+                    tracing::debug!(%error, path = %preferred.path.display(), "not importing an unreadable skill");
+                    continue;
+                }
+            };
+            let source = match disk.lock.get(name) {
+                Some(lock) if preferred.shared => SkillSource::SkillsSh {
+                    package: lock.source.clone(),
+                    skill: name.to_owned(),
+                    skill_path: lock.skill_path.clone(),
+                },
+                _ => SkillSource::HarnessDir {
+                    harness: preferred.readers[0],
+                    path: preferred.path.display().to_string(),
+                },
+            };
+            let now = Utc::now();
+            let record = self.registry.insert(&bundle, &source, now).await?;
+            // Other versions found now are older copies, not new edits.
+            for other in &found[1..] {
+                if let (Some(version), Ok(other_bundle)) =
+                    (&other.version, model::read_bundle(&other.path))
+                {
+                    self.registry
+                        .record_version(&record.id, version, &other_bundle.manifest, now)
+                        .await?;
+                }
+            }
+            let visible: HashSet<HarnessKind> = disk
+                .named(name)
+                .flat_map(|entry| entry.readers.iter().copied())
+                .collect();
+            for harness in self.detected() {
+                self.registry
+                    .set_install(
+                        &record.id,
+                        harness,
+                        &self.machine_id,
+                        "",
+                        visible.contains(&harness),
+                        now,
+                    )
+                    .await?;
+            }
+            tracing::info!(skill = %name, path = %preferred.path.display(), "brought a new skill folder into rein");
+            changed = true;
+        }
+        Ok(changed)
+    }
+
+    /// Gives every detected harness an on/off row. A skill with no rows on
+    /// this machine (pulled from another one) is on everywhere; a harness
+    /// that was detected later starts as it sees the skill today.
+    async fn init_rows_locked(&self, record: &SkillRecord, disk: &Disk) -> Result<(), SkillError> {
+        let rows: Vec<InstallRow> = self
+            .registry
+            .installs(&self.machine_id)
+            .await?
+            .into_iter()
+            .filter(|row| row.skill_id == record.id)
+            .collect();
+        let visible: HashSet<HarnessKind> = disk
+            .named(&record.name)
+            .flat_map(|entry| entry.readers.iter().copied())
+            .collect();
+        let fresh = rows.is_empty() && visible.is_empty();
+        for harness in self.detected() {
+            if rows.iter().any(|row| row.harness == harness) {
+                continue;
+            }
+            self.registry
+                .set_install(
+                    &record.id,
+                    harness,
+                    &self.machine_id,
+                    "",
+                    fresh || visible.contains(&harness),
+                    Utc::now(),
+                )
+                .await?;
+        }
+        Ok(())
+    }
+
+    /// A folder rein tracks holds a version the registry never had: that is
+    /// a local edit (or `npx skills update`), and becomes the new version.
+    async fn pick_up_local_change(
+        &self,
+        record: &SkillRecord,
+        disk: &Disk,
+        dir: &str,
+    ) -> Result<Option<SkillRecord>, SkillError> {
+        let mut candidates: Vec<(&DiskEntry, String)> = Vec::new();
+        for entry in disk.named(&record.name) {
+            if entry.dir != dir || entry.readers.is_empty() {
+                continue;
+            }
+            let Some(version) = &entry.version else {
+                continue;
+            };
+            if *version == record.version {
+                continue;
+            }
+            if let Some(row) = disk.placements.get(&path_key(&entry.path))
+                && row.kind == PlacementKind::Copy
+                && row.version == *version
+            {
+                // rein's own copy, merely behind.
+                continue;
+            }
+            if self.registry.knows_version(&record.id, version).await? {
+                continue;
+            }
+            if candidates.iter().all(|(other, _)| other.identity != entry.identity) {
+                candidates.push((entry, version.clone()));
+            }
+        }
+        let versions: BTreeSet<&String> = candidates.iter().map(|(_, version)| version).collect();
+        if versions.len() != 1 {
+            if versions.len() > 1 {
+                tracing::info!(skill = %record.name, "several folders changed differently; leaving them for the person");
+            }
+            return Ok(None);
+        }
+        // The shared folder's copy wins as the source when it is one of them.
+        candidates.sort_by(|left, right| right.0.shared.cmp(&left.0.shared));
+        let entry = candidates[0].0;
+        let bundle = model::read_bundle(&entry.path)?;
+        if bundle.manifest.name != record.name {
+            return Ok(None);
+        }
+        let in_shared = entry.shared || self.shared_identity(dir).as_ref() == Some(&entry.identity);
+        let source = match disk.lock.get(&record.name) {
+            Some(lock) if in_shared => SkillSource::SkillsSh {
+                package: lock.source.clone(),
+                skill: record.name.clone(),
+                skill_path: lock.skill_path.clone(),
+            },
+            _ => record.source.clone(),
+        };
+        tracing::info!(skill = %record.name, path = %entry.path.display(), "picked up a new version from disk");
+        let updated = self
+            .registry
+            .update(&record.id, &bundle, &source, Utc::now())
+            .await?;
+        Ok(Some(updated))
+    }
+
+    /// Brings one skill's folders in line. The caller holds the folder lock.
+    pub(crate) async fn reconcile_skill_locked(&self, skill_id: &str) -> Result<bool, SkillError> {
+        let mut record = self.registry.get(skill_id).await?;
+        let dir = install::skill_dir_name(&record.name)?;
+        let disk = self.disk().await?;
+        self.init_rows_locked(&record, &disk).await?;
+        let mut changed = false;
+        if let Some(updated) = self.pick_up_local_change(&record, &disk, &dir).await? {
+            record = updated;
+            changed = true;
+        }
+        let rows: Vec<InstallRow> = self
+            .registry
+            .installs(&self.machine_id)
+            .await?
+            .into_iter()
+            .filter(|row| row.skill_id == record.id)
+            .collect();
+        let mut wanted = HashSet::new();
+        let mut off = HashSet::new();
+        for harness in self.detected() {
+            if rows.iter().any(|row| row.harness == harness && row.enabled) {
+                wanted.insert(harness);
+            } else {
+                off.insert(harness);
+            }
+        }
+
+        let roots = self.roots();
+        let shared_dir = self.shared.as_ref().map(|shared| shared.join(&dir));
+        let shared_identity = shared_dir.as_deref().and_then(canonical);
+        let mut slots = Vec::with_capacity(roots.len());
+        let mut rows_at: Vec<Option<PlacementRow>> = Vec::with_capacity(roots.len());
+        for root in &roots {
+            let path = root.path.join(&dir);
+            let placed = disk
+                .placements
+                .get(&path_key(&path))
+                .filter(|row| row.skill_id == record.id)
+                .cloned();
+            let present = std::fs::symlink_metadata(&path).is_ok();
+            let link = install::is_link(&path);
+            let slot = match (&placed, present) {
+                (_, false) => {
+                    if placed.is_some() {
+                        self.registry
+                            .clear_placement(&self.machine_id, &path_key(&path))
+                            .await?;
+                    }
+                    Slot::Empty
+                }
+                (Some(row), true) if row.kind == PlacementKind::Link && link => Slot::ReinLink,
+                (Some(row), true) if row.kind == PlacementKind::Copy && !link && path.is_dir() => {
+                    Slot::ReinCopy
+                }
+                (stale, true) => {
+                    if stale.is_some() {
+                        // What rein recorded is not what is there now.
+                        self.registry
+                            .clear_placement(&self.machine_id, &path_key(&path))
+                            .await?;
+                    }
+                    let identity = if root.shared {
+                        path.is_dir().then_some(Identity::Shared)
+                    } else {
+                        canonical(&path).map(|real| {
+                            if Some(&real) == shared_identity.as_ref() {
+                                Identity::Shared
+                            } else {
+                                Identity::Path(real)
+                            }
+                        })
+                    };
+                    Slot::Foreign { identity, link }
+                }
+            };
+            let keep_row = matches!(slot, Slot::ReinCopy | Slot::ReinLink);
+            rows_at.push(placed.filter(|_| keep_row));
+            slots.push(RootSlot {
+                root: root.path.clone(),
+                shared: root.shared,
+                slot,
+                readers: root.readers.clone(),
+            });
+        }
+        let plan = placement::plan(&slots, &wanted, &off, self.links);
+        if plan.actions.iter().all(|action| *action == Action::Keep)
+            && !slots.iter().zip(&rows_at).any(|(slot, row)| {
+                slot.slot == Slot::ReinCopy && row.as_ref().is_some_and(|row| row.version != record.version)
+            })
+        {
+            return Ok(changed);
+        }
+
+        let bundle = self.registry.bundle(&record.version).await?;
+        for ((slot, row), action) in slots.iter().zip(&rows_at).zip(&plan.actions) {
+            let path = slot.root.join(&dir);
+            let result = self
+                .apply(&record, &bundle, slot, row.as_ref(), *action, &path, shared_dir.as_deref())
+                .await;
+            match result {
+                Ok(moved) => changed |= moved,
+                Err(error) => tracing::warn!(
+                    skill = %record.name,
+                    path = %path.display(),
+                    ?action,
+                    %error,
+                    "could not update a skill folder"
+                ),
+            }
+        }
+        Ok(changed)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn apply(
+        &self,
+        record: &SkillRecord,
+        bundle: &SkillBundle,
+        slot: &RootSlot,
+        row: Option<&PlacementRow>,
+        action: Action,
+        path: &Path,
+        shared_dir: Option<&Path>,
+    ) -> Result<bool, SkillError> {
+        match action {
+            Action::Keep => {
+                if slot.slot == Slot::ReinCopy
+                    && let Some(row) = row
+                    && row.version != record.version
+                {
+                    self.refresh_copy(record, bundle, path, row).await?;
+                    return Ok(true);
+                }
+                Ok(false)
+            }
+            Action::PlaceCopy => {
+                self.place(record, bundle, slot, Placed::Copy, path, shared_dir).await?;
+                Ok(true)
+            }
+            Action::PlaceLink => {
+                self.place(record, bundle, slot, Placed::Link, path, shared_dir).await?;
+                Ok(true)
+            }
+            Action::Remove => {
+                if let Some(row) = row {
+                    self.remove_placed(path, row).await?;
+                }
+                Ok(true)
+            }
+            Action::Replace(kind) => {
+                if let Some(row) = row {
+                    self.remove_placed(path, row).await?;
+                }
+                self.place(record, bundle, slot, kind, path, shared_dir).await?;
+                Ok(true)
+            }
+            Action::SetAside => {
+                self.hide(record, path, &slot.readers)?;
+                Ok(true)
+            }
+            Action::SetAsideAndPlace(kind) => {
+                self.hide(record, path, &slot.readers)?;
+                self.place(record, bundle, slot, kind, path, shared_dir).await?;
+                Ok(true)
+            }
+        }
+    }
+
+    /// Writes a copy, or a link to the shared folder (a copy when links do
+    /// not work after all), and records it.
+    async fn place(
+        &self,
+        record: &SkillRecord,
+        bundle: &SkillBundle,
+        slot: &RootSlot,
+        kind: Placed,
+        path: &Path,
+        shared_dir: Option<&Path>,
+    ) -> Result<(), SkillError> {
+        let dir = path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let linked = match (kind, shared_dir) {
+            (Placed::Link, Some(target)) => match install::make_link(target, path) {
+                Ok(()) => true,
+                Err(error) => {
+                    tracing::warn!(%error, path = %path.display(), "could not make a link; placing a copy");
+                    false
+                }
+            },
+            _ => false,
+        };
+        if !linked {
+            install::write_copy(&slot.root, &dir, bundle)?;
+        }
+        self.registry
+            .set_placement(
+                &self.machine_id,
+                &PlacementRow {
+                    path: path_key(path),
+                    skill_id: record.id.clone(),
+                    kind: if linked {
+                        PlacementKind::Link
+                    } else {
+                        PlacementKind::Copy
+                    },
+                    version: record.version.clone(),
+                },
+                Utc::now(),
+            )
+            .await
+    }
+
+    /// Brings rein's copy to the registry version; a copy with edits rein
+    /// cannot rebuild is set aside (listed) and replaced.
+    async fn refresh_copy(
+        &self,
+        record: &SkillRecord,
+        bundle: &SkillBundle,
+        path: &Path,
+        row: &PlacementRow,
+    ) -> Result<(), SkillError> {
+        let previous = self
+            .registry
+            .bundle(&row.version)
+            .await
+            .ok()
+            .map(|bundle| bundle.manifest);
+        match install::rewrite_copy(path, bundle, previous.as_ref()) {
+            Ok(()) => {}
+            Err(SkillError::Retire { .. }) => {
+                install::remove_marker(path)?;
+                self.stash_path(path, &self.root_harnesses_of(path))?;
+                let root = path.parent().unwrap_or(path);
+                let dir = path
+                    .file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                install::write_copy(root, &dir, bundle)?;
+            }
+            Err(error) => return Err(error),
+        }
+        self.registry
+            .set_placement(
+                &self.machine_id,
+                &PlacementRow {
+                    version: record.version.clone(),
+                    ..row.clone()
+                },
+                Utc::now(),
+            )
+            .await
+    }
+
+    /// Removes one thing rein placed: a link as a link, a copy only when rein
+    /// can rebuild it (otherwise it is set aside and listed).
+    pub(crate) async fn remove_placed(&self, path: &Path, row: &PlacementRow) -> Result<(), SkillError> {
+        match row.kind {
+            PlacementKind::Link => {
+                if install::is_link(path) {
+                    install::remove_link(path)?;
+                }
+            }
+            PlacementKind::Copy => {
+                let manifest = self
+                    .registry
+                    .bundle(&row.version)
+                    .await
+                    .ok()
+                    .map(|bundle| bundle.manifest);
+                if managed::exists(path) && !install::delete_if_pristine(path, manifest.as_ref())? {
+                    install::remove_marker(path)?;
+                    self.stash_path(path, &self.root_harnesses_of(path))?;
+                }
+            }
+        }
+        self.registry
+            .clear_placement(&self.machine_id, &row.path)
+            .await
+    }
+
+    /// Sets someone else's folder aside because the skill is off for a
+    /// harness that reads it; turning the skill on puts it back.
+    fn hide(&self, record: &SkillRecord, path: &Path, readers: &[HarnessKind]) -> Result<(), SkillError> {
+        let (name, description) = (record.name.clone(), record.description.clone());
+        let stashed = self.stash.put(path, readers.to_vec(), name, description)?;
+        self.stash.set_hidden_for(&stashed, Some(&record.id))?;
+        tracing::info!(skill = %record.name, from = %path.display(), "set a skill folder aside while the skill is off");
+        Ok(())
+    }
+
+    /// Harnesses that read the root `path` sits in.
+    pub(crate) fn root_harnesses_of(&self, path: &Path) -> Vec<HarnessKind> {
+        let Some(root) = path.parent() else {
+            return Vec::new();
+        };
+        self.layouts
+            .iter()
+            .filter(|layout| layout.reads_root(root))
+            .map(|layout| layout.harness)
+            .collect()
+    }
+
+    /// Puts back what the skill's switch set aside, so the next placement
+    /// starts from the person's own folders again. Something rein placed
+    /// meanwhile at the same path is removed first.
+    pub(crate) async fn restore_hidden_locked(&self, skill_id: &str) -> Result<(), SkillError> {
+        let placements = self.registry.placements(&self.machine_id).await?;
+        for record in self.stash.list() {
+            if record.hidden_for.as_deref() != Some(skill_id) {
+                continue;
+            }
+            let at = path_key(&record.original_path);
+            if let Some(row) = placements.iter().find(|row| row.path == at) {
+                self.remove_placed(&record.original_path, row).await?;
+            }
+            if let Err(error) = self.stash.restore(&record) {
+                tracing::info!(name = %record.name, %error, "left a set-aside skill folder aside");
+            }
+        }
+        Ok(())
+    }
+
+    /// Lists what the switch set aside under Moved aside, for a skill that
+    /// is leaving the registry.
+    pub(crate) fn unhide(&self, skill_id: &str) -> Result<(), SkillError> {
+        for record in self.stash.list() {
+            if record.hidden_for.as_deref() == Some(skill_id) {
+                self.stash.set_hidden_for(&record, None)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Removes everything rein placed for a skill (a tombstone from sync).
+    pub(crate) async fn drop_placements_locked(&self, skill_id: &str) -> Result<(), SkillError> {
+        for row in self.registry.placements(&self.machine_id).await? {
+            if row.skill_id == skill_id {
+                let path = PathBuf::from(&row.path);
+                if let Err(error) = self.remove_placed(&path, &row).await {
+                    tracing::warn!(path = %row.path, %error, "could not remove a copy of a deleted skill");
+                }
+            }
+        }
+        self.unhide(skill_id)
+    }
+
+    // ------------------------------------------------------------------
+    // Duplicates
+    // ------------------------------------------------------------------
+
+    /// Skill names a detected harness loads from more than one folder.
+    pub(crate) fn duplicates(&self, disk: &Disk, records: &[SkillRecord]) -> Vec<SkillDuplicate> {
+        let mut by_name: BTreeMap<&str, HashSet<HarnessKind>> = BTreeMap::new();
+        for layout in self.layouts.iter().filter(|layout| layout.detected) {
+            let mut seen: BTreeMap<&str, BTreeSet<&PathBuf>> = BTreeMap::new();
+            for entry in &disk.entries {
+                if layout.reads_root(&entry.root) {
+                    seen.entry(&entry.name).or_default().insert(&entry.identity);
+                }
+            }
+            for (name, identities) in seen {
+                if identities.len() > 1 {
+                    by_name.entry(name).or_default().insert(layout.harness);
+                }
+            }
+        }
+        by_name
+            .into_iter()
+            .map(|(name, harnesses)| {
+                // One place per real folder; the folder itself rather than a
+                // link to it.
+                let mut places: Vec<&DiskEntry> = Vec::new();
+                for entry in disk.named(name) {
+                    if !entry.readers.iter().any(|reader| harnesses.contains(reader)) {
+                        continue;
+                    }
+                    match places.iter().position(|other| other.identity == entry.identity) {
+                        Some(index) if places[index].link && !entry.link => places[index] = entry,
+                        Some(_) => {}
+                        None => places.push(entry),
+                    }
+                }
+                let mut places: Vec<SkillPlace> =
+                    places.into_iter().map(|entry| self.place_of(disk, entry)).collect();
+                // Recommended first: the skills CLI's folder (it keeps it
+                // updated), then the newest.
+                places.sort_by(|left, right| {
+                    (right.owner == SkillPlaceOwner::SkillsSh)
+                        .cmp(&(left.owner == SkillPlaceOwner::SkillsSh))
+                        .then_with(|| right.modified_at.cmp(&left.modified_at))
+                });
+                let versions: BTreeSet<&Option<String>> =
+                    places.iter().map(|place| &place.version).collect();
+                SkillDuplicate {
+                    name: name.to_owned(),
+                    skill_id: records
+                        .iter()
+                        .find(|record| record.name == name)
+                        .map(|record| record.id.clone()),
+                    harnesses: {
+                        let mut harnesses: Vec<HarnessKind> = harnesses.into_iter().collect();
+                        harnesses.sort_by_key(|harness| harness.slug());
+                        harnesses
+                    },
+                    same_version: versions.len() == 1,
+                    places,
+                }
+            })
+            .collect()
+    }
+
+    /// Registry skills whose files are the same under different names.
+    pub(crate) async fn twins(&self, records: &[SkillRecord]) -> Vec<SkillTwin> {
+        let mut groups: BTreeMap<String, Vec<&SkillRecord>> = BTreeMap::new();
+        for record in records {
+            let cached = self
+                .content_keys
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .get(&record.version)
+                .cloned();
+            let key = match cached {
+                Some(key) => key,
+                None => {
+                    let Ok(bundle) = self.registry.bundle(&record.version).await else {
+                        continue;
+                    };
+                    let key = content_key(&bundle);
+                    self.content_keys
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .insert(record.version.clone(), key.clone());
+                    key
+                }
+            };
+            groups.entry(key).or_default().push(record);
+        }
+        groups
+            .into_values()
+            .filter(|group| group.len() > 1)
+            .map(|group| SkillTwin {
+                skill_ids: group.iter().map(|record| record.id.clone()).collect(),
+                names: group.iter().map(|record| record.name.clone()).collect(),
+            })
+            .collect()
+    }
+}
+
+/// A digest of a bundle's files with the `name:` line of `SKILL.md` left out,
+/// so the same skill under another name has the same key.
+fn content_key(bundle: &SkillBundle) -> String {
+    let mut hasher = blake3::Hasher::new();
+    for (path, bytes) in &bundle.files {
+        hasher.update(path.as_bytes());
+        hasher.update(b"\0");
+        if path == SKILL_FILE {
+            let text = String::from_utf8_lossy(bytes);
+            let mut skipped = false;
+            for line in text.lines() {
+                if !skipped && line.trim_start().starts_with("name:") {
+                    skipped = true;
+                    continue;
+                }
+                hasher.update(line.as_bytes());
+                hasher.update(b"\n");
+            }
+        } else {
+            hasher.update(bytes);
+        }
+        hasher.update(b"\0");
+    }
+    hasher.finalize().to_hex().to_string()
+}

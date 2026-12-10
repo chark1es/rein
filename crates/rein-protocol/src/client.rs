@@ -1069,7 +1069,7 @@ pub enum ClientRequest {
         /// What to do.
         action: crate::skills::SkillDisabledAction,
     },
-    /// Turn one skill on or off on this machine (ADR-128). On: every
+    /// Turn one skill on or off on this machine (ADR-130). On: every
     /// detected harness sees it exactly once; off: none does.
     /// Answered with [`ResponseBody::SkillAdded`].
     SkillsSetOn {
@@ -1081,7 +1081,7 @@ pub enum ClientRequest {
         on: bool,
     },
     /// Keep one folder of a duplicated skill and set the others aside
-    /// (ADR-128). Answered with the new [`ResponseBody::Skills`] inventory.
+    /// (ADR-130). Answered with the new [`ResponseBody::Skills`] inventory.
     SkillsResolveDuplicate {
         /// Host that owns the folders.
         host: HostId,

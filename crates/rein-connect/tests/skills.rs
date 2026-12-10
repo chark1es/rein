@@ -256,14 +256,14 @@ async fn two_registries_sync_a_skill_and_surface_a_concurrent_edit() {
         .unwrap();
 
     // Machine A publishes its version.
-    let first = rein_skills::sync::sync_now(&registry_a, &api_a, &machine_a, None)
+    let first = rein_skills::sync::sync_now(&registry_a, &api_a, &machine_a, None, true)
         .await
         .unwrap();
     assert_eq!(first.status.pushed, 1);
     let cursor_a = first.status.etag.clone();
 
     // Machine B starts empty, pulls A's version and stores the same hash.
-    let second = rein_skills::sync::sync_now(&registry_b, &api_b, &machine_b, None)
+    let second = rein_skills::sync::sync_now(&registry_b, &api_b, &machine_b, None, true)
         .await
         .unwrap();
     assert_eq!(second.status.pulled, 1);
@@ -285,14 +285,14 @@ async fn two_registries_sync_a_skill_and_surface_a_concurrent_edit() {
         .await
         .unwrap();
     let b_push =
-        rein_skills::sync::sync_now(&registry_b, &api_b, &machine_b, second.status.etag.clone())
+        rein_skills::sync::sync_now(&registry_b, &api_b, &machine_b, second.status.etag.clone(), true)
             .await
             .unwrap();
     assert_eq!(b_push.status.pushed, 1);
 
     // A still has the old version. Its push is stale and is rejected, then the
     // pull applies B's newer version and records the conflict.
-    let a_sync = rein_skills::sync::sync_now(&registry_a, &api_a, &machine_a, cursor_a)
+    let a_sync = rein_skills::sync::sync_now(&registry_a, &api_a, &machine_a, cursor_a, true)
         .await
         .unwrap();
     assert_eq!(a_sync.status.pulled, 1);
@@ -309,13 +309,13 @@ async fn two_registries_sync_a_skill_and_surface_a_concurrent_edit() {
         .await
         .unwrap();
     let a_delete =
-        rein_skills::sync::sync_now(&registry_a, &api_a, &machine_a, a_sync.status.etag.clone())
+        rein_skills::sync::sync_now(&registry_a, &api_a, &machine_a, a_sync.status.etag.clone(), true)
             .await
             .unwrap();
     assert_eq!(a_delete.status.pushed, 1);
 
     let b_delete =
-        rein_skills::sync::sync_now(&registry_b, &api_b, &machine_b, b_push.status.etag.clone())
+        rein_skills::sync::sync_now(&registry_b, &api_b, &machine_b, b_push.status.etag.clone(), true)
             .await
             .unwrap();
     assert!(b_delete.status.pulled >= 1);
@@ -403,7 +403,7 @@ async fn the_pull_cursor_never_skips_a_push_that_lands_after_the_read() {
         .insert(&one, &source_of("first"), Utc::now())
         .await
         .unwrap();
-    rein_skills::sync::sync_now(&registry_a, &api_a, &machine_a, None)
+    rein_skills::sync::sync_now(&registry_a, &api_a, &machine_a, None, true)
         .await
         .unwrap();
 
@@ -422,7 +422,7 @@ async fn the_pull_cursor_never_skips_a_push_that_lands_after_the_read() {
         .insert(&two, &source_of("second"), Utc::now())
         .await
         .unwrap();
-    rein_skills::sync::sync_now(&registry_b, &api_b, &machine_b, None)
+    rein_skills::sync::sync_now(&registry_b, &api_b, &machine_b, None, true)
         .await
         .unwrap();
 

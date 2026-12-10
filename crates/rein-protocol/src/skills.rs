@@ -86,7 +86,7 @@ pub enum SkillSource {
         path: String,
     },
     /// A skill installed with the `skills` CLI (skills.sh, `npx skills add`),
-    /// recorded from its lock file (ADR-128).
+    /// recorded from its lock file (ADR-130).
     SkillsSh {
         /// The package the CLI installed from, e.g. `vercel-labs/agent-skills`.
         package: String,
@@ -122,7 +122,7 @@ pub struct SkillInstallState {
     pub version: Option<String>,
     /// Absolute directory the harness reads, when installed.
     pub path: Option<String>,
-    /// Where the harness reads the skill from (ADR-128). `None` when it does
+    /// Where the harness reads the skill from (ADR-130). `None` when it does
     /// not see it.
     #[serde(default)]
     pub from: Option<SkillPlace>,
@@ -137,7 +137,7 @@ pub struct SkillInstallState {
     pub copy_fallback: bool,
 }
 
-/// What kind of folder a harness reads a skill from (ADR-128).
+/// What kind of folder a harness reads a skill from (ADR-130).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "snake_case")]
 pub enum SkillPlaceKind {
@@ -182,7 +182,7 @@ pub struct SkillPlace {
     pub harnesses: Vec<HarnessKind>,
 }
 
-/// One skill name that a harness loads from more than one folder (ADR-128).
+/// One skill name that a harness loads from more than one folder (ADR-130).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct SkillDuplicate {
     /// The skill name both folders declare.
@@ -241,7 +241,7 @@ pub struct SkillHarnessAvailability {
     #[serde(default)]
     pub also_reads: Vec<HarnessKind>,
     /// Every user-scope folder this harness loads skills from, its own first
-    /// (ADR-128).
+    /// (ADR-130).
     #[serde(default)]
     pub reads: Vec<String>,
 }
