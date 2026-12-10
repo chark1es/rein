@@ -1,10 +1,14 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
-  "description": "The minimum capability set for the rein desktop shell: core APIs, OS notifications, login-item registration, and opening allowlisted web links. Daemon access, keychain reads and writes, shell settings, app updates and deep-link registration are Rust commands and side-channels, never ambient webview permissions. The updater plugin's own commands are not granted: an install must go through app_update_install, which stops the daemon first.",
+  "description": "The minimum capability set for the rein desktop shell: core APIs, OS notifications, login-item registration, opening allowlisted web links, and the window controls and drag regions the view draws on Windows (minimize, toggle maximize, close, start dragging; ADR-131). Daemon access, keychain reads and writes, shell settings, app updates and deep-link registration are Rust commands and side-channels, never ambient webview permissions. The updater plugin's own commands are not granted: an install must go through app_update_install, which stops the daemon first.",
   "windows": ["main"],
   "permissions": [
     "core:default",
+    "core:window:allow-start-dragging",
+    "core:window:allow-minimize",
+    "core:window:allow-toggle-maximize",
+    "core:window:allow-close",
     "notification:default",
     "autostart:default",
     "opener:allow-open-url",
