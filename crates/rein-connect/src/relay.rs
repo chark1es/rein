@@ -3822,10 +3822,11 @@ mod tests {
         assert!(!hub.online(daemon_id).await);
         assert!(!hub.online(phone_id).await);
         assert!(hub.online(other_id).await);
-        let sessions = read_lock(&hub.sessions);
-        assert!(!sessions.contains_key("gone"));
-        assert!(sessions.contains_key("kept"));
-        drop(sessions);
+        {
+            let sessions = read_lock(&hub.sessions);
+            assert!(!sessions.contains_key("gone"));
+            assert!(sessions.contains_key("kept"));
+        }
         // The hub held the only sender of each dropped socket, so its writer
         // sees the queue close and shuts the socket.
         assert!(queues[0].recv().await.is_none());
@@ -3885,9 +3886,10 @@ mod tests {
         }
         closed.sort();
         assert_eq!(closed, vec!["phone".to_owned(), "tab".to_owned()]);
-        let sessions = read_lock(&hub.sessions);
-        assert_eq!(sessions.keys().collect::<Vec<_>>(), vec!["laptop"]);
-        drop(sessions);
+        {
+            let sessions = read_lock(&hub.sessions);
+            assert_eq!(sessions.keys().collect::<Vec<_>>(), vec!["laptop"]);
+        }
         assert!(laptop_rx.try_recv().is_err() && !laptop_rx.is_closed());
         // A revoked phone's generation is gone, so a socket that registered
         // just before the revoke cannot publish itself online afterwards.
@@ -6043,12 +6045,18 @@ mod tests {
         let waiter_waiting = hub.expect_guest("g-waiting", daemon_link).await;
         let waiter_streaming = hub.expect_guest("g-streaming", daemon_link).await;
         let mut waiter_other = hub.expect_guest("g-other", other_link).await;
-        assert!(hub.complete_guest(daemon_link, chunked_answer("g-streaming")).await);
+        assert!(
+            hub.complete_guest(daemon_link, chunked_answer("g-streaming"))
+                .await
+        );
         assert_eq!(hub.guests.read().await.bodies.len(), 1);
 
         hub.unregister(daemon_device, daemon_conn).await;
 
-        assert!(waiter_waiting.await.is_err(), "waiting guest was not failed");
+        assert!(
+            waiter_waiting.await.is_err(),
+            "waiting guest was not failed"
+        );
         assert!(
             waiter_streaming.await.is_err(),
             "streaming guest was not failed"

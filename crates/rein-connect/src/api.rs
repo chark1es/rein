@@ -1775,10 +1775,7 @@ async fn delete_account(
 /// The account's devices, each carrying the scopes it holds right now.
 async fn device_wires(state: &AppState, user_id: Uuid) -> Result<Vec<ConnectDevice>> {
     let rows = state.store.devices(user_id).await?;
-    let kinds: Vec<(Uuid, &str)> = rows
-        .iter()
-        .map(|row| (row.id, row.kind.as_str()))
-        .collect();
+    let kinds: Vec<(Uuid, &str)> = rows.iter().map(|row| (row.id, row.kind.as_str())).collect();
     let mut scopes_by_device = state.store.device_scopes_batch(&kinds).await?;
     let mut out = Vec::with_capacity(rows.len());
     for row in &rows {

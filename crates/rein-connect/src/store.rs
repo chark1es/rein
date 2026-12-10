@@ -1862,14 +1862,14 @@ impl Store {
         let mut by_device: std::collections::HashMap<Uuid, Vec<(Vec<String>, String)>> =
             std::collections::HashMap::with_capacity(devices.len());
         for (device_id, scopes, origin) in rows {
-            by_device.entry(device_id).or_default().push((scopes, origin));
+            by_device
+                .entry(device_id)
+                .or_default()
+                .push((scopes, origin));
         }
         let mut out = std::collections::HashMap::with_capacity(devices.len());
         for &(device_id, kind) in devices {
-            let links = by_device
-                .get(&device_id)
-                .map(Vec::as_slice)
-                .unwrap_or(&[]);
+            let links = by_device.get(&device_id).map(Vec::as_slice).unwrap_or(&[]);
             out.insert(device_id, resolve_device_scopes(Some(kind), links));
         }
         Ok(out)
