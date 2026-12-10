@@ -237,7 +237,9 @@ fn inspect(path: &str, named: &HashSet<String>, known: Option<(u64, i64)>) -> In
         .modified()
         .ok()
         .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
-        .map_or(0, |since| i64::try_from(since.as_nanos()).unwrap_or(i64::MAX));
+        .map_or(0, |since| {
+            i64::try_from(since.as_nanos()).unwrap_or(i64::MAX)
+        });
     if known == Some((metadata.len(), mtime_ns)) {
         return Inspection::Unchanged;
     }

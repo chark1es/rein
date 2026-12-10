@@ -72,8 +72,8 @@ pub use binary::{
     pty_input_reply_ordinal, pty_input_reply_position, pty_input_reply_seq,
 };
 pub use blob::{
-    Attachment, BlobDownload, BlobInfo, BlobRange, MessageImage, MessageImageUnavailable,
-    UploadState, UploadTicket,
+    AGENT_DISPLAY_INSTRUCTIONS, Attachment, BlobDownload, BlobInfo, BlobRange, MessageImage,
+    MessageImageUnavailable, UploadState, UploadTicket,
 };
 pub use client::{ClientFrame, ClientRequest, QueueAction, QueueDirection};
 pub use common::{

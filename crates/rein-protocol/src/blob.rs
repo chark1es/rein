@@ -119,6 +119,17 @@ pub struct BlobDownload {
     pub thumbnail: bool,
 }
 
+/// What every agent is told about showing images and citing files (ADR-129).
+///
+/// Claude Code reads it from its appended system prompt; the MCP hub sends it
+/// as its `initialize` instructions, which reach the other harnesses that show
+/// server instructions to their model. One constant, so the two never drift.
+pub const AGENT_DISPLAY_INSTRUCTIONS: &str = "You are running in rein. To show the user an image, \
+embed it with Markdown image syntax and its absolute file path, as in \
+![screenshot](/abs/path/shot.png). Link every other file you cite or produce by its absolute \
+path, with the line when it helps, as in [http.ts:42](/abs/path/http.ts:42), so the user can \
+open it in rein.";
+
 /// Why an image an agent showed in a thread cannot be displayed.
 ///
 /// These are the expected states of a file on disk, not protocol errors: the

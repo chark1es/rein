@@ -399,28 +399,43 @@ mod tests {
             target("C:\\Users\\me\\a.png").unwrap().path,
             "C:\\Users\\me\\a.png"
         );
-        assert_eq!(target("C:/Users/me/a.png").unwrap().path, "C:/Users/me/a.png");
+        assert_eq!(
+            target("C:/Users/me/a.png").unwrap().path,
+            "C:/Users/me/a.png"
+        );
         assert_eq!(
             target("<C:\\Users\\me\\My Shots\\a.png>").unwrap().path,
             "C:\\Users\\me\\My Shots\\a.png"
         );
-        assert_eq!(target("file:///tmp/a%20b.png").unwrap().path, "/tmp/a b.png");
+        assert_eq!(
+            target("file:///tmp/a%20b.png").unwrap().path,
+            "/tmp/a b.png"
+        );
         assert_eq!(
             target("file:///C:/Users/me/a.png").unwrap().path,
             "C:/Users/me/a.png"
         );
-        assert_eq!(target("file://localhost/tmp/a.png").unwrap().path, "/tmp/a.png");
+        assert_eq!(
+            target("file://localhost/tmp/a.png").unwrap().path,
+            "/tmp/a.png"
+        );
         assert_eq!(target("/tmp/a%20b.png").unwrap().path, "/tmp/a b.png");
     }
 
     #[test]
     fn reads_lines_and_columns() {
         let at = target("/work/repo/src/a.ts:42").unwrap();
-        assert_eq!((at.path.as_str(), at.line, at.column), ("/work/repo/src/a.ts", Some(42), None));
+        assert_eq!(
+            (at.path.as_str(), at.line, at.column),
+            ("/work/repo/src/a.ts", Some(42), None)
+        );
         let at = target("/work/repo/src/a.ts:42:7").unwrap();
         assert_eq!((at.line, at.column), (Some(42), Some(7)));
         let at = target("/work/repo/src/a.ts#L42").unwrap();
-        assert_eq!((at.path.as_str(), at.line), ("/work/repo/src/a.ts", Some(42)));
+        assert_eq!(
+            (at.path.as_str(), at.line),
+            ("/work/repo/src/a.ts", Some(42))
+        );
         let at = target("/work/repo/src/a.ts#L42-L50").unwrap();
         assert_eq!(at.line, Some(42));
         let at = target("/work/repo/src/a.ts#L42C3").unwrap();
@@ -434,7 +449,10 @@ mod tests {
     #[test]
     fn relative_paths_join_the_workspace() {
         assert_eq!(target("src/a.ts").unwrap().path, "/work/repo/src/a.ts");
-        assert_eq!(target("./shots/a.png").unwrap().path, "/work/repo/shots/a.png");
+        assert_eq!(
+            target("./shots/a.png").unwrap().path,
+            "/work/repo/shots/a.png"
+        );
         assert_eq!(
             local_target("shots/a.png", Some("C:\\repo")).unwrap().path,
             "C:\\repo\\shots\\a.png"
@@ -463,7 +481,10 @@ mod tests {
 
     #[test]
     fn keys_match_any_spelling_of_one_path() {
-        assert_eq!(path_key("C:\\Users\\Me\\a.png"), path_key("c:/users/me/a.png"));
+        assert_eq!(
+            path_key("C:\\Users\\Me\\a.png"),
+            path_key("c:/users/me/a.png")
+        );
         assert_eq!(path_key("/tmp/./x/../a.png"), path_key("/tmp/a.png"));
         assert_ne!(path_key("/tmp/A.png"), path_key("/tmp/a.png"));
         assert_eq!(path_key("C:\\..\\a.png"), "c:\\a.png");
