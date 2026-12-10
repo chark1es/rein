@@ -1124,10 +1124,33 @@ impl SkillsService {
             }
         };
         let _gate = self.sync_gate.lock().await;
+        let before = self.sync_status();
         self.set_status(SkillSyncStatus {
             state: SkillSyncState::Syncing,
-            ..self.sync_status()
+            ..before.clone()
         });
+        // Whatever goes wrong inside the cycle, the status leaves `Syncing`:
+        // an error in a locked step (a bad pulled bundle, a database error)
+        // ends as `Offline` with its message, like a network error does.
+        let status = match self.sync_cycle(api.as_ref()).await {
+            Ok(status) => status,
+            Err(error) => {
+                let conflicts = self
+                    .registry
+                    .conflicts()
+                    .await
+                    .map_or(before.conflicts, |rows| rows.len() as u32);
+                failed_status(&before, conflicts, error.into_proto())
+            }
+        };
+        self.set_status(status.clone());
+        self.emit_sync(status.clone());
+        Ok(status)
+    }
+
+    /// One push/pull cycle. Returns the status to publish; the caller
+    /// publishes it, and turns an error into an `Offline` status.
+    async fn sync_cycle(&self, api: &dyn SkillSyncApi) -> Result<SkillSyncStatus, SkillError> {
         let machine_id = self.machine_id.clone();
 
         // 1. Under the folder lock: one consistent snapshot of the registry.
@@ -1141,17 +1164,13 @@ impl SkillsService {
                     let push = stored.as_deref() != Some(prepared.fingerprint.as_str());
                     (prepared, push)
                 }
-                sync::Prepare::Blocked(status) => {
-                    self.set_status(status.clone());
-                    self.emit_sync(status.clone());
-                    return Ok(status);
-                }
+                sync::Prepare::Blocked(status) => return Ok(status),
             }
         };
 
         // 2. Without any lock, only the network: the switch and the dialogs
         //    keep working while a slow relay answers.
-        let exchanged = sync::exchange(api.as_ref(), &prepared, push).await;
+        let exchanged = sync::exchange(api, &prepared, push).await;
 
         // 3. Under the folder lock again: every registry write (rejected
         //    pushes, pulled entries) and placing what was pulled.
@@ -1187,21 +1206,10 @@ impl SkillsService {
                 report.status
             }
             Err(error) => {
-                let proto = error.into_proto();
-                SkillSyncStatus {
-                    state: SkillSyncState::Offline,
-                    last_sync: self.sync_status().last_sync,
-                    pushed: 0,
-                    pulled: 0,
-                    conflicts: self.registry.conflicts().await?.len() as u32,
-                    etag: self.sync_status().etag,
-                    message: Some(proto.message),
-                    hint: proto.hint,
-                }
+                let conflicts = self.registry.conflicts().await?.len() as u32;
+                failed_status(&self.sync_status(), conflicts, error.into_proto())
             }
         };
-        self.set_status(status.clone());
-        self.emit_sync(status.clone());
         Ok(status)
     }
 
@@ -2041,6 +2049,24 @@ impl Drop for Checkout {
 }
 
 /// The status shown while this computer has no rein-connect session.
+/// The status after a sync that failed: offline, with the error's words.
+fn failed_status(
+    before: &SkillSyncStatus,
+    conflicts: u32,
+    proto: rein_protocol::ProtoError,
+) -> SkillSyncStatus {
+    SkillSyncStatus {
+        state: SkillSyncState::Offline,
+        last_sync: before.last_sync,
+        pushed: 0,
+        pulled: 0,
+        conflicts,
+        etag: before.etag.clone(),
+        message: Some(proto.message),
+        hint: proto.hint,
+    }
+}
+
 fn signed_out_status(previous: &SkillSyncStatus) -> SkillSyncStatus {
     SkillSyncStatus {
         state: SkillSyncState::SignedOut,
@@ -2380,6 +2406,76 @@ mod tests {
             .store(false, std::sync::atomic::Ordering::SeqCst);
         let inventory = service.list().await.unwrap();
         assert_eq!(inventory.sync.unwrap().state, SkillSyncState::SignedOut);
+    }
+
+    /// A relay that hands back an entry whose files do not hash to its version.
+    struct BadPullApi {
+        entry: rein_protocol::SkillSyncEntry,
+    }
+
+    #[async_trait::async_trait]
+    impl SkillSyncApi for BadPullApi {
+        async fn push(
+            &self,
+            _request: rein_protocol::SkillSyncPush,
+        ) -> Result<rein_protocol::SkillSyncPushResponse, SkillError> {
+            Ok(rein_protocol::SkillSyncPushResponse {
+                accepted: Vec::new(),
+                rejected: Vec::new(),
+                conflicts: Vec::new(),
+                etag: None,
+                server_time: Utc::now(),
+            })
+        }
+
+        async fn pull(
+            &self,
+            _request: rein_protocol::SkillSyncPull,
+        ) -> Result<rein_protocol::SkillSyncPullResponse, SkillError> {
+            Ok(rein_protocol::SkillSyncPullResponse {
+                entries: vec![self.entry.clone()],
+                conflicts: Vec::new(),
+                etag: Some("etag-bad".into()),
+                server_time: Utc::now(),
+            })
+        }
+    }
+
+    // Regression (review round 3): an error in a locked step of the sync left
+    // the status on "Syncing" for good. It now ends as Offline with the reason.
+    #[tokio::test]
+    async fn a_failed_sync_step_does_not_leave_the_status_syncing() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = tempfile::tempdir().unwrap();
+        let root = make_skill(source.path(), "demo", "remote");
+        let bundle = model::read_bundle(&root).unwrap();
+        let mut vector = rein_protocol::SkillVersionVector::default();
+        vector.clocks.insert("machine-b".into(), 1);
+        let entry = rein_protocol::SkillSyncEntry {
+            skill_id: "sk_remote".into(),
+            name: "demo".into(),
+            description: "Demo".into(),
+            // Not the hash of these files.
+            version: "0".repeat(64),
+            manifest: bundle.manifest.clone(),
+            files: bundle.wire_files(),
+            vector,
+            updated_at: Utc::now(),
+            deleted: false,
+            expected_etag: None,
+        };
+        let service = SkillsService::with_layouts(
+            dir.path(),
+            HostId::new("host_test"),
+            Vec::new(),
+            Some(Arc::new(BadPullApi { entry }) as Arc<dyn SkillSyncApi>),
+        )
+        .await
+        .unwrap();
+        let status = service.sync_now().await.unwrap();
+        assert_eq!(status.state, SkillSyncState::Offline);
+        assert!(status.message.is_some());
+        assert_eq!(service.sync_status().state, SkillSyncState::Offline);
     }
 
     #[tokio::test]
