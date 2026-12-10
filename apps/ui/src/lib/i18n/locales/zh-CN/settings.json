@@ -7,6 +7,8 @@
     "backTitle": "返回对话  Esc",
     "backToSettings": "返回设置",
     "search": "搜索设置",
+    "clearSearch": "清除搜索",
+    "searchEmpty": "没有匹配的设置",
     "tools": "工具",
     "harnessUpdates": "有 harness 更新可用",
     "hostsCount": "{{hosts}}，{{devices}}",

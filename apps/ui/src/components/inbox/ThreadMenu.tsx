@@ -10,9 +10,9 @@ import {
   MessageCircleQuestionIcon,
   PinIcon,
   PinOffIcon,
+  RefreshCwIcon,
   RotateCcwIcon,
   Share2Icon,
-  SparklesIcon,
   TimerIcon,
 } from "lucide-react";
 import { useMemo } from "react";
@@ -277,7 +277,7 @@ export function ThreadMenuItems({
           <MenuSeparator />
           <MenuGroup>
             <MenuItem
-              icon={<SparklesIcon />}
+              icon={<RefreshCwIcon />}
               disabled={thread.title_generating === true}
               onSelect={() => void regenerateTitle(id)}
             >

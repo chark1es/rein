@@ -1027,7 +1027,7 @@ body {
   }
 }
 .q-hostbtn span:nth-child(2) {
-  flex: 1;
+  flex: 0 1 auto;
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;

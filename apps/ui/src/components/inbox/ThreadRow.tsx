@@ -350,7 +350,11 @@ export function ThreadRow({
                   <span className="q-row-machine-name">{machine.name}</span>
                 </span>
               ) : null}
-              {meta ? <span className="q-row-meta">{meta}</span> : null}
+              {meta ? (
+                <span className="q-row-meta" title={meta}>
+                  {meta}
+                </span>
+              ) : null}
               {layout.branch && thread.branch ? (
                 <span className="q-row-branch" title={thread.branch}>
                   <GitBranchIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />

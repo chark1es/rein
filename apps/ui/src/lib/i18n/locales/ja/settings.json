@@ -7,6 +7,8 @@
     "backTitle": "スレッドに戻る  Esc",
     "backToSettings": "設定に戻る",
     "search": "設定を検索",
+    "clearSearch": "検索をクリア",
+    "searchEmpty": "一致する設定はありません",
     "tools": "ツール",
     "harnessUpdates": "harness のアップデートがあります",
     "hostsCount": "{{hosts}}、{{devices}}",
