@@ -1455,7 +1455,9 @@ impl SkillsService {
             if let Err(error) = self.enforce().await {
                 tracing::warn!(%error, "could not apply managed skills");
             }
-            if tick % SCAN_EVERY_TICKS == 0 {
+            // The first scan waits one period: the daemon finishes starting
+            // (and its first clients connect) before any folder is read.
+            if tick % SCAN_EVERY_TICKS == SCAN_EVERY_TICKS - 1 {
                 self.scan_tick().await;
             }
             tick = tick.wrapping_add(1);
