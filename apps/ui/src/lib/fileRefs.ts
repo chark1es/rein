@@ -21,6 +21,11 @@ export type LocalRef = {
 
 const SCHEME = /^([A-Za-z][A-Za-z0-9+.-]*):/;
 const DRIVE = /^[A-Za-z]:[\\/]/;
+/**
+ * A drive as it reaches the view: micromark percent-encodes a destination, so
+ * `C:\a.png` arrives as `C:%5Ca.png`.
+ */
+const ENCODED_DRIVE = /^[A-Za-z]:(?:[\\/]|%5C|%2F)/i;
 /** `:42`, `:42:7` or `:42-50` at the end of a path. */
 const POSITION_SUFFIX = /:(\d+)(?::(\d+)|-(\d+))?$/;
 /** `#L42`, `#L42C7`, `#L42-L50` or `#L42-50`. */
@@ -119,6 +124,7 @@ export function parseLocalRef(raw: string | undefined | null): LocalRef | null {
     hash = url.hash;
     absolute = true;
   } else {
+    if (ENCODED_DRIVE.test(value)) value = safeDecode(value);
     if (value.startsWith("//") || value.startsWith("\\\\") || hasScheme(value)) return null;
     const at = value.lastIndexOf("#");
     path = at >= 0 ? value.slice(0, at) : value;
@@ -235,8 +241,16 @@ export function labelIsThePath(label: string, ref: LocalRef): boolean {
  * the daemon resolves them); everything else gets the library's safe default.
  */
 export function keepLocalUrls(url: string): string {
-  if (DRIVE.test(url.trim()) || /^file:/i.test(url.trim())) return url;
+  if (ENCODED_DRIVE.test(url.trim()) || /^file:/i.test(url.trim())) return url;
   return defaultUrlTransform(url);
+}
+
+/**
+ * A destination as the daemon reads it: micromark percent-encodes spaces,
+ * backslashes and non-ASCII names on the way to the view.
+ */
+export function destinationForDaemon(url: string): string {
+  return /^file:/i.test(url.trim()) ? url : safeDecode(url);
 }
 
 type MdastNode = { type: string; url?: string; position?: unknown };

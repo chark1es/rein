@@ -134,6 +134,15 @@ pub fn is_windows_drive_path(path: &str) -> bool {
         && (bytes[2] == b'\\' || bytes[2] == b'/')
 }
 
+/// `C:%5C…` or `C:%2F…`: a drive path a Markdown renderer percent-encoded.
+fn is_encoded_drive(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    bytes.len() >= 5
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (value[2..5].eq_ignore_ascii_case("%5C") || value[2..5].eq_ignore_ascii_case("%2F"))
+}
+
 /// Whether `value` starts with a URI scheme (`https:`, `mailto:`), which a
 /// drive letter is not.
 fn has_scheme(value: &str) -> bool {
@@ -167,6 +176,13 @@ pub fn local_target(raw: &str, workspace: Option<&str>) -> Option<LocalTarget> {
     let (path, fragment) = if value.len() >= 5 && value[..5].eq_ignore_ascii_case("file:") {
         file_url_path(value)?
     } else {
+        // A Markdown renderer percent-encodes a destination, so a client may
+        // send `C:%5Ca.png` for `C:\a.png`.
+        let decoded;
+        if is_encoded_drive(value) {
+            decoded = percent_decode(value);
+            value = &decoded;
+        }
         // Network paths (`\\host\share`, `//host`) are never read.
         if value.starts_with("//") || value.starts_with("\\\\") || has_scheme(value) {
             return None;
@@ -420,6 +436,15 @@ mod tests {
             "/tmp/a.png"
         );
         assert_eq!(target("/tmp/a%20b.png").unwrap().path, "/tmp/a b.png");
+    }
+
+    #[test]
+    fn reads_a_percent_encoded_drive_path() {
+        assert_eq!(
+            target("C:%5CUsers%5Cme%5CMy%20Shots%5Ca.png").unwrap().path,
+            "C:\\Users\\me\\My Shots\\a.png"
+        );
+        assert_eq!(target("c:%2Fa.png").unwrap().path, "c:/a.png");
     }
 
     #[test]

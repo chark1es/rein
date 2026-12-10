@@ -35,6 +35,7 @@ import { isHtmlPath } from "@/features/preview/htmlPreview";
 import type { Attachment, BlobInfo } from "@/gen";
 import { useIsPhone } from "@/hooks/use-media-query";
 import {
+  destinationForDaemon,
   fileBasename,
   isImagePath,
   type LocalRef,
@@ -224,7 +225,7 @@ export function MessageImage({ src, alt }: { src: string | undefined; alt: strin
   const { t } = useTranslation("thread");
   const thread = useContext(MessageThreadContext);
   const ref = parseLocalRef(src);
-  const path = ref ? (src ?? null) : null;
+  const path = ref && src ? destinationForDaemon(src) : null;
   const state = useResolvedImage(thread, path);
   const name = ref ? fileBasename(ref.path) : (src ?? "");
   const label = alt?.trim() || name;
@@ -284,7 +285,7 @@ export function FileReference({ href, children }: { href: string; children: Reac
   const activate = () => {
     if (!thread) return;
     if (image) {
-      void resolveMessageImage(thread.threadId, href)
+      void resolveMessageImage(thread.threadId, destinationForDaemon(href))
         .then((answer) => {
           if (answer.state === "ready") gallery?.openOne(blobAsAttachment(answer.blob));
           else pushToast({ title: answer.name, description: unavailableText(answer) });
