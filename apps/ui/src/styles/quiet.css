@@ -7884,6 +7884,324 @@ html.q-scanning #root {
   padding: 0 16px;
   border-bottom: 1px solid var(--line);
 }
+
+/* The desktop window's title bar (ADR-131), as in T3 Code: the app's top rows
+   reach the window's edge. `windowChrome.ts` sets `data-chrome` on <html>
+   before the first paint: "controls" on Windows and Linux, where
+   `WindowControls` draws minimize, maximize and close at the top right and the
+   header under them keeps --chrome-controls-w free; "inset" on macOS, where
+   the native traffic lights sit at the top left and the row there keeps
+   --chrome-inset-w free. */
+:root {
+  --chrome-controls-w: 0px;
+}
+[data-chrome="controls"] {
+  /* Three 46px caption buttons, and before them a hairline with 8px either
+     side. */
+  --chrome-controls-w: calc(3 * 46px + 17px);
+  /* A headerless pane's empty top strip: the header row. */
+  --chrome-strip-h: var(--header-height);
+}
+/* Windows' own caption buttons, as WebView2 apps and T3 Code show them: flush
+   with the window's top and right edges, the full header height, no radius.
+   They dim while the window is inactive. */
+.q-winctl {
+  position: fixed;
+  top: 0;
+  right: 0;
+  left: auto;
+  bottom: auto;
+  z-index: 60;
+  display: flex;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  width: auto;
+  height: var(--header-height);
+  overflow: visible;
+  background: none;
+  color: var(--fg);
+}
+/* A header's own trailing button (a draft's close, the panel toggle) would
+   otherwise sit right beside the window's, and two crosses in a row read as
+   two ways to close the window: a hairline sets the window's buttons apart. */
+.q-winctl-sep {
+  align-self: center;
+  width: 1px;
+  height: 16px;
+  margin: 0 8px;
+  background: var(--line);
+}
+/* Over an empty top strip (the right panel's, or a headerless pane's) there
+   is nothing to set apart. */
+.q-app:has(
+    .q-rp:not(.q-rp-max > .q-rp),
+    .q-main > :is(.q-page, .q-center-empty, .q-home-empty):first-child
+  )
+  .q-winctl-sep {
+  display: none;
+}
+.q-winctl-btn {
+  width: 46px;
+  height: 100%;
+  display: grid;
+  place-items: center;
+  border-radius: 0;
+  color: inherit;
+  transition:
+    background var(--duration-micro),
+    color var(--duration-micro);
+}
+.q-winctl[data-inactive] .q-winctl-btn {
+  color: var(--fg-3);
+}
+/* The system's caption glyphs (Segoe Fluent Icons on Windows 11, Segoe MDL2
+   Assets on Windows 10) at the size Windows draws them; elsewhere 10px SVGs
+   with a 1px stroke. */
+.q-winctl-glyph {
+  font-family: "Segoe Fluent Icons", "Segoe MDL2 Assets", sans-serif;
+  font-size: 10px;
+  line-height: 1;
+  font-weight: 400;
+}
+.q-winctl-btn svg {
+  width: 10px;
+  height: 10px;
+  overflow: visible;
+}
+@media (hover: hover) {
+  .q-winctl-btn:hover {
+    background: color-mix(in oklch, var(--fg) 8%, transparent);
+    color: var(--fg);
+  }
+  /* Windows' own close red, the one colour this frame adds. */
+  .q-winctl-btn.close:hover {
+    background: #c42b1c;
+    color: #fff;
+  }
+}
+.q-winctl-btn:active {
+  background: color-mix(in oklch, var(--fg) 14%, transparent);
+  color: var(--fg);
+}
+.q-winctl-btn.close:active {
+  background: #a92a1e;
+  color: #fff;
+}
+/* The sidebar's top row centres on the header row, like the collapsed
+   rail's first button. */
+[data-chrome] .q-side-hd {
+  padding-top: calc((var(--header-height) - 32px) / 2);
+}
+/* macOS: the traffic lights sit 16px in, centred on the header row
+   (`tauri.macos.conf.json`); three 14px lights 20px apart end at 70px, and a
+   12px gap follows. Fullscreen hides them, and their room goes too. */
+[data-chrome="inset"]:not([data-fullscreen]) {
+  --chrome-inset-w: 82px;
+}
+/* The sidebar's top row ("rein" and its buttons) starts after the lights. */
+[data-chrome="inset"]:not([data-fullscreen]) .q-side-top {
+  padding-left: calc(var(--chrome-inset-w) - 8px);
+}
+/* With the sidebar collapsed, the rail's buttons move below the lights and
+   the header beside the rail starts after them... */
+[data-chrome="inset"]:not([data-fullscreen]) .q-side-rail {
+  position: relative;
+  padding-top: calc(var(--header-height) + (var(--header-height) - 28px) / 2);
+}
+/* The rail's top joins the header row: the header's hairline runs on under
+   the lights and the rail's own edge starts below it. */
+[data-chrome="inset"]:not([data-fullscreen]) .q-side-rail::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: -1px;
+  height: var(--header-height);
+  background: var(--bg);
+  border-bottom: 1px solid var(--line);
+}
+[data-chrome="inset"]:not([data-fullscreen])
+  .q-app:has(.q-side-rail)
+  :is(.q-th-head, .q-pv-full-bar, .q-rp-max .q-rp-head) {
+  padding-left: calc(var(--chrome-inset-w) - 49px);
+}
+/* ...or, where the header carries the show-sidebar button itself, that
+   button starts after them. */
+[data-chrome="inset"]:not([data-fullscreen])
+  .q-app:not(:has(.q-side-rail))
+  .q-th-head:has(> .q-hd-l) {
+  padding-left: var(--chrome-inset-w);
+}
+/* The right panel open beside the thread starts with an empty strip as tall
+   as the thread header, its hairline on the header's, so the top row reads
+   as one band across the window. The controls sit over it and it drags the
+   window; the panel's own header keeps its full width below it. */
+.q-rp-strip {
+  display: none;
+}
+[data-chrome="controls"] .q-rp:not(.q-rp-max > .q-rp) > .q-rp-strip {
+  display: block;
+  flex: none;
+  height: var(--header-height);
+  border-bottom: 1px solid var(--line);
+}
+/* The header under the controls: the panel's when it fills the window,
+   otherwise the main pane's while no panel is open beside it. */
+[data-chrome="controls"] .q-rp-max .q-rp-head,
+[data-chrome="controls"]
+  .q-app:not(:has(.q-rp:not(.q-rp-max > .q-rp)))
+  :is(.q-th-head, .q-pv-full-bar, .q-ph-nav) {
+  padding-right: var(--chrome-controls-w);
+}
+[data-chrome="controls"] .q-page-head {
+  padding-right: max(
+    var(--chrome-controls-w),
+    calc((100% - var(--page-w)) / 2 + var(--page-gutter))
+  );
+  /* A page whose actions no longer fit beside the controls (Usage or Pull
+     requests in a narrow window) takes a second row instead of running
+     under them. One row stays the usual header height. */
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  align-content: center;
+  row-gap: 8px;
+  height: auto;
+  min-height: var(--header-height);
+  padding-block: calc((var(--header-height) - 32px) / 2);
+}
+/* A banner across the top of the main column ends before the controls (a
+   new-device notice does too, after its own rules below). */
+[data-chrome="controls"] [data-slot="resizable-panel"] > .q-banner {
+  margin-right: var(--chrome-controls-w);
+}
+/* A pane with no header of its own (Settings, Welcome, the start screen,
+   waiting for approval, no computer) gets an empty strip as tall as the
+   header row, so its content never runs under the controls. A real element
+   over it (`.q-pane-strip`, rendered by AppShell) is the drag region, so
+   WebView2 has a box to mark. */
+.q-pane-host {
+  position: relative;
+  display: flex;
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+}
+.q-pane-strip {
+  display: none;
+}
+[data-chrome="controls"]
+  .q-main:has(> :is(.q-page, .q-center-empty, .q-home-empty):first-child)::before {
+  content: "";
+  flex: none;
+  height: var(--chrome-strip-h);
+}
+[data-chrome="controls"]
+  .q-pane-host:has(> .q-main > :is(.q-page, .q-center-empty, .q-home-empty):first-child)
+  > .q-pane-strip {
+  display: block;
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: var(--chrome-strip-h);
+}
+/* Windows: the drag regions are real caption area. WebView2 turns
+   `app-region: drag` into it (wry enables non-client region support), so
+   Windows itself moves, snaps, shakes and maximizes the window and opens its
+   system menu, as in T3 Code. Chromium inherits app-region, so a region's
+   children reset to `initial` (no rectangle of their own) and what takes a
+   press is `no-drag`. The selector lists match DRAG_REGION_LIST and
+   NO_DRAG_LIST in windowChrome.ts; a test holds them equal. */
+/* drag-regions */
+[data-drag="native"]
+  :is(
+    .q-side-hd,
+    .q-side-rail,
+    .q-th-head,
+    .q-page-head,
+    .q-rp-head,
+    .q-rp-strip,
+    .q-pane-strip,
+    .q-pv-full-bar,
+    .q-ph-nav
+  ) {
+  -webkit-app-region: drag;
+  app-region: drag;
+}
+[data-drag="native"]
+  :is(
+    .q-side-hd,
+    .q-side-rail,
+    .q-th-head,
+    .q-page-head,
+    .q-rp-head,
+    .q-rp-strip,
+    .q-pane-strip,
+    .q-pv-full-bar,
+    .q-ph-nav
+  )
+  > * {
+  -webkit-app-region: initial;
+  app-region: initial;
+}
+/* no-drag */
+[data-drag="native"]
+  :is(
+    a,
+    button,
+    input,
+    textarea,
+    select,
+    label,
+    summary,
+    iframe,
+    [contenteditable]:not([contenteditable="false"]),
+    [tabindex]:not([tabindex="-1"]),
+    [draggable="true"],
+    [role="button"],
+    [role="link"],
+    [role="tab"],
+    [role="menuitem"],
+    [role="option"],
+    [role="switch"],
+    [role="checkbox"],
+    [role="radio"],
+    [role="separator"],
+    [role="slider"],
+    [data-no-drag]
+  ) {
+  -webkit-app-region: no-drag;
+  app-region: no-drag;
+}
+/* Anything that can open over a header takes its own presses: every UI SDK
+   popup (dialogs and their backdrops, menus, popovers, selects, comboboxes,
+   sheets, the command palette, tooltips, the toast region) is a top-layer
+   [popover], plus rein's own scrims and floating panels, and the window
+   buttons. */
+[data-drag="native"]
+  :is(
+    [popover],
+    [role="dialog"],
+    [role="alertdialog"],
+    [role="menu"],
+    [role="listbox"],
+    [role="tooltip"],
+    [data-slot$="-backdrop"],
+    [data-slot$="-content"],
+    .q-scrim,
+    .q-ph-scrim,
+    .q-ph-sheet,
+    .q-switch-scrim,
+    .q-switch-dialog,
+    .q-comp-menu,
+    .q-find,
+    .q-cite,
+    .q-winctl
+  ) {
+  -webkit-app-region: no-drag;
+  app-region: no-drag;
+}
 .q-pv-phone-bar {
   flex: none;
   display: flex;
@@ -11040,6 +11358,11 @@ button.q-upd-notes {
   background: var(--bg-raised);
   font-size: 13px;
   line-height: 18px;
+}
+/* Across the top of the main column, under the Windows window controls
+   (ADR-131): its actions end before them. */
+[data-chrome="controls"] [data-slot="resizable-panel"] > .q-device-notice > .q-device-notice-row {
+  padding-right: var(--chrome-controls-w);
 }
 .q-device-notice .q-device-notice-row > .q-icon {
   flex: none;

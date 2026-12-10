@@ -51,6 +51,8 @@ export function RightPanel({
 
   return (
     <aside className="q-rp" aria-label={t("panel.label")}>
+      {/* Windows only: the empty top strip the window controls sit over (ADR-131). */}
+      <div className="q-rp-strip" aria-hidden="true" />
       <Tabs
         className="min-h-0 flex-1"
         value={tab}

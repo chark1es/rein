@@ -8649,3 +8649,122 @@ revision the caller read (`SkillError::Stale`), and a pulled version meeting a c
 during the sync becomes a conflict rather than an overwrite. Re-adding a package updates and turns
 on only a skill from the same package; a package add waits for a running scan, and a rescan waits
 for an add. A folder that could not go back is announced (`SkillFolderKept`).
+
+## ADR-131: The desktop window's title bar is the app's own top row, as in T3 Code
+
+**Status:** Accepted.
+
+The desktop app showed each platform's native title bar above its own header: on Windows a
+dark caption strip (icon, "rein", minimize, maximize, close), on macOS and Linux a title bar
+that said nothing the header did not. T3 Code has no such strip on any platform. On Windows and
+Linux its window has no frame (`titleBarStyle: "hidden"` with a caption-button overlay), so its
+top rows reach the window's edge and Windows' own caption buttons sit at the top right; on macOS
+(`hiddenInset`) the native traffic lights sit 16 px in, centred on its top bar, and the bar
+keeps room for them except in fullscreen. Its headers are `app-region: drag`, so the OS moves
+the window.
+
+### Decision
+
+- **Windows and Linux: no native frame.** The shell takes the decorations off the `main` window
+  in setup (`window_chrome::apply`), before it is first shown, and asks for the undecorated
+  shadow, which on Windows keeps the Windows 11 shadow, rounded corners and the resize border
+  outside the window (on Linux the call does nothing). Tauri 2.12 resizes an undecorated Linux
+  window from a 5 px inset at its edges: `tauri-runtime-wry` attaches a GTK handler to every
+  window's webview that hit-tests the edges while the window is undecorated, resizable and not
+  maximized, and calls `begin_resize_drag`.
+- **macOS: inset traffic lights.** An overlay title bar (`titleBarStyle: "Overlay"`) with a
+  hidden title and the lights at x 16, y 23: centred on the view's 60 px header row, half of it
+  less a light's 7 px radius, T3 Code's formula (tao gives the title-bar container the button's
+  height plus y). Tauri 2.12 sets the title-bar style at run time but has no public setter for
+  the hidden title or the lights' position, so all three live in `tauri.macos.conf.json`. Config
+  merges as JSON Merge Patch, which replaces arrays, so that file repeats the whole window entry;
+  a unit test holds it equal to the base entry apart from the three keys. tao puts the lights
+  back after AppKit moves them (leaving fullscreen, a title change).
+- **The window-state plugin no longer restores decorations.** It saved and restored
+  `StateFlags::all() & !VISIBLE`, and every earlier install had saved `decorations: true`, which
+  would bring the native frame back on the next start. The frame is the shell's call, like
+  visibility (`window_chrome::remembered_state`, unit-tested).
+- **The view knows which.** `windowPlatform()` and `chromeKind()` give `"controls"` in the
+  desktop shell on Windows and Linux, `"inset"` on macOS, and nothing in the browser, the hosted
+  web app and the phone (whose Android user agent names Linux, but `secretShell()` calls it
+  mobile first). `<html data-chrome>` carries it from before the first render, and
+  `data-drag="native"` marks Windows.
+- **Drag regions are one list.** `DRAG_REGION_LIST` in `windowChrome.ts`: the sidebar's top
+  block, the collapsed rail, every pane header (thread, new-thread draft, IDE, pages, right
+  panel, full preview, phone-style top bar), the right panel's top strip and the strip over a
+  headerless pane. `NO_DRAG_LIST` is what a press inside them still reaches: links, buttons,
+  fields, labels, focusable and draggable elements, interactive roles and `[data-no-drag]`.
+  quiet.css repeats both lists for Windows and a test holds them equal. Components carry no
+  attribute, and Tauri's `data-tauri-drag-region` is not used.
+- **Windows drags natively.** wry 0.57 turns on WebView2's non-client region support, so the
+  regions are `app-region: drag` and Windows treats them as caption: it moves the window
+  (mouse, touch and pen), maximizes on a double-click, snaps (Aero snap, shake) and opens the
+  system menu on a right-click, with no script. As in T3 Code, a region's children reset to
+  `app-region: initial`, because Chromium inherits the property, and `NO_DRAG_LIST` is
+  `no-drag`. Everything that can open over a header is `no-drag` too: every UI SDK popup (a
+  top-layer `[popover]`: dialogs and their backdrops, menus, popovers, selects, comboboxes,
+  sheets, the command palette, tooltips, the toast region), rein's own scrims and floating panels,
+  and the window buttons, so a click on a menu item over a header never becomes a drag. A
+  headerless pane's strip is a real element (`.q-pane-strip`, rendered by `AppShell` over the
+  pane's top), so WebView2 has a box to mark. No rein code handles `contextmenu` on a header.
+  There is no script drag listener on Windows.
+- **Linux and macOS drag through the shell.** WebKitGTK and WKWebView have no `app-region`, so one
+  `mousedown` listener on the document asks for `start_dragging` on a primary press in a region.
+  On Linux a double-click toggles maximize. On macOS the second release of a double-click whose
+  pointer did not move calls `window_title_double_click`, as Tauri's own drag script does, and
+  the shell reads `AppleActionOnDoubleClick` (`Maximize`/`Fill` zoom, `Minimize`, `None`, or
+  the older `AppleMiniaturizeOnDoubleClick`) through `NSUserDefaults` and acts on it, as AppKit
+  and Electron do.
+- **Windows' own caption buttons, drawn by the view.** `WindowControls` (minimize, maximize or
+  restore, close) is rendered once by the desktop layout on Windows and Linux: 46 px wide, the
+  full header height, flush with the window's top right corner, no radius. Hover fills the whole
+  button with an `fg` tint (stronger when pressed); close hovers Windows red (`#c42b1c`, white
+  glyph), darker when pressed. On Windows the glyphs are the system's (Segoe Fluent Icons, or
+  Segoe MDL2 Assets: E921, E922, E923, E8BB at 10 px); on Linux, or without the font, 10 px SVGs
+  with a 1 px stroke. They dim while the window is inactive (window `focus`/`blur`). Minimize and
+  close have tooltips. A hairline with 8 px either side sets them apart from the header's own
+  trailing button: without it a draft's close sat beside the window's close, and two crosses read
+  as two ways to close the window. It is hidden over an empty strip. Like the toast region they
+  live in the top layer as a persistent layer, so they stay usable over modal dialogs. Close is
+  `plugin:window|close`, which raises `CloseRequested` like the native button did, so the tray
+  handler still hides or minimizes the window and nothing quits.
+- **Snap layouts on Windows.** A native caption button's hover flyout cannot be reached from a
+  webview, so, as `tauri-plugin-decorum` does, resting on maximize for 500 ms with no mouse button
+  down and the window focused calls `window_snap_layouts`, which sends Win+Z through `SendInput`
+  as one batch (Win down, Z down, Z up, Win up, so Win's release never opens Start). Leaving the
+  button, pressing it or the window losing focus cancels the wait; it fires once per hover. The
+  command does nothing elsewhere.
+- **Room for the window buttons.** On Windows and Linux the header under the controls pads its
+  right end by `--chrome-controls-w` (three buttons and the hairline); a page header whose
+  actions no longer fit takes a second row; a banner at the top of the main column ends before
+  them. With the right panel open beside a thread, the panel column starts with an empty strip
+  as tall as the thread header, its hairline on the header's, so the top row reads as one band
+  and the panel's tabs keep their width. A pane with no header (Settings, Welcome, the start
+  screen, waiting for approval, no computer) gets an empty strip as tall as the header row. On
+  macOS the top-left row keeps `--chrome-inset-w` (82 px: lights from 16 to 70, then a 12 px
+  gap): the sidebar's top row, or with the sidebar collapsed the header's show-sidebar button,
+  or the rail, whose buttons move below the row while its top joins the header band.
+  `trackFullscreen` follows `is_fullscreen` on every resize and drops that room in fullscreen,
+  where macOS hides the lights. The sidebar's top row moves down to the header row's centre
+  line on every platform.
+- **Commands and permissions.** Minimize, `toggle_maximize`, close, `is_maximized`,
+  `is_fullscreen` and `start_dragging` are the window plugin's, invoked through `tauri.ts`; the
+  view never imports `@tauri-apps/api`. The maximize glyph follows `tauri://resize`. The
+  capability grants exactly the four window permissions the view needs beyond `core:default`
+  (start dragging for Linux and macOS, minimize, toggle maximize, close; a unit test holds it to
+  them). `window_snap_layouts` and `window_title_double_click` are the shell's own commands,
+  allowed like its others.
+
+### Consequences
+
+- On Windows the OS does the dragging, double-click, snapping and system menu; only the
+  snap-layout flyout is simulated (Win+Z), so it opens where Windows puts it for the focused
+  window rather than as the maximize button's own flyout, and a keyboard layout or policy that
+  disables Win+Z disables it.
+- Linux has no OS shadow around the frameless window, and how snapping, edge tiling and the
+  double-click behave there depends on the window manager. Resizing is from a 5 px inset inside
+  the window rather than a border outside it.
+- A modal dialog covers the headers with a `no-drag` backdrop, so the window cannot be dragged
+  while one is open; the Windows and Linux controls stay usable.
+- The phone app, the hosted web app and the browser build are unchanged: there is no
+  `data-chrome` and nothing is installed.

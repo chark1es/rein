@@ -25,6 +25,13 @@
     "body": "在更大的屏幕上打开此对话，即可浏览文件、阅读差异并编辑。对话及其变更在这里也能查看。",
     "back": "返回收件箱"
   },
+  "window": {
+    "label": "窗口",
+    "minimize": "最小化",
+    "maximize": "最大化",
+    "restore": "还原",
+    "close": "关闭"
+  },
   "threadActions": {
     "theHost": "主机",
     "settle": "在 {{host}} 上了结失败。",

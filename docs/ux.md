@@ -26,6 +26,7 @@ The visual grammar is the one in [`DESIGN.md`](../DESIGN.md):
 - **Liveness is truthful.** A 14 px orb moves only while work is happening; every terminal state is a static glyph; reduced motion freezes every orb without losing information.
 - **Decisions get calm, competence gets density.** Tool rows are 28 px, table rows 40 px, phone list rows 66 px; approval, consent and resume surfaces keep whitespace.
 - **Native before branded.** Desktop uses sidebar / list / detail / inspector / tabs; phone uses a large title, a tab bar, pushed screens and sheets. The wordmark is lowercase text, not a logo block.
+- **The window frame.** The desktop app has no separate title bar, as in T3 Code: the sidebar's top row and each pane's header reach the window's top edge and move the window. On Windows those rows are real caption area, so Windows itself drags, snaps and maximizes the window and opens its system menu, and resting on maximize opens the snap-layout menu. On Windows and Linux, minimize, maximize and close are Windows-style caption buttons at the top right (46 px, full header height, close red on hover, dimmed while the window is inactive), set apart from the header's own buttons by a hairline. On macOS the native traffic lights sit inset at the top left, centred on the header row, the row there keeps room for them except in fullscreen, and a double-click does what System Settings say ([ADR-131](decisions.md#adr-131-the-desktop-windows-title-bar-is-the-apps-own-top-row-as-in-t3-code)).
 
 ---
 

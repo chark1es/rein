@@ -25,6 +25,13 @@
     "body": "Open the thread on a larger screen to browse files, read diffs and edit. The thread and its changes are available here.",
     "back": "Back to inbox"
   },
+  "window": {
+    "label": "Window",
+    "minimize": "Minimize",
+    "maximize": "Maximize",
+    "restore": "Restore",
+    "close": "Close"
+  },
   "threadActions": {
     "theHost": "the host",
     "settle": "Settling failed on {{host}}.",

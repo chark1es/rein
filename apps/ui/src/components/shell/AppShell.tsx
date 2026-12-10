@@ -23,6 +23,7 @@ import { OfflineBanner } from "@/components/shell/OfflineBanner";
 import { PhoneNav } from "@/components/shell/PhoneNav";
 import { ShellSplit } from "@/components/shell/ShellSplit";
 import { Sidebar, SidebarRail } from "@/components/shell/Sidebar";
+import { WindowControls } from "@/components/shell/WindowControls";
 import { HarnessSwitchCommand } from "@/components/thread/HarnessSwitch";
 import { ThreadErrorBoundary } from "@/components/thread/ThreadErrorBoundary";
 import { ThreadPane } from "@/components/thread/ThreadPane";
@@ -304,7 +305,11 @@ function ShellLayout() {
         >
           <div className="flex min-h-0 min-w-0 flex-1">
             <SidebarRail />
-            {main}
+            <div className="q-pane-host">
+              {main}
+              {/* Windows and Linux: the drag strip over a headerless pane's top (ADR-131). */}
+              <div className="q-pane-strip" aria-hidden="true" />
+            </div>
           </div>
         </ShellSplit>
       </ShellSplit>
@@ -324,6 +329,8 @@ function ShellLayout() {
       <CustomSnoozeDialog />
       <ThreadArrangementSheet />
       <ThreadExtrasDialogs />
+      {/* Windows only: the window's own minimize, maximize and close (ADR-131). */}
+      <WindowControls />
     </div>
   );
 }

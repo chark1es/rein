@@ -42,6 +42,7 @@ mod takeover;
 mod tray;
 mod update_machine;
 mod updates;
+mod window_chrome;
 
 use tauri::{Manager, RunEvent};
 
@@ -172,12 +173,9 @@ pub fn run() {
         .plugin(
             tauri_plugin_window_state::Builder::default()
                 // Size, position and maximised state remember the user's
-                // layout; visibility stays owned by the shell so the window
-                // never flashes before the daemon endpoint is known.
-                .with_state_flags(
-                    tauri_plugin_window_state::StateFlags::all()
-                        & !tauri_plugin_window_state::StateFlags::VISIBLE,
-                )
+                // layout; visibility and the frame stay owned by the shell
+                // (`window_chrome::remembered_state`).
+                .with_state_flags(window_chrome::remembered_state())
                 .build(),
         )
         .manage(DaemonState::default())
@@ -208,6 +206,8 @@ pub fn run() {
             updates::app_update_download,
             updates::app_update_set_auto,
             updates::app_update_install,
+            window_chrome::window_snap_layouts,
+            window_chrome::window_title_double_click,
         ])
         .setup(move |app| {
             let handle = app.handle().clone();
@@ -220,6 +220,13 @@ pub fn run() {
             #[cfg(not(windows))]
             let _ = windows_install;
             carry_over_login_item(&handle);
+            // Windows and Linux draw their own title bar (ADR-131); the window
+            // is still hidden here, so the native frame never shows.
+            if let Some(window) = handle.get_webview_window("main") {
+                if let Err(error) = window_chrome::apply(&window) {
+                    diagnostics::warn(&format!("could not set the window frame: {error}"));
+                }
+            }
             // Reads the install record, so it needs the app's paths.
             app.manage(UpdateState::new(&handle));
 

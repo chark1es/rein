@@ -23,6 +23,9 @@ import { preparePlatform } from "./lib/platform/mobile";
 // A screen loaded on first use whose code a deploy since renamed reloads the
 // page once, instead of failing (ADR-114).
 import { recoverFromStaleChunks } from "./lib/platform/staleChunks";
+// The Windows desktop app draws its own title bar (ADR-131): marked on
+// <html> before the first render, so the layout never shifts under it.
+import { bootWindowChrome } from "./lib/platform/windowChrome";
 
 const container = document.getElementById("root");
 
@@ -32,6 +35,7 @@ if (!container) {
 }
 
 recoverFromStaleChunks();
+bootWindowChrome();
 const languageReady = prepareI18n();
 void Promise.allSettled([preparePlatform(), languageReady]).finally(() => {
   createRoot(container).render(

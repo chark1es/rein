@@ -23,6 +23,13 @@ All notable changes to rein are recorded here. The format follows
 
 ### Changed
 
+- **No separate title bar on the desktop.** As in T3 Code, the app's own header now reaches the
+  top of the window, and the sidebar's top row or any header moves the window. On Windows that
+  area is real title bar: drag, double-click, Aero snap and the right-click system menu all work,
+  and resting on maximize opens the snap-layout menu. Windows and Linux get Windows-style
+  minimize, maximize and close at the top right; on Linux there is no window shadow, and snapping
+  depends on the window manager. On macOS the traffic lights sit inside the header row at the top
+  left, and a double-click follows the System Settings choice (ADR-131).
 - **Skills: one switch per skill.** The Skills page lists each skill once with a single on/off
   switch: on, every harness on the computer loads it exactly once; off, none does. Choosing
   harnesses one by one moved into the skill's details, which also say where each harness reads it

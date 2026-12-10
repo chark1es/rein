@@ -25,6 +25,13 @@
     "body": "Abre el hilo en una pantalla más grande para explorar archivos, leer diffs y editar. El hilo y sus cambios están disponibles aquí.",
     "back": "Volver a la bandeja"
   },
+  "window": {
+    "label": "Ventana",
+    "minimize": "Minimizar",
+    "maximize": "Maximizar",
+    "restore": "Restaurar",
+    "close": "Cerrar"
+  },
   "threadActions": {
     "theHost": "el host",
     "settle": "No se pudo resolver el hilo en {{host}}.",
