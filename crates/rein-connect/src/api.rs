@@ -1647,7 +1647,7 @@ async fn me(State(state): State<AppState>, authed: Authed) -> Result<Json<Connec
         user: user_to_wire(&authed.user),
         devices,
         waiting,
-        require_device_approval: authed.user.require_device_approval,
+        require_device_approval: state.store.require_device_approval(authed.user.id).await?,
     }))
 }
 

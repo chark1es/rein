@@ -3397,39 +3397,6 @@ impl Store {
         Ok(())
     }
 
-    /// Moves a batch of online devices' `last_seen_at` forward in one round-trip.
-    pub async fn touch_presence_batch(&self, updates: &[(Uuid, DateTime<Utc>)]) -> Result<()> {
-        if updates.is_empty() {
-            return Ok(());
-        }
-        if updates.len() == 1 {
-            return self.touch_presence(updates[0].0, updates[0].1).await;
-        }
-        // One value per device (the latest), in id order: `UPDATE ... FROM`
-        // applies an arbitrary one of duplicate matches, and a fixed order
-        // keeps two relays from taking row locks in opposite orders.
-        let mut latest: std::collections::BTreeMap<Uuid, DateTime<Utc>> =
-            std::collections::BTreeMap::new();
-        for (device_id, at) in updates {
-            latest
-                .entry(*device_id)
-                .and_modify(|seen| *seen = (*seen).max(*at))
-                .or_insert(*at);
-        }
-        let (device_ids, timestamps): (Vec<Uuid>, Vec<DateTime<Utc>>) = latest.into_iter().unzip();
-        sqlx::query(
-            "UPDATE presence AS p
-             SET last_seen_at = GREATEST(p.last_seen_at, v.last_seen_at), updated_at = now()
-             FROM UNNEST($1::uuid[], $2::timestamptz[]) AS v(device_id, last_seen_at)
-             WHERE p.device_id = v.device_id AND p.status = 'online'",
-        )
-        .bind(&device_ids)
-        .bind(&timestamps)
-        .execute(&self.pool)
-        .await?;
-        Ok(())
-    }
-
     /// When the relay last heard from a device, if it ever connected.
     pub async fn presence_last_seen(&self, device_id: Uuid) -> Result<Option<DateTime<Utc>>> {
         Ok(

@@ -328,51 +328,21 @@ pub const HEARTBEAT_QUEUE_CAP: usize = 10_000;
 /// How long one heartbeat write may take before it is given up.
 pub const HEARTBEAT_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// At most this many daemons' heartbeats are sent in one batched DB update.
-const HEARTBEAT_WRITE_BATCH: usize = 500;
-
 /// Writes queued heartbeats for as long as the process runs.
 async fn write_heartbeats(queue: Arc<HeartbeatQueue>, store: crate::store::Store) {
     loop {
         queue.wake.notified().await;
-        loop {
-            let batch = queue.take();
-            if batch.is_empty() {
-                break;
-            }
-            for chunk in batch.chunks(HEARTBEAT_WRITE_BATCH) {
-                let written = tokio::time::timeout(
-                    HEARTBEAT_WRITE_TIMEOUT,
-                    store.touch_presence_batch(chunk),
-                )
-                .await;
-                if !matches!(written, Ok(Ok(()))) {
-                    tracing::debug!(count = chunk.len(), "presence heartbeat batch not written");
+        for (device_id, at) in queue.take() {
+            match tokio::time::timeout(HEARTBEAT_WRITE_TIMEOUT, store.touch_presence(device_id, at))
+                .await
+            {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => {
+                    tracing::debug!(%device_id, code = %error.body().code, "presence heartbeat not written");
                 }
-                // One stuck row must not cost every other daemon its
-                // heartbeat: a failed batch is written one row at a time, as
-                // before batching, each with its own timeout. A batch of one
-                // was that row already.
-                if !matches!(written, Ok(Ok(()))) && chunk.len() > 1 {
-                    for &(device_id, at) in chunk {
-                        match tokio::time::timeout(
-                            HEARTBEAT_WRITE_TIMEOUT,
-                            store.touch_presence(device_id, at),
-                        )
-                        .await
-                        {
-                            Ok(Ok(())) => {}
-                            Ok(Err(error)) => {
-                                tracing::debug!(%device_id, code = %error.body().code, "presence heartbeat not written");
-                            }
-                            Err(_) => tracing::debug!(%device_id, "presence heartbeat timed out"),
-                        }
-                    }
-                }
-                queue
-                    .written
-                    .fetch_add(chunk.len() as u64, Ordering::Relaxed);
+                Err(_) => tracing::debug!(%device_id, "presence heartbeat timed out"),
             }
+            queue.written.fetch_add(1, Ordering::Relaxed);
         }
     }
 }

@@ -45,9 +45,9 @@ All notable changes to rein are recorded here. The format follows
   the line under the reply just says what it is doing ("Thinking"), without the dot and "live".
 
 - **rein-connect does less work per message and per request.** Signing in on each request takes
-  one database query instead of four to six, the machine list three instead of one plus four per
-  machine, and online computers' presence is written in batches. A web app connection left quiet
-  sleeps until it has something to do instead of waking four times a second (ADR-132).
+  one database query instead of four to six, and the machine list three instead of one plus four
+  per machine. A web app connection left quiet sleeps until it has something to do instead of
+  waking four times a second (ADR-132).
 
 ### Added
 
