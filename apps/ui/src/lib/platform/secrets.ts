@@ -62,7 +62,26 @@ type TauriInternals = {
   invoke<T>(command: string, args?: Record<string, unknown>): Promise<T>;
 };
 
-type SecretResponse = { value: string | null } | null;
+/**
+ * What the phone shells' `secret_get` answers. The Rust command returns
+ * `Option<String>`, so the value arrives bare: the string, or `null` when
+ * nothing is stored. Builds through 2.4.0 read `.value` off that string,
+ * always got "nothing stored", and so the phone came back signed out, as a
+ * new device, after every cold start (ADR-100, amended). The `{ value }` form is the
+ * native plugin's own answer, accepted in case a shell ever passes it on.
+ */
+function secretGetValue(response: unknown): string | null | undefined {
+  if (response === null || response === undefined) return null;
+  if (typeof response === "string") return response;
+  if (typeof response === "object" && "value" in response) {
+    const { value } = response as { value: unknown };
+    if (value === null || value === undefined) return null;
+    if (typeof value === "string") return value;
+  }
+  // Anything else is a shell this build does not understand: unreadable,
+  // never "absent", which would make a new device key (ADR-100).
+  return undefined;
+}
 
 export type SecretShell = "mobile" | "desktop" | "web";
 
@@ -493,10 +512,10 @@ async function tryReadSlot(slot: Slot): Promise<string | null | undefined> {
   if (shell === "web" || !shellInternals) return null;
   try {
     if (shell === "mobile") {
-      const response = await shellInternals.invoke<SecretResponse>("secret_get", {
+      const response = await shellInternals.invoke<unknown>("secret_get", {
         key: slot.account,
       });
-      return response?.value ?? null;
+      return secretGetValue(response);
     }
     return await shellInternals.invoke<string | null>("keychain_get", slot);
   } catch {

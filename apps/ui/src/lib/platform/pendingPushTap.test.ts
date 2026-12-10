@@ -21,7 +21,7 @@ async function bootWithPendingLink(url: string | null): Promise<void> {
   const invoke = vi.fn(async (command: string) => {
     if (command === "push_take_pending_link") return { url };
     if (command === "deep_link_current") return [];
-    if (command === "secret_get") return { value: null };
+    if (command === "secret_get") return null;
     return null;
   });
   vi.stubGlobal("__TAURI_INTERNALS__", { invoke });

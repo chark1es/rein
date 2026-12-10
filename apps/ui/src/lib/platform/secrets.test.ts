@@ -566,7 +566,7 @@ describe("a native store that fails to answer (ADR-100)", () => {
     const invoke = async (command: string, args: Record<string, string>) => {
       if (command === "secret_get") {
         if (failing.has(args.key ?? "")) throw new Error("Keystore operation failed");
-        return { value: store.get(args.key ?? "") ?? null };
+        return store.get(args.key ?? "") ?? null;
       }
       if (command === "secret_set") {
         writes.push(args.key ?? "");
@@ -611,6 +611,37 @@ describe("a native store that fails to answer (ADR-100)", () => {
     const again = getSecretStrict("rein.secure.identity");
     await vi.runAllTimersAsync();
     await expect(again).resolves.toBe("the-device-key");
+  });
+
+  it("reads what a cold start finds in the keystore: the shell answers the bare value", async () => {
+    // `secret_get` is `Option<String>` in Rust, so the answer is the string
+    // itself. Reading `.value` off it made every saved session and device
+    // key read as missing, and the phone signed in again as a new device.
+    stubPhone(
+      { "rein.remote.credentials": "saved-session", "rein.secure.identity": "the-device-key" },
+      new Set(),
+    );
+    await prepareSecrets();
+    expect(peekSecret("rein.remote.credentials")).toBe("saved-session");
+    await expect(getSecretStrict("rein.secure.identity")).resolves.toBe("the-device-key");
+  });
+
+  it("treats an answer it doesn't understand as unreadable, not missing", async () => {
+    const invoke = async (command: string) => {
+      if (command === "secret_get") return { unexpected: true };
+      throw new Error(`unexpected ${command}`);
+    };
+    stubWindow({
+      __TAURI_INTERNALS__: { invoke },
+      navigator: { userAgent: "Mozilla/5.0 (Linux; Android 15; Pixel 9)" },
+      location: { href: "http://tauri.localhost/" },
+      history: { replaceState: () => undefined },
+    });
+    vi.stubGlobal("navigator", { userAgent: "Mozilla/5.0 (Linux; Android 15; Pixel 9)" });
+    vi.useFakeTimers();
+    const read = getSecretStrict("rein.secure.identity").catch((error: unknown) => error);
+    await vi.runAllTimersAsync();
+    expect(await read).toBeInstanceOf(SecretUnreadableError);
   });
 
   it("answers none for a key that was never stored", async () => {
