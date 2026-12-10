@@ -894,7 +894,11 @@ impl SkillsService {
     /// Puts back what the skill's switch set aside, so the next placement
     /// starts from the person's own folders again. Something rein placed
     /// meanwhile at the same path is removed first.
-    pub(crate) async fn restore_hidden_locked(&self, skill_id: &str) -> Result<(), SkillError> {
+    pub(crate) async fn restore_hidden_locked(
+        &self,
+        skill_id: &str,
+    ) -> Result<Vec<(String, String)>, SkillError> {
+        let mut kept = Vec::new();
         let placements = self.registry.placements(&self.machine_id).await?;
         for record in self.stash.list() {
             if record.hidden_for.as_deref() != Some(skill_id) {
@@ -915,9 +919,13 @@ impl SkillsService {
                     "a set-aside skill folder could not go back; listed under Moved aside"
                 );
                 self.stash.set_hidden_for(&record, None)?;
+                kept.push((
+                    record.name.clone(),
+                    record.original_path.display().to_string(),
+                ));
             }
         }
-        Ok(())
+        Ok(kept)
     }
 
     /// Lists what the switch set aside under Moved aside, for a skill that
@@ -1927,7 +1935,18 @@ printf '[\n {"name": "%s", "status": "installed", "path": "%s"}\n]\n' "$name" "$
         assert!(home.service.list().await.unwrap().disabled.is_empty());
         // Meanwhile a new folder with the same name appears.
         write_skill(&home.claude("notes"), "notes", "a newer one");
+        let mut notices = home.service.subscribe();
         let on = home.service.set_on(&id, true).await.unwrap();
+        // R2 P2-C: the person is told, not only the log.
+        let mut kept = Vec::new();
+        while let Ok(notice) = notices.try_recv() {
+            if let crate::SkillNotice::FolderKept { name, path } = notice {
+                kept.push((name, path));
+            }
+        }
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].0, "notes");
+        assert!(kept[0].1.ends_with(".claude/skills/notes"));
         assert!(on.installs[0].enabled);
         let disabled = home.service.list().await.unwrap().disabled;
         assert_eq!(
@@ -2359,6 +2378,137 @@ printf '[\n {"name": "%s", "status": "installed", "path": "%s"}\n]\n' "$name" "$
         assert_eq!(
             service.registry.get(&record.id).await.unwrap().version,
             first.version()
+        );
+    }
+
+    // R2 P2-A: a skill of the same name that did not come from this
+    // skills.sh package is not replaced by adding the package; it is a
+    // conflict, as for any other source.
+    #[tokio::test]
+    async fn adding_a_package_never_replaces_a_skill_from_elsewhere() {
+        let home = home().await;
+        let source = tempfile::tempdir().unwrap();
+        write_skill(
+            &source.path().join("web-design-guidelines"),
+            "web-design-guidelines",
+            "mine",
+        );
+        home.service
+            .add(
+                &SkillSource::LocalFolder {
+                    path: source
+                        .path()
+                        .join("web-design-guidelines")
+                        .display()
+                        .to_string(),
+                },
+                &[],
+                None,
+            )
+            .await
+            .unwrap();
+        let mine = home.skill("web-design-guidelines").await;
+        let bin = tempfile::tempdir().unwrap();
+        home.service.set_npx(Some(fake_npx(bin.path())));
+        let added = home
+            .service
+            .add_package(
+                "vercel-labs/agent-skills",
+                &["web-design-guidelines".to_owned()],
+            )
+            .await;
+        assert!(matches!(added, Err(SkillError::Conflict(_))), "{added:?}");
+        assert_eq!(
+            home.skill("web-design-guidelines").await.version,
+            mine.version
+        );
+        assert_eq!(home.service.conflicts().await.unwrap().len(), 1);
+    }
+
+    // R2 P2-A: adding a package again after its skill was switched off turns
+    // it back on; the folder the CLI just wrote is not set aside.
+    #[tokio::test]
+    async fn re_adding_a_switched_off_package_turns_it_on() {
+        let home = home().await;
+        let bin = tempfile::tempdir().unwrap();
+        home.service.set_npx(Some(fake_npx(bin.path())));
+        let skills = ["web-design-guidelines".to_owned()];
+        let (first, _) = home
+            .service
+            .add_package("vercel-labs/agent-skills", &skills)
+            .await
+            .unwrap();
+        home.service.set_on(&first[0].id, false).await.unwrap();
+        for newer in [false, true] {
+            if newer {
+                home.service.set_on(&first[0].id, false).await.unwrap();
+                std::fs::write(home.path("npx-body"), "Body v2").unwrap();
+            }
+            let (again, _) = home
+                .service
+                .add_package("vercel-labs/agent-skills", &skills)
+                .await
+                .unwrap();
+            seen_once_everywhere(&again[0]);
+            assert!(home.shared("web-design-guidelines").is_dir());
+            assert!(is_link(&home.claude("web-design-guidelines")));
+        }
+        assert!(home.service.conflicts().await.unwrap().is_empty());
+    }
+
+    // R2 P2-B: a scan that is running when a package add starts finishes
+    // before the CLI writes anything, and a rescan never runs while it does.
+    #[tokio::test]
+    async fn a_package_add_waits_for_a_running_scan_and_rescans_wait_for_it() {
+        let home = Arc::new(home().await);
+        let bin = tempfile::tempdir().unwrap();
+        home.service.set_npx(Some(fake_npx(bin.path())));
+        let scan = home.service.fs.lock().await;
+        let adding = tokio::spawn({
+            let home = Arc::clone(&home);
+            async move {
+                home.service
+                    .add_package(
+                        "vercel-labs/agent-skills",
+                        &["web-design-guidelines".to_owned()],
+                    )
+                    .await
+            }
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        assert_eq!(
+            home.service
+                .packages_running
+                .load(std::sync::atomic::Ordering::SeqCst),
+            1
+        );
+        assert!(
+            !home.path("npx-args").exists(),
+            "the CLI waits for the scan that was running"
+        );
+        drop(scan);
+        adding.await.unwrap().unwrap();
+
+        let running = crate::PackageRun::start(&home.service.packages_running);
+        write_skill(&home.shared("half"), "half", "being written");
+        assert!(!home.service.rescan().await.unwrap());
+        assert!(
+            home.service
+                .registry
+                .find_by_name("half")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        drop(running);
+        home.service.rescan().await.unwrap();
+        assert!(
+            home.service
+                .registry
+                .find_by_name("half")
+                .await
+                .unwrap()
+                .is_some()
         );
     }
 }

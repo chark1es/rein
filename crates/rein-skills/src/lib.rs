@@ -76,6 +76,14 @@ pub enum SkillNotice {
     Changed,
     /// A sync finished or was blocked.
     Sync(SkillSyncStatus),
+    /// A folder the switch set aside could not go back (another folder sits
+    /// where it was); it is listed under Moved aside.
+    FolderKept {
+        /// The skill's name.
+        name: String,
+        /// Where it could not go back to.
+        path: String,
+    },
 }
 
 /// The skill service held in daemon `AppState`.
@@ -574,25 +582,45 @@ impl SkillsService {
     pub async fn set_on(&self, skill_id: &str, on: bool) -> Result<SkillSummary, SkillError> {
         let _fs = self.fs.lock().await;
         let record = self.registry.get(skill_id).await?;
-        let now = Utc::now();
         if on {
-            self.restore_hidden_locked(&record.id).await?;
-        }
-        for layout in &self.layouts {
-            self.registry
-                .set_install(
-                    &record.id,
-                    layout.harness,
-                    &self.machine_id,
-                    "",
-                    on && layout.detected,
-                    now,
-                )
-                .await?;
+            self.switch_on_locked(&record.id, true).await?;
+        } else {
+            let now = Utc::now();
+            for layout in &self.layouts {
+                self.registry
+                    .set_install(&record.id, layout.harness, &self.machine_id, "", false, now)
+                    .await?;
+            }
         }
         self.reconcile_skill_locked(&record.id).await?;
         self.emit_changed();
         self.summary_now(&record.id).await
+    }
+
+    /// Turns a skill on for every detected harness: what its switch set
+    /// aside comes back first. Something that cannot go back (another folder
+    /// took its place) is listed under Moved aside and, with `notify`, the
+    /// person is told. The caller holds the folder lock and places the skill.
+    async fn switch_on_locked(&self, skill_id: &str, notify: bool) -> Result<(), SkillError> {
+        for (name, path) in self.restore_hidden_locked(skill_id).await? {
+            if notify {
+                let _ = self.notify.send(SkillNotice::FolderKept { name, path });
+            }
+        }
+        let now = Utc::now();
+        for layout in &self.layouts {
+            self.registry
+                .set_install(
+                    skill_id,
+                    layout.harness,
+                    &self.machine_id,
+                    "",
+                    layout.detected,
+                    now,
+                )
+                .await?;
+        }
+        Ok(())
     }
 
     /// Turns one skill on or off for one harness on this machine (the
@@ -613,7 +641,9 @@ impl SkillsService {
         if enabled {
             // What the switch set aside comes back; the placement then sets
             // aside again only what is still off.
-            self.restore_hidden_locked(&record.id).await?;
+            for (name, path) in self.restore_hidden_locked(&record.id).await? {
+                let _ = self.notify.send(SkillNotice::FolderKept { name, path });
+            }
         }
         self.registry
             .set_install(
@@ -735,6 +765,9 @@ impl SkillsService {
                 // While the CLI writes into the shared folder (up to minutes)
                 // the periodic scan stays away from half-written folders.
                 let _running = PackageRun::start(&self.packages_running);
+                // A scan that started before the count went up finishes
+                // first: taking the folder lock waits for it.
+                drop(self.fs.lock().await);
                 cli.add(&package, &skills, &agents).await?
             };
             let _fs = self.fs.lock().await;
@@ -756,29 +789,38 @@ impl SkillsService {
                         skill_path: entry.and_then(|entry| entry.skill_path.clone()),
                     },
                 };
-                // The CLI already rewrote its folder: a newer version of a
-                // skill rein has is an update, not a conflict.
-                match self
+                // Adding a package again is "I want this, now": the skill is
+                // turned on, and a newer version the CLI just wrote is an
+                // update. Only for the same skills.sh package; a skill of
+                // that name from anywhere else stays a conflict.
+                let existing = self
                     .registry
                     .find_by_name(&loaded.bundle.manifest.name)
                     .await?
-                {
-                    Some(existing) if existing.version != loaded.bundle.version() => {
-                        let record = self
-                            .registry
-                            .update(
-                                &existing.id,
-                                existing.revision,
-                                &loaded.bundle,
-                                &loaded.source,
-                                Utc::now(),
-                            )
-                            .await?;
+                    .filter(|existing| same_package(&existing.source, &loaded.source));
+                match existing {
+                    Some(existing) => {
+                        let record = if existing.version == loaded.bundle.version() {
+                            existing
+                        } else {
+                            self.registry
+                                .update(
+                                    &existing.id,
+                                    existing.revision,
+                                    &loaded.bundle,
+                                    &loaded.source,
+                                    Utc::now(),
+                                )
+                                .await?
+                        };
+                        // What the switch set aside is older than what the
+                        // CLI just installed; it is listed, not announced.
+                        self.switch_on_locked(&record.id, false).await?;
                         self.reconcile_skill_locked(&record.id).await?;
                         self.emit_changed();
                         summaries.push(self.summary_now(&record.id).await?);
                     }
-                    _ => summaries.push(self.add_loaded(loaded, &detected).await?),
+                    None => summaries.push(self.add_loaded(loaded, &detected).await?),
                 }
             }
             return Ok((summaries, SkillPackageTool::Npx));
@@ -1224,6 +1266,15 @@ impl SkillsService {
     /// skills and edits that appeared on disk and places every skill. The
     /// daemon also does this periodically.
     pub async fn rescan(&self) -> Result<bool, SkillError> {
+        // A package add is writing into the shared folder; it rescans its
+        // own result when it is done.
+        if self
+            .packages_running
+            .load(std::sync::atomic::Ordering::SeqCst)
+            > 0
+        {
+            return Ok(false);
+        }
         let changed = {
             let _fs = self.fs.lock().await;
             self.reconcile_all_locked().await?
@@ -1952,6 +2003,25 @@ fn verdict(
     Verdict::Foreign {
         kind,
         same_version_of: same_version.map(|record| record.id.clone()),
+    }
+}
+
+/// Whether two sources are the same skills.sh package (and skill).
+fn same_package(left: &SkillSource, right: &SkillSource) -> bool {
+    match (left, right) {
+        (
+            SkillSource::SkillsSh {
+                package: a,
+                skill: x,
+                ..
+            },
+            SkillSource::SkillsSh {
+                package: b,
+                skill: y,
+                ..
+            },
+        ) => a.eq_ignore_ascii_case(b) && x == y,
+        _ => false,
     }
 }
 

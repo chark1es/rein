@@ -1774,6 +1774,17 @@ pub enum Event {
         /// When the daemon observed it.
         at: DateTime<Utc>,
     },
+    /// A folder the skill switch set aside could not go back when the skill
+    /// was turned on, because another folder now sits where it was. It is
+    /// listed under Moved aside (ADR-130). Transient: clients show a notice.
+    SkillFolderKept {
+        /// Host whose folder it is.
+        host: crate::HostId,
+        /// The skill's name.
+        name: String,
+        /// Where it could not go back to.
+        path: String,
+    },
     /// The result of a background skill sync.
     ///
     /// Transient; the durable state is the registry itself. Clients render the

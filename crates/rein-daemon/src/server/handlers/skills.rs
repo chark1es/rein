@@ -335,6 +335,11 @@ pub(super) fn spawn(conn: &Connection) -> JoinHandle<()> {
                     at: chrono::Utc::now(),
                 },
                 rein_skills::SkillNotice::Sync(status) => Event::SyncStatus(status),
+                rein_skills::SkillNotice::FolderKept { name, path } => Event::SkillFolderKept {
+                    host: host.clone(),
+                    name,
+                    path,
+                },
             };
             Some(ForwardFrame::transient(ServerFrame::Event {
                 seq: last.load(Ordering::Relaxed),
