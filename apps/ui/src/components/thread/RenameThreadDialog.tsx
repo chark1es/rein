@@ -49,6 +49,8 @@ export function RenameThreadDialog({
     seeded.current = initial;
     setValue(initial);
     setSaving(false);
+    const frame = window.requestAnimationFrame(() => input.current?.select());
+    return () => window.cancelAnimationFrame(frame);
   }, [open, threadId, initial]);
 
   const submit = async () => {
