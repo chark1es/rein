@@ -204,6 +204,7 @@ function PlaceDetail({
 }
 
 function DuplicateCard({ duplicate }: { duplicate: SkillDuplicate }) {
+  const isPhone = useIsPhone();
   const { t } = useTranslation(["library", "common"]);
   const inventory = useSkills((state) => state.inventory);
   const pending = useSkills((state) => Boolean(state.pending[`duplicate:${duplicate.name}`]));
@@ -213,7 +214,8 @@ function DuplicateCard({ duplicate }: { duplicate: SkillDuplicate }) {
   return (
     <div className="q-conflict q-skill-dup">
       <CopyIcon className="q-icon q-warn" aria-hidden />
-      <div className="grow min-w-0">
+      {/* On a phone the text takes the row and the button wraps below it. */}
+      <div className="grow min-w-0" style={{ minWidth: isPhone ? "calc(100% - 28px)" : undefined }}>
         <div className="t">
           {t("skills.duplicates.loadedTwice", { name: duplicate.name, harnesses })}
         </div>

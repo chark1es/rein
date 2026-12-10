@@ -1461,7 +1461,33 @@ function buildSkillInventory(): SkillInventory {
     disabled: [],
     shared_root: "~/.agents/skills",
     links: true,
-    duplicates: [],
+    // One skill Codex loads twice, as the duplicate section shows it.
+    duplicates: [
+      {
+        name: "find-skills",
+        skill_id: "skl_find_skills",
+        harnesses: ["codex"],
+        same_version: false,
+        places: [
+          {
+            path: "~/.agents/skills/find-skills",
+            kind: "shared",
+            owner: "skills_sh",
+            version: "4e572d0",
+            modified_at: iso(-DAY),
+            harnesses: ["codex", "opencode"],
+          },
+          {
+            path: "~/.codex/skills/find-skills",
+            kind: "copy",
+            owner: "rein",
+            version: "81cdc0a",
+            modified_at: iso(-DAY * 5),
+            harnesses: ["codex"],
+          },
+        ],
+      },
+    ],
     twins: [],
   };
 }
