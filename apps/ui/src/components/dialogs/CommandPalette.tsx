@@ -31,7 +31,6 @@ import {
   Share2Icon,
   ShieldCheckIcon,
   SmartphoneIcon,
-  SparklesIcon,
   SquareIcon,
   SunMoonIcon,
   TerminalIcon,
@@ -456,7 +455,7 @@ export function CommandPalette() {
                 row: item("linkPullRequest"),
                 synonyms: "link pull request pr url",
                 icon: <GitPullRequestIcon aria-hidden />,
-                onSelect: () => openLinkPullRequest(),
+                onSelect: () => close(() => openLinkPullRequest()),
               }),
             ]),
         paletteRow({
@@ -476,7 +475,7 @@ export function CommandPalette() {
                 key: "regenerateTitle",
                 row: item("regenerateTitle"),
                 synonyms: "regenerate rename title name write again",
-                icon: <SparklesIcon aria-hidden />,
+                icon: <RefreshCwIcon aria-hidden />,
                 disabled: current.title_generating === true,
                 onSelect: () => close(() => void regenerateTitle(current.thread_id)),
               }),
@@ -525,6 +524,7 @@ export function CommandPalette() {
                 row: named("guest.share"),
                 synonyms: "share guest teammate link",
                 opensDialog: true,
+                command: "guest.share",
                 icon: <Share2Icon aria-hidden />,
                 onSelect: () => close(() => openGuestShare(current.thread_id)),
               }),
@@ -969,20 +969,20 @@ export function CommandPalette() {
         </CommandList>
       </Command>
       <CommandFooter>
-        <span className="inline-flex items-center gap-1.5">
+        <span className="hidden items-center gap-1.5 sm:inline-flex">
           <KbdGroup>
             <Kbd>↑</Kbd>
             <Kbd>↓</Kbd>
           </KbdGroup>
           {t("palette.footer.move")}
         </span>
-        <span className="inline-flex items-center gap-1.5">
+        <span className="hidden items-center gap-1.5 sm:inline-flex">
           <Kbd>↵</Kbd> {t("palette.footer.run")}
         </span>
-        <span className="inline-flex items-center gap-1.5">
+        <span className="hidden items-center gap-1.5 sm:inline-flex">
           <Kbd>{ESC}</Kbd> {t("palette.footer.close")}
         </span>
-        <span className="flex-1" />
+        <span className="hidden flex-1 sm:inline" />
         <span>
           {hostNames.length > 0
             ? t("palette.footer.searchesHosts", {

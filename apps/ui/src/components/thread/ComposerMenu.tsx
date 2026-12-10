@@ -1,5 +1,6 @@
 import type { TFunction } from "i18next";
 import {
+  BlocksIcon,
   BoxIcon,
   Code2Icon,
   FileDiffIcon,
@@ -10,7 +11,6 @@ import {
   MessageSquareIcon,
   PlusIcon,
   SlashIcon,
-  SparklesIcon,
   SquareIcon,
   TerminalIcon,
   WorkflowIcon,
@@ -63,7 +63,7 @@ const ENTITY_ICONS = {
   model: BoxIcon,
   pr: GitPullRequestIcon,
   slash: SlashIcon,
-  skill: SparklesIcon,
+  skill: BlocksIcon,
 } as const;
 
 const COMMAND_ICONS = {

@@ -99,7 +99,8 @@ function Spark({ values }: { values: number[] }) {
   const points = values
     .map((value, index) => {
       const x = (index / (values.length - 1)) * width;
-      const y = height - 2 - ((value - min) / (max - min || 1)) * (height - 4);
+      const y =
+        max === min ? height / 2 : height - 2 - ((value - min) / (max - min)) * (height - 4);
       return `${x.toFixed(1)},${y.toFixed(1)}`;
     })
     .join(" ");
@@ -1033,6 +1034,9 @@ export function UsagePage() {
   const thread = useApp((state) =>
     state.ui.selectedThreadId ? state.threads[state.ui.selectedThreadId] : undefined,
   );
+  const threadHostName = useApp((state) =>
+    thread ? (state.hosts[thread.host]?.name ?? thread.host) : "",
+  );
   const accountLimitsLoading = useUsage((state) => state.accountLimitsLoading);
   const pricesUnsupported = useUsage((state) => state.pricesUnsupported);
   // The price editor, and the model it was opened for.
@@ -1083,7 +1087,7 @@ export function UsagePage() {
     ? scope === "workspace"
       ? thread.workspace_path
       : scope === "machine"
-        ? thread.host
+        ? threadHostName
         : thread.title
     : t("allThreads");
 

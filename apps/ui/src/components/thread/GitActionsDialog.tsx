@@ -5,8 +5,8 @@ import {
   GitBranchIcon,
   GitCommitHorizontalIcon,
   GitPullRequestIcon,
+  PenLineIcon,
   RefreshCwIcon,
-  SparklesIcon,
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
@@ -342,7 +342,7 @@ export function GitActionsDialog({
                   onClick={() => void generate()}
                   disabled={generating || loading || busy !== null}
                 >
-                  <SparklesIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
+                  <PenLineIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
                   {generating ? t("git.generating") : t("git.generate")}
                 </button>
               </div>
@@ -691,7 +691,7 @@ export function CreatePullRequestDialog({
                 onClick={() => void generate()}
                 disabled={generating || busy}
               >
-                <SparklesIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
+                <PenLineIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
                 {generating ? t("git.generating") : t("git.generate")}
               </button>
             </div>

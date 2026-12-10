@@ -1,8 +1,9 @@
-import { GitBranchIcon } from "lucide-react";
+import { CheckIcon, GitBranchIcon } from "lucide-react";
+import { useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 
 import { EntityAvatar } from "@/components/agent/EntityAvatar";
-import { TruncatedText } from "@/components/ui/tooltip";
+import { Tip, TruncatedText } from "@/components/ui/tooltip";
 import { ThreadMemory } from "@/features/memory/ThreadMemory";
 import { useProjects } from "@/features/projects/store";
 import type { HostSummary, ThreadSummary } from "@/gen";
@@ -39,7 +40,24 @@ export function ThreadContextBar({
   summary: ThreadSummary;
   host: HostSummary | undefined;
 }) {
+  const { t } = useTranslation(["thread", "common"]);
   const hostName = host?.name ?? summary.host;
+  const [copied, setCopied] = useState(false);
+  const timer = useRef<number | null>(null);
+  useEffect(
+    () => () => {
+      if (timer.current !== null) window.clearTimeout(timer.current);
+    },
+    [],
+  );
+  const copyBranch = () => {
+    if (!summary.branch) return;
+    void navigator.clipboard?.writeText(summary.branch).then(() => {
+      setCopied(true);
+      if (timer.current !== null) window.clearTimeout(timer.current);
+      timer.current = window.setTimeout(() => setCopied(false), 2000);
+    });
+  };
   return (
     <div className="q-ctx-foot">
       <span className="hst">
@@ -61,10 +79,21 @@ export function ThreadContextBar({
       <span className="grow" />
       <ThreadMemory threadId={summary.thread_id} />
       {summary.branch ? (
-        <span className="br">
-          <GitBranchIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
-          <TruncatedText className="q-mono">{summary.branch}</TruncatedText>
-        </span>
+        <Tip label={copied ? t("common:copied") : t("context.copyBranch")}>
+          <button
+            type="button"
+            className="br -mx-1 rounded-sm px-1 transition-colors hover:bg-hover hover:text-foreground"
+            aria-label={t("context.copyBranch")}
+            onClick={copyBranch}
+          >
+            {copied ? (
+              <CheckIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
+            ) : (
+              <GitBranchIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
+            )}
+            <span className="q-mono truncate">{summary.branch}</span>
+          </button>
+        </Tip>
       ) : null}
     </div>
   );

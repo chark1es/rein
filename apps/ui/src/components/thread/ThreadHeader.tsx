@@ -194,13 +194,15 @@ export function ThreadHeader({
 
   const threadMenu = (
     <Menu>
-      <MenuTrigger className={isPhone ? "navbtn" : "q-ibtn"} aria-label={t("header.actions")}>
-        <MoreHorizontalIcon
-          className={isPhone ? "q-icon s22" : "q-icon"}
-          strokeWidth={1.5}
-          aria-hidden
-        />
-      </MenuTrigger>
+      <Tip label={t("header.actions")} disabled={isPhone}>
+        <MenuTrigger className={isPhone ? "navbtn" : "q-ibtn"} aria-label={t("header.actions")}>
+          <MoreHorizontalIcon
+            className={isPhone ? "q-icon s22" : "q-icon"}
+            strokeWidth={1.5}
+            aria-hidden
+          />
+        </MenuTrigger>
+      </Tip>
       <MenuContent align="end" className="min-w-56">
         <ThreadMenuItems thread={summary} shortcuts label={t("header.thread")} />
         <MenuSeparator />
@@ -240,7 +242,11 @@ export function ThreadHeader({
           {t("header.menu.openHosts")}
         </MenuItem>
         {isPhone ? null : (
-          <MenuItem icon={<SquareCodeIcon />} onSelect={() => navigate({ kind: "ide" })}>
+          <MenuItem
+            icon={<SquareCodeIcon />}
+            command="view.toggle"
+            onSelect={() => navigate({ kind: "ide" })}
+          >
             {t("header.menu.openInIde")}
           </MenuItem>
         )}
@@ -386,7 +392,7 @@ export function ThreadHeader({
       <div className="q-th-actions">
         {gitActions(true)}
         {working && !stale && !unreachable && (!isWaiting(summary) || canStopWaiting(summary)) ? (
-          <CollapsedLabelTip label={t("header.stop")}>
+          <Tip label={t("header.stop")} command="turn.interrupt">
             <button
               type="button"
               className="q-btn secondary q-th-stop"
@@ -396,7 +402,7 @@ export function ThreadHeader({
               <SquareIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
               <span className="q-clabel">{t("header.stop")}</span>
             </button>
-          </CollapsedLabelTip>
+          </Tip>
         ) : null}
 
         {threadMenu}

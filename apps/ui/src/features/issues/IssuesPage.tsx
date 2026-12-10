@@ -769,8 +769,16 @@ export function IssuesPage() {
             placeholder={t("search.placeholder")}
             value={searchInput}
             onChange={(event) => setSearchInput(event.target.value)}
+            onKeyDown={(event) => {
+              if (event.key === "Escape" && (searchInput || search)) {
+                event.preventDefault();
+                event.stopPropagation();
+                setSearchInput("");
+                if (search) runSearch("");
+              }
+            }}
           />
-          {search ? (
+          {searchInput || search ? (
             <button
               type="button"
               className="q-link"

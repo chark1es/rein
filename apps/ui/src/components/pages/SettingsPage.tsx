@@ -1,5 +1,6 @@
+import { CheckIcon, CopyIcon } from "lucide-react";
 import type * as React from "react";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { ChipSelect } from "@/components/common/ChipSelect";
 import { PhoneSettingsIndex } from "@/components/pages/PhoneSettingsIndex";
@@ -8,6 +9,7 @@ import { ShortcutCaps } from "@/components/ui/kbd";
 import { SegmentedControl, SegmentedControlItem } from "@/components/ui/segmented-control";
 import { LoadingState, Skeleton, SwitchSkeleton } from "@/components/ui/skeleton";
 import { Switch } from "@/components/ui/switch";
+import { Tip } from "@/components/ui/tooltip";
 import { AccessSettings } from "@/features/access/AccessSettings";
 import { ForgeSettings } from "@/features/forge/ForgeSettings";
 import { GuestSettingsForm } from "@/features/guest/GuestSettings";
@@ -158,6 +160,21 @@ function describeError(error: unknown): string {
 
 function GeneralForm() {
   const { t } = useTranslation(["settings", "common"]);
+  const [copied, setCopied] = useState(false);
+  const copyTimer = useRef<number | null>(null);
+  useEffect(
+    () => () => {
+      if (copyTimer.current !== null) window.clearTimeout(copyTimer.current);
+    },
+    [],
+  );
+  const copyDataDir = () => {
+    void navigator.clipboard?.writeText("~/.rein").then(() => {
+      setCopied(true);
+      if (copyTimer.current !== null) window.clearTimeout(copyTimer.current);
+      copyTimer.current = window.setTimeout(() => setCopied(false), 1_500);
+    });
+  };
   return (
     <div className="q-form">
       <h1>{t("general.title")}</h1>
@@ -189,7 +206,20 @@ function GeneralForm() {
             <div className="t">{t("general.dataDirectory")}</div>
           </div>
           <div className="ctl">
-            <span className="q-mono q-muted">~/.rein</span>
+            <Tip label={copied ? t("common:copied") : t("common:copy")}>
+              <button
+                type="button"
+                className="q-btn ghost q-inline-end q-mono q-muted"
+                onClick={copyDataDir}
+              >
+                <span>~/.rein</span>
+                {copied ? (
+                  <CheckIcon className="q-icon s14" strokeWidth={1.75} aria-hidden />
+                ) : (
+                  <CopyIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
+                )}
+              </button>
+            </Tip>
           </div>
         </div>
       </div>

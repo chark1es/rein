@@ -1,7 +1,9 @@
 import {
   BotIcon,
   BrainIcon,
+  CheckIcon,
   ChevronRightIcon,
+  CopyIcon,
   EyeIcon,
   GlobeIcon,
   ListTodoIcon,
@@ -16,12 +18,16 @@ import {
   Fragment,
   type ReactNode,
   type UIEvent,
+  useEffect,
   useId,
   useLayoutEffect,
   useReducer,
   useRef,
+  useState,
 } from "react";
 import { useTranslation } from "react-i18next";
+
+import { Tip } from "@/components/ui/tooltip";
 
 import type { ToolCall } from "@/gen";
 import { setBounded } from "@/lib/boundedMap";
@@ -170,15 +176,38 @@ function ToolDetail({
   id: string;
   labelledBy: string;
 }) {
-  const { t } = useTranslation("thread");
+  const { t } = useTranslation(["thread", "common"]);
   const running = toolCall.status === "running";
   const output = toolCall.output ?? "";
   const input = inputFields(toolCall.input);
   const summary = toolSummary(toolCall);
   const follow = useFollowTail(running, output);
+  const [copied, setCopied] = useState(false);
+  const copyTimer = useRef<number | null>(null);
+  useEffect(
+    () => () => {
+      if (copyTimer.current !== null) window.clearTimeout(copyTimer.current);
+    },
+    [],
+  );
   // The row shows the name as words; when those differ, the exact name (with
   // an MCP tool's server) is what the person searches logs and settings for.
   const exactName = toolLabel(toolCall.name) !== toolCall.name;
+  const copyText =
+    output ||
+    (input
+      ? input.kind === "fields"
+        ? input.fields.map(([key, value]) => `${key}: ${value}`).join("\n")
+        : input.text
+      : "");
+  const copy = () => {
+    if (!copyText) return;
+    void navigator.clipboard?.writeText(copyText).then(() => {
+      setCopied(true);
+      if (copyTimer.current !== null) window.clearTimeout(copyTimer.current);
+      copyTimer.current = window.setTimeout(() => setCopied(false), 2000);
+    });
+  };
   return (
     <section
       ref={follow.ref}
@@ -189,6 +218,24 @@ function ToolDetail({
       // biome-ignore lint/a11y/noNoninteractiveTabindex: a scrolling well must be reachable by keyboard; WebKit does not focus scrollers on its own
       tabIndex={0}
     >
+      {copyText ? (
+        <div className="sticky top-0 float-right ms-2">
+          <Tip label={copied ? t("common:copied") : t("common:copy")}>
+            <button
+              type="button"
+              className="q-ibtn"
+              aria-label={copied ? t("common:copied") : t("common:copy")}
+              onClick={copy}
+            >
+              {copied ? (
+                <CheckIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
+              ) : (
+                <CopyIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
+              )}
+            </button>
+          </Tip>
+        </div>
+      ) : null}
       {exactName ? <div className="q-tool-io-name">{toolCall.name}</div> : null}
       {/* With no input to show, the summary is the only full account of what
           the call worked on; the row may have cut it short. The row's own

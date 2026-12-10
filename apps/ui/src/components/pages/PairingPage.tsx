@@ -313,9 +313,8 @@ export function PairingPage() {
           type="button"
           className="q-btn primary lg"
           disabled={
-            claiming ||
-            busy !== null ||
-            (pending !== null ? expired || alreadyPaired : !isCompleteShortCode(code))
+            !alreadyPaired &&
+            (claiming || busy !== null || (pending !== null ? expired : !isCompleteShortCode(code)))
           }
           onClick={() => (alreadyPaired ? navigate({ kind: "inbox" }) : void claim())}
         >
