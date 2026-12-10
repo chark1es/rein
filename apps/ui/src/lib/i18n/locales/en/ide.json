@@ -202,6 +202,7 @@
   "workspace": {
     "filter": "Filter {{name}}",
     "filterLabel": "Filter files",
+    "clearFilter": "Clear filter",
     "loading": "Loading files",
     "failed": "The files did not load.",
     "noMatch": "No files match “{{query}}”.",

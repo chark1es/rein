@@ -3,6 +3,14 @@ import { type ReactNode, useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { AgentGlyph } from "@/components/agent/AgentGlyph";
 import { EntityAvatar } from "@/components/agent/EntityAvatar";
+import {
+  Menu,
+  MenuContent,
+  MenuGroupLabel,
+  MenuRadioGroup,
+  MenuRadioItem,
+  MenuTrigger,
+} from "@/components/ui/menu";
 import { Sheet, SheetClose, SheetContent, SheetTitle } from "@/components/ui/sheet";
 import { LoadingState, Skeleton } from "@/components/ui/skeleton";
 import { Tabs, TabsCount, TabsList, TabsTab } from "@/components/ui/tabs";
@@ -19,7 +27,7 @@ import { glyphForAgentState } from "@/lib/agent";
 import { harnessLabel, harnessSeed, machineSeed, subagentSeed } from "@/lib/entities";
 import { absoluteTime, formatTokens } from "@/lib/format";
 import { formatNumber, i18n } from "@/lib/i18n";
-import { openInIde, openThread, setPanelTab, useApp } from "@/lib/store/appStore";
+import { openThread, setPanelTab, useApp } from "@/lib/store/appStore";
 import { FileDiff } from "./FileDiff";
 import { usePanelChanges } from "./usePanelChanges";
 
@@ -62,7 +70,14 @@ function SubagentRow({
         <div className="s" style={{ display: "flex", alignItems: "center", gap: 5 }}>
           {byline}
         </div>
-        <div className="s" style={tone ? { color: `var(--${tone})`, fontWeight: 500 } : undefined}>
+        <div
+          className="s"
+          style={
+            tone
+              ? { color: tone === "accent" ? "var(--accent-tx)" : "var(--danger)", fontWeight: 500 }
+              : undefined
+          }
+        >
           {status}
         </div>
         {children}
@@ -100,6 +115,7 @@ function PhoneSubagent({
   onReview: () => void;
 }) {
   const { t } = useTranslation("thread");
+  const hostName = useApp((state) => state.hosts[view.host]?.name ?? view.host);
   const waiting = view.state === "awaiting_approval";
   const failed = view.state === "failed" || view.state === "budget_exceeded";
   return (
@@ -124,8 +140,8 @@ function PhoneSubagent({
             label={t("subagents.avatar")}
             size={14}
           />
-          <EntityAvatar seed={machineSeed(view.host)} kind="machine" label={view.host} size={14} />
-          {view.host} · {harnessLabel(view.harness)}
+          <EntityAvatar seed={machineSeed(view.host)} kind="machine" label={hostName} size={14} />
+          {hostName} · {harnessLabel(view.harness)}
         </>
       }
       status={phoneState(view)}
@@ -170,9 +186,12 @@ export function PhonePanelSheet({
   onReview?: () => void;
 }) {
   const { t } = useTranslation(["thread", "common"]);
+  const threadHostName = useApp((state) => state.hosts[thread.host]?.name ?? thread.host);
   const [tab, setTab] = useState(initialTab);
   const changes = usePanelChanges(thread);
   const files = changes.changes?.files ?? [];
+  const [selectedPath, setSelectedPath] = useState<string | null>(null);
+  const activeFile = files.find((file) => file.path === selectedPath) ?? files[0] ?? null;
   const subagents = useSubagentCount(thread.thread_id);
   const views = useSubagentViews(thread.thread_id);
   const preview = useApp((state) => state.ui.preview);
@@ -187,12 +206,12 @@ export function PhonePanelSheet({
     if (tab === "subagents") void loadSubagents(thread.thread_id);
   }, [tab, thread.thread_id]);
 
-  const openFile = (path: string) => {
-    // Editing is a desktop task, but a file can still be handed to the IDE for
-    // the next time this session runs wide.
-    openInIde(path);
-    onClose();
-  };
+  const currentTurn = changes.turns.find((turn) => turn.id === changes.turnId);
+  const turnLabel = currentTurn
+    ? currentTurn.label
+    : changes.turns.length === 0
+      ? t("changes.noTurns")
+      : t("changes.phone.allTurns", { count: changes.turns.length });
 
   return (
     <>
@@ -288,10 +307,10 @@ export function PhonePanelSheet({
                           <EntityAvatar
                             seed={machineSeed(thread.host)}
                             kind="machine"
-                            label={thread.host}
+                            label={threadHostName}
                             size={14}
                           />
-                          {thread.host} · {harnessLabel(thread.harness)}
+                          {threadHostName} · {harnessLabel(thread.harness)}
                         </>
                       }
                       status={t("subagents.phone.parent", {
@@ -319,10 +338,25 @@ export function PhonePanelSheet({
           ) : (
             <div className="q-ph-body">
               <div className="q-ph-sum">
-                <span className="q-btn secondary sm">
-                  {t("changes.phone.allTurns", { count: Math.max(1, changes.turns.length) })}{" "}
-                  <ChevronDownIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
-                </span>
+                <Menu>
+                  <MenuTrigger className="q-btn secondary sm" disabled={changes.turns.length === 0}>
+                    {turnLabel}{" "}
+                    <ChevronDownIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
+                  </MenuTrigger>
+                  <MenuContent align="start" className="w-44">
+                    <MenuRadioGroup
+                      value={changes.turnId ?? null}
+                      onValueChange={(id: string) => changes.selectTurn(id)}
+                    >
+                      <MenuGroupLabel>{t("changes.turn")}</MenuGroupLabel>
+                      {changes.turns.map((turn) => (
+                        <MenuRadioItem key={turn.id} value={turn.id} closeOnSelect>
+                          {turn.label}
+                        </MenuRadioItem>
+                      ))}
+                    </MenuRadioGroup>
+                  </MenuContent>
+                </Menu>
                 <span className="grow" />
                 <span className="q-num q-pm">
                   <span className="q-add">+{changes.added}</span>{" "}
@@ -338,7 +372,7 @@ export function PhonePanelSheet({
                 />
                 {t("changes.phone.since", {
                   harness: harnessLabel(thread.harness),
-                  host: thread.host,
+                  host: threadHostName,
                   time: absoluteTime(thread.last_activity),
                 })}
               </div>
@@ -363,12 +397,14 @@ export function PhonePanelSheet({
                   <div className="q-ph-group">
                     {files.map((file) => {
                       const { directory, name } = splitPath(file.path);
+                      const isSelected = activeFile?.path === file.path;
                       return (
                         <button
                           key={file.path}
                           type="button"
-                          className="q-ph-li"
-                          onClick={() => openFile(file.path)}
+                          className={`q-ph-li${isSelected ? " sel" : ""}`}
+                          aria-current={isSelected ? "true" : undefined}
+                          onClick={() => setSelectedPath(file.path)}
                         >
                           <span className="q-faint">
                             <FileIcon className="q-icon s18" strokeWidth={1.5} aria-hidden />
@@ -389,31 +425,25 @@ export function PhonePanelSheet({
                             <span className="q-add">+{file.added}</span>{" "}
                             <span className="q-del">−{file.removed}</span>
                           </span>
-                          <ChevronDownIcon
-                            className="q-icon q-faint"
-                            strokeWidth={1.5}
-                            style={{ transform: "rotate(-90deg)" }}
-                            aria-hidden
-                          />
                         </button>
                       );
                     })}
                   </div>
-                  {files[0] ? (
+                  {activeFile ? (
                     <>
                       <div className="q-ph-gh q-mono" style={{ fontSize: 13 }}>
-                        {files[0].path}
+                        {activeFile.path}
                       </div>
                       <div className="q-ph-diff">
                         <FileDiff
                           bare
                           compact
-                          path={files[0].path}
-                          diff={changes.diffs[files[0].path] ?? null}
-                          added={files[0].added}
-                          removed={files[0].removed}
+                          path={activeFile.path}
+                          diff={changes.diffs[activeFile.path] ?? null}
+                          added={activeFile.added}
+                          removed={activeFile.removed}
                           loading={changes.diffsLoading}
-                          onOpen={() => openFile(files[0]?.path ?? "")}
+                          onOpen={() => {}}
                         />
                       </div>
                     </>

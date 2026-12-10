@@ -222,6 +222,9 @@
   "code": {
     "copy": "Copiar código"
   },
+  "context": {
+    "copyBranch": "Copiar nombre de la rama"
+  },
   "harnessSwitch": {
     "trigger": "Cambiar de harness: ",
     "title": "Cambiar de harness",

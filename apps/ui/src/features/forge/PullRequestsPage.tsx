@@ -13,7 +13,7 @@ import {
   LoaderCircleIcon,
   MessageSquareIcon,
   MessageSquareTextIcon,
-  RotateCwIcon,
+  RefreshCwIcon,
 } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
@@ -77,6 +77,7 @@ import { glyphForThread } from "@/lib/agent";
 import { userSeed } from "@/lib/entities";
 import { formatAge, formatList, formatNumber, formatRelativeTime } from "@/lib/i18n";
 import { getClient, navigate, openThread, pushToast, useApp } from "@/lib/store/appStore";
+import { cn } from "@/lib/utils";
 
 const api = () => new ForgeApi((request) => getClient().request(request));
 
@@ -594,7 +595,11 @@ export function PullRequestsPage() {
           title={t("title")}
           actions={
             <PhoneNavButton label={t("refresh")} onClick={reloadList}>
-              <RotateCwIcon className="q-icon s22" strokeWidth={1.5} aria-hidden />
+              <RefreshCwIcon
+                className={cn("q-icon s22", listLoading && "q-spin")}
+                strokeWidth={1.5}
+                aria-hidden
+              />
             </PhoneNavButton>
           }
         />
@@ -654,8 +659,18 @@ export function PullRequestsPage() {
         />
         {isPhone ? null : (
           <Tip label={t("refresh")}>
-            <button type="button" className="q-ibtn" aria-label={t("refresh")} onClick={reloadList}>
-              <RotateCwIcon className="q-icon" strokeWidth={1.5} aria-hidden />
+            <button
+              type="button"
+              className="q-ibtn"
+              aria-label={t("refresh")}
+              aria-busy={listLoading || undefined}
+              onClick={reloadList}
+            >
+              <RefreshCwIcon
+                className={cn("q-icon", listLoading && "q-spin")}
+                strokeWidth={1.5}
+                aria-hidden
+              />
             </button>
           </Tip>
         )}
@@ -722,7 +737,9 @@ export function PullRequestsPage() {
                   </span>
                   <span className="q-row-main">
                     <span className="q-row-l1">
-                      <span className="q-row-title">{pr.title}</span>
+                      <span className="q-row-title" title={pr.title}>
+                        {pr.title}
+                      </span>
                       <span className="q-pr-num q-num">#{pr.number}</span>
                     </span>
                     <span className="q-row-l2">

@@ -14,7 +14,7 @@ import { pendingMcpApprovals, useMcp } from "@/features/mcp/store";
 import { useMemoryOn } from "@/features/memory/store";
 import { useNow } from "@/hooks/use-now";
 import { formatNumber } from "@/lib/i18n";
-import { needsAttention } from "@/lib/inbox";
+import { isSnoozed, needsAttention } from "@/lib/inbox";
 import { type Route, SETTINGS_ROUTE } from "@/lib/router";
 import { navigate, useApp } from "@/lib/store/appStore";
 import { everyThreadScoped } from "@/lib/store/machines";
@@ -61,13 +61,19 @@ const TABS = [
 function active(route: Route, key: string): boolean {
   if (key === "inbox") return route.kind === "inbox" || route.kind === "thread";
   if (key === "pairing") {
-    return route.kind === "placeholder" && route.path === "/settings/hosts";
+    return (
+      route.kind === "hosts" ||
+      (route.kind === "placeholder" &&
+        (route.path === "/settings/hosts" || route.path === "/settings/devices"))
+    );
   }
   if (key === "settings") {
     return (
       route.kind === "placeholder" &&
       (route.surface === "library" ||
-        (route.surface === "settings" && route.path !== "/settings/hosts"))
+        (route.surface === "settings" &&
+          route.path !== "/settings/hosts" &&
+          route.path !== "/settings/devices"))
     );
   }
   return route.kind === "placeholder" && route.surface === key;
@@ -83,8 +89,9 @@ export function PhoneNav() {
   const memoryOn = useMemoryOn();
   const now = useNow();
   const needsYou =
-    Object.values(threads).filter((thread) => needsAttention(thread, now)).length +
-    pendingMcpApprovals(approvals).length;
+    Object.values(threads).filter(
+      (thread) => !isSnoozed(thread, now) && needsAttention(thread, now),
+    ).length + pendingMcpApprovals(approvals).length;
 
   return (
     <nav className="q-ph-tabbar" aria-label={t("phoneNav.label")}>

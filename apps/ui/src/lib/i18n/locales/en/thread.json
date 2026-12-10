@@ -218,6 +218,9 @@
   "code": {
     "copy": "Copy code"
   },
+  "context": {
+    "copyBranch": "Copy branch name"
+  },
   "harnessSwitch": {
     "trigger": "Switch harness: ",
     "title": "Switch harness",

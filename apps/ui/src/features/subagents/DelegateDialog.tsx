@@ -186,7 +186,7 @@ export function DelegateDialog({ thread }: { thread: ThreadSummary }) {
         </DialogHeader>
         <DialogBody>
           <div className="flex flex-col gap-1">
-            <label htmlFor="delegate-task" className="text-xs text-[var(--fg-3)]">
+            <label htmlFor="delegate-task" className="text-xs text-muted-foreground">
               {t("fields.task")}
             </label>
             <Textarea
@@ -196,12 +196,18 @@ export function DelegateDialog({ thread }: { thread: ThreadSummary }) {
               placeholder={t("delegate.taskPlaceholder")}
               className="min-h-[84px] resize-none"
               onChange={(event) => setTask(event.target.value)}
+              onKeyDown={(event) => {
+                if (event.key === "Enter" && (event.metaKey || event.ctrlKey)) {
+                  event.preventDefault();
+                  void submit();
+                }
+              }}
             />
           </div>
 
           <div className="grid gap-3 sm:grid-cols-3">
             <div className="flex flex-col gap-1">
-              <label htmlFor="delegate-host" className="text-xs text-[var(--fg-3)]">
+              <label htmlFor="delegate-host" className="text-xs text-muted-foreground">
                 {t("fields.host")}
               </label>
               <ChipSelect
@@ -209,7 +215,7 @@ export function DelegateDialog({ thread }: { thread: ThreadSummary }) {
                 label={t("fields.host")}
                 value={host}
                 placeholder={t("fields.noOnlineHosts")}
-                className="w-40"
+                block
                 options={localOnlyHostOptions(
                   onlineHosts,
                   thread.host,
@@ -226,12 +232,12 @@ export function DelegateDialog({ thread }: { thread: ThreadSummary }) {
               />
             </div>
             <div className="flex flex-col gap-1">
-              <label htmlFor="delegate-harness" className="text-xs text-[var(--fg-3)]">
+              <label htmlFor="delegate-harness" className="text-xs text-muted-foreground">
                 {t("fields.harness")}
               </label>
               {installed === null ? (
                 <LoadingState label={t("newThread.detectingHarnesses")}>
-                  <Skeleton shape="block" className="w-40" height={30} />
+                  <Skeleton shape="block" className="w-full" height={30} />
                 </LoadingState>
               ) : (
                 <ChipSelect
@@ -239,7 +245,7 @@ export function DelegateDialog({ thread }: { thread: ThreadSummary }) {
                   label={t("fields.harness")}
                   value={harnessReady ? harness : ""}
                   placeholder={t("newThread.noHarness")}
-                  className="w-40"
+                  block
                   options={harnessChoices.map((option) => ({
                     value: option,
                     label: HARNESS_LABELS[option],
@@ -252,7 +258,7 @@ export function DelegateDialog({ thread }: { thread: ThreadSummary }) {
               )}
             </div>
             <div className="flex flex-col gap-1">
-              <label htmlFor="delegate-model" className="text-xs text-[var(--fg-3)]">
+              <label htmlFor="delegate-model" className="text-xs text-muted-foreground">
                 {t("fields.model")}
               </label>
               <SuggestInput
@@ -271,14 +277,14 @@ export function DelegateDialog({ thread }: { thread: ThreadSummary }) {
 
           <div className="grid gap-3 sm:grid-cols-3">
             <div className="flex flex-col gap-1">
-              <label htmlFor="delegate-isolation" className="text-xs text-[var(--fg-3)]">
+              <label htmlFor="delegate-isolation" className="text-xs text-muted-foreground">
                 {t("fields.workspace")}
               </label>
               <ChipSelect<SubagentIsolation>
                 id="delegate-isolation"
                 label={t("fields.workspace")}
                 value={isolation}
-                className="w-40"
+                block
                 options={[
                   { value: "worktree", label: t("delegate.isolated") },
                   { value: "shared", label: t("delegate.shared") },
@@ -287,7 +293,7 @@ export function DelegateDialog({ thread }: { thread: ThreadSummary }) {
               />
             </div>
             <div className="flex flex-col gap-1">
-              <label htmlFor="delegate-turns" className="text-xs text-[var(--fg-3)]">
+              <label htmlFor="delegate-turns" className="text-xs text-muted-foreground">
                 {t("delegate.maxTurns")}
               </label>
               <Input
@@ -299,7 +305,7 @@ export function DelegateDialog({ thread }: { thread: ThreadSummary }) {
               />
             </div>
             <div className="flex flex-col gap-1">
-              <label htmlFor="delegate-minutes" className="text-xs text-[var(--fg-3)]">
+              <label htmlFor="delegate-minutes" className="text-xs text-muted-foreground">
                 {t("delegate.maxMinutes")}
               </label>
               <Input
@@ -314,7 +320,7 @@ export function DelegateDialog({ thread }: { thread: ThreadSummary }) {
 
           <div className="grid gap-3 sm:grid-cols-2">
             <div className="flex flex-col gap-1">
-              <label htmlFor="delegate-tokens" className="text-xs text-[var(--fg-3)]">
+              <label htmlFor="delegate-tokens" className="text-xs text-muted-foreground">
                 {t("delegate.maxTokens")}
               </label>
               <Input
@@ -326,7 +332,7 @@ export function DelegateDialog({ thread }: { thread: ThreadSummary }) {
               />
             </div>
             <div className="flex flex-col gap-1">
-              <label htmlFor="delegate-summary" className="text-xs text-[var(--fg-3)]">
+              <label htmlFor="delegate-summary" className="text-xs text-muted-foreground">
                 {t("delegate.summary")}
               </label>
               <Input
@@ -338,7 +344,7 @@ export function DelegateDialog({ thread }: { thread: ThreadSummary }) {
             </div>
           </div>
 
-          <p className="text-xs leading-[16px] text-[var(--fg-3)]">{t("delegate.note")}</p>
+          <p className="text-xs leading-[16px] text-muted-foreground">{t("delegate.note")}</p>
         </DialogBody>
         <DialogFooter>
           <Button variant="ghost" onClick={closeDelegate}>

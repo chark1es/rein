@@ -189,11 +189,11 @@ function CustomSnoozeForm({ threadIds }: { threadIds: readonly ThreadId[] }) {
               </p>
             )}
           </DialogBody>
-          <DialogFooter>
+          <DialogFooter className="phone:flex-wrap">
             <Button
               type="button"
               variant="ghost"
-              className="sm:mr-auto"
+              className="sm:mr-auto phone:w-full phone:flex-none"
               onClick={() => {
                 closeCustomSnooze();
                 navigate({
@@ -210,7 +210,7 @@ function CustomSnoozeForm({ threadIds }: { threadIds: readonly ThreadId[] }) {
               <Settings2Icon className="q-icon s14" strokeWidth={1.5} aria-hidden />
               {t("customSnooze.editOptions")}
             </Button>
-            <Button type="button" variant="secondary" onClick={closeCustomSnooze}>
+            <Button type="button" variant="ghost" onClick={closeCustomSnooze}>
               {t("common:cancel")}
             </Button>
             <Button type="submit">{t("menu.snooze")}</Button>

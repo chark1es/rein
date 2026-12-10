@@ -292,6 +292,15 @@ export function ProjectGroupSection({
                                   ? t("projects.toasts.removedWithThreads")
                                   : t("projects.toasts.removedEmpty"),
                               variant: "info",
+                              action: {
+                                label: t("extras.undo"),
+                                onClick: () => {
+                                  void addProject(
+                                    { type: "existing", path: project.path },
+                                    project.name,
+                                  );
+                                },
+                              },
                             });
                           }
                         });
@@ -397,6 +406,12 @@ function RenameField({
   const { t } = useTranslation("sidebar");
   const [value, setValue] = useState(initial);
   const ref = useRef<HTMLInputElement | null>(null);
+  const committedRef = useRef(false);
+  const commit = (next: string | null) => {
+    if (committedRef.current) return;
+    committedRef.current = true;
+    void onDone(next);
+  };
   useEffect(() => {
     ref.current?.focus();
     ref.current?.select();
@@ -408,16 +423,16 @@ function RenameField({
       aria-label={t("projects.nameLabel")}
       value={value}
       onChange={(event) => setValue(event.target.value)}
-      onBlur={() => void onDone(value.trim() || null)}
+      onBlur={() => commit(value.trim() || null)}
       onKeyDown={(event) => {
         if (event.key === "Enter") {
           event.preventDefault();
-          void onDone(value.trim() || null);
+          commit(value.trim() || null);
         }
         if (event.key === "Escape") {
           event.preventDefault();
           event.stopPropagation();
-          void onDone(null);
+          commit(null);
         }
       }}
     />

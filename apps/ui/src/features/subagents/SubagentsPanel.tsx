@@ -17,7 +17,7 @@ import { glyphForAgentState } from "@/lib/agent";
 import { harnessLabel, harnessSeed, machineSeed, subagentSeed } from "@/lib/entities";
 import { formatTokens } from "@/lib/format";
 import { formatNumber, i18n } from "@/lib/i18n";
-import { openThread } from "@/lib/store/appStore";
+import { openThread, useApp } from "@/lib/store/appStore";
 import { cn } from "@/lib/utils";
 
 import { DelegateDialog } from "./DelegateDialog";
@@ -112,6 +112,7 @@ function SubagentNode({
 }) {
   const { t } = useTranslation("thread");
   const percent = budgetPercent(view);
+  const hostName = useApp((state) => state.hosts[view.host]?.name ?? view.host);
   const waiting = view.state === "awaiting_approval";
   return (
     <button
@@ -124,7 +125,7 @@ function SubagentNode({
       <span className="gl">{subagentGlyph(view)}</span>
       <div className="bd">
         <div className="t">
-          <span>{view.task}</span>
+          <span title={view.task}>{view.task}</span>
           <span className="q-faint q-num" style={{ fontSize: 12 }}>
             {elapsedText(view.progress.elapsed_ms)}
           </span>
@@ -136,8 +137,8 @@ function SubagentNode({
             label={t("subagents.avatar")}
             size={14}
           />
-          <EntityAvatar seed={machineSeed(view.host)} kind="machine" label={view.host} size={14} />
-          {view.host} ·{" "}
+          <EntityAvatar seed={machineSeed(view.host)} kind="machine" label={hostName} size={14} />
+          {hostName} ·{" "}
           <EntityAvatar
             seed={harnessSeed(view.host, view.harness)}
             kind="harness"
@@ -177,6 +178,7 @@ function SubagentNode({
 
 function Details({ view }: { view: SubagentView }) {
   const { t } = useTranslation("thread");
+  const hostName = useApp((state) => state.hosts[view.host]?.name ?? view.host);
   const [confirmingId, setConfirmingId] = useState<string | null>(null);
   const confirming = confirmingId === view.subagent_id;
   const cancelling = useSubagentStore((state) => state.cancelling);
@@ -199,7 +201,7 @@ function Details({ view }: { view: SubagentView }) {
       <dl className="q-kv">
         <dt>{t("subagents.details.runsOn")}</dt>
         <dd>
-          {view.host} · {harnessLabel(view.harness)}
+          {hostName} · {harnessLabel(view.harness)}
         </dd>
         <dt>{t("subagents.details.model")}</dt>
         <dd className="q-mono">{view.model || t("subagents.details.parentDefault")}</dd>
@@ -216,7 +218,7 @@ function Details({ view }: { view: SubagentView }) {
           {view.isolation === "worktree"
             ? (view.branch ?? t("subagents.details.worktree"))
             : t("subagents.details.shared")}
-          <span className="q-faint"> · {view.workspace_path}</span>
+          <span className="q-faint q-mono"> · {view.workspace_path}</span>
         </dd>
         <dt>{t("subagents.details.budget")}</dt>
         <dd className="q-num">{budget || t("subagents.details.defaults")}</dd>
@@ -302,6 +304,7 @@ function SubagentSkeleton() {
 /** Desktop right-panel tab: live delegation tree plus the selected child. */
 export function SubagentsPanel({ thread }: { thread: ThreadSummary }) {
   const { t } = useTranslation(["thread", "common"]);
+  const threadHostName = useApp((state) => state.hosts[thread.host]?.name ?? thread.host);
   const views = useSubagentViews(thread.thread_id);
   const loading = useSubagentLoading(thread.thread_id);
   const error = useSubagentError(thread.thread_id);
@@ -381,7 +384,7 @@ export function SubagentsPanel({ thread }: { thread: ThreadSummary }) {
                 </span>
                 <div className="bd">
                   <div className="t">
-                    <span>{thread.title}</span>
+                    <span title={thread.title}>{thread.title}</span>
                     <span className="q-faint q-num" style={{ fontSize: 12 }}>
                       {t("subagents.parent")}
                     </span>
@@ -390,10 +393,10 @@ export function SubagentsPanel({ thread }: { thread: ThreadSummary }) {
                     <EntityAvatar
                       seed={machineSeed(thread.host)}
                       kind="machine"
-                      label={thread.host}
+                      label={threadHostName}
                       size={14}
                     />
-                    {thread.host} ·{" "}
+                    {threadHostName} ·{" "}
                     <EntityAvatar
                       seed={harnessSeed(thread.host, thread.harness)}
                       kind="harness"

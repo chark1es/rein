@@ -198,6 +198,7 @@ body {
   position: relative;
   display: inline-flex;
   align-items: center;
+  justify-content: center;
   gap: 6px;
   height: 28px;
   padding: 0 10px;
@@ -263,7 +264,8 @@ body {
     background: var(--danger-soft);
   }
 }
-.q-btn[disabled] {
+.q-btn[disabled],
+.q-btn[aria-disabled="true"] {
   opacity: 0.45;
   cursor: not-allowed;
 }
@@ -1027,7 +1029,7 @@ body {
   }
 }
 .q-hostbtn span:nth-child(2) {
-  flex: 1;
+  flex: 0 1 auto;
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -5049,8 +5051,6 @@ dl.q-tool-io-in {
   justify-content: space-between;
   padding-left: 56px;
   font-size: 11px;
-  letter-spacing: 0.02em;
-  text-transform: uppercase;
   color: var(--fg-3);
 }
 .q-line-chart-tip {
@@ -6637,10 +6637,10 @@ dl.q-tool-io-in {
 .q-ph-node.kid {
   padding-left: 36px;
 }
-.q-ph-node.sel {
+.q-ph-li.sel {
   background: var(--accent-soft);
 }
-.dark .q-ph-node.sel {
+.dark .q-ph-li.sel {
   background: color-mix(in oklch, var(--accent-soft) 70%, var(--fill));
 }
 .q-ph-comp {
@@ -6770,6 +6770,9 @@ dl.q-tool-io-in {
   display: flex;
   gap: 10px;
 }
+.q-ph-ask-f > .q-btn {
+  flex: 1;
+}
 .q-ph-scrim {
   position: absolute;
   inset: 0;
@@ -6787,7 +6790,7 @@ dl.q-tool-io-in {
   padding: 12px 14px;
   border-radius: 12px;
   white-space: normal;
-  overflow-wrap: anywhere;
+  overflow-wrap: break-word;
 }
 /* A command on a dark sheet sits in a sunk well, like an approval card's. */
 .dark .q-ph-sheet-cmd {

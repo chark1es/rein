@@ -214,6 +214,9 @@
   "code": {
     "copy": "复制代码"
   },
+  "context": {
+    "copyBranch": "复制分支名"
+  },
   "harnessSwitch": {
     "trigger": "切换 harness：",
     "title": "切换 harness",

@@ -15,11 +15,13 @@ import { useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { ChipSelect } from "@/components/common/ChipSelect";
 import { RefreshButton } from "@/components/common/RefreshButton";
+import { Button } from "@/components/ui/button";
 import {
   Dialog,
   DialogBody,
   DialogContent,
   DialogDescription,
+  DialogFooter,
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
@@ -203,8 +205,17 @@ function UpdateLogDialog({
   const updating = useHarnesses((state) => state.updating[kind] === true);
   const result = useHarnesses((state) => state.results[kind]);
   const scroller = useRef<HTMLElement | null>(null);
+  const [copied, setCopied] = useState(false);
+  const copyTimer = useRef<number | null>(null);
   const name = HARNESS_LABELS[kind];
   const lines = output?.length ?? 0;
+
+  useEffect(
+    () => () => {
+      if (copyTimer.current !== null) window.clearTimeout(copyTimer.current);
+    },
+    [],
+  );
 
   // New lines keep the end in view, as a terminal would.
   useEffect(() => {
@@ -212,6 +223,15 @@ function UpdateLogDialog({
     const node = scroller.current;
     if (node) node.scrollTop = node.scrollHeight;
   }, [open, lines]);
+
+  const copyLog = () => {
+    if (!output?.length) return;
+    void navigator.clipboard?.writeText(output.join("\n")).then(() => {
+      setCopied(true);
+      if (copyTimer.current !== null) window.clearTimeout(copyTimer.current);
+      copyTimer.current = window.setTimeout(() => setCopied(false), 2000);
+    });
+  };
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
@@ -239,6 +259,19 @@ function UpdateLogDialog({
             <pre className="q-mono">{lines > 0 ? output?.join("\n") : t("harnesses.logEmpty")}</pre>
           </section>
         </DialogBody>
+        <DialogFooter>
+          <Button type="button" variant="secondary" disabled={lines === 0} onClick={copyLog}>
+            {copied ? (
+              <CheckIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
+            ) : (
+              <CopyIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
+            )}
+            {copied ? t("common:copied") : t("common:copy")}
+          </Button>
+          <Button type="button" variant="ghost" onClick={() => onOpenChange(false)}>
+            {t("common:close")}
+          </Button>
+        </DialogFooter>
       </DialogContent>
     </Dialog>
   );

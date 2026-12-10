@@ -1,5 +1,12 @@
-import { CircleAlertIcon, CopyIcon, InboxIcon, RefreshCwIcon, ServerIcon } from "lucide-react";
-import { useCallback, useEffect, useState } from "react";
+import {
+  CheckIcon,
+  CircleAlertIcon,
+  CopyIcon,
+  InboxIcon,
+  RefreshCwIcon,
+  ServerIcon,
+} from "lucide-react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { AgentGlyph } from "@/components/agent/AgentGlyph";
 import { PhonePanelSheet } from "@/components/panel/PhonePanelSheet";
@@ -117,6 +124,14 @@ export function ThreadPane({ threadId }: { threadId: string }) {
   const [phonePanel, setPhonePanel] = useState<"changes" | "subagents" | "preview" | null>(null);
   const [approvalSheetOpen, setApprovalSheetOpen] = useState(false);
   const [rewindTarget, setRewindTarget] = useState<{ itemId: string } | null>(null);
+  const [diagnosticsCopied, setDiagnosticsCopied] = useState(false);
+  const diagnosticsTimer = useRef<number | null>(null);
+  useEffect(
+    () => () => {
+      if (diagnosticsTimer.current !== null) window.clearTimeout(diagnosticsTimer.current);
+    },
+    [],
+  );
   // Stable, so a memoised turn row is not drawn again for a new callback.
   const editFromHere = useCallback(
     (item: MessageItem) => setRewindTarget({ itemId: item.itemId }),
@@ -134,6 +149,7 @@ export function ThreadPane({ threadId }: { threadId: string }) {
     ensureThread(threadId);
     setApprovalSheetOpen(false);
     setRewindTarget(null);
+    setDiagnosticsCopied(false);
   }, [threadId]);
 
   // While the thread is open it stays seen, as in T3: a turn that finishes
@@ -393,18 +409,33 @@ export function ThreadPane({ threadId }: { threadId: string }) {
                   className="q-btn ghost"
                   style={{ marginTop: 8, marginLeft: -10 }}
                   onClick={() => {
-                    void navigator.clipboard?.writeText(
-                      [
-                        `thread: ${threadId}`,
-                        `host: ${hostName}`,
-                        `status: ${threadError.code}`,
-                        `message: ${threadError.message}`,
-                      ].join("\n"),
-                    );
+                    void navigator.clipboard
+                      ?.writeText(
+                        [
+                          `thread: ${threadId}`,
+                          `host: ${hostName}`,
+                          `status: ${threadError.code}`,
+                          `message: ${threadError.message}`,
+                        ].join("\n"),
+                      )
+                      .then(() => {
+                        setDiagnosticsCopied(true);
+                        if (diagnosticsTimer.current !== null) {
+                          window.clearTimeout(diagnosticsTimer.current);
+                        }
+                        diagnosticsTimer.current = window.setTimeout(
+                          () => setDiagnosticsCopied(false),
+                          2000,
+                        );
+                      });
                   }}
                 >
-                  <CopyIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
-                  {t("pane.copyDiagnostics")}
+                  {diagnosticsCopied ? (
+                    <CheckIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
+                  ) : (
+                    <CopyIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
+                  )}
+                  {diagnosticsCopied ? t("common:copied") : t("pane.copyDiagnostics")}
                 </button>
               </CollapsiblePanel>
             </Collapsible>

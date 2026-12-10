@@ -64,10 +64,10 @@
     "online": "En línea",
     "active": "Activo",
     "dot": {
-      "online": "en línea",
-      "unreachable": "inaccesible",
-      "offline": "sin conexión",
-      "asleep": "en reposo"
+      "online": "En línea",
+      "unreachable": "Inaccesible",
+      "offline": "Sin conexión",
+      "asleep": "En reposo"
     },
     "path": {
       "tailscale": "Tailscale",

@@ -78,14 +78,19 @@ export function ShortcutsDialog() {
                 {commandGroupName(group)}
               </h3>
               <dl className="m-0 divide-y divide-border">
-                {COMMANDS.filter((command) => command.group === group).map((command) => (
-                  <div key={command.id} className="flex h-8 items-center justify-between gap-2">
-                    <dt className="truncate text-sm text-fg-2">{commandName(command.id)}</dt>
-                    <dd className="m-0 shrink-0">
-                      <ShortcutCaps command={command.id} unset={t("settings:shortcuts.notSet")} />
-                    </dd>
-                  </div>
-                ))}
+                {COMMANDS.filter((command) => command.group === group).map((command) => {
+                  const label = commandName(command.id);
+                  return (
+                    <div key={command.id} className="flex h-8 items-center justify-between gap-2">
+                      <dt className="truncate text-sm text-fg-2" title={label}>
+                        {label}
+                      </dt>
+                      <dd className="m-0 shrink-0">
+                        <ShortcutCaps command={command.id} unset={t("settings:shortcuts.notSet")} />
+                      </dd>
+                    </div>
+                  );
+                })}
               </dl>
             </section>
           ))}
@@ -94,16 +99,19 @@ export function ShortcutsDialog() {
               {t("shortcutsDialog.whileTyping")}
             </h3>
             <dl className="m-0 divide-y divide-border">
-              {TYPING.map(([key, keys]) => (
-                <div key={key} className="flex h-8 items-center justify-between gap-2">
-                  <dt className="truncate text-sm text-fg-2">
-                    {t(`shortcutsDialog.typing.${key}`)}
-                  </dt>
-                  <dd className="m-0 shrink-0">
-                    <KeyCaps value={keys.join(" ")} />
-                  </dd>
-                </div>
-              ))}
+              {TYPING.map(([key, keys]) => {
+                const label = t(`shortcutsDialog.typing.${key}`);
+                return (
+                  <div key={key} className="flex h-8 items-center justify-between gap-2">
+                    <dt className="truncate text-sm text-fg-2" title={label}>
+                      {label}
+                    </dt>
+                    <dd className="m-0 shrink-0">
+                      <KeyCaps value={keys.join(" ")} />
+                    </dd>
+                  </div>
+                );
+              })}
             </dl>
           </section>
         </DialogBody>
