@@ -3,6 +3,7 @@ import { CopyIcon, MinusIcon, SquareIcon, XIcon } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 
+import { Tip } from "@/components/ui/tooltip";
 import { customChrome, type WindowBridge, windowBridge } from "@/lib/platform/windowChrome";
 
 /**
@@ -59,6 +60,8 @@ function Controls({ bridge }: { bridge: WindowBridge }) {
     void step().catch(() => undefined);
   };
 
+  const toggleLabel = maximized ? t("window.restore") : t("window.maximize");
+
   return (
     // biome-ignore lint/a11y/useSemanticElements: the window's caption buttons, not a set of form fields
     <div
@@ -69,35 +72,40 @@ function Controls({ bridge }: { bridge: WindowBridge }) {
       popover={supportsTopLayer() ? "manual" : undefined}
       data-no-drag
     >
-      <button
-        type="button"
-        className="q-winctl-btn"
-        aria-label={t("window.minimize")}
-        onClick={act(bridge.minimize)}
-      >
-        <MinusIcon className="q-icon" strokeWidth={1.5} aria-hidden />
-      </button>
-      <button
-        type="button"
-        className="q-winctl-btn"
-        aria-label={maximized ? t("window.restore") : t("window.maximize")}
-        data-maximized={maximized ? "" : undefined}
-        onClick={act(bridge.toggleMaximize)}
-      >
-        {maximized ? (
-          <CopyIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
-        ) : (
-          <SquareIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
-        )}
-      </button>
-      <button
-        type="button"
-        className="q-winctl-btn close"
-        aria-label={t("window.close")}
-        onClick={act(bridge.close)}
-      >
-        <XIcon className="q-icon" strokeWidth={1.5} aria-hidden />
-      </button>
+      <Tip label={t("window.minimize")}>
+        <button
+          type="button"
+          className="q-winctl-btn"
+          aria-label={t("window.minimize")}
+          onClick={act(bridge.minimize)}
+        >
+          <MinusIcon className="q-icon" strokeWidth={1.5} aria-hidden />
+        </button>
+      </Tip>
+      <Tip label={toggleLabel}>
+        <button
+          type="button"
+          className="q-winctl-btn"
+          aria-label={toggleLabel}
+          onClick={act(bridge.toggleMaximize)}
+        >
+          {maximized ? (
+            <CopyIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
+          ) : (
+            <SquareIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
+          )}
+        </button>
+      </Tip>
+      <Tip label={t("window.close")}>
+        <button
+          type="button"
+          className="q-winctl-btn close"
+          aria-label={t("window.close")}
+          onClick={act(bridge.close)}
+        >
+          <XIcon className="q-icon" strokeWidth={1.5} aria-hidden />
+        </button>
+      </Tip>
     </div>
   );
 }

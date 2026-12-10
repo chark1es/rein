@@ -8649,3 +8649,64 @@ revision the caller read (`SkillError::Stale`), and a pulled version meeting a c
 during the sync becomes a conflict rather than an overwrite. Re-adding a package updates and turns
 on only a skill from the same package; a package add waits for a running scan, and a rescan waits
 for an add. A folder that could not go back is announced (`SkillFolderKept`).
+
+## ADR-131: The Windows desktop window draws its own title bar
+
+**Status:** Accepted.
+
+On Windows the desktop app showed the native dark caption bar (icon, "rein", minimize, maximize,
+close) above the app's own header: a second, darker strip that said nothing the app did not
+already say. T3 Code has no such strip: its top rows reach the window's edge, its headers move the
+window, and the window buttons are quiet ghost buttons at the right end of the header row.
+
+### Decision
+
+- **Frameless on Windows only.** The shell takes the decorations off the `main` window in setup
+  (`window_chrome::apply`), before the window is first shown, and asks for the undecorated shadow,
+  which keeps the Windows 11 shadow, rounded corners and the resize border outside the window.
+  A `tauri.windows.conf.json` was not used: platform config merges as JSON Merge Patch, so it would
+  have had to repeat the whole `app.windows` array. macOS and Linux keep their native frames.
+- **The window-state plugin no longer restores decorations.** It saved and restored
+  `StateFlags::all() & !VISIBLE`, and every earlier install had saved `decorations: true`, which
+  would bring the native bar back on the next start. The frame is the shell's call, like
+  visibility (`window_chrome::remembered_state`, unit-tested).
+- **The view draws the controls.** `WindowControls` (minimize, maximize or restore, close) is
+  rendered once by the desktop layout when `customChrome()` is true: the desktop shell on Windows.
+  It is pinned to the top right, centred on the 60 px header row, 40 x 32 ghost buttons with the app's
+  icon stroke, the hover surface of an icon button, and Windows' close red (`#c42b1c`, white
+  glyph), the one colour this frame adds. Like the toast region it lives in the top layer as a
+  persistent layer, so it stays usable over modal dialogs and sheets. Its names are translated.
+- **Commands go through the window plugin.** Minimize, `toggle_maximize`, close, `is_maximized`
+  and `start_dragging` are invoked through `tauri.ts`; the view never imports `@tauri-apps/api`.
+  The maximize glyph follows `tauri://resize`. Close is `plugin:window|close`, which raises
+  `CloseRequested` like the native button did, so the tray handler still hides or minimizes the
+  window and nothing quits. The capability grants exactly those four window permissions (a unit
+  test holds it to them); `is_maximized` comes with `core:default`.
+- **Drag regions are one list.** `windowChrome.ts` installs one `mousedown` listener on the
+  document, only under the custom frame. A primary press on the empty part of a region starts a
+  drag and a double-click toggles maximize; a press on a button, link, field, tab, switch, resize
+  handle or anything marked `data-no-drag` is left alone. The regions are the selector list
+  `DRAG_REGIONS`: the sidebar's top block, the collapsed rail, every pane header (thread,
+  new-thread draft, IDE, pages, right panel, full preview, phone-style top bar). Panes with no
+  header (Settings, Welcome, the start screen, waiting for approval) get an empty strip as tall as
+  the controls, so their content never runs under them, and the strip itself drags. Components
+  carry no attribute, and Tauri's `data-tauri-drag-region` is not used, so the two never both
+  fire.
+- **The header under the controls keeps their room.** `<html data-chrome="custom">` is set before
+  the first render. Under it, the header at the window's top right (the right panel's when it is
+  open, otherwise the main pane's) pads its right end by `--chrome-controls-w` plus a gap; a page
+  header whose actions no longer fit takes a second row; a banner at the top of the main column
+  ends before the controls. The sidebar's top row moves down to the header row's centre line. The
+  CSS is keyed on the attribute so another platform can opt in later.
+
+### Consequences
+
+- The Windows 11 snap-layout flyout no longer appears when hovering the maximize button: it is
+  only offered on a native caption button. Win+Arrow and dragging the window to a screen edge
+  still snap it.
+- With the right panel open at its default width, the controls share its header, and the panel's
+  tab labels shorten sooner than before.
+- A modal dialog makes the headers inert, so the window cannot be dragged while one is open; the
+  controls stay usable, and Win+Arrow still moves it.
+- The phone app, the hosted web app and the browser build are unchanged: `customChrome()` is false
+  there and nothing is installed.

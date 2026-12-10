@@ -26,6 +26,7 @@ The visual grammar is the one in [`DESIGN.md`](../DESIGN.md):
 - **Liveness is truthful.** A 14 px orb moves only while work is happening; every terminal state is a static glyph; reduced motion freezes every orb without losing information.
 - **Decisions get calm, competence gets density.** Tool rows are 28 px, table rows 40 px, phone list rows 66 px; approval, consent and resume surfaces keep whitespace.
 - **Native before branded.** Desktop uses sidebar / list / detail / inspector / tabs; phone uses a large title, a tab bar, pushed screens and sheets. The wordmark is lowercase text, not a logo block.
+- **The window frame.** On Windows the desktop app has no native title bar, as in T3 Code: the sidebar's top row and each pane's header reach the window's top edge and move the window (double-click maximizes), and minimize, maximize and close are quiet buttons at the right end of the top header, close turning Windows red on hover. macOS and Linux keep their native frames ([ADR-131](decisions.md#adr-131-the-windows-desktop-window-draws-its-own-title-bar)).
 
 ---
 

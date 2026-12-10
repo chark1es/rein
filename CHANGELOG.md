@@ -23,6 +23,10 @@ All notable changes to rein are recorded here. The format follows
 
 ### Changed
 
+- **No black title bar on Windows.** The desktop app's own header now reaches the top of the
+  window, as in T3 Code: drag the window by the sidebar's top row or any header (double-click
+  maximizes), and minimize, maximize and close sit at the right end of the header. macOS and Linux
+  keep their native frames (ADR-131).
 - **Skills: one switch per skill.** The Skills page lists each skill once with a single on/off
   switch: on, every harness on the computer loads it exactly once; off, none does. Choosing
   harnesses one by one moved into the skill's details, which also say where each harness reads it
