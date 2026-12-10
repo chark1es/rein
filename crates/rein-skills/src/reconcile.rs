@@ -885,7 +885,16 @@ impl SkillsService {
                 self.remove_placed(&record.original_path, row).await?;
             }
             if let Err(error) = self.stash.restore(&record) {
-                tracing::info!(name = %record.name, %error, "left a set-aside skill folder aside");
+                // Something else now sits where it was (a new folder with the
+                // same name). The switch no longer owns this entry: it is
+                // listed under Moved aside, where the person can see it,
+                // restore it once the path is free, or delete it.
+                tracing::warn!(
+                    name = %record.name,
+                    %error,
+                    "a set-aside skill folder could not go back; listed under Moved aside"
+                );
+                self.stash.set_hidden_for(&record, None)?;
             }
         }
         Ok(())
@@ -1871,5 +1880,83 @@ printf '[\n {"name": "%s", "status": "installed", "path": "%s"}\n]\n' "$name" "$
         assert_eq!(pushes(), 2);
         assert_eq!(pulls(), 3);
         task.abort();
+    }
+
+    // R1 P1-2: a folder the switch set aside, whose path is taken by the
+    // time the skill is turned on, must not vanish into the stash.
+    #[tokio::test]
+    async fn a_hidden_folder_whose_place_is_taken_is_listed_not_lost() {
+        let home = home().await;
+        write_skill(&home.claude("notes"), "notes", "mine");
+        std::fs::write(home.claude("notes").join("extra.txt"), "keep me").unwrap();
+        home.rescan().await;
+        let id = home.skill("notes").await.id;
+        home.service.set_on(&id, false).await.unwrap();
+        assert!(home.service.list().await.unwrap().disabled.is_empty());
+        // Meanwhile a new folder with the same name appears.
+        write_skill(&home.claude("notes"), "notes", "a newer one");
+        let on = home.service.set_on(&id, true).await.unwrap();
+        assert!(on.installs[0].enabled);
+        let disabled = home.service.list().await.unwrap().disabled;
+        assert_eq!(
+            disabled.len(),
+            1,
+            "the original is listed under Moved aside"
+        );
+        assert!(disabled[0].original_path.ends_with(".claude/skills/notes"));
+        let record = home.service.stash.get(&disabled[0].id).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(home.service.stash.content(&record).join("extra.txt")).unwrap(),
+            "keep me"
+        );
+        // The new folder is left as it is.
+        assert!(body(&home.claude("notes")).contains("a newer one"));
+    }
+
+    // R1 P1-1: the scan's only write to a folder rein did not create is
+    // taking out the marker an older rein wrote into it through a link.
+    #[tokio::test]
+    async fn the_migration_only_removes_reins_own_marker_from_the_shared_folder() {
+        let home = home().await;
+        home.npx_install("unslop", "v1");
+        std::fs::write(home.shared("unslop").join("notes.md"), "theirs").unwrap();
+        install::write_marker(
+            &home.shared("unslop"),
+            &ManagedMarker {
+                managed_by: install::MANAGED_BY.to_owned(),
+                skill_id: "sk_old".into(),
+                skill_name: "unslop".into(),
+                version: "old".into(),
+                harnesses: vec![HarnessKind::ClaudeCode],
+                installed_at: Utc::now(),
+            },
+        )
+        .unwrap();
+        home.rescan().await;
+        assert!(install::read_marker(&home.shared("unslop")).is_none());
+        // Putting the marker back gives the tree it had: nothing else changed.
+        install::write_marker(
+            &home.shared("unslop"),
+            &ManagedMarker {
+                managed_by: install::MANAGED_BY.to_owned(),
+                skill_id: "sk_old".into(),
+                skill_name: "unslop".into(),
+                version: "old".into(),
+                harnesses: vec![HarnessKind::ClaudeCode],
+                installed_at: Utc::now(),
+            },
+        )
+        .unwrap();
+        let mut names: Vec<String> = std::fs::read_dir(home.shared("unslop"))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        assert_eq!(names, vec![".rein-managed", "SKILL.md", "notes.md"]);
+        assert_eq!(
+            std::fs::read_to_string(home.shared("unslop").join("notes.md")).unwrap(),
+            "theirs"
+        );
+        assert!(is_link(&home.claude("unslop")), "the link is untouched");
     }
 }
