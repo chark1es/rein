@@ -1,0 +1,55 @@
+# Images and file references in a thread
+
+An agent can show you an image and point you at a file in its reply. rein tells every agent how,
+the same way T3 Code does (ADR-129):
+
+> To show the user an image, embed it with Markdown image syntax and its absolute file path, as in
+> `![screenshot](/abs/path/shot.png)`. Link every other file you cite or produce by its absolute
+> path, with the line when it helps, as in `[http.ts:42](/abs/path/http.ts:42)`, so the user can
+> open it in rein.
+
+Claude Code gets this in its appended system prompt; the other harnesses get it from the rein MCP
+hub's instructions, when they pass server instructions to their model.
+
+## Images an agent shows
+
+`![the login page](/tmp/shot.png)` in a reply shows the image itself, in a small frame inside the
+message. Paths can be POSIX (`/tmp/a.png`), Windows (`C:\Users\me\AppData\Local\Temp\a.png`, either
+slash, or `<C:\path with spaces\a.png>`), `file://` URLs, or relative to the thread's workspace.
+
+- The image is loaded through the daemon that ran the agent and copied into its attachment store,
+  so it shows on the desktop, the phone and the web app alike, and still shows after the agent
+  deletes its temporary file. The app never opens the path itself.
+- Only an image the agent named in this thread is shown, only PNG, JPEG, GIF, WebP, AVIF, BMP or
+  SVG whose bytes match, and only up to 20 MB. Anything else shows its file name and why ("Not
+  found on its computer", "Too large to show", "Not an image rein can show").
+- A web image (`https://…`) is left as it was.
+- Guest links show the agent's text as written; they do not load these images.
+
+## Opening any image
+
+Click an image (or press Enter or Space on it) to open the image viewer: your own attachments, and
+images an agent showed. The viewer zooms (pinch, double-tap or Ctrl+scroll), pans, closes with
+Esc, the backdrop or the close button, and returns focus to the image. When a message has several
+images, the arrow buttons, ← and → step through them. On the phone the viewer covers the composer
+and keeps clear of the notch and the home indicator.
+
+## File references
+
+A link whose target is a local path becomes a file reference: a file glyph and the link's words,
+inline with the sentence. A link written as the bare path shows just the file name and line
+(`http.ts:42`). The tooltip has the full path. Lines can be written `:42`, `:42:7`, `#L42` or
+`#L42-L50`.
+
+Click it, or press Enter on it:
+
+| The file is | It opens |
+|---|---|
+| In the thread's workspace | The IDE, at that line |
+| An `.html` page in the workspace | The Preview tab ([HTML preview](html-preview.md)) |
+| An image | The image viewer |
+| Outside the workspace | Nothing to open: its path is copied (the dotted underline and the tooltip say so) |
+
+On the phone, which has no editor, a page or Markdown file opens in Preview and any other file
+copies its path. A file reference is not a web link, so no click, modified or not, opens a browser
+tab. Links in pull request and issue bodies are unchanged.

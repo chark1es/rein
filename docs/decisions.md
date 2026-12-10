@@ -8466,3 +8466,92 @@ CONCURRENTLY` (deadlocks parallel migrators); deleting rotated sessions before t
 at the 30 s grace or after a shorter reuse window (loses reuse detection for the rest of the
 token's life); evicting live rate-limit counters at the cap (resets someone's limit); dropping
 alerts outright when a push queue is full (merging keeps every thread's latest transition).
+
+## ADR-129: Agents show images and cite files by path; the thread's daemon resolves them
+
+**Status:** Accepted (2026-12-09).
+
+**Problem.** An agent asked to "send an image in this thread" saved screenshots to disk and said
+it had no way to post them; its only route was the rein MCP server, which was down at the time. In
+rein's Markdown, `![x](C:\Users\me\shot.png)` rendered nothing (react-markdown empties any URL with
+an unknown scheme, and `C:` looks like one) and `![x](/tmp/shot.png)` asked the webview for a URL
+on the app's own origin. A link to a source file opened a browser tab on a meaningless URL. The
+paths name files on the computer that ran the agent, which is usually not the one showing the
+thread (a phone, the web app through the relay).
+
+**Decision.**
+
+- **Agents are told, as T3 Code tells its agents.** One constant,
+  `rein_protocol::AGENT_DISPLAY_INSTRUCTIONS`, asks for images as Markdown images with absolute
+  paths and for every other file as a link to its absolute path with `:line`. Claude Code's
+  adapter appends it to the session's `--append-system-prompt-file`, after the memory block when
+  there is one, so either stands without the other and the memory plumbing (and its tests) is
+  unchanged. The MCP hub's `initialize` `instructions` carries it too, for Codex, OpenCode and ACP
+  agents. Whether a harness passes server instructions to its model is the harness's choice and
+  varies by version (Claude Code does); a harness that ignores them still renders correctly when
+  its agent happens to write paths. This does not depend on the MCP connection working.
+- **A new request turns a path into a blob.** `ResolveMessageImage { thread_id, path }` asks the
+  daemon of the thread's host to copy the file into the content-addressed blob store (ADR-008) and
+  answers with its `BlobInfo`, or with why it cannot (`missing`, `too_large`, `not_an_image`). The
+  client then fetches it with `GetBlob`, thumbnail included, exactly like an attachment: the bytes
+  travel in the existing binary frames, so the desktop, the phone and the web app over the relay
+  (512 KiB Noise frames) all work, and the image viewer, the 256 px preview and the loading states
+  are reused. Copying also keeps the image after the agent deletes its temporary file: a
+  `message_images` table maps `(thread, path)` to the copy, its size and mtime, and an unchanged
+  file is not read again. The copy holds one reference of the thread per blob for as long as one of
+  its paths points at it.
+- **Access control.** The request needs the scope that reading the thread needs (`view`, like
+  `GetThread` and `GetBlob`). The daemon serves a path only when an assistant message of that
+  thread names it, as a Markdown image, link or reference definition; it reads the thread's
+  completed assistant messages (incrementally, cached for 32 threads) and compares paths after
+  folding spellings (`/` or `\` and case on a drive, `.` and `..`, percent-encoding, `file://`).
+  A path no message names is refused as `forbidden`, as is one in another thread. Only a regular
+  file is read; a directory is "not an image". A final symlink is followed only to a file the
+  thread also names. Only PNG, JPEG, GIF, WebP, AVIF, BMP and SVG are served, and the bytes must
+  match the extension (SVG by its leading markup). A path may be outside the workspace (agents
+  save screenshots to `%TEMP%` and `/tmp`); the "named by the agent in this thread" rule is what
+  allows that. Network paths (`\\server\share`, `file://server/…`) and `~` paths are never read.
+- **20 MB cap.** A phone screenshot is a few MB and a 4K PNG about 10. Twenty leaves room for those
+  while keeping one decoded image inside a phone webview's memory, and the transfer under a minute
+  on a slow relay link. A larger file shows its name and "Too large to show".
+- **SVG only through `<img>`.** An SVG is drawn from a blob URL in an `<img>`, where its scripts
+  never run; it is never inlined as markup. It has no thumbnail, so the frame loads the original.
+- **Guests.** Guest pages show a message's text as written and load only the thread's own
+  attachments; they do not resolve these paths. That is narrower than today's attachment access,
+  never wider.
+- **The view.** In thread messages only (not PR or issue bodies, not side chats), a local image
+  renders in a fixed 4:3 frame the width of the daemon's preview, so loading moves nothing; a
+  web image keeps today's plain `<img>`. Nothing is asked until the message has finished
+  streaming, because the daemon has not recorded it yet. A remark extension keeps Windows
+  destinations as written (CommonMark would read the `\.` in `C:\me\.cache` as an escape), and the
+  URL policy keeps drive and `file:` URLs that react-markdown would empty. Answers are remembered
+  per computer, thread and path, so a message scrolling back into the virtualised stream asks
+  nothing.
+- **File references.** A link to a local path (absolute, `file://` or workspace-relative, with
+  `:line`, `:line:col`, `#L42` or `#L42-L50`) renders as an inline reference: a file glyph and the
+  link text, or the file name and line when the text is just the path, and the full path in a
+  tooltip. It is a `role="link"` span, not an anchor, so no click, modified or not, hands the
+  browser a URL. It opens the IDE at the line (`openInIde` gained a line; the pane waits for the
+  workspace's state before opening it, so the file is not replaced by the auto-opened one), the
+  Preview tab for `.html`, the image viewer for an image. The client only matches the path
+  textually against the thread's workspace; the daemon serves the file through the normal
+  workspace-bound `FsRead`.
+- **Outside the workspace, copy the path.** Serving arbitrary non-image files read-only under the
+  "named by the agent" rule would let a `view` device read text files that `FsRead` keeps behind
+  `files`. A reference outside the workspace therefore copies its path, says so in its tooltip, and
+  is drawn with a dotted underline instead of the accent.
+- **Phone.** The phone has no editor, so a page or Markdown file opens in the Preview sheet and any
+  other file copies its path. The image viewer covers the composer and keeps to the safe areas.
+
+**Rejected.** An agent-callable "attach file" MCP tool (depends on the MCP connection, which is what
+failed); fetching the path on every view (the image would vanish with the temp file, and every
+remount would read the disk); serving the file without the "named in this thread" check (any
+`view` device could read any image on the host); `file://` or a custom protocol in the webview
+(does not reach a phone or the web app, and would expose the whole disk to the page); a pill chip
+per reference (DESIGN.md retired chip rows; the reference stays a link in the sentence).
+
+**Follow-ups.** Video and audio embedding (T3 supports them); paths in inline code becoming
+references; a context menu with Copy path and Reveal in the file manager (no context-menu
+component or reveal command exists yet); revealing the column as well as the line; a rewind that
+removes a message does not withdraw an image already copied; delivering the guidance through
+Codex's own developer instructions.
