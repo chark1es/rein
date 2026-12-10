@@ -577,7 +577,15 @@ range: BlobRange | null,
 /**
  * Read the generated 256 px thumbnail instead of the original.
  */
-thumbnail: boolean, } | { "type": "terminal_open", 
+thumbnail: boolean, } | { "type": "resolve_message_image", 
+/**
+ * Thread whose assistant messages must name the path.
+ */
+thread_id: ThreadId, 
+/**
+ * The Markdown destination as written.
+ */
+path: string, } | { "type": "terminal_open", 
 /**
  * Owning thread, when opened from one.
  */

@@ -1,0 +1,361 @@
+/**
+ * Images an agent shows and files it cites, inside one thread message
+ * (ADR-128). Every path is the thread host's: the view never loads it. An
+ * image goes through the daemon into the blob store and comes back as an
+ * attachment; a file opens in rein's own IDE, Preview or image viewer.
+ */
+import { FileIcon, ImageIcon, ImageOffIcon } from "lucide-react";
+import {
+  createContext,
+  type KeyboardEvent,
+  type MouseEvent,
+  type ReactNode,
+  useCallback,
+  useContext,
+  useEffect,
+  useId,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
+import { useTranslation } from "react-i18next";
+
+import { Skeleton } from "@/components/ui/skeleton";
+import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
+import { ImageViewer } from "@/features/attachments/ImageViewer";
+import {
+  blobAsAttachment,
+  type ResolvedImage,
+  resolveMessageImage,
+  threadClient,
+} from "@/features/attachments/messageImages";
+import { useBlobUrl } from "@/features/attachments/use-blob";
+import { isMarkdownPath } from "@/features/preview/fileActions";
+import { isHtmlPath } from "@/features/preview/htmlPreview";
+import type { Attachment, BlobInfo } from "@/gen";
+import { useIsPhone } from "@/hooks/use-media-query";
+import {
+  destinationForDaemon,
+  fileBasename,
+  isImagePath,
+  type LocalRef,
+  labelIsThePath,
+  parseLocalRef,
+  positionSuffix,
+  workspaceRelative,
+} from "@/lib/fileRefs";
+import { i18n } from "@/lib/i18n";
+import { openInIde, openPreview } from "@/lib/store/appStore";
+import { pushToast } from "@/lib/toast";
+
+/** The thread a message belongs to, for the daemon that resolves its paths. */
+export type MessageThread = {
+  /** The thread's id as the view keys it (scoped to its computer). */
+  threadId: string;
+  /** The workspace on the thread's host. */
+  workspace: string;
+  /** The message is still being written: the daemon has not recorded it. */
+  streaming: boolean;
+};
+
+export const MessageThreadContext = createContext<MessageThread | null>(null);
+
+type GalleryEntry = { node: HTMLElement | null; image: Attachment };
+
+type Gallery = {
+  register: (key: string, entry: GalleryEntry) => () => void;
+  open: (key: string) => void;
+  openOne: (image: Attachment) => void;
+};
+
+const GalleryContext = createContext<Gallery | null>(null);
+
+/**
+ * The images of one message, in the order they appear, so the viewer opened
+ * from one of them steps through the others (← and → inside the viewer).
+ */
+export function MessageGallery({ children }: { children: ReactNode }) {
+  const thread = useContext(MessageThreadContext);
+  const entries = useRef(new Map<string, GalleryEntry>());
+  const [open, setOpen] = useState<{ images: Attachment[]; index: number } | null>(null);
+
+  const register = useCallback((key: string, entry: GalleryEntry) => {
+    entries.current.set(key, entry);
+    return () => {
+      if (entries.current.get(key) === entry) entries.current.delete(key);
+    };
+  }, []);
+
+  const gallery = useMemo<Gallery>(
+    () => ({
+      register,
+      open: (key) => {
+        const ordered = [...entries.current.entries()].sort(([, a], [, b]) => {
+          if (!a.node || !b.node) return 0;
+          return a.node.compareDocumentPosition(b.node) & Node.DOCUMENT_POSITION_FOLLOWING ? -1 : 1;
+        });
+        const index = ordered.findIndex(([entryKey]) => entryKey === key);
+        if (index < 0) return;
+        setOpen({ images: ordered.map(([, entry]) => entry.image), index });
+      },
+      openOne: (image) => setOpen({ images: [image], index: 0 }),
+    }),
+    [register],
+  );
+
+  // Looked up only while the viewer is open: a message with no image open
+  // needs no connection.
+  const client = open && thread ? threadClient(thread.threadId) : null;
+
+  return (
+    <GalleryContext.Provider value={gallery}>
+      {children}
+      {open ? (
+        <ImageViewer
+          images={open.images}
+          index={open.index}
+          client={client}
+          onIndexChange={(index) => setOpen((current) => (current ? { ...current, index } : null))}
+          onClose={() => setOpen(null)}
+        />
+      ) : null}
+    </GalleryContext.Provider>
+  );
+}
+
+function useResolvedImage(
+  thread: MessageThread | null,
+  path: string | null,
+): ResolvedImage | "loading" | "failed" {
+  const [state, setState] = useState<ResolvedImage | "loading" | "failed">("loading");
+  const threadId = thread?.threadId ?? null;
+  const streaming = thread?.streaming ?? false;
+  useEffect(() => {
+    // A message still being written is not in the journal yet: the daemon
+    // would refuse its paths. Ask once it is.
+    if (!threadId || !path || streaming) {
+      setState("loading");
+      return;
+    }
+    let live = true;
+    setState("loading");
+    resolveMessageImage(threadId, path)
+      .then((answer) => {
+        if (live) setState(answer);
+      })
+      .catch(() => {
+        if (live) setState("failed");
+      });
+    return () => {
+      live = false;
+    };
+  }, [threadId, path, streaming]);
+  return state;
+}
+
+function unavailableText(state: Exclude<ResolvedImage, { state: "ready" }> | "failed"): string {
+  if (state === "failed") return i18n.t("thread:messageImage.failed");
+  switch (state.reason) {
+    case "missing":
+      return i18n.t("thread:messageImage.missing");
+    case "too_large":
+      return i18n.t("thread:messageImage.tooLarge");
+    case "not_an_image":
+      return i18n.t("thread:messageImage.notAnImage");
+    default:
+      return i18n.t("thread:messageImage.unavailable");
+  }
+}
+
+/** The quiet line an image becomes when there is nothing to show. */
+function ImageFallback({ name, reason }: { name: string; reason?: string }) {
+  return (
+    <span className="md-img-missing">
+      <ImageOffIcon aria-hidden strokeWidth={1.75} />
+      <span className="md-img-missing-name">{name}</span>
+      {reason ? <span className="md-img-missing-why">{reason}</span> : null}
+    </span>
+  );
+}
+
+function ReadyImage({ blob, label }: { blob: BlobInfo; label: string }) {
+  const { t } = useTranslation("thread");
+  const thread = useContext(MessageThreadContext);
+  const gallery = useContext(GalleryContext);
+  const client = thread ? threadClient(thread.threadId) : null;
+  // The daemon's 256 px preview fills the frame; an SVG has none and is
+  // drawn from the original, still only ever through <img>.
+  const { url, error } = useBlobUrl(blob.id, { thumbnail: blob.has_thumbnail, client });
+  const node = useRef<HTMLButtonElement | null>(null);
+  const key = useId();
+
+  useEffect(
+    () => gallery?.register(key, { node: node.current, image: blobAsAttachment(blob) }),
+    [gallery, key, blob],
+  );
+
+  if (error) return <ImageFallback name={blob.name} reason={t("messageImage.failed")} />;
+  return (
+    <button
+      ref={node}
+      type="button"
+      className="md-img-frame"
+      aria-label={t("attachments.open", { name: label })}
+      title={label}
+      onClick={() => gallery?.open(key)}
+    >
+      {url ? (
+        <img src={url} alt={label} draggable={false} />
+      ) : (
+        <span className="q-skel-wait md-img-skel" aria-hidden>
+          <Skeleton shape="block" className="size-full rounded-none" />
+        </span>
+      )}
+    </button>
+  );
+}
+
+/**
+ * `![alt](path)` in an agent's message. A web image keeps today's plain
+ * `<img>`; a local path is loaded through the thread's daemon.
+ */
+export function MessageImage({ src, alt }: { src: string | undefined; alt: string | undefined }) {
+  const { t } = useTranslation("thread");
+  const thread = useContext(MessageThreadContext);
+  const ref = parseLocalRef(src);
+  const path = ref && src ? destinationForDaemon(src) : null;
+  const state = useResolvedImage(thread, path);
+  const name = ref ? fileBasename(ref.path) : (src ?? "");
+  const label = alt?.trim() || name;
+
+  if (!ref || !thread) {
+    if (src && /^(https?:)?\/\//i.test(src)) return <img src={src} alt={alt ?? ""} />;
+    return <ImageFallback name={label} />;
+  }
+  if (state === "loading") {
+    return (
+      <span className="md-img-frame" role="img" aria-label={t("attachments.loading", { name })}>
+        <span className="q-skel-wait md-img-skel" aria-hidden>
+          <Skeleton shape="block" className="size-full rounded-none" />
+        </span>
+      </span>
+    );
+  }
+  if (state === "failed" || state.state === "unavailable") {
+    return <ImageFallback name={name} reason={unavailableText(state)} />;
+  }
+  return <ReadyImage blob={state.blob} label={label} />;
+}
+
+function textOf(children: ReactNode): string {
+  if (typeof children === "string" || typeof children === "number") return String(children);
+  if (Array.isArray(children)) return children.map(textOf).join("");
+  if (children && typeof children === "object" && "props" in children) {
+    return textOf((children as { props: { children?: ReactNode } }).props.children);
+  }
+  return "";
+}
+
+/** Whether a link in a thread message names a local file. */
+export function isFileReference(href: string | undefined): boolean {
+  return parseLocalRef(href) !== null;
+}
+
+/**
+ * `[text](path:line)` in an agent's message: the file's icon and name, inline
+ * with the sentence. Activating it opens the file in rein: the IDE at the
+ * line, Preview for a page, the viewer for an image. A file outside the
+ * thread's workspace cannot be opened here, so its path is copied instead.
+ * It is not a URL, so no click (modified or not) reaches the browser.
+ */
+export function FileReference({ href, children }: { href: string; children: ReactNode }) {
+  const { t } = useTranslation("thread");
+  const thread = useContext(MessageThreadContext);
+  const gallery = useContext(GalleryContext);
+  const isPhone = useIsPhone();
+  const ref = parseLocalRef(href) as LocalRef;
+  const relative = thread ? workspaceRelative(ref, thread.workspace) : null;
+  const image = isImagePath(ref.path);
+  const position = positionSuffix(ref);
+  const fullPath = `${ref.path}${position}`;
+  const plain = labelIsThePath(textOf(children), ref);
+
+  const activate = () => {
+    if (!thread) return;
+    if (image) {
+      void resolveMessageImage(thread.threadId, destinationForDaemon(href))
+        .then((answer) => {
+          if (answer.state === "ready") gallery?.openOne(blobAsAttachment(answer.blob));
+          else pushToast({ title: answer.name, description: unavailableText(answer) });
+        })
+        .catch(() =>
+          pushToast({ title: fileBasename(ref.path), description: unavailableText("failed") }),
+        );
+      return;
+    }
+    const copy = (description: string) =>
+      void navigator.clipboard
+        ?.writeText(ref.path)
+        .then(() => pushToast({ title: t("fileRef.copied"), description }));
+    if (relative === null) {
+      copy(ref.path);
+      return;
+    }
+    // A page opens in Preview everywhere. The phone has no editor, so a
+    // Markdown file opens in Preview there and anything else copies its path.
+    if (isHtmlPath(relative) || (isPhone && isMarkdownPath(relative))) {
+      openPreview(relative, thread.threadId);
+      return;
+    }
+    if (isPhone) {
+      copy(t("fileRef.phone"));
+      return;
+    }
+    openInIde(relative, ref.line ?? null);
+  };
+
+  const tip = relative === null && !image ? t("fileRef.outside", { path: fullPath }) : fullPath;
+  const Icon = image ? ImageIcon : FileIcon;
+
+  return (
+    // Inside a sentence: the trigger and its popup are spans, never a <div>
+    // inside the paragraph.
+    <Tooltip type="description">
+      <TooltipTrigger
+        render={
+          // biome-ignore lint/a11y/useSemanticElements: an <a> would hand the browser a URL to open (middle-click, "Open in new tab"), and a <button> cannot wrap across lines inside a sentence.
+          <span
+            role="link"
+            tabIndex={0}
+            className="md-file-ref"
+            data-outside={relative === null && !image ? "" : undefined}
+            onClick={(event: MouseEvent) => {
+              event.preventDefault();
+              if (event.button !== 0) return;
+              activate();
+            }}
+            onAuxClick={(event: MouseEvent) => event.preventDefault()}
+            onKeyDown={(event: KeyboardEvent) => {
+              if (event.key !== "Enter") return;
+              event.preventDefault();
+              activate();
+            }}
+          >
+            <Icon aria-hidden strokeWidth={1.75} />
+            {plain ? (
+              <span className="md-file-ref-path">
+                {fileBasename(ref.path)}
+                {position}
+              </span>
+            ) : (
+              children
+            )}
+          </span>
+        }
+      />
+      <TooltipContent side="top" render={<span />}>
+        <span className="min-w-0 break-all">{tip}</span>
+      </TooltipContent>
+    </Tooltip>
+  );
+}

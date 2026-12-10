@@ -5,6 +5,22 @@ All notable changes to rein are recorded here. The format follows
 
 ## Unreleased
 
+### Added
+
+- **Agents can show you images, and any image opens in a preview.** An agent that writes
+  `![screenshot](/abs/path/shot.png)` (a Windows path or a `file://` URL works too) now shows the
+  image in its reply. The daemon that ran the agent copies it into the attachment store, so it
+  shows on the desktop, the phone and the web app, and stays after the agent deletes its temporary
+  file. Only images the agent named in that thread are served, up to 20 MB; anything else shows its
+  name and why. Clicking any image in a thread (yours or the agent's) opens rein's image viewer
+  instead of the browser, and the viewer steps through every image in the message.
+- **File references like T3 Code.** A link to a local path in an agent's reply, such as
+  `[http.ts:42](/abs/path/http.ts:42)`, shows as the file's name and opens it in rein: the IDE at
+  that line, the Preview tab for a page, the image viewer for an image. A file outside the
+  thread's workspace copies its path instead. Every agent is now told how to do both, in Claude
+  Code's system prompt and in the rein MCP hub's instructions. See
+  [docs/thread-media.md](docs/thread-media.md) (ADR-128).
+
 ### Changed
 
 - **No header on each turn.** Replies in a thread no longer start with a "Claude Code on

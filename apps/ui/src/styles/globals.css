@@ -222,6 +222,130 @@ button {
     font-weight: 600;
   }
 
+  /* An image an agent showed by path (ADR-128): the daemon's 256 px preview
+     in a fixed 4:3 frame, so loading never moves the text around it. The
+     frame is the one hairline; the picture is letterboxed, never cropped. */
+  .stream-prose .md-img-frame {
+    position: relative;
+    display: inline-block;
+    vertical-align: top;
+    width: min(100%, 256px);
+    aspect-ratio: 4 / 3;
+    margin: 4px 8px 4px 0;
+    overflow: hidden;
+    border: 1px solid var(--line);
+    border-radius: 8px;
+    background: var(--bg-sunk);
+  }
+
+  .stream-prose button.md-img-frame {
+    cursor: zoom-in;
+    transition: border-color var(--duration-micro) var(--ease-enter);
+  }
+
+  @media (hover: hover) {
+    .stream-prose button.md-img-frame:hover {
+      border-color: var(--line-2);
+    }
+  }
+
+  .stream-prose .md-img-frame:focus-visible {
+    outline: 2px solid var(--focus);
+    outline-offset: 2px;
+  }
+
+  .stream-prose .md-img-frame img {
+    display: block;
+    width: 100%;
+    height: 100%;
+    object-fit: contain;
+  }
+
+  .stream-prose .md-img-skel {
+    position: absolute;
+    inset: 0;
+  }
+
+  /* Nothing to show: the file's name and why, at the weight of metadata. */
+  .stream-prose .md-img-missing {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    max-width: 100%;
+    color: var(--fg-2);
+  }
+
+  .stream-prose .md-img-missing > svg {
+    width: 14px;
+    height: 14px;
+    flex: none;
+    color: var(--fg-3);
+  }
+
+  .stream-prose .md-img-missing-name {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-family: var(--mono);
+    font-size: 12px;
+  }
+
+  .stream-prose .md-img-missing-why {
+    color: var(--fg-3);
+  }
+
+  .stream-prose .md-img-missing-why::before {
+    content: "·";
+    margin-right: 6px;
+  }
+
+  /* A file the agent cites: a link in the sentence, led by a file glyph.
+     A raw path reads as the file's name and line, in mono like any path. */
+  .stream-prose .md-file-ref {
+    color: var(--accent-tx);
+    cursor: pointer;
+    text-decoration: underline;
+    text-decoration-thickness: 1px;
+    text-underline-offset: 3px;
+    text-decoration-color: color-mix(in oklch, var(--accent-tx) 45%, transparent);
+    border-radius: 3px;
+    transition: text-decoration-color var(--duration-micro) var(--ease-enter);
+    -webkit-tap-highlight-color: transparent;
+  }
+
+  @media (hover: hover) {
+    .stream-prose .md-file-ref:hover {
+      text-decoration-color: currentColor;
+    }
+  }
+
+  .stream-prose .md-file-ref:focus-visible {
+    outline: 2px solid var(--focus);
+    outline-offset: 2px;
+  }
+
+  /* Outside the workspace it only copies its path: no accent, a dotted rule. */
+  .stream-prose .md-file-ref[data-outside] {
+    color: var(--fg);
+    text-decoration-style: dotted;
+    text-decoration-color: var(--fg-3);
+  }
+
+  .stream-prose .md-file-ref > svg {
+    display: inline;
+    width: 0.86em;
+    height: 0.86em;
+    margin-right: 0.25em;
+    vertical-align: -0.08em;
+    opacity: 0.8;
+  }
+
+  .stream-prose .md-file-ref-path {
+    font-family: var(--mono);
+    font-size: 0.9em;
+  }
+
   .stream-prose :not(pre) > code {
     font-family: var(--mono);
     font-size: 12px;

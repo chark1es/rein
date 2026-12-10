@@ -1347,6 +1347,10 @@ impl Daemon {
             hosts,
             terminals: Arc::clone(&self.terminals),
             blobs: Arc::clone(&self.blobs),
+            message_images: Arc::new(crate::message_images::MessageImages::new(
+                Arc::clone(&self.manager),
+                Arc::clone(&self.blobs),
+            )),
             tokens: self.tokens,
             fs: self.fs,
             forge: Arc::clone(&self.forge),

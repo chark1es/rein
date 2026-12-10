@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 
 import type { AttachmentId } from "@/gen";
+import type { ReinClient } from "@/lib/client/client";
 import { toProtoError } from "@/lib/client/errors";
 import { i18n } from "@/lib/i18n";
 import { getClient } from "@/lib/store/appStore";
@@ -31,7 +32,12 @@ export function rememberNoThumbnail(id: AttachmentId): void {
 /** Resolves a content address to an object URL, revoked on unmount. */
 export function useBlobUrl(
   id: AttachmentId,
-  options: { thumbnail?: boolean; enabled?: boolean } = {},
+  options: {
+    thumbnail?: boolean;
+    enabled?: boolean;
+    /** The computer that holds the blob; the one in front when omitted. */
+    client?: ReinClient | null | undefined;
+  } = {},
 ): {
   url: string | null;
   loading: boolean;
@@ -41,6 +47,7 @@ export function useBlobUrl(
   // Off while the daemon cannot answer; turning back on fetches again, so a
   // preview that failed while offline appears once the connection returns.
   const enabled = options.enabled ?? true;
+  const client = options.client ?? null;
   const [state, setState] = useState<{
     url: string | null;
     loading: boolean;
@@ -57,7 +64,7 @@ export function useBlobUrl(
     setState({ url: null, loading: true, error: null });
     if (!enabled) return;
 
-    blobObjectUrl(getClient(), id, thumbnail)
+    blobObjectUrl(client ?? getClient(), id, thumbnail)
       .then((next) => {
         if (disposed) {
           URL.revokeObjectURL(next);
@@ -82,7 +89,7 @@ export function useBlobUrl(
       disposed = true;
       if (url) URL.revokeObjectURL(url);
     };
-  }, [id, thumbnail, enabled]);
+  }, [id, thumbnail, enabled, client]);
 
   return state;
 }

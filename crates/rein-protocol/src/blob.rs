@@ -119,6 +119,50 @@ pub struct BlobDownload {
     pub thumbnail: bool,
 }
 
+/// What every agent is told about showing images and citing files (ADR-128).
+///
+/// Claude Code reads it from its appended system prompt; the MCP hub sends it
+/// as its `initialize` instructions, which reach the other harnesses that show
+/// server instructions to their model. One constant, so the two never drift.
+pub const AGENT_DISPLAY_INSTRUCTIONS: &str = "You are running in rein. To show the user an image, \
+embed it with Markdown image syntax and its absolute file path, as in \
+![screenshot](/abs/path/shot.png). Link every other file you cite or produce by its absolute \
+path, with the line when it helps, as in [http.ts:42](/abs/path/http.ts:42), so the user can \
+open it in rein.";
+
+/// Why an image an agent showed in a thread cannot be displayed.
+///
+/// These are the expected states of a file on disk, not protocol errors: the
+/// client shows the file name with a short reason instead of the image.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum MessageImageUnavailable {
+    /// The file is gone and no earlier copy was kept.
+    Missing,
+    /// The file is larger than the daemon shows inline.
+    TooLarge,
+    /// The file is not a regular file or its bytes are not a supported image.
+    NotAnImage,
+}
+
+/// The daemon's answer to [`crate::ClientRequest::ResolveMessageImage`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum MessageImage {
+    /// The image was copied into the blob store; fetch it with `GetBlob`.
+    Ready {
+        /// The stored copy, thumbnail included when one could be made.
+        blob: BlobInfo,
+    },
+    /// The image cannot be shown.
+    Unavailable {
+        /// Why.
+        reason: MessageImageUnavailable,
+        /// The file's name, for the fallback text (never the full path).
+        name: String,
+    },
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

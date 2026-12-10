@@ -169,6 +169,8 @@ export type UiState = {
   focusComposerNonce: number;
   focusFilesNonce: number;
   pendingIdePath: string | null;
+  /** The line `pendingIdePath` opens at, from a file reference (ADR-128). */
+  pendingIdeLine: number | null;
   /** The file the IDE editor currently shows, for the panel tree's selection. */
   ideActivePath: string | null;
   /** The HTML file the Preview tab shows, scoped to its thread. */
@@ -508,6 +510,7 @@ function createInitialState(): AppState {
       focusComposerNonce: 0,
       focusFilesNonce: 0,
       pendingIdePath: null,
+      pendingIdeLine: null,
       ideActivePath: null,
       preview: null,
       previewExpanded: false,
@@ -1251,7 +1254,11 @@ export function requestFilesFocus(): void {
   writeLayout(getState().ui.layout);
 }
 
-export function openInIde(path: string): void {
+/**
+ * Opens a workspace file in the IDE, at `line` when one is given (a file
+ * reference in an agent's message, ADR-128).
+ */
+export function openInIde(path: string, line: number | null = null): void {
   const state = getState();
   const opening = !state.ui.layout.panelOpen;
   const base: LayoutState = {
@@ -1261,7 +1268,10 @@ export function openInIde(path: string): void {
   };
   const layout = opening ? claimPanelRoom(base) : base;
   writeLayout(layout);
-  setState({ ...state, ui: { ...state.ui, layout, pendingIdePath: path } });
+  setState({
+    ...state,
+    ui: { ...state.ui, layout, pendingIdePath: path, pendingIdeLine: line },
+  });
 }
 
 export function setIdeActivePath(path: string | null): void {
@@ -1273,7 +1283,9 @@ export function setIdeActivePath(path: string | null): void {
 export function takePendingIdePath(): string | null {
   const state = getState();
   const path = state.ui.pendingIdePath;
-  if (path !== null) setState({ ...state, ui: { ...state.ui, pendingIdePath: null } });
+  if (path !== null) {
+    setState({ ...state, ui: { ...state.ui, pendingIdePath: null, pendingIdeLine: null } });
+  }
   return path;
 }
 
