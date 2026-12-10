@@ -320,10 +320,17 @@ impl FcmClient {
             urlencoding(&account.project_id)
         );
         let mut reauthorised = false;
-        let mut rejected: Option<String> = None;
-        let mut asked = std::time::Instant::now();
+        // Set only by a 401, for the retry right after it.
+        let mut refused: Option<(std::time::Instant, String)> = None;
         let mut attempt = 0u32;
         loop {
+            // Each token request is timed from when it starts, so a retry
+            // after a backoff never inherits an exchange that failed while it
+            // slept; a 401's retry is timed from the 401.
+            let (asked, rejected) = match refused.take() {
+                Some((at, token)) => (at, Some(token)),
+                None => (std::time::Instant::now(), None),
+            };
             let token = self
                 .access_token(account, asked, rejected.as_deref())
                 .await?;
@@ -359,8 +366,7 @@ impl FcmClient {
                 // step, timed from now: an exchange that was already running
                 // when this 401 came back is shared, failure included.
                 reauthorised = true;
-                asked = std::time::Instant::now();
-                rejected = Some(token);
+                refused = Some((std::time::Instant::now(), token));
                 continue;
             }
             if is_unregistered(status.as_u16(), &text) {

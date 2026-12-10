@@ -1389,9 +1389,9 @@ export class SecureTransport implements Transport {
   }
 
   /**
-   * Aligns the browser timer with `wasm.next_deadline(now)` so an idle tab
+   * Aligns the browser timer with `wasm.next_deadline(now)` so a quiet tab
    * sleeps until the engine actually has work instead of waking every 250 ms
-   * (ADR-127). Must only be called outside wasm callbacks so `wasm` is never
+   * (ADR-127, ADR-132); while anything moves it still ticks every `TICK_MS`. Must only be called outside wasm callbacks so `wasm` is never
    * re-entered recursively.
    */
   private syncEngineTick(): void {
@@ -1408,6 +1408,14 @@ export class SecureTransport implements Transport {
     // (`rein_transport::client`), so a state the engine forgot to schedule
     // cannot leave the session stuck forever.
     if (deadline === undefined) deadline = now + NO_DEADLINE_TICK_MS;
+    // While the session is being set up, or frames, wakes and re-dials are
+    // moving, it ticks at least as often as it always did: the engine runs
+    // races (which wake probe answers first, path switches) on its tick that
+    // its deadline does not announce. Only a quiet session sleeps on the
+    // deadline alone, which is where the idle wakeups were.
+    if (!this.established || now - this.lastTrafficAt < ACTIVE_TICK_WINDOW_MS) {
+      deadline = Math.min(deadline, now + TICK_MS);
+    }
     if (this.tickSoon) deadline = Math.min(deadline, now);
     const floor = this.lastTickAt > 0 ? this.lastTickAt + MIN_TICK_GAP_MS : now;
     const target = Math.max(deadline, floor);

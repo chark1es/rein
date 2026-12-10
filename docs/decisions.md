@@ -8801,7 +8801,10 @@ browser transport ticked every 250 ms while idle, although ADR-127 gave it `next
   scopes on its own transaction and signs after commit.
 - **Batched deletes recheck their filter.** A retention `DELETE ... WHERE id IN (SELECT ... LIMIT
   n)` repeats the age condition on the outer statement: Postgres rechecks only the key under the
-  row lock, so a row refreshed while the sweep waited would otherwise be deleted.
+  row lock, so a row refreshed while the sweep waited would otherwise be deleted. Push states,
+  the one table whose rows are refreshed, are swept by one statement that reports how many rows
+  it picked and how many it deleted; the sweep goes on while it picked a full batch, since every
+  picked row was either deleted or refreshed out of the old set.
 - **The hub's maps take synchronous locks,** never held across an await, and sessions are indexed
   by socket so a disconnect touches only its own. A socket that goes away fails the guest
   exchanges bound to it at once, with the `guest_timeout` code a client always saw for an
@@ -8812,13 +8815,17 @@ browser transport ticked every 250 ms while idle, although ADR-127 gave it `next
 - **Push token failures are shared.** An FCM token exchange runs under the token lock; callers
   that waited on one that failed get its error at once, so an outage costs one timeout rather than
   one per waiting alert. A presence batch that fails falls back to one row at a time.
-- **The browser sleeps until `next_deadline`,** at least 25 ms after its last tick, re-reading it
-  after every call into the engine, and ticks once a minute when nothing is due, as the native
-  client does. A packet the engine refuses ticks it within 25 ms, so a path it just failed is
-  re-dialed without waiting for the old deadline.
-- **The daemon's credentials poll stats the file first** and skips reading it when its length,
-  modification time (and on Unix inode and change time) match a stamp at least 2 s old. One
-  reload runs at a time, so a session and its stamp are always published together.
+- **A quiet browser sleeps until `next_deadline`.** While the session is being set up, or within
+  5 s of a frame, a wake or a re-dial, the browser still ticks at least every 50 ms as before: the
+  engine decides races on its tick (which path's wake probe answered first, path switches) that
+  its deadline does not announce. Once quiet, it sleeps until the engine's deadline, at least
+  25 ms after its last tick, and once a minute when nothing is due, as the native client does. A
+  packet the engine refuses ticks it within 25 ms, whatever arrives next, so a path it just
+  failed is re-dialed promptly.
+- **The daemon still reads its saved session on every 5 s poll.** Skipping the read when a stat
+  of the file looked unchanged was tried and dropped: every version of it left an interleaving
+  with a login or logout written by another process in which the daemon kept a session the file
+  no longer held, and the read it saved is a few hundred bytes every 5 s.
 
 ### Consequences
 

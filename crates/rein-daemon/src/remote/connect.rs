@@ -10,9 +10,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::RwLock;
-#[cfg(test)]
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use base64::Engine as _;
@@ -37,78 +35,6 @@ use crate::hosts;
 
 /// How early a token is refreshed before it expires.
 const REFRESH_SKEW_SECS: i64 = 60;
-
-/// Minimum age of a credentials file's mtime before its stat stamp is trusted
-/// to skip re-reading and decrypting on the 5-second poll. Mirrors git's
-/// racy-clean rule so rapid same-second overwrites on coarse-mtime filesystems
-/// are never missed.
-const CREDENTIALS_SETTLE_WINDOW: Duration = Duration::from_secs(2);
-
-/// Lightweight filesystem fingerprint for `connect-credentials.json`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum CredentialsStamp {
-    Missing,
-    Present {
-        len: u64,
-        modified: SystemTime,
-        #[cfg(unix)]
-        ino: u64,
-        #[cfg(unix)]
-        ctime: i64,
-        #[cfg(unix)]
-        ctime_nsec: i64,
-    },
-}
-
-impl CredentialsStamp {
-    fn read(data_dir: &Path) -> Option<Self> {
-        let path = data_dir.join(super::credentials::CREDENTIALS_FILE);
-        match std::fs::metadata(&path) {
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Some(Self::Missing),
-            Err(_) => None,
-            Ok(meta) => {
-                let modified = meta.modified().ok()?;
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::MetadataExt as _;
-                    Some(Self::Present {
-                        len: meta.len(),
-                        modified,
-                        ino: meta.ino(),
-                        ctime: meta.ctime(),
-                        ctime_nsec: meta.ctime_nsec(),
-                    })
-                }
-                #[cfg(not(unix))]
-                {
-                    Some(Self::Present {
-                        len: meta.len(),
-                        modified,
-                    })
-                }
-            }
-        }
-    }
-
-    /// The stamp to remember after reading the file: `before` only if the
-    /// file is unchanged since (a second stat agrees) and old enough that a
-    /// same-instant rewrite cannot share it. Otherwise nothing is remembered
-    /// and the next poll reads the file again.
-    fn after_read(before: Option<Self>, data_dir: &Path) -> Option<Self> {
-        let before = before?;
-        let after = Self::read(data_dir)?;
-        (after == before && before.is_settled(SystemTime::now())).then_some(before)
-    }
-
-    fn is_settled(&self, now: SystemTime) -> bool {
-        match self {
-            Self::Missing => true,
-            Self::Present { modified, .. } => now
-                .duration_since(*modified)
-                .is_ok_and(|age| age >= CREDENTIALS_SETTLE_WINDOW),
-        }
-    }
-}
 
 /// What the terminal shows while the user approves a login.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -470,16 +396,6 @@ pub struct ConnectClient {
     proof_key: ProofKey,
     http: reqwest::Client,
     credentials: RwLock<Option<Credentials>>,
-    /// Cached filesystem stamp of `connect-credentials.json` when settled, so
-    /// the 5-second poll skips opening, decrypting and parsing unchanged files.
-    credentials_stamp: RwLock<Option<CredentialsStamp>>,
-    /// One reload at a time, from the stat through publishing the session and
-    /// its stamp: two overlapping reloads could otherwise publish an older
-    /// session beside a newer stamp, and the poll would then skip the file
-    /// until it changed again.
-    reloading: std::sync::Mutex<()>,
-    #[cfg(test)]
-    reload_reads: AtomicUsize,
     connect_url: RwLock<Option<String>>,
     /// One token refresh at a time: two callers near expiry would otherwise
     /// spend the same refresh token twice.
@@ -518,9 +434,7 @@ impl ConnectClient {
         proof_key: ProofKey,
     ) -> Result<Self> {
         let data_dir = data_dir.into();
-        let stamp_before = CredentialsStamp::read(&data_dir);
         let credentials = Credentials::load(&data_dir)?;
-        let credentials_stamp = CredentialsStamp::after_read(stamp_before, &data_dir);
         let connect_url = credentials
             .as_ref()
             .map(|credentials| credentials.connect_url.clone());
@@ -534,10 +448,6 @@ impl ConnectClient {
             proof_key,
             http,
             credentials: RwLock::new(credentials),
-            credentials_stamp: RwLock::new(credentials_stamp),
-            reloading: std::sync::Mutex::new(()),
-            #[cfg(test)]
-            reload_reads: AtomicUsize::new(0),
             connect_url: RwLock::new(connect_url),
             refreshing: tokio::sync::Mutex::new(()),
             refused: RwLock::new(None),
@@ -649,34 +559,11 @@ impl ConnectClient {
         self.credentials().is_some()
     }
 
-    fn invalidate_credentials_stamp(&self) {
-        *self
-            .credentials_stamp
-            .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
-    }
-
     /// Re-reads the stored session, picking up a `reind login` or `reind
     /// logout` that ran in another process after this client was built.
     /// Returns whether the session changed. An unreadable file keeps the
     /// session this client already has.
     pub fn reload_credentials(&self) -> bool {
-        let _reloading = self
-            .reloading
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let stamp_before = CredentialsStamp::read(&self.data_dir);
-        if let Some(stamp) = stamp_before {
-            let cached = self
-                .credentials_stamp
-                .read()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if *cached == Some(stamp) {
-                return false;
-            }
-        }
-        #[cfg(test)]
-        self.reload_reads.fetch_add(1, Ordering::Relaxed);
         let stored = match Credentials::load(&self.data_dir) {
             Ok(stored) => stored,
             Err(error) => {
@@ -684,11 +571,6 @@ impl ConnectClient {
                 return false;
             }
         };
-        *self
-            .credentials_stamp
-            .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) =
-            CredentialsStamp::after_read(stamp_before, &self.data_dir);
         let mut current = self
             .credentials
             .write()
@@ -1077,7 +959,6 @@ impl ConnectClient {
         // session's devices leave (ADR-097).
         self.announce(Some(identity));
         drop(held);
-        self.invalidate_credentials_stamp();
         Ok(outcome)
     }
 
@@ -1148,7 +1029,6 @@ impl ConnectClient {
             blocking(move || refreshed.save_if_current(&dir, &credentials)).await?
         };
         if !saved {
-            self.invalidate_credentials_stamp();
             self.reload_credentials();
             return Err(SessionChanged.into());
         }
@@ -1156,7 +1036,6 @@ impl ConnectClient {
             .credentials
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(refreshed);
-        self.invalidate_credentials_stamp();
         Ok(tokens)
     }
 
@@ -1194,7 +1073,6 @@ impl ConnectClient {
             *held = None;
             self.announce(None);
         }
-        self.invalidate_credentials_stamp();
         // A revoked or expired session already means the goal state; only a
         // transport failure is worth reporting.
         match result {
@@ -2231,91 +2109,5 @@ mod tests {
             );
             assert!(!client.is_refused(), "a valid session was marked refused");
         }
-    }
-
-    #[test]
-    fn a_stamp_is_remembered_only_when_the_file_did_not_change_while_read() {
-        let dir = tempfile::tempdir().expect("dir");
-        let path = dir.path().join(super::super::credentials::CREDENTIALS_FILE);
-        // Missing when stat'd, written (by a login elsewhere) before the
-        // second stat: nothing is remembered, so the next poll reads again.
-        let missing = CredentialsStamp::read(dir.path());
-        assert_eq!(missing, Some(CredentialsStamp::Missing));
-        std::fs::write(&path, b"{}").expect("write");
-        assert_eq!(CredentialsStamp::after_read(missing, dir.path()), None);
-        // Unchanged and settled: remembered.
-        std::fs::OpenOptions::new()
-            .write(true)
-            .open(&path)
-            .expect("open")
-            .set_modified(SystemTime::now() - Duration::from_secs(10))
-            .expect("set_modified");
-        let settled = CredentialsStamp::read(dir.path());
-        assert_eq!(CredentialsStamp::after_read(settled, dir.path()), settled);
-        // Removed (a logout elsewhere) before the second stat: not remembered.
-        std::fs::remove_file(&path).expect("remove");
-        assert_eq!(CredentialsStamp::after_read(settled, dir.path()), None);
-    }
-
-    #[test]
-    fn reload_credentials_skips_re_reading_unchanged_files_and_picks_up_changes() {
-        let dir = tempfile::tempdir().expect("dir");
-        let identity = DeviceIdentity::generate().expect("identity");
-        let proof_key = ProofKey::ephemeral(identity.clone());
-        let client = ConnectClient::new(dir.path(), identity, proof_key).expect("client");
-
-        // Signed out: Missing stamp is already cached, so repeated polls skip reading.
-        assert!(!client.reload_credentials());
-        assert!(!client.reload_credentials());
-        assert_eq!(client.reload_reads.load(Ordering::Relaxed), 0);
-
-        // External login writes credentials; reload picks it up immediately.
-        let mut creds = Credentials {
-            connect_url: "https://connect.example".to_string(),
-            user_id: "u1".to_string(),
-            device_id: "d1".to_string(),
-            machine_id: "m1".to_string(),
-            access_token: ["access", "one"].join("-"),
-            refresh_token: ["refresh", "one"].join("-"),
-            expires_at: Utc::now().timestamp() + 3600,
-            token_type: "Bearer".to_string(),
-        };
-        creds.save(dir.path()).expect("save");
-        assert!(client.reload_credentials());
-        assert_eq!(client.reload_reads.load(Ordering::Relaxed), 1);
-
-        // Once the file's mtime is older than the settle window, one poll
-        // caches the settled stamp and subsequent polls perform zero reads.
-        let path = dir.path().join(super::super::credentials::CREDENTIALS_FILE);
-        let settled_time = SystemTime::now() - Duration::from_secs(10);
-        std::fs::OpenOptions::new()
-            .write(true)
-            .open(&path)
-            .expect("open")
-            .set_modified(settled_time)
-            .expect("set_modified");
-        assert!(!client.reload_credentials());
-        let reads_after_settle = client.reload_reads.load(Ordering::Relaxed);
-        assert!(!client.reload_credentials());
-        assert!(!client.reload_credentials());
-        assert_eq!(
-            client.reload_reads.load(Ordering::Relaxed),
-            reads_after_settle,
-            "unchanged settled credentials file should not be re-read"
-        );
-
-        // Updating the file changes its stamp and is picked up on the next poll.
-        creds.refresh_token = ["refresh", "two"].join("-");
-        creds.save(dir.path()).expect("save updated");
-        assert!(client.reload_credentials());
-        assert_eq!(
-            client.credentials().unwrap().refresh_token,
-            creds.refresh_token
-        );
-
-        // Removing the file (logout) is picked up immediately.
-        Credentials::remove(dir.path()).expect("remove");
-        assert!(client.reload_credentials());
-        assert!(client.credentials().is_none());
     }
 }

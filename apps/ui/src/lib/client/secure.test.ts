@@ -983,45 +983,51 @@ describe("secure transport on resume (ADR-113)", () => {
           relativeDeadline === undefined ? undefined : now + relativeDeadline;
 
         const { transport, core, old } = await established("test.tick.deadline");
-        expect(transport.tickDelayForTests()).toBe(5_000);
+        // Just set up, it still ticks every 50 ms, as it always did, so the
+        // engine's races (wake probes, path switches) run on time.
+        expect(transport.tickDelayForTests()).toBe(50);
 
-        // Over 60 seconds idle, the adapter wakes at most every 5 seconds
-        // (12 ticks) rather than 4 times a second (240 ticks).
+        // Quiet for longer than the active window, it sleeps on the engine's
+        // deadline: over 60 seconds it wakes every 5 seconds (12 ticks), not
+        // 4 times a second (240 ticks).
+        await vi.advanceTimersByTimeAsync(10_000);
+        expect(transport.tickDelayForTests()).toBe(5_000);
         const before = core.ticks;
         await vi.advanceTimersByTimeAsync(60_000);
         expect(core.ticks - before).toBe(12);
 
-        // Sending a frame that moves the engine's deadline earlier (e.g. a
-        // 40 ms delayed ack / retransmit) reschedules the timer immediately.
+        // A frame going out brings the fast tick back; an earlier engine
+        // deadline (a 40 ms delayed ack) still wins.
         relativeDeadline = 40;
         transport.send("{}");
         expect(transport.tickDelayForTests()).toBe(40);
-        await vi.advanceTimersByTimeAsync(40);
-        expect(core.ticks - before).toBe(13);
-
-        // With nothing due, it still ticks once a minute, as the native
-        // client does, instead of never again.
-        relativeDeadline = undefined;
+        relativeDeadline = 5_000;
         transport.send("{}");
+        expect(transport.tickDelayForTests()).toBe(50);
+
+        // With nothing due and nothing moving, it still ticks once a minute,
+        // as the native client does, instead of never again.
+        relativeDeadline = undefined;
+        await vi.advanceTimersByTimeAsync(10_000);
         expect(transport.tickDelayForTests()).toBe(60_000);
 
         // A packet the engine refuses fails its path, which is re-dialed on
-        // the next tick: that tick comes within 25 ms, not at the old deadline.
+        // the next tick: that tick comes within 25 ms, and a good packet
+        // arriving first does not push it back.
         relativeDeadline = 5_000;
         await vi.advanceTimersByTimeAsync(60_000);
+        expect(transport.tickDelayForTests()).toBe(5_000);
         core.onReceive = () => {
           throw new Error("bad packet");
         };
         const beforeBad = core.ticks;
         answer(old);
         expect(transport.tickDelayForTests()).toBeLessThanOrEqual(25);
-        // A good packet arriving before that tick does not push it back.
         delete core.onReceive;
         answer(old);
         expect(transport.tickDelayForTests()).toBeLessThanOrEqual(25);
         await vi.advanceTimersByTimeAsync(25);
         expect(core.ticks - beforeBad).toBe(1);
-        // Once a tick has run, the engine's deadline rules again.
         expect(transport.tickDelayForTests()).toBe(5_000);
 
         transport.close();

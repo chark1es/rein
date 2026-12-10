@@ -961,21 +961,6 @@ impl Store {
     /// statements, each well inside the statement timeout, instead of one
     /// long one that is cancelled every time.
     async fn in_batches(&self, sql: &'static str, before: DateTime<Utc>) -> Result<u64> {
-        self.sweep_batches(sql, before, false).await
-    }
-
-    /// Runs a batched delete until it is done.
-    ///
-    /// Where rows can be refreshed while the sweep runs (`rows_change`), a
-    /// batch may delete fewer than it picked because the outer age check kept
-    /// a refreshed row, so only a batch that deletes nothing ends the sweep.
-    /// Elsewhere a short batch already means nothing older is left.
-    async fn sweep_batches(
-        &self,
-        sql: &'static str,
-        before: DateTime<Utc>,
-        rows_change: bool,
-    ) -> Result<u64> {
         let mut total = 0;
         loop {
             let done = sqlx::query(sql)
@@ -985,12 +970,7 @@ impl Store {
                 .await?
                 .rows_affected();
             total += done;
-            let finished = if rows_change {
-                done == 0
-            } else {
-                done < SWEEP_BATCH as u64
-            };
-            if finished {
+            if done < SWEEP_BATCH as u64 {
                 return Ok(total);
             }
         }
@@ -999,17 +979,33 @@ impl Store {
     /// Deletes push de-duplication rows not touched since `before`. A
     /// transition that old is never sent again, so its row guards nothing.
     pub async fn sweep_push_thread_states(&self, before: DateTime<Utc>) -> Result<u64> {
-        self.sweep_batches(
-            // The age is checked again on the row being deleted: the
-            // subquery's pick is not re-evaluated under the row lock, so a
-            // state refreshed while this waited would otherwise go too.
-            "DELETE FROM push_thread_states WHERE updated_at < $1 AND (user_id, thread_id) IN (
-                 SELECT user_id, thread_id FROM push_thread_states
-                 WHERE updated_at < $1 LIMIT $2)",
-            before,
-            true,
-        )
-        .await
+        // A state can be refreshed while the sweep waits for its row, so the
+        // delete checks the age again and may remove fewer rows than it
+        // picked. The sweep therefore goes on while a batch *picked* a full
+        // batch: every picked row was either deleted or refreshed, so the old
+        // set shrinks each round and the sweep ends.
+        let mut total = 0;
+        loop {
+            let (picked, deleted): (i64, i64) = sqlx::query_as(
+                "WITH picked AS (
+                     SELECT user_id, thread_id FROM push_thread_states
+                     WHERE updated_at < $1 LIMIT $2),
+                 gone AS (
+                     DELETE FROM push_thread_states AS p USING picked
+                     WHERE p.user_id = picked.user_id AND p.thread_id = picked.thread_id
+                       AND p.updated_at < $1
+                     RETURNING 1)
+                 SELECT (SELECT count(*) FROM picked), (SELECT count(*) FROM gone)",
+            )
+            .bind(before)
+            .bind(SWEEP_BATCH)
+            .fetch_one(&self.pool)
+            .await?;
+            total += deleted.max(0) as u64;
+            if picked < SWEEP_BATCH {
+                return Ok(total);
+            }
+        }
     }
 
     /// Upserts the identity and device for a successful login.
