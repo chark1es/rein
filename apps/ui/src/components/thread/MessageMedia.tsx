@@ -21,7 +21,7 @@ import {
 import { useTranslation } from "react-i18next";
 
 import { Skeleton } from "@/components/ui/skeleton";
-import { Tip } from "@/components/ui/tooltip";
+import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { ImageViewer } from "@/features/attachments/ImageViewer";
 import {
   blobAsAttachment,
@@ -30,8 +30,10 @@ import {
   threadClient,
 } from "@/features/attachments/messageImages";
 import { useBlobUrl } from "@/features/attachments/use-blob";
+import { isMarkdownPath } from "@/features/preview/fileActions";
 import { isHtmlPath } from "@/features/preview/htmlPreview";
 import type { Attachment, BlobInfo } from "@/gen";
+import { useIsPhone } from "@/hooks/use-media-query";
 import {
   fileBasename,
   isImagePath,
@@ -271,6 +273,7 @@ export function FileReference({ href, children }: { href: string; children: Reac
   const { t } = useTranslation("thread");
   const thread = useContext(MessageThreadContext);
   const gallery = useContext(GalleryContext);
+  const isPhone = useIsPhone();
   const ref = parseLocalRef(href) as LocalRef;
   const relative = thread ? workspaceRelative(ref, thread.workspace) : null;
   const image = isImagePath(ref.path);
@@ -291,14 +294,22 @@ export function FileReference({ href, children }: { href: string; children: Reac
         );
       return;
     }
-    if (relative === null) {
+    const copy = (description: string) =>
       void navigator.clipboard
         ?.writeText(ref.path)
-        .then(() => pushToast({ title: t("fileRef.copied"), description: ref.path }));
+        .then(() => pushToast({ title: t("fileRef.copied"), description }));
+    if (relative === null) {
+      copy(ref.path);
       return;
     }
-    if (isHtmlPath(relative)) {
+    // A page opens in Preview everywhere. The phone has no editor, so a
+    // Markdown file opens in Preview there and anything else copies its path.
+    if (isHtmlPath(relative) || (isPhone && isMarkdownPath(relative))) {
       openPreview(relative, thread.threadId);
+      return;
+    }
+    if (isPhone) {
+      copy(t("fileRef.phone"));
       return;
     }
     openInIde(relative, ref.line ?? null);
@@ -308,34 +319,43 @@ export function FileReference({ href, children }: { href: string; children: Reac
   const Icon = image ? ImageIcon : FileIcon;
 
   return (
-    <Tip label={<span className="break-all">{tip}</span>} type="description">
-      <span
-        role="link"
-        tabIndex={0}
-        className="md-file-ref"
-        data-outside={relative === null && !image ? "" : undefined}
-        onClick={(event: MouseEvent) => {
-          event.preventDefault();
-          if (event.button !== 0) return;
-          activate();
-        }}
-        onAuxClick={(event: MouseEvent) => event.preventDefault()}
-        onKeyDown={(event: KeyboardEvent) => {
-          if (event.key !== "Enter") return;
-          event.preventDefault();
-          activate();
-        }}
-      >
-        <Icon aria-hidden strokeWidth={1.75} />
-        {plain ? (
-          <span className="md-file-ref-path">
-            {fileBasename(ref.path)}
-            {position}
+    // Inside a sentence: the trigger and its popup are spans, never a <div>
+    // inside the paragraph.
+    <Tooltip type="description">
+      <TooltipTrigger
+        render={
+          <span
+            role="link"
+            tabIndex={0}
+            className="md-file-ref"
+            data-outside={relative === null && !image ? "" : undefined}
+            onClick={(event: MouseEvent) => {
+              event.preventDefault();
+              if (event.button !== 0) return;
+              activate();
+            }}
+            onAuxClick={(event: MouseEvent) => event.preventDefault()}
+            onKeyDown={(event: KeyboardEvent) => {
+              if (event.key !== "Enter") return;
+              event.preventDefault();
+              activate();
+            }}
+          >
+            <Icon aria-hidden strokeWidth={1.75} />
+            {plain ? (
+              <span className="md-file-ref-path">
+                {fileBasename(ref.path)}
+                {position}
+              </span>
+            ) : (
+              children
+            )}
           </span>
-        ) : (
-          children
-        )}
-      </span>
-    </Tip>
+        }
+      />
+      <TooltipContent side="top" render={<span />}>
+        <span className="min-w-0 break-all">{tip}</span>
+      </TooltipContent>
+    </Tooltip>
   );
 }

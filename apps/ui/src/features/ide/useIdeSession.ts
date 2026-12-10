@@ -1329,6 +1329,8 @@ export function useIdeSession(workspace: WorkspaceOption | null) {
     if (state.restoredTabs > 0) return;
     if (autoOpenedRef.current === workspaceKey) return;
     autoOpenedRef.current = workspaceKey;
+    // A file asked for by name (a file reference, ADR-129) is already open.
+    if (state.tabs.tabs.length > 0) return;
     const topLevel = new Set(root.entries.map((entry) => entry.name));
     const candidates = [
       ...PREFERRED_FILES.filter((path) => topLevel.has(path.split("/")[0] ?? "")),
@@ -1372,7 +1374,15 @@ export function useIdeSession(workspace: WorkspaceOption | null) {
         }
       }
     })();
-  }, [workspace, workspaceKey, state.listings, state.workspaceKey, state.restoredTabs, setState]);
+  }, [
+    workspace,
+    workspaceKey,
+    state.listings,
+    state.workspaceKey,
+    state.restoredTabs,
+    state.tabs.tabs.length,
+    setState,
+  ]);
 
   // Events: streamed search batches and external file changes.
   const watchedPath = workspace?.path ?? null;
@@ -1415,6 +1425,8 @@ export function useIdeSession(workspace: WorkspaceOption | null) {
 
   return {
     state,
+    /** The current workspace's state is in place: a file opened now stays open. */
+    ready: workspaceKey !== null && state.workspaceKey === workspaceKey,
     request,
     active: activeTab(state.tabs),
     loadListing,

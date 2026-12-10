@@ -223,7 +223,8 @@
   },
   "fileRef": {
     "outside": "{{path}} está fuera del espacio de trabajo de este hilo. Haz clic para copiar la ruta.",
-    "copied": "Ruta copiada"
+    "copied": "Ruta copiada",
+    "phone": "Los archivos se abren en el IDE de un ordenador."
   },
   "fork": {
     "open": "Abrir {{title}}",

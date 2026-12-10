@@ -215,7 +215,8 @@
   },
   "fileRef": {
     "outside": "{{path}} 不在此线程的工作区内。点击复制路径。",
-    "copied": "已复制路径"
+    "copied": "已复制路径",
+    "phone": "文件可在电脑上的 IDE 中打开。"
   },
   "fork": {
     "open": "打开 {{title}}",
