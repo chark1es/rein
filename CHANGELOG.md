@@ -7,9 +7,9 @@ All notable changes to rein are recorded here. The format follows
 
 ### Changed
 
-- **A quieter turn header.** Each reply in a thread is headed by the harness and the time only; the
-  computer's name is no longer repeated on every turn. While the agent works, the line under the
-  reply just says what it is doing ("Thinking"), without the dot and "live".
+- **No header on each turn.** Replies in a thread no longer start with a "Claude Code on
+  <computer> · 19:48" line. Fork from here moved next to Copy under the reply. While the agent works,
+  the line under the reply just says what it is doing ("Thinking"), without the dot and "live".
 
 ### Fixed
 
