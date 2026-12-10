@@ -8538,3 +8538,11 @@ or set aside a real skill. A folder the switch set aside whose place is taken wh
 turned on is handed to Moved aside rather than left hidden. The scan waits while a skills.sh add
 is writing; re-adding a package that moved on is an update. A sync takes the folder lock only to
 place what it pulled, and a change made during a sync is pushed by the next.
+
+**Amendment (review round 2).** Sync runs in three steps: snapshot under the folder lock, push and
+pull without it, apply under it again; only network I/O runs outside the lock. It records as
+pushed the fingerprint of the snapshot it sent. `Registry::update` is a compare-and-set on the
+revision the caller read (`SkillError::Stale`), and a pulled version meeting a change made here
+during the sync becomes a conflict rather than an overwrite. Re-adding a package updates and turns
+on only a skill from the same package; a package add waits for a running scan, and a rescan waits
+for an add. A folder that could not go back is announced (`SkillFolderKept`).

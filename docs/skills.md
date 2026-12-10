@@ -101,7 +101,7 @@ over the slot `<root>/<skill>` of every root:
   on round-trips for every kind of folder without an error or a lost byte. If
   a new folder took the old one's place meanwhile, the set-aside original is
   listed under **Moved aside** instead (restore it once the place is free, or
-  delete it); it is never left hidden.
+  delete it) and the app says so (`SkillFolderKept`); it is never left hidden.
 - OpenCode reads Claude Code's folder, so a skill on for Claude Code is visible
   to OpenCode even when OpenCode is off; the dialog says so.
 
@@ -139,8 +139,10 @@ detected harness reads:
   holding a version the registry *had* is stale, not an edit.
 
 While `npx skills add` is running from the Add dialog the scan waits, so it
-never imports a half-written folder. Adding a package again after it moved on
-updates the skill (the CLI already rewrote its folder); it is not a conflict.
+never imports a half-written folder, and an add waits for a scan that was
+already running. Adding the same package again turns its skill on, and a newer
+version the CLI just wrote updates it; a skill of the same name from anywhere
+else stays a conflict.
 
 Only the production daemon (`reind serve`) manages the person's own folders.
 Any other daemon, every test included, gets a sandbox home under its data
@@ -302,7 +304,16 @@ one status line ("Synced 2 minutes ago", "Waiting for the first sync", the
 signed-out explanation, "Sync paused: …") and no button. A sync does not hold
 the skill folders while it talks to the relay, so the switch never waits on
 the network; only placing what was pulled takes them. A change made while a
-sync is out is pushed by the next one. `SkillsSyncNow` stays
+sync is out is pushed by the next one.
+
+A sync runs in three steps: under the folder lock it takes one snapshot of the
+registry (exactly what it pushes); without any lock it pushes and pulls; under
+the lock again it records rejected pushes and applies what it pulled. What it
+records as pushed is the snapshot's fingerprint (or, when only pulled entries
+changed meanwhile, the state now fully on the relay). A registry update is a
+compare-and-set on the revision its caller read, and a pulled version for a
+skill that changed here during the sync is kept as a conflict, so neither
+side is lost. `SkillsSyncNow` stays
 in the protocol for older clients.
 
 `SkillsSyncNow` always returns a status. Skill sync runs under the **daemon's**
