@@ -334,30 +334,30 @@ fn join_workspace(workspace: &str, relative: &str) -> String {
 
 /// One spelling for every way of writing the same path, for comparison only.
 ///
-/// Drive paths compare case-insensitively with either slash, as Windows does.
-/// `.` and `..` collapse textually; symlinks are the filesystem's business
-/// and are checked separately.
+/// Drive paths compare case-insensitively with either slash, as Windows does,
+/// and repeated separators fold. `.` and `..` are not folded: folding them as
+/// text disagrees with the filesystem once a directory on the way is a
+/// symlink, so a path that has them is never named or served
+/// ([`has_dot_segment`]).
 pub fn path_key(path: &str) -> String {
     if is_windows_drive_path(path) {
         let lowered = path.replace('/', "\\").to_lowercase();
         let (drive, rest) = lowered.split_at(2);
-        return format!("{drive}\\{}", collapse(rest.split('\\')).join("\\"));
+        let segments: Vec<&str> = rest.split('\\').filter(|s| !s.is_empty()).collect();
+        return format!("{drive}\\{}", segments.join("\\"));
     }
-    format!("/{}", collapse(path.split('/')).join("/"))
+    let segments: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+    format!("/{}", segments.join("/"))
 }
 
-fn collapse<'a>(segments: impl Iterator<Item = &'a str>) -> Vec<&'a str> {
-    let mut out: Vec<&str> = Vec::new();
-    for segment in segments {
-        match segment {
-            "" | "." => {}
-            ".." => {
-                out.pop();
-            }
-            other => out.push(other),
-        }
-    }
-    out
+/// Whether any segment of `path` is `.` or `..`, with either separator.
+///
+/// The OS resolves `..` after following the symlinks before it, so `/a/l/../x`
+/// is `/b/x` when `/a/l` leads to `/b/inner`. Such a path is neither named nor
+/// served, on every platform.
+pub fn has_dot_segment(path: &str) -> bool {
+    path.split(['/', '\\'])
+        .any(|segment| segment == "." || segment == "..")
 }
 
 /// The comparison key of every local path `text` names, under both readings
@@ -365,7 +365,9 @@ fn collapse<'a>(segments: impl Iterator<Item = &'a str>) -> Vec<&'a str> {
 pub fn referenced_keys(text: &str, workspace: Option<&str>, into: &mut HashSet<String>) {
     for destination in markdown_destinations(text) {
         for spelling in [destination.clone(), unescape(&destination)] {
-            if let Some(target) = local_target(&spelling, workspace) {
+            if let Some(target) = local_target(&spelling, workspace)
+                && !has_dot_segment(&target.path)
+            {
                 into.insert(path_key(&target.path));
             }
         }
@@ -510,9 +512,34 @@ mod tests {
             path_key("C:\\Users\\Me\\a.png"),
             path_key("c:/users/me/a.png")
         );
-        assert_eq!(path_key("/tmp/./x/../a.png"), path_key("/tmp/a.png"));
+        assert_eq!(path_key("/tmp//a.png"), path_key("/tmp/a.png"));
         assert_ne!(path_key("/tmp/A.png"), path_key("/tmp/a.png"));
-        assert_eq!(path_key("C:\\..\\a.png"), "c:\\a.png");
+        // `..` is left to the filesystem, never folded as text.
+        assert_ne!(path_key("/tmp/x/../a.png"), path_key("/tmp/a.png"));
+        assert_ne!(path_key("C:\\..\\a.png"), "c:\\a.png");
+    }
+
+    #[test]
+    fn dot_segments_are_found_with_either_separator() {
+        for path in [
+            "/a/l/../shot.png",
+            "/a/./shot.png",
+            "C:\\a\\..\\shot.png",
+            "C:/a/./shot.png",
+            "/a/..",
+        ] {
+            assert!(has_dot_segment(path), "{path}");
+        }
+        for path in ["/a/..b/shot.png", "/a/.cache/shot.png", "C:\\a\\shot..png"] {
+            assert!(!has_dot_segment(path), "{path}");
+        }
+    }
+
+    #[test]
+    fn a_path_with_dot_segments_is_never_named() {
+        let mut keys = HashSet::new();
+        referenced_keys("![a](/a/l/../shot.png) ![b](/a/./b.png)", None, &mut keys);
+        assert!(keys.is_empty(), "{keys:?}");
     }
 
     #[test]

@@ -1036,6 +1036,55 @@ async fn an_image_the_agent_named_is_copied_and_outlives_its_file() {
     daemon.stop().await;
 }
 
+/// `..` is resolved by the OS after the symlinks before it, so a request
+/// spelled with it never borrows a named path, and a directory symlink of the
+/// agent's on the way only leads to a file the thread also names.
+#[cfg(unix)]
+#[tokio::test]
+async fn dot_dot_and_linked_directories_do_not_reach_unnamed_files() {
+    let daemon = boot().await;
+    let mut client = Client::connect(&daemon).await;
+    client.hello().await;
+
+    let files = tempfile::tempdir().expect("tempdir");
+    let a = files.path().join("A");
+    let inner = files.path().join("B").join("inner");
+    std::fs::create_dir_all(&a).unwrap();
+    std::fs::create_dir_all(&inner).unwrap();
+    let png = tiny_png();
+    std::fs::write(a.join("shot.png"), &png).unwrap();
+    std::fs::write(files.path().join("B").join("shot.png"), &png).unwrap();
+    std::fs::write(inner.join("deep.png"), &png).unwrap();
+    std::os::unix::fs::symlink(&inner, a.join("l")).unwrap();
+    let through = a.join("l").join("deep.png");
+
+    let reply = format!(
+        "![a](<{}>)\n![b](<{}>)",
+        a.join("shot.png").display(),
+        through.display()
+    );
+    let thread = thread_whose_agent_wrote(&mut client, &reply).await;
+
+    let sneaky = format!("{}/l/../shot.png", a.display());
+    let refused = resolve_image(&mut client, &thread, &sneaky)
+        .await
+        .expect_err("`..` after a directory symlink is refused");
+    assert_eq!(refused.code, ProtoErrorCode::Forbidden);
+
+    let refused = resolve_image(&mut client, &thread, through.to_str().unwrap())
+        .await
+        .expect_err("a linked directory leading to an unnamed file is refused");
+    assert_eq!(refused.code, ProtoErrorCode::Forbidden);
+
+    // The plainly named file still resolves.
+    ready(
+        resolve_image(&mut client, &thread, a.join("shot.png").to_str().unwrap())
+            .await
+            .unwrap(),
+    );
+    daemon.stop().await;
+}
+
 /// The user's main daemon runs on Windows, where agents write `C:\…` paths
 /// with either slash.
 #[cfg(windows)]

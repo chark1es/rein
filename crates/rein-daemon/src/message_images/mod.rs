@@ -8,15 +8,18 @@
 //! temporary file.
 //!
 //! The daemon serves a path only when one of the thread's assistant messages
-//! names it, only a regular file (a final symlink must point at a file the
-//! thread also names), only the image formats below with matching bytes, and
-//! only up to [`MAX_MESSAGE_IMAGE_BYTES`]. The path may be outside the
+//! names it, never one with a `.` or `..` segment, only a regular file (when
+//! the agent's own symlinks lead elsewhere, the place they lead must be named
+//! too), only the image formats below with matching bytes, and only up to
+//! [`MAX_MESSAGE_IMAGE_BYTES`]. The file is opened once and everything is
+//! checked on that handle. The path may be outside the
 //! workspace: agents save screenshots to `%TEMP%` or `/tmp`. The "named by the
 //! agent in this thread" rule is what allows that.
 
 pub mod paths;
 
 use std::collections::{HashMap, HashSet};
+use std::io::Read;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
@@ -73,7 +76,8 @@ enum Inspection {
     Missing,
     /// There, but not something to show.
     Unavailable(MessageImageUnavailable),
-    /// A symlink to a file no message names.
+    /// A `.` or `..` segment, or a symlink of the agent's leading to a file
+    /// no message names.
     Refused,
 }
 
@@ -101,6 +105,11 @@ impl MessageImages {
                 "Only a path an agent wrote in this thread can be shown",
             )
         })?;
+        // `..` resolves after the symlinks before it, so it is never folded
+        // as text and never served.
+        if paths::has_dot_segment(&target.path) {
+            return Err(not_named());
+        }
         let key = paths::path_key(&target.path);
         if !named.contains(&key) {
             return Err(not_named());
@@ -205,31 +214,41 @@ fn unavailable(reason: MessageImageUnavailable, name: String) -> MessageImage {
 
 /// Looks at one referenced path. Blocking: runs off the async runtime.
 fn inspect(path: &str, named: &HashSet<String>, known: Option<(u64, i64)>) -> Inspection {
-    let path = Path::new(path);
-    let Ok(link) = std::fs::symlink_metadata(path) else {
-        return Inspection::Missing;
-    };
-    let Ok(canonical) = std::fs::canonicalize(path) else {
-        return Inspection::Missing;
-    };
-    if link.file_type().is_symlink() {
-        // A symlink the agent named may only lead to a file it also named.
-        let Some(target) = canonical.to_str() else {
-            return Inspection::Refused;
-        };
-        if !named.contains(&paths::path_key(&strip_verbatim(target))) {
-            return Inspection::Refused;
-        }
+    if paths::has_dot_segment(path) {
+        return Inspection::Refused;
     }
-    let Ok(metadata) = std::fs::metadata(&canonical) else {
+    let requested = Path::new(path);
+    if std::fs::symlink_metadata(requested).is_err() {
+        return Inspection::Missing;
+    }
+    let Ok(canonical) = std::fs::canonicalize(requested) else {
+        return Inspection::Missing;
+    };
+    if !lands_where_named(path, &canonical, named) {
+        return Inspection::Refused;
+    }
+    let Some(expected) = image_kind(requested) else {
+        return Inspection::Unavailable(MessageImageUnavailable::NotAnImage);
+    };
+    // One open, and every check below on that handle: nothing can be swapped
+    // in between the look and the read.
+    let mut file = match open_for_reading(&canonical) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Inspection::Missing,
+        // The last component became a symlink after `canonicalize`.
+        Err(error) if is_symlink_refusal(&error) => return Inspection::Refused,
+        // Windows will not open a directory as a file; say what it is.
+        Err(_) if std::fs::metadata(&canonical).is_ok_and(|meta| !meta.is_file()) => {
+            return Inspection::Unavailable(MessageImageUnavailable::NotAnImage);
+        }
+        Err(_) => return Inspection::Missing,
+    };
+    let Ok(metadata) = file.metadata() else {
         return Inspection::Missing;
     };
     if !metadata.is_file() {
         return Inspection::Unavailable(MessageImageUnavailable::NotAnImage);
     }
-    let Some(expected) = image_kind(path) else {
-        return Inspection::Unavailable(MessageImageUnavailable::NotAnImage);
-    };
     if metadata.len() > MAX_MESSAGE_IMAGE_BYTES {
         return Inspection::Unavailable(MessageImageUnavailable::TooLarge);
     }
@@ -243,10 +262,16 @@ fn inspect(path: &str, named: &HashSet<String>, known: Option<(u64, i64)>) -> In
     if known == Some((metadata.len(), mtime_ns)) {
         return Inspection::Unchanged;
     }
-    let Ok(bytes) = std::fs::read(&canonical) else {
+    // The file may grow after the size check: read one byte past the cap and
+    // refuse if it is there.
+    let mut bytes = Vec::with_capacity(usize::try_from(metadata.len()).unwrap_or(0));
+    if (&mut file)
+        .take(MAX_MESSAGE_IMAGE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .is_err()
+    {
         return Inspection::Missing;
-    };
-    // The file may have grown between the size check and the read.
+    }
     if bytes.len() as u64 > MAX_MESSAGE_IMAGE_BYTES {
         return Inspection::Unavailable(MessageImageUnavailable::TooLarge);
     }
@@ -258,6 +283,75 @@ fn inspect(path: &str, named: &HashSet<String>, known: Option<(u64, i64)>) -> In
         },
         None => Inspection::Unavailable(MessageImageUnavailable::NotAnImage),
     }
+}
+
+/// Whether the file `requested` resolves to is one the thread names.
+///
+/// The canonical path must be the requested one or another path a message
+/// names. When it differs only because of the system's own directory links
+/// (macOS's root-owned `/tmp` -> `/private/tmp`) or Windows short names
+/// (`RUNNER~1`), no symlink of the agent's is followed and the requested path
+/// stands. A symlink anywhere on the way that the system did not make, the
+/// last component included, must lead to a path the thread also names.
+fn lands_where_named(requested: &str, canonical: &Path, named: &HashSet<String>) -> bool {
+    let Some(canonical) = canonical.to_str() else {
+        return false;
+    };
+    let canonical = paths::path_key(&strip_verbatim(canonical));
+    if canonical == paths::path_key(requested) || named.contains(&canonical) {
+        return true;
+    }
+    !follows_own_symlink(Path::new(requested))
+}
+
+/// Whether reaching `path` follows a symlink the system did not make: the
+/// last component if it is one at all, or a directory on the way that is a
+/// symlink not owned by root (Windows has no such owner, so any counts).
+fn follows_own_symlink(path: &Path) -> bool {
+    path.ancestors().enumerate().any(|(depth, ancestor)| {
+        if ancestor.as_os_str().is_empty() {
+            return false;
+        }
+        let Ok(meta) = std::fs::symlink_metadata(ancestor) else {
+            return false;
+        };
+        meta.file_type().is_symlink() && (depth == 0 || !system_link(&meta))
+    })
+}
+
+#[cfg(unix)]
+fn system_link(meta: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    meta.uid() == 0
+}
+
+#[cfg(not(unix))]
+fn system_link(_meta: &std::fs::Metadata) -> bool {
+    false
+}
+
+/// Opens the file for reading without following a final symlink and, on
+/// unix, without blocking: opening a FIFO for reading would otherwise wait
+/// for a writer and hold a blocking-pool thread.
+fn open_for_reading(path: &Path) -> std::io::Result<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW);
+    }
+    options.open(path)
+}
+
+#[cfg(unix)]
+fn is_symlink_refusal(error: &std::io::Error) -> bool {
+    error.raw_os_error() == Some(libc::ELOOP)
+}
+
+#[cfg(not(unix))]
+fn is_symlink_refusal(_error: &std::io::Error) -> bool {
+    false
 }
 
 /// `canonicalize` on Windows answers `\\?\C:\…`; the agent wrote `C:\…`.
@@ -454,6 +548,76 @@ mod tests {
         let canonical = std::fs::canonicalize(&secret).unwrap();
         let allowed = inspect(link.to_str().unwrap(), &named(&[&link, &canonical]), None);
         assert!(matches!(allowed, Inspection::Image { .. }));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dot_dot_after_a_directory_symlink_is_refused() {
+        // `/A/l/../shot.png` folds to `/A/shot.png` as text, but the OS walks
+        // into `/B/inner` first and reads `/B/shot.png`.
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("A");
+        let inner = dir.path().join("B").join("inner");
+        std::fs::create_dir_all(&a).unwrap();
+        std::fs::create_dir_all(&inner).unwrap();
+        std::fs::write(a.join("shot.png"), PNG).unwrap();
+        std::fs::write(dir.path().join("B").join("shot.png"), PNG).unwrap();
+        std::os::unix::fs::symlink(&inner, a.join("l")).unwrap();
+        let named_a = named(&[&a.join("shot.png")]);
+        let sneaky = format!("{}/l/../shot.png", a.to_str().unwrap());
+        assert!(matches!(
+            inspect(&sneaky, &named_a, None),
+            Inspection::Refused
+        ));
+        let plain = format!("{}/./shot.png", a.to_str().unwrap());
+        assert!(matches!(
+            inspect(&plain, &named_a, None),
+            Inspection::Refused
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_directory_on_the_way_only_leads_to_a_named_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let elsewhere = dir.path().join("elsewhere");
+        std::fs::create_dir(&elsewhere).unwrap();
+        std::fs::write(elsewhere.join("shot.png"), PNG).unwrap();
+        let link = dir.path().join("l");
+        std::os::unix::fs::symlink(&elsewhere, &link).unwrap();
+        let through = link.join("shot.png");
+        let refused = inspect(through.to_str().unwrap(), &named(&[&through]), None);
+        assert!(matches!(refused, Inspection::Refused), "{refused:?}");
+        let canonical = std::fs::canonicalize(elsewhere.join("shot.png")).unwrap();
+        let allowed = inspect(
+            through.to_str().unwrap(),
+            &named(&[&through, &canonical]),
+            None,
+        );
+        assert!(matches!(allowed, Inspection::Image { .. }), "{allowed:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_fifo_is_not_an_image_and_never_blocks() {
+        let dir = tempfile::tempdir().unwrap();
+        let fifo = dir.path().join("pipe.png");
+        let c_path = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
+        // SAFETY: a valid NUL-terminated path and a plain mode.
+        assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
+        let (done, wait) = std::sync::mpsc::channel();
+        let path = fifo.to_str().unwrap().to_owned();
+        let names = named(&[&fifo]);
+        std::thread::spawn(move || {
+            let _ = done.send(inspect(&path, &names, None));
+        });
+        let inspection = wait
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("opening a FIFO must not wait for a writer");
+        assert!(matches!(
+            inspection,
+            Inspection::Unavailable(MessageImageUnavailable::NotAnImage)
+        ));
     }
 
     #[test]
