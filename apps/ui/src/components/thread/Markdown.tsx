@@ -142,9 +142,7 @@ function markdownComponents(interceptHtmlLinks: boolean): Components {
         </a>
       );
     },
-    ...(interceptHtmlLinks
-      ? { img: ({ src, alt }) => <MessageImage src={src} alt={alt} /> }
-      : {}),
+    ...(interceptHtmlLinks ? { img: ({ src, alt }) => <MessageImage src={src} alt={alt} /> } : {}),
     ...baseComponents,
   };
 }

@@ -42,8 +42,8 @@ import { useThreadToolCallMode, visibleTurnItems } from "@/lib/toolCallMode";
 import { stoppedNotice } from "@/lib/turn";
 import { cn } from "@/lib/utils";
 import { Markdown } from "./Markdown";
-import { MessageThreadContext } from "./MessageMedia";
 import { MessageCopyButton, MessageShareButton } from "./MessageActions";
+import { MessageThreadContext } from "./MessageMedia";
 import { ToolCard, ToolGroup } from "./ToolCard";
 
 function AssistantMessage({

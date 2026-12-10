@@ -225,7 +225,10 @@ export function labelIsThePath(label: string, ref: LocalRef): boolean {
   if (!text) return true;
   const asRef = parseLocalRef(text.includes("/") || text.includes("\\") ? text : `./${text}`);
   const normalize = (value: string) =>
-    value.replace(/\\/g, "/").replace(/^\.\//, "").replace(/^file:\/\/(localhost)?/i, "");
+    value
+      .replace(/\\/g, "/")
+      .replace(/^\.\//, "")
+      .replace(/^file:\/\/(localhost)?/i, "");
   const target = normalize(ref.path);
   const written = normalize(asRef?.path ?? text);
   const windows = isWindowsDrivePath(ref.path);

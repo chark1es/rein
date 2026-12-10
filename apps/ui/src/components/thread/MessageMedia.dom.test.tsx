@@ -57,7 +57,9 @@ function blob(id: string, name: string): BlobInfo {
 
 async function show(text: string, streaming = false) {
   const view = render(
-    <MessageThreadContext.Provider value={{ threadId: "thread_1", workspace: "/work/repo", streaming }}>
+    <MessageThreadContext.Provider
+      value={{ threadId: "thread_1", workspace: "/work/repo", streaming }}
+    >
       <Markdown text={text} interceptHtmlLinks streaming={streaming} />
     </MessageThreadContext.Provider>,
   );

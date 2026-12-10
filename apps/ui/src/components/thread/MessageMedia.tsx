@@ -92,9 +92,7 @@ export function MessageGallery({ children }: { children: ReactNode }) {
       open: (key) => {
         const ordered = [...entries.current.entries()].sort(([, a], [, b]) => {
           if (!a.node || !b.node) return 0;
-          return a.node.compareDocumentPosition(b.node) & Node.DOCUMENT_POSITION_FOLLOWING
-            ? -1
-            : 1;
+          return a.node.compareDocumentPosition(b.node) & Node.DOCUMENT_POSITION_FOLLOWING ? -1 : 1;
         });
         const index = ordered.findIndex(([entryKey]) => entryKey === key);
         if (index < 0) return;
@@ -105,7 +103,9 @@ export function MessageGallery({ children }: { children: ReactNode }) {
     [register],
   );
 
-  const client = thread ? threadClient(thread.threadId) : null;
+  // Looked up only while the viewer is open: a message with no image open
+  // needs no connection.
+  const client = open && thread ? threadClient(thread.threadId) : null;
 
   return (
     <GalleryContext.Provider value={gallery}>
@@ -153,9 +153,7 @@ function useResolvedImage(
   return state;
 }
 
-function unavailableText(
-  state: Exclude<ResolvedImage, { state: "ready" }> | "failed",
-): string {
+function unavailableText(state: Exclude<ResolvedImage, { state: "ready" }> | "failed"): string {
   if (state === "failed") return i18n.t("thread:messageImage.failed");
   switch (state.reason) {
     case "missing":
@@ -325,6 +323,7 @@ export function FileReference({ href, children }: { href: string; children: Reac
     <Tooltip type="description">
       <TooltipTrigger
         render={
+          // biome-ignore lint/a11y/useSemanticElements: an <a> would hand the browser a URL to open (middle-click, "Open in new tab"), and a <button> cannot wrap across lines inside a sentence.
           <span
             role="link"
             tabIndex={0}
