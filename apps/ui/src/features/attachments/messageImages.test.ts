@@ -7,11 +7,7 @@ vi.mock("@/lib/store/appStore", () => ({
   clientFor: () => ({ request }),
 }));
 
-import {
-  forgetResolvedImages,
-  RETRY_UNAVAILABLE_MS,
-  resolveMessageImage,
-} from "./messageImages";
+import { forgetResolvedImages, RETRY_UNAVAILABLE_MS, resolveMessageImage } from "./messageImages";
 
 function answer(image: unknown) {
   return Promise.resolve({ type: "message_image", image });
