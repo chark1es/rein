@@ -237,7 +237,7 @@ pub struct Record {
     pub seq: u64,
     /// Highest contiguous sequence the sender has received.
     pub ack: u64,
-    /// Bitmap of the 64 sequences immediately below `ack` that were received.
+    /// Selective-ack bitmap for out-of-order sequences starting at `ack + 2`.
     pub ack_bits: u32,
     /// Payload (empty for control and ack records).
     pub payload: Vec<u8>,
