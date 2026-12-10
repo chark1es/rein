@@ -158,16 +158,19 @@ export function IdePane() {
   const active = session.active;
   const { state } = session;
   const pendingIdePath = useApp((store) => store.ui.pendingIdePath);
+  const pendingIdeLine = useApp((store) => store.ui.pendingIdeLine ?? null);
   const openFile = session.openFile;
   const ideActivePath = active?.path ?? null;
 
   // A click in the panel's Files tab asks the IDE to open that file; the IDE
   // consumes the request here so the panel never needs the editor's state.
+  // A file reference in an agent's message also names the line (ADR-129).
   useEffect(() => {
     if (!pendingIdePath) return;
+    const line = pendingIdeLine;
     const path = takePendingIdePath();
-    if (path) openFile(path);
-  }, [pendingIdePath, openFile]);
+    if (path) openFile(path, line);
+  }, [pendingIdePath, pendingIdeLine, openFile]);
 
   // The panel's tree highlights the file the editor is showing.
   useEffect(() => {

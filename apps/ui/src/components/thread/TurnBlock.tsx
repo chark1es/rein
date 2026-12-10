@@ -10,7 +10,7 @@ import {
   PauseIcon,
   PencilLineIcon,
 } from "lucide-react";
-import { memo, type ReactNode } from "react";
+import { memo, type ReactNode, useMemo } from "react";
 import { useTranslation } from "react-i18next";
 
 import { AgentGlyph } from "@/components/agent/AgentGlyph";
@@ -42,6 +42,7 @@ import { useThreadToolCallMode, visibleTurnItems } from "@/lib/toolCallMode";
 import { stoppedNotice } from "@/lib/turn";
 import { cn } from "@/lib/utils";
 import { Markdown } from "./Markdown";
+import { MessageThreadContext } from "./MessageMedia";
 import { MessageCopyButton, MessageShareButton } from "./MessageActions";
 import { ToolCard, ToolGroup } from "./ToolCard";
 
@@ -49,18 +50,29 @@ function AssistantMessage({
   item,
   streaming,
   shareTitle,
+  threadId,
+  workspace,
 }: {
   item: MessageItem;
   streaming: boolean;
   /** Set on a finished turn's final reply, which may be shared (ADR-118). */
   shareTitle?: string | undefined;
+  threadId: string;
+  /** The thread's workspace on its host, for the paths the agent names. */
+  workspace: string;
 }) {
   const text = useSmoothText(item.text, streaming);
+  const thread = useMemo(
+    () => ({ threadId, workspace, streaming }),
+    [threadId, workspace, streaming],
+  );
   // `data-cite-source` lets a selection here be quoted into the composer;
   // `data-find-item` lets find in thread highlight inside it (ADR-110).
   return (
     <div className="q-msg" data-cite-source="" data-find-item={item.itemId}>
-      <Markdown text={text} interceptHtmlLinks streaming={streaming} />
+      <MessageThreadContext.Provider value={thread}>
+        <Markdown text={text} interceptHtmlLinks streaming={streaming} />
+      </MessageThreadContext.Provider>
       {streaming ? null : (
         <div className="q-msg-foot">
           <MessageCopyButton text={item.text} />
@@ -300,17 +312,27 @@ const toolScope = (threadId: string, turnId: string) => `${threadId}/${turnId}`;
 function Item({
   item,
   threadId,
+  workspace,
   turnId,
   shareTitle,
 }: {
   item: TurnItem;
   threadId: string;
+  workspace: string;
   turnId: string;
   shareTitle?: string | undefined;
 }) {
   switch (item.kind) {
     case "message":
-      return <AssistantMessage item={item} streaming={item.streaming} shareTitle={shareTitle} />;
+      return (
+        <AssistantMessage
+          item={item}
+          streaming={item.streaming}
+          shareTitle={shareTitle}
+          threadId={threadId}
+          workspace={workspace}
+        />
+      );
     case "tool":
       return <ToolCard toolCall={item.toolCall} scope={toolScope(threadId, turnId)} />;
     case "approval":
@@ -396,6 +418,7 @@ function TurnBlockView({
             key={`${turn.id}:${item.itemId}`}
             item={item}
             threadId={threadId}
+            workspace={summary.workspace_path}
             turnId={turn.id}
           />
         ))}
@@ -483,6 +506,7 @@ function TurnBlockView({
           key={`${turn.id}:${item.itemId}`}
           item={item}
           threadId={threadId}
+          workspace={summary.workspace_path}
           turnId={turn.id}
           shareTitle={item.itemId === finalReplyId ? summary.title : undefined}
         />

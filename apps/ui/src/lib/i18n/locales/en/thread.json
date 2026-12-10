@@ -210,6 +210,17 @@
     "previous": "Previous image",
     "next": "Next image"
   },
+  "messageImage": {
+    "missing": "Not found on its computer",
+    "tooLarge": "Too large to show (over 20 MB)",
+    "notAnImage": "Not an image rein can show",
+    "unavailable": "Can’t be shown",
+    "failed": "Couldn’t load"
+  },
+  "fileRef": {
+    "outside": "{{path}} is outside this thread’s workspace. Click to copy the path.",
+    "copied": "Path copied"
+  },
   "fork": {
     "open": "Open {{title}}",
     "from": "Forked from <name>{{title}}</name>",

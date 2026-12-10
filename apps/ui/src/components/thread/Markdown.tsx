@@ -7,10 +7,12 @@ import rehypeSanitize, { defaultSchema } from "rehype-sanitize";
 import remarkGfm from "remark-gfm";
 
 import { previewLinkOpens, previewPathFromLink } from "@/features/preview/htmlPreview";
+import { keepLocalUrls, parseLocalRef, remarkKeepWindowsPaths } from "@/lib/fileRefs";
 import { cachedHighlight, rememberHighlight } from "@/lib/highlightCache";
 import { splitMarkdownBlocks } from "@/lib/markdownBlocks";
 import { openPreview, resolvedTheme, useApp } from "@/lib/store/appStore";
 import { cn } from "@/lib/utils";
+import { FileReference, MessageGallery, MessageImage } from "./MessageMedia";
 
 function languageOf(className: string | undefined): string | null {
   const match = /language-([\w+-]+)/.exec(className ?? "");
@@ -106,14 +108,21 @@ function CodeBlock({ code, language }: { code: string; language: string | null }
 /**
  * Markdown components for one message.
  *
- * Only thread messages intercept relative `.html` links; PR bodies and comments
- * keep the behaviour of `origin/main`. A modifier-click (or a non-left button)
- * is left to the browser, so ⌘-click still opens a new tab.
+ * Only thread messages intercept relative `.html` links, show local images
+ * and turn local paths into file references (ADR-129); PR bodies and comments
+ * keep the behaviour of `origin/main`. On a web link a modifier-click (or a
+ * non-left button) is left to the browser, so ⌘-click still opens a new tab.
  */
 function markdownComponents(interceptHtmlLinks: boolean): Components {
   return {
     a: ({ children, href }) => {
       const preview = interceptHtmlLinks && href ? previewPathFromLink(href) : null;
+      const file = interceptHtmlLinks ? parseLocalRef(href) : null;
+      // A relative page keeps opening in Preview as before; every other
+      // local path is a file reference.
+      if (href && file && !(preview && !file.absolute)) {
+        return <FileReference href={href}>{children}</FileReference>;
+      }
       return (
         <a
           href={href}
@@ -133,6 +142,9 @@ function markdownComponents(interceptHtmlLinks: boolean): Components {
         </a>
       );
     },
+    ...(interceptHtmlLinks
+      ? { img: ({ src, alt }) => <MessageImage src={src} alt={alt} /> }
+      : {}),
     ...baseComponents,
   };
 }
@@ -215,22 +227,31 @@ function forgeComponents(base: Components): Components {
 }
 
 const REMARK_PLUGINS: NonNullable<Options["remarkPlugins"]> = [remarkGfm];
+/** Thread messages keep the backslashes of Windows paths (ADR-129). */
+const THREAD_REMARK_PLUGINS: NonNullable<Options["remarkPlugins"]> = [
+  remarkGfm,
+  remarkKeepWindowsPaths as never,
+];
 
 /** One block of a message; a finished block is parsed once and kept. */
 const MarkdownBlock = memo(function MarkdownBlock({
   text,
   components,
   rehypePlugins,
+  thread,
 }: {
   text: string;
   components: Components;
   rehypePlugins: Options["rehypePlugins"];
+  /** A thread message: local paths stay paths instead of being emptied. */
+  thread: boolean;
 }) {
   return (
     <ReactMarkdown
-      remarkPlugins={REMARK_PLUGINS}
+      remarkPlugins={thread ? THREAD_REMARK_PLUGINS : REMARK_PLUGINS}
       rehypePlugins={rehypePlugins}
       components={components}
+      {...(thread ? { urlTransform: keepLocalUrls } : {})}
     >
       {text}
     </ReactMarkdown>
@@ -267,7 +288,7 @@ export function Markdown({
   // open tail (ADR-114). Forge HTML may run across blank lines: kept whole.
   const blocks = useMemo(() => (forgeHtml ? null : splitMarkdownBlocks(text)), [text, forgeHtml]);
   const parts = blocks ?? [text];
-  return (
+  const body = (
     <div className={cn("stream-prose", forgeHtml && "md-forge", className)}>
       {parts.map((part, index) => (
         <StreamingBlock.Provider
@@ -276,9 +297,16 @@ export function Markdown({
           key={index}
           value={streaming && index === parts.length - 1}
         >
-          <MarkdownBlock text={part} components={components} rehypePlugins={rehypePlugins} />
+          <MarkdownBlock
+            text={part}
+            components={components}
+            rehypePlugins={rehypePlugins}
+            thread={interceptHtmlLinks}
+          />
         </StreamingBlock.Provider>
       ))}
     </div>
   );
+  // A message's images open in one viewer that steps between them.
+  return interceptHtmlLinks ? <MessageGallery>{body}</MessageGallery> : body;
 }

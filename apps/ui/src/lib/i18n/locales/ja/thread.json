@@ -206,6 +206,17 @@
     "previous": "前の画像",
     "next": "次の画像"
   },
+  "messageImage": {
+    "missing": "そのコンピューターに見つかりません",
+    "tooLarge": "大きすぎて表示できません（20 MB 超）",
+    "notAnImage": "rein で表示できる画像ではありません",
+    "unavailable": "表示できません",
+    "failed": "読み込めませんでした"
+  },
+  "fileRef": {
+    "outside": "{{path}} はこのスレッドのワークスペースの外にあります。クリックするとパスをコピーします。",
+    "copied": "パスをコピーしました"
+  },
   "fork": {
     "open": "{{title}} を開く",
     "from": "<name>{{title}}</name> からフォーク",

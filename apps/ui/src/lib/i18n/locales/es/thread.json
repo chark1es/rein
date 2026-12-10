@@ -214,6 +214,17 @@
     "previous": "Imagen anterior",
     "next": "Imagen siguiente"
   },
+  "messageImage": {
+    "missing": "No está en su equipo",
+    "tooLarge": "Demasiado grande para mostrarla (más de 20 MB)",
+    "notAnImage": "No es una imagen que rein pueda mostrar",
+    "unavailable": "No se puede mostrar",
+    "failed": "No se pudo cargar"
+  },
+  "fileRef": {
+    "outside": "{{path}} está fuera del espacio de trabajo de este hilo. Haz clic para copiar la ruta.",
+    "copied": "Ruta copiada"
+  },
   "fork": {
     "open": "Abrir {{title}}",
     "from": "Bifurcado de <name>{{title}}</name>",

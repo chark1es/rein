@@ -178,6 +178,11 @@ type ResponseOfRest<T extends ClientRequest["type"]> = T extends "hello" | "list
                                                                         ResponseBody,
                                                                         { type: "blob" }
                                                                       >
+                                                                    : T extends "resolve_message_image"
+                                                                      ? Extract<
+                                                                          ResponseBody,
+                                                                          { type: "message_image" }
+                                                                        >
                                                                     : T extends "subagent"
                                                                       ? Extract<
                                                                           ResponseBody,

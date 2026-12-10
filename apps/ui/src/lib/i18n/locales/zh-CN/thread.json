@@ -206,6 +206,17 @@
     "previous": "上一张图片",
     "next": "下一张图片"
   },
+  "messageImage": {
+    "missing": "在其所在的计算机上未找到",
+    "tooLarge": "太大，无法显示（超过 20 MB）",
+    "notAnImage": "不是 rein 能显示的图片",
+    "unavailable": "无法显示",
+    "failed": "无法加载"
+  },
+  "fileRef": {
+    "outside": "{{path}} 不在此线程的工作区内。点击复制路径。",
+    "copied": "已复制路径"
+  },
   "fork": {
     "open": "打开 {{title}}",
     "from": "分叉自 <name>{{title}}</name>",
