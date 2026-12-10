@@ -419,7 +419,9 @@ mod tests {
             pushed: Mutex::new(Vec::new()),
             pull: Mutex::new(empty_pull()),
         };
-        let report = sync_now(&registry, &api, "machine-a", None, true).await.unwrap();
+        let report = sync_now(&registry, &api, "machine-a", None, true)
+            .await
+            .unwrap();
         assert_eq!(report.status.state, SkillSyncState::Synced);
         assert_eq!(report.status.pushed, 1);
         assert_eq!(api.pushed.lock().unwrap().len(), 1);
@@ -449,7 +451,9 @@ mod tests {
             pushed: Mutex::new(Vec::new()),
             pull: Mutex::new(empty_pull()),
         };
-        let report = sync_now(&registry, &api, "machine-a", None, true).await.unwrap();
+        let report = sync_now(&registry, &api, "machine-a", None, true)
+            .await
+            .unwrap();
         assert_eq!(report.status.state, SkillSyncState::Blocked);
         assert!(report.status.hint.unwrap().contains("SKILL.md"));
         assert!(api.pushed.lock().unwrap().is_empty());

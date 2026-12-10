@@ -439,8 +439,13 @@ impl Registry {
         .execute(&self.pool)
         .await?;
         if !record.deleted {
-            self.record_version(&record.id, &record.version, &record.manifest, record.updated_at)
-                .await?;
+            self.record_version(
+                &record.id,
+                &record.version,
+                &record.manifest,
+                record.updated_at,
+            )
+            .await?;
         }
         Ok(())
     }
@@ -650,13 +655,12 @@ impl Registry {
 
     /// Whether a version was ever recorded for this skill.
     pub async fn knows_version(&self, skill_id: &str, version: &str) -> Result<bool, SkillError> {
-        let row: Option<(String,)> = sqlx::query_as(
-            "SELECT version FROM skill_versions WHERE skill_id = ? AND version = ?",
-        )
-        .bind(skill_id)
-        .bind(version)
-        .fetch_optional(&self.pool)
-        .await?;
+        let row: Option<(String,)> =
+            sqlx::query_as("SELECT version FROM skill_versions WHERE skill_id = ? AND version = ?")
+                .bind(skill_id)
+                .bind(version)
+                .fetch_optional(&self.pool)
+                .await?;
         Ok(row.is_some())
     }
 

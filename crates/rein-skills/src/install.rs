@@ -72,7 +72,9 @@ impl SkillLayout {
 
     /// Whether this harness loads skills from `root`.
     pub fn reads_root(&self, root: &Path) -> bool {
-        self.reads().iter().any(|candidate| same_dir(candidate, root))
+        self.reads()
+            .iter()
+            .any(|candidate| same_dir(candidate, root))
     }
 }
 
@@ -383,8 +385,14 @@ pub fn links_work(dir: &Path) -> bool {
     if std::fs::create_dir_all(dir).is_err() {
         return false;
     }
-    let target = dir.join(format!(".rein-link-target-{}", uuid::Uuid::now_v7().simple()));
-    let link = dir.join(format!(".rein-link-probe-{}", uuid::Uuid::now_v7().simple()));
+    let target = dir.join(format!(
+        ".rein-link-target-{}",
+        uuid::Uuid::now_v7().simple()
+    ));
+    let link = dir.join(format!(
+        ".rein-link-probe-{}",
+        uuid::Uuid::now_v7().simple()
+    ));
     if std::fs::create_dir(&target).is_err() {
         return false;
     }
@@ -403,7 +411,10 @@ pub(crate) fn write_marker(directory: &Path, marker: &ManagedMarker) -> Result<(
             path: directory.display().to_string(),
         });
     }
-    std::fs::write(directory.join(MARKER_FILE), serde_json::to_vec_pretty(marker)?)?;
+    std::fs::write(
+        directory.join(MARKER_FILE),
+        serde_json::to_vec_pretty(marker)?,
+    )?;
     Ok(())
 }
 
@@ -635,7 +646,6 @@ pub fn scan_root(root: &Path, harness: HarnessKind) -> Result<Vec<InstalledSkill
     Ok(found)
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -664,7 +674,10 @@ mod tests {
             write_copy(root.path(), "demo", &bundle),
             Err(SkillError::UserOwned { .. })
         ));
-        assert_eq!(std::fs::read_to_string(user.join(SKILL_FILE)).unwrap(), "# mine\n");
+        assert_eq!(
+            std::fs::read_to_string(user.join(SKILL_FILE)).unwrap(),
+            "# mine\n"
+        );
         let fresh = write_copy(root.path(), "other", &bundle).unwrap();
         assert!(is_pristine(&fresh, &bundle.manifest));
         // No marker is written any more.
@@ -692,7 +705,10 @@ mod tests {
             rewrite_copy(&path, &one, Some(&two.manifest)),
             Err(SkillError::Retire { .. })
         ));
-        assert_eq!(std::fs::read_to_string(path.join("notes.md")).unwrap(), "mine");
+        assert_eq!(
+            std::fs::read_to_string(path.join("notes.md")).unwrap(),
+            "mine"
+        );
     }
 
     #[cfg(unix)]
@@ -711,7 +727,10 @@ mod tests {
         assert!(links_work(&home.path().join("probe")));
         remove_link(&at).unwrap();
         assert!(shared.is_dir(), "the target is untouched");
-        assert!(remove_link(&shared).is_err(), "a folder is never removed as a link");
+        assert!(
+            remove_link(&shared).is_err(),
+            "a folder is never removed as a link"
+        );
     }
 
     #[test]
@@ -755,8 +774,14 @@ mod tests {
         assert!(is_link(&folder.join(MARKER_FILE)));
         assert_eq!(std::fs::read_to_string(&victim).unwrap(), "precious");
         assert_eq!(
-            adopt_folder(&home.path().join("skills"), &folder, "sk_1", "demo", &bundle.version())
-                .unwrap(),
+            adopt_folder(
+                &home.path().join("skills"),
+                &folder,
+                "sk_1",
+                "demo",
+                &bundle.version()
+            )
+            .unwrap(),
             AdoptOutcome::Linked
         );
     }

@@ -284,10 +284,15 @@ async fn two_registries_sync_a_skill_and_surface_a_concurrent_edit() {
         )
         .await
         .unwrap();
-    let b_push =
-        rein_skills::sync::sync_now(&registry_b, &api_b, &machine_b, second.status.etag.clone(), true)
-            .await
-            .unwrap();
+    let b_push = rein_skills::sync::sync_now(
+        &registry_b,
+        &api_b,
+        &machine_b,
+        second.status.etag.clone(),
+        true,
+    )
+    .await
+    .unwrap();
     assert_eq!(b_push.status.pushed, 1);
 
     // A still has the old version. Its push is stale and is rejected, then the
@@ -308,16 +313,26 @@ async fn two_registries_sync_a_skill_and_surface_a_concurrent_edit() {
         .remove(&record.id, Utc::now() + chrono::Duration::seconds(2))
         .await
         .unwrap();
-    let a_delete =
-        rein_skills::sync::sync_now(&registry_a, &api_a, &machine_a, a_sync.status.etag.clone(), true)
-            .await
-            .unwrap();
+    let a_delete = rein_skills::sync::sync_now(
+        &registry_a,
+        &api_a,
+        &machine_a,
+        a_sync.status.etag.clone(),
+        true,
+    )
+    .await
+    .unwrap();
     assert_eq!(a_delete.status.pushed, 1);
 
-    let b_delete =
-        rein_skills::sync::sync_now(&registry_b, &api_b, &machine_b, b_push.status.etag.clone(), true)
-            .await
-            .unwrap();
+    let b_delete = rein_skills::sync::sync_now(
+        &registry_b,
+        &api_b,
+        &machine_b,
+        b_push.status.etag.clone(),
+        true,
+    )
+    .await
+    .unwrap();
     assert!(b_delete.status.pulled >= 1);
     assert!(registry_b.get(&record.id).await.is_err());
 }

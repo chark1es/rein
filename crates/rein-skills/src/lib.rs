@@ -106,6 +106,28 @@ pub struct SkillsService {
     npx: Mutex<Option<PathBuf>>,
     /// Content keys by version, for twin detection.
     content_keys: Mutex<HashMap<String, String>>,
+    /// How the background sync paces itself.
+    timing: SyncTiming,
+}
+
+/// How the background sync paces itself.
+#[derive(Clone, Copy, Debug)]
+struct SyncTiming {
+    debounce: Duration,
+    period: Duration,
+    first_backoff: Duration,
+    max_backoff: Duration,
+}
+
+impl Default for SyncTiming {
+    fn default() -> Self {
+        Self {
+            debounce: SYNC_DEBOUNCE,
+            period: SYNC_PERIOD,
+            first_backoff: SYNC_FIRST_BACKOFF,
+            max_backoff: SYNC_MAX_BACKOFF,
+        }
+    }
 }
 
 impl std::fmt::Debug for SkillsService {
@@ -163,9 +185,7 @@ impl SkillsService {
         } else {
             signed_out_status(&idle)
         };
-        let shared = layouts
-            .iter()
-            .find_map(|layout| layout.shared_root.clone());
+        let shared = layouts.iter().find_map(|layout| layout.shared_root.clone());
         let skills_sh_lock = shared
             .as_ref()
             .and_then(|shared| shared.parent())
@@ -189,6 +209,7 @@ impl SkillsService {
             sync_wake: Notify::new(),
             npx: Mutex::new(None),
             content_keys: Mutex::new(HashMap::new()),
+            timing: SyncTiming::default(),
         })
     }
 
@@ -553,7 +574,14 @@ impl SkillsService {
             self.restore_hidden_locked(&record.id).await?;
         }
         self.registry
-            .set_install(&record.id, harness, &self.machine_id, "", enabled, Utc::now())
+            .set_install(
+                &record.id,
+                harness,
+                &self.machine_id,
+                "",
+                enabled,
+                Utc::now(),
+            )
             .await?;
         self.reconcile_skill_locked(&record.id).await?;
         self.emit_changed();
@@ -675,7 +703,8 @@ impl SkillsService {
                 let loaded = source::LoadedSource {
                     bundle,
                     source: SkillSource::SkillsSh {
-                        package: entry.map_or_else(|| package.clone(), |entry| entry.source.clone()),
+                        package: entry
+                            .map_or_else(|| package.clone(), |entry| entry.source.clone()),
                         skill: skill.name.clone(),
                         skill_path: entry.and_then(|entry| entry.skill_path.clone()),
                     },
@@ -985,7 +1014,8 @@ impl SkillsService {
         });
         let cursor = self.registry.state("sync_etag").await?;
         let fingerprint = self.registry.sync_fingerprint().await?;
-        let push = self.registry.state(SYNC_PUSHED_KEY).await?.as_deref() != Some(fingerprint.as_str());
+        let push =
+            self.registry.state(SYNC_PUSHED_KEY).await?.as_deref() != Some(fingerprint.as_str());
         let machine_id = self.machine_id.clone();
         let report = sync::sync_now(&self.registry, api.as_ref(), &machine_id, cursor, push).await;
         let status = match report {
@@ -1076,7 +1106,14 @@ impl SkillsService {
         for (root, harnesses) in managed::user_roots(&self.layouts) {
             for entry in managed::scan_entries(&root)? {
                 let owned = self.owner_of(&entry, &placements, &records);
-                let verdict = verdict(&root, &harnesses, &entry, &records, &installs, owned.as_deref());
+                let verdict = verdict(
+                    &root,
+                    &harnesses,
+                    &entry,
+                    &records,
+                    &installs,
+                    owned.as_deref(),
+                );
                 surveyed.push(Surveyed {
                     root: root.clone(),
                     harnesses: harnesses.clone(),
@@ -1446,12 +1483,13 @@ impl SkillsService {
     /// [`SYNC_MAX_BACKOFF`]. A sync blocked by the secret scanner is retried
     /// only when something changes.
     pub async fn run_sync(self: Arc<Self>) {
-        let mut backoff = SYNC_FIRST_BACKOFF;
-        let mut next = tokio::time::Instant::now() + SYNC_DEBOUNCE;
+        let timing = self.timing;
+        let mut backoff = timing.first_backoff;
+        let mut next = tokio::time::Instant::now() + timing.debounce;
         loop {
             tokio::select! {
                 () = self.sync_wake.notified() => {
-                    tokio::time::sleep(SYNC_DEBOUNCE).await;
+                    tokio::time::sleep(timing.debounce).await;
                     // Changes during the wait are part of this sync.
                     let _ = tokio::time::timeout(Duration::ZERO, self.sync_wake.notified()).await;
                 }
@@ -1459,7 +1497,7 @@ impl SkillsService {
             }
             if !self.signed_in() {
                 // Sign-in wakes the loop (see `refresh_session`).
-                next = tokio::time::Instant::now() + SYNC_PERIOD;
+                next = tokio::time::Instant::now() + timing.period;
                 continue;
             }
             let state = match self.sync_now().await {
@@ -1473,12 +1511,12 @@ impl SkillsService {
                 + match state {
                     SkillSyncState::Offline => {
                         let wait = backoff;
-                        backoff = (backoff * 2).min(SYNC_MAX_BACKOFF);
+                        backoff = (backoff * 2).min(timing.max_backoff);
                         wait
                     }
                     _ => {
-                        backoff = SYNC_FIRST_BACKOFF;
-                        SYNC_PERIOD
+                        backoff = timing.first_backoff;
+                        timing.period
                     }
                 };
         }
@@ -1909,11 +1947,16 @@ mod tests {
             .unwrap();
         assert_eq!(count, 1);
 
-        let row = placed(&service, &folder).await.expect("the adopted folder is rein's");
+        let row = placed(&service, &folder)
+            .await
+            .expect("the adopted folder is rein's");
         let inventory = service.list().await.unwrap();
         let skill = &inventory.skills[0];
         assert_eq!(row.skill_id, skill.id);
-        assert!(install::read_marker(&folder).is_none(), "no marker is written");
+        assert!(
+            install::read_marker(&folder).is_none(),
+            "no marker is written"
+        );
         let claude = skill
             .installs
             .iter()

@@ -202,9 +202,10 @@ pub fn parse_add_json(stdout: &str) -> Result<Vec<Installed>, SkillError> {
         // The result is the last array printed.
         .max()
         .ok_or_else(|| SkillError::InvalidSource("the skills CLI printed no result".to_owned()))?;
-    let results: Vec<JsonResult> = serde_json::from_str(stdout[start..].trim()).map_err(|error| {
-        SkillError::InvalidSource(format!("could not read the skills CLI result: {error}"))
-    })?;
+    let results: Vec<JsonResult> =
+        serde_json::from_str(stdout[start..].trim()).map_err(|error| {
+            SkillError::InvalidSource(format!("could not read the skills CLI result: {error}"))
+        })?;
     let mut installed = Vec::new();
     let mut failures = Vec::new();
     for result in results {
@@ -384,7 +385,10 @@ impl SkillsCli {
             .kill_on_drop(true)
             .spawn()
             .map_err(|error| {
-                SkillError::InvalidSource(format!("could not run {}: {error}", self.program.display()))
+                SkillError::InvalidSource(format!(
+                    "could not run {}: {error}",
+                    self.program.display()
+                ))
             })?;
         let pid = child.id().unwrap_or(0);
         let mut waiting = Box::pin(child.wait_with_output());
@@ -501,7 +505,10 @@ mod tests {
             git_url("https://github.com/a/b/tree/main/skills/x"),
             "https://github.com/a/b.git"
         );
-        assert_eq!(git_url("https://github.com/a/b.git"), "https://github.com/a/b.git");
+        assert_eq!(
+            git_url("https://github.com/a/b.git"),
+            "https://github.com/a/b.git"
+        );
     }
 
     #[test]
@@ -515,7 +522,10 @@ mod tests {
         .unwrap();
         let lock = read_lock(&path);
         assert_eq!(lock["unslop"].source, "owner/repo");
-        assert_eq!(lock["unslop"].skill_path.as_deref(), Some("skills/unslop/SKILL.md"));
+        assert_eq!(
+            lock["unslop"].skill_path.as_deref(),
+            Some("skills/unslop/SKILL.md")
+        );
         assert!(read_lock(&dir.path().join("missing.json")).is_empty());
     }
 
@@ -527,10 +537,18 @@ mod tests {
         let installed = parse_add_json(stdout).unwrap();
         assert_eq!(installed.len(), 1);
         assert_eq!(installed[0].name, "web-design-guidelines");
-        assert_eq!(installed[0].path, PathBuf::from("/h/.agents/skills/web-design-guidelines"));
+        assert_eq!(
+            installed[0].path,
+            PathBuf::from("/h/.agents/skills/web-design-guidelines")
+        );
 
         let failed = "[\n {\"status\": \"failed\", \"error\": \"no such skill\"}\n]";
-        assert!(parse_add_json(failed).unwrap_err().to_string().contains("no such skill"));
+        assert!(
+            parse_add_json(failed)
+                .unwrap_err()
+                .to_string()
+                .contains("no such skill")
+        );
     }
 
     #[test]
