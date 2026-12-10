@@ -7885,11 +7885,13 @@ html.q-scanning #root {
   border-bottom: 1px solid var(--line);
 }
 
-/* Custom window frame (Windows desktop, ADR-131). The app's top rows reach
-   the window's edge and `WindowControls` draws minimize, maximize and close
-   at the top right; `windowChrome.ts` sets `data-chrome="custom"` on <html>
-   before the first paint and owns the drag regions. Whichever header sits
-   under the controls keeps --chrome-controls-w free at its right end. */
+/* The desktop window's title bar (ADR-131), as in T3 Code: the app's top rows
+   reach the window's edge and `windowChrome.ts` owns the drag regions. It
+   sets `data-chrome` on <html> before the first paint: "controls" on Windows
+   and Linux, where `WindowControls` draws minimize, maximize and close at the
+   top right and the header under them keeps --chrome-controls-w free; "inset"
+   on macOS, where the native traffic lights sit at the top left and the row
+   there keeps --chrome-inset-w free. */
 /* Registered so the computed value is a length: `windowChrome.ts` reads it to
    know how much of a headerless pane is its drag strip. */
 @property --chrome-strip-h {
@@ -7900,7 +7902,7 @@ html.q-scanning #root {
 :root {
   --chrome-controls-w: 0px;
 }
-[data-chrome="custom"] {
+[data-chrome="controls"] {
   /* A hairline with 8px either side, three 40px buttons 2px apart, and 8px
      in from the window's edge. */
   --chrome-controls-w: 149px;
@@ -7976,8 +7978,48 @@ html.q-scanning #root {
 }
 /* The sidebar's top row centres on the header row, like the collapsed
    rail's first button. */
-[data-chrome="custom"] .q-side-hd {
+[data-chrome] .q-side-hd {
   padding-top: calc((var(--header-height) - 32px) / 2);
+}
+/* macOS: the traffic lights sit 16px in, centred on the header row
+   (`tauri.macos.conf.json`); three 14px lights 20px apart end at 70px, and a
+   12px gap follows. Fullscreen hides them, and their room goes too. */
+[data-chrome="inset"]:not([data-fullscreen]) {
+  --chrome-inset-w: 82px;
+}
+/* The sidebar's top row ("rein" and its buttons) starts after the lights. */
+[data-chrome="inset"]:not([data-fullscreen]) .q-side-top {
+  padding-left: calc(var(--chrome-inset-w) - 8px);
+}
+/* With the sidebar collapsed, the rail's buttons move below the lights and
+   the header beside the rail starts after them... */
+[data-chrome="inset"]:not([data-fullscreen]) .q-side-rail {
+  position: relative;
+  padding-top: calc(var(--header-height) + (var(--header-height) - 28px) / 2);
+}
+/* The rail's top joins the header row: the header's hairline runs on under
+   the lights and the rail's own edge starts below it. */
+[data-chrome="inset"]:not([data-fullscreen]) .q-side-rail::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: -1px;
+  height: var(--header-height);
+  background: var(--bg);
+  border-bottom: 1px solid var(--line);
+}
+[data-chrome="inset"]:not([data-fullscreen])
+  .q-app:has(.q-side-rail)
+  :is(.q-th-head, .q-pv-full-bar, .q-rp-max .q-rp-head) {
+  padding-left: calc(var(--chrome-inset-w) - 49px);
+}
+/* ...or, where the header carries the show-sidebar button itself, that
+   button starts after them. */
+[data-chrome="inset"]:not([data-fullscreen])
+  .q-app:not(:has(.q-side-rail))
+  .q-th-head:has(> .q-hd-l) {
+  padding-left: var(--chrome-inset-w);
 }
 /* The right panel open beside the thread starts with an empty strip as tall
    as the thread header, its hairline on the header's, so the top row reads
@@ -7986,7 +8028,7 @@ html.q-scanning #root {
 .q-rp-strip {
   display: none;
 }
-[data-chrome="custom"] .q-rp:not(.q-rp-max > .q-rp) > .q-rp-strip {
+[data-chrome="controls"] .q-rp:not(.q-rp-max > .q-rp) > .q-rp-strip {
   display: block;
   flex: none;
   height: var(--header-height);
@@ -7994,13 +8036,13 @@ html.q-scanning #root {
 }
 /* The header under the controls: the panel's when it fills the window,
    otherwise the main pane's while no panel is open beside it. */
-[data-chrome="custom"] .q-rp-max .q-rp-head,
-[data-chrome="custom"]
+[data-chrome="controls"] .q-rp-max .q-rp-head,
+[data-chrome="controls"]
   .q-app:not(:has(.q-rp:not(.q-rp-max > .q-rp)))
   :is(.q-th-head, .q-pv-full-bar, .q-ph-nav) {
   padding-right: var(--chrome-controls-w);
 }
-[data-chrome="custom"] .q-page-head {
+[data-chrome="controls"] .q-page-head {
   padding-right: max(
     var(--chrome-controls-w),
     calc((100% - var(--page-w)) / 2 + var(--page-gutter))
@@ -8018,13 +8060,13 @@ html.q-scanning #root {
 }
 /* A banner across the top of the main column ends before the controls (a
    new-device notice does too, after its own rules below). */
-[data-chrome="custom"] [data-slot="resizable-panel"] > .q-banner {
+[data-chrome="controls"] [data-slot="resizable-panel"] > .q-banner {
   margin-right: var(--chrome-controls-w);
 }
 /* A pane with no header of its own (Settings, Welcome, the start screen)
    gets an empty strip as tall as the controls, so its content never runs
    under them. Pressing the strip moves the window. */
-[data-chrome="custom"]
+[data-chrome="controls"]
   .q-main:not(:has(> :is(header, .q-th-head, .q-page-head, .q-ph-nav, .q-rp)))::before {
   content: "";
   flex: none;
@@ -11189,7 +11231,7 @@ button.q-upd-notes {
 }
 /* Across the top of the main column, under the Windows window controls
    (ADR-131): its actions end before them. */
-[data-chrome="custom"] [data-slot="resizable-panel"] > .q-device-notice > .q-device-notice-row {
+[data-chrome="controls"] [data-slot="resizable-panel"] > .q-device-notice > .q-device-notice-row {
   padding-right: var(--chrome-controls-w);
 }
 .q-device-notice .q-device-notice-row > .q-icon {

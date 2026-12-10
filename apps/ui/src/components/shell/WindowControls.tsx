@@ -4,18 +4,18 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 
 import { Tip } from "@/components/ui/tooltip";
-import { customChrome, type WindowBridge, windowBridge } from "@/lib/platform/windowChrome";
+import { chromeKind, type WindowBridge, windowBridge } from "@/lib/platform/windowChrome";
 
 /**
- * Minimize, maximize (restore while maximized) and close for the Windows
- * desktop window, which has no native frame (ADR-131). Pinned to the top
+ * Minimize, maximize (restore while maximized) and close for the Windows and
+ * Linux desktop window, which has no native frame (ADR-131). Pinned to the top
  * right of the window over the header that sits there; that header keeps
  * their room free (`--chrome-controls-w` in quiet.css). Like the toast
  * region, it lives in the top layer and stays live over modal dialogs, so
  * the window can always be minimized or closed. Renders nothing elsewhere.
  */
 export function WindowControls() {
-  const bridge = useMemo(() => (customChrome() ? windowBridge() : null), []);
+  const bridge = useMemo(() => (chromeKind() === "controls" ? windowBridge() : null), []);
   if (!bridge) return null;
   return <Controls bridge={bridge} />;
 }

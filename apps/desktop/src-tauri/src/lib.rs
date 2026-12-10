@@ -218,8 +218,8 @@ pub fn run() {
             #[cfg(not(windows))]
             let _ = windows_install;
             carry_over_login_item(&handle);
-            // Windows draws its own title bar (ADR-131); the window is still
-            // hidden here, so the native one never shows.
+            // Windows and Linux draw their own title bar (ADR-131); the window
+            // is still hidden here, so the native frame never shows.
             if let Some(window) = handle.get_webview_window("main") {
                 if let Err(error) = window_chrome::apply(&window) {
                     diagnostics::warn(&format!("could not set the window frame: {error}"));

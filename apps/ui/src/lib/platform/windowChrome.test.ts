@@ -3,15 +3,21 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 import {
   bootWindowChrome,
-  customChrome,
+  chromeKind,
   inDragRegion,
   installWindowDrag,
+  trackFullscreen,
   type WindowBridge,
   windowBridge,
 } from "./windowChrome";
 
 const WINDOWS_UA =
   "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 Edg/131.0.0.0";
+const MAC_UA =
+  "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko)";
+const LINUX_UA = "Mozilla/5.0 (X11; Ubuntu; Linux x86_64) AppleWebKit/605.1.15 (KHTML, like Gecko)";
+const ANDROID_UA =
+  "Mozilla/5.0 (Linux; Android 15; Pixel 9) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36";
 
 type Call = [string, Record<string, unknown> | undefined];
 
@@ -30,6 +36,7 @@ function stubShell(userAgent: string = WINDOWS_UA, platform: string = "Win32") {
       calls.push([command, args]);
       if (command === "plugin:event|listen") return 99;
       if (command === "plugin:window|is_maximized") return true;
+      if (command === "plugin:window|is_fullscreen") return false;
       return null;
     },
   });
@@ -43,46 +50,48 @@ afterEach(() => {
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
   delete document.documentElement.dataset.chrome;
+  delete document.documentElement.dataset.fullscreen;
   document.body.innerHTML = "";
 });
 
-describe("customChrome", () => {
+describe("chromeKind", () => {
   const desktop = { shell: "desktop" as const };
 
-  it("is on in the desktop shell on Windows", () => {
-    expect(customChrome({ ...desktop, platform: "Win32", userAgent: WINDOWS_UA })).toBe(true);
+  it("draws the window's buttons on Windows and Linux", () => {
+    expect(chromeKind({ ...desktop, platform: "Win32", userAgent: WINDOWS_UA })).toBe("controls");
     // Only the user agent says so.
-    expect(customChrome({ ...desktop, platform: "", userAgent: WINDOWS_UA })).toBe(true);
+    expect(chromeKind({ ...desktop, platform: "", userAgent: WINDOWS_UA })).toBe("controls");
+    expect(chromeKind({ ...desktop, platform: "Linux x86_64", userAgent: LINUX_UA })).toBe(
+      "controls",
+    );
+    expect(chromeKind({ ...desktop, platform: "", userAgent: LINUX_UA })).toBe("controls");
   });
 
-  it("leaves macOS and Linux their native frames", () => {
-    expect(
-      customChrome({
-        ...desktop,
-        platform: "MacIntel",
-        userAgent: "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_2) AppleWebKit/605.1.15",
-      }),
-    ).toBe(false);
-    expect(
-      customChrome({
-        ...desktop,
-        platform: "Linux x86_64",
-        userAgent: "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/605.1.15",
-      }),
-    ).toBe(false);
+  it("insets the native traffic lights on macOS", () => {
+    expect(chromeKind({ ...desktop, platform: "MacIntel", userAgent: MAC_UA })).toBe("inset");
+    expect(chromeKind({ ...desktop, platform: "", userAgent: MAC_UA })).toBe("inset");
   });
 
-  it("is off in the browser and on the phone, even on Windows", () => {
-    expect(customChrome({ shell: "web", platform: "Win32", userAgent: WINDOWS_UA })).toBe(false);
-    expect(customChrome({ shell: "mobile", platform: "Win32", userAgent: WINDOWS_UA })).toBe(false);
+  it("is off in the browser and on the phone", () => {
+    expect(chromeKind({ shell: "web", platform: "Win32", userAgent: WINDOWS_UA })).toBeNull();
+    expect(chromeKind({ shell: "web", platform: "MacIntel", userAgent: MAC_UA })).toBeNull();
+    expect(chromeKind({ shell: "mobile", platform: "Win32", userAgent: WINDOWS_UA })).toBeNull();
+  });
+
+  it("is off in the Android app, whose user agent names Linux", () => {
+    expect(chromeKind()).toBeNull();
+    stubShell(ANDROID_UA, "Linux armv8l");
+    expect(chromeKind()).toBeNull();
   });
 
   it("reads the page it runs in", () => {
-    expect(customChrome()).toBe(false);
+    expect(chromeKind()).toBeNull();
     stubShell();
-    expect(customChrome()).toBe(true);
-    stubShell("Mozilla/5.0 (Macintosh; Intel Mac OS X 15_2)", "MacIntel");
-    expect(customChrome()).toBe(false);
+    expect(chromeKind()).toBe("controls");
+    stubShell(MAC_UA, "MacIntel");
+    expect(chromeKind()).toBe("inset");
+    stubShell(LINUX_UA, "Linux x86_64");
+    expect(chromeKind()).toBe("controls");
   });
 });
 
@@ -100,6 +109,7 @@ describe("windowBridge", () => {
     await bridge.close();
     await bridge.startDragging();
     expect(await bridge.isMaximized()).toBe(true);
+    expect(await bridge.isFullscreen()).toBe(false);
     const resized = vi.fn();
     const stop = await bridge.onResize(resized);
     expect(calls).toEqual([
@@ -108,6 +118,7 @@ describe("windowBridge", () => {
       ["plugin:window|close", undefined],
       ["plugin:window|start_dragging", undefined],
       ["plugin:window|is_maximized", undefined],
+      ["plugin:window|is_fullscreen", undefined],
       ["plugin:event|listen", { event: "tauri://resize", target: { kind: "Any" }, handler: 1 }],
     ]);
     listeners.get(1)?.({ payload: { width: 1440, height: 900 } });
@@ -145,6 +156,7 @@ function fakeBridge() {
     toggleMaximize: vi.fn(async () => undefined),
     close: vi.fn(async () => undefined),
     isMaximized: vi.fn(async () => false),
+    isFullscreen: vi.fn(async () => false),
     startDragging: vi.fn(async () => undefined),
     onResize: vi.fn(async () => () => undefined),
   } satisfies WindowBridge;
@@ -253,14 +265,66 @@ describe("installWindowDrag", () => {
   });
 });
 
+describe("trackFullscreen", () => {
+  it("marks <html> while the window is fullscreen, and unmarks it after", async () => {
+    let fullscreen = false;
+    let resized: () => void = () => undefined;
+    const unlisten = vi.fn();
+    const bridge = {
+      ...fakeBridge(),
+      isFullscreen: vi.fn(async () => fullscreen),
+      onResize: vi.fn(async (listener: () => void) => {
+        resized = listener;
+        return unlisten;
+      }),
+    };
+    const root = document.documentElement;
+    const settle = () => new Promise((resolve) => setTimeout(resolve, 0));
+    const stop = trackFullscreen(bridge, root);
+    await settle();
+    expect(root.dataset.fullscreen).toBeUndefined();
+
+    fullscreen = true;
+    resized();
+    await settle();
+    expect(root.dataset.fullscreen).toBe("");
+
+    fullscreen = false;
+    resized();
+    await settle();
+    expect(root.dataset.fullscreen).toBeUndefined();
+
+    stop();
+    await settle();
+    expect(unlisten).toHaveBeenCalledTimes(1);
+  });
+});
+
 describe("bootWindowChrome", () => {
-  it("marks the custom frame on <html> in the Windows desktop shell", () => {
-    stubShell();
+  it("marks the drawn controls on <html> on Windows and Linux", () => {
+    for (const [ua, platform] of [
+      [WINDOWS_UA, "Win32"],
+      [LINUX_UA, "Linux x86_64"],
+    ] as const) {
+      stubShell(ua, platform);
+      const listen = vi.spyOn(document, "addEventListener");
+      bootWindowChrome();
+      expect(document.documentElement.dataset.chrome).toBe("controls");
+      expect(listen).toHaveBeenCalledWith("mousedown", expect.any(Function));
+      document.removeEventListener("mousedown", listen.mock.calls[0]?.[1] as EventListener);
+      vi.restoreAllMocks();
+    }
+  });
+
+  it("marks the inset traffic lights on macOS and follows fullscreen there", async () => {
+    const { calls } = stubShell(MAC_UA, "MacIntel");
     const listen = vi.spyOn(document, "addEventListener");
     bootWindowChrome();
-    expect(document.documentElement.dataset.chrome).toBe("custom");
+    expect(document.documentElement.dataset.chrome).toBe("inset");
     expect(listen).toHaveBeenCalledWith("mousedown", expect.any(Function));
     document.removeEventListener("mousedown", listen.mock.calls[0]?.[1] as EventListener);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(calls.map(([command]) => command)).toContain("plugin:window|is_fullscreen");
   });
 
   it("leaves the page alone everywhere else", () => {

@@ -68,6 +68,15 @@ describe("WindowControls", () => {
     expect(container.innerHTML).toBe("");
   });
 
+  it("offers them on Linux too", async () => {
+    stubWindowsShell();
+    vi.spyOn(navigator, "platform", "get").mockReturnValue("Linux x86_64");
+    vi.spyOn(navigator, "userAgent", "get").mockReturnValue("Mozilla/5.0 (X11; Linux x86_64)");
+    render(<WindowControls />);
+    await act(async () => undefined);
+    expect(screen.getByRole("group", { name: "Window" })).toBeTruthy();
+  });
+
   it("offers minimize, maximize and close on Windows", async () => {
     const shell = stubWindowsShell();
     render(<WindowControls />);
