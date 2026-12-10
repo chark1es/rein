@@ -11,6 +11,13 @@ All notable changes to rein are recorded here. The format follows
   <computer> · 19:48" line. Fork from here moved next to Copy under the reply. While the agent works,
   the line under the reply just says what it is doing ("Thinking"), without the dot and "live".
 
+### Fixed
+
+- **Threads routed through a CLIProxyAPI profile have rein's tools again.** The session was started
+  without its MCP token, so Claude Code reported "Dynamic Client Registration rejected" and Codex,
+  OpenCode and ACP agents quietly lost rein's tools. The proxy's settings are now added beside the
+  token instead of replacing it, and Claude Code's log warns if a session ever starts without one.
+
 ## 2.4.0 — 2026-12-09
 
 rein connects to every computer on your account at once, with their threads in one inbox. A Welcome

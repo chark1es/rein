@@ -830,6 +830,9 @@ pub struct McpInjection {
     pub endpoint: Option<String>,
     /// The bearer token, when the daemon minted one.
     pub token: Option<String>,
+    /// Every environment override the session started with, the token
+    /// included, so a test can see what else (a proxy route) rode beside it.
+    pub env: std::collections::BTreeMap<String, String>,
 }
 
 /// A log of every session's MCP injection.
@@ -2020,6 +2023,7 @@ impl Harness for FakeHarness {
             mcp.note(McpInjection {
                 endpoint: spec.mcp_endpoint.clone(),
                 token: spec.env_overrides.get(crate::ENV_MCP_AUTH_TOKEN).cloned(),
+                env: spec.env_overrides.clone(),
             });
         }
         if let Some(log) = &self.session_instructions {
