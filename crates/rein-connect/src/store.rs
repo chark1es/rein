@@ -882,8 +882,13 @@ impl Store {
             // exists, so the row (with its IP and user agent) has no use left.
             sessions: self
                 .in_batches(
-                    "DELETE FROM sessions WHERE expires_at < $1 AND id IN (
-                         SELECT id FROM sessions WHERE expires_at < $1 LIMIT $2)",
+                    "WITH picked AS (
+                         SELECT id FROM sessions WHERE expires_at < $1 LIMIT $2),
+                     done AS (
+                         DELETE FROM sessions AS s USING picked
+                         WHERE s.id = picked.id AND s.expires_at < $1
+                         RETURNING 1)
+                     SELECT (SELECT count(*) FROM picked), (SELECT count(*) FROM done)",
                     expired_before,
                 )
                 .await?,
@@ -902,8 +907,13 @@ impl Store {
             // find a long history (ADR-127).
             counts.audit = self
                 .in_batches(
-                    "DELETE FROM audit_log WHERE id IN (
-                         SELECT id FROM audit_log WHERE at < $1 LIMIT $2)",
+                    "WITH picked AS (
+                         SELECT id FROM audit_log WHERE at < $1 LIMIT $2),
+                     done AS (
+                         DELETE FROM audit_log AS a USING picked
+                         WHERE a.id = picked.id AND a.at < $1
+                         RETURNING 1)
+                     SELECT (SELECT count(*) FROM picked), (SELECT count(*) FROM done)",
                     before,
                 )
                 .await?;
@@ -911,8 +921,13 @@ impl Store {
         if let Some(before) = usage_before {
             counts.usage = self
                 .in_batches(
-                    "DELETE FROM usage_events WHERE ts < $1 AND id IN (
-                         SELECT id FROM usage_events WHERE ts < $1 LIMIT $2)",
+                    "WITH picked AS (
+                         SELECT id FROM usage_events WHERE ts < $1 LIMIT $2),
+                     done AS (
+                         DELETE FROM usage_events AS u USING picked
+                         WHERE u.id = picked.id AND u.ts < $1
+                         RETURNING 1)
+                     SELECT (SELECT count(*) FROM picked), (SELECT count(*) FROM done)",
                     before,
                 )
                 .await?;
@@ -945,32 +960,43 @@ impl Store {
     /// use and are cleared.
     pub async fn tombstone_rotated_sessions(&self, before: DateTime<Utc>) -> Result<u64> {
         self.in_batches(
-            "UPDATE sessions SET successor_secret = NULL, ip = NULL, user_agent = NULL
-             WHERE id IN (
+            "WITH picked AS (
                  SELECT id FROM sessions
                  WHERE rotated_at IS NOT NULL AND rotated_at < $1
                    AND (successor_secret IS NOT NULL OR ip IS NOT NULL OR user_agent IS NOT NULL)
-                 LIMIT $2)",
+                 LIMIT $2),
+             done AS (
+                 UPDATE sessions AS s
+                 SET successor_secret = NULL, ip = NULL, user_agent = NULL
+                 FROM picked WHERE s.id = picked.id
+                 RETURNING 1)
+             SELECT (SELECT count(*) FROM picked), (SELECT count(*) FROM done)",
             before,
         )
         .await
     }
 
-    /// Runs a `... LIMIT $2` statement over rows before `$1` until it touches
-    /// nothing, so the first sweep of a large backlog is many short
-    /// statements, each well inside the statement timeout, instead of one
-    /// long one that is cancelled every time.
+    /// Runs a batched sweep over rows before `$1` until it is done, so the
+    /// first sweep of a large backlog is many short statements, each well
+    /// inside the statement timeout, instead of one long one that is
+    /// cancelled every time.
+    ///
+    /// Each statement picks up to `$2` rows and changes them, returning how
+    /// many it picked and how many it changed. It may change fewer than it
+    /// picked (a row deleted with its account, or refreshed, while the sweep
+    /// waited for it), so only a pick short of a full batch ends the sweep:
+    /// every picked row has left the set either way, so the set shrinks each
+    /// round and the sweep ends.
     async fn in_batches(&self, sql: &'static str, before: DateTime<Utc>) -> Result<u64> {
         let mut total = 0;
         loop {
-            let done = sqlx::query(sql)
+            let (picked, changed): (i64, i64) = sqlx::query_as(sql)
                 .bind(before)
                 .bind(SWEEP_BATCH)
-                .execute(&self.pool)
-                .await?
-                .rows_affected();
-            total += done;
-            if done < SWEEP_BATCH as u64 {
+                .fetch_one(&self.pool)
+                .await?;
+            total += changed.max(0) as u64;
+            if picked < SWEEP_BATCH {
                 return Ok(total);
             }
         }
@@ -979,33 +1005,21 @@ impl Store {
     /// Deletes push de-duplication rows not touched since `before`. A
     /// transition that old is never sent again, so its row guards nothing.
     pub async fn sweep_push_thread_states(&self, before: DateTime<Utc>) -> Result<u64> {
-        // A state can be refreshed while the sweep waits for its row, so the
-        // delete checks the age again and may remove fewer rows than it
-        // picked. The sweep therefore goes on while a batch *picked* a full
-        // batch: every picked row was either deleted or refreshed, so the old
-        // set shrinks each round and the sweep ends.
-        let mut total = 0;
-        loop {
-            let (picked, deleted): (i64, i64) = sqlx::query_as(
-                "WITH picked AS (
-                     SELECT user_id, thread_id FROM push_thread_states
-                     WHERE updated_at < $1 LIMIT $2),
-                 gone AS (
-                     DELETE FROM push_thread_states AS p USING picked
-                     WHERE p.user_id = picked.user_id AND p.thread_id = picked.thread_id
-                       AND p.updated_at < $1
-                     RETURNING 1)
-                 SELECT (SELECT count(*) FROM picked), (SELECT count(*) FROM gone)",
-            )
-            .bind(before)
-            .bind(SWEEP_BATCH)
-            .fetch_one(&self.pool)
-            .await?;
-            total += deleted.max(0) as u64;
-            if picked < SWEEP_BATCH {
-                return Ok(total);
-            }
-        }
+        // The age is checked again on the row being deleted: a state
+        // refreshed while the sweep waited for it is kept.
+        self.in_batches(
+            "WITH picked AS (
+                 SELECT user_id, thread_id FROM push_thread_states
+                 WHERE updated_at < $1 LIMIT $2),
+             done AS (
+                 DELETE FROM push_thread_states AS p USING picked
+                 WHERE p.user_id = picked.user_id AND p.thread_id = picked.thread_id
+                   AND p.updated_at < $1
+                 RETURNING 1)
+             SELECT (SELECT count(*) FROM picked), (SELECT count(*) FROM done)",
+            before,
+        )
+        .await
     }
 
     /// Upserts the identity and device for a successful login.

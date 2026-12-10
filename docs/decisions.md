@@ -8801,12 +8801,12 @@ idle, although ADR-127 gave it `next_deadline`.
   not taken from the sign-in check. Presence heartbeats stay one `UPDATE` per daemon: a batched
   update was tried and dropped, because one row held by another writer made the whole batch,
   and every daemon's row it had already locked, wait.
-- **Batched deletes recheck their filter.** A retention `DELETE ... WHERE id IN (SELECT ... LIMIT
-  n)` repeats the age condition on the outer statement: Postgres rechecks only the key under the
-  row lock, so a row refreshed while the sweep waited would otherwise be deleted. Push states,
-  the one table whose rows are refreshed, are swept by one statement that reports how many rows
-  it picked and how many it deleted; the sweep goes on while it picked a full batch, since every
-  picked row was either deleted or refreshed out of the old set.
+- **Batched sweeps count what they picked.** Each retention statement picks up to 5,000 old rows,
+  deletes (or slims) them with the age condition checked again on the row itself, and returns how
+  many it picked and how many it changed: Postgres rechecks only the key under the row lock, so a
+  row refreshed while the sweep waited would otherwise go too. A row deleted with its account or
+  refreshed meanwhile is picked but not changed, so the sweep goes on while it picked a full
+  batch; every picked row has left the old set either way, so it ends.
 - **The hub's maps take synchronous locks,** never held across an await, and sessions are indexed
   by socket so a disconnect touches only its own. Guest exchanges are untouched: failing them
   the moment their socket went away was tried and dropped, because each phase of an exchange

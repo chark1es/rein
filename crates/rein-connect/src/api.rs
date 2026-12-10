@@ -2025,8 +2025,10 @@ async fn push_status(
     authed: Authed,
 ) -> Result<Json<ConnectPushStatus>> {
     let devices = state.store.push_devices(authed.user.id).await?;
-    let own_id = authed.device.id.to_string();
-    let own = devices.iter().find(|row| row.device_id == own_id);
+    let own = state
+        .store
+        .push_device(authed.user.id, &authed.device.id.to_string())
+        .await?;
     // The registration row is the platform this phone actually registered as.
     // Before the first registration, its device row is the only label there is.
     let platform = crate::push::PushPlatform::parse(
