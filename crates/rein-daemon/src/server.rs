@@ -88,7 +88,7 @@ pub struct AppState {
     pub terminals: Arc<TerminalManager>,
     /// Content-addressed attachment blobs (ADR-008).
     pub blobs: Arc<BlobStore>,
-    /// Images agents show in a thread by path (ADR-129).
+    /// Images agents show in a thread by path (ADR-128).
     pub message_images: Arc<crate::message_images::MessageImages>,
     /// Local access token.
     pub tokens: TokenStore,

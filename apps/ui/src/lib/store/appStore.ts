@@ -169,7 +169,7 @@ export type UiState = {
   focusComposerNonce: number;
   focusFilesNonce: number;
   pendingIdePath: string | null;
-  /** The line `pendingIdePath` opens at, from a file reference (ADR-129). */
+  /** The line `pendingIdePath` opens at, from a file reference (ADR-128). */
   pendingIdeLine: number | null;
   /** The file the IDE editor currently shows, for the panel tree's selection. */
   ideActivePath: string | null;
@@ -1256,7 +1256,7 @@ export function requestFilesFocus(): void {
 
 /**
  * Opens a workspace file in the IDE, at `line` when one is given (a file
- * reference in an agent's message, ADR-129).
+ * reference in an agent's message, ADR-128).
  */
 export function openInIde(path: string, line: number | null = null): void {
   const state = getState();

@@ -334,7 +334,7 @@ impl BlobStore {
         )
         .execute(&self.pool)
         .await?;
-        // Images an agent showed in a thread by path (ADR-129). The copy is
+        // Images an agent showed in a thread by path (ADR-128). The copy is
         // kept under the thread's reference, so the image stays visible after
         // the agent deletes its temporary file; size and mtime let a repeat
         // ask skip reading a file that has not changed.

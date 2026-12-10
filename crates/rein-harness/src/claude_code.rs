@@ -290,7 +290,7 @@ impl Harness for ClaudeCodeHarness {
             .filter(|endpoint| !endpoint.trim().is_empty())
             .map(|endpoint| write_mcp_config(endpoint, mcp_token))
             .transpose()?;
-        // rein's memory block and its display guidance (ADR-129) ride the
+        // rein's memory block and its display guidance (ADR-128) ride the
         // CLI's appended system prompt. It is read from a 0600 file that lives
         // as long as the session, never from argv, where `ps` could read it.
         // Both are optional: a file that cannot be written starts Claude

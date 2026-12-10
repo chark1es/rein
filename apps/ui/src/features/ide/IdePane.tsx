@@ -164,7 +164,7 @@ export function IdePane() {
 
   // A click in the panel's Files tab asks the IDE to open that file; the IDE
   // consumes the request here so the panel never needs the editor's state.
-  // A file reference in an agent's message also names the line (ADR-129).
+  // A file reference in an agent's message also names the line (ADR-128).
   // It waits until the workspace's own state is in place, which would
   // otherwise replace the tab it opens.
   const sessionReady = session.ready;

@@ -119,7 +119,7 @@ pub struct BlobDownload {
     pub thumbnail: bool,
 }
 
-/// What every agent is told about showing images and citing files (ADR-129).
+/// What every agent is told about showing images and citing files (ADR-128).
 ///
 /// Claude Code reads it from its appended system prompt; the MCP hub sends it
 /// as its `initialize` instructions, which reach the other harnesses that show

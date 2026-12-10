@@ -75,7 +75,7 @@ describe("markdown HTML links", () => {
     expect(getState().ui.preview).toBeNull();
   });
 
-  it("turns a local path into a file reference instead of a browser link (ADR-129)", () => {
+  it("turns a local path into a file reference instead of a browser link (ADR-128)", () => {
     const container = render("[png](reports/chart.png)", true);
     expect(container.querySelector("a")).toBeNull();
     expect(container.querySelector(".md-file-ref")?.textContent).toBe("png");

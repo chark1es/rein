@@ -1,4 +1,4 @@
-//! Images an agent shows in a thread by path (ADR-129).
+//! Images an agent shows in a thread by path (ADR-128).
 //!
 //! An agent writes `![shot](/tmp/shot.png)` or `![shot](C:\Users\me\shot.png)`
 //! in its reply. The client asks this daemon, the one that ran the agent, to

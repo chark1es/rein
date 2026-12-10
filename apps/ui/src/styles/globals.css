@@ -222,7 +222,7 @@ button {
     font-weight: 600;
   }
 
-  /* An image an agent showed by path (ADR-129): the daemon's 256 px preview
+  /* An image an agent showed by path (ADR-128): the daemon's 256 px preview
      in a fixed 4:3 frame, so loading never moves the text around it. The
      frame is the one hairline; the picture is letterboxed, never cropped. */
   .stream-prose .md-img-frame {

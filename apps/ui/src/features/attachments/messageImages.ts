@@ -6,7 +6,7 @@ import { splitThreadId } from "@/lib/store/machines";
 
 /**
  * An image an agent showed by path, as the thread's daemon answered for it
- * (ADR-129). `refused` covers a daemon that does not know the request yet and
+ * (ADR-128). `refused` covers a daemon that does not know the request yet and
  * a path it would not serve: either way there is nothing to show.
  */
 export type ResolvedImage =

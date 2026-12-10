@@ -3596,7 +3596,7 @@ mod tests {
 
     #[test]
     fn an_agent_shown_image_needs_exactly_what_reading_the_thread_needs() {
-        // ADR-129: the image is part of the thread's messages, so it is never
+        // ADR-128: the image is part of the thread's messages, so it is never
         // more open than the thread and its attachments, and never less.
         let thread_id = ThreadId::new("th_images");
         let resolve = ClientRequest::ResolveMessageImage {

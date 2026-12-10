@@ -1,5 +1,5 @@
 /**
- * Local paths in an agent's Markdown (ADR-129).
+ * Local paths in an agent's Markdown (ADR-128).
  *
  * Agents write `![shot](/tmp/shot.png)` to show an image and
  * `[http.ts:42](/repo/src/http.ts:42)` to cite a file, as T3 Code asks of its

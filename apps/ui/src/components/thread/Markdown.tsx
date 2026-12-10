@@ -109,7 +109,7 @@ function CodeBlock({ code, language }: { code: string; language: string | null }
  * Markdown components for one message.
  *
  * Only thread messages intercept relative `.html` links, show local images
- * and turn local paths into file references (ADR-129); PR bodies and comments
+ * and turn local paths into file references (ADR-128); PR bodies and comments
  * keep the behaviour of `origin/main`. On a web link a modifier-click (or a
  * non-left button) is left to the browser, so ⌘-click still opens a new tab.
  */
@@ -225,7 +225,7 @@ function forgeComponents(base: Components): Components {
 }
 
 const REMARK_PLUGINS: NonNullable<Options["remarkPlugins"]> = [remarkGfm];
-/** Thread messages keep the backslashes of Windows paths (ADR-129). */
+/** Thread messages keep the backslashes of Windows paths (ADR-128). */
 const THREAD_REMARK_PLUGINS: NonNullable<Options["remarkPlugins"]> = [
   remarkGfm,
   remarkKeepWindowsPaths as never,

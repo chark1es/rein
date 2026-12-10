@@ -402,7 +402,7 @@ impl Drop for InflightGuard {
 }
 
 /// The hub's `initialize` instructions: how to call its tools, and how to
-/// show images and cite files in a rein thread (ADR-129).
+/// show images and cite files in a rein thread (ADR-128).
 fn hub_instructions() -> String {
     format!(
         "This is the rein MCP hub. Use the server__tool names it lists; rein__ tools are rein's own.\n\n{}",

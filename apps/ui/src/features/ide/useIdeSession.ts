@@ -1329,7 +1329,7 @@ export function useIdeSession(workspace: WorkspaceOption | null) {
     if (state.restoredTabs > 0) return;
     if (autoOpenedRef.current === workspaceKey) return;
     autoOpenedRef.current = workspaceKey;
-    // A file asked for by name (a file reference, ADR-129) is already open.
+    // A file asked for by name (a file reference, ADR-128) is already open.
     if (state.tabs.tabs.length > 0) return;
     const topLevel = new Set(root.entries.map((entry) => entry.name));
     const candidates = [

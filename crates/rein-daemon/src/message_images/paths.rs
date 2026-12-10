@@ -1,4 +1,4 @@
-//! Pure parsing of the local paths an agent names in Markdown (ADR-129).
+//! Pure parsing of the local paths an agent names in Markdown (ADR-128).
 //!
 //! Nothing here touches the filesystem, so every platform's spelling (POSIX,
 //! `C:\…`, `C:/…`, `file://`) is tested on every platform. The daemon of the

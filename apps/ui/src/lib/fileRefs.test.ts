@@ -9,7 +9,7 @@ import {
   workspaceRelative,
 } from "./fileRefs";
 
-describe("local paths in an agent's Markdown (ADR-129)", () => {
+describe("local paths in an agent's Markdown (ADR-128)", () => {
   it("reads POSIX, Windows and file:// paths", () => {
     expect(parseLocalRef("/tmp/shot.png")).toEqual({ path: "/tmp/shot.png", absolute: true });
     expect(parseLocalRef("C:\\Users\\me\\shot.png")).toEqual({

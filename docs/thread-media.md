@@ -1,7 +1,7 @@
 # Images and file references in a thread
 
 An agent can show you an image and point you at a file in its reply. rein tells every agent how,
-the same way T3 Code does (ADR-129):
+the same way T3 Code does (ADR-128):
 
 > To show the user an image, embed it with Markdown image syntax and its absolute file path, as in
 > `![screenshot](/abs/path/shot.png)`. Link every other file you cite or produce by its absolute

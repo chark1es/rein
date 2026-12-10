@@ -84,7 +84,7 @@ afterEach(() => {
   fetched.length = 0;
 });
 
-describe("images an agent shows by path (ADR-129)", () => {
+describe("images an agent shows by path (ADR-128)", () => {
   it("loads a local image through the thread's daemon and its blob", async () => {
     resolved.answers.set("/tmp/shot.png", { state: "ready", blob: blob("b_shot", "shot.png") });
     const { container } = await show("Here it is:\n\n![the login page](/tmp/shot.png)");
@@ -141,7 +141,7 @@ describe("images an agent shows by path (ADR-129)", () => {
   });
 });
 
-describe("file references (ADR-129)", () => {
+describe("file references (ADR-128)", () => {
   it("opens a workspace file in the IDE at its line", async () => {
     const { container } = await show("See [/work/repo/src/http.ts:42](/work/repo/src/http.ts:42).");
     expect(container.querySelector("a")).toBeNull();

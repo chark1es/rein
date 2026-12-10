@@ -8467,7 +8467,7 @@ at the 30 s grace or after a shorter reuse window (loses reuse detection for the
 token's life); evicting live rate-limit counters at the cap (resets someone's limit); dropping
 alerts outright when a push queue is full (merging keeps every thread's latest transition).
 
-## ADR-129: Agents show images and cite files by path; the thread's daemon resolves them
+## ADR-128: Agents show images and cite files by path; the thread's daemon resolves them
 
 **Status:** Accepted (2026-12-09).
 

@@ -19,7 +19,7 @@ All notable changes to rein are recorded here. The format follows
   that line, the Preview tab for a page, the image viewer for an image. A file outside the
   thread's workspace copies its path instead. Every agent is now told how to do both, in Claude
   Code's system prompt and in the rein MCP hub's instructions. See
-  [docs/thread-media.md](docs/thread-media.md) (ADR-129).
+  [docs/thread-media.md](docs/thread-media.md) (ADR-128).
 
 ### Changed
 

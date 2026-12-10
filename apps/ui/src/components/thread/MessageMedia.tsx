@@ -1,6 +1,6 @@
 /**
  * Images an agent shows and files it cites, inside one thread message
- * (ADR-129). Every path is the thread host's: the view never loads it. An
+ * (ADR-128). Every path is the thread host's: the view never loads it. An
  * image goes through the daemon into the blob store and comes back as an
  * attachment; a file opens in rein's own IDE, Preview or image viewer.
  */
