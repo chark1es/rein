@@ -55,7 +55,7 @@ services:
   connect:
     # Pinned to the published multi-arch image. For a local build add
     # `-f deploy/docker-compose.build.yml` (see packaging/docker/README.md).
-    image: ${REIN_CONNECT_IMAGE:-ghcr.io/chark1es/rein-connect:2.3.0}
+    image: ${REIN_CONNECT_IMAGE:-ghcr.io/chark1es/rein-connect:2.4.0}
     restart: unless-stopped
     # The relay drains for up to 10 s on SIGTERM (ADR-089); leave it room.
     stop_grace_period: 15s
