@@ -8466,3 +8466,67 @@ CONCURRENTLY` (deadlocks parallel migrators); deleting rotated sessions before t
 at the 30 s grace or after a shorter reuse window (loses reuse detection for the rest of the
 token's life); evicting live rate-limit counters at the cap (resets someone's limit); dropping
 alerts outright when a push queue is full (merging keeps every thread's latest transition).
+
+## ADR-130: One switch per skill, placed once per harness, next to npx skills
+
+**Status:** Accepted. Amends ADR-034 (installs are no longer marked copies) and
+ADR-035 (sync no longer waits for a button).
+
+The person installs skills with the skills CLI (skills.sh, `npx skills add`), which keeps the real
+folder in `~/.agents/skills/<name>`, links it into `~/.claude/skills` for Claude Code, and lets
+Codex, OpenCode and Antigravity read the shared folder directly. rein did not know that folder.
+It wrote its `.rein-managed` marker through the Claude Code link into the CLI's folder, then
+installed full copies for Codex, OpenCode and Antigravity, so each of those loaded the skill twice,
+and after `npx skills update` the two copies were different versions. Unchecking a harness for
+such a skill did nothing (the marker was gone, so there was no "managed copy" to drop) and
+checking it again failed on the link. Skills imported through the link had no install rows, so
+the page said no harness used them. The page listed a menu of four harnesses per skill and sync
+ran only from a button.
+
+### Decision
+
+- **One switch per skill.** On: every harness detected on this computer loads the skill exactly
+  once. Off: none does. The per-harness choice moves into the details dialog. The registry keeps
+  one on/off row per harness and machine, as before.
+- **Placement is a pure plan.** `placement::plan` gets, for one skill, what is in each folder slot
+  (empty, rein's copy, rein's link, someone else's folder or link and the real folder it resolves
+  to), which detected harnesses read which roots, which harnesses want it and whether links work.
+  It tries every combination of actions (at most five roots) and keeps the cheapest: a harness
+  that should see it and does not, or sees it from two real folders, costs far more than any
+  action; moving someone else's folder costs more than anything rein does to its own. The shared
+  folder is preferred, Claude Code gets a link to it (a copy without links), and "exactly once"
+  counts every root a harness reads, with a link and its target counting as one folder. Someone
+  else's folder is set aside only to hide the skill from a harness it is off for; duplicates of
+  other people's folders are shown, never fixed silently.
+- **rein records what it placed.** `skill_placements` (path, copy or link, a copy's version)
+  replaces the marker: a tool that rewrites a folder cannot erase rein's ownership, and rein never
+  writes into someone else's folder. Old markers are read once and migrated; a marker found in the
+  shared folder is removed. Set-aside folders the switch owns carry the skill id
+  (`hidden_for`), are not listed under Moved aside, and come back when the skill is turned on.
+- **Disk is a source.** A periodic scan imports skills that appear in any folder a detected
+  harness reads (on for the harnesses that see them, the lock file as source) and turns an unseen
+  version in a tracked folder into a new registry version. Versions the registry ever had are
+  recorded (`skill_versions`, written for the first time), so a stale folder is not mistaken for
+  an edit.
+- **skills.sh is a source.** `SkillSource::SkillsSh` records the CLI's lock entry.
+  `SkillsAddPackage` runs the real CLI non-interactively with an argument list (validated package
+  and names, `--global --yes --json`, `--agent` for the detected harnesses, a timeout), then
+  imports the folders it reports; without Node.js rein clones the repository and adds a pinned git
+  source. The request runs off the connection's loop.
+- **Sync runs by itself.** Two seconds after a change (coalesced, never two at once), every five
+  minutes and after sign-in; a push only when the registry changed since the last sync; offline
+  backs off from 30 seconds to 10 minutes; a blocked sync waits for a change. The relay format is
+  unchanged (sync entries never carried the source).
+
+### Consequences
+
+- The details dialog says where each harness reads a skill from and why (shared folder, link,
+  copy, npx skills), including the copy fallback on Windows without Developer Mode.
+- Without links, a skill on for every harness uses each harness's own folder rather than the
+  shared one, because a Claude Code copy plus the shared folder would show OpenCode two folders.
+- A skill whose shared folder the skills CLI owns can be older than the registry after another
+  computer pushed a newer version: rein does not write into that folder, the row shows the older
+  version as needing attention, and `npx skills update` (or keeping rein's version in a
+  duplicate) settles it.
+- Managed mode (ADR-076) stays Labs-only and unchanged in scope; its sweep reads ownership from
+  the placements and treats a link into the shared folder of a registry skill as rein's.
