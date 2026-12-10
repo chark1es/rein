@@ -463,6 +463,11 @@ pub struct ConnectClient {
     /// Cached filesystem stamp of `connect-credentials.json` when settled, so
     /// the 5-second poll skips opening, decrypting and parsing unchanged files.
     credentials_stamp: RwLock<Option<CredentialsStamp>>,
+    /// One reload at a time, from the stat through publishing the session and
+    /// its stamp: two overlapping reloads could otherwise publish an older
+    /// session beside a newer stamp, and the poll would then skip the file
+    /// until it changed again.
+    reloading: std::sync::Mutex<()>,
     #[cfg(test)]
     reload_reads: AtomicUsize,
     connect_url: RwLock<Option<String>>,
@@ -520,6 +525,7 @@ impl ConnectClient {
             http,
             credentials: RwLock::new(credentials),
             credentials_stamp: RwLock::new(credentials_stamp),
+            reloading: std::sync::Mutex::new(()),
             #[cfg(test)]
             reload_reads: AtomicUsize::new(0),
             connect_url: RwLock::new(connect_url),
@@ -645,6 +651,10 @@ impl ConnectClient {
     /// Returns whether the session changed. An unreadable file keeps the
     /// session this client already has.
     pub fn reload_credentials(&self) -> bool {
+        let _reloading = self
+            .reloading
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let stamp_before = CredentialsStamp::read(&self.data_dir);
         if let Some(stamp) = stamp_before {
             let cached = self

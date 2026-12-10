@@ -46,10 +46,9 @@ All notable changes to rein are recorded here. The format follows
 
 - **rein-connect does less work per message and per request.** Signing in on each request takes
   one database query instead of four to six, the machine list three instead of one plus four per
-  machine, and online computers' presence is written in batches. The relay and the daemon send
-  messages that are already waiting in one flush, the web app's connection sleeps until it has
-  something to do instead of waking four times a second, and the daemon stops re-reading its
-  saved session every five seconds when the file has not changed (ADR-132).
+  machine, and online computers' presence is written in batches. The web app's connection sleeps
+  until it has something to do instead of waking four times a second, and the daemon stops
+  re-reading its saved session every five seconds when the file has not changed (ADR-132).
 
 ### Added
 

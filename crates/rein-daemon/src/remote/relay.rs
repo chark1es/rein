@@ -1506,14 +1506,6 @@ enum WriterControl {
     Close,
 }
 
-/// Maximum outbound frames coalesced into one WebSocket flush. Keeps
-/// `control` pings and `alerts` responsive while amortising syscall/TLS
-/// overhead during bursts.
-const WRITER_BATCH_LIMIT: usize = 16;
-
-/// A batch stops taking more frames once it holds this many bytes.
-const WRITER_BATCH_BYTES: usize = 256 * 1024;
-
 /// Owns the socket's write half.
 ///
 /// Writes run here, apart from the loop that reads, so a write the relay is
@@ -1528,7 +1520,6 @@ async fn run_writer(
     mut control: mpsc::Receiver<WriterControl>,
 ) {
     let text = |frame: &RelayFrame| serde_json::to_string(frame).ok();
-    let mut batch: Vec<Message> = Vec::with_capacity(WRITER_BATCH_LIMIT);
     loop {
         tokio::select! {
             biased;
@@ -1542,10 +1533,9 @@ async fn run_writer(
                     // A WebSocket ping draws a pong from any relay; the JSON
                     // ping is what an older relay counts as presence.
                     let Some(ping) = text(&ping) else { continue };
-                    batch.clear();
-                    batch.push(Message::Ping(Vec::new().into()));
-                    batch.push(Message::Text(ping.into()));
-                    if !write_batch(&mut sink, &mut batch).await {
+                    if !write(&mut sink, Message::Ping(Vec::new().into())).await
+                        || !write(&mut sink, Message::Text(ping.into())).await
+                    {
                         return;
                     }
                 }
@@ -1568,28 +1558,8 @@ async fn run_writer(
             }
             frame = outbound.recv() => {
                 let Some(frame) = frame else { return };
-                batch.clear();
-                let mut bytes = 0;
-                if let Some(body) = text(&frame) {
-                    bytes += body.len();
-                    batch.push(Message::Text(body.into()));
-                }
-                // The whole batch shares one write timeout, so it is capped by
-                // bytes too: a slow uplink must not time out several large
-                // frames that would each have gone out alone.
-                while batch.len() < WRITER_BATCH_LIMIT && bytes < WRITER_BATCH_BYTES {
-                    let Ok(next) = outbound.try_recv() else {
-                        break;
-                    };
-                    if let Some(body) = text(&next) {
-                        bytes += body.len();
-                        batch.push(Message::Text(body.into()));
-                    }
-                }
-                if batch.is_empty() {
-                    continue;
-                }
-                if !write_batch(&mut sink, &mut batch).await {
+                let Some(body) = text(&frame) else { continue };
+                if !write(&mut sink, Message::Text(body.into())).await {
                     return;
                 }
             }
@@ -1800,21 +1770,6 @@ where
         tokio::time::timeout(SILENCE_LIMIT, sink.send(message)).await,
         Ok(Ok(()))
     )
-}
-
-/// Feeds a small batch of ready messages and flushes once, bounded by
-/// [`SILENCE_LIMIT`].
-async fn write_batch<S>(sink: &mut S, messages: &mut Vec<Message>) -> bool
-where
-    S: futures::Sink<Message, Error = WsError> + Unpin,
-{
-    let send = async {
-        for message in messages.drain(..) {
-            sink.feed(message).await?;
-        }
-        sink.flush().await
-    };
-    matches!(tokio::time::timeout(SILENCE_LIMIT, send).await, Ok(Ok(())))
 }
 
 #[allow(clippy::too_many_arguments)]

@@ -292,3 +292,53 @@ async fn concurrent_sends_exchange_the_oauth_token_once() {
         "concurrent sends should share a single OAuth2 token exchange"
     );
 }
+
+#[tokio::test]
+async fn sends_waiting_on_a_failed_token_exchange_share_its_failure() {
+    let server = MockServer::start().await;
+    let tokens = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&tokens);
+    Mock::given(method("POST"))
+        .and(path("/token"))
+        .respond_with(move |_request: &Request| {
+            counter.fetch_add(1, Ordering::SeqCst);
+            ResponseTemplate::new(503).set_delay(std::time::Duration::from_millis(300))
+        })
+        .mount(&server)
+        .await;
+    let client = Arc::new(client(&server, Some(String::new()), "demo"));
+    let started = std::time::Instant::now();
+    let mut joins = Vec::new();
+    for index in 0..8 {
+        let client = Arc::clone(&client);
+        joins.push(tokio::spawn(async move {
+            let message = PushMessage {
+                token: &format!("device-token-{index}"),
+                platform: PushPlatform::Android,
+                package_name: None,
+                data: data(),
+            };
+            client.send(&message).await
+        }));
+    }
+    for join in joins {
+        assert!(matches!(
+            join.await.expect("join"),
+            Err(SendError::Failed(_))
+        ));
+    }
+    // One exchange failed and every send waiting on it got that answer, so
+    // the burst took one endpoint delay, not eight in a row.
+    assert_eq!(tokens.load(Ordering::SeqCst), 1);
+    assert!(started.elapsed() < std::time::Duration::from_millis(1_500));
+
+    // A send that starts after the failure tries again.
+    let message = PushMessage {
+        token: "device-token-late",
+        platform: PushPlatform::Android,
+        package_name: None,
+        data: data(),
+    };
+    assert!(client.send(&message).await.is_err());
+    assert_eq!(tokens.load(Ordering::SeqCst), 2);
+}

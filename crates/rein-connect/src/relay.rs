@@ -341,22 +341,32 @@ async fn write_heartbeats(queue: Arc<HeartbeatQueue>, store: crate::store::Store
                 break;
             }
             for chunk in batch.chunks(HEARTBEAT_WRITE_BATCH) {
-                match tokio::time::timeout(
+                let written = tokio::time::timeout(
                     HEARTBEAT_WRITE_TIMEOUT,
                     store.touch_presence_batch(chunk),
                 )
-                .await
-                {
-                    Ok(Ok(())) => {}
-                    Ok(Err(error)) => {
-                        tracing::debug!(
-                            count = chunk.len(),
-                            code = %error.body().code,
-                            "presence heartbeat batch not written"
-                        );
-                    }
-                    Err(_) => {
-                        tracing::debug!(count = chunk.len(), "presence heartbeat batch timed out")
+                .await;
+                if !matches!(written, Ok(Ok(()))) {
+                    tracing::debug!(count = chunk.len(), "presence heartbeat batch not written");
+                }
+                // One stuck row must not cost every other daemon its
+                // heartbeat: a failed batch is written one row at a time, as
+                // before batching, each with its own timeout. A batch of one
+                // was that row already.
+                if !matches!(written, Ok(Ok(()))) && chunk.len() > 1 {
+                    for &(device_id, at) in chunk {
+                        match tokio::time::timeout(
+                            HEARTBEAT_WRITE_TIMEOUT,
+                            store.touch_presence(device_id, at),
+                        )
+                        .await
+                        {
+                            Ok(Ok(())) => {}
+                            Ok(Err(error)) => {
+                                tracing::debug!(%device_id, code = %error.body().code, "presence heartbeat not written");
+                            }
+                            Err(_) => tracing::debug!(%device_id, "presence heartbeat timed out"),
+                        }
                     }
                 }
                 queue
@@ -1596,6 +1606,11 @@ impl RelayHub {
         lost_link_error(read_lock(&self.peers).newest(link.device_id).is_some())
     }
 
+    /// Whether `link` is still its device's newest socket.
+    pub(crate) async fn link_is_live(&self, link: DaemonLink) -> bool {
+        self.is_live(link).await
+    }
+
     async fn is_live(&self, link: DaemonLink) -> bool {
         read_lock(&self.peers)
             .newest(link.device_id)
@@ -2197,40 +2212,6 @@ where
     }
 }
 
-/// Maximum number of already-queued frames fed into the WebSocket sink before
-/// flushing and re-checking shutdown / ping deadlines.
-const WRITE_BATCH_LIMIT: usize = 16;
-
-/// A batch stops taking more frames once it holds this many bytes.
-const WRITE_BATCH_BYTES: usize = 256 * 1024;
-
-/// Writes a small batch of already-ready messages using `feed` + one `flush`,
-/// bounding the whole batch by `WRITE_TIMEOUT` and the restart signal.
-async fn write_batch<Si>(
-    sink: &mut Si,
-    messages: Vec<Message>,
-    shutdown: &mut watch::Receiver<bool>,
-) -> Written
-where
-    Si: Sink<Message> + Unpin,
-{
-    tokio::select! {
-        biased;
-        () = restarting(shutdown) => Written::Restarting,
-        sent = tokio::time::timeout(WRITE_TIMEOUT, async {
-            for message in messages {
-                if sink.feed(message).await.is_err() {
-                    return Err(());
-                }
-            }
-            sink.flush().await.map_err(|_| ())
-        }) => match sent {
-            Ok(Ok(())) => Written::Done,
-            Ok(Err(())) | Err(_) => Written::Failed,
-        },
-    }
-}
-
 /// The one task that writes to a socket: its queues and its pings, until the
 /// queues close, the socket breaks or the relay restarts.
 ///
@@ -2249,7 +2230,7 @@ where
     let mut ping = tokio::time::interval_at(Instant::now() + ping_every, ping_every);
     ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
-        let first = tokio::select! {
+        let message = tokio::select! {
             biased;
             () = restarting(&mut shutdown) => break,
             _ = ping.tick() => Message::Ping(Default::default()),
@@ -2269,37 +2250,7 @@ where
                 }
             }
         };
-        let written = match first {
-            Message::Text(text) if !outbox.is_closed() => {
-                // Take frames that are already waiting, so a burst goes out in
-                // one flush instead of one per frame. Pings still come first
-                // on the next turn. A frame taken here no longer counts
-                // against the socket's budget, so the batch is capped by bytes
-                // as well as count; one large frame goes out on its own.
-                let mut bytes = text.len();
-                let mut messages = vec![Message::Text(text)];
-                while messages.len() < WRITE_BATCH_LIMIT
-                    && bytes < WRITE_BATCH_BYTES
-                    && !outbox.is_closed()
-                {
-                    let Ok(event) = outbox.try_recv() else {
-                        break;
-                    };
-                    if let Ok(text) = serde_json::to_string(&event) {
-                        bytes += text.len();
-                        messages.push(Message::Text(text.into()));
-                    }
-                }
-                if messages.len() == 1 {
-                    let message = messages.pop().expect("one message");
-                    write_one(&mut sink, message, &mut shutdown).await
-                } else {
-                    write_batch(&mut sink, messages, &mut shutdown).await
-                }
-            }
-            message => write_one(&mut sink, message, &mut shutdown).await,
-        };
-        match written {
+        match write_one(&mut sink, message, &mut shutdown).await {
             Written::Done => {}
             Written::Failed => return SocketEnd::Closed,
             Written::Restarting => break,
@@ -6055,6 +6006,10 @@ mod tests {
         assert_eq!(hub.guests.read().await.bodies.len(), 1);
 
         hub.unregister(daemon_device, daemon_conn).await;
+        // What the guest handler checks to answer `guest_timeout`, as a
+        // client always saw for an exchange its machine never answered.
+        assert!(!hub.link_is_live(daemon_link).await);
+        assert!(hub.link_is_live(other_link).await);
 
         assert!(
             waiter_waiting.await.is_err(),

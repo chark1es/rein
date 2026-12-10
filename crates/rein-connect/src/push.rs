@@ -63,6 +63,16 @@ struct CachedToken {
     expires_at: DateTime<Utc>,
 }
 
+/// The access token, and how the last exchange for one failed.
+#[derive(Debug, Default)]
+struct TokenState {
+    cached: Option<CachedToken>,
+    /// When the last exchange failed, and why. A caller that was already
+    /// waiting when it failed gets the same answer rather than trying again
+    /// in turn, so an outage costs one timeout, not one per waiting alert.
+    failed: Option<(std::time::Instant, String)>,
+}
+
 #[derive(Debug, Deserialize)]
 struct TokenResponse {
     access_token: String,
@@ -229,7 +239,7 @@ pub struct FcmClient {
     account: Option<ServiceAccount>,
     token_url: String,
     endpoint: String,
-    token: Mutex<Option<CachedToken>>,
+    token: Mutex<TokenState>,
 }
 
 impl std::fmt::Debug for FcmClient {
@@ -264,7 +274,7 @@ impl FcmClient {
             account,
             token_url: config.fcm_token_url.clone(),
             endpoint: config.fcm_url.trim_end_matches('/').to_string(),
-            token: Mutex::new(None),
+            token: Mutex::new(TokenState::default()),
         }
     }
 
@@ -275,7 +285,7 @@ impl FcmClient {
             account: None,
             token_url: String::new(),
             endpoint: String::new(),
-            token: Mutex::new(None),
+            token: Mutex::new(TokenState::default()),
         }
     }
 
@@ -345,9 +355,13 @@ impl FcmClient {
             }
             if status.as_u16() == 401 && !reauthorised {
                 reauthorised = true;
-                let mut cached = self.token.lock().await;
-                if cached.as_ref().is_some_and(|entry| entry.value == token) {
-                    *cached = None;
+                let mut state = self.token.lock().await;
+                if state
+                    .cached
+                    .as_ref()
+                    .is_some_and(|entry| entry.value == token)
+                {
+                    state.cached = None;
                 }
                 continue;
             }
@@ -371,16 +385,43 @@ impl FcmClient {
     ///
     /// Holds the token mutex across the OAuth2 exchange so concurrent alerts
     /// arriving right after expiry share a single token refresh instead of
-    /// stampeding the token endpoint.
+    /// stampeding the token endpoint. Callers that waited on an exchange that
+    /// failed get its error at once instead of each trying again in turn.
     async fn access_token(&self, account: &ServiceAccount) -> Result<String, SendError> {
-        let mut cached = self.token.lock().await;
+        let asked = std::time::Instant::now();
+        let mut state = self.token.lock().await;
         let now = Utc::now();
-        if let Some(entry) = cached.as_ref()
+        if let Some(entry) = state.cached.as_ref()
             && entry.expires_at > now + chrono::Duration::seconds(60)
         {
             return Ok(entry.value.clone());
         }
-        let assertion = sign_assertion(account, now).map_err(SendError::Failed)?;
+        if let Some((at, error)) = &state.failed
+            && *at >= asked
+        {
+            return Err(SendError::Failed(error.clone()));
+        }
+        match self.exchange_token(account, now).await {
+            Ok(token) => {
+                let value = token.value.clone();
+                state.cached = Some(token);
+                state.failed = None;
+                Ok(value)
+            }
+            Err(error) => {
+                state.failed = Some((std::time::Instant::now(), error.clone()));
+                Err(SendError::Failed(error))
+            }
+        }
+    }
+
+    /// Trades a signed assertion for a new access token.
+    async fn exchange_token(
+        &self,
+        account: &ServiceAccount,
+        now: DateTime<Utc>,
+    ) -> Result<CachedToken, String> {
+        let assertion = sign_assertion(account, now)?;
         let response = self
             .http
             .post(&self.token_url)
@@ -390,30 +431,27 @@ impl FcmClient {
             ])
             .send()
             .await
-            .map_err(|error| {
-                SendError::Failed(format!("token request failed: {}", error.without_url()))
-            })?;
+            .map_err(|error| format!("token request failed: {}", error.without_url()))?;
         let status = response.status();
         let text = response.text().await.unwrap_or_default();
         if !status.is_success() {
-            return Err(SendError::Failed(format!(
+            return Err(format!(
                 "token endpoint answered {}: {}",
                 status.as_u16(),
                 text.chars().take(300).collect::<String>()
-            )));
+            ));
         }
         let body: TokenResponse = serde_json::from_str(&text)
-            .map_err(|error| SendError::Failed(format!("token response is not JSON: {error}")))?;
+            .map_err(|error| format!("token response is not JSON: {error}"))?;
         let expires_in = if body.expires_in > 0 {
             body.expires_in
         } else {
             3600
         };
-        *cached = Some(CachedToken {
-            value: body.access_token.clone(),
+        Ok(CachedToken {
+            value: body.access_token,
             expires_at: now + chrono::Duration::seconds(expires_in),
-        });
-        Ok(body.access_token)
+        })
     }
 }
 
@@ -726,7 +764,7 @@ mod tests {
             }),
             token_url: "http://127.0.0.1:1/token".to_string(),
             endpoint: "http://127.0.0.1:1".to_string(),
-            token: Mutex::new(None),
+            token: Mutex::new(TokenState::default()),
         };
         let error = client
             .send(&message(PushPlatform::Ios))

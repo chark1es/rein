@@ -3539,6 +3539,15 @@ async fn guest_proxy_exchange(
     .await
     {
         Ok(Ok(answer)) => answer,
+        // The socket this exchange was sent on went away, so it can never be
+        // answered: fail now rather than at the timeout, with the code a
+        // client has always seen for an exchange its machine never answered.
+        Ok(Err(_)) if !state.relay.link_is_live(link).await => {
+            return Err(AppError::unavailable(
+                "guest_timeout",
+                "the machine disconnected before answering",
+            ));
+        }
         Ok(Err(_)) => {
             return Err(AppError::unavailable(
                 "guest_closed",

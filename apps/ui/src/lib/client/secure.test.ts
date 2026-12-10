@@ -59,6 +59,8 @@ type FakeCore = {
   calls: Array<[string, ...unknown[]]>;
   /** Runs inside `path_closed`, like the engine ending the session there. */
   onPathClosed?: () => void;
+  /** Runs inside `receive`, e.g. to throw like a packet the engine refuses. */
+  onReceive?: () => void;
   /** How many times the adapter ticked the core. */
   ticks: number;
 };
@@ -92,7 +94,10 @@ vi.mock("@/gen/transport-wasm/rein_transport_wasm", () => ({
         core.calls.push(["path_closed", ...args]);
         core.onPathClosed?.();
       },
-      receive: record("receive"),
+      receive: (...args: unknown[]) => {
+        core.calls.push(["receive", ...args]);
+        core.onReceive?.();
+      },
       redial_now: record("redial_now"),
       remove_path: record("remove_path"),
       path_restarting: record("path_restarting"),
@@ -977,7 +982,7 @@ describe("secure transport on resume (ADR-113)", () => {
         deadlineMode.fn = (now: number) =>
           relativeDeadline === undefined ? undefined : now + relativeDeadline;
 
-        const { transport, core } = await established("test.tick.deadline");
+        const { transport, core, old } = await established("test.tick.deadline");
         expect(transport.tickDelayForTests()).toBe(5_000);
 
         // Over 60 seconds idle, the adapter wakes at most every 5 seconds
@@ -999,6 +1004,20 @@ describe("secure transport on resume (ADR-113)", () => {
         relativeDeadline = undefined;
         transport.send("{}");
         expect(transport.tickDelayForTests()).toBe(60_000);
+
+        // A packet the engine refuses fails its path, which is re-dialed on
+        // the next tick: that tick comes within 25 ms, not at the old deadline.
+        relativeDeadline = 5_000;
+        await vi.advanceTimersByTimeAsync(60_000);
+        core.onReceive = () => {
+          throw new Error("bad packet");
+        };
+        const beforeBad = core.ticks;
+        answer(old);
+        expect(transport.tickDelayForTests()).toBeLessThanOrEqual(25);
+        await vi.advanceTimersByTimeAsync(25);
+        expect(core.ticks - beforeBad).toBe(1);
+        delete core.onReceive;
 
         transport.close();
       } finally {

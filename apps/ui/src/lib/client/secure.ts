@@ -1331,15 +1331,18 @@ export class SecureTransport implements Transport {
   private receive(index: number, data: ArrayBuffer | Uint8Array): void {
     this.inbound[index] = (this.inbound[index] ?? 0) + 1;
     const bytes = data instanceof Uint8Array ? data : new Uint8Array(data);
+    let failed = false;
     try {
       this.wasm?.receive(index, bytes, nowMs());
     } catch (error) {
       // A malformed or unauthenticated packet fails only its own path inside
       // the engine; the session goes on over the others (or a re-dial).
       if (!this.established) this.reportFailure(error);
-      return;
+      failed = true;
     }
-    this.syncEngineTick();
+    // A path the engine just failed is re-dialed on its next tick, which its
+    // deadline may not show yet: tick soon (still at most every 25 ms).
+    this.syncEngineTick(failed && this.established);
   }
 
   private tick(): void {
@@ -1383,7 +1386,7 @@ export class SecureTransport implements Transport {
    * (ADR-127). Must only be called outside wasm callbacks so `wasm` is never
    * re-entered recursively.
    */
-  private syncEngineTick(): void {
+  private syncEngineTick(soon = false): void {
     if (!this.wasm || this.notifiedClose || this.closedByUs) return;
     if (typeof this.wasm.next_deadline !== "function") return;
     const now = nowMs();
@@ -1397,6 +1400,7 @@ export class SecureTransport implements Transport {
     // (`rein_transport::client`), so a state the engine forgot to schedule
     // cannot leave the session stuck forever.
     if (deadline === undefined) deadline = now + NO_DEADLINE_TICK_MS;
+    if (soon) deadline = Math.min(deadline, now);
     const floor = this.lastTickAt > 0 ? this.lastTickAt + MIN_TICK_GAP_MS : now;
     const target = Math.max(deadline, floor);
     const delay = Math.max(0, Math.ceil(target - now));
