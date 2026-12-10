@@ -112,16 +112,32 @@ pub fn skills_sh_lock(home: &Path) -> PathBuf {
 /// - OpenCode: its own folder, `~/.claude/skills` and `~/.agents/skills`;
 /// - Antigravity: `~/.gemini/config/skills` and `~/.agents/skills` (1.5.20+).
 pub fn detect_layouts(home: &Path, workspace: Option<&Path>) -> Vec<SkillLayout> {
-    let claude_user = env_path("CLAUDE_CONFIG_DIR")
+    layouts_for(home, workspace, true)
+}
+
+/// The four layouts rooted entirely at `home`, ignoring `$CLAUDE_CONFIG_DIR`,
+/// `$CODEX_HOME` and the other overrides: a sandbox home (tests, a daemon
+/// not pointed at the person's own folders) never reaches outside it. A
+/// sandbox has no harnesses of its own to look for on `PATH`, so all four
+/// count as present and it behaves the same on every machine.
+pub fn sandbox_layouts(home: &Path) -> Vec<SkillLayout> {
+    let mut layouts = layouts_for(home, None, false);
+    for layout in &mut layouts {
+        layout.detected = true;
+    }
+    layouts
+}
+
+fn layouts_for(home: &Path, workspace: Option<&Path>, env: bool) -> Vec<SkillLayout> {
+    let from_env = |name: &str| if env { env_path(name) } else { None };
+    let claude_user = from_env("CLAUDE_CONFIG_DIR")
         .unwrap_or_else(|| home.join(".claude"))
         .join("skills");
-    let codex_user = env_path("CODEX_HOME")
+    let codex_user = from_env("CODEX_HOME")
         .unwrap_or_else(|| home.join(".codex"))
         .join("skills");
-    let opencode_user = env_path("OPENCODE_CONFIG_DIR")
-        .or_else(|| {
-            std::env::var_os("XDG_CONFIG_HOME").map(|dir| PathBuf::from(dir).join("opencode"))
-        })
+    let opencode_user = from_env("OPENCODE_CONFIG_DIR")
+        .or_else(|| from_env("XDG_CONFIG_HOME").map(|dir| dir.join("opencode")))
         .unwrap_or_else(|| home.join(".config").join("opencode"))
         .join("skills");
     let antigravity_user = home.join(".gemini").join("config").join("skills");

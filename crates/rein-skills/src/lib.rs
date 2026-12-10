@@ -157,6 +157,21 @@ impl SkillsService {
         Ok(service)
     }
 
+    /// Opens the registry over a sandbox home: every harness folder is under
+    /// `home`, and the environment overrides (`$CODEX_HOME` and the rest)
+    /// are ignored. Daemon tests and any daemon not pointed at the person's
+    /// own folders use this, so they never read or move a real skill folder.
+    pub async fn open_sandbox(
+        data_dir: &Path,
+        host: HostId,
+        sync_api: Option<Arc<dyn SkillSyncApi>>,
+        home: &Path,
+    ) -> Result<Self, SkillError> {
+        let service =
+            Self::with_layouts(data_dir, host, install::sandbox_layouts(home), sync_api).await?;
+        Ok(service)
+    }
+
     /// Opens the registry with explicit layouts (tests and alternate homes).
     /// The shared folder is the one the layouts name; the skills.sh lock file
     /// sits next to it, and `npx` is not used until [`Self::set_npx`].
