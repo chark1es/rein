@@ -882,7 +882,7 @@ impl Store {
             // exists, so the row (with its IP and user agent) has no use left.
             sessions: self
                 .in_batches(
-                    "DELETE FROM sessions WHERE id IN (
+                    "DELETE FROM sessions WHERE expires_at < $1 AND id IN (
                          SELECT id FROM sessions WHERE expires_at < $1 LIMIT $2)",
                     expired_before,
                 )
@@ -911,7 +911,7 @@ impl Store {
         if let Some(before) = usage_before {
             counts.usage = self
                 .in_batches(
-                    "DELETE FROM usage_events WHERE id IN (
+                    "DELETE FROM usage_events WHERE ts < $1 AND id IN (
                          SELECT id FROM usage_events WHERE ts < $1 LIMIT $2)",
                     before,
                 )
@@ -980,7 +980,10 @@ impl Store {
     /// transition that old is never sent again, so its row guards nothing.
     pub async fn sweep_push_thread_states(&self, before: DateTime<Utc>) -> Result<u64> {
         self.in_batches(
-            "DELETE FROM push_thread_states WHERE (user_id, thread_id) IN (
+            // The age is checked again on the row being deleted: the
+            // subquery's pick is not re-evaluated under the row lock, so a
+            // state refreshed while this waited would otherwise go too.
+            "DELETE FROM push_thread_states WHERE updated_at < $1 AND (user_id, thread_id) IN (
                  SELECT user_id, thread_id FROM push_thread_states
                  WHERE updated_at < $1 LIMIT $2)",
             before,
@@ -3284,8 +3287,8 @@ impl Store {
         }
         if session.user_id != user_id
             || session.device_id != device_id
-            || Uuid::parse_str(&claims.jti).ok() != Some(session.access_jti)
-            || Uuid::parse_str(&claims.family_id).ok() != Some(session.family_id)
+            || session.access_jti.to_string() != claims.jti
+            || session.family_id.to_string() != claims.family_id
         {
             return Err(AppError::unauthorized(
                 "invalid_token",
@@ -3385,12 +3388,18 @@ impl Store {
         if updates.len() == 1 {
             return self.touch_presence(updates[0].0, updates[0].1).await;
         }
-        let mut device_ids = Vec::with_capacity(updates.len());
-        let mut timestamps = Vec::with_capacity(updates.len());
+        // One value per device (the latest), in id order: `UPDATE ... FROM`
+        // applies an arbitrary one of duplicate matches, and a fixed order
+        // keeps two relays from taking row locks in opposite orders.
+        let mut latest: std::collections::BTreeMap<Uuid, DateTime<Utc>> =
+            std::collections::BTreeMap::new();
         for (device_id, at) in updates {
-            device_ids.push(*device_id);
-            timestamps.push(*at);
+            latest
+                .entry(*device_id)
+                .and_modify(|seen| *seen = (*seen).max(*at))
+                .or_insert(*at);
         }
+        let (device_ids, timestamps): (Vec<Uuid>, Vec<DateTime<Utc>>) = latest.into_iter().unzip();
         sqlx::query(
             "UPDATE presence AS p
              SET last_seen_at = GREATEST(p.last_seen_at, v.last_seen_at), updated_at = now()

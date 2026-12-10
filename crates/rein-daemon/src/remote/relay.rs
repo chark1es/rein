@@ -1511,6 +1511,9 @@ enum WriterControl {
 /// overhead during bursts.
 const WRITER_BATCH_LIMIT: usize = 16;
 
+/// A batch stops taking more frames once it holds this many bytes.
+const WRITER_BATCH_BYTES: usize = 256 * 1024;
+
 /// Owns the socket's write half.
 ///
 /// Writes run here, apart from the loop that reads, so a write the relay is
@@ -1566,17 +1569,21 @@ async fn run_writer(
             frame = outbound.recv() => {
                 let Some(frame) = frame else { return };
                 batch.clear();
+                let mut bytes = 0;
                 if let Some(body) = text(&frame) {
+                    bytes += body.len();
                     batch.push(Message::Text(body.into()));
                 }
-                while batch.len() < WRITER_BATCH_LIMIT {
-                    match outbound.try_recv() {
-                        Ok(next) => {
-                            if let Some(body) = text(&next) {
-                                batch.push(Message::Text(body.into()));
-                            }
-                        }
-                        Err(_) => break,
+                // The whole batch shares one write timeout, so it is capped by
+                // bytes too: a slow uplink must not time out several large
+                // frames that would each have gone out alone.
+                while batch.len() < WRITER_BATCH_LIMIT && bytes < WRITER_BATCH_BYTES {
+                    let Ok(next) = outbound.try_recv() else {
+                        break;
+                    };
+                    if let Some(body) = text(&next) {
+                        bytes += body.len();
+                        batch.push(Message::Text(body.into()));
                     }
                 }
                 if batch.is_empty() {

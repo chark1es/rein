@@ -994,10 +994,11 @@ describe("secure transport on resume (ADR-113)", () => {
         await vi.advanceTimersByTimeAsync(40);
         expect(core.ticks - before).toBe(13);
 
-        // An undefined deadline (closed engine) disarms the timer completely.
+        // With nothing due, it still ticks once a minute, as the native
+        // client does, instead of never again.
         relativeDeadline = undefined;
         transport.send("{}");
-        expect(transport.tickDelayForTests()).toBeNull();
+        expect(transport.tickDelayForTests()).toBe(60_000);
 
         transport.close();
       } finally {

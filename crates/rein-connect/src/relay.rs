@@ -2201,6 +2201,9 @@ where
 /// flushing and re-checking shutdown / ping deadlines.
 const WRITE_BATCH_LIMIT: usize = 16;
 
+/// A batch stops taking more frames once it holds this many bytes.
+const WRITE_BATCH_BYTES: usize = 256 * 1024;
+
 /// Writes a small batch of already-ready messages using `feed` + one `flush`,
 /// bounding the whole batch by `WRITE_TIMEOUT` and the restart signal.
 async fn write_batch<Si>(
@@ -2266,35 +2269,35 @@ where
                 }
             }
         };
-        let written = if matches!(first, Message::Text(_)) && !outbox.is_closed() {
-            // Drain up to `WRITE_BATCH_LIMIT - 1` immediately ready frames so
-            // streaming bursts flush in one TCP write without delaying pings
-            // or single interactive frames.
-            let mut batch: Option<Vec<Message>> = None;
-            let mut first = Some(first);
-            while batch.as_ref().map_or(1, Vec::len) < WRITE_BATCH_LIMIT && !outbox.is_closed() {
-                match outbox.try_recv() {
-                    Ok(event) => {
-                        if let Ok(text) = serde_json::to_string(&event) {
-                            let messages = batch.get_or_insert_with(|| {
-                                let mut v = Vec::with_capacity(WRITE_BATCH_LIMIT);
-                                if let Some(msg) = first.take() {
-                                    v.push(msg);
-                                }
-                                v
-                            });
-                            messages.push(Message::Text(text.into()));
-                        }
+        let written = match first {
+            Message::Text(text) if !outbox.is_closed() => {
+                // Take frames that are already waiting, so a burst goes out in
+                // one flush instead of one per frame. Pings still come first
+                // on the next turn. A frame taken here no longer counts
+                // against the socket's budget, so the batch is capped by bytes
+                // as well as count; one large frame goes out on its own.
+                let mut bytes = text.len();
+                let mut messages = vec![Message::Text(text)];
+                while messages.len() < WRITE_BATCH_LIMIT
+                    && bytes < WRITE_BATCH_BYTES
+                    && !outbox.is_closed()
+                {
+                    let Ok(event) = outbox.try_recv() else {
+                        break;
+                    };
+                    if let Ok(text) = serde_json::to_string(&event) {
+                        bytes += text.len();
+                        messages.push(Message::Text(text.into()));
                     }
-                    Err(_) => break,
+                }
+                if messages.len() == 1 {
+                    let message = messages.pop().expect("one message");
+                    write_one(&mut sink, message, &mut shutdown).await
+                } else {
+                    write_batch(&mut sink, messages, &mut shutdown).await
                 }
             }
-            match batch {
-                Some(messages) => write_batch(&mut sink, messages, &mut shutdown).await,
-                None => write_one(&mut sink, first.expect("first message"), &mut shutdown).await,
-            }
-        } else {
-            write_one(&mut sink, first, &mut shutdown).await
+            message => write_one(&mut sink, message, &mut shutdown).await,
         };
         match written {
             Written::Done => {}

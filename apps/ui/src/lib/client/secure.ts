@@ -59,6 +59,9 @@ const TICK_MS = 50;
  */
 const MIN_TICK_GAP_MS = 25;
 
+/** The tick when the engine has nothing scheduled (matches the native client). */
+const NO_DEADLINE_TICK_MS = 60_000;
+
 /**
  * The tick with no frames moving: the engine's probe interval, so a path is
  * still checked as often as the engine asks, but a connection left open all
@@ -1390,10 +1393,10 @@ export class SecureTransport implements Transport {
     } catch {
       return;
     }
-    if (deadline === undefined) {
-      this.stopTimer();
-      return;
-    }
+    // Nothing due: still tick now and then, as the native client does
+    // (`rein_transport::client`), so a state the engine forgot to schedule
+    // cannot leave the session stuck forever.
+    if (deadline === undefined) deadline = now + NO_DEADLINE_TICK_MS;
     const floor = this.lastTickAt > 0 ? this.lastTickAt + MIN_TICK_GAP_MS : now;
     const target = Math.max(deadline, floor);
     const delay = Math.max(0, Math.ceil(target - now));
