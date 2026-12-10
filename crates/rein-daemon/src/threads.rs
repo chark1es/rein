@@ -66,6 +66,35 @@ pub const BROADCAST_CAPACITY: usize = 512;
 /// 500 ms window a failed prompt waits for (`DEATH_DETAIL_WAIT`).
 const IDLE_DEATH_DETAIL_WAIT: Duration = Duration::from_millis(500);
 
+/// Environment keys only rein sets on a session: the MCP token that lets the
+/// harness reach rein's tools and the permission wiring. A proxy route never
+/// replaces them.
+const REIN_OWNED_ENV: [&str; 4] = [
+    rein_harness::ENV_MCP_AUTH_TOKEN,
+    rein_harness::ENV_MCP_BEARER_TOKEN,
+    rein_harness::ENV_PERMISSION_MODE,
+    rein_harness::ENV_PERMISSION_PROMPT_TOOL,
+];
+
+/// Adds a CLIProxyAPI route's environment to a session's overrides.
+///
+/// The route's values win for its own keys and nothing already there is
+/// removed: replacing the map dropped the session's MCP token, so a routed
+/// harness started without rein's tools. A route that names one of rein's own
+/// keys is ignored for that key.
+fn merge_proxy_env(
+    env: &mut std::collections::BTreeMap<String, String>,
+    proxy: std::collections::BTreeMap<String, String>,
+) {
+    for (key, value) in proxy {
+        if REIN_OWNED_ENV.contains(&key.as_str()) {
+            tracing::warn!(%key, "a proxy route named one of rein's own session variables; keeping rein's");
+            continue;
+        }
+        env.insert(key, value);
+    }
+}
+
 /// What a harness session needs to reach the daemon's MCP hub.
 #[derive(Clone, Debug)]
 pub struct McpSession {
@@ -15589,7 +15618,7 @@ impl Inner {
                 })
                 .and_then(|model| model.context_length);
             spec.model = applied.model;
-            spec.env_overrides = applied.env;
+            merge_proxy_env(&mut spec.env_overrides, applied.env);
         }
 
         // Memory never delays a start past the turn's one deadline: a late
@@ -24042,6 +24071,122 @@ mod tests {
         );
         assert!(hint.is_some());
         assert_eq!(sessions.get(), 0, "no session was started");
+    }
+
+    /// Hands every session the same loopback endpoint and a per-thread token.
+    struct FixedMcp;
+
+    impl McpSessionProvider for FixedMcp {
+        fn prepare(&self, _harness: HarnessKind, thread_id: &ThreadId) -> Option<McpSession> {
+            Some(McpSession {
+                endpoint: "http://127.0.0.1:47800/mcp".into(),
+                token: format!("tok-{}", thread_id.as_str()),
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn a_proxy_routed_session_keeps_its_mcp_token() {
+        let workspace = tempfile::tempdir().expect("tempdir");
+        let proxy_dir = tempfile::tempdir().expect("tempdir");
+        let proxy = Arc::new(
+            rein_proxy::ProxyService::open(
+                proxy_dir.path(),
+                Arc::new(rein_proxy::MemorySecretStore::new()),
+                rein_proxy::DEFAULT_CAPABILITY_TTL,
+            )
+            .expect("proxy"),
+        );
+        let profile = proxy
+            .add_profile(rein_protocol::ProxyProfileDraft {
+                name: "Team proxy".into(),
+                base_url: "http://127.0.0.1:9".into(),
+                management_key: None,
+                api_key: None,
+                access_keys: Vec::new(),
+                default: true,
+            })
+            .await
+            .expect("profile");
+        proxy
+            .set_harness_override(&profile.id, HarnessKind::ClaudeCode, true, None)
+            .await
+            .expect("toggle");
+        let (harness, mcp) = FakeHarness::new().with_mcp_injection();
+        let host = HostId::new("host_test");
+        let manager = open_test_manager(harness, host.clone()).await;
+        manager.set_proxy(proxy);
+        manager.set_mcp_provider(Arc::new(FixedMcp));
+        let mut events = manager.subscribe();
+
+        let mut request = new_thread(host, workspace.path(), "first");
+        request.model = "routed-model".into();
+        let created = manager.create_thread(request).await.expect("create");
+        assert_eq!(next_turn_status(&mut events).await, TurnStatus::Completed);
+
+        let injections = mcp.get();
+        assert_eq!(injections.len(), 1, "one session started");
+        let injection = &injections[0];
+        let expected_token = format!("tok-{}", created.thread_id.as_str());
+        assert_eq!(
+            injection.token.as_deref(),
+            Some(expected_token.as_str()),
+            "the routed session still carries rein's MCP token"
+        );
+        assert_eq!(
+            injection.endpoint.as_deref(),
+            Some("http://127.0.0.1:47800/mcp")
+        );
+        assert_eq!(
+            injection
+                .env
+                .get(rein_harness::ENV_ANTHROPIC_BASE_URL)
+                .map(String::as_str),
+            Some("http://127.0.0.1:9"),
+            "the proxy's route rides beside the token"
+        );
+        assert_eq!(
+            injection
+                .env
+                .get(rein_harness::ENV_ANTHROPIC_MODEL)
+                .map(String::as_str),
+            Some("routed-model")
+        );
+    }
+
+    #[test]
+    fn a_proxy_route_adds_its_env_without_replacing_reins_own() {
+        let mut env = std::collections::BTreeMap::from([
+            (
+                rein_harness::ENV_MCP_AUTH_TOKEN.to_owned(),
+                "session".to_owned(),
+            ),
+            ("SHARED".to_owned(), "before".to_owned()),
+        ]);
+        let proxy = std::collections::BTreeMap::from([
+            (
+                rein_harness::ENV_MCP_AUTH_TOKEN.to_owned(),
+                "from-proxy".to_owned(),
+            ),
+            (
+                rein_harness::ENV_PERMISSION_MODE.to_owned(),
+                "bypassPermissions".to_owned(),
+            ),
+            ("SHARED".to_owned(), "after".to_owned()),
+            ("ANTHROPIC_BASE_URL".to_owned(), "http://proxy".to_owned()),
+        ]);
+        merge_proxy_env(&mut env, proxy);
+        assert_eq!(
+            env,
+            std::collections::BTreeMap::from([
+                (
+                    rein_harness::ENV_MCP_AUTH_TOKEN.to_owned(),
+                    "session".to_owned()
+                ),
+                ("SHARED".to_owned(), "after".to_owned()),
+                ("ANTHROPIC_BASE_URL".to_owned(), "http://proxy".to_owned()),
+            ])
+        );
     }
 
     #[tokio::test]
