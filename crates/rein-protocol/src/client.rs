@@ -3595,6 +3595,31 @@ mod tests {
     }
 
     #[test]
+    fn an_agent_shown_image_needs_exactly_what_reading_the_thread_needs() {
+        // ADR-129: the image is part of the thread's messages, so it is never
+        // more open than the thread and its attachments, and never less.
+        let thread_id = ThreadId::new("th_images");
+        let resolve = ClientRequest::ResolveMessageImage {
+            thread_id: thread_id.clone(),
+            path: "/tmp/shot.png".into(),
+        };
+        let read = ClientRequest::GetThread {
+            thread_id,
+            since_seq: 0,
+            skip_summaries: false,
+        };
+        let blob = ClientRequest::GetBlob {
+            id: AttachmentId::from_content(b"x"),
+            range: None,
+            thumbnail: false,
+        };
+        assert_eq!(resolve.required_scope(), read.required_scope());
+        assert_eq!(resolve.required_scope(), blob.required_scope());
+        let json = serde_json::to_value(&resolve).unwrap();
+        assert_eq!(json["type"], "resolve_message_image");
+    }
+
+    #[test]
     fn forge_add_account_repository_hint_is_optional() {
         let without = serde_json::json!({
             "type": "forge_add_account",
