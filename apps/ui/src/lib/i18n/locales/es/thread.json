@@ -85,7 +85,6 @@
     "finished": "Terminado a las {{time}} · {{duration}} · {{tokens}} tokens · {{cost}} aprox."
   },
   "turn": {
-    "onHost": "en {{host}}",
     "actions": "Acciones del turno",
     "forkFromTurn": "Bifurcar desde este turno",
     "forkFromHere": "Bifurcar desde aquí",
@@ -106,7 +105,6 @@
     "failed": "El turno falló. No se ejecutó nada después.",
     "interrupted": "El turno se interrumpió. No se ejecutó nada después.",
     "paused": "En pausa desde las {{time}} · se pondrá al día al reconectar",
-    "live": "{{state}} · en vivo",
     "stopped": {
       "token_limit": "Detenido: el agente llegó a su límite de tokens.",
       "turn_limit": "Detenido: el agente llegó a su límite de solicitudes por turno."

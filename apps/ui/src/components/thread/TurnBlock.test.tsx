@@ -259,7 +259,7 @@ describe("TurnBlock", () => {
         staleAt={Date.now()}
       />,
     );
-    expect(markup).not.toContain("· live");
+    expect(markup).not.toContain("q-live-state");
     expect(markup).not.toContain("Stream paused");
   });
 
@@ -286,7 +286,7 @@ describe("TurnBlock", () => {
         onReply={() => {}}
       />,
     );
-    expect(markup).not.toContain("· live");
+    expect(markup).not.toContain("q-live-state");
   });
 
   it("keeps the live line for a turn the agent is working on", () => {
@@ -312,7 +312,10 @@ describe("TurnBlock", () => {
         onReply={() => {}}
       />,
     );
-    expect(markup).toContain("· live");
+    expect(markup).toContain("q-live-state");
+    expect(markup).toContain("Thinking");
+    expect(markup).not.toContain("live<");
+    expect(markup).not.toContain(`on ${summary.host}`);
   });
 });
 

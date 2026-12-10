@@ -15,7 +15,6 @@ import {
 } from "react";
 import { useTranslation } from "react-i18next";
 
-import { AgentGlyph } from "@/components/agent/AgentGlyph";
 import { ChipSelect } from "@/components/common/ChipSelect";
 import { ApprovalCard } from "@/components/thread/ApprovalCard";
 import { Markdown } from "@/components/thread/Markdown";
@@ -244,8 +243,7 @@ function SideChatView({ parent, side }: { parent: ThreadSummary; side: ThreadSum
             to the open thread's own card. */}
         <ApprovalCard threadId={side.thread_id} shortcuts={false} />
         {running ? (
-          <div className="q-live-line">
-            <AgentGlyph glyph={glyphForThread(side, online)} size={14} />
+          <div className="q-live-line q-live-state">
             <span>{glyphForThread(side, online).label}</span>
           </div>
         ) : null}

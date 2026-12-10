@@ -3,6 +3,14 @@
 All notable changes to rein are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses semantic versioning.
 
+## Unreleased
+
+### Changed
+
+- **A quieter turn header.** Each reply in a thread is headed by the harness and the time only; the
+  computer's name is no longer repeated on every turn. While the agent works, the line under the
+  reply just says what it is doing ("Thinking"), without the dot and "live".
+
 ## 2.4.0 — 2026-12-09
 
 rein connects to every computer on your account at once, with their threads in one inbox. A Welcome

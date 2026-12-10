@@ -85,7 +85,6 @@
     "finished": "完成于 {{time}} · {{duration}} · {{tokens}} token · 约 {{cost}}"
   },
   "turn": {
-    "onHost": "在 {{host}} 上",
     "actions": "回合操作",
     "forkFromTurn": "从此回合分叉",
     "forkFromHere": "从这里分叉",
@@ -106,7 +105,6 @@
     "failed": "该回合失败，之后的内容都没有运行。",
     "interrupted": "该回合被中断，之后的内容都没有运行。",
     "paused": "内容暂停于 {{time}} · 重新连接后会补上",
-    "live": "{{state}} · 实时",
     "stopped": {
       "token_limit": "已停止：智能体达到了 token 上限。",
       "turn_limit": "已停止：智能体达到了回合请求上限。"
