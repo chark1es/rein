@@ -10,7 +10,7 @@
 //! server. The service account private key is never logged or serialised.
 
 use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use base64::Engine as _;
@@ -31,6 +31,19 @@ struct ServiceAccount {
     project_id: String,
     client_email: String,
     private_key: String,
+    #[serde(skip)]
+    signing_key: OnceLock<RsaPrivateKey>,
+}
+
+impl ServiceAccount {
+    fn signing_key(&self) -> Result<&RsaPrivateKey, String> {
+        if let Some(key) = self.signing_key.get() {
+            return Ok(key);
+        }
+        let parsed = RsaPrivateKey::from_pkcs8_pem(&self.private_key)
+            .map_err(|error| format!("service account key is not PKCS#8 PEM: {error}"))?;
+        Ok(self.signing_key.get_or_init(|| parsed))
+    }
 }
 
 impl std::fmt::Debug for ServiceAccount {
@@ -307,7 +320,8 @@ impl FcmClient {
                 .http
                 .post(&url)
                 .bearer_auth(&token)
-                .json(&body)
+                .header("content-type", "application/json")
+                .body(encoded.clone())
                 .send()
                 .await;
             let response = match response {
@@ -331,7 +345,10 @@ impl FcmClient {
             }
             if status.as_u16() == 401 && !reauthorised {
                 reauthorised = true;
-                *self.token.lock().await = None;
+                let mut cached = self.token.lock().await;
+                if cached.as_ref().is_some_and(|entry| entry.value == token) {
+                    *cached = None;
+                }
                 continue;
             }
             if is_unregistered(status.as_u16(), &text) {
@@ -351,15 +368,17 @@ impl FcmClient {
     }
 
     /// Returns a cached token until shortly before it expires.
+    ///
+    /// Holds the token mutex across the OAuth2 exchange so concurrent alerts
+    /// arriving right after expiry share a single token refresh instead of
+    /// stampeding the token endpoint.
     async fn access_token(&self, account: &ServiceAccount) -> Result<String, SendError> {
+        let mut cached = self.token.lock().await;
         let now = Utc::now();
+        if let Some(entry) = cached.as_ref()
+            && entry.expires_at > now + chrono::Duration::seconds(60)
         {
-            let cached = self.token.lock().await;
-            if let Some(cached) = cached.as_ref()
-                && cached.expires_at > now + chrono::Duration::seconds(60)
-            {
-                return Ok(cached.value.clone());
-            }
+            return Ok(entry.value.clone());
         }
         let assertion = sign_assertion(account, now).map_err(SendError::Failed)?;
         let response = self
@@ -390,7 +409,7 @@ impl FcmClient {
         } else {
             3600
         };
-        *self.token.lock().await = Some(CachedToken {
+        *cached = Some(CachedToken {
             value: body.access_token.clone(),
             expires_at: now + chrono::Duration::seconds(expires_in),
         });
@@ -454,8 +473,7 @@ fn sign_assertion(account: &ServiceAccount, now: DateTime<Utc>) -> Result<String
         Ok(URL_SAFE_NO_PAD.encode(bytes))
     };
     let unsigned = format!("{}.{}", encode(&header)?, encode(&claims)?);
-    let key = RsaPrivateKey::from_pkcs8_pem(&account.private_key)
-        .map_err(|error| format!("service account key is not PKCS#8 PEM: {error}"))?;
+    let key = account.signing_key()?;
     let digest = Sha256::digest(unsigned.as_bytes());
     let signature = key
         .sign(Pkcs1v15Sign::new::<Sha256>(), &digest)
@@ -704,6 +722,7 @@ mod tests {
                 project_id: "demo".to_string(),
                 client_email: "relay@demo.iam.gserviceaccount.test".to_string(),
                 private_key: String::new(),
+                signing_key: OnceLock::new(),
             }),
             token_url: "http://127.0.0.1:1/token".to_string(),
             endpoint: "http://127.0.0.1:1".to_string(),

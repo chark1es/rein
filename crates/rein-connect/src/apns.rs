@@ -248,7 +248,10 @@ impl ApnsClient {
                 && !refreshed
             {
                 refreshed = true;
-                *self.jwt.lock().await = None;
+                let mut cached = self.jwt.lock().await;
+                if cached.as_ref().is_some_and(|entry| entry.value == jwt) {
+                    *cached = None;
+                }
                 continue;
             }
             if is_unregistered(status.as_u16(), reason.as_deref()) {
@@ -269,19 +272,17 @@ impl ApnsClient {
 
     /// Returns a cached provider token until shortly before Apple's ceiling.
     async fn provider_token(&self, key: &ApnsKey) -> Result<String, SendError> {
+        let mut cached = self.jwt.lock().await;
         let now = Utc::now();
+        if let Some(entry) = cached.as_ref()
+            && entry.expires_at > now + chrono::Duration::seconds(60)
         {
-            let cached = self.jwt.lock().await;
-            if let Some(cached) = cached.as_ref()
-                && cached.expires_at > now + chrono::Duration::seconds(60)
-            {
-                return Ok(cached.value.clone());
-            }
+            return Ok(entry.value.clone());
         }
         let value = sign_provider_token(key, now).map_err(SendError::Failed)?;
         self.signings
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        *self.jwt.lock().await = Some(CachedJwt {
+        *cached = Some(CachedJwt {
             value: value.clone(),
             expires_at: now + JWT_LIFETIME,
         });
