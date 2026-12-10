@@ -501,7 +501,6 @@ function TurnBlockView({
           size={14}
         />
         <b>{harnessLabel(turnHarness)}</b>
-        <span>{t("turn.onHost", { host: summary.host })}</span>
         <span>·</span>
         <span className="q-num">{absoluteTime(turn.startedAt)}</span>
         {forkTurnId ? (
@@ -521,9 +520,10 @@ function TurnBlockView({
           <span>{t("turn.paused", { time: absoluteTime(new Date(staleAt).toISOString()) })}</span>
         </div>
       ) : live ? (
-        <div className="q-live-line">
-          <AgentGlyph glyph={glyph} size={14} />
-          <span>{t("turn.live", { state: glyph.label })}</span>
+        // Just what the agent is doing ("Thinking"): the composer already
+        // shows that the turn is running.
+        <div className="q-live-line q-live-state">
+          <span>{glyph.label}</span>
         </div>
       ) : null}
 

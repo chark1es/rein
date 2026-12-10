@@ -187,7 +187,8 @@ describe("the thread view in another language", () => {
     expect(limited).toContain("使用量の上限に達しました。");
     expect(limited).toContain("自動再開はオフです。手動で再開してください。");
     expect(limited).toContain("（完了）");
-    expect(limited).toContain("host_1 上");
+    // The turn header names the harness only; the host is not repeated per turn.
+    expect(limited).not.toContain("host_1");
   });
 
   it("pluralises tool results and formats their numbers for the language", async () => {
