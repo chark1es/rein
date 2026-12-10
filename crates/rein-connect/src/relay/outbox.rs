@@ -594,6 +594,39 @@ impl PeerSender {
         }
     }
 
+    /// Fast path for routing a `Data` frame without recomputing `frame_cost`
+    /// or losing the frame when the peer is gone or drops it.
+    ///
+    /// Returns `Ok(Enqueued::Queued)` when queued, `Ok(Enqueued::Dropped)`
+    /// along with the frame when the peer's data budget is full (returned as
+    /// `Err((Enqueued::Dropped, frame))`), or `Err((Enqueued::Gone, frame))`
+    /// when the socket is gone.
+    pub fn try_send_data(
+        &self,
+        frame: RelayFrame,
+    ) -> std::result::Result<(), (Enqueued, RelayFrame)> {
+        if self.is_closed() {
+            return Err((Enqueued::Gone, frame));
+        }
+        let cost = frame_cost(&frame);
+        if !self.budget.try_charge(cost) {
+            return Err((Enqueued::Dropped, frame));
+        }
+        match self.ordered.send(Queued {
+            event: RelayServerEvent::Frame { frame },
+            held: Held::Data(cost),
+        }) {
+            Ok(()) => Ok(()),
+            Err(mpsc::error::SendError(queued)) => {
+                self.budget.release_held(&queued.held);
+                let RelayServerEvent::Frame { frame } = queued.event else {
+                    unreachable!("try_send_data only sends frames")
+                };
+                Err((Enqueued::Gone, frame))
+            }
+        }
+    }
+
     /// Queues an ordered event whose room is already held.
     fn commit(&self, event: RelayServerEvent, held: Held) -> Enqueued {
         match self.ordered.send(Queued { event, held }) {

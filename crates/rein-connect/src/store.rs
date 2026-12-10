@@ -3141,6 +3141,33 @@ impl Store {
         Ok(())
     }
 
+    /// Moves a batch of online devices' `last_seen_at` forward in one round-trip.
+    pub async fn touch_presence_batch(&self, updates: &[(Uuid, DateTime<Utc>)]) -> Result<()> {
+        if updates.is_empty() {
+            return Ok(());
+        }
+        if updates.len() == 1 {
+            return self.touch_presence(updates[0].0, updates[0].1).await;
+        }
+        let mut device_ids = Vec::with_capacity(updates.len());
+        let mut timestamps = Vec::with_capacity(updates.len());
+        for (device_id, at) in updates {
+            device_ids.push(*device_id);
+            timestamps.push(*at);
+        }
+        sqlx::query(
+            "UPDATE presence AS p
+             SET last_seen_at = GREATEST(p.last_seen_at, v.last_seen_at), updated_at = now()
+             FROM UNNEST($1::uuid[], $2::timestamptz[]) AS v(device_id, last_seen_at)
+             WHERE p.device_id = v.device_id AND p.status = 'online'",
+        )
+        .bind(&device_ids)
+        .bind(&timestamps)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
     /// When the relay last heard from a device, if it ever connected.
     pub async fn presence_last_seen(&self, device_id: Uuid) -> Result<Option<DateTime<Utc>>> {
         Ok(
