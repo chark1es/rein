@@ -3,7 +3,14 @@
 All notable changes to rein are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses semantic versioning.
 
-## Unreleased
+## 2.4.0 — 2026-12-09
+
+rein connects to every computer on your account at once, with their threads in one inbox. A Welcome
+page gets a new computer ready, a headless one is set up with one command and approved from your
+phone, and the phone app now takes interface fixes without waiting for store review. Threads work
+like an inbox, the composer is the same everywhere, and running threads survive restarts. The
+daemon no longer hangs on git, and the daemon, relay and app all use far less memory and CPU when
+left running for days.
 
 ### Added
 

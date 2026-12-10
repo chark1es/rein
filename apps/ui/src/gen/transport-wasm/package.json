@@ -2,7 +2,7 @@
   "name": "rein-transport-wasm",
   "type": "module",
   "description": "wasm-bindgen wrapper around the rein encrypted multipath transport",
-  "version": "2.3.0",
+  "version": "2.4.0",
   "license": "MIT",
   "repository": {
     "type": "git",
