@@ -32,6 +32,7 @@ All notable changes to rein are recorded here. The format follows
   folder with its version, and keeps the one you choose; the others are set aside, never deleted.
 
 ### Fixed
+
 - **Threads routed through a CLIProxyAPI profile have rein's tools again.** The session was started
   without its MCP token, so Claude Code reported "Dynamic Client Registration rejected" and Codex,
   OpenCode and ACP agents quietly lost rein's tools. The proxy's settings are now added beside the
