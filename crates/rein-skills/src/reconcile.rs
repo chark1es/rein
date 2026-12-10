@@ -2124,4 +2124,40 @@ printf '[\n {"name": "%s", "status": "installed", "path": "%s"}\n]\n' "$name" "$
         service.sync_now().await.unwrap();
         assert_eq!(pushes(), 2, "and then nothing is left to push");
     }
+
+    // R1 P2-7: without links (Windows without Developer Mode) a plain
+    // folder skill still turns off and on again intact, each harness seeing
+    // it once.
+    #[tokio::test]
+    async fn without_links_a_folder_skill_round_trips() {
+        let mut home = home().await;
+        home.service.links = false;
+        write_skill(&home.claude("notes"), "notes", "mine");
+        std::fs::write(home.claude("notes").join("extra.txt"), "byte for byte").unwrap();
+        home.rescan().await;
+        round_trip(&home, "notes").await;
+        assert_eq!(
+            std::fs::read_to_string(home.claude("notes").join("extra.txt")).unwrap(),
+            "byte for byte"
+        );
+        assert!(!is_link(&home.claude("notes")));
+        assert!(home.service.list().await.unwrap().disabled.is_empty());
+    }
+
+    // R1 P2-7: without links, an npx install (its own link included) turns
+    // off and on again and comes back exactly as the CLI made it.
+    #[tokio::test]
+    async fn without_links_an_npx_skill_round_trips() {
+        let mut home = home().await;
+        home.service.links = false;
+        home.npx_install("unslop", "v1");
+        home.rescan().await;
+        round_trip(&home, "unslop").await;
+        assert!(
+            is_link(&home.claude("unslop")),
+            "the CLI's own link is back"
+        );
+        assert!(home.shared("unslop").is_dir());
+        assert!(home.service.list().await.unwrap().disabled.is_empty());
+    }
 }
