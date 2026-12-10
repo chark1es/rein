@@ -558,11 +558,12 @@
       "git": "Git · {{url}}",
       "gitAt": "Git · {{url}} @ {{commit}}",
       "harness": "Imported from {{harness}}",
-      "connect": "Synced registry"
+      "connect": "Synced registry",
+      "skillsSh": "skills.sh · {{package}} ({{skill}})"
     },
     "add": {
       "title": "Add a skill",
-      "description": "rein copies the bundle into each harness's skill directory and keeps the registry row. The original folder is never modified.",
+      "description": "rein places the skill so every harness on this computer loads it once, and syncs it to your other computers. The original is never modified.",
       "source": "Source",
       "sourceLabel": "Skill source",
       "folder": "Folder",
@@ -573,15 +574,26 @@
       "commitHint": "Defaults to HEAD",
       "subdir": "Subdirectory",
       "nameOverride": "Name override",
-      "installFor": "Install for",
-      "installForOne": "Install for {{harness}}",
-      "notDetected": "not detected",
       "adding": "Adding…",
       "submit": "Add skill",
       "problems": {
-        "noHarness": "Pick at least one harness. A skill is only useful where a harness can read it.",
         "noFolder": "Enter the folder that contains SKILL.md.",
-        "noRepo": "Enter a git repository URL."
+        "noRepo": "Enter a git repository URL.",
+        "noPackage": "Enter a package, like owner/repo.",
+        "badPackage": "rein can't install from that. Use owner/repo, a GitHub link, or a command from skills.sh.",
+        "pickOne": "Pick at least one skill from the list."
+      },
+      "skillsShTab": "skills.sh",
+      "skillsSh": {
+        "field": "Package or command",
+        "hint": "owner/repo, owner/repo@skill, a GitHub link, or a command copied from skills.sh.",
+        "willInstall": "Installs {{skills}} from {{package}}.",
+        "willInstallPackage": "Installs from {{package}}. If it has several skills, list them and pick.",
+        "list": "List skills",
+        "listing": "Listing…",
+        "noneListed": "No skills were found in this package.",
+        "pick": "Skills to install",
+        "installing": "Installing…"
       }
     },
     "import": {
@@ -618,15 +630,8 @@
       "version": "Version",
       "source": "Source",
       "updated": "Updated",
-      "installs": "Installs",
+      "installs": "Harnesses",
       "thisMachine": "This machine",
-      "state": "State",
-      "path": "Path",
-      "enabled": "Enabled",
-      "disabled": "Disabled",
-      "managed": "managed",
-      "userCopy": "user copy",
-      "notInstalled": "Not installed",
       "compareTitle": "Compare versions",
       "compareAside": "Path-by-path digest diff",
       "fromVersion": "From version",
@@ -641,12 +646,21 @@
         "modified": "Modified"
       },
       "removeTitle": "Remove {{name}}?",
-      "removeBody": "The registry row and every rein-managed copy are deleted. A user-owned copy with the same name stays where it is.",
+      "removeBody": "rein deletes the copies and links it made. Folders that you or another tool made are moved aside, where you can restore them.",
       "removeSkill": "Remove skill",
       "problems": {
         "compare": "These versions could not be compared.",
         "remove": "The skill is still in the registry."
-      }
+      },
+      "onFor": "On for {{harness}}",
+      "readsFrom": "Reads {{path}} ({{place}})",
+      "notSeen": "Doesn't see it yet",
+      "seenTimes_one": "Loads it from {{count, number}} folder",
+      "seenTimes_other": "Loads it from {{count, number}} folders",
+      "olderVersion": "Reads v{{version}}; rein has v{{current}}",
+      "stillSees": "Still sees it, because it also reads another harness's folder",
+      "copyFallback": "A copy, because links don't work on this computer (on Windows they need Developer Mode)",
+      "notOnThisComputer": "Not installed on this computer"
     }
   }
 }

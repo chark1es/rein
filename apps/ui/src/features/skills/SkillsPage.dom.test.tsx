@@ -1,7 +1,8 @@
 // @vitest-environment jsdom
-import { act, cleanup, render, screen } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
 
+import type { HarnessKind, SkillDuplicate, SkillInventory, SkillPlace, SkillSummary } from "@/gen";
 import { getState, store } from "@/lib/store/appStore";
 import { expectSkeletonLoad } from "@/test/loading";
 import { installPopupStubs } from "@/test/popups";
@@ -50,5 +51,220 @@ describe("the Skills page while the registry is read", () => {
     // A fixed height equal to the summary's 18 px line, not the `lh` unit.
     expect(summary?.className).toContain("h-4.5");
     expect(summary?.className).not.toMatch(/lh/);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// One switch per skill (ADR-130)
+// ---------------------------------------------------------------------------
+
+function npxSkill(enabled: boolean): SkillSummary {
+  const from = (harness: HarnessKind): SkillPlace => ({
+    path:
+      harness === "claude_code"
+        ? "/home/atlas/.claude/skills/unslop"
+        : "/home/atlas/.agents/skills/unslop",
+    kind: harness === "claude_code" ? "link" : "shared",
+    owner: "skills_sh",
+    version: "4e572d0",
+    modified_at: null,
+    harnesses: [harness],
+  });
+  return {
+    id: "sk_unslop",
+    name: "unslop",
+    description: "Make prose plain.",
+    version: "4e572d0",
+    source: { type: "skills_sh", package: "owner/repo", skill: "unslop", skill_path: null },
+    total_bytes: 2048,
+    updated_at: "2026-12-09T10:00:00.000Z",
+    installs: (["claude_code", "codex"] as HarnessKind[]).map((harness) => ({
+      harness,
+      installed: enabled,
+      managed: false,
+      enabled,
+      version: enabled ? "4e572d0" : null,
+      path: enabled ? from(harness).path : null,
+      from: enabled ? from(harness) : null,
+      seen: enabled ? 1 : 0,
+      copy_fallback: false,
+    })),
+    conflicts: 0,
+    skills_sh: "owner/repo",
+  };
+}
+
+function page(skills: SkillSummary[], duplicates: SkillDuplicate[] = []): SkillInventory {
+  return {
+    skills,
+    harnesses: (["claude_code", "codex"] as HarnessKind[]).map((harness) => ({
+      harness,
+      detected: true,
+      user_root: `/home/atlas/.${harness === "codex" ? "codex" : "claude"}/skills`,
+      project_root: null,
+      also_reads: [],
+      reads: [`/home/atlas/.${harness === "codex" ? "codex" : "claude"}/skills`],
+    })),
+    sync: {
+      state: "synced",
+      last_sync: new Date().toISOString(),
+      pushed: 0,
+      pulled: 0,
+      conflicts: 0,
+      etag: null,
+      message: null,
+      hint: null,
+    },
+    managed: false,
+    managed_labs: false,
+    disabled: [],
+    shared_root: "/home/atlas/.agents/skills",
+    links: true,
+    duplicates,
+    twins: [],
+  };
+}
+
+describe("the Skills list", () => {
+  it("turns a skill installed with npx skills off and on again with one switch", async () => {
+    const sent: unknown[] = [];
+    let on = true;
+    setSkillsRequesterForTests((request) => {
+      sent.push(request);
+      if (request.type === "skills_list") {
+        return Promise.resolve({ type: "skills", inventory: page([npxSkill(on)]) });
+      }
+      if (request.type === "skills_set_on") {
+        on = request.on;
+        return Promise.resolve({ type: "skill_added", skill: npxSkill(on) });
+      }
+      return Promise.resolve({ type: "skill_conflicts", conflicts: [] });
+    });
+    await act(async () => {
+      render(<SkillsPage />);
+    });
+    const main = screen.getByRole("main", { name: "Skills" });
+    expect(main.textContent).toContain("1 skill · for Claude Code and Codex");
+    expect(main.textContent).toContain("skills.sh · owner/repo");
+    expect(main.textContent).toContain("Synced");
+    // Sync runs by itself: no button for it.
+    expect(screen.queryByRole("button", { name: /Sync now/ })).toBeNull();
+    // No per-harness menu on the row.
+    expect(screen.queryByRole("button", { name: /Harnesses for/ })).toBeNull();
+
+    const toggle = screen.getByRole("switch", { name: "unslop on this computer" });
+    expect(toggle.getAttribute("aria-checked")).toBe("true");
+    await act(async () => {
+      fireEvent.click(toggle);
+    });
+    expect(sent).toContainEqual({
+      type: "skills_set_on",
+      host: "atlas",
+      skill_id: "sk_unslop",
+      on: false,
+    });
+    expect(
+      screen.getByRole("switch", { name: "unslop on this computer" }).getAttribute("aria-checked"),
+    ).toBe("false");
+    await act(async () => {
+      fireEvent.click(screen.getByRole("switch", { name: "unslop on this computer" }));
+    });
+    expect(
+      sent.filter((request) => (request as { type: string }).type === "skills_set_on"),
+    ).toHaveLength(2);
+    expect(
+      screen.getByRole("switch", { name: "unslop on this computer" }).getAttribute("aria-checked"),
+    ).toBe("true");
+  });
+
+  it("names a duplicate and keeps the chosen folder", async () => {
+    const duplicate: SkillDuplicate = {
+      name: "unslop",
+      skill_id: "sk_unslop",
+      harnesses: ["codex"],
+      same_version: false,
+      places: [
+        {
+          path: "/home/atlas/.agents/skills/unslop",
+          kind: "shared",
+          owner: "skills_sh",
+          version: "4e572d0",
+          modified_at: null,
+          harnesses: ["codex"],
+        },
+        {
+          path: "/home/atlas/.codex/skills/unslop",
+          kind: "copy",
+          owner: "rein",
+          version: "81cdc0a",
+          modified_at: null,
+          harnesses: ["codex"],
+        },
+      ],
+    };
+    const sent: unknown[] = [];
+    setSkillsRequesterForTests((request) => {
+      sent.push(request);
+      if (request.type === "skills_list") {
+        return Promise.resolve({ type: "skills", inventory: page([npxSkill(true)], [duplicate]) });
+      }
+      if (request.type === "skills_resolve_duplicate") {
+        return Promise.resolve({ type: "skills", inventory: page([npxSkill(true)]) });
+      }
+      return Promise.resolve({ type: "skill_conflicts", conflicts: [] });
+    });
+    await act(async () => {
+      render(<SkillsPage />);
+    });
+    const main = screen.getByRole("main", { name: "Skills" });
+    expect(main.textContent).toContain("unslop is loaded more than once by Codex");
+    expect(main.textContent).toContain("~/.codex/skills/unslop");
+    expect(main.textContent).toContain("copy · placed by rein · v81cdc0");
+    expect(main.textContent).toContain("shared folder · npx skills · v4e572d · recommended");
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Keep selected" }));
+    });
+    expect(sent).toContainEqual({
+      type: "skills_resolve_duplicate",
+      host: "atlas",
+      name: "unslop",
+      keep_path: "/home/atlas/.agents/skills/unslop",
+    });
+    expect(main.textContent).not.toContain("loaded more than once");
+  });
+
+  it("keeps the per-harness choice in the details dialog", async () => {
+    const sent: unknown[] = [];
+    setSkillsRequesterForTests((request) => {
+      sent.push(request);
+      if (request.type === "skills_list") {
+        return Promise.resolve({ type: "skills", inventory: page([npxSkill(true)]) });
+      }
+      if (request.type === "skills_set_enabled") {
+        return Promise.resolve({ type: "skill_added", skill: npxSkill(true) });
+      }
+      return Promise.resolve({ type: "skill_conflicts", conflicts: [] });
+    });
+    await act(async () => {
+      render(<SkillsPage />);
+    });
+    await act(async () => {
+      fireEvent.click(screen.getByText("unslop"));
+    });
+    const dialog = await screen.findByRole("dialog");
+    expect(dialog.textContent).toContain("Reads ~/.claude/skills/unslop (link · npx skills)");
+    expect(dialog.textContent).toContain(
+      "Reads ~/.agents/skills/unslop (shared folder · npx skills)",
+    );
+    await act(async () => {
+      fireEvent.click(screen.getByRole("checkbox", { name: "On for Claude Code" }));
+    });
+    expect(sent).toContainEqual({
+      type: "skills_set_enabled",
+      host: "atlas",
+      skill_id: "sk_unslop",
+      harness: "claude_code",
+      enabled: false,
+    });
   });
 });

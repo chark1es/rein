@@ -545,11 +545,12 @@
       "git": "Git · {{url}}",
       "gitAt": "Git · {{url}} @ {{commit}}",
       "harness": "从 {{harness}} 导入",
-      "connect": "已同步的注册表"
+      "connect": "已同步的注册表",
+      "skillsSh": "skills.sh · {{package}}（{{skill}}）"
     },
     "add": {
       "title": "添加技能",
-      "description": "rein 会把技能包复制到每个 harness 的技能目录中，并保留注册表记录。原始文件夹不会被修改。",
+      "description": "rein 会放置技能，让这台电脑上的每个 harness 都只加载一次，并同步到你的其他电脑。原文件不会被修改。",
       "source": "来源",
       "sourceLabel": "技能来源",
       "folder": "文件夹",
@@ -560,15 +561,26 @@
       "commitHint": "默认为 HEAD",
       "subdir": "子目录",
       "nameOverride": "覆盖名称",
-      "installFor": "安装到",
-      "installForOne": "安装到 {{harness}}",
-      "notDetected": "未检测到",
       "adding": "正在添加…",
       "submit": "添加技能",
       "problems": {
-        "noHarness": "请至少选择一个 harness。技能只有在 harness 能读取它的地方才有用。",
         "noFolder": "请输入包含 SKILL.md 的文件夹。",
-        "noRepo": "请输入 git 仓库 URL。"
+        "noRepo": "请输入 git 仓库 URL。",
+        "noPackage": "请输入一个包，例如 owner/repo。",
+        "badPackage": "rein 无法从这里安装。请使用 owner/repo、GitHub 链接或 skills.sh 上的命令。",
+        "pickOne": "请从列表中至少选择一个技能。"
+      },
+      "skillsShTab": "skills.sh",
+      "skillsSh": {
+        "field": "包或命令",
+        "hint": "owner/repo、owner/repo@skill、GitHub 链接，或从 skills.sh 复制的命令。",
+        "willInstall": "将从 {{package}} 安装 {{skills}}。",
+        "willInstallPackage": "将从 {{package}} 安装。如果其中有多个技能，请先列出再选择。",
+        "list": "列出技能",
+        "listing": "正在列出…",
+        "noneListed": "这个包里没有找到技能。",
+        "pick": "要安装的技能",
+        "installing": "正在安装…"
       }
     },
     "import": {
@@ -603,15 +615,8 @@
       "version": "版本",
       "source": "来源",
       "updated": "更新时间",
-      "installs": "安装",
+      "installs": "harness",
       "thisMachine": "这台机器",
-      "state": "状态",
-      "path": "路径",
-      "enabled": "已启用",
-      "disabled": "已停用",
-      "managed": "已托管",
-      "userCopy": "用户副本",
-      "notInstalled": "未安装",
       "compareTitle": "比较版本",
       "compareAside": "逐路径的摘要对比",
       "fromVersion": "起始版本",
@@ -626,12 +631,20 @@
         "modified": "修改"
       },
       "removeTitle": "移除 {{name}}？",
-      "removeBody": "注册表记录和每个由 rein 管理的副本都会被删除。同名的用户自有副本保持不变。",
+      "removeBody": "rein 会删除它创建的副本和链接。你或其他 harness 创建的文件夹会被移到一旁，之后可以恢复。",
       "removeSkill": "移除技能",
       "problems": {
         "compare": "无法比较这两个版本。",
         "remove": "这个技能仍在注册表中。"
-      }
+      },
+      "onFor": "为 {{harness}} 开启",
+      "readsFrom": "读取 {{path}}（{{place}}）",
+      "notSeen": "暂时还看不到",
+      "seenTimes_other": "从 {{count, number}} 个文件夹加载",
+      "olderVersion": "读取的是 v{{version}}；rein 中是 v{{current}}",
+      "stillSees": "仍能看到，因为它也读取另一个 harness 的文件夹",
+      "copyFallback": "这是副本，因为这台电脑上无法创建链接（在 Windows 上需要开启开发者模式）",
+      "notOnThisComputer": "这台电脑上没有安装"
     }
   }
 }

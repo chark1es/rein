@@ -111,8 +111,6 @@
     "rescan": "再スキャンして、もう一度お試しください。",
     "resolveFailed": "{{name}} の競合を解決できませんでした。",
     "stillOpen": "まだ解決されていません。",
-    "syncFailed": "スキルを同期できませんでした。",
-    "localStillWork": "ローカルのスキルは引き続き使えます。",
     "compareFailed": "それらのバージョンを比較できませんでした。",
     "pickVersions": "レジストリに残っているバージョンを 2 つ選んでください。",
     "restoreKept_other": "{{count, number}} 件のスキルは移動したままです",
@@ -123,7 +121,10 @@
       "restore": "{{name}} を元に戻せませんでした。",
       "import": "{{name}} を取り込めませんでした。",
       "delete": "{{name}} を削除できませんでした。"
-    }
+    },
+    "turnOnFailed": "{{name}} をオンにできませんでした。",
+    "turnOffFailed": "{{name}} をオフにできませんでした。",
+    "duplicateFailed": "重複している {{name}} を修正できませんでした。"
   },
   "guest": {
     "settingsFailed": "ゲストリンクを変更できませんでした",

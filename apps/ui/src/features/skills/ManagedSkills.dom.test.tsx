@@ -43,6 +43,10 @@ const managedInventory: SkillInventory = {
   managed: true,
   managed_labs: true,
   disabled: [],
+  shared_root: null,
+  links: true,
+  duplicates: [],
+  twins: [],
 };
 
 describe("managed-mode dialogs", () => {

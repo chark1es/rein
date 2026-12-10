@@ -204,10 +204,11 @@ describe("the library pages in other languages", () => {
 
     render(<SkillsPage />);
     const text = screen.getByRole("main", { name: "スキル" }).textContent ?? "";
-    expect(text).toContain("インストール済みのスキル");
-    expect(text).toContain("すべての harness");
-    expect(text).toContain("競合 2 件");
+    expect(text).toContain("1 件のスキル · Codex 用");
+    expect(text).toContain("Codex で見つかりました");
     expect(text).toContain("Review a diff before it lands.");
+    // One switch per skill, named in Japanese; no per-harness menu.
+    expect(screen.getByRole("switch", { name: "このコンピューターでの review" })).toBeTruthy();
     // Managed mode is a Labs feature and the switch is off by default.
     expect(text).not.toContain("スキルフォルダーを rein で管理");
     expect(text).not.toMatch(/Installed skills|harnesses|Manage skill folders|conflicts|Sync now/);
@@ -257,10 +258,14 @@ describe("the library pages in other languages", () => {
     await act(() => setLocalePreference("es"));
 
     render(<SkillsPage />);
-    const text = screen.getByText("Sin sesión").closest(".q-banner")?.textContent ?? "";
-    expect(text).toContain("Sin sesión");
+    const text =
+      screen.getByRole("main", { name: "Skills" }).querySelector(".q-skill-sync")?.textContent ??
+      "";
+    expect(text).toContain("rein-connect");
     expect(text).toContain("reind login --connect");
     expect(text).not.toContain("not signed in");
+    // Sync runs on its own: there is no button for it.
+    expect(screen.queryByRole("button", { name: /Sincronizar/ })).toBeNull();
   });
 
   it("shows the offline banner, not the signed-out one, while the app is offline", async () => {
@@ -289,8 +294,8 @@ describe("the library pages in other languages", () => {
     try {
       render(<SkillsPage />);
       const text = screen.getByRole("main", { name: "Skills" }).textContent ?? "";
-      expect(text).toContain("Local skills keep working; sync resumes when the daemon is online.");
-      expect(text).not.toContain("Not signed in");
+      expect(text).toContain("This app is offline.");
+      expect(text).not.toContain("isn't signed in");
     } finally {
       mock.app.connection = { status: "online" };
     }

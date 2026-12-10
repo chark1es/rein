@@ -9,14 +9,18 @@ import {
   addSkill,
   applySkillEvent,
   getSkillsState,
+  isSkillOn,
   loadSkills,
   removeSkill,
   resetSkillsStore,
   resolveSkillConflict,
+  resolveSkillDuplicate,
   setManagedSkillsLabs,
   setSkillEnabled,
+  setSkillOn,
   setSkillsManaged,
   setSkillsRequesterForTests,
+  skillNeedsAttention,
 } from "./store";
 
 const source: SkillSource = { type: "local_folder", path: "/home/atlas/skills/review" };
@@ -38,6 +42,9 @@ function skill(patch: Partial<SkillSummary> = {}): SkillSummary {
         enabled: true,
         version: "abc123",
         path: "/home/atlas/.claude/skills/review",
+        from: null,
+        seen: 1,
+        copy_fallback: false,
       },
       {
         harness: "codex",
@@ -46,9 +53,13 @@ function skill(patch: Partial<SkillSummary> = {}): SkillSummary {
         enabled: true,
         version: "abc123",
         path: "/home/atlas/.codex/skills/review",
+        from: null,
+        seen: 1,
+        copy_fallback: false,
       },
     ],
     conflicts: 0,
+    skills_sh: null,
     ...patch,
   };
 }
@@ -63,6 +74,7 @@ function inventory(skills: SkillSummary[] = [skill()]): SkillInventory {
         user_root: "/home/atlas/.claude/skills",
         project_root: ".claude/skills",
         also_reads: [],
+        reads: ["/home/atlas/.claude/skills"],
       },
       {
         harness: "codex",
@@ -70,12 +82,17 @@ function inventory(skills: SkillSummary[] = [skill()]): SkillInventory {
         user_root: "/home/atlas/.codex/skills",
         project_root: ".codex/skills",
         also_reads: [],
+        reads: ["/home/atlas/.codex/skills", "/home/atlas/.agents/skills"],
       },
     ],
     sync: null,
     managed: false,
     managed_labs: false,
     disabled: [],
+    shared_root: "/home/atlas/.agents/skills",
+    links: true,
+    duplicates: [],
+    twins: [],
   };
 }
 
@@ -428,5 +445,76 @@ describe("Skills store", () => {
     expect(sent).toEqual([{ type: "skills_set_managed_labs", host: "atlas", enabled: true }]);
     expect(getSkillsState().inventory?.managed_labs).toBe(true);
     expect(getSkillsState().pending.labs).toBeUndefined();
+  });
+
+  // One switch per skill (ADR-130): off moves at once and the daemon's
+  // answer wins; a refusal puts the switch back and says why.
+  it("turns a whole skill off at once and back on", async () => {
+    setSkillsRequesterForTests((request) =>
+      request.type === "skills_list"
+        ? ok({ type: "skills", inventory: inventory() })
+        : ok({ type: "skill_conflicts", conflicts: [] }),
+    );
+    await loadSkills();
+    let resolve: (value: ResponseBody) => void = () => undefined;
+    setSkillsRequesterForTests((request) => {
+      expect(request).toMatchObject({ type: "skills_set_on", skill_id: "skl_1", on: false });
+      return new Promise((done) => {
+        resolve = done;
+      });
+    });
+    const pending = setSkillOn("skl_1", false);
+    const optimistic = getSkillsState().inventory?.skills[0];
+    expect(optimistic && isSkillOn(optimistic)).toBe(false);
+    expect(getSkillsState().pending["skl_1:on"]).toBe(true);
+    const off = skill({
+      installs: skill().installs.map((install) => ({
+        ...install,
+        enabled: false,
+        installed: false,
+        seen: 0,
+      })),
+    });
+    resolve({ type: "skill_added", skill: off });
+    expect(await pending).toBe(true);
+    expect(getSkillsState().pending["skl_1:on"]).toBeUndefined();
+
+    setSkillsRequesterForTests(() =>
+      Promise.reject(new ReinRequestError(protoError("conflict", "The folder is busy.", null))),
+    );
+    expect(await setSkillOn("skl_1", true)).toBe(false);
+    const after = getSkillsState().inventory?.skills[0];
+    expect(after && isSkillOn(after)).toBe(false);
+    expect(lastToast()?.title).toBe("Couldn't turn review on.");
+  });
+
+  it("marks a row that needs attention", () => {
+    const base = inventory();
+    expect(skillNeedsAttention(skill(), base)).toBe(false);
+    const older = skill({
+      installs: skill().installs.map((install) => ({ ...install, version: "old999" })),
+    });
+    expect(skillNeedsAttention(older, base)).toBe(true);
+    const duplicated: SkillInventory = {
+      ...base,
+      duplicates: [
+        { name: "review", skill_id: "skl_1", harnesses: ["codex"], places: [], same_version: true },
+      ],
+    };
+    expect(skillNeedsAttention(skill(), duplicated)).toBe(true);
+  });
+
+  it("keeps one folder of a duplicate and takes the daemon's new inventory", async () => {
+    const fixed = inventory();
+    setSkillsRequesterForTests((request) => {
+      expect(request).toMatchObject({
+        type: "skills_resolve_duplicate",
+        name: "review",
+        keep_path: "/home/atlas/.agents/skills/review",
+      });
+      return ok({ type: "skills", inventory: fixed });
+    });
+    expect(await resolveSkillDuplicate("review", "/home/atlas/.agents/skills/review")).toBe(true);
+    expect(getSkillsState().inventory?.duplicates).toEqual([]);
   });
 });

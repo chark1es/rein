@@ -571,11 +571,12 @@
       "git": "Git · {{url}}",
       "gitAt": "Git · {{url}} @ {{commit}}",
       "harness": "Importada de {{harness}}",
-      "connect": "Registro sincronizado"
+      "connect": "Registro sincronizado",
+      "skillsSh": "skills.sh · {{package}} ({{skill}})"
     },
     "add": {
       "title": "Añadir una skill",
-      "description": "rein copia el paquete en el directorio de skills de cada harness y conserva la fila del registro. La carpeta original nunca se modifica.",
+      "description": "rein coloca la skill para que cada harness de este equipo la cargue una vez, y la sincroniza con tus otros equipos. El original no se modifica.",
       "source": "Origen",
       "sourceLabel": "Origen de la skill",
       "folder": "Carpeta",
@@ -586,15 +587,26 @@
       "commitHint": "Por defecto, HEAD",
       "subdir": "Subdirectorio",
       "nameOverride": "Nombre personalizado",
-      "installFor": "Instalar para",
-      "installForOne": "Instalar para {{harness}}",
-      "notDetected": "no detectado",
       "adding": "Añadiendo…",
       "submit": "Añadir skill",
       "problems": {
-        "noHarness": "Elige al menos un harness. Una skill solo sirve donde un harness puede leerla.",
         "noFolder": "Escribe la carpeta que contiene SKILL.md.",
-        "noRepo": "Escribe la URL de un repositorio git."
+        "noRepo": "Escribe la URL de un repositorio git.",
+        "noPackage": "Escribe un paquete, como owner/repo.",
+        "badPackage": "rein no puede instalar desde ahí. Usa owner/repo, un enlace de GitHub o un comando de skills.sh.",
+        "pickOne": "Elige al menos una skill de la lista."
+      },
+      "skillsShTab": "skills.sh",
+      "skillsSh": {
+        "field": "Paquete o comando",
+        "hint": "owner/repo, owner/repo@skill, un enlace de GitHub o un comando copiado de skills.sh.",
+        "willInstall": "Instala {{skills}} desde {{package}}.",
+        "willInstallPackage": "Instala desde {{package}}. Si tiene varias skills, lístalas y elige.",
+        "list": "Listar skills",
+        "listing": "Listando…",
+        "noneListed": "No se encontraron skills en este paquete.",
+        "pick": "Skills que instalar",
+        "installing": "Instalando…"
       }
     },
     "import": {
@@ -633,15 +645,8 @@
       "version": "Versión",
       "source": "Origen",
       "updated": "Actualizada",
-      "installs": "Instalaciones",
+      "installs": "Harnesses",
       "thisMachine": "Esta máquina",
-      "state": "Estado",
-      "path": "Ruta",
-      "enabled": "Activada",
-      "disabled": "Desactivada",
-      "managed": "gestionada",
-      "userCopy": "copia del usuario",
-      "notInstalled": "No instalada",
       "compareTitle": "Comparar versiones",
       "compareAside": "Diff de resúmenes, ruta por ruta",
       "fromVersion": "Desde la versión",
@@ -656,12 +661,22 @@
         "modified": "Modificado"
       },
       "removeTitle": "¿Quitar {{name}}?",
-      "removeBody": "Se borran la fila del registro y todas las copias gestionadas por rein. Una copia propia del usuario con el mismo nombre se queda donde está.",
+      "removeBody": "rein borra las copias y los enlaces que creó. Las carpetas que creaste tú u otro harness se apartan, y puedes restaurarlas.",
       "removeSkill": "Quitar skill",
       "problems": {
         "compare": "No se pudieron comparar estas versiones.",
         "remove": "La skill sigue en el registro."
-      }
+      },
+      "onFor": "Activada para {{harness}}",
+      "readsFrom": "Lee {{path}} ({{place}})",
+      "notSeen": "Todavía no la ve",
+      "seenTimes_one": "La carga desde {{count, number}} carpeta",
+      "seenTimes_many": "La carga desde {{count, number}} carpetas",
+      "seenTimes_other": "La carga desde {{count, number}} carpetas",
+      "olderVersion": "Lee la v{{version}}; rein tiene la v{{current}}",
+      "stillSees": "Todavía la ve, porque también lee la carpeta de otro harness",
+      "copyFallback": "Una copia, porque en este equipo no se pueden crear enlaces (en Windows hace falta el modo de desarrollador)",
+      "notOnThisComputer": "No está instalada en este equipo"
     }
   }
 }

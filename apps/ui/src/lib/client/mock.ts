@@ -1266,13 +1266,27 @@ function install(
           ? ".config/opencode/skills"
           : ".gemini/antigravity/skills";
   const installed = !options.missing && version !== null;
+  const path = installed ? `~/${suffix}/SKILL_NAME` : null;
+  const managed = installed && (options.managed ?? true);
   return {
     harness,
     installed,
-    managed: installed && (options.managed ?? true),
+    managed,
     enabled: options.enabled ?? installed,
     version: installed ? version : null,
-    path: installed ? `~/${suffix}/SKILL_NAME` : null,
+    path,
+    from: path
+      ? {
+          path,
+          kind: "copy",
+          owner: managed ? "rein" : "other",
+          version,
+          modified_at: null,
+          harnesses: [harness],
+        }
+      : null,
+    seen: installed ? 1 : 0,
+    copy_fallback: false,
   };
 }
 
@@ -1405,6 +1419,7 @@ function buildSkillInventory(): SkillInventory {
       updated_at: iso(-DAY - row.bytes),
       installs: row.installs,
       conflicts: row.conflicts ?? 0,
+      skills_sh: null,
     })),
     harnesses: [
       {
@@ -1413,6 +1428,7 @@ function buildSkillInventory(): SkillInventory {
         user_root: "~/.claude/skills",
         project_root: ".claude/skills",
         also_reads: [],
+        reads: ["~/.claude/skills"],
       },
       {
         harness: "codex",
@@ -1420,6 +1436,7 @@ function buildSkillInventory(): SkillInventory {
         user_root: "~/.codex/skills",
         project_root: ".codex/skills",
         also_reads: [],
+        reads: ["~/.codex/skills", "~/.agents/skills"],
       },
       {
         harness: "opencode",
@@ -1427,6 +1444,7 @@ function buildSkillInventory(): SkillInventory {
         user_root: "~/.config/opencode/skills",
         project_root: ".opencode/skills",
         also_reads: ["claude_code"],
+        reads: ["~/.config/opencode/skills", "~/.claude/skills", "~/.agents/skills"],
       },
       {
         harness: "antigravity",
@@ -1434,12 +1452,17 @@ function buildSkillInventory(): SkillInventory {
         user_root: null,
         project_root: null,
         also_reads: [],
+        reads: [],
       },
     ],
     sync: mockSyncStatus(),
     managed: false,
     managed_labs: false,
     disabled: [],
+    shared_root: "~/.agents/skills",
+    links: true,
+    duplicates: [],
+    twins: [],
   };
 }
 
@@ -1630,6 +1653,7 @@ function skillFromSource(
     updated_at: iso(),
     installs,
     conflicts: 0,
+    skills_sh: null,
   };
 }
 
@@ -4976,6 +5000,54 @@ class MockDaemon {
         this.skillInventory = { ...this.skillInventory, skills, disabled };
         this.ok(id, { type: "skills", inventory: this.skillInventory });
         this.emitGlobal({ type: "skills_changed", host: "atlas", at: iso() });
+        return;
+      }
+      case "skills_set_on": {
+        const index = this.skillInventory.skills.findIndex(
+          (skill) => skill.id === request.skill_id,
+        );
+        const current = this.skillInventory.skills[index];
+        if (!current) {
+          this.err(id, "not_found", "That skill is not in the registry.", "Refresh the list.");
+          return;
+        }
+        const detected = new Set(
+          this.skillInventory.harnesses
+            .filter((entry) => entry.detected)
+            .map((entry) => entry.harness),
+        );
+        const installs = current.installs.map((entry) => {
+          const on = request.on && detected.has(entry.harness);
+          return {
+            ...install(entry.harness, on ? current.version : null, { missing: !on }),
+            enabled: on,
+          };
+        });
+        const skill = { ...current, installs };
+        const skills = [...this.skillInventory.skills];
+        skills[index] = skill;
+        this.skillInventory = { ...this.skillInventory, skills };
+        this.ok(id, { type: "skill_added", skill });
+        return;
+      }
+      case "skills_resolve_duplicate": {
+        this.skillInventory = {
+          ...this.skillInventory,
+          duplicates: this.skillInventory.duplicates.filter(
+            (duplicate) => duplicate.name !== request.name,
+          ),
+        };
+        this.ok(id, { type: "skills", inventory: this.skillInventory });
+        return;
+      }
+      case "skills_list_package":
+      case "skills_add_package": {
+        this.err(
+          id,
+          "unsupported",
+          "The mock daemon does not run the skills CLI.",
+          "Add a skill from a folder or git instead.",
+        );
         return;
       }
       case "skills_sync_now": {
