@@ -664,6 +664,21 @@ pub enum ClientRequest {
         #[serde(default)]
         thumbnail: bool,
     },
+    /// Copy an image an agent showed in a thread into the blob store.
+    ///
+    /// `path` is the destination of a Markdown image or file link exactly as
+    /// the client parsed it from an assistant message (`/tmp/shot.png`,
+    /// `C:\Users\a\shot.png`, `file:///…`, or workspace-relative). The
+    /// daemon refuses a path that no assistant message of `thread_id` names,
+    /// and anything that is not a regular image file under its size cap
+    /// (ADR-128). The answer names a blob to fetch with [`Self::GetBlob`], so
+    /// the bytes travel the same way an attachment's do.
+    ResolveMessageImage {
+        /// Thread whose assistant messages must name the path.
+        thread_id: ThreadId,
+        /// The Markdown destination as written.
+        path: String,
+    },
     // ------------------------------------------------------------------
     // Terminal, filesystem, MCP, skills, proxy, usage and forge requests.
     // ------------------------------------------------------------------
@@ -2582,6 +2597,7 @@ impl ClientRequest {
             | Self::Subscribe { .. }
             | Self::WatchThreads { .. }
             | Self::GetBlob { .. }
+            | Self::ResolveMessageImage { .. }
             | Self::McpList
             | Self::SkillsList { .. }
             | Self::SkillsConflicts { .. }
@@ -3619,6 +3635,31 @@ mod tests {
         for (request, expected) in cases {
             assert_eq!(request.required_scope(), expected, "{request:?}");
         }
+    }
+
+    #[test]
+    fn an_agent_shown_image_needs_exactly_what_reading_the_thread_needs() {
+        // ADR-128: the image is part of the thread's messages, so it is never
+        // more open than the thread and its attachments, and never less.
+        let thread_id = ThreadId::new("th_images");
+        let resolve = ClientRequest::ResolveMessageImage {
+            thread_id: thread_id.clone(),
+            path: "/tmp/shot.png".into(),
+        };
+        let read = ClientRequest::GetThread {
+            thread_id,
+            since_seq: 0,
+            skip_summaries: false,
+        };
+        let blob = ClientRequest::GetBlob {
+            id: AttachmentId::from_content(b"x"),
+            range: None,
+            thumbnail: false,
+        };
+        assert_eq!(resolve.required_scope(), read.required_scope());
+        assert_eq!(resolve.required_scope(), blob.required_scope());
+        let json = serde_json::to_value(&resolve).unwrap();
+        assert_eq!(json["type"], "resolve_message_image");
     }
 
     #[test]

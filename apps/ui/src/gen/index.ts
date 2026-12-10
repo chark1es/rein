@@ -260,6 +260,8 @@ export type * from "./MemoryStatus";
 export type * from "./MemoryThreadView";
 export type * from "./MemoryTier";
 export type * from "./MemoryVerification";
+export type * from "./MessageImage";
+export type * from "./MessageImageUnavailable";
 export type * from "./MessageRole";
 export type * from "./ModelMergeChange";
 export type * from "./ModelPriceOverride";

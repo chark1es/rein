@@ -81,6 +81,7 @@ import type { MemoryRevision } from "./MemoryRevision";
 import type { MemorySettingsView } from "./MemorySettingsView";
 import type { MemoryStats } from "./MemoryStats";
 import type { MemoryThreadView } from "./MemoryThreadView";
+import type { MessageImage } from "./MessageImage";
 import type { ModelMergeChange } from "./ModelMergeChange";
 import type { OutsideAgentSettings } from "./OutsideAgentSettings";
 import type { OutsideAgentSignIn } from "./OutsideAgentSignIn";
@@ -629,7 +630,11 @@ upload: UploadState, } | { "type": "blob",
 /**
  * Metadata and the binary stream id to collect.
  */
-download: BlobDownload, } | { "type": "proxy_profiles", 
+download: BlobDownload, } | { "type": "message_image", 
+/**
+ * The stored copy, or why there is none.
+ */
+image: MessageImage, } | { "type": "proxy_profiles", 
 /**
  * Every profile, default first.
  */

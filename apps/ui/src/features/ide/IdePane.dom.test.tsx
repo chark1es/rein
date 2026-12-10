@@ -30,6 +30,7 @@ const mock = vi.hoisted(() => {
       route: { kind: "ide" } as { kind: string },
       selectedThreadId: null as string | null,
       pendingIdePath: null as string | null,
+      pendingIdeLine: null as number | null,
       ideActivePath: null as string | null,
       layout: { terminalOpen: false, panelOpen: false, view: "ide", sidebarOpen: true },
     },
@@ -46,6 +47,8 @@ const mock = vi.hoisted(() => {
       turn_id?: TurnId;
     }>,
     phone: false,
+    /** What the editor surface was last drawn with. */
+    editor: null as { path: string; revealLine: number | null | undefined } | null,
     /** Makes the commit list empty, as a branch with nothing beyond its base. */
     emptyCommits: false,
     /** Adds a file the reopened Branch list should notice. */
@@ -153,6 +156,7 @@ vi.mock("@/lib/store/appStore", async () => {
     takePendingIdePath: () => {
       const path = mock.state.ui.pendingIdePath;
       mock.state.ui.pendingIdePath = null;
+      mock.state.ui.pendingIdeLine = null;
       return path;
     },
     toggleTerminal: () => undefined,
@@ -167,7 +171,12 @@ vi.mock("@/lib/client/fsWatch", () => ({
 vi.mock("@/components/shell/Sidebar", () => ({ SidebarReveal: () => null }));
 vi.mock("@/components/thread/ThreadHeader", () => ({ ViewCluster: () => null }));
 vi.mock("@/features/terminal/TerminalPanel", () => ({ TerminalPanel: () => null }));
-vi.mock("./CodeEditor", () => ({ CodeEditor: () => null }));
+vi.mock("./CodeEditor", () => ({
+  CodeEditor: (props: { path: string; revealLine?: number | null }) => {
+    mock.editor = { path: props.path, revealLine: props.revealLine };
+    return null;
+  },
+}));
 
 import { expectSkeletonLoad } from "@/test/loading";
 import { IdePane } from "./IdePane";
@@ -492,6 +501,9 @@ beforeEach(() => {
   streamTurns = null;
   mock.requests = [];
   mock.phone = false;
+  mock.editor = null;
+  mock.state.ui.pendingIdePath = null;
+  mock.state.ui.pendingIdeLine = null;
   mock.emptyCommits = false;
   mock.extraFile = false;
   mock.hold = null;
@@ -517,6 +529,33 @@ async function openDiff() {
     expect(within(diffLines()).getByRole("button", { name: /Line 1: anew/ })).toBeTruthy(),
   );
 }
+
+describe("a file reference opened before the workspace is ready (ADR-128)", () => {
+  it("ends with that file active at the requested line", async () => {
+    // The click lands before the pane knows the thread's workspace (the
+    // thread list is still arriving): the request waits for the workspace's
+    // state instead of opening into a session that is about to be replaced.
+    const threads = mock.state.threads;
+    mock.state.threads = {};
+    mock.state.ui.pendingIdePath = "b.ts";
+    mock.state.ui.pendingIdeLine = 7;
+    render(<IdePane />);
+    await settle();
+    act(() => {
+      mock.state.threads = threads;
+      mock.notify();
+    });
+    await waitFor(() => expect(screen.getByRole("tab", { name: "b.ts" })).toBeTruthy());
+    await waitFor(() => expect(mock.editor).toEqual({ path: "b.ts", revealLine: 7 }));
+    // Let the workspace listing and any auto-open finish.
+    await waitFor(() => expect(mock.requests.some((r) => r.type === "fs_list")).toBe(true));
+    for (let tick = 0; tick < 5; tick += 1) await settle();
+    expect(mock.editor).toEqual({ path: "b.ts", revealLine: 7 });
+    expect(mock.state.ui.ideActivePath).toBe("b.ts");
+    expect(screen.queryByRole("tab", { name: "a.ts" })).toBeNull();
+    expect(mock.state.ui.pendingIdePath).toBeNull();
+  });
+});
 
 describe("the diff pane stays on the file the person picked", () => {
   it("keeps a file picked from the phone Turn picker instead of snapping back to the tab", async () => {

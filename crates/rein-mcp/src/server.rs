@@ -401,6 +401,14 @@ impl Drop for InflightGuard {
     }
 }
 
+/// The hub's `initialize` instructions: how to call its tools, and how to
+/// show images and cite files in a rein thread (ADR-128).
+fn hub_instructions() -> String {
+    format!(
+        "This is the rein MCP hub. Use the server__tool names it lists; rein__ tools are rein's own.\n\n{}",
+        rein_protocol::AGENT_DISPLAY_INSTRUCTIONS
+    )
+}
 async fn handle_request(
     state: &McpServerState,
     session: &AuthorizedSession,
@@ -429,7 +437,7 @@ async fn handle_request(
                     "name": crate::HUB_SERVER_NAME,
                     "version": env!("CARGO_PKG_VERSION"),
                 },
-                "instructions": "This is the rein MCP hub. Use the server__tool names it lists; rein__ tools are rein's own."
+                "instructions": hub_instructions()
             }))
         }
         "ping" => Ok(json!({})),
@@ -587,5 +595,17 @@ mod inflight_tests {
         drop(old);
         assert_eq!(inflight.len(), 1);
         assert!(!newer.is_cancelled());
+    }
+}
+
+#[cfg(test)]
+mod instructions_tests {
+    use super::*;
+
+    #[test]
+    fn the_hub_tells_every_agent_how_to_show_images_and_cite_files() {
+        let text = hub_instructions();
+        assert!(text.starts_with("This is the rein MCP hub."));
+        assert!(text.ends_with(rein_protocol::AGENT_DISPLAY_INSTRUCTIONS));
     }
 }

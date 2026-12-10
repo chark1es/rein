@@ -839,3 +839,269 @@ async fn a_recording_discarded_after_its_upload_is_deleted_at_once() {
         .expect("the note is still there");
     daemon.stop().await;
 }
+
+/// A real 4×4 PNG, so the daemon can make its thumbnail.
+fn tiny_png() -> Vec<u8> {
+    let image = image::RgbaImage::from_pixel(4, 4, image::Rgba([40, 120, 200, 255]));
+    let mut bytes = std::io::Cursor::new(Vec::new());
+    image
+        .write_to(&mut bytes, image::ImageFormat::Png)
+        .expect("encode png");
+    bytes.into_inner()
+}
+
+/// Starts a thread whose agent (the fake harness echoes) writes `reply`, and
+/// waits for that assistant message.
+async fn thread_whose_agent_wrote(client: &mut Client, reply: &str) -> rein_protocol::ThreadId {
+    let host = match client
+        .request(ClientRequest::ListHosts)
+        .await
+        .expect("hosts")
+    {
+        ResponseBody::Hosts { hosts } => hosts[0].host_id.clone(),
+        other => panic!("unexpected hosts: {other:?}"),
+    };
+    let created = client
+        .request(ClientRequest::CreateThread {
+            host,
+            harness: HarnessKind::ClaudeCode,
+            agent_id: None,
+            workspace_path: "/tmp/rein-workspace".into(),
+            model: "fake-model".into(),
+            prompt: reply.into(),
+            attachments: Vec::new(),
+            runtime_mode: rein_protocol::RuntimeMode::ApprovalRequired,
+            reasoning_effort: None,
+            fast: false,
+            worktree: None,
+            start_from_origin: false,
+            chat: false,
+            start_id: None,
+        })
+        .await
+        .expect("create thread");
+    let ResponseBody::ThreadCreated { thread_id, .. } = created else {
+        panic!("unexpected create response: {created:?}");
+    };
+    for _ in 0..40 {
+        if let Event::ItemCompleted {
+            item:
+                Item::Message {
+                    role: rein_protocol::MessageRole::Assistant,
+                    ..
+                },
+            ..
+        } = client.next_event().await
+        {
+            return thread_id;
+        }
+    }
+    panic!("the agent never answered");
+}
+
+async fn resolve_image(
+    client: &mut Client,
+    thread_id: &rein_protocol::ThreadId,
+    path: &str,
+) -> Result<rein_protocol::MessageImage, ProtoError> {
+    match client
+        .request(ClientRequest::ResolveMessageImage {
+            thread_id: thread_id.clone(),
+            path: path.into(),
+        })
+        .await?
+    {
+        ResponseBody::MessageImage { image } => Ok(image),
+        other => panic!("unexpected ResolveMessageImage response: {other:?}"),
+    }
+}
+
+fn ready(image: rein_protocol::MessageImage) -> BlobInfo {
+    match image {
+        rein_protocol::MessageImage::Ready { blob } => blob,
+        other => panic!("expected a ready image, got {other:?}"),
+    }
+}
+
+fn unavailable(image: rein_protocol::MessageImage) -> rein_protocol::MessageImageUnavailable {
+    match image {
+        rein_protocol::MessageImage::Unavailable { reason, .. } => reason,
+        other => panic!("expected an unavailable image, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn an_image_the_agent_named_is_copied_and_outlives_its_file() {
+    use rein_protocol::MessageImageUnavailable as Why;
+
+    let daemon = boot().await;
+    let mut client = Client::connect(&daemon).await;
+    client.hello().await;
+
+    let files = tempfile::tempdir().expect("tempdir");
+    let png = tiny_png();
+    let shot = files.path().join("shot.png");
+    std::fs::write(&shot, &png).unwrap();
+    let secret = files.path().join("secret.png");
+    std::fs::write(&secret, &png).unwrap();
+    let fake = files.path().join("fake.png");
+    std::fs::write(&fake, b"plain text with a png name").unwrap();
+    let notes = files.path().join("notes.txt");
+    std::fs::write(&notes, &png).unwrap();
+    let folder = files.path().join("folder.png");
+    std::fs::create_dir(&folder).unwrap();
+    let huge = files.path().join("huge.png");
+    std::fs::File::create(&huge)
+        .unwrap()
+        .set_len(rein_daemon::message_images::MAX_MESSAGE_IMAGE_BYTES + 1)
+        .unwrap();
+    let link = files.path().join("link.png");
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&secret, &link).unwrap();
+
+    let named = |path: &std::path::Path| format!("![x](<{}>)", path.display());
+    let reply = [&shot, &fake, &notes, &folder, &huge, &link]
+        .iter()
+        .map(|path| named(path))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let thread = thread_whose_agent_wrote(&mut client, &reply).await;
+
+    let blob = ready(
+        resolve_image(&mut client, &thread, shot.to_str().unwrap())
+            .await
+            .expect("a named image resolves"),
+    );
+    assert_eq!(blob.mime, "image/png");
+    assert_eq!(blob.name, "shot.png");
+    assert!(blob.has_thumbnail, "a raster image gets the 256 px preview");
+    let (_, bytes) = client.download(&blob.id, None, false).await;
+    assert_eq!(bytes, png, "the copy is the file's bytes");
+
+    // A file:// spelling of the same path is the same reference.
+    #[cfg(unix)]
+    {
+        let url = format!("file://{}", shot.display());
+        let again = ready(resolve_image(&mut client, &thread, &url).await.unwrap());
+        assert_eq!(again.id, blob.id);
+    }
+
+    let refused = resolve_image(&mut client, &thread, secret.to_str().unwrap())
+        .await
+        .expect_err("a path no message names is refused");
+    assert_eq!(refused.code, ProtoErrorCode::Forbidden);
+
+    for (path, why) in [
+        (&fake, Why::NotAnImage),
+        (&notes, Why::NotAnImage),
+        (&folder, Why::NotAnImage),
+        (&huge, Why::TooLarge),
+    ] {
+        let image = resolve_image(&mut client, &thread, path.to_str().unwrap())
+            .await
+            .expect("a named file answers");
+        assert_eq!(unavailable(image), why, "{}", path.display());
+    }
+
+    #[cfg(unix)]
+    {
+        let refused = resolve_image(&mut client, &thread, link.to_str().unwrap())
+            .await
+            .expect_err("a symlink to a file no message names is refused");
+        assert_eq!(refused.code, ProtoErrorCode::Forbidden);
+    }
+
+    // The agent deletes its temporary file: the copy is still shown.
+    std::fs::remove_file(&shot).unwrap();
+    let kept = ready(
+        resolve_image(&mut client, &thread, shot.to_str().unwrap())
+            .await
+            .unwrap(),
+    );
+    assert_eq!(kept.id, blob.id);
+
+    // A named file that never existed is missing, not an error.
+    let gone = files.path().join("never.png");
+    let other = thread_whose_agent_wrote(&mut client, &named(&gone)).await;
+    let image = resolve_image(&mut client, &other, gone.to_str().unwrap())
+        .await
+        .unwrap();
+    assert_eq!(unavailable(image), Why::Missing);
+    // Another thread cannot borrow the first thread's reference.
+    let refused = resolve_image(&mut client, &other, shot.to_str().unwrap())
+        .await
+        .expect_err("another thread's image is refused");
+    assert_eq!(refused.code, ProtoErrorCode::Forbidden);
+
+    daemon.stop().await;
+}
+
+/// `..` is resolved by the OS after the symlinks before it, so a request
+/// spelled with it never borrows a named path, and a directory symlink of the
+/// agent's on the way only leads to a file the thread also names.
+#[cfg(unix)]
+#[tokio::test]
+async fn dot_dot_and_linked_directories_do_not_reach_unnamed_files() {
+    let daemon = boot().await;
+    let mut client = Client::connect(&daemon).await;
+    client.hello().await;
+
+    let files = tempfile::tempdir().expect("tempdir");
+    let a = files.path().join("A");
+    let inner = files.path().join("B").join("inner");
+    std::fs::create_dir_all(&a).unwrap();
+    std::fs::create_dir_all(&inner).unwrap();
+    let png = tiny_png();
+    std::fs::write(a.join("shot.png"), &png).unwrap();
+    std::fs::write(files.path().join("B").join("shot.png"), &png).unwrap();
+    std::fs::write(inner.join("deep.png"), &png).unwrap();
+    std::os::unix::fs::symlink(&inner, a.join("l")).unwrap();
+    let through = a.join("l").join("deep.png");
+
+    let reply = format!(
+        "![a](<{}>)\n![b](<{}>)",
+        a.join("shot.png").display(),
+        through.display()
+    );
+    let thread = thread_whose_agent_wrote(&mut client, &reply).await;
+
+    let sneaky = format!("{}/l/../shot.png", a.display());
+    let refused = resolve_image(&mut client, &thread, &sneaky)
+        .await
+        .expect_err("`..` after a directory symlink is refused");
+    assert_eq!(refused.code, ProtoErrorCode::Forbidden);
+
+    let refused = resolve_image(&mut client, &thread, through.to_str().unwrap())
+        .await
+        .expect_err("a linked directory leading to an unnamed file is refused");
+    assert_eq!(refused.code, ProtoErrorCode::Forbidden);
+
+    // The plainly named file still resolves.
+    ready(
+        resolve_image(&mut client, &thread, a.join("shot.png").to_str().unwrap())
+            .await
+            .unwrap(),
+    );
+    daemon.stop().await;
+}
+
+/// The user's main daemon runs on Windows, where agents write `C:\…` paths
+/// with either slash.
+#[cfg(windows)]
+#[tokio::test]
+async fn a_windows_path_with_either_slash_resolves() {
+    let daemon = boot().await;
+    let mut client = Client::connect(&daemon).await;
+    client.hello().await;
+    let files = tempfile::tempdir().expect("tempdir");
+    let shot = files.path().join("shot.png");
+    std::fs::write(&shot, tiny_png()).unwrap();
+    let native = shot.to_str().unwrap().to_owned();
+    assert!(native.contains('\\'));
+    let thread = thread_whose_agent_wrote(&mut client, &format!("![x]({native})")).await;
+    let blob = ready(resolve_image(&mut client, &thread, &native).await.unwrap());
+    let forward = native.replace('\\', "/");
+    let again = ready(resolve_image(&mut client, &thread, &forward).await.unwrap());
+    assert_eq!(again.id, blob.id);
+    daemon.stop().await;
+}

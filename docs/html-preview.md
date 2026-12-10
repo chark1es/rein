@@ -52,7 +52,8 @@ without leaving rein. This page describes what it shows and how it keeps the pag
   `http:`/`https:` URL to the system browser. The page controls everything inside the frame,
   including its bridge token, so the app never trusts a message alone.
 - A relative `.html` link in a thread message opens the preview. Modifier-clicks are left alone,
-  and PR bodies and comments keep their normal links.
+  and PR bodies and comments keep their normal links. An absolute path to a page in the workspace
+  is a file reference and opens the preview too; see [thread-media.md](thread-media.md).
 - **Expand** opens the preview full-width in the main area; **Back to thread** returns it to the
   panel. On a phone it opens in the existing panel sheet, which gains a Preview segment while a
   file is open.

@@ -290,15 +290,15 @@ impl Harness for ClaudeCodeHarness {
             .filter(|endpoint| !endpoint.trim().is_empty())
             .map(|endpoint| write_mcp_config(endpoint, mcp_token))
             .transpose()?;
-        // rein's memory block rides the CLI's appended system prompt. It is
-        // read from a 0600 file that lives as long as the session, never from
-        // argv, where `ps` could read it. Memory is optional: a file that
-        // cannot be written starts Claude without it, and the session says so.
-        let instructions = spec
-            .session_instructions
-            .as_deref()
-            .filter(|text| !text.trim().is_empty())
-            .and_then(|text| prepare_session_instructions(text, None));
+        // rein's memory block and its display guidance (ADR-128) ride the
+        // CLI's appended system prompt. It is read from a 0600 file that lives
+        // as long as the session, never from argv, where `ps` could read it.
+        // Both are optional: a file that cannot be written starts Claude
+        // without them, and the session says so.
+        let instructions = prepare_session_instructions(
+            &compose_session_instructions(spec.session_instructions.as_deref()),
+            None,
+        );
 
         let mut command = std::process::Command::new(&install.path);
         command
@@ -1284,6 +1284,15 @@ fn mode_for_runtime(runtime_mode: RuntimeMode) -> &'static str {
     }
 }
 
+/// The appended system prompt: the memory block when there is one, then the
+/// display guidance every session gets. Either stands without the other.
+fn compose_session_instructions(memory: Option<&str>) -> String {
+    match memory.map(str::trim).filter(|text| !text.is_empty()) {
+        Some(memory) => format!("{memory}\n\n{}", rein_protocol::AGENT_DISPLAY_INSTRUCTIONS),
+        None => rein_protocol::AGENT_DISPLAY_INSTRUCTIONS.to_owned(),
+    }
+}
+
 /// The session's instructions file, or `None` (logged) when it could not be
 /// written: the session then starts without memory instead of failing.
 fn prepare_session_instructions(text: &str, dir: Option<&Path>) -> Option<tempfile::NamedTempFile> {
@@ -1693,6 +1702,16 @@ mod tests {
                 .iter()
                 .any(|arg| arg.starts_with("--append-system-prompt"))
         );
+    }
+
+    #[test]
+    fn display_guidance_rides_with_or_without_memory() {
+        let alone = compose_session_instructions(None);
+        assert_eq!(alone, rein_protocol::AGENT_DISPLAY_INSTRUCTIONS);
+        assert_eq!(compose_session_instructions(Some("  ")), alone);
+        let both = compose_session_instructions(Some("<rein_memory>x</rein_memory>"));
+        assert!(both.starts_with("<rein_memory>x</rein_memory>\n\n"));
+        assert!(both.ends_with(rein_protocol::AGENT_DISPLAY_INSTRUCTIONS));
     }
 
     #[test]

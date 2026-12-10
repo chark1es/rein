@@ -10,6 +10,7 @@ import {
 } from "@/components/ui/dialog";
 import { LoadingState, Skeleton } from "@/components/ui/skeleton";
 import type { Attachment } from "@/gen";
+import type { ReinClient } from "@/lib/client/client";
 import { attachmentKey } from "./keys";
 import { formatBytes } from "./upload";
 import { useBlobUrl } from "./use-blob";
@@ -45,6 +46,7 @@ function Slide({
   view,
   animate,
   imageRef,
+  client,
 }: {
   attachment: Attachment;
   /** Place in the strip relative to the open image: -1, 0 or 1. */
@@ -53,12 +55,13 @@ function Slide({
   view: View;
   animate: boolean;
   imageRef?: (node: HTMLImageElement | null) => void;
+  client?: ReinClient | null | undefined;
 }) {
   const { t } = useTranslation("thread");
   const active = offset === 0;
-  const preview = useBlobUrl(attachment.id, { thumbnail: true });
+  const preview = useBlobUrl(attachment.id, { thumbnail: true, client });
   // Off for a neighbour: leaving the open slot drops the original's memory.
-  const full = useBlobUrl(attachment.id, { enabled: active });
+  const full = useBlobUrl(attachment.id, { enabled: active, client });
   // The original once it is here, the thumbnail (scaled up) until then. A
   // neighbour shows only its thumbnail, or nothing if the daemon made none.
   const url = active ? (full.url ?? preview.url) : preview.url;
@@ -133,6 +136,7 @@ export function ImageViewer({
   onIndexChange,
   onClose,
   footer,
+  client,
 }: {
   images: Attachment[];
   index: number;
@@ -140,6 +144,8 @@ export function ImageViewer({
   onClose: () => void;
   /** Extra actions for the open image (Download). */
   footer?: (attachment: Attachment) => ReactNode;
+  /** The computer that holds the images; the one in front when omitted. */
+  client?: ReinClient | null | undefined;
 }) {
   const { t } = useTranslation(["thread", "common"]);
   const current = images[index];
@@ -411,6 +417,7 @@ export function ImageViewer({
                 dx={drag.dx}
                 view={at === index ? view : IDENTITY}
                 animate={animate}
+                client={client}
                 imageRef={(node) => {
                   image.current = node;
                 }}

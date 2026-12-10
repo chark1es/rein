@@ -418,7 +418,7 @@ function buildHistory(thread: ThreadSummary): Event[] {
         thread.thread_id,
         turnId,
         `msg_${thread.thread_id}_a1`,
-        "The assertion isn’t the problem. `createPool()` reads `Date.now()` at import time, before `beforeAll` installs the fake clock, so the first session lookup races the timer advance on slower CI runners.",
+        "The assertion isn’t the problem. `createPool()` in [/home/you/code/api/src/db/pool.ts:3](/home/you/code/api/src/db/pool.ts:3) reads `Date.now()` at import time, before `beforeAll` installs the fake clock, so the first session lookup races the timer advance on slower CI runners. The fake clock goes in at the top of [the test setup](/home/you/code/api/tests/setup.ts#L9).\n\n![Session lookup racing the timer advance](/tmp/rein-demo/auth-race.svg)",
       ),
       {
         type: "tool_call",
@@ -3612,6 +3612,28 @@ class MockDaemon {
           },
         });
         this.streamBlob(streamId, blob.bytes);
+        return;
+      }
+      case "resolve_message_image": {
+        // The demo thread's agent shows one image; any other path is gone.
+        const name = body.path.split(/[\\/]/).pop() ?? body.path;
+        const blob = name === DEMO_IMAGE_NAME ? this.blobs.get(DEMO_IMAGE_ID) : undefined;
+        this.ok(frame.id, {
+          type: "message_image",
+          image: blob
+            ? {
+                state: "ready",
+                blob: {
+                  id: DEMO_IMAGE_ID,
+                  name: blob.name,
+                  mime: blob.mime,
+                  size: blob.size,
+                  created_at: blob.created_at,
+                  has_thumbnail: false,
+                },
+              }
+            : { state: "unavailable", reason: "missing", name },
+        });
         return;
       }
       case "mcp": {

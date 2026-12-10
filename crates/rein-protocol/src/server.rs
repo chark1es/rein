@@ -4,7 +4,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
-use crate::blob::{BlobDownload, BlobInfo, UploadState, UploadTicket};
+use crate::blob::{BlobDownload, BlobInfo, MessageImage, UploadState, UploadTicket};
 use crate::common::{
     AgentState, ApprovalKind, ApprovalOption, HostSummary, Item, ThreadSummary, ToolCall,
     TurnStatus, Usage,
@@ -681,6 +681,11 @@ pub enum ResponseBody {
     Blob {
         /// Metadata and the binary stream id to collect.
         download: BlobDownload,
+    },
+    /// The answer to `ResolveMessageImage`.
+    MessageImage {
+        /// The stored copy, or why there is none.
+        image: MessageImage,
     },
     /// Stored CLIProxyAPI profiles, without secrets.
     ProxyProfiles {
