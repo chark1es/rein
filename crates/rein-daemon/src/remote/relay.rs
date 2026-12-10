@@ -1506,6 +1506,11 @@ enum WriterControl {
     Close,
 }
 
+/// Maximum outbound frames coalesced into one WebSocket flush. Keeps
+/// `control` pings and `alerts` responsive while amortising syscall/TLS
+/// overhead during bursts.
+const WRITER_BATCH_LIMIT: usize = 16;
+
 /// Owns the socket's write half.
 ///
 /// Writes run here, apart from the loop that reads, so a write the relay is
@@ -1520,6 +1525,7 @@ async fn run_writer(
     mut control: mpsc::Receiver<WriterControl>,
 ) {
     let text = |frame: &RelayFrame| serde_json::to_string(frame).ok();
+    let mut batch: Vec<Message> = Vec::with_capacity(WRITER_BATCH_LIMIT);
     loop {
         tokio::select! {
             biased;
@@ -1533,9 +1539,10 @@ async fn run_writer(
                     // A WebSocket ping draws a pong from any relay; the JSON
                     // ping is what an older relay counts as presence.
                     let Some(ping) = text(&ping) else { continue };
-                    if !write(&mut sink, Message::Ping(Vec::new().into())).await
-                        || !write(&mut sink, Message::Text(ping.into())).await
-                    {
+                    batch.clear();
+                    batch.push(Message::Ping(Vec::new().into()));
+                    batch.push(Message::Text(ping.into()));
+                    if !write_batch(&mut sink, &mut batch).await {
                         return;
                     }
                 }
@@ -1558,8 +1565,24 @@ async fn run_writer(
             }
             frame = outbound.recv() => {
                 let Some(frame) = frame else { return };
-                let Some(body) = text(&frame) else { continue };
-                if !write(&mut sink, Message::Text(body.into())).await {
+                batch.clear();
+                if let Some(body) = text(&frame) {
+                    batch.push(Message::Text(body.into()));
+                }
+                while batch.len() < WRITER_BATCH_LIMIT {
+                    match outbound.try_recv() {
+                        Ok(next) => {
+                            if let Some(body) = text(&next) {
+                                batch.push(Message::Text(body.into()));
+                            }
+                        }
+                        Err(_) => break,
+                    }
+                }
+                if batch.is_empty() {
+                    continue;
+                }
+                if !write_batch(&mut sink, &mut batch).await {
                     return;
                 }
             }
@@ -1618,8 +1641,11 @@ async fn serve_socket(
     ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut credentials = tokio::time::interval_at(start + CREDENTIALS_POLL, CREDENTIALS_POLL);
     credentials.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    let silence = tokio::time::sleep(SILENCE_LIMIT);
+    let silence = tokio::time::sleep_until(start + SILENCE_LIMIT);
     tokio::pin!(silence);
+    // Track last inbound timestamp and reset `silence` lazily when it fires,
+    // avoiding per-frame Tokio timer-wheel churn.
+    let mut last_inbound = start;
     // Guest frames never run on this loop: each exchange is a task with its
     // own queue clone and a concurrency permit.
     let guests = GuestRelay::new(Arc::new(state.clone()), out_tx.clone());
@@ -1632,7 +1658,7 @@ async fn serve_socket(
             incoming = stream.next() => {
                 // Any frame at all, control frames included, proves the relay
                 // is alive.
-                silence.as_mut().reset(tokio::time::Instant::now() + SILENCE_LIMIT);
+                last_inbound = tokio::time::Instant::now();
                 match incoming {
                     Some(Ok(Message::Text(text))) => {
                         let event: RelayServerEvent = match serde_json::from_str(&text) {
@@ -1709,6 +1735,11 @@ async fn serve_socket(
                 }
             }
             _ = &mut silence => {
+                let deadline = last_inbound + SILENCE_LIMIT;
+                if tokio::time::Instant::now() < deadline {
+                    silence.as_mut().reset(deadline);
+                    continue;
+                }
                 tracing::warn!(
                     limit = ?SILENCE_LIMIT,
                     "the relay went silent; dropping the socket and reconnecting"
@@ -1762,6 +1793,21 @@ where
         tokio::time::timeout(SILENCE_LIMIT, sink.send(message)).await,
         Ok(Ok(()))
     )
+}
+
+/// Feeds a small batch of ready messages and flushes once, bounded by
+/// [`SILENCE_LIMIT`].
+async fn write_batch<S>(sink: &mut S, messages: &mut Vec<Message>) -> bool
+where
+    S: futures::Sink<Message, Error = WsError> + Unpin,
+{
+    let send = async {
+        for message in messages.drain(..) {
+            sink.feed(message).await?;
+        }
+        sink.flush().await
+    };
+    matches!(tokio::time::timeout(SILENCE_LIMIT, send).await, Ok(Ok(())))
 }
 
 #[allow(clippy::too_many_arguments)]
