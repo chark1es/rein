@@ -1253,6 +1253,7 @@ function tool(server: string, name: string, description: string, readOnly: boole
 }
 
 function install(
+  name: string,
   harness: HarnessKind,
   version: string | null,
   options: { missing?: boolean; enabled?: boolean; managed?: boolean } = {},
@@ -1266,7 +1267,7 @@ function install(
           ? ".config/opencode/skills"
           : ".gemini/antigravity/skills";
   const installed = !options.missing && version !== null;
-  const path = installed ? `~/${suffix}/SKILL_NAME` : null;
+  const path = installed ? `~/${suffix}/${name}` : null;
   const managed = installed && (options.managed ?? true);
   return {
     harness,
@@ -1291,6 +1292,7 @@ function install(
 }
 
 function skillInstalls(
+  name: string,
   version: string,
   options: {
     disabled?: HarnessKind[];
@@ -1299,16 +1301,11 @@ function skillInstalls(
   } = {},
 ): SkillInstallState[] {
   return MOCK_HARNESSES.map((harness) =>
-    install(harness, options.versions?.[harness] ?? version, {
+    install(name, harness, options.versions?.[harness] ?? version, {
       ...(options.missing?.includes(harness) ? { missing: true } : {}),
       enabled: !options.disabled?.includes(harness),
     }),
-  ).map((entry) => ({
-    ...entry,
-    path: entry.path
-      ? entry.path.replace("SKILL_NAME", entry.harness === "codex" ? "codex" : "browser")
-      : null,
-  }));
+  );
 }
 
 function buildSkillInventory(): SkillInventory {
@@ -1327,7 +1324,7 @@ function buildSkillInventory(): SkillInventory {
       version: "3f6a1c9",
       source: { type: "local_folder", path: "~/code/rein/skills/browser" },
       bytes: 18_240,
-      installs: skillInstalls("3f6a1c9"),
+      installs: skillInstalls("browser", "3f6a1c9"),
     },
     {
       name: "docs",
@@ -1340,7 +1337,7 @@ function buildSkillInventory(): SkillInventory {
         subdir: "docs",
       },
       bytes: 22_100,
-      installs: skillInstalls("9b2e4d8", {
+      installs: skillInstalls("docs", "9b2e4d8", {
         versions: { codex: "1d7f0a2" },
       }),
       conflicts: 1,
@@ -1351,7 +1348,7 @@ function buildSkillInventory(): SkillInventory {
       version: "a4c8e21",
       source: { type: "harness_dir", harness: "claude_code", path: "~/.claude/skills/pdf" },
       bytes: 41_600,
-      installs: skillInstalls("a4c8e21"),
+      installs: skillInstalls("pdf", "a4c8e21"),
     },
     {
       name: "pptx",
@@ -1359,7 +1356,7 @@ function buildSkillInventory(): SkillInventory {
       version: "6c1d9f4",
       source: { type: "local_folder", path: "~/code/rein/skills/pptx" },
       bytes: 35_800,
-      installs: skillInstalls("6c1d9f4"),
+      installs: skillInstalls("pptx", "6c1d9f4"),
     },
     {
       name: "xlsx",
@@ -1367,7 +1364,7 @@ function buildSkillInventory(): SkillInventory {
       version: "e8a3b70",
       source: { type: "local_folder", path: "~/code/rein/skills/xlsx" },
       bytes: 33_200,
-      installs: skillInstalls("e8a3b70", { disabled: ["opencode"] }),
+      installs: skillInstalls("xlsx", "e8a3b70", { disabled: ["opencode"] }),
     },
     {
       name: "impeccable",
@@ -1375,7 +1372,7 @@ function buildSkillInventory(): SkillInventory {
       version: "2f7c5a1",
       source: { type: "local_folder", path: "~/code/rein/skills/impeccable" },
       bytes: 27_400,
-      installs: skillInstalls("2f7c5a1"),
+      installs: skillInstalls("impeccable", "2f7c5a1"),
     },
     {
       name: "find-skills",
@@ -1383,7 +1380,7 @@ function buildSkillInventory(): SkillInventory {
       version: "7d4b9e2",
       source: { type: "connect", skill_id: "skl_find_skills", version: "7d4b9e2" },
       bytes: 12_800,
-      installs: skillInstalls("7d4b9e2", { missing: ["antigravity"] }),
+      installs: skillInstalls("find-skills", "7d4b9e2", { missing: ["antigravity"] }),
     },
     {
       name: "deep-research",
@@ -1396,7 +1393,7 @@ function buildSkillInventory(): SkillInventory {
         subdir: null,
       },
       bytes: 29_700,
-      installs: skillInstalls("c5e0a17", { disabled: ["codex"] }),
+      installs: skillInstalls("deep-research", "c5e0a17", { disabled: ["codex"] }),
     },
     {
       name: "skill-creator",
@@ -1404,7 +1401,7 @@ function buildSkillInventory(): SkillInventory {
       version: "1a9f3c6",
       source: { type: "local_folder", path: "~/code/rein/skills/skill-creator" },
       bytes: 24_900,
-      installs: skillInstalls("1a9f3c6", { missing: ["opencode", "antigravity"] }),
+      installs: skillInstalls("skill-creator", "1a9f3c6", { missing: ["opencode", "antigravity"] }),
     },
   ];
 
@@ -1665,7 +1662,7 @@ function skillFromSource(
 ): SkillSummary {
   const version = `${Math.random().toString(16).slice(2, 9)}`;
   const installs = MOCK_HARNESSES.map((harness) =>
-    install(harness, harnesses.includes(harness) ? version : null, {
+    install(name, harness, harnesses.includes(harness) ? version : null, {
       missing: !harnesses.includes(harness),
     }),
   );
@@ -4811,12 +4808,10 @@ class MockDaemon {
         const installs = current.installs.map((entry) =>
           entry.harness === request.harness
             ? {
-                ...entry,
+                ...install(current.name, entry.harness, request.enabled ? current.version : null, {
+                  missing: !request.enabled,
+                }),
                 enabled: request.enabled,
-                installed: request.enabled ? true : entry.installed,
-                managed: request.enabled ? true : entry.managed,
-                version: request.enabled ? current.version : entry.version,
-                path: request.enabled && !entry.path ? "~/.claude/skills/mock" : entry.path,
               }
             : entry,
         );
@@ -5045,7 +5040,7 @@ class MockDaemon {
         const installs = current.installs.map((entry) => {
           const on = request.on && detected.has(entry.harness);
           return {
-            ...install(entry.harness, on ? current.version : null, { missing: !on }),
+            ...install(current.name, entry.harness, on ? current.version : null, { missing: !on }),
             enabled: on,
           };
         });
