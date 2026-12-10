@@ -6759,6 +6759,17 @@ fixed:
   wrapping key that could not be read is not remembered either, so a strict read later in the same
   page recovers once the database answers.
 
+**Amendment (after 2.4.0): the cause on the phone.** None of the above was it. The phone shells'
+`secret_get` command returns `Option<String>`, so the page receives the stored string itself (or
+`null`). Since the first phone build the view read `.value` off that answer, which is always
+`undefined` on a string, so every read on Android and iOS answered "nothing stored". Writes
+landed; nothing was ever read back. While the app ran, the in-memory copy hid it. After every cold
+start the phone had no session and no device key, made a new key and signed in as a new device.
+The tests mocked the command as `{ value }`, the native plugin's answer to Rust, not Rust's answer
+to the page, so they agreed with the bug. The view now takes the bare value (and still accepts
+`{ value }`), treats any other shape as unreadable rather than absent, and the test doubles answer
+as the shell does. The desktop's `keychain_get` already answered the bare value.
+
 **What signs a device out.** Only rein-connect refusing the refresh token for good (`invalid_grant`:
 expired, rotated away, revoked) or revoking the device (`device_revoked`). A start with no network,
 a 5xx or a rate limit keeps the session. A refresh is saved before anything uses the new token. In

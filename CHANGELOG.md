@@ -56,6 +56,11 @@ All notable changes to rein are recorded here. The format follows
 
 ### Fixed
 
+- **The phone stays signed in to rein-connect, as the same device.** The Android and iOS apps
+  saved your session and device key but never read them back, so every cold start signed you out,
+  and signing in again added the same phone to Devices a second time. They now read what they
+  saved (ADR-100).
+
 - **Threads routed through a CLIProxyAPI profile have rein's tools again.** The session was started
   without its MCP token, so Claude Code reported "Dynamic Client Registration rejected" and Codex,
   OpenCode and ACP agents quietly lost rein's tools. The proxy's settings are now added beside the

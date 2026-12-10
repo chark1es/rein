@@ -58,7 +58,8 @@ async function bootPhone(
   const invoke = vi.fn(async (command: string, args?: Record<string, unknown>) => {
     if (command === "deep_link_current") return links;
     if (command === "push_take_pending_link") return { url: null };
-    if (command === "secret_get") return { value: writes.get(String(args?.key)) ?? null };
+    // The shell answers the bare value, `Option<String>` from Rust.
+    if (command === "secret_get") return writes.get(String(args?.key)) ?? null;
     if (command === "secret_set") {
       writes.set(String(args?.key), String(args?.value));
       return null;

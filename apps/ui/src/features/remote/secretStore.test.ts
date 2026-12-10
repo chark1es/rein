@@ -100,7 +100,7 @@ describe("desktop secret store", () => {
 describe("mobile secret store", () => {
   it("uses the Keystore/Keychain commands on Android", async () => {
     const invoke = vi.fn(async (command: string) => {
-      if (command === "secret_get") return { value: null };
+      if (command === "secret_get") return null;
       return null;
     });
     const { local, session } = stubWindow({
