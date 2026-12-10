@@ -1354,6 +1354,20 @@ impl TransportEngine {
             if self.ranking_stale {
                 consider(now_ms);
             }
+            // During a wake, another confirmed path may already be ready to
+            // take over from an active one that has not answered: the next
+            // tick switches to it, so that tick is due now (ADR-113).
+            if let Some(active) = self.active
+                && self
+                    .paths
+                    .get(&active)
+                    .is_some_and(|runtime| runtime.wake_deadline.is_some())
+                && self
+                    .wake_answer(active, &self.ranked_ready_paths())
+                    .is_some()
+            {
+                consider(now_ms);
+            }
         }
         next.map(|at| at.max(now_ms))
     }

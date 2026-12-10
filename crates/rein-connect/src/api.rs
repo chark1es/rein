@@ -1623,27 +1623,26 @@ async fn me(State(state): State<AppState>, authed: Authed) -> Result<Json<Connec
     if waiting_self {
         devices.retain(|device| device.id == own);
     }
-    let waiting = if let Some(waiting) = &authed.approval {
-        vec![rein_protocol::DeviceApproval {
+    // Read after the device list, not taken from sign-in: an approval that
+    // lands while this request runs must not hand back a spent code.
+    let waiting = state
+        .store
+        .pending_approvals(authed.user.id)
+        .await?
+        .into_iter()
+        .filter(|waiting| {
+            if waiting_self {
+                waiting.device_id == authed.device.id
+            } else {
+                authed.is_person_app()
+            }
+        })
+        .map(|waiting| rein_protocol::DeviceApproval {
             device_id: waiting.device_id.to_string(),
-            code: waiting.code.clone(),
+            code: waiting.code,
             expires_at: waiting.expires_at,
-        }]
-    } else if authed.is_person_app() {
-        state
-            .store
-            .pending_approvals(authed.user.id)
-            .await?
-            .into_iter()
-            .map(|waiting| rein_protocol::DeviceApproval {
-                device_id: waiting.device_id.to_string(),
-                code: waiting.code,
-                expires_at: waiting.expires_at,
-            })
-            .collect()
-    } else {
-        Vec::new()
-    };
+        })
+        .collect();
     Ok(Json(ConnectMeResponse {
         user: user_to_wire(&authed.user),
         devices,

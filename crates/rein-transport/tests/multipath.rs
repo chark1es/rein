@@ -835,6 +835,36 @@ fn redial_now_skips_the_backoff_and_checks_live_paths() {
 }
 
 #[test]
+fn after_a_wake_the_first_path_to_answer_is_due_at_once() {
+    // A deadline-driven caller must switch as soon as another confirmed path
+    // answers a wake probe the active one still owes (ADR-113), not when the
+    // active path's wake probe times out.
+    let (client, daemon) = identities();
+    let peer = Peer::new(daemon.clone(), client.public().noise_public);
+    let mut harness = Harness::start(
+        config(&client, &daemon, None),
+        &[TransportPathKind::Tailscale, TransportPathKind::Tailscale],
+        peer,
+    );
+    harness.establish();
+    harness.advance(harness.now + 500);
+    let active = harness.active();
+    let standby = *harness.paths.iter().find(|id| **id != active).unwrap();
+    // Same RTT on both, so ranking alone would not switch.
+    harness.delays.insert(active, 5_000);
+    harness.delays.insert(standby, 10);
+    let effects = harness.engine.redial_now(harness.now);
+    harness.apply(effects, harness.now);
+    // Deliver the standby's answer without ticking.
+    harness.pump(harness.now + 20);
+    let now = harness.now + 20;
+    assert_eq!(harness.engine.active_path(), Some(active));
+    assert_eq!(harness.engine.next_deadline(now), Some(now));
+    harness.tick(now);
+    assert_eq!(harness.engine.active_path(), Some(standby));
+}
+
+#[test]
 fn a_refused_resume_ends_the_session_at_once() {
     let (client, daemon) = identities();
     let peer = Peer::new(daemon.clone(), client.public().noise_public);

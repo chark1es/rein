@@ -8823,8 +8823,9 @@ waited on each other until the acquire timeout. The browser transport ticked eve
   packet the engine refuses ticks it within 25 ms, whatever arrives next, so a path it just
   failed is re-dialed promptly. A pending tick is only ever moved earlier, so a stream of packets
   cannot keep pushing it back. A reply that changes a path's RTT makes the engine's next deadline
-  "now" (`ranking_stale`), so paths are ranked again at once rather than at the next probe; the
-  native client gets the same.
+  "now" (`ranking_stale`), so paths are ranked again at once rather than at the next probe, and
+  so does a wake in which another confirmed path has answered before the active one (ADR-113);
+  the native client gets the same.
 - **The daemon still reads its saved session on every 5 s poll.** Skipping the read when a stat
   of the file looked unchanged was tried and dropped: every version of it left an interleaving
   with a login or logout written by another process in which the daemon kept a session the file
