@@ -1865,6 +1865,18 @@ mod tests {
         dir
     }
 
+    /// What rein recorded as placed at `path`, if anything.
+    async fn placed(service: &SkillsService, path: &Path) -> Option<store::PlacementRow> {
+        let key = path.display().to_string();
+        service
+            .registry
+            .placements(&service.machine_id)
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|row| row.path == key)
+    }
+
     fn claude_root(service: &SkillsService) -> PathBuf {
         service
             .layout(HarnessKind::ClaudeCode)
@@ -1897,10 +1909,11 @@ mod tests {
             .unwrap();
         assert_eq!(count, 1);
 
-        let marker = install::read_marker(&folder).expect("adopted folder carries the marker");
+        let row = placed(&service, &folder).await.expect("the adopted folder is rein's");
         let inventory = service.list().await.unwrap();
         let skill = &inventory.skills[0];
-        assert_eq!(marker.skill_id, skill.id);
+        assert_eq!(row.skill_id, skill.id);
+        assert!(install::read_marker(&folder).is_none(), "no marker is written");
         let claude = skill
             .installs
             .iter()
@@ -1927,7 +1940,7 @@ mod tests {
             .import_commit(std::slice::from_ref(&preview.candidates[0].id), false)
             .await
             .unwrap();
-        assert!(install::read_marker(&folder).is_none());
+        assert!(placed(&service, &folder).await.is_none());
     }
 
     #[tokio::test]
@@ -1947,8 +1960,8 @@ mod tests {
         // "lint" sits where rein installs it; "my-review" does not match its
         // skill name, so a later install would not replace it.
         assert_eq!(adopted, 1);
-        assert!(install::read_marker(&root.join("lint")).is_some());
-        assert!(install::read_marker(&root.join("my-review")).is_none());
+        assert!(placed(&service, &root.join("lint")).await.is_some());
+        assert!(placed(&service, &root.join("my-review")).await.is_none());
     }
 
     #[tokio::test]
@@ -2188,7 +2201,7 @@ mod tests {
             .collect();
         present.sort();
         assert_eq!(present, vec!["bring", "demo"]);
-        assert!(install::read_marker(&root.join("bring")).is_some());
+        assert!(placed(&service, &root.join("bring")).await.is_some());
         assert_eq!(inventory.disabled.len(), 1);
         assert_eq!(inventory.disabled[0].name, "mine");
         assert!(service.managed_preview().await.unwrap().foreign.is_empty());
@@ -2243,7 +2256,7 @@ mod tests {
             .import_commit(std::slice::from_ref(&preview.candidates[0].id), false)
             .await
             .unwrap();
-        assert!(install::read_marker(&root.join("lint")).is_none());
+        assert!(placed(&service, &root.join("lint")).await.is_none());
 
         let managed = service.managed_preview().await.unwrap();
         let lint = entry(&managed, "lint", "claude");
@@ -2254,7 +2267,7 @@ mod tests {
             .await
             .unwrap();
         assert!(inventory.disabled.is_empty());
-        assert!(install::read_marker(&root.join("lint")).is_some());
+        assert!(placed(&service, &root.join("lint")).await.is_some());
         let claude = inventory.skills[0]
             .installs
             .iter()
@@ -2301,7 +2314,7 @@ mod tests {
                 .join("HEAD")
                 .is_file()
         );
-        assert!(install::read_marker(&root.join("one")).is_some());
+        assert!(placed(&service, &root.join("one")).await.is_some());
 
         let after = service
             .disabled_action(&id(&after, "two"), SkillDisabledAction::Delete)
@@ -2470,7 +2483,7 @@ mod tests {
         );
         assert!(shared.join("SKILL.md").is_file());
         assert!(!managed::is_link(&root.join("lint")));
-        assert!(install::read_marker(&root.join("lint")).is_some());
+        assert!(placed(&service, &root.join("lint")).await.is_some());
         assert_eq!(inventory.disabled.len(), 1);
         assert!(inventory.disabled[0].link);
     }

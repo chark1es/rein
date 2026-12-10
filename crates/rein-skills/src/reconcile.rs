@@ -607,7 +607,21 @@ impl SkillsService {
                 readers: root.readers.clone(),
             });
         }
-        let plan = placement::plan(&slots, &wanted, &off, self.links);
+        // The skill under another folder name: rein leaves it alone, but the
+        // harnesses that read it do see it.
+        let fixed: Vec<placement::Sighting> = disk
+            .named(&record.name)
+            .filter(|entry| entry.dir != dir && !entry.readers.is_empty())
+            .map(|entry| placement::Sighting {
+                readers: entry.readers.clone(),
+                identity: if Some(&entry.identity) == shared_identity.as_ref() {
+                    Identity::Shared
+                } else {
+                    Identity::Path(entry.identity.clone())
+                },
+            })
+            .collect();
+        let plan = placement::plan(&slots, &fixed, &wanted, &off, self.links);
         if plan.actions.iter().all(|action| *action == Action::Keep)
             && !slots.iter().zip(&rows_at).any(|(slot, row)| {
                 slot.slot == Slot::ReinCopy && row.as_ref().is_some_and(|row| row.version != record.version)

@@ -114,10 +114,22 @@ const TWICE: u32 = 100;
 const VISIBLE_WHEN_OFF: u32 = 50;
 const SET_ASIDE: u32 = 10;
 
+/// A folder with the skill that is not one of the slots (it sits under
+/// another folder name) and that rein leaves alone: who reads it, and what.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Sighting {
+    /// Detected harnesses that read it.
+    pub readers: Vec<HarnessKind>,
+    /// The real folder.
+    pub identity: Identity,
+}
+
 /// Plans one skill. `wanted` harnesses should see it exactly once; `off`
 /// harnesses should not see it. Harnesses in neither set are ignored.
+/// `fixed` are folders outside the slots that harnesses read regardless.
 pub fn plan(
     slots: &[RootSlot],
+    fixed: &[Sighting],
     wanted: &HashSet<HarnessKind>,
     off: &HashSet<HarnessKind>,
     links: bool,
@@ -128,11 +140,18 @@ pub fn plan(
         .collect();
     let mut best: Option<(u32, Vec<Action>)> = None;
     let mut current = Vec::with_capacity(slots.len());
-    search(slots, &options, wanted, off, links, &mut current, &mut best);
+    let context = Context {
+        slots,
+        fixed,
+        wanted,
+        off,
+        links,
+    };
+    search(&context, &options, &mut current, &mut best);
     let actions = best
         .map(|(_, actions)| actions)
         .unwrap_or_else(|| vec![Action::Keep; slots.len()]);
-    let outcome = evaluate(slots, &actions, wanted, off, links);
+    let outcome = evaluate(&context, &actions);
     Plan {
         actions,
         duplicated: outcome.duplicated,
@@ -142,17 +161,22 @@ pub fn plan(
     }
 }
 
-fn search(
-    slots: &[RootSlot],
-    options: &[Vec<Action>],
-    wanted: &HashSet<HarnessKind>,
-    off: &HashSet<HarnessKind>,
+struct Context<'a> {
+    slots: &'a [RootSlot],
+    fixed: &'a [Sighting],
+    wanted: &'a HashSet<HarnessKind>,
+    off: &'a HashSet<HarnessKind>,
     links: bool,
+}
+
+fn search(
+    context: &Context<'_>,
+    options: &[Vec<Action>],
     current: &mut Vec<Action>,
     best: &mut Option<(u32, Vec<Action>)>,
 ) {
-    if current.len() == slots.len() {
-        let cost = evaluate(slots, current, wanted, off, links).cost;
+    if current.len() == context.slots.len() {
+        let cost = evaluate(context, current).cost;
         // Strictly better only: the first plan found (keep-first order)
         // wins a tie, so nothing moves without a reason.
         if best.as_ref().is_none_or(|(best, _)| cost < *best) {
@@ -162,7 +186,7 @@ fn search(
     }
     for action in &options[current.len()] {
         current.push(*action);
-        search(slots, options, wanted, off, links, current, best);
+        search(context, options, current, best);
         current.pop();
     }
 }
@@ -190,7 +214,8 @@ fn choices(slot: &RootSlot, wanted: &HashSet<HarnessKind>, off: &HashSet<Harness
             // Someone else's folder moves only to hide the skill from a
             // harness it is off for, or when it is a link left pointing at
             // nothing because the shared folder itself was moved.
-            let dangling_ok = identity.as_ref() == Some(&Identity::Shared) || identity.is_none();
+            let dangling_ok = !slot.shared
+                && (identity.as_ref() == Some(&Identity::Shared) || identity.is_none());
             let mut options = vec![Action::Keep];
             if read_by_off || (dangling_ok && !wanted.is_empty()) {
                 options.push(Action::SetAside);
@@ -250,13 +275,14 @@ fn action_cost(slot: &RootSlot, action: Action, serves_wanted: bool) -> u32 {
     }
 }
 
-fn evaluate(
-    slots: &[RootSlot],
-    actions: &[Action],
-    wanted: &HashSet<HarnessKind>,
-    off: &HashSet<HarnessKind>,
-    links: bool,
-) -> Outcome {
+fn evaluate(context: &Context<'_>, actions: &[Action]) -> Outcome {
+    let Context {
+        slots,
+        fixed,
+        wanted,
+        off,
+        links,
+    } = *context;
     let mut cost = 0u32;
     let mut identities = Vec::with_capacity(slots.len());
     let mut copy_fallback = Vec::new();
@@ -296,6 +322,12 @@ fn evaluate(
             .zip(&identities)
             .filter(|(slot, _)| slot.readers.contains(&harness))
             .filter_map(|(_, identity)| identity.as_ref())
+            .chain(
+                fixed
+                    .iter()
+                    .filter(|sighting| sighting.readers.contains(&harness))
+                    .map(|sighting| &sighting.identity),
+            )
             .collect()
     };
     let mut duplicated = Vec::new();
@@ -432,14 +464,14 @@ mod tests {
 
     #[test]
     fn a_new_skill_goes_to_the_shared_folder_with_a_link_for_claude() {
-        let plan = plan(&slots([Empty, Empty, Empty, Empty, Empty]), &all(), &HashSet::new(), true);
+        let plan = plan(&slots([Empty, Empty, Empty, Empty, Empty]), &[], &all(), &HashSet::new(), true);
         assert_eq!(plan.actions, vec![PlaceCopy, PlaceLink, Keep, Keep, Keep]);
         assert!(plan.duplicated.is_empty() && plan.missing.is_empty());
     }
 
     #[test]
     fn without_links_each_harness_gets_one_copy_and_opencode_reads_claudes() {
-        let plan = plan(&slots([Empty, Empty, Empty, Empty, Empty]), &all(), &HashSet::new(), false);
+        let plan = plan(&slots([Empty, Empty, Empty, Empty, Empty]), &[], &all(), &HashSet::new(), false);
         // A shared copy plus a Claude copy would show OpenCode two folders.
         assert_eq!(plan.actions, vec![Keep, PlaceCopy, PlaceCopy, Keep, PlaceCopy]);
         assert!(plan.duplicated.is_empty() && plan.missing.is_empty());
@@ -447,8 +479,7 @@ mod tests {
 
     #[test]
     fn an_npx_install_is_left_exactly_as_it_is() {
-        let plan = plan(
-            &slots([npx_folder(), foreign_shared_link(), Empty, Empty, Empty]),
+        let plan = plan(&slots([npx_folder(), foreign_shared_link(), Empty, Empty, Empty]), &[],
             &all(),
             &HashSet::new(),
             true,
@@ -460,8 +491,7 @@ mod tests {
     // for Codex, OpenCode and Antigravity. Each of those saw it twice.
     #[test]
     fn reins_extra_copies_beside_an_npx_install_are_folded() {
-        let plan = plan(
-            &slots([npx_folder(), foreign_shared_link(), ReinCopy, ReinCopy, ReinCopy]),
+        let plan = plan(&slots([npx_folder(), foreign_shared_link(), ReinCopy, ReinCopy, ReinCopy]), &[],
             &all(),
             &HashSet::new(),
             true,
@@ -472,8 +502,7 @@ mod tests {
 
     #[test]
     fn off_for_everyone_sets_the_npx_install_aside() {
-        let plan = plan(
-            &slots([npx_folder(), foreign_shared_link(), ReinCopy, Empty, Empty]),
+        let plan = plan(&slots([npx_folder(), foreign_shared_link(), ReinCopy, Empty, Empty]), &[],
             &HashSet::new(),
             &all(),
             true,
@@ -488,8 +517,7 @@ mod tests {
     #[test]
     fn off_for_claude_only_removes_the_link_and_keeps_the_shared_folder() {
         let wanted: HashSet<_> = [Codex, Opencode, Antigravity].into();
-        let plan = plan(
-            &slots([npx_folder(), foreign_shared_link(), Empty, Empty, Empty]),
+        let plan = plan(&slots([npx_folder(), foreign_shared_link(), Empty, Empty, Empty]), &[],
             &wanted,
             &[ClaudeCode].into(),
             true,
@@ -502,7 +530,7 @@ mod tests {
     fn claude_only_cannot_hide_it_from_opencode() {
         let wanted: HashSet<_> = [ClaudeCode].into();
         let off: HashSet<_> = [Codex, Opencode, Antigravity].into();
-        let plan = plan(&slots([Empty, Empty, Empty, Empty, Empty]), &wanted, &off, true);
+        let plan = plan(&slots([Empty, Empty, Empty, Empty, Empty]), &[], &wanted, &off, true);
         assert_eq!(plan.actions, vec![Keep, PlaceCopy, Keep, Keep, Keep]);
         assert_eq!(plan.unavoidable, vec![Opencode]);
     }
@@ -516,7 +544,7 @@ mod tests {
         for slot in &mut state {
             slot.readers.retain(|reader| *reader != Opencode);
         }
-        let plan = plan(&state, &wanted, &off, true);
+        let plan = plan(&state, &[], &wanted, &off, true);
         assert_eq!(
             plan.actions,
             vec![SetAside, Action::SetAsideAndPlace(Placed::Copy), Keep, Keep, Keep]
@@ -530,8 +558,7 @@ mod tests {
             identity: Some(Identity::Path("/h/.codex/skills/x".into())),
             link: false,
         };
-        let plan = plan(
-            &slots([npx_folder(), foreign_shared_link(), user_folder, Empty, Empty]),
+        let plan = plan(&slots([npx_folder(), foreign_shared_link(), user_folder, Empty, Empty]), &[],
             &all(),
             &HashSet::new(),
             true,
@@ -542,8 +569,7 @@ mod tests {
 
     #[test]
     fn a_rein_copy_for_claude_becomes_a_link_once_the_shared_folder_exists() {
-        let plan = plan(
-            &slots([npx_folder(), ReinCopy, Empty, Empty, Empty]),
+        let plan = plan(&slots([npx_folder(), ReinCopy, Empty, Empty, Empty]), &[],
             &all(),
             &HashSet::new(),
             true,
@@ -556,8 +582,7 @@ mod tests {
 
     #[test]
     fn without_links_a_claude_copy_beside_npx_is_reported_for_opencode() {
-        let plan = plan(
-            &slots([npx_folder(), Empty, Empty, Empty, Empty]),
+        let plan = plan(&slots([npx_folder(), Empty, Empty, Empty, Empty]), &[],
             &all(),
             &HashSet::new(),
             false,

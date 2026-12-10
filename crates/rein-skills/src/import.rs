@@ -42,16 +42,22 @@ pub async fn scan(layouts: &[SkillLayout], registry: &Registry) -> Result<Import
     let mut targets = BTreeMap::new();
     let mut conflicts = 0u32;
     let mut duplicates = 0u32;
+    let machine_id = registry.machine_id().await?;
+    let placed: BTreeSet<String> = registry
+        .placements(&machine_id)
+        .await?
+        .into_iter()
+        .map(|row| row.path)
+        .collect();
 
     for layout in layouts {
-        for root in [&layout.user_root, &layout.project_root]
-            .into_iter()
-            .flatten()
-        {
+        let mut roots = layout.reads();
+        roots.extend(layout.project_root.iter().cloned());
+        for root in &roots {
             if !root.is_dir() {
                 continue;
             }
-            let canonical = std::fs::canonicalize(root).unwrap_or_else(|_| root.clone());
+            let canonical = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
             if !seen.insert(canonical) {
                 continue;
             }
@@ -88,7 +94,8 @@ pub async fn scan(layouts: &[SkillLayout], registry: &Registry) -> Result<Import
                     harness: layout.harness,
                     duplicate,
                     conflict,
-                    managed: installed.marker.is_some(),
+                    managed: installed.marker.is_some()
+                        || placed.contains(&installed.path.display().to_string()),
                 });
             }
         }
@@ -232,7 +239,7 @@ pub async fn commit(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::install::{SkillLayout, install_bundle};
+    use crate::install::{SkillLayout, write_copy};
     use crate::model::{SKILL_FILE, read_bundle};
 
     async fn registry() -> (tempfile::TempDir, Registry) {
@@ -365,14 +372,7 @@ mod tests {
         let source = tempfile::tempdir().unwrap();
         let bundle = make_skill(source.path(), "demo", "one");
         let harness_root = root.path().join("skills");
-        install_bundle(
-            &harness_root,
-            HarnessKind::ClaudeCode,
-            "sk_1",
-            &bundle,
-            None,
-        )
-        .unwrap();
+        write_copy(&harness_root, "demo", &bundle).unwrap();
         registry
             .insert(
                 &bundle,
