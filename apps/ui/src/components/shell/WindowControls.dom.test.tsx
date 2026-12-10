@@ -1,0 +1,116 @@
+// @vitest-environment jsdom
+import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { afterEach, describe, expect, it, vi } from "vitest";
+
+import "@/lib/i18n";
+import { WindowControls } from "./WindowControls";
+
+type Listener = (message: { payload: unknown }) => void;
+
+/** The Windows desktop shell's IPC, with a window that can be maximized. */
+function stubWindowsShell() {
+  const calls: string[] = [];
+  const callbacks = new Map<number, Listener>();
+  const resize: Listener[] = [];
+  let maximized = false;
+  let next = 1;
+  vi.stubGlobal("__TAURI_INTERNALS__", {
+    transformCallback(callback: Listener) {
+      const id = next++;
+      callbacks.set(id, callback);
+      return id;
+    },
+    async invoke(command: string, args?: { event?: string; handler?: number }) {
+      calls.push(command);
+      if (command === "plugin:event|listen") {
+        const callback = callbacks.get(args?.handler ?? -1);
+        if (args?.event === "tauri://resize" && callback) resize.push(callback);
+        return 7;
+      }
+      if (command === "plugin:window|is_maximized") return maximized;
+      return null;
+    },
+  });
+  vi.spyOn(navigator, "platform", "get").mockReturnValue("Win32");
+  vi.spyOn(navigator, "userAgent", "get").mockReturnValue(
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+  );
+  return {
+    calls,
+    /** The OS maximizes or restores the window; Tauri reports the new size. */
+    async setMaximized(value: boolean) {
+      maximized = value;
+      await act(async () => {
+        for (const listener of resize) listener({ payload: { width: 1, height: 1 } });
+      });
+    },
+  };
+}
+
+afterEach(() => {
+  cleanup();
+  vi.unstubAllGlobals();
+  vi.restoreAllMocks();
+});
+
+describe("WindowControls", () => {
+  it("renders nothing outside the custom frame", () => {
+    const { container } = render(<WindowControls />);
+    expect(container.innerHTML).toBe("");
+    expect(screen.queryByRole("button", { name: "Close" })).toBeNull();
+  });
+
+  it("renders nothing in the desktop shell on macOS", () => {
+    stubWindowsShell();
+    vi.spyOn(navigator, "platform", "get").mockReturnValue("MacIntel");
+    vi.spyOn(navigator, "userAgent", "get").mockReturnValue("Mozilla/5.0 (Macintosh)");
+    const { container } = render(<WindowControls />);
+    expect(container.innerHTML).toBe("");
+  });
+
+  it("offers minimize, maximize and close on Windows", async () => {
+    const shell = stubWindowsShell();
+    render(<WindowControls />);
+    await act(async () => undefined);
+    expect(screen.getByRole("group", { name: "Window" })).toBeTruthy();
+    const names = screen.getAllByRole("button").map((button) => button.getAttribute("aria-label"));
+    expect(names).toEqual(["Minimize", "Maximize", "Close"]);
+
+    fireEvent.click(screen.getByRole("button", { name: "Minimize" }));
+    fireEvent.click(screen.getByRole("button", { name: "Maximize" }));
+    fireEvent.click(screen.getByRole("button", { name: "Close" }));
+    expect(shell.calls).toEqual(
+      expect.arrayContaining([
+        "plugin:window|minimize",
+        "plugin:window|toggle_maximize",
+        "plugin:window|close",
+      ]),
+    );
+  });
+
+  it("turns maximize into restore while the window is maximized", async () => {
+    const shell = stubWindowsShell();
+    render(<WindowControls />);
+    await act(async () => undefined);
+    const toggle = () => screen.getAllByRole("button")[1] as HTMLElement;
+    expect(toggle().getAttribute("aria-label")).toBe("Maximize");
+    expect(toggle().querySelector(".lucide-square")).not.toBeNull();
+
+    await shell.setMaximized(true);
+    expect(toggle().getAttribute("aria-label")).toBe("Restore");
+    expect(toggle().querySelector(".lucide-copy")).not.toBeNull();
+
+    await shell.setMaximized(false);
+    expect(toggle().getAttribute("aria-label")).toBe("Maximize");
+    expect(toggle().querySelector(".lucide-square")).not.toBeNull();
+  });
+
+  it("stops listening when it goes", async () => {
+    const shell = stubWindowsShell();
+    const { unmount } = render(<WindowControls />);
+    await act(async () => undefined);
+    unmount();
+    await act(async () => undefined);
+    expect(shell.calls).toContain("plugin:event|unlisten");
+  });
+});

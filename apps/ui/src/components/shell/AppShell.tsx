@@ -23,6 +23,7 @@ import { OfflineBanner } from "@/components/shell/OfflineBanner";
 import { PhoneNav } from "@/components/shell/PhoneNav";
 import { ShellSplit } from "@/components/shell/ShellSplit";
 import { Sidebar, SidebarRail } from "@/components/shell/Sidebar";
+import { WindowControls } from "@/components/shell/WindowControls";
 import { HarnessSwitchCommand } from "@/components/thread/HarnessSwitch";
 import { ThreadErrorBoundary } from "@/components/thread/ThreadErrorBoundary";
 import { ThreadPane } from "@/components/thread/ThreadPane";
@@ -324,6 +325,8 @@ function ShellLayout() {
       <CustomSnoozeDialog />
       <ThreadArrangementSheet />
       <ThreadExtrasDialogs />
+      {/* Windows only: the window's own minimize, maximize and close (ADR-131). */}
+      <WindowControls />
     </div>
   );
 }

@@ -7884,6 +7884,117 @@ html.q-scanning #root {
   padding: 0 16px;
   border-bottom: 1px solid var(--line);
 }
+
+/* Custom window frame (Windows desktop, ADR-131). The app's top rows reach
+   the window's edge and `WindowControls` draws minimize, maximize and close
+   at the top right; `windowChrome.ts` sets `data-chrome="custom"` on <html>
+   before the first paint and owns the drag regions. Whichever header sits
+   under the controls keeps --chrome-controls-w free at its right end. */
+:root {
+  --chrome-controls-w: 0px;
+}
+[data-chrome="custom"] {
+  /* Three 40px buttons, 2px apart, 8px in from the window's edge. */
+  --chrome-controls-w: 132px;
+  /* The gap between a header's own last control and the window's. */
+  --chrome-controls-gap: 12px;
+}
+.q-winctl {
+  position: fixed;
+  /* Centred on the header row. */
+  top: calc((var(--header-height) - 32px) / 2);
+  right: 8px;
+  left: auto;
+  bottom: auto;
+  z-index: 60;
+  display: flex;
+  gap: 2px;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  width: auto;
+  height: auto;
+  overflow: visible;
+  background: none;
+  color: inherit;
+}
+.q-winctl-btn {
+  width: 40px;
+  height: 32px;
+  display: grid;
+  place-items: center;
+  border-radius: 6px;
+  color: var(--fg-2);
+  transition:
+    background var(--duration-micro),
+    color var(--duration-micro);
+}
+@media (hover: hover) {
+  .q-winctl-btn:hover {
+    background: var(--hover);
+    color: var(--fg);
+  }
+  /* Windows' own close red, the one colour this frame adds. */
+  .q-winctl-btn.close:hover {
+    background: #c42b1c;
+    color: #fff;
+  }
+}
+.q-winctl-btn:active {
+  background: var(--fill);
+}
+.q-winctl-btn.close:active {
+  background: #b22a1d;
+  color: #fff;
+}
+/* The sidebar's top row centres on the header row, like the collapsed
+   rail's first button. */
+[data-chrome="custom"] .q-side-hd {
+  padding-top: calc((var(--header-height) - 32px) / 2);
+}
+/* The header under the controls: the right panel's when it is open (beside
+   the thread or filling the window), otherwise the main pane's. */
+[data-chrome="custom"] .q-rp-head,
+[data-chrome="custom"]
+  .q-app:not(:has(.q-rp:not(.q-rp-max > .q-rp)))
+  :is(.q-th-head, .q-pv-full-bar, .q-ph-nav) {
+  padding-right: calc(var(--chrome-controls-w) + var(--chrome-controls-gap));
+}
+[data-chrome="custom"] .q-page-head {
+  padding-right: max(
+    calc(var(--chrome-controls-w) + var(--chrome-controls-gap)),
+    calc((100% - var(--page-w)) / 2 + var(--page-gutter))
+  );
+  /* A page whose actions no longer fit beside the controls (Usage or Pull
+     requests in a narrow window) takes a second row instead of running
+     under them. One row stays the usual header height. */
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  align-content: center;
+  row-gap: 8px;
+  height: auto;
+  min-height: var(--header-height);
+  padding-block: calc((var(--header-height) - 32px) / 2);
+}
+/* The panel's tabs give up some of their spacing before their labels
+   shorten, now that the controls share the panel's header. */
+[data-chrome="custom"] .q-rp-head [role="tablist"] {
+  gap: 12px;
+}
+/* A banner across the top of the main column ends before the controls (a
+   new-device notice does too, after its own rules below). */
+[data-chrome="custom"] [data-slot="resizable-panel"] > .q-banner {
+  margin-right: calc(var(--chrome-controls-w) + var(--chrome-controls-gap));
+}
+/* A pane with no header of its own (Settings, Welcome, the start screen)
+   gets an empty strip as tall as the controls, so its content never runs
+   under them. Pressing the strip moves the window. */
+[data-chrome="custom"]
+  .q-main:not(:has(> :is(header, .q-th-head, .q-page-head, .q-ph-nav, .q-rp)))::before {
+  content: "";
+  flex: none;
+  height: calc((var(--header-height) - 32px) / 2 + 32px + 2px);
+}
 .q-pv-phone-bar {
   flex: none;
   display: flex;
@@ -11040,6 +11151,11 @@ button.q-upd-notes {
   background: var(--bg-raised);
   font-size: 13px;
   line-height: 18px;
+}
+/* Across the top of the main column, under the Windows window controls
+   (ADR-131): its actions end before them. */
+[data-chrome="custom"] [data-slot="resizable-panel"] > .q-device-notice > .q-device-notice-row {
+  padding-right: calc(var(--chrome-controls-w) + var(--chrome-controls-gap));
 }
 .q-device-notice .q-device-notice-row > .q-icon {
   flex: none;
