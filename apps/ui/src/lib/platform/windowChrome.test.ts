@@ -39,6 +39,7 @@ function stubShell(userAgent: string = WINDOWS_UA, platform: string = "Win32") {
 }
 
 afterEach(() => {
+  document.documentElement.style.removeProperty("--chrome-strip-h");
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
   delete document.documentElement.dataset.chrome;
@@ -152,27 +153,36 @@ function fakeBridge() {
 describe("drag regions", () => {
   it("are a header's empty parts and its plain text", () => {
     const el = renderShell();
-    expect(inDragRegion(el("head"))).toBe(true);
-    expect(inDragRegion(el("titles"))).toBe(true);
-    expect(inDragRegion(el("title"))).toBe(true);
+    expect(inDragRegion(el("head"), 10)).toBe(true);
+    expect(inDragRegion(el("titles"), 10)).toBe(true);
+    expect(inDragRegion(el("title"), 10)).toBe(true);
   });
 
   it("leave buttons, fields, tabs and opted-out parts to their own press", () => {
     const el = renderShell();
     for (const id of ["action", "glyph", "field", "tab", "tab-label", "opt-out"]) {
-      expect(inDragRegion(el(id)), id).toBe(false);
+      expect(inDragRegion(el(id), 10), id).toBe(false);
     }
   });
 
   it("are not the pane's content", () => {
     const el = renderShell();
-    expect(inDragRegion(el("stream"))).toBe(false);
-    expect(inDragRegion(el("text"))).toBe(false);
+    expect(inDragRegion(el("stream"), 10)).toBe(false);
+    expect(inDragRegion(el("text"), 10)).toBe(false);
   });
 
-  it("include a headerless pane's own top strip", () => {
+  it("include a headerless pane's top strip, and only that", () => {
     const el = renderShell();
-    expect(inDragRegion(el("pane"))).toBe(true);
+    document.documentElement.style.setProperty("--chrome-strip-h", "48px");
+    expect(inDragRegion(el("pane"), 10)).toBe(true);
+    expect(inDragRegion(el("pane"), 47)).toBe(true);
+    expect(inDragRegion(el("pane"), 48)).toBe(false);
+    expect(inDragRegion(el("pane"), 400)).toBe(false);
+  });
+
+  it("leave a pane alone when the page sets no strip", () => {
+    const el = renderShell();
+    expect(inDragRegion(el("pane"), 10)).toBe(false);
   });
 });
 
@@ -211,6 +221,21 @@ describe("installWindowDrag", () => {
     press(el("head"), { button: 2, detail: 1 });
     press(el("head"), { button: 1, detail: 1 });
     expect(bridge.startDragging).not.toHaveBeenCalled();
+    stop();
+  });
+
+  it("drags from a headerless pane's top strip, and leaves a press lower down alone", () => {
+    const el = renderShell();
+    document.documentElement.style.setProperty("--chrome-strip-h", "48px");
+    const bridge = fakeBridge();
+    const stop = installWindowDrag(bridge);
+    expect(press(el("pane"), { detail: 1, clientY: 20 }).defaultPrevented).toBe(true);
+    expect(bridge.startDragging).toHaveBeenCalledTimes(1);
+    const lower = press(el("pane"), { detail: 1, clientY: 300 });
+    expect(lower.defaultPrevented).toBe(false);
+    press(el("pane"), { detail: 2, clientY: 300 });
+    expect(bridge.startDragging).toHaveBeenCalledTimes(1);
+    expect(bridge.toggleMaximize).not.toHaveBeenCalled();
     stop();
   });
 

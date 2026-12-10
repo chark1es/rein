@@ -78,7 +78,8 @@ export function windowBridge(): WindowBridge | null {
  * Where a press moves the window: the sidebar's top block, the collapsed
  * rail, and the header at the top of every pane (thread, new-thread draft,
  * loading and failed threads, the IDE, pages, the right panel, the full
- * preview, and the phone-style top bar some pages keep on desktop). The one
+ * preview, and the phone-style top bar some pages keep on desktop), plus the
+ * empty strip above the right panel when it is open beside a thread. The one
  * list of drag regions: components carry no attribute for it, and Tauri's
  * own `data-tauri-drag-region` is never used, so the two never both fire.
  */
@@ -88,6 +89,7 @@ export const DRAG_REGIONS = [
   ".q-th-head",
   ".q-page-head",
   ".q-rp-head",
+  ".q-rp-strip",
   ".q-pv-full-bar",
   ".q-ph-nav",
 ].join(",");
@@ -95,10 +97,21 @@ export const DRAG_REGIONS = [
 /**
  * Panes with no header of their own (Settings, Welcome, the inbox's start
  * screen, waiting for approval). Under the custom frame quiet.css gives them
- * an empty strip at the top, which is the pane element itself: a press there
- * moves the window, a press on anything inside the pane does not.
+ * an empty strip at the top (`--chrome-strip-h`), drawn by the pane element
+ * itself: a press on the pane within that strip moves the window. Lower
+ * down, the pane's blank space keeps its ordinary press.
  */
 export const DRAG_SURFACES = ".q-main";
+
+/** The height of a headerless pane's top strip, as quiet.css sets it. */
+function stripHeight(doc: Document): number {
+  const view = doc.defaultView;
+  if (!view) return 0;
+  const value = Number.parseFloat(
+    view.getComputedStyle(doc.documentElement).getPropertyValue("--chrome-strip-h"),
+  );
+  return Number.isFinite(value) && value > 0 ? value : 0;
+}
 
 /** What a press inside a drag region still reaches instead of moving the window. */
 const INTERACTIVE = [
@@ -135,10 +148,15 @@ function interactiveWithin(target: Element, region: Element): boolean {
   return false;
 }
 
-/** Whether a press on `target` lands on an empty part of a drag region. */
-export function inDragRegion(target: EventTarget | null): boolean {
+/**
+ * Whether a press on `target` at `clientY` lands on an empty part of a drag
+ * region, or on a headerless pane's top strip.
+ */
+export function inDragRegion(target: EventTarget | null, clientY: number): boolean {
   if (!(target instanceof Element)) return false;
-  if (target.matches(DRAG_SURFACES)) return true;
+  if (target.matches(DRAG_SURFACES)) {
+    return clientY - target.getBoundingClientRect().top < stripHeight(target.ownerDocument);
+  }
   const region = target.closest(DRAG_REGIONS);
   return region !== null && !interactiveWithin(target, region);
 }
@@ -152,7 +170,7 @@ export function installWindowDrag(bridge: WindowBridge, doc: Document = document
   const onMouseDown = (event: MouseEvent) => {
     if (event.button !== 0 || event.defaultPrevented) return;
     if (event.detail > 2) return;
-    if (!inDragRegion(event.target)) return;
+    if (!inDragRegion(event.target, event.clientY)) return;
     // No text selection or focus change from a press that moves the window.
     event.preventDefault();
     const step = event.detail === 2 ? bridge.toggleMaximize() : bridge.startDragging();

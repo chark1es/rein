@@ -72,6 +72,7 @@ function Controls({ bridge }: { bridge: WindowBridge }) {
       popover={supportsTopLayer() ? "manual" : undefined}
       data-no-drag
     >
+      <span className="q-winctl-sep" aria-hidden="true" />
       <Tip label={t("window.minimize")}>
         <button
           type="button"

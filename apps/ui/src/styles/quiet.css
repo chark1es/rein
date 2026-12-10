@@ -7890,14 +7890,22 @@ html.q-scanning #root {
    at the top right; `windowChrome.ts` sets `data-chrome="custom"` on <html>
    before the first paint and owns the drag regions. Whichever header sits
    under the controls keeps --chrome-controls-w free at its right end. */
+/* Registered so the computed value is a length: `windowChrome.ts` reads it to
+   know how much of a headerless pane is its drag strip. */
+@property --chrome-strip-h {
+  syntax: "<length>";
+  inherits: true;
+  initial-value: 0px;
+}
 :root {
   --chrome-controls-w: 0px;
 }
 [data-chrome="custom"] {
-  /* Three 40px buttons, 2px apart, 8px in from the window's edge. */
-  --chrome-controls-w: 132px;
-  /* The gap between a header's own last control and the window's. */
-  --chrome-controls-gap: 12px;
+  /* A hairline with 8px either side, three 40px buttons 2px apart, and 8px
+     in from the window's edge. */
+  --chrome-controls-w: 149px;
+  /* A headerless pane's top strip: down to just below the controls. */
+  --chrome-strip-h: calc((var(--header-height) - 32px) / 2 + 32px + 2px);
 }
 .q-winctl {
   position: fixed;
@@ -7908,6 +7916,7 @@ html.q-scanning #root {
   bottom: auto;
   z-index: 60;
   display: flex;
+  align-items: center;
   gap: 2px;
   margin: 0;
   padding: 0;
@@ -7917,6 +7926,24 @@ html.q-scanning #root {
   overflow: visible;
   background: none;
   color: inherit;
+}
+/* Sets the window's buttons apart from the header's own (a draft's close,
+   the panel toggle). */
+.q-winctl-sep {
+  width: 1px;
+  height: 16px;
+  margin: 0 6px 0 8px;
+  background: var(--line);
+}
+/* Over an empty top strip (the right panel's, or a headerless pane's) there
+   is nothing to set apart. */
+.q-app:has(
+    .q-rp:not(.q-rp-max > .q-rp),
+    .q-main > .q-page:first-child,
+    .q-main > .q-center-empty:first-child
+  )
+  .q-winctl-sep {
+  display: none;
 }
 .q-winctl-btn {
   width: 40px;
@@ -7952,17 +7979,30 @@ html.q-scanning #root {
 [data-chrome="custom"] .q-side-hd {
   padding-top: calc((var(--header-height) - 32px) / 2);
 }
-/* The header under the controls: the right panel's when it is open (beside
-   the thread or filling the window), otherwise the main pane's. */
-[data-chrome="custom"] .q-rp-head,
+/* The right panel open beside the thread starts with an empty strip as tall
+   as the thread header, its hairline on the header's, so the top row reads
+   as one band across the window. The controls sit over it and it drags the
+   window; the panel's own header keeps its full width below it. */
+.q-rp-strip {
+  display: none;
+}
+[data-chrome="custom"] .q-rp:not(.q-rp-max > .q-rp) > .q-rp-strip {
+  display: block;
+  flex: none;
+  height: var(--header-height);
+  border-bottom: 1px solid var(--line);
+}
+/* The header under the controls: the panel's when it fills the window,
+   otherwise the main pane's while no panel is open beside it. */
+[data-chrome="custom"] .q-rp-max .q-rp-head,
 [data-chrome="custom"]
   .q-app:not(:has(.q-rp:not(.q-rp-max > .q-rp)))
   :is(.q-th-head, .q-pv-full-bar, .q-ph-nav) {
-  padding-right: calc(var(--chrome-controls-w) + var(--chrome-controls-gap));
+  padding-right: var(--chrome-controls-w);
 }
 [data-chrome="custom"] .q-page-head {
   padding-right: max(
-    calc(var(--chrome-controls-w) + var(--chrome-controls-gap)),
+    var(--chrome-controls-w),
     calc((100% - var(--page-w)) / 2 + var(--page-gutter))
   );
   /* A page whose actions no longer fit beside the controls (Usage or Pull
@@ -7976,15 +8016,10 @@ html.q-scanning #root {
   min-height: var(--header-height);
   padding-block: calc((var(--header-height) - 32px) / 2);
 }
-/* The panel's tabs give up some of their spacing before their labels
-   shorten, now that the controls share the panel's header. */
-[data-chrome="custom"] .q-rp-head [role="tablist"] {
-  gap: 12px;
-}
 /* A banner across the top of the main column ends before the controls (a
    new-device notice does too, after its own rules below). */
 [data-chrome="custom"] [data-slot="resizable-panel"] > .q-banner {
-  margin-right: calc(var(--chrome-controls-w) + var(--chrome-controls-gap));
+  margin-right: var(--chrome-controls-w);
 }
 /* A pane with no header of its own (Settings, Welcome, the start screen)
    gets an empty strip as tall as the controls, so its content never runs
@@ -7993,7 +8028,7 @@ html.q-scanning #root {
   .q-main:not(:has(> :is(header, .q-th-head, .q-page-head, .q-ph-nav, .q-rp)))::before {
   content: "";
   flex: none;
-  height: calc((var(--header-height) - 32px) / 2 + 32px + 2px);
+  height: var(--chrome-strip-h);
 }
 .q-pv-phone-bar {
   flex: none;
@@ -11155,7 +11190,7 @@ button.q-upd-notes {
 /* Across the top of the main column, under the Windows window controls
    (ADR-131): its actions end before them. */
 [data-chrome="custom"] [data-slot="resizable-panel"] > .q-device-notice > .q-device-notice-row {
-  padding-right: calc(var(--chrome-controls-w) + var(--chrome-controls-gap));
+  padding-right: var(--chrome-controls-w);
 }
 .q-device-notice .q-device-notice-row > .q-icon {
   flex: none;
