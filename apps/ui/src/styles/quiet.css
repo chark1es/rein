@@ -8076,8 +8076,6 @@ html.q-scanning #root {
 }
 .q-swap-i {
   grid-area: 1 / 1;
-  justify-self: center;
-  text-align: center;
   visibility: hidden;
 }
 .q-swap-i[data-on] {
