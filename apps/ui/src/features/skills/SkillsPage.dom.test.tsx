@@ -3,9 +3,11 @@ import { act, cleanup, fireEvent, render, screen } from "@testing-library/react"
 import { afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
 
 import type { HarnessKind, SkillDuplicate, SkillInventory, SkillPlace, SkillSummary } from "@/gen";
+import { protoError, ReinRequestError } from "@/lib/client/errors";
 import { getState, store } from "@/lib/store/appStore";
 import { expectSkeletonLoad } from "@/test/loading";
 import { installPopupStubs } from "@/test/popups";
+import { lastToast } from "@/test/toasts";
 import { SkillsPage } from "./SkillsPage";
 import { resetSkillsStore, setSkillsRequesterForTests } from "./store";
 
@@ -266,5 +268,37 @@ describe("the Skills list", () => {
       harness: "claude_code",
       enabled: false,
     });
+  });
+
+  // R1 P2-7: a switch the daemon refuses goes back where it was and says why.
+  it("puts the switch back and explains when turning a skill off fails", async () => {
+    setSkillsRequesterForTests((request) => {
+      if (request.type === "skills_list") {
+        return Promise.resolve({ type: "skills", inventory: page([npxSkill(true)]) });
+      }
+      if (request.type === "skills_set_on") {
+        return Promise.reject(
+          new ReinRequestError(
+            protoError("conflict", "The folder is in use.", "Close the editor and try again."),
+          ),
+        );
+      }
+      return Promise.resolve({ type: "skill_conflicts", conflicts: [] });
+    });
+    await act(async () => {
+      render(<SkillsPage />);
+    });
+    const toggle = () => screen.getByRole("switch", { name: "unslop on this computer" });
+    expect(toggle().getAttribute("aria-checked")).toBe("true");
+    await act(async () => {
+      fireEvent.click(toggle());
+    });
+    expect(toggle().getAttribute("aria-checked")).toBe("true");
+    expect(toggle().hasAttribute("data-disabled")).toBe(false);
+    const toast = lastToast();
+    expect(toast?.title).toBe("Couldn't turn unslop off.");
+    expect(toast?.description).toContain("The folder is in use.");
+    expect(toast?.description).toContain("The switch is back where it was.");
+    expect(toast?.variant).toBe("error");
   });
 });
