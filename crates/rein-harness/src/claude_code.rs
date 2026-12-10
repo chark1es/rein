@@ -270,6 +270,20 @@ impl Harness for ClaudeCodeHarness {
             .get(ENV_MCP_AUTH_TOKEN)
             .or_else(|| spec.env_overrides.get(ENV_MCP_BEARER_TOKEN))
             .map(String::as_str);
+        // Without a token the hub answers 401 and Claude Code falls back to
+        // OAuth discovery, which reports a misleading registration error and
+        // leaves the session without rein's tools. The session still starts.
+        if mcp_token.is_none()
+            && spec
+                .mcp_endpoint
+                .as_deref()
+                .is_some_and(|endpoint| !endpoint.trim().is_empty())
+        {
+            tracing::warn!(
+                target: "rein_harness::claude",
+                "Claude Code was given rein's MCP endpoint without a token; rein's tools will be unavailable"
+            );
+        }
         let mcp_config = spec
             .mcp_endpoint
             .as_deref()

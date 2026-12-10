@@ -14,7 +14,6 @@ import { memo, type ReactNode, useMemo } from "react";
 import { useTranslation } from "react-i18next";
 
 import { AgentGlyph } from "@/components/agent/AgentGlyph";
-import { EntityAvatar } from "@/components/agent/EntityAvatar";
 import { Menu, MenuContent, MenuItem, MenuTrigger } from "@/components/ui/menu";
 import { MessageAttachments } from "@/features/attachments/MessageAttachments";
 import { ChangeSetCard } from "@/features/changes/ChangeSetCard";
@@ -22,7 +21,7 @@ import { useRevealedTool } from "@/features/threadFind/store";
 import type { PlanStep, ThreadSummary } from "@/gen";
 import { useSmoothText } from "@/hooks/use-smooth-text";
 import { agentStateIsActive, glyphForAgentState } from "@/lib/agent";
-import { harnessLabel, harnessSeed } from "@/lib/entities";
+import { harnessLabel } from "@/lib/entities";
 import { forkableTurn } from "@/lib/fork";
 import { absoluteTime } from "@/lib/format";
 import { formatDuration } from "@/lib/i18n";
@@ -52,6 +51,7 @@ function AssistantMessage({
   shareTitle,
   threadId,
   workspace,
+  fork,
 }: {
   item: MessageItem;
   streaming: boolean;
@@ -60,6 +60,8 @@ function AssistantMessage({
   threadId: string;
   /** The thread's workspace on its host, for the paths the agent names. */
   workspace: string;
+  /** Set on the final reply of a turn that can be forked. */
+  fork?: TurnFork | undefined;
 }) {
   const text = useSmoothText(item.text, streaming);
   const thread = useMemo(
@@ -79,25 +81,25 @@ function AssistantMessage({
           {shareTitle !== undefined ? (
             <MessageShareButton text={item.text} title={shareTitle || undefined} />
           ) : null}
+          {fork ? <TurnMenu {...fork} className="q-msg-act" /> : null}
         </div>
       )}
     </div>
   );
 }
 
+type TurnFork = { threadId: string; turnId: string; label: string };
+
 function TurnMenu({
   threadId,
   turnId,
   label,
-}: {
-  threadId: string;
-  turnId: string;
-  label: string;
-}) {
+  className = "q-turn-menu",
+}: TurnFork & { className?: string }) {
   const { t } = useTranslation("thread");
   return (
     <Menu>
-      <MenuTrigger className="q-turn-menu" aria-label={label} title={label}>
+      <MenuTrigger className={className} aria-label={label} title={label}>
         <MoreHorizontalIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
       </MenuTrigger>
       <MenuContent align="end" className="w-44">
@@ -120,7 +122,7 @@ function UserMessage({
   at: string;
   onEdit?: ((item: MessageItem) => void) | undefined;
   editDisabledReason?: string | null | undefined;
-  fork?: { threadId: string; turnId: string; label: string } | undefined;
+  fork?: TurnFork | undefined;
 }) {
   const { t } = useTranslation("thread");
   return (
@@ -315,12 +317,14 @@ function Item({
   workspace,
   turnId,
   shareTitle,
+  fork,
 }: {
   item: TurnItem;
   threadId: string;
   workspace: string;
   turnId: string;
   shareTitle?: string | undefined;
+  fork?: TurnFork | undefined;
 }) {
   switch (item.kind) {
     case "message":
@@ -331,6 +335,7 @@ function Item({
           shareTitle={shareTitle}
           threadId={threadId}
           workspace={workspace}
+          fork={fork}
         />
       );
     case "tool":
@@ -408,7 +413,9 @@ function TurnBlockView({
             (item) =>
               item.kind === "message" && item.role === "assistant" && item.text.trim() !== "",
           )?.itemId ?? null);
-  const turnHarness = turn.harness ?? summary.harness;
+  const fork: TurnFork | undefined = forkTurnId
+    ? { threadId, turnId: forkTurnId, label: t("turn.actions") }
+    : undefined;
 
   if (turn.divider) {
     return (
@@ -509,6 +516,7 @@ function TurnBlockView({
           workspace={summary.workspace_path}
           turnId={turn.id}
           shareTitle={item.itemId === finalReplyId ? summary.title : undefined}
+          fork={item.itemId === finalReplyId ? fork : undefined}
         />
       ),
     );
@@ -517,22 +525,17 @@ function TurnBlockView({
 
   return (
     <div className="q-turn">
-      <div className="q-ag-head">
-        <EntityAvatar
-          seed={harnessSeed(summary.host, turnHarness)}
-          kind="harness"
-          label={harnessLabel(turnHarness)}
-          size={14}
-        />
-        <b>{harnessLabel(turnHarness)}</b>
-        <span>·</span>
-        <span className="q-num">{absoluteTime(turn.startedAt)}</span>
-        {forkTurnId ? (
-          <TurnMenu threadId={threadId} turnId={forkTurnId} label={t("turn.actions")} />
-        ) : null}
-      </div>
+      {/* No per-turn header: the reply speaks for itself. Fork sits with
+          Copy under the final reply, or alone when the turn has no words. */}
 
       {content}
+      {fork && finalReplyId === null ? (
+        <div className="q-msg">
+          <div className="q-msg-foot">
+            <TurnMenu {...fork} className="q-msg-act" />
+          </div>
+        </div>
+      ) : null}
 
       {turn.changes && turn.changes.files.length > 0 ? (
         <ChangeSetCard turn={turn} summary={summary} />

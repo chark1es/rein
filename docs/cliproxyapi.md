@@ -184,7 +184,9 @@ practice. This is why the table is a list of probes rather than a version range.
 ## Per-harness overrides
 
 Every recipe is applied through `SessionSpec.env_overrides`; keys ride the child environment, never
-`argv`.
+`argv`. The recipe is added to what the session already carries, never in its place: rein's own
+variables (the session's MCP token `REIN_MCP_AUTH_TOKEN` / `REIN_MCP_BEARER_TOKEN` and the Claude
+permission keys) always keep rein's value, so a routed session still reaches rein's tools.
 
 | Harness | Env / config | Base URL | Status |
 |---|---|---|---|

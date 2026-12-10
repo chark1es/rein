@@ -85,6 +85,43 @@ function render(turn: StreamTurn): string {
 }
 
 describe("TurnBlock", () => {
+  it("has no per-turn header, and puts Fork beside Copy under the final reply", () => {
+    const markup = render({
+      ...userOnlyTurn("completed"),
+      items: [
+        ...userOnlyTurn("completed").items,
+        {
+          kind: "message",
+          itemId: "item_2",
+          role: "assistant",
+          text: "shipped",
+          attachments: [],
+          streaming: false,
+        },
+      ],
+    });
+    // No "Claude Code · 00:00" line above the turn.
+    expect(markup).not.toContain("<b>Claude Code</b>");
+    expect(markup).not.toContain("host_1");
+    const foot = markup.slice(markup.indexOf("q-msg-foot"));
+    expect(foot).toContain('aria-label="Turn actions"');
+  });
+
+  it("still offers Fork on a finished turn that has no words", () => {
+    const markup = render({
+      ...userOnlyTurn("completed"),
+      items: [
+        ...userOnlyTurn("completed").items,
+        {
+          kind: "plan",
+          itemId: "plan_1",
+          entries: [{ content: "Write the test", status: "completed", priority: "medium" }],
+        },
+      ],
+    });
+    expect(markup).toContain('aria-label="Turn actions"');
+  });
+
   it("shows the stopped notice when a token limit ends the turn before any output", () => {
     const markup = render(userOnlyTurn("token_limit"));
     expect(markup).toContain("Stopped: the agent hit its token limit.");
