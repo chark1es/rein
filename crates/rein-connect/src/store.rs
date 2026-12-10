@@ -961,6 +961,21 @@ impl Store {
     /// statements, each well inside the statement timeout, instead of one
     /// long one that is cancelled every time.
     async fn in_batches(&self, sql: &'static str, before: DateTime<Utc>) -> Result<u64> {
+        self.sweep_batches(sql, before, false).await
+    }
+
+    /// Runs a batched delete until it is done.
+    ///
+    /// Where rows can be refreshed while the sweep runs (`rows_change`), a
+    /// batch may delete fewer than it picked because the outer age check kept
+    /// a refreshed row, so only a batch that deletes nothing ends the sweep.
+    /// Elsewhere a short batch already means nothing older is left.
+    async fn sweep_batches(
+        &self,
+        sql: &'static str,
+        before: DateTime<Utc>,
+        rows_change: bool,
+    ) -> Result<u64> {
         let mut total = 0;
         loop {
             let done = sqlx::query(sql)
@@ -970,7 +985,12 @@ impl Store {
                 .await?
                 .rows_affected();
             total += done;
-            if done < SWEEP_BATCH as u64 {
+            let finished = if rows_change {
+                done == 0
+            } else {
+                done < SWEEP_BATCH as u64
+            };
+            if finished {
                 return Ok(total);
             }
         }
@@ -979,7 +999,7 @@ impl Store {
     /// Deletes push de-duplication rows not touched since `before`. A
     /// transition that old is never sent again, so its row guards nothing.
     pub async fn sweep_push_thread_states(&self, before: DateTime<Utc>) -> Result<u64> {
-        self.in_batches(
+        self.sweep_batches(
             // The age is checked again on the row being deleted: the
             // subquery's pick is not re-evaluated under the row lock, so a
             // state refreshed while this waited would otherwise go too.
@@ -987,6 +1007,7 @@ impl Store {
                  SELECT user_id, thread_id FROM push_thread_states
                  WHERE updated_at < $1 LIMIT $2)",
             before,
+            true,
         )
         .await
     }

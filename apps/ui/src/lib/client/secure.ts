@@ -371,6 +371,12 @@ export class SecureTransport implements Transport {
   private timerDeadline = 0;
   /** When `wasm.tick` last ran, used to enforce `MIN_TICK_GAP_MS`. */
   private lastTickAt = 0;
+  /**
+   * The engine refused a packet and may have failed its path: the next tick
+   * comes within `MIN_TICK_GAP_MS` until one runs, whatever the deadline says
+   * in between, so the path is re-dialed promptly.
+   */
+  private tickSoon = false;
   /** When a frame last went out or came in. */
   private lastTrafficAt = 0;
   private sessionId: string | null = null;
@@ -1342,7 +1348,8 @@ export class SecureTransport implements Transport {
     }
     // A path the engine just failed is re-dialed on its next tick, which its
     // deadline may not show yet: tick soon (still at most every 25 ms).
-    this.syncEngineTick(failed && this.established);
+    if (failed && this.established) this.tickSoon = true;
+    this.syncEngineTick();
   }
 
   private tick(): void {
@@ -1351,6 +1358,7 @@ export class SecureTransport implements Transport {
     if (!this.wasm) return;
     const now = nowMs();
     this.lastTickAt = now;
+    this.tickSoon = false;
     try {
       this.wasm.tick(now);
     } catch (error) {
@@ -1386,7 +1394,7 @@ export class SecureTransport implements Transport {
    * (ADR-127). Must only be called outside wasm callbacks so `wasm` is never
    * re-entered recursively.
    */
-  private syncEngineTick(soon = false): void {
+  private syncEngineTick(): void {
     if (!this.wasm || this.notifiedClose || this.closedByUs) return;
     if (typeof this.wasm.next_deadline !== "function") return;
     const now = nowMs();
@@ -1400,7 +1408,7 @@ export class SecureTransport implements Transport {
     // (`rein_transport::client`), so a state the engine forgot to schedule
     // cannot leave the session stuck forever.
     if (deadline === undefined) deadline = now + NO_DEADLINE_TICK_MS;
-    if (soon) deadline = Math.min(deadline, now);
+    if (this.tickSoon) deadline = Math.min(deadline, now);
     const floor = this.lastTickAt > 0 ? this.lastTickAt + MIN_TICK_GAP_MS : now;
     const target = Math.max(deadline, floor);
     const delay = Math.max(0, Math.ceil(target - now));
@@ -1574,6 +1582,7 @@ export class SecureTransport implements Transport {
     }
     this.wasm = null;
     this.lastTickAt = 0;
+    this.tickSoon = false;
     this.engineClosed = false;
     this.established = false;
     this.resumeAttempted = false;

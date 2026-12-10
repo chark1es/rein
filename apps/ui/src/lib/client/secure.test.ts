@@ -1015,9 +1015,14 @@ describe("secure transport on resume (ADR-113)", () => {
         const beforeBad = core.ticks;
         answer(old);
         expect(transport.tickDelayForTests()).toBeLessThanOrEqual(25);
+        // A good packet arriving before that tick does not push it back.
+        delete core.onReceive;
+        answer(old);
+        expect(transport.tickDelayForTests()).toBeLessThanOrEqual(25);
         await vi.advanceTimersByTimeAsync(25);
         expect(core.ticks - beforeBad).toBe(1);
-        delete core.onReceive;
+        // Once a tick has run, the engine's deadline rules again.
+        expect(transport.tickDelayForTests()).toBe(5_000);
 
         transport.close();
       } finally {

@@ -320,12 +320,13 @@ impl FcmClient {
             urlencoding(&account.project_id)
         );
         let mut reauthorised = false;
+        let mut rejected: Option<String> = None;
+        let mut asked = std::time::Instant::now();
         let mut attempt = 0u32;
         loop {
-            let token = match self.access_token(account).await {
-                Ok(token) => token,
-                Err(error) => return Err(error),
-            };
+            let token = self
+                .access_token(account, asked, rejected.as_deref())
+                .await?;
             let response = self
                 .http
                 .post(&url)
@@ -354,15 +355,12 @@ impl FcmClient {
                 return Ok(());
             }
             if status.as_u16() == 401 && !reauthorised {
+                // Dropping the refused token and getting a new one are one
+                // step, timed from now: an exchange that was already running
+                // when this 401 came back is shared, failure included.
                 reauthorised = true;
-                let mut state = self.token.lock().await;
-                if state
-                    .cached
-                    .as_ref()
-                    .is_some_and(|entry| entry.value == token)
-                {
-                    state.cached = None;
-                }
+                asked = std::time::Instant::now();
+                rejected = Some(token);
                 continue;
             }
             if is_unregistered(status.as_u16(), &text) {
@@ -387,9 +385,24 @@ impl FcmClient {
     /// arriving right after expiry share a single token refresh instead of
     /// stampeding the token endpoint. Callers that waited on an exchange that
     /// failed get its error at once instead of each trying again in turn.
-    async fn access_token(&self, account: &ServiceAccount) -> Result<String, SendError> {
-        let asked = std::time::Instant::now();
+    ///
+    /// `asked` is when the caller started wanting a token; `rejected` is a
+    /// token FCM just refused, dropped from the cache if it is still there.
+    async fn access_token(
+        &self,
+        account: &ServiceAccount,
+        asked: std::time::Instant,
+        rejected: Option<&str>,
+    ) -> Result<String, SendError> {
         let mut state = self.token.lock().await;
+        if let Some(rejected) = rejected
+            && state
+                .cached
+                .as_ref()
+                .is_some_and(|entry| entry.value == rejected)
+        {
+            state.cached = None;
+        }
         let now = Utc::now();
         if let Some(entry) = state.cached.as_ref()
             && entry.expires_at > now + chrono::Duration::seconds(60)

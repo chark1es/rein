@@ -90,6 +90,16 @@ impl CredentialsStamp {
         }
     }
 
+    /// The stamp to remember after reading the file: `before` only if the
+    /// file is unchanged since (a second stat agrees) and old enough that a
+    /// same-instant rewrite cannot share it. Otherwise nothing is remembered
+    /// and the next poll reads the file again.
+    fn after_read(before: Option<Self>, data_dir: &Path) -> Option<Self> {
+        let before = before?;
+        let after = Self::read(data_dir)?;
+        (after == before && before.is_settled(SystemTime::now())).then_some(before)
+    }
+
     fn is_settled(&self, now: SystemTime) -> bool {
         match self {
             Self::Missing => true,
@@ -510,7 +520,7 @@ impl ConnectClient {
         let data_dir = data_dir.into();
         let stamp_before = CredentialsStamp::read(&data_dir);
         let credentials = Credentials::load(&data_dir)?;
-        let credentials_stamp = stamp_before.filter(|stamp| stamp.is_settled(SystemTime::now()));
+        let credentials_stamp = CredentialsStamp::after_read(stamp_before, &data_dir);
         let connect_url = credentials
             .as_ref()
             .map(|credentials| credentials.connect_url.clone());
@@ -678,7 +688,7 @@ impl ConnectClient {
             .credentials_stamp
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) =
-            stamp_before.filter(|stamp| stamp.is_settled(SystemTime::now()));
+            CredentialsStamp::after_read(stamp_before, &self.data_dir);
         let mut current = self
             .credentials
             .write()
@@ -2221,6 +2231,30 @@ mod tests {
             );
             assert!(!client.is_refused(), "a valid session was marked refused");
         }
+    }
+
+    #[test]
+    fn a_stamp_is_remembered_only_when_the_file_did_not_change_while_read() {
+        let dir = tempfile::tempdir().expect("dir");
+        let path = dir.path().join(super::super::credentials::CREDENTIALS_FILE);
+        // Missing when stat'd, written (by a login elsewhere) before the
+        // second stat: nothing is remembered, so the next poll reads again.
+        let missing = CredentialsStamp::read(dir.path());
+        assert_eq!(missing, Some(CredentialsStamp::Missing));
+        std::fs::write(&path, b"{}").expect("write");
+        assert_eq!(CredentialsStamp::after_read(missing, dir.path()), None);
+        // Unchanged and settled: remembered.
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .expect("open")
+            .set_modified(SystemTime::now() - Duration::from_secs(10))
+            .expect("set_modified");
+        let settled = CredentialsStamp::read(dir.path());
+        assert_eq!(CredentialsStamp::after_read(settled, dir.path()), settled);
+        // Removed (a logout elsewhere) before the second stat: not remembered.
+        std::fs::remove_file(&path).expect("remove");
+        assert_eq!(CredentialsStamp::after_read(settled, dir.path()), None);
     }
 
     #[test]
