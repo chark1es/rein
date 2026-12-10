@@ -305,7 +305,11 @@ function ShellLayout() {
         >
           <div className="flex min-h-0 min-w-0 flex-1">
             <SidebarRail />
-            {main}
+            <div className="q-pane-host">
+              {main}
+              {/* Windows and Linux: the drag strip over a headerless pane's top (ADR-131). */}
+              <div className="q-pane-strip" aria-hidden="true" />
+            </div>
           </div>
         </ShellSplit>
       </ShellSplit>

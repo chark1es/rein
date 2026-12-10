@@ -206,6 +206,8 @@ pub fn run() {
             updates::app_update_download,
             updates::app_update_set_auto,
             updates::app_update_install,
+            window_chrome::window_snap_layouts,
+            window_chrome::window_title_double_click,
         ])
         .setup(move |app| {
             let handle = app.handle().clone();

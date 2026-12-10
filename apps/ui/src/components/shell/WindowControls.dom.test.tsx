@@ -103,15 +103,69 @@ describe("WindowControls", () => {
     await act(async () => undefined);
     const toggle = () => screen.getAllByRole("button")[1] as HTMLElement;
     expect(toggle().getAttribute("aria-label")).toBe("Maximize");
-    expect(toggle().querySelector(".lucide-square")).not.toBeNull();
+    expect(toggle().querySelector('[data-glyph="maximize"]')).not.toBeNull();
 
     await shell.setMaximized(true);
     expect(toggle().getAttribute("aria-label")).toBe("Restore");
-    expect(toggle().querySelector(".lucide-copy")).not.toBeNull();
+    expect(toggle().querySelector('[data-glyph="restore"]')).not.toBeNull();
 
     await shell.setMaximized(false);
     expect(toggle().getAttribute("aria-label")).toBe("Maximize");
-    expect(toggle().querySelector(".lucide-square")).not.toBeNull();
+    expect(toggle().querySelector('[data-glyph="maximize"]')).not.toBeNull();
+  });
+
+  it("dims while the window is inactive", async () => {
+    stubWindowsShell();
+    render(<WindowControls />);
+    await act(async () => undefined);
+    const group = screen.getByRole("group", { name: "Window" });
+    act(() => {
+      window.dispatchEvent(new Event("blur"));
+    });
+    expect(group.hasAttribute("data-inactive")).toBe(true);
+    act(() => {
+      window.dispatchEvent(new Event("focus"));
+    });
+    expect(group.hasAttribute("data-inactive")).toBe(false);
+  });
+
+  it("opens the snap-layout menu after resting on maximize on Windows", async () => {
+    vi.useFakeTimers();
+    vi.spyOn(document, "hasFocus").mockReturnValue(true);
+    const shell = stubWindowsShell();
+    render(<WindowControls />);
+    await act(async () => undefined);
+    const maximize = screen.getByRole("button", { name: "Maximize" });
+    fireEvent.pointerEnter(maximize, { buttons: 0 });
+    await act(async () => {
+      vi.advanceTimersByTime(500);
+    });
+    expect(shell.calls.filter((command) => command === "window_snap_layouts")).toHaveLength(1);
+    // A press before the rest is over cancels it.
+    fireEvent.pointerLeave(maximize);
+    fireEvent.pointerEnter(maximize, { buttons: 0 });
+    fireEvent.pointerDown(maximize);
+    await act(async () => {
+      vi.advanceTimersByTime(800);
+    });
+    expect(shell.calls.filter((command) => command === "window_snap_layouts")).toHaveLength(1);
+    vi.useRealTimers();
+  });
+
+  it("does not open a snap menu on Linux", async () => {
+    vi.useFakeTimers();
+    vi.spyOn(document, "hasFocus").mockReturnValue(true);
+    const shell = stubWindowsShell();
+    vi.spyOn(navigator, "platform", "get").mockReturnValue("Linux x86_64");
+    vi.spyOn(navigator, "userAgent", "get").mockReturnValue("Mozilla/5.0 (X11; Linux x86_64)");
+    render(<WindowControls />);
+    await act(async () => undefined);
+    fireEvent.pointerEnter(screen.getByRole("button", { name: "Maximize" }), { buttons: 0 });
+    await act(async () => {
+      vi.advanceTimersByTime(800);
+    });
+    expect(shell.calls).not.toContain("window_snap_layouts");
+    vi.useRealTimers();
   });
 
   it("stops listening when it goes", async () => {

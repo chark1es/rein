@@ -3288,6 +3288,7 @@ dependencies = [
  "getrandom 0.3.4",
  "keyring",
  "libc",
+ "objc2-foundation",
  "semver",
  "serde",
  "serde_json",

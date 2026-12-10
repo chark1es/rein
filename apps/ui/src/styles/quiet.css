@@ -7886,81 +7886,92 @@ html.q-scanning #root {
 }
 
 /* The desktop window's title bar (ADR-131), as in T3 Code: the app's top rows
-   reach the window's edge and `windowChrome.ts` owns the drag regions. It
-   sets `data-chrome` on <html> before the first paint: "controls" on Windows
-   and Linux, where `WindowControls` draws minimize, maximize and close at the
-   top right and the header under them keeps --chrome-controls-w free; "inset"
-   on macOS, where the native traffic lights sit at the top left and the row
-   there keeps --chrome-inset-w free. */
-/* Registered so the computed value is a length: `windowChrome.ts` reads it to
-   know how much of a headerless pane is its drag strip. */
-@property --chrome-strip-h {
-  syntax: "<length>";
-  inherits: true;
-  initial-value: 0px;
-}
+   reach the window's edge. `windowChrome.ts` sets `data-chrome` on <html>
+   before the first paint: "controls" on Windows and Linux, where
+   `WindowControls` draws minimize, maximize and close at the top right and the
+   header under them keeps --chrome-controls-w free; "inset" on macOS, where
+   the native traffic lights sit at the top left and the row there keeps
+   --chrome-inset-w free. */
 :root {
   --chrome-controls-w: 0px;
 }
 [data-chrome="controls"] {
-  /* A hairline with 8px either side, three 40px buttons 2px apart, and 8px
-     in from the window's edge. */
-  --chrome-controls-w: 149px;
-  /* A headerless pane's top strip: down to just below the controls. */
-  --chrome-strip-h: calc((var(--header-height) - 32px) / 2 + 32px + 2px);
+  /* Three 46px caption buttons, and before them a hairline with 8px either
+     side. */
+  --chrome-controls-w: calc(3 * 46px + 17px);
+  /* A headerless pane's empty top strip: the header row. */
+  --chrome-strip-h: var(--header-height);
 }
+/* Windows' own caption buttons, as WebView2 apps and T3 Code show them: flush
+   with the window's top and right edges, the full header height, no radius.
+   They dim while the window is inactive. */
 .q-winctl {
   position: fixed;
-  /* Centred on the header row. */
-  top: calc((var(--header-height) - 32px) / 2);
-  right: 8px;
+  top: 0;
+  right: 0;
   left: auto;
   bottom: auto;
   z-index: 60;
   display: flex;
-  align-items: center;
-  gap: 2px;
   margin: 0;
   padding: 0;
   border: 0;
   width: auto;
-  height: auto;
+  height: var(--header-height);
   overflow: visible;
   background: none;
-  color: inherit;
+  color: var(--fg);
 }
-/* Sets the window's buttons apart from the header's own (a draft's close,
-   the panel toggle). */
+/* A header's own trailing button (a draft's close, the panel toggle) would
+   otherwise sit right beside the window's, and two crosses in a row read as
+   two ways to close the window: a hairline sets the window's buttons apart. */
 .q-winctl-sep {
+  align-self: center;
   width: 1px;
   height: 16px;
-  margin: 0 6px 0 8px;
+  margin: 0 8px;
   background: var(--line);
 }
 /* Over an empty top strip (the right panel's, or a headerless pane's) there
    is nothing to set apart. */
 .q-app:has(
     .q-rp:not(.q-rp-max > .q-rp),
-    .q-main > .q-page:first-child,
-    .q-main > .q-center-empty:first-child
+    .q-main > :is(.q-page, .q-center-empty, .q-home-empty):first-child
   )
   .q-winctl-sep {
   display: none;
 }
 .q-winctl-btn {
-  width: 40px;
-  height: 32px;
+  width: 46px;
+  height: 100%;
   display: grid;
   place-items: center;
-  border-radius: 6px;
-  color: var(--fg-2);
+  border-radius: 0;
+  color: inherit;
   transition:
     background var(--duration-micro),
     color var(--duration-micro);
 }
+.q-winctl[data-inactive] .q-winctl-btn {
+  color: var(--fg-3);
+}
+/* The system's caption glyphs (Segoe Fluent Icons on Windows 11, Segoe MDL2
+   Assets on Windows 10) at the size Windows draws them; elsewhere 10px SVGs
+   with a 1px stroke. */
+.q-winctl-glyph {
+  font-family: "Segoe Fluent Icons", "Segoe MDL2 Assets", sans-serif;
+  font-size: 10px;
+  line-height: 1;
+  font-weight: 400;
+}
+.q-winctl-btn svg {
+  width: 10px;
+  height: 10px;
+  overflow: visible;
+}
 @media (hover: hover) {
   .q-winctl-btn:hover {
-    background: var(--hover);
+    background: color-mix(in oklch, var(--fg) 8%, transparent);
     color: var(--fg);
   }
   /* Windows' own close red, the one colour this frame adds. */
@@ -7970,10 +7981,11 @@ html.q-scanning #root {
   }
 }
 .q-winctl-btn:active {
-  background: var(--fill);
+  background: color-mix(in oklch, var(--fg) 14%, transparent);
+  color: var(--fg);
 }
 .q-winctl-btn.close:active {
-  background: #b22a1d;
+  background: #a92a1e;
   color: #fff;
 }
 /* The sidebar's top row centres on the header row, like the collapsed
@@ -8063,14 +8075,132 @@ html.q-scanning #root {
 [data-chrome="controls"] [data-slot="resizable-panel"] > .q-banner {
   margin-right: var(--chrome-controls-w);
 }
-/* A pane with no header of its own (Settings, Welcome, the start screen)
-   gets an empty strip as tall as the controls, so its content never runs
-   under them. Pressing the strip moves the window. */
+/* A pane with no header of its own (Settings, Welcome, the start screen,
+   waiting for approval, no computer) gets an empty strip as tall as the
+   header row, so its content never runs under the controls. A real element
+   over it (`.q-pane-strip`, rendered by AppShell) is the drag region, so
+   WebView2 has a box to mark. */
+.q-pane-host {
+  position: relative;
+  display: flex;
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+}
+.q-pane-strip {
+  display: none;
+}
 [data-chrome="controls"]
-  .q-main:not(:has(> :is(header, .q-th-head, .q-page-head, .q-ph-nav, .q-rp)))::before {
+  .q-main:has(> :is(.q-page, .q-center-empty, .q-home-empty):first-child)::before {
   content: "";
   flex: none;
   height: var(--chrome-strip-h);
+}
+[data-chrome="controls"]
+  .q-pane-host:has(> .q-main > :is(.q-page, .q-center-empty, .q-home-empty):first-child)
+  > .q-pane-strip {
+  display: block;
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: var(--chrome-strip-h);
+}
+/* Windows: the drag regions are real caption area. WebView2 turns
+   `app-region: drag` into it (wry enables non-client region support), so
+   Windows itself moves, snaps, shakes and maximizes the window and opens its
+   system menu, as in T3 Code. Chromium inherits app-region, so a region's
+   children reset to `initial` (no rectangle of their own) and what takes a
+   press is `no-drag`. The selector lists match DRAG_REGION_LIST and
+   NO_DRAG_LIST in windowChrome.ts; a test holds them equal. */
+/* drag-regions */
+[data-drag="native"]
+  :is(
+    .q-side-hd,
+    .q-side-rail,
+    .q-th-head,
+    .q-page-head,
+    .q-rp-head,
+    .q-rp-strip,
+    .q-pane-strip,
+    .q-pv-full-bar,
+    .q-ph-nav
+  ) {
+  -webkit-app-region: drag;
+  app-region: drag;
+}
+[data-drag="native"]
+  :is(
+    .q-side-hd,
+    .q-side-rail,
+    .q-th-head,
+    .q-page-head,
+    .q-rp-head,
+    .q-rp-strip,
+    .q-pane-strip,
+    .q-pv-full-bar,
+    .q-ph-nav
+  )
+  > * {
+  -webkit-app-region: initial;
+  app-region: initial;
+}
+/* no-drag */
+[data-drag="native"]
+  :is(
+    a,
+    button,
+    input,
+    textarea,
+    select,
+    label,
+    summary,
+    iframe,
+    [contenteditable]:not([contenteditable="false"]),
+    [tabindex]:not([tabindex="-1"]),
+    [draggable="true"],
+    [role="button"],
+    [role="link"],
+    [role="tab"],
+    [role="menuitem"],
+    [role="option"],
+    [role="switch"],
+    [role="checkbox"],
+    [role="radio"],
+    [role="separator"],
+    [role="slider"],
+    [data-no-drag]
+  ) {
+  -webkit-app-region: no-drag;
+  app-region: no-drag;
+}
+/* Anything that can open over a header takes its own presses: every UI SDK
+   popup (dialogs and their backdrops, menus, popovers, selects, comboboxes,
+   sheets, the command palette, tooltips, the toast region) is a top-layer
+   [popover], plus rein's own scrims and floating panels, and the window
+   buttons. */
+[data-drag="native"]
+  :is(
+    [popover],
+    [role="dialog"],
+    [role="alertdialog"],
+    [role="menu"],
+    [role="listbox"],
+    [role="tooltip"],
+    [data-slot$="-backdrop"],
+    [data-slot$="-content"],
+    .q-scrim,
+    .q-ph-scrim,
+    .q-ph-sheet,
+    .q-switch-scrim,
+    .q-switch-dialog,
+    .q-comp-menu,
+    .q-find,
+    .q-cite,
+    .q-winctl
+  ) {
+  -webkit-app-region: no-drag;
+  app-region: no-drag;
 }
 .q-pv-phone-bar {
   flex: none;

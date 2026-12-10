@@ -1,11 +1,16 @@
 // @vitest-environment jsdom
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import {
   bootWindowChrome,
   chromeKind,
+  createSnapHover,
+  DRAG_REGION_LIST,
   inDragRegion,
   installWindowDrag,
+  NO_DRAG_LIST,
   trackFullscreen,
   type WindowBridge,
   windowBridge,
@@ -46,11 +51,12 @@ function stubShell(userAgent: string = WINDOWS_UA, platform: string = "Win32") {
 }
 
 afterEach(() => {
-  document.documentElement.style.removeProperty("--chrome-strip-h");
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
   delete document.documentElement.dataset.chrome;
   delete document.documentElement.dataset.fullscreen;
+  delete document.documentElement.dataset.drag;
+  vi.useRealTimers();
   document.body.innerHTML = "";
 });
 
@@ -108,6 +114,8 @@ describe("windowBridge", () => {
     await bridge.toggleMaximize();
     await bridge.close();
     await bridge.startDragging();
+    await bridge.snapLayouts();
+    await bridge.titleDoubleClick();
     expect(await bridge.isMaximized()).toBe(true);
     expect(await bridge.isFullscreen()).toBe(false);
     const resized = vi.fn();
@@ -117,6 +125,8 @@ describe("windowBridge", () => {
       ["plugin:window|toggle_maximize", undefined],
       ["plugin:window|close", undefined],
       ["plugin:window|start_dragging", undefined],
+      ["window_snap_layouts", undefined],
+      ["window_title_double_click", undefined],
       ["plugin:window|is_maximized", undefined],
       ["plugin:window|is_fullscreen", undefined],
       ["plugin:event|listen", { event: "tauri://resize", target: { kind: "Any" }, handler: 1 }],
@@ -135,6 +145,7 @@ describe("windowBridge", () => {
 function renderShell() {
   document.body.innerHTML = `
     <div class="q-app">
+      <div class="q-pane-strip" id="strip"></div>
       <main class="q-main" id="pane">
         <header class="q-th-head" id="head">
           <div class="q-th-titles" id="titles"><span id="title">Fix flaky auth test</span></div>
@@ -158,6 +169,8 @@ function fakeBridge() {
     isMaximized: vi.fn(async () => false),
     isFullscreen: vi.fn(async () => false),
     startDragging: vi.fn(async () => undefined),
+    snapLayouts: vi.fn(async () => undefined),
+    titleDoubleClick: vi.fn(async () => undefined),
     onResize: vi.fn(async () => () => undefined),
   } satisfies WindowBridge;
 }
@@ -165,42 +178,72 @@ function fakeBridge() {
 describe("drag regions", () => {
   it("are a header's empty parts and its plain text", () => {
     const el = renderShell();
-    expect(inDragRegion(el("head"), 10)).toBe(true);
-    expect(inDragRegion(el("titles"), 10)).toBe(true);
-    expect(inDragRegion(el("title"), 10)).toBe(true);
+    expect(inDragRegion(el("head"))).toBe(true);
+    expect(inDragRegion(el("titles"))).toBe(true);
+    expect(inDragRegion(el("title"))).toBe(true);
   });
 
   it("leave buttons, fields, tabs and opted-out parts to their own press", () => {
     const el = renderShell();
     for (const id of ["action", "glyph", "field", "tab", "tab-label", "opt-out"]) {
-      expect(inDragRegion(el(id), 10), id).toBe(false);
+      expect(inDragRegion(el(id)), id).toBe(false);
     }
   });
 
-  it("are not the pane's content", () => {
+  it("are not the pane's content or its blank space", () => {
     const el = renderShell();
-    expect(inDragRegion(el("stream"), 10)).toBe(false);
-    expect(inDragRegion(el("text"), 10)).toBe(false);
+    expect(inDragRegion(el("stream"))).toBe(false);
+    expect(inDragRegion(el("text"))).toBe(false);
+    expect(inDragRegion(el("pane"))).toBe(false);
   });
 
-  it("include a headerless pane's top strip, and only that", () => {
+  it("include the strip over a headerless pane's top", () => {
     const el = renderShell();
-    document.documentElement.style.setProperty("--chrome-strip-h", "48px");
-    expect(inDragRegion(el("pane"), 10)).toBe(true);
-    expect(inDragRegion(el("pane"), 47)).toBe(true);
-    expect(inDragRegion(el("pane"), 48)).toBe(false);
-    expect(inDragRegion(el("pane"), 400)).toBe(false);
+    expect(inDragRegion(el("strip"))).toBe(true);
+  });
+});
+
+/** The selectors inside the `nth` `:is(...)` after `marker` in quiet.css. */
+function cssList(marker: string, nth = 0): string[] {
+  const css = readFileSync(resolve(__dirname, "../../styles/quiet.css"), "utf8");
+  let at = css.indexOf(marker);
+  expect(at, marker).toBeGreaterThan(-1);
+  for (let i = 0; i <= nth; i++) at = css.indexOf(":is(", at + 1);
+  const items: string[] = [];
+  let depth = 0;
+  let current = "";
+  for (const char of css.slice(at + 4)) {
+    if (char === "(") depth++;
+    if (char === ")") {
+      if (depth === 0) break;
+      depth--;
+    }
+    if (char === "," && depth === 0) {
+      items.push(current.trim());
+      current = "";
+    } else current += char;
+  }
+  items.push(current.trim());
+  return normal(items.filter(Boolean));
+}
+
+const normal = (list: readonly string[]) =>
+  list.map((selector) => selector.replace(/"/g, "'").replace(/=(\w+)\]/g, "='$1']"));
+
+describe("Windows app-region rules in quiet.css", () => {
+  it("mark exactly DRAG_REGION_LIST as drag, and reset the regions' children", () => {
+    expect(cssList("/* drag-regions */", 0)).toEqual(normal(DRAG_REGION_LIST));
+    expect(cssList("/* drag-regions */", 1)).toEqual(normal(DRAG_REGION_LIST));
   });
 
-  it("leave a pane alone when the page sets no strip", () => {
-    const el = renderShell();
-    expect(inDragRegion(el("pane"), 10)).toBe(false);
+  it("mark exactly NO_DRAG_LIST as no-drag", () => {
+    expect(cssList("/* no-drag */", 0)).toEqual(normal(NO_DRAG_LIST));
   });
 });
 
 describe("installWindowDrag", () => {
-  const press = (target: HTMLElement, init: MouseEventInit = {}) => {
-    const event = new MouseEvent("mousedown", { bubbles: true, cancelable: true, ...init });
+  const press = (target: HTMLElement, init: MouseEventInit = {}, type = "mousedown") => {
+    const event = new MouseEvent(type, { bubbles: true, cancelable: true, ...init });
     target.dispatchEvent(event);
     return event;
   };
@@ -208,17 +251,31 @@ describe("installWindowDrag", () => {
   it("starts a drag from a header's empty area", () => {
     const el = renderShell();
     const bridge = fakeBridge();
-    const stop = installWindowDrag(bridge);
+    const stop = installWindowDrag(bridge, "maximize");
     const event = press(el("title"), { detail: 1 });
     expect(bridge.startDragging).toHaveBeenCalledTimes(1);
     expect(event.defaultPrevented).toBe(true);
     stop();
   });
 
+  it("drags from the strip over a headerless pane, and leaves the pane's blank space alone", () => {
+    const el = renderShell();
+    const bridge = fakeBridge();
+    const stop = installWindowDrag(bridge, "maximize");
+    expect(press(el("strip"), { detail: 1 }).defaultPrevented).toBe(true);
+    expect(bridge.startDragging).toHaveBeenCalledTimes(1);
+    const blank = press(el("pane"), { detail: 1 });
+    expect(blank.defaultPrevented).toBe(false);
+    press(el("pane"), { detail: 2 });
+    expect(bridge.startDragging).toHaveBeenCalledTimes(1);
+    expect(bridge.toggleMaximize).not.toHaveBeenCalled();
+    stop();
+  });
+
   it("ignores buttons and inputs inside the header", () => {
     const el = renderShell();
     const bridge = fakeBridge();
-    const stop = installWindowDrag(bridge);
+    const stop = installWindowDrag(bridge, "maximize");
     expect(press(el("glyph"), { detail: 1 }).defaultPrevented).toBe(false);
     press(el("field"), { detail: 1 });
     press(el("stream"), { detail: 1 });
@@ -229,39 +286,112 @@ describe("installWindowDrag", () => {
   it("ignores any button but the primary one", () => {
     const el = renderShell();
     const bridge = fakeBridge();
-    const stop = installWindowDrag(bridge);
+    const stop = installWindowDrag(bridge, "maximize");
     press(el("head"), { button: 2, detail: 1 });
     press(el("head"), { button: 1, detail: 1 });
     expect(bridge.startDragging).not.toHaveBeenCalled();
     stop();
   });
 
-  it("drags from a headerless pane's top strip, and leaves a press lower down alone", () => {
-    const el = renderShell();
-    document.documentElement.style.setProperty("--chrome-strip-h", "48px");
-    const bridge = fakeBridge();
-    const stop = installWindowDrag(bridge);
-    expect(press(el("pane"), { detail: 1, clientY: 20 }).defaultPrevented).toBe(true);
-    expect(bridge.startDragging).toHaveBeenCalledTimes(1);
-    const lower = press(el("pane"), { detail: 1, clientY: 300 });
-    expect(lower.defaultPrevented).toBe(false);
-    press(el("pane"), { detail: 2, clientY: 300 });
-    expect(bridge.startDragging).toHaveBeenCalledTimes(1);
-    expect(bridge.toggleMaximize).not.toHaveBeenCalled();
-    stop();
-  });
-
-  it("toggles maximize on a double-click", () => {
+  it("toggles maximize on a double-click (Linux)", () => {
     const el = renderShell();
     const bridge = fakeBridge();
-    const stop = installWindowDrag(bridge);
+    const stop = installWindowDrag(bridge, "maximize");
     press(el("head"), { detail: 1 });
     press(el("head"), { detail: 2 });
     expect(bridge.startDragging).toHaveBeenCalledTimes(1);
     expect(bridge.toggleMaximize).toHaveBeenCalledTimes(1);
+    expect(bridge.titleDoubleClick).not.toHaveBeenCalled();
     stop();
     press(el("head"), { detail: 1 });
     expect(bridge.startDragging).toHaveBeenCalledTimes(1);
+  });
+
+  it("asks the shell on the second release of a still double-click (macOS)", () => {
+    const el = renderShell();
+    const bridge = fakeBridge();
+    const stop = installWindowDrag(bridge, "macos");
+    press(el("head"), { detail: 1, clientX: 40, clientY: 20 });
+    press(el("head"), { detail: 1, clientX: 40, clientY: 20 }, "mouseup");
+    press(el("head"), { detail: 2, clientX: 40, clientY: 20 });
+    // Nothing yet: AppKit acts on the release.
+    expect(bridge.titleDoubleClick).not.toHaveBeenCalled();
+    expect(bridge.toggleMaximize).not.toHaveBeenCalled();
+    press(el("head"), { detail: 2, clientX: 40, clientY: 20 }, "mouseup");
+    expect(bridge.titleDoubleClick).toHaveBeenCalledTimes(1);
+    expect(bridge.toggleMaximize).not.toHaveBeenCalled();
+    stop();
+  });
+
+  it("drops a macOS double-click whose pointer moved before the release", () => {
+    const el = renderShell();
+    const bridge = fakeBridge();
+    const stop = installWindowDrag(bridge, "macos");
+    press(el("head"), { detail: 2, clientX: 40, clientY: 20 });
+    press(el("head"), { detail: 2, clientX: 52, clientY: 20 }, "mouseup");
+    expect(bridge.titleDoubleClick).not.toHaveBeenCalled();
+    press(el("action"), { detail: 2, clientX: 40, clientY: 20 });
+    press(el("action"), { detail: 2, clientX: 40, clientY: 20 }, "mouseup");
+    expect(bridge.titleDoubleClick).not.toHaveBeenCalled();
+    stop();
+  });
+});
+
+describe("createSnapHover", () => {
+  it("opens the snap menu after the pointer rests on maximize, once per hover", () => {
+    vi.useFakeTimers();
+    const open = vi.fn();
+    const hover = createSnapHover(open, () => true, 500);
+    hover.enter(0);
+    vi.advanceTimersByTime(499);
+    expect(open).not.toHaveBeenCalled();
+    vi.advanceTimersByTime(1);
+    expect(open).toHaveBeenCalledTimes(1);
+    // Still on the button: no second menu.
+    hover.enter(0);
+    vi.advanceTimersByTime(1000);
+    expect(open).toHaveBeenCalledTimes(1);
+    // A new hover may open it again.
+    hover.leave();
+    hover.enter(0);
+    vi.advanceTimersByTime(500);
+    expect(open).toHaveBeenCalledTimes(2);
+  });
+
+  it("is cancelled by leaving, pressing or the window losing focus", () => {
+    vi.useFakeTimers();
+    const open = vi.fn();
+    const hover = createSnapHover(open, () => true, 500);
+    hover.enter(0);
+    vi.advanceTimersByTime(300);
+    hover.leave();
+    vi.advanceTimersByTime(500);
+    hover.enter(0);
+    vi.advanceTimersByTime(300);
+    hover.press();
+    vi.advanceTimersByTime(500);
+    hover.leave();
+    hover.enter(0);
+    vi.advanceTimersByTime(300);
+    hover.blur();
+    vi.advanceTimersByTime(500);
+    expect(open).not.toHaveBeenCalled();
+  });
+
+  it("waits while a mouse button is down or the window is not focused", () => {
+    vi.useFakeTimers();
+    const open = vi.fn();
+    let focused = false;
+    const hover = createSnapHover(open, () => focused, 500);
+    hover.enter(0);
+    vi.advanceTimersByTime(600);
+    focused = true;
+    hover.enter(1);
+    vi.advanceTimersByTime(600);
+    expect(open).not.toHaveBeenCalled();
+    hover.enter(0);
+    vi.advanceTimersByTime(500);
+    expect(open).toHaveBeenCalledTimes(1);
   });
 });
 
@@ -301,28 +431,37 @@ describe("trackFullscreen", () => {
 });
 
 describe("bootWindowChrome", () => {
-  it("marks the drawn controls on <html> on Windows and Linux", () => {
-    for (const [ua, platform] of [
-      [WINDOWS_UA, "Win32"],
-      [LINUX_UA, "Linux x86_64"],
-    ] as const) {
-      stubShell(ua, platform);
-      const listen = vi.spyOn(document, "addEventListener");
-      bootWindowChrome();
-      expect(document.documentElement.dataset.chrome).toBe("controls");
-      expect(listen).toHaveBeenCalledWith("mousedown", expect.any(Function));
-      document.removeEventListener("mousedown", listen.mock.calls[0]?.[1] as EventListener);
-      vi.restoreAllMocks();
-    }
+  it("leaves dragging to Windows itself: app-region, no script listener", () => {
+    stubShell(WINDOWS_UA, "Win32");
+    const listen = vi.spyOn(document, "addEventListener");
+    bootWindowChrome();
+    expect(document.documentElement.dataset.chrome).toBe("controls");
+    expect(document.documentElement.dataset.drag).toBe("native");
+    expect(listen.mock.calls.map(([type]) => type)).not.toContain("mousedown");
+    expect(listen.mock.calls.map(([type]) => type)).not.toContain("mouseup");
   });
 
-  it("marks the inset traffic lights on macOS and follows fullscreen there", async () => {
+  it("drags through the shell on Linux", () => {
+    stubShell(LINUX_UA, "Linux x86_64");
+    const listen = vi.spyOn(document, "addEventListener");
+    bootWindowChrome();
+    expect(document.documentElement.dataset.chrome).toBe("controls");
+    expect(document.documentElement.dataset.drag).toBeUndefined();
+    expect(listen).toHaveBeenCalledWith("mousedown", expect.any(Function));
+    document.removeEventListener("mousedown", listen.mock.calls[0]?.[1] as EventListener);
+  });
+
+  it("marks the inset traffic lights on macOS, follows fullscreen and the double-click setting", async () => {
     const { calls } = stubShell(MAC_UA, "MacIntel");
     const listen = vi.spyOn(document, "addEventListener");
     bootWindowChrome();
     expect(document.documentElement.dataset.chrome).toBe("inset");
-    expect(listen).toHaveBeenCalledWith("mousedown", expect.any(Function));
-    document.removeEventListener("mousedown", listen.mock.calls[0]?.[1] as EventListener);
+    const types = listen.mock.calls.map(([type]) => type);
+    expect(types).toContain("mousedown");
+    expect(types).toContain("mouseup");
+    for (const [type, listener] of listen.mock.calls) {
+      document.removeEventListener(type, listener as EventListener);
+    }
     await new Promise((resolve) => setTimeout(resolve, 0));
     expect(calls.map(([command]) => command)).toContain("plugin:window|is_fullscreen");
   });
