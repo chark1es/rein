@@ -88,6 +88,8 @@ pub struct AppState {
     pub terminals: Arc<TerminalManager>,
     /// Content-addressed attachment blobs (ADR-008).
     pub blobs: Arc<BlobStore>,
+    /// Images agents show in a thread by path (ADR-129).
+    pub message_images: Arc<crate::message_images::MessageImages>,
     /// Local access token.
     pub tokens: TokenStore,
     /// Workspace-scoped filesystem and git service for IDE mode.
@@ -2908,6 +2910,12 @@ impl Connection {
                     }
                     Err(error) => Err(error.into_proto()),
                 },
+                ClientRequest::ResolveMessageImage { thread_id, path } => self
+                    .state
+                    .message_images
+                    .resolve(&thread_id, &path)
+                    .await
+                    .map(|image| ResponseBody::MessageImage { image }),
                 other => Err(not_implemented(&other)),
             },
         };

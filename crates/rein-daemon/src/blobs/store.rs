@@ -334,7 +334,153 @@ impl BlobStore {
         )
         .execute(&self.pool)
         .await?;
+        // Images an agent showed in a thread by path (ADR-129). The copy is
+        // kept under the thread's reference, so the image stays visible after
+        // the agent deletes its temporary file; size and mtime let a repeat
+        // ask skip reading a file that has not changed.
+        sqlx::query(
+            "CREATE TABLE IF NOT EXISTS message_images (
+                thread_id TEXT NOT NULL,
+                path_key  TEXT NOT NULL,
+                blob_id   TEXT NOT NULL,
+                size      INTEGER NOT NULL,
+                mtime_ns  INTEGER NOT NULL,
+                PRIMARY KEY (thread_id, path_key)
+            )",
+        )
+        .execute(&self.pool)
+        .await?;
         Ok(())
+    }
+
+    /// The copy kept of an image a thread's agent showed by path, with the
+    /// file's size and mtime when it was copied. `None` when there is no copy
+    /// or its blob is gone.
+    pub async fn message_image(
+        &self,
+        thread_id: &ThreadId,
+        path_key: &str,
+    ) -> Result<Option<(BlobInfo, u64, i64)>, BlobError> {
+        let row = sqlx::query(
+            "SELECT blob_id, size, mtime_ns FROM message_images
+             WHERE thread_id = ? AND path_key = ?",
+        )
+        .bind(thread_id.as_str())
+        .bind(path_key)
+        .fetch_optional(&self.pool)
+        .await?;
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        let id = AttachmentId::new(row.try_get::<String, _>("blob_id")?);
+        let size: i64 = row.try_get("size")?;
+        let mtime: i64 = row.try_get("mtime_ns")?;
+        match self.info(&id).await {
+            Ok(info) => Ok(Some((info, size.max(0) as u64, mtime))),
+            Err(BlobError::NotFound(_)) => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Stores the bytes of an image a thread's agent showed by path and
+    /// records the copy against `(thread_id, path_key)`.
+    ///
+    /// The caller has already checked the file is a referenced, regular image
+    /// under the size cap and sniffed its media type. The blob dedupes by
+    /// content like an upload, gets the same 256 px thumbnail when the image
+    /// crate can decode it, and is held by one reference of the thread for as
+    /// long as any of the thread's paths points at it.
+    pub async fn adopt_message_image(
+        &self,
+        thread_id: &ThreadId,
+        path_key: &str,
+        name: &str,
+        mime: &str,
+        bytes: Vec<u8>,
+        mtime_ns: i64,
+    ) -> Result<BlobInfo, BlobError> {
+        let name = sanitize_name(name)?;
+        let size = bytes.len() as u64;
+        let id = AttachmentId::from_content(&bytes);
+        let blob_path = self.blob_path(&id);
+        let raster = mime.starts_with("image/") && mime != "image/svg+xml";
+        let has_thumbnail = tokio::task::spawn_blocking(move || -> Result<bool, BlobError> {
+            if !blob_path.exists() {
+                if let Some(parent) = blob_path.parent() {
+                    create_private_dir(parent)?;
+                }
+                std::fs::write(&blob_path, &bytes)?;
+            }
+            Ok(raster && write_thumbnail(&blob_path, &bytes))
+        })
+        .await
+        .map_err(|error| BlobError::Io(std::io::Error::other(error)))??;
+
+        let mut transaction = self.pool.begin().await?;
+        sqlx::query(
+            "INSERT INTO blobs (id, name, mime, size, created_at, refcount, has_thumbnail)
+             VALUES (?, ?, ?, ?, ?, 0, ?)
+             ON CONFLICT(id) DO UPDATE SET
+                has_thumbnail = MAX(blobs.has_thumbnail, excluded.has_thumbnail)",
+        )
+        .bind(id.as_str())
+        .bind(&name)
+        .bind(mime)
+        .bind(size as i64)
+        .bind(Utc::now().to_rfc3339())
+        .bind(i64::from(has_thumbnail))
+        .execute(&mut *transaction)
+        .await?;
+        let previous: Option<String> = sqlx::query_scalar(
+            "SELECT blob_id FROM message_images WHERE thread_id = ? AND path_key = ?",
+        )
+        .bind(thread_id.as_str())
+        .bind(path_key)
+        .fetch_optional(&mut *transaction)
+        .await?;
+        sqlx::query(
+            "INSERT INTO message_images (thread_id, path_key, blob_id, size, mtime_ns)
+             VALUES (?, ?, ?, ?, ?)
+             ON CONFLICT(thread_id, path_key) DO UPDATE SET
+                blob_id = excluded.blob_id, size = excluded.size, mtime_ns = excluded.mtime_ns",
+        )
+        .bind(thread_id.as_str())
+        .bind(path_key)
+        .bind(id.as_str())
+        .bind(size as i64)
+        .bind(mtime_ns)
+        .execute(&mut *transaction)
+        .await?;
+        // One thread reference per blob the thread's paths point at: taken
+        // when the first path points at it, given back when the last stops.
+        if previous.as_deref() != Some(id.as_str()) {
+            let held: Option<i64> = sqlx::query_scalar(
+                "SELECT 1 FROM message_images
+                 WHERE thread_id = ? AND blob_id = ? AND path_key != ?",
+            )
+            .bind(thread_id.as_str())
+            .bind(id.as_str())
+            .bind(path_key)
+            .fetch_optional(&mut *transaction)
+            .await?;
+            if held.is_none() {
+                take_thread_ref(&mut transaction, thread_id, &id).await?;
+            }
+            if let Some(previous) = previous {
+                let still: Option<i64> = sqlx::query_scalar(
+                    "SELECT 1 FROM message_images WHERE thread_id = ? AND blob_id = ?",
+                )
+                .bind(thread_id.as_str())
+                .bind(&previous)
+                .fetch_optional(&mut *transaction)
+                .await?;
+                if still.is_none() {
+                    drop_thread_ref(&mut transaction, thread_id, &previous).await?;
+                }
+            }
+        }
+        transaction.commit().await?;
+        self.info(&id).await
     }
 
     /// Opens a chunked upload and returns the stream id to write to.
@@ -1048,6 +1194,55 @@ impl AttachmentResolver for BlobStore {
         let _ = std::fs::remove_dir(&directory);
         Ok(())
     }
+}
+
+async fn take_thread_ref(
+    transaction: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    thread_id: &ThreadId,
+    id: &AttachmentId,
+) -> Result<(), BlobError> {
+    sqlx::query("UPDATE blobs SET refcount = refcount + 1 WHERE id = ?")
+        .bind(id.as_str())
+        .execute(&mut **transaction)
+        .await?;
+    sqlx::query(
+        "INSERT INTO blob_thread_refs (blob_id, thread_id, refs) VALUES (?, ?, 1)
+         ON CONFLICT(blob_id, thread_id) DO UPDATE SET refs = refs + 1",
+    )
+    .bind(id.as_str())
+    .bind(thread_id.as_str())
+    .execute(&mut **transaction)
+    .await?;
+    Ok(())
+}
+
+async fn drop_thread_ref(
+    transaction: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    thread_id: &ThreadId,
+    id: &str,
+) -> Result<(), BlobError> {
+    let updated = sqlx::query(
+        "UPDATE blob_thread_refs SET refs = refs - 1
+         WHERE blob_id = ? AND thread_id = ? AND refs > 0",
+    )
+    .bind(id)
+    .bind(thread_id.as_str())
+    .execute(&mut **transaction)
+    .await?;
+    if updated.rows_affected() > 0 {
+        sqlx::query(
+            "DELETE FROM blob_thread_refs WHERE blob_id = ? AND thread_id = ? AND refs <= 0",
+        )
+        .bind(id)
+        .bind(thread_id.as_str())
+        .execute(&mut **transaction)
+        .await?;
+        sqlx::query("UPDATE blobs SET refcount = refcount - 1 WHERE id = ? AND refcount > 0")
+            .bind(id)
+            .execute(&mut **transaction)
+            .await?;
+    }
+    Ok(())
 }
 
 /// Starts the periodic garbage collector.
