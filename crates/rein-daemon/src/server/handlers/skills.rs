@@ -41,9 +41,8 @@ pub(super) fn matches(request: &ClientRequest) -> bool {
 /// are answered from their own task and the socket keeps serving (ADR-130).
 pub(crate) fn defers_reply(request: &ClientRequest) -> Option<&rein_protocol::HostId> {
     match request {
-        ClientRequest::SkillsListPackage { host, .. } | ClientRequest::SkillsAddPackage { host, .. } => {
-            Some(host)
-        }
+        ClientRequest::SkillsListPackage { host, .. }
+        | ClientRequest::SkillsAddPackage { host, .. } => Some(host),
         _ => None,
     }
 }
@@ -63,7 +62,9 @@ pub(crate) async fn handle_deferred(
             })
             .map_err(rein_skills::SkillError::into_proto),
         ClientRequest::SkillsAddPackage {
-            package, skills: names, ..
+            package,
+            skills: names,
+            ..
         } => skills
             .add_package(&package, &names)
             .await
