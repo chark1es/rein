@@ -1,4 +1,5 @@
 import {
+  CheckIcon,
   Code2Icon,
   FileCodeIcon,
   GitBranchIcon,
@@ -303,6 +304,15 @@ export function IdePane() {
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [panel, save]);
 
+  const [pathCopied, setPathCopied] = useState(false);
+  const pathCopyTimer = useRef<number | null>(null);
+  useEffect(
+    () => () => {
+      if (pathCopyTimer.current !== null) window.clearTimeout(pathCopyTimer.current);
+    },
+    [],
+  );
+
   if (!workspace) {
     return (
       <main className="q-main" aria-label={t("label")} style={{ flex: 1 }}>
@@ -456,6 +466,15 @@ export function IdePane() {
   const shownPath = showDiff
     ? (state.diffPath ?? active?.path ?? workspace.path)
     : (active?.path ?? workspace.path);
+  const workspaceHostName = hosts[workspace.host]?.name ?? workspace.host;
+  const copyShownPath = () => {
+    if (!shownPath) return;
+    void navigator.clipboard?.writeText(shownPath).then(() => {
+      setPathCopied(true);
+      if (pathCopyTimer.current !== null) window.clearTimeout(pathCopyTimer.current);
+      pathCopyTimer.current = window.setTimeout(() => setPathCopied(false), 2000);
+    });
+  };
   const projectName = workspaceName(workspace.path);
   const glyph = thread
     ? glyphForThread(thread, hosts[thread.host]?.online ?? false)
@@ -483,10 +502,10 @@ export function IdePane() {
               <EntityAvatar
                 seed={machineSeed(workspace.host)}
                 kind="machine"
-                label={workspace.host}
+                label={workspaceHostName}
                 size={14}
               />
-              <span>{workspace.host}</span>
+              <span>{workspaceHostName}</span>
               <span className="q-sep">/</span>
               <span className="q-mono" style={{ fontSize: 12 }}>
                 {workspace.path}
@@ -526,22 +545,29 @@ export function IdePane() {
         />
 
         <div className="q-ebar">
-          <span
-            className="q-mono"
-            // The bar names what the main area shows: the diff's file while the
-            // diff is open (it can outlive its tab), the editor's file otherwise.
-            title={shownPath}
-            style={{
-              fontSize: 12,
-              color: "var(--fg)",
-              minWidth: 0,
-              overflow: "hidden",
-              textOverflow: "ellipsis",
-              whiteSpace: "nowrap",
-            }}
-          >
-            {shownPath}
-          </span>
+          <Tip label={pathCopied ? t("common:copied") : t("workspace.copyPath")}>
+            <button
+              type="button"
+              className="q-mono -mx-1 inline-flex min-w-0 items-center gap-1.5 rounded-sm px-1 text-left transition-colors hover:bg-hover"
+              // The bar names what the main area shows: the diff's file while the
+              // diff is open (it can outlive its tab), the editor's file otherwise.
+              title={shownPath}
+              style={{
+                fontSize: 12,
+                color: "var(--fg)",
+              }}
+              onClick={copyShownPath}
+            >
+              <span className="min-w-0 truncate">{shownPath}</span>
+              {pathCopied ? (
+                <CheckIcon
+                  className="q-icon s12 shrink-0 text-muted-foreground"
+                  strokeWidth={1.75}
+                  aria-hidden
+                />
+              ) : null}
+            </button>
+          </Tip>
           <span className="grow" />
           <Tabs
             className="flex-row"

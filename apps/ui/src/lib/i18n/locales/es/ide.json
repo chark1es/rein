@@ -212,6 +212,7 @@
   "workspace": {
     "filter": "Filtrar {{name}}",
     "filterLabel": "Filtrar archivos",
+    "clearFilter": "Borrar filtro",
     "loading": "Cargando archivos",
     "failed": "No se cargaron los archivos.",
     "noMatch": "Ningún archivo coincide con «{{query}}».",

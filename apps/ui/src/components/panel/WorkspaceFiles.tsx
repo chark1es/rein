@@ -11,6 +11,7 @@ import {
   MoreHorizontalIcon,
   RefreshCwIcon,
   SearchIcon,
+  XIcon,
 } from "lucide-react";
 import { type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
@@ -323,11 +324,29 @@ export function WorkspaceFiles({
             ref={setInput}
             value={query}
             onChange={(event) => setQuery(event.target.value)}
+            onKeyDown={(event) => {
+              if (event.key === "Escape" && query) {
+                event.preventDefault();
+                event.stopPropagation();
+                setQuery("");
+              }
+            }}
             placeholder={t("workspace.filter", { name: workspaceName })}
             aria-label={t("workspace.filterLabel")}
             spellCheck={false}
           />
-          <ShortcutCaps command="panel.files" />
+          {query ? (
+            <button
+              type="button"
+              className="inline-flex size-4 items-center justify-center rounded-sm text-muted-foreground hover:text-foreground"
+              aria-label={t("workspace.clearFilter")}
+              onClick={() => setQuery("")}
+            >
+              <XIcon className="q-icon s12" strokeWidth={1.75} aria-hidden />
+            </button>
+          ) : (
+            <ShortcutCaps command="panel.files" />
+          )}
         </label>
       </div>
       <div className="q-rp-body q-scroll" style={{ padding: "6px 0 8px" }}>
