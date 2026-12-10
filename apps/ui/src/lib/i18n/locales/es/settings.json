@@ -7,6 +7,8 @@
     "backTitle": "Volver a los hilos  Esc",
     "backToSettings": "Volver a Ajustes",
     "search": "Buscar en ajustes",
+    "clearSearch": "Borrar búsqueda",
+    "searchEmpty": "No hay ajustes que coincidan",
     "tools": "Herramientas",
     "harnessUpdates": "Hay actualizaciones de harness",
     "hostsCount": "{{hosts}}, {{devices}}",

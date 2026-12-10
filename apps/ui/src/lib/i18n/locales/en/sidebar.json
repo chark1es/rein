@@ -59,10 +59,10 @@
     "online": "Online",
     "active": "Active",
     "dot": {
-      "online": "online",
-      "unreachable": "unreachable",
-      "offline": "offline",
-      "asleep": "asleep"
+      "online": "Online",
+      "unreachable": "Unreachable",
+      "offline": "Offline",
+      "asleep": "Asleep"
     },
     "path": {
       "tailscale": "Tailscale",

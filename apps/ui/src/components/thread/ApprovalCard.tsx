@@ -2,6 +2,7 @@ import { ChevronDownIcon, ShieldCheckIcon } from "lucide-react";
 import { useTranslation } from "react-i18next";
 
 import { ShortcutCaps } from "@/components/ui/kbd";
+import { Tip } from "@/components/ui/tooltip";
 import { harnessLabel } from "@/lib/entities";
 import { tildePath } from "@/lib/format";
 import { respondApproval, useApp } from "@/lib/store/appStore";
@@ -88,16 +89,17 @@ export function ApprovalCard({
             {t("approval.reconnect")}
           </span>
         ) : (
-          <button
-            type="button"
-            className="q-btn ghost q-inline-start"
-            aria-disabled="true"
-            title={t("approval.notAvailable")}
-            onClick={(event) => event.preventDefault()}
-          >
-            {t("approval.alwaysAllow")}{" "}
-            <ChevronDownIcon className="q-icon s14" strokeWidth={1.75} aria-hidden />
-          </button>
+          <Tip label={t("approval.notAvailable")}>
+            <button
+              type="button"
+              className="q-btn ghost q-inline-start"
+              aria-disabled="true"
+              onClick={(event) => event.preventDefault()}
+            >
+              {t("approval.alwaysAllow")}{" "}
+              <ChevronDownIcon className="q-icon s14" strokeWidth={1.75} aria-hidden />
+            </button>
+          </Tip>
         )}
         <span className="grow" />
         <button

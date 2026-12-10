@@ -59,6 +59,13 @@ describe("Phone tab bar", () => {
       c: { section: "active", needs_attention: false, agent_state: "idle" },
       // An older daemon's Done-unread reads as Done, not as needing you.
       d: { tab: "done", needs_attention: true, unread: true, agent_state: "idle" },
+      // A snoozed thread stays quiet until its wake time.
+      e: {
+        section: "active",
+        needs_attention: true,
+        snoozed_until: new Date(Date.now() + 60 * 60_000).toISOString(),
+        agent_state: "idle",
+      },
     };
     render(<PhoneNav />);
     expect(screen.getByRole("button", { current: "page" }).textContent).toBe("2Inbox");
@@ -76,7 +83,9 @@ describe("Phone tab bar", () => {
   it("lights only one of Hosts and Settings for each settings screen", () => {
     const at = (surface: string, path: string) => ({ kind: "placeholder" as const, surface, path });
     for (const [route, tab] of [
+      [{ kind: "hosts" as const }, "pairing"],
       [at("settings", "/settings/hosts"), "pairing"],
+      [at("settings", "/settings/devices"), "pairing"],
       [at("settings", "/settings"), "settings"],
       [at("settings", "/settings/general"), "settings"],
       [at("library", "/library/skills"), "settings"],

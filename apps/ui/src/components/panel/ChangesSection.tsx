@@ -18,7 +18,7 @@ import { Tip } from "@/components/ui/tooltip";
 import type { ThreadSummary } from "@/gen";
 import { harnessLabel, harnessSeed } from "@/lib/entities";
 import { absoluteTime } from "@/lib/format";
-import { openInIde, setView } from "@/lib/store/appStore";
+import { openInIde, setView, useApp } from "@/lib/store/appStore";
 import { FileDiff } from "./FileDiff";
 import type { PanelChanges } from "./usePanelChanges";
 
@@ -42,6 +42,7 @@ export function ChangesSection({
   onFooterAction?: () => void;
 }) {
   const { t } = useTranslation(["thread", "common"]);
+  const hostName = useApp((state) => state.hosts[thread.host]?.name ?? thread.host);
   const { mode, setMode, turns, turnId, changes: turnChanges, diffs, loading, error } = changes;
   const files = turnChanges?.files ?? [];
   const turnLabel = pickedLabel(turns, turnId, t("changes.noTurns"));
@@ -135,7 +136,7 @@ export function ChangesSection({
               <span>
                 {t("changes.by", {
                   harness: harnessLabel(thread.harness),
-                  host: thread.host,
+                  host: hostName,
                   count: files.length,
                   time: absoluteTime(thread.last_activity),
                 })}
@@ -146,7 +147,12 @@ export function ChangesSection({
                 const { directory, name } = splitPath(file.path);
                 return (
                   <div key={file.path} style={{ display: "flex", alignItems: "center", gap: 2 }}>
-                    <button type="button" className="q-fr" onClick={() => openInIde(file.path)}>
+                    <button
+                      type="button"
+                      className="q-fr"
+                      title={file.path}
+                      onClick={() => openInIde(file.path)}
+                    >
                       <FileIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
                       <span className="p q-mono">
                         <span>{directory}</span>

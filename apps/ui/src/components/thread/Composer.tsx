@@ -669,7 +669,7 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
 
   const replyTo = isPhone
     ? t("replyTo", { harness: harnessLabel(summary.harness) })
-    : t("replyToOn", { harness: harnessLabel(summary.harness), host: summary.host });
+    : t("replyToOn", { harness: harnessLabel(summary.harness), host: hostName });
 
   /**
    * Cmd/Ctrl+S: puts the text, files and chips aside, or brings them back

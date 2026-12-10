@@ -121,7 +121,8 @@
   }
   /* A button in the same row as a field matches the field's height, so the
      row lines up (Find computer, Add account, Save, Connect and test). */
-  :has(> input.q-input) > .q-btn {
+  :has(> input.q-input) > .q-btn,
+  :has(> input.q-input) > [data-variant] {
     height: 44px;
   }
 }
@@ -260,5 +261,10 @@
     line-height: 28px;
     letter-spacing: -0.015em;
     white-space: normal;
+  }
+  /* Keep the harness switcher at the same 14 px scale as its host and status
+     siblings in the phone thread header. */
+  .q-ph-th-meta .q-harness-switch {
+    font-size: 14px;
   }
 }

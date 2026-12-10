@@ -15,6 +15,7 @@ import { EntityAvatar } from "@/components/agent/EntityAvatar";
 import { Kbd } from "@/components/ui/kbd";
 import { Menu, MenuContent, MenuItem, MenuTrigger } from "@/components/ui/menu";
 import { Tabs, TabsList, TabsTab } from "@/components/ui/tabs";
+import { Tip } from "@/components/ui/tooltip";
 import type { TerminalShell } from "@/gen";
 import { useIsPhone } from "@/hooks/use-media-query";
 import { machineSeed } from "@/lib/entities";
@@ -226,23 +227,27 @@ export function TerminalPanel({
   /** "+" opens the host default; the chevron lists the other shells. */
   const newControl = (
     <span className="q-term-new">
-      <button
-        type="button"
-        aria-label={t("terminal.new")}
-        className="q-ibtn"
-        data-term-new=""
-        onClick={() => addTab(null)}
-      >
-        <PlusIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
-      </button>
+      <Tip label={t("terminal.new")}>
+        <button
+          type="button"
+          aria-label={t("terminal.new")}
+          className="q-ibtn"
+          data-term-new=""
+          onClick={() => addTab(null)}
+        >
+          <PlusIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
+        </button>
+      </Tip>
       <Menu
         onOpenChange={(open) => {
           if (open) refreshShells();
         }}
       >
-        <MenuTrigger className="q-ibtn q-term-new-more" aria-label={t("terminal.chooseShell")}>
-          <ChevronDownIcon className="q-icon s12" strokeWidth={1.5} aria-hidden />
-        </MenuTrigger>
+        <Tip label={t("terminal.chooseShell")}>
+          <MenuTrigger className="q-ibtn q-term-new-more" aria-label={t("terminal.chooseShell")}>
+            <ChevronDownIcon className="q-icon s12" strokeWidth={1.5} aria-hidden />
+          </MenuTrigger>
+        </Tip>
         <MenuContent align="end" className="w-56">
           {shellItems}
         </MenuContent>
@@ -374,23 +379,27 @@ export function TerminalPanel({
                 style={{ width: 144, height: 24, flex: "none" }}
               />
             ) : null}
-            <button
-              type="button"
-              aria-label={t("terminal.find")}
-              aria-pressed={searchOpen}
-              className={cn("q-ibtn", searchOpen && "on")}
-              onClick={() => setSearchOpen((value) => !value)}
-            >
-              <SearchIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
-            </button>
-            <button
-              type="button"
-              aria-label={t("terminal.closePanel")}
-              className="q-ibtn"
-              onClick={onClose}
-            >
-              <XIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
-            </button>
+            <Tip label={t("terminal.find")}>
+              <button
+                type="button"
+                aria-label={t("terminal.find")}
+                aria-pressed={searchOpen}
+                className={cn("q-ibtn", searchOpen && "on")}
+                onClick={() => setSearchOpen((value) => !value)}
+              >
+                <SearchIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
+              </button>
+            </Tip>
+            <Tip label={t("terminal.closePanel")} command="terminal.toggle">
+              <button
+                type="button"
+                aria-label={t("terminal.closePanel")}
+                className="q-ibtn"
+                onClick={onClose}
+              >
+                <XIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
+              </button>
+            </Tip>
           </div>
         )}
 
@@ -479,7 +488,7 @@ export function TerminalPanel({
               <Trans
                 t={t}
                 i18nKey="terminal.startIn"
-                values={{ cwd, host }}
+                values={{ cwd, host: hostName }}
                 components={{ path: <span className="q-mono" /> }}
               />
             </p>

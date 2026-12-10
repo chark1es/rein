@@ -27,6 +27,7 @@ import {
   SettingsIcon,
   SquarePenIcon,
   WifiOffIcon,
+  XIcon,
 } from "lucide-react";
 import { useEffect, useLayoutEffect, useMemo, useState, useSyncExternalStore } from "react";
 import { Trans, useTranslation } from "react-i18next";
@@ -755,13 +756,15 @@ function ThreadsSidebar() {
     route.kind === "placeholder"
       ? route.surface === "pulls"
         ? "pr"
-        : route.surface === "usage"
-          ? "usage"
-          : route.surface === "memory"
-            ? "memory"
-            : route.surface === "settings"
-              ? "settings"
-              : null
+        : route.surface === "issues"
+          ? "issues"
+          : route.surface === "usage"
+            ? "usage"
+            : route.surface === "memory"
+              ? "memory"
+              : route.surface === "settings"
+                ? "settings"
+                : null
       : null;
 
   return (
@@ -937,7 +940,9 @@ function SettingsSidebar() {
     route.kind === "placeholder" && route.path.replace(/\/+$/, "").endsWith("/skills");
   const section = route.kind === "placeholder" ? (route.path.split("/")[2] ?? "hosts") : "hosts";
   const destination: Destination = "settings";
-  let group: SettingsGroup | undefined;
+  const anyOnline = rows.some((row) => row.online);
+  const [query, setQuery] = useState("");
+  const needle = query.trim().toLowerCase();
 
   const go = (path: string) => navigate({ kind: "placeholder", surface: "settings", path });
   const goLibrary = (path: string) => navigate({ kind: "placeholder", surface: "library", path });
@@ -949,6 +954,112 @@ function SettingsSidebar() {
   /** Keep the address bar on the MCP side once a subrow is picked. */
   const pushLibraryPath = (path: string) => {
     if (route.kind === "placeholder" && route.path !== path) goLibrary(path);
+  };
+
+  const allSections = SETTINGS_SECTIONS.filter((item) => item.key !== "memory" || memorySupported);
+  const visibleSections = needle
+    ? allSections.filter((item) => {
+        const label = t(`nav.sections.${item.key}`).toLowerCase();
+        const groupLabel = item.group ? t(`nav.groups.${item.group}`).toLowerCase() : "";
+        return (
+          label.includes(needle) ||
+          item.key.toLowerCase().includes(needle) ||
+          groupLabel.includes(needle)
+        );
+      })
+    : allSections;
+  const beforeAccount = visibleSections.filter((item) => item.group !== "Account");
+  const accountSections = visibleSections.filter((item) => item.group === "Account");
+
+  const toolsGroupMatch = needle !== "" && t("nav.tools").toLowerCase().includes(needle);
+  const matchingMcpServers = needle
+    ? mcpServers.filter((server) => server.name.toLowerCase().includes(needle))
+    : mcpServers;
+  const mcpLabelMatch =
+    !needle ||
+    toolsGroupMatch ||
+    t("nav.mcpServers").toLowerCase().includes(needle) ||
+    "mcp".includes(needle);
+  const showMcp = mcpLabelMatch || matchingMcpServers.length > 0;
+  const showSkills =
+    !needle ||
+    toolsGroupMatch ||
+    t("nav.skills").toLowerCase().includes(needle) ||
+    "skills".includes(needle) ||
+    skills.some((skill) => skill.name.toLowerCase().includes(needle));
+  const showTools = showMcp || showSkills;
+  const showMcpSubrows =
+    matchingMcpServers.length > 0 &&
+    ((library && !skillsActive) || (needle !== "" && !mcpLabelMatch));
+  const emptySearch = needle !== "" && visibleSections.length === 0 && !showTools;
+
+  const openFirstMatch = () => {
+    if (beforeAccount[0]) {
+      go(settingsPath(beforeAccount[0].key));
+      return;
+    }
+    if (showMcp) {
+      if (needle && !mcpLabelMatch && matchingMcpServers[0]) {
+        openMcp(matchingMcpServers[0].name);
+      } else {
+        setLibrarySelected(mcpServers[0]?.name ?? "");
+        goLibrary("/library");
+      }
+      return;
+    }
+    if (showSkills) {
+      setLibrarySelected("skills");
+      goLibrary("/library/skills");
+      return;
+    }
+    if (accountSections[0]) go(settingsPath(accountSections[0].key));
+  };
+
+  let group: SettingsGroup | undefined;
+  const renderSection = (item: (typeof allSections)[number]) => {
+    const header = item.group && item.group !== group ? item.group : null;
+    group = item.group ?? group;
+    return (
+      <div key={item.key} style={{ display: "contents" }}>
+        {header ? (
+          <div className="q-side-h">
+            <span>{t(`nav.groups.${header}`)}</span>
+          </div>
+        ) : null}
+        <button
+          type="button"
+          className="q-nav"
+          aria-current={
+            !library && (section === "devices" ? "hosts" : section) === item.key
+              ? "page"
+              : undefined
+          }
+          onClick={() => go(settingsPath(item.key))}
+        >
+          <item.icon className="q-icon" strokeWidth={1.5} aria-hidden />
+          <span className="lbl">{t(`nav.sections.${item.key}`)}</span>
+          {item.key === "harnesses" && harnessUpdates > 0 ? (
+            <Tip label={t("nav.harnessUpdates")}>
+              <span className="ct q-num inline-flex items-center gap-1">
+                <CircleArrowUpIcon className="size-3.5 shrink-0" strokeWidth={1.5} aria-hidden />
+                {harnessUpdates}
+              </span>
+            </Tip>
+          ) : null}
+          {item.key === "hosts" ? (
+            <span
+              className="ct q-num"
+              title={t("nav.hostsCount", {
+                hosts: t("nav.hostCount", { count: rows.length }),
+                devices: t("nav.deviceCount", { count: deviceCount }),
+              })}
+            >
+              {rows.length}
+            </span>
+          ) : null}
+        </button>
+      </div>
+    );
   };
 
   return (
@@ -969,138 +1080,121 @@ function SettingsSidebar() {
         </div>
         <label className="q-side-search">
           <SearchIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
-          <input placeholder={t("nav.search")} aria-label={t("nav.search")} />
+          <input
+            value={query}
+            placeholder={t("nav.search")}
+            aria-label={t("nav.search")}
+            onChange={(event) => setQuery(event.target.value)}
+            onKeyDown={(event) => {
+              if (event.key === "Escape" && query) {
+                event.preventDefault();
+                event.stopPropagation();
+                setQuery("");
+              } else if (event.key === "Enter" && needle) {
+                event.preventDefault();
+                openFirstMatch();
+              }
+            }}
+          />
+          {query ? (
+            <button
+              type="button"
+              className="inline-flex size-4 items-center justify-center rounded-sm text-muted-foreground hover:text-foreground"
+              aria-label={t("nav.clearSearch")}
+              onClick={() => setQuery("")}
+            >
+              <XIcon className="q-icon s12" strokeWidth={1.75} aria-hidden />
+            </button>
+          ) : null}
         </label>
       </div>
 
       <div className="q-side-list setnav">
-        {SETTINGS_SECTIONS.filter((item) => item.key !== "memory" || memorySupported).map(
-          (item) => {
-            const header = item.group && item.group !== group ? item.group : null;
-            group = item.group ?? group;
-            return (
-              <div key={item.key} style={{ display: "contents" }}>
-                {header ? (
-                  <div className="q-side-h">
-                    <span>{t(`nav.groups.${header}`)}</span>
-                  </div>
-                ) : null}
+        {beforeAccount.map(renderSection)}
+        {showTools ? (
+          <>
+            <div className="q-side-h">
+              <span>{t("nav.tools")}</span>
+              <Tip label={t("nav.addMcp")}>
+                {/* Its hover pad hangs past the edge so the + ends with the counts below. */}
+                <Button
+                  variant="ghost"
+                  size="icon-sm"
+                  className="-me-1"
+                  aria-label={t("nav.addMcp")}
+                  onClick={() => {
+                    setLibrarySelected("__new");
+                    goLibrary("/library");
+                  }}
+                >
+                  <PlusIcon strokeWidth={1.5} aria-hidden />
+                </Button>
+              </Tip>
+            </div>
+            {showMcp ? (
+              <>
                 <button
                   type="button"
-                  className="q-nav"
-                  aria-current={
-                    !library && (section === "devices" ? "hosts" : section) === item.key
-                      ? "page"
-                      : undefined
-                  }
-                  onClick={() => go(settingsPath(item.key))}
+                  className={cn("q-nav", library && !skillsActive && "parent")}
+                  aria-current={library && !skillsActive ? "page" : undefined}
+                  onClick={() => {
+                    setLibrarySelected(mcpServers[0]?.name ?? "");
+                    goLibrary("/library");
+                  }}
                 >
-                  <item.icon className="q-icon" strokeWidth={1.5} aria-hidden />
-                  <span className="lbl">{t(`nav.sections.${item.key}`)}</span>
-                  {item.key === "harnesses" && harnessUpdates > 0 ? (
-                    <Tip label={t("nav.harnessUpdates")}>
-                      <span className="ct q-num inline-flex items-center gap-1">
-                        <CircleArrowUpIcon
-                          className="size-3.5 shrink-0"
-                          strokeWidth={1.5}
-                          aria-hidden
-                        />
-                        {harnessUpdates}
-                      </span>
-                    </Tip>
-                  ) : null}
-                  {item.key === "hosts" ? (
-                    <span
-                      className="ct q-num"
-                      title={t("nav.hostsCount", {
-                        hosts: t("nav.hostCount", { count: rows.length }),
-                        devices: t("nav.deviceCount", { count: deviceCount }),
-                      })}
-                    >
-                      {rows.length}
-                    </span>
-                  ) : null}
+                  <PlugIcon className="q-icon" strokeWidth={1.5} aria-hidden />
+                  <span className="lbl">{t("nav.mcpServers")}</span>
+                  <span className="ct q-num">{mcpServers.length}</span>
                 </button>
-                {item.key === "providers" ? (
-                  <>
-                    <div className="q-side-h">
-                      <span>{t("nav.tools")}</span>
-                      <Tip label={t("nav.addMcp")}>
-                        {/* Its hover pad hangs past the edge so the + ends with the counts below. */}
-                        <Button
-                          variant="ghost"
-                          size="icon-sm"
-                          className="-me-1"
-                          aria-label={t("nav.addMcp")}
-                          onClick={() => {
-                            setLibrarySelected("__new");
-                            goLibrary("/library");
-                          }}
+                {/* Empty, the list would still add its padding and a flex gap and nudge Skills down. */}
+                {showMcpSubrows ? (
+                  <div className="q-set-sub">
+                    {matchingMcpServers.map((server) => {
+                      const status = serverStatus(server);
+                      return (
+                        <button
+                          key={server.name}
+                          type="button"
+                          className="q-set-subrow"
+                          aria-current={layout.librarySelected === server.name ? "true" : undefined}
+                          onClick={() => openMcp(server.name)}
                         >
-                          <PlusIcon strokeWidth={1.5} aria-hidden />
-                        </Button>
-                      </Tip>
-                    </div>
-                    <button
-                      type="button"
-                      className={cn("q-nav", library && !skillsActive && "parent")}
-                      aria-current={library && !skillsActive ? "page" : undefined}
-                      onClick={() => {
-                        setLibrarySelected(mcpServers[0]?.name ?? "");
-                        goLibrary("/library");
-                      }}
-                    >
-                      <PlugIcon className="q-icon" strokeWidth={1.5} aria-hidden />
-                      <span className="lbl">{t("nav.mcpServers")}</span>
-                      <span className="ct q-num">{mcpServers.length}</span>
-                    </button>
-                    {/* Empty, the list would still add its padding and a flex gap and nudge Skills down. */}
-                    {library && !skillsActive && mcpServers.length > 0 ? (
-                      <div className="q-set-sub">
-                        {mcpServers.map((server) => {
-                          const status = serverStatus(server);
-                          return (
-                            <button
-                              key={server.name}
-                              type="button"
-                              className="q-set-subrow"
-                              aria-current={
-                                layout.librarySelected === server.name ? "true" : undefined
-                              }
-                              onClick={() => openMcp(server.name)}
-                            >
-                              <span>{server.name}</span>
-                              <McpHealthGlyph status={status} />
-                            </button>
-                          );
-                        })}
-                      </div>
-                    ) : null}
-                    <button
-                      type="button"
-                      className="q-nav"
-                      aria-current={skillsActive ? "page" : undefined}
-                      onClick={() => {
-                        setLibrarySelected("skills");
-                        goLibrary("/library/skills");
-                      }}
-                    >
-                      <BlocksIcon className="q-icon" strokeWidth={1.5} aria-hidden />
-                      <span className="lbl">{t("nav.skills")}</span>
-                      <span className="ct q-num">{skills.length}</span>
-                    </button>
-                  </>
+                          <span>{server.name}</span>
+                          <McpHealthGlyph status={status} />
+                        </button>
+                      );
+                    })}
+                  </div>
                 ) : null}
-              </div>
-            );
-          },
-        )}
+              </>
+            ) : null}
+            {showSkills ? (
+              <button
+                type="button"
+                className="q-nav"
+                aria-current={skillsActive ? "page" : undefined}
+                onClick={() => {
+                  setLibrarySelected("skills");
+                  goLibrary("/library/skills");
+                }}
+              >
+                <BlocksIcon className="q-icon" strokeWidth={1.5} aria-hidden />
+                <span className="lbl">{t("nav.skills")}</span>
+                <span className="ct q-num">{skills.length}</span>
+              </button>
+            ) : null}
+          </>
+        ) : null}
+        {accountSections.map(renderSection)}
+        {emptySearch ? (
+          <p className="px-2 py-3 text-xs text-muted-foreground">{t("nav.searchEmpty")}</p>
+        ) : null}
       </div>
 
       <SidebarFooter
         destination={destination}
         loading={loading}
-        offline={connection.status === "offline"}
+        offline={connection.status === "offline" && !anyOnline}
         rows={rows}
         connection={connection}
       />
@@ -1142,7 +1236,8 @@ function unreachableHostLine(
 export function Sidebar() {
   const route = useApp((state) => state.ui.route);
   const settingsMode =
-    route.kind === "placeholder" && (route.surface === "settings" || route.surface === "library");
+    route.kind === "hosts" ||
+    (route.kind === "placeholder" && (route.surface === "settings" || route.surface === "library"));
   return settingsMode ? <SettingsSidebar /> : <ThreadsSidebar />;
 }
 

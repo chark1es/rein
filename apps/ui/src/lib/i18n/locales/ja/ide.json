@@ -192,6 +192,7 @@
   "workspace": {
     "filter": "{{name}} を絞り込む",
     "filterLabel": "ファイルを絞り込む",
+    "clearFilter": "絞り込みをクリア",
     "loading": "ファイルを読み込み中",
     "failed": "ファイルを読み込めませんでした。",
     "noMatch": "「{{query}}」に一致するファイルはありません。",

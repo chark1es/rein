@@ -204,19 +204,19 @@ export function ProjectChooser() {
           )}
         </CommandList>
       </Command>
-      <CommandFooter>
+      <CommandFooter className="phone:hidden phone:has-[button]:flex">
         <ComputerChoice />
-        <span className="inline-flex items-center gap-1.5">
+        <span className="hidden items-center gap-1.5 sm:inline-flex">
           <KbdGroup>
             <Kbd>↑</Kbd>
             <Kbd>↓</Kbd>
           </KbdGroup>
           {t("commands:palette.footer.move")}
         </span>
-        <span className="inline-flex items-center gap-1.5">
+        <span className="hidden items-center gap-1.5 sm:inline-flex">
           <Kbd>↵</Kbd> {t("newThread.chooser.choose")}
         </span>
-        <span className="inline-flex items-center gap-1.5">
+        <span className="hidden items-center gap-1.5 sm:inline-flex">
           <Kbd>{ESC}</Kbd> {t("commands:palette.footer.close")}
         </span>
       </CommandFooter>

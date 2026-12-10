@@ -214,6 +214,9 @@
   "code": {
     "copy": "コードをコピー"
   },
+  "context": {
+    "copyBranch": "ブランチ名をコピー"
+  },
   "harnessSwitch": {
     "trigger": "harness を切り替え：",
     "title": "harness を切り替え",

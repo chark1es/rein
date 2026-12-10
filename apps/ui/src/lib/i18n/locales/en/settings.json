@@ -7,6 +7,8 @@
     "backTitle": "Back to threads  Esc",
     "backToSettings": "Back to Settings",
     "search": "Search settings",
+    "clearSearch": "Clear search",
+    "searchEmpty": "No matching settings",
     "tools": "Tools",
     "harnessUpdates": "Harness updates available",
     "hostsCount": "{{hosts}}, {{devices}}",

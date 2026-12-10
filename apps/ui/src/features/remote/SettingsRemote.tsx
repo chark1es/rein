@@ -19,6 +19,7 @@ import { ConfirmDialog } from "@/components/common/ConfirmDialog";
 import { RefreshButton } from "@/components/common/RefreshButton";
 import { LoadingAnnouncement, Skeleton } from "@/components/ui/skeleton";
 import { Switch } from "@/components/ui/switch";
+import { Tip } from "@/components/ui/tooltip";
 import {
   HostUpdateConfirm,
   HostVersionAction,
@@ -1147,6 +1148,14 @@ function PairDeviceGroup({ onClose }: { onClose: () => void }) {
   }, [scopes, offeredScopes, pairing, machineId]);
 
   const pairingExpired = pairing !== null && pairing.expiresAt <= now;
+  const [codeCopied, setCodeCopied] = useState(false);
+  const codeCopyTimer = useRef<number | null>(null);
+  useEffect(
+    () => () => {
+      if (codeCopyTimer.current !== null) window.clearTimeout(codeCopyTimer.current);
+    },
+    [],
+  );
 
   useEffect(() => {
     if (!pairing) {
@@ -1220,9 +1229,37 @@ function PairDeviceGroup({ onClose }: { onClose: () => void }) {
             </div>
             <div className="flex-1 min-w-0">
               <div className="q-muted text-xs">{t("devices.pairing.scan")}</div>
-              <div className="q-code-big mt-1 mx-0 mb-0.5">
-                {formatShortCode(pairing.shortCode)}
-              </div>
+              <Tip label={codeCopied ? t("common:copied") : t("common:copy")}>
+                <button
+                  type="button"
+                  className="q-code-big -mx-1 mt-1 mb-0.5 inline-flex items-center gap-2 rounded-sm px-1 text-left transition-colors hover:bg-hover"
+                  onClick={() => {
+                    const formatted = formatShortCode(pairing.shortCode);
+                    void navigator.clipboard?.writeText(formatted).then(() => {
+                      setCodeCopied(true);
+                      if (codeCopyTimer.current !== null) {
+                        window.clearTimeout(codeCopyTimer.current);
+                      }
+                      codeCopyTimer.current = window.setTimeout(() => setCodeCopied(false), 1_500);
+                    });
+                  }}
+                >
+                  <span>{formatShortCode(pairing.shortCode)}</span>
+                  {codeCopied ? (
+                    <CheckIcon
+                      className="q-icon s14 text-muted-foreground"
+                      strokeWidth={2}
+                      aria-hidden
+                    />
+                  ) : (
+                    <CopyIcon
+                      className="q-icon s14 text-muted-foreground"
+                      strokeWidth={1.5}
+                      aria-hidden
+                    />
+                  )}
+                </button>
+              </Tip>
               <div className="q-faint" style={{ fontSize: 12, marginBottom: 14 }}>
                 {t("devices.pairing.worksOnce", {
                   machine: pairingMachine?.name ?? t("devices.pairing.thisMachine"),

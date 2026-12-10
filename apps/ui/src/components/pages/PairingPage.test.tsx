@@ -31,7 +31,7 @@ function sasState(waiting: boolean) {
       attempt: 1,
       active: {
         connectUrl: "https://relay.test",
-        machineId: "machine-atlas",
+        machineId: "atlas",
         machineName: "atlas",
         daemonNoiseKey: "00".repeat(32),
         addresses: [],
@@ -334,5 +334,32 @@ describe("Pairing page in the hosted web app (ADR-098)", () => {
     sasState(false);
     render(<PairingPage />);
     expect(screen.getByText("Scanned code. Compare it before you trust the host.")).toBeTruthy();
+  });
+
+  it("enables Open threads when the host is already paired", async () => {
+    const expires = Math.floor((Date.now() + 10 * 60_000) / 1_000);
+    await act(async () => {
+      await pairMachine(
+        `rein://pair?c=https%3A%2F%2Frelay.test&m=atlas&k=bW9jay1ub2lzZS1rZXktZm9yLWRlbW8tcGFpcmluZyE&p=view&e=${expires}`,
+      );
+    });
+    remoteStore.setState({
+      ...remoteStore.getState(),
+      active: {
+        connectUrl: "https://relay.test",
+        machineId: "atlas",
+        machineName: "atlas",
+        daemonNoiseKey: "00".repeat(32),
+        addresses: [],
+        online: true,
+        relay: true,
+      },
+    });
+    vi.mocked(navigate).mockClear();
+    render(<PairingPage />);
+    const button = screen.getByRole("button", { name: "Open threads" });
+    expect((button as HTMLButtonElement).disabled).toBe(false);
+    fireEvent.click(button);
+    expect(navigate).toHaveBeenCalledWith({ kind: "inbox" });
   });
 });
