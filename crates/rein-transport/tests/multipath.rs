@@ -577,6 +577,41 @@ fn switching_back_waits_for_a_sustained_rtt_margin() {
 }
 
 #[test]
+fn a_new_rtt_makes_the_next_deadline_now_so_paths_are_ranked_at_once() {
+    // An adapter that sleeps until `next_deadline` must still consider a
+    // switch right after a reply puts another path ahead of the active one,
+    // as a fixed-interval tick did, rather than at the next probe.
+    let (client, daemon) = identities();
+    let peer = Peer::new(daemon.clone(), client.public().noise_public);
+    let mut harness = Harness::start(
+        config(&client, &daemon, None),
+        &[TransportPathKind::Tailscale, TransportPathKind::Tailscale],
+        peer,
+    );
+    harness.establish();
+    harness.advance(500);
+    let active = harness.active();
+    harness.delays.insert(active, 700);
+    let mut guard = 0;
+    loop {
+        harness.tick(harness.now + 25);
+        let ahead = harness.paths.iter().any(|path| {
+            *path != active
+                && harness.engine.path_rtt(*path).unwrap_or(u32::MAX)
+                    < harness.engine.path_rtt(active).unwrap_or(0)
+        });
+        if ahead && harness.engine.active_path() == Some(active) {
+            break;
+        }
+        guard += 1;
+        assert!(guard < 400, "the standby never got ahead");
+    }
+    // The slow sample landed after this tick's ranking: the engine asks for
+    // the next tick now, not at its next probe.
+    assert_eq!(harness.engine.next_deadline(harness.now), Some(harness.now));
+}
+
+#[test]
 fn resume_reconnects_without_replaying_delivered_frames() {
     let (client, daemon) = identities();
     let peer = Peer::new(daemon.clone(), client.public().noise_public);

@@ -1420,7 +1420,10 @@ export class SecureTransport implements Transport {
     const floor = this.lastTickAt > 0 ? this.lastTickAt + MIN_TICK_GAP_MS : now;
     const target = Math.max(deadline, floor);
     const delay = Math.max(0, Math.ceil(target - now));
-    if (this.timer !== null && Math.abs(target - this.timerDeadline) < 5) return;
+    // A tick already due sooner stays: the timer is only ever pulled earlier
+    // here, so a stream of packets cannot keep pushing the next tick back.
+    // A later deadline just means that tick finds nothing to do.
+    if (this.timer !== null && this.timerDeadline <= target + 5) return;
     this.stopTimer();
     this.timerDeadline = target;
     this.timerDelay = delay;

@@ -61,9 +61,8 @@ All notable changes to rein are recorded here. The format follows
 
 ### Fixed
 
-- **Browser and phone requests fail at once when their computer disconnects** instead of waiting
-  out the timeout, and several refreshes of the same sign-in at once can no longer tie up every
-  database connection on the relay until they all time out.
+- **Several refreshes of the same sign-in at once can no longer tie up every database connection
+  on the relay** until they all time out.
 
 - **The phone stays signed in to rein-connect, as the same device.** The Android and iOS apps
   saved your session and device key but never read them back, so every cold start signed you out,

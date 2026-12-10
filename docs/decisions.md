@@ -8790,8 +8790,7 @@ queries before its handler ran, `GET /v1/machines` one plus four per machine, an
 heartbeats one `UPDATE` per daemon. Every relayed data frame took two async locks and cloned its
 session, and a socket's disconnect scanned every session on the relay. A refresh read its scopes
 on the pool while holding a transaction, so enough concurrent refreshes held every connection and
-waited on each other until the acquire timeout. Guest exchanges waiting on a daemon that disconnected waited out the proxy timeout. The
-browser transport ticked every 250 ms while idle, although ADR-127 gave it `next_deadline`.
+waited on each other until the acquire timeout. The browser transport ticked every 250 ms while idle, although ADR-127 gave it `next_deadline`.
 
 **Decision.**
 
@@ -8806,9 +8805,10 @@ browser transport ticked every 250 ms while idle, although ADR-127 gave it `next
   it picked and how many it deleted; the sweep goes on while it picked a full batch, since every
   picked row was either deleted or refreshed out of the old set.
 - **The hub's maps take synchronous locks,** never held across an await, and sessions are indexed
-  by socket so a disconnect touches only its own. A socket that goes away fails the guest
-  exchanges bound to it at once, with the `guest_timeout` code a client always saw for an
-  exchange its machine never answered.
+  by socket so a disconnect touches only its own. Guest exchanges are untouched: failing them
+  the moment their socket went away was tried and dropped, because each phase of an exchange
+  (admission, answer) already answers a lost socket with its own code and timing, which clients
+  see.
 - **Writes stay one message per write.** Coalescing waiting messages into one flush was tried and
   dropped: a batch shares one write timeout, so a slow link that would have sent each message
   within its own deadline could time out the batch and lose the socket.
@@ -8821,7 +8821,10 @@ browser transport ticked every 250 ms while idle, although ADR-127 gave it `next
   its deadline does not announce. Once quiet, it sleeps until the engine's deadline, at least
   25 ms after its last tick, and once a minute when nothing is due, as the native client does. A
   packet the engine refuses ticks it within 25 ms, whatever arrives next, so a path it just
-  failed is re-dialed promptly.
+  failed is re-dialed promptly. A pending tick is only ever moved earlier, so a stream of packets
+  cannot keep pushing it back. A reply that changes a path's RTT makes the engine's next deadline
+  "now" (`ranking_stale`), so paths are ranked again at once rather than at the next probe; the
+  native client gets the same.
 - **The daemon still reads its saved session on every 5 s poll.** Skipping the read when a stat
   of the file looked unchanged was tried and dropped: every version of it left an interleaving
   with a login or logout written by another process in which the daemon kept a session the file

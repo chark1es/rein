@@ -986,6 +986,13 @@ describe("secure transport on resume (ADR-113)", () => {
         // Just set up, it still ticks every 50 ms, as it always did, so the
         // engine's races (wake probes, path switches) run on time.
         expect(transport.tickDelayForTests()).toBe(50);
+        // Packets every 10 ms do not push that tick back.
+        const beforeBurst = core.ticks;
+        for (let i = 0; i < 5; i += 1) {
+          await vi.advanceTimersByTimeAsync(10);
+          answer(old);
+        }
+        expect(core.ticks - beforeBurst).toBeGreaterThanOrEqual(1);
 
         // Quiet for longer than the active window, it sleeps on the engine's
         // deadline: over 60 seconds it wakes every 5 seconds (12 ticks), not
@@ -1001,8 +1008,11 @@ describe("secure transport on resume (ADR-113)", () => {
         relativeDeadline = 40;
         transport.send("{}");
         expect(transport.tickDelayForTests()).toBe(40);
+        // A later target never pushes back a tick already due sooner.
         relativeDeadline = 5_000;
         transport.send("{}");
+        expect(transport.tickDelayForTests()).toBe(40);
+        await vi.advanceTimersByTimeAsync(40);
         expect(transport.tickDelayForTests()).toBe(50);
 
         // With nothing due and nothing moving, it still ticks once a minute,

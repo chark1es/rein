@@ -794,12 +794,8 @@ impl RelayHub {
         // A replaced socket is let go explicitly: its writer stops and any
         // guest exchange parked on its queue fails at once, even though that
         // exchange still holds a clone of its sender.
-        for old in &evicted {
+        for old in evicted {
             old.tx.release();
-        }
-        if !evicted.is_empty() {
-            let evicted_ids: Vec<Uuid> = evicted.iter().map(|old| old.connection_id).collect();
-            self.fail_guests_for(&evicted_ids).await;
         }
         // A waiter for the previous connection re-reads the new one, which
         // starts from what its own handshake promised.
@@ -900,10 +896,6 @@ impl RelayHub {
                 features.remove(&device_id);
             }
         }
-        // Any guest HTTP exchange waiting on this socket can never be answered
-        // by it; drop its waiter and partial body now instead of waiting out
-        // the proxy timeout.
-        self.fail_guests_for(&[connection]).await;
         // A waiter that was still hoping for this peer's hello re-checks and
         // keeps waiting for the grace it was given; no one is left asleep.
         self.greeted_now.notify_waiters();
@@ -1033,38 +1025,19 @@ impl RelayHub {
         for peer in &dropped {
             peer.tx.release();
         }
-        if !dropped.is_empty() {
-            {
-                let mut features = write_lock(&self.features);
-                for peer in &dropped {
-                    if features
-                        .get(&peer.device_id)
-                        .is_some_and(|hello| hello.connection == peer.connection_id)
-                    {
-                        features.remove(&peer.device_id);
-                    }
+        {
+            let mut features = write_lock(&self.features);
+            for peer in &dropped {
+                if features
+                    .get(&peer.device_id)
+                    .is_some_and(|hello| hello.connection == peer.connection_id)
+                {
+                    features.remove(&peer.device_id);
                 }
             }
-            let dropped_ids: Vec<Uuid> = dropped.iter().map(|peer| peer.connection_id).collect();
-            self.fail_guests_for(&dropped_ids).await;
         }
         self.greeted_now.notify_waiters();
         dropped
-    }
-
-    /// Drops every guest waiter and partial body pinned to any of `connections`.
-    async fn fail_guests_for(&self, connections: &[Uuid]) {
-        if connections.is_empty() {
-            return;
-        }
-        let mut book = self.guests.write().await;
-        if book.waiters.is_empty() && book.bodies.is_empty() {
-            return;
-        }
-        book.waiters
-            .retain(|_, waiter| !connections.contains(&waiter.daemon.connection_id));
-        book.bodies
-            .retain(|_, body| !connections.contains(&body.daemon.connection_id));
     }
 
     /// Whether a device has at least one connected socket.
@@ -1604,11 +1577,6 @@ impl RelayHub {
     /// replaced it (retry reaches the new one), or the daemon went offline.
     async fn link_lost(&self, link: DaemonLink) -> AppError {
         lost_link_error(read_lock(&self.peers).newest(link.device_id).is_some())
-    }
-
-    /// Whether `link` is still its device's newest socket.
-    pub(crate) async fn link_is_live(&self, link: DaemonLink) -> bool {
-        self.is_live(link).await
     }
 
     async fn is_live(&self, link: DaemonLink) -> bool {
@@ -5978,56 +5946,6 @@ mod tests {
         }
         assert!(rx.try_recv().is_err());
         assert!(read_lock(&state.relay.sessions).is_empty());
-    }
-
-    #[tokio::test]
-    async fn disconnecting_a_daemon_immediately_fails_waiting_guest_exchanges() {
-        let hub = RelayHub::new();
-        let daemon_device = Uuid::now_v7();
-        let other_device = Uuid::now_v7();
-        let user = Uuid::now_v7();
-        let machine = Uuid::now_v7();
-        let (daemon_peer, _rx1) = peer(daemon_device, user, Some(machine), 8);
-        let daemon_conn = daemon_peer.connection_id;
-        let daemon_link = link_for(daemon_device, daemon_conn);
-        hub.register(daemon_peer).await;
-
-        let (other_peer, _rx2) = peer(other_device, user, Some(Uuid::now_v7()), 8);
-        let other_link = link_for(other_device, other_peer.connection_id);
-        hub.register(other_peer).await;
-
-        let waiter_waiting = hub.expect_guest("g-waiting", daemon_link).await;
-        let waiter_streaming = hub.expect_guest("g-streaming", daemon_link).await;
-        let mut waiter_other = hub.expect_guest("g-other", other_link).await;
-        assert!(
-            hub.complete_guest(daemon_link, chunked_answer("g-streaming"))
-                .await
-        );
-        assert_eq!(hub.guests.read().await.bodies.len(), 1);
-
-        hub.unregister(daemon_device, daemon_conn).await;
-        // What the guest handler checks to answer `guest_timeout`, as a
-        // client always saw for an exchange its machine never answered.
-        assert!(!hub.link_is_live(daemon_link).await);
-        assert!(hub.link_is_live(other_link).await);
-
-        assert!(
-            waiter_waiting.await.is_err(),
-            "waiting guest was not failed"
-        );
-        assert!(
-            waiter_streaming.await.is_err(),
-            "streaming guest was not failed"
-        );
-        assert!(
-            hub.guests.read().await.bodies.is_empty(),
-            "partial guest body was leaked on daemon disconnect"
-        );
-        assert!(
-            waiter_other.try_recv().is_err(),
-            "unrelated daemon's guest waiter should still be pending"
-        );
-        assert_eq!(hub.pending_guests().await, 1);
     }
 
     #[tokio::test]
