@@ -8779,3 +8779,47 @@ the window.
   while one is open; the Windows and Linux controls stay usable.
 - The phone app, the hosted web app and the browser build are unchanged: there is no
   `data-chrome` and nothing is installed.
+
+## ADR-132: The relay batches its database and socket work; the browser sleeps until the engine's deadline
+
+**Status:** Accepted (2026-12-10).
+
+**Problem.** A review of rein-connect (2026-12-10) found per-request and per-message work that grew
+with the account or ran when nothing happened. Each authenticated request took four to six
+queries before its handler ran, `GET /v1/machines` one plus four per machine, and presence
+heartbeats one `UPDATE` per daemon. Every relayed data frame took two async locks and cloned its
+session, and a socket's disconnect scanned every session on the relay. Each queued message went
+out in its own flush. A refresh read its scopes on the pool while holding a transaction, so
+enough concurrent refreshes held every connection and waited on each other until the acquire
+timeout. Guest exchanges waiting on a daemon that disconnected waited out the proxy timeout. The
+browser transport ticked every 250 ms while idle, although ADR-127 gave it `next_deadline`.
+
+**Decision.**
+
+- **Fewer round-trips, same answers.** Sign-in checks, scopes, the machine list and device
+  lists are joined or batched; `sync_usage` inserts 250 rows per statement; presence heartbeats
+  go 500 per `UPDATE ... FROM UNNEST`, one value per device, in id order. A refresh reads its
+  scopes on its own transaction and signs after commit.
+- **Batched deletes recheck their filter.** A retention `DELETE ... WHERE id IN (SELECT ... LIMIT
+  n)` repeats the age condition on the outer statement: Postgres rechecks only the key under the
+  row lock, so a row refreshed while the sweep waited would otherwise be deleted.
+- **The hub's maps take synchronous locks,** never held across an await, and sessions are indexed
+  by socket so a disconnect touches only its own. A socket that goes away fails the guest
+  exchanges bound to it at once.
+- **Writes are batched, bounded by bytes.** The relay's and the daemon's socket writers take up to
+  16 already-waiting messages or 256 KiB, whichever comes first, and flush once. A message taken
+  into a batch has left the socket's budget and the batch shares one write timeout, so the byte
+  cap keeps a slow link from timing out several large frames that would each have gone alone.
+- **The browser sleeps until `next_deadline`,** at least 25 ms after its last tick, re-reading it
+  after every call into the engine, and ticks once a minute when nothing is due, as the native
+  client does.
+- **The daemon's credentials poll stats the file first** and skips reading it when its length,
+  modification time (and on Unix inode and change time) match a stamp at least 2 s old.
+
+### Consequences
+
+- Nothing on the wire changes; clients on older releases see the same frames, routes and errors.
+- A batched write that fails or times out ends the socket for up to 16 messages at once, as one
+  failed write did before for one; the reconnect path is unchanged.
+- A failed presence batch loses up to 500 heartbeats instead of one; the next minute's batch
+  writes them again.
