@@ -1069,6 +1069,45 @@ pub enum ClientRequest {
         /// What to do.
         action: crate::skills::SkillDisabledAction,
     },
+    /// Turn one skill on or off on this machine (ADR-128). On: every
+    /// detected harness sees it exactly once; off: none does.
+    /// Answered with [`ResponseBody::SkillAdded`].
+    SkillsSetOn {
+        /// Host that owns the skill.
+        host: HostId,
+        /// Skill id.
+        skill_id: String,
+        /// The new state.
+        on: bool,
+    },
+    /// Keep one folder of a duplicated skill and set the others aside
+    /// (ADR-128). Answered with the new [`ResponseBody::Skills`] inventory.
+    SkillsResolveDuplicate {
+        /// Host that owns the folders.
+        host: HostId,
+        /// The duplicated skill name.
+        name: String,
+        /// [`crate::skills::SkillPlace::path`] of the folder to keep.
+        keep_path: String,
+    },
+    /// List the skills a skills.sh package offers, without installing.
+    SkillsListPackage {
+        /// Host that runs the `skills` CLI.
+        host: HostId,
+        /// `owner/repo` or a GitHub URL.
+        package: String,
+    },
+    /// Install skills from a skills.sh package with the `skills` CLI (or
+    /// rein's git download without Node.js) and bring them into rein.
+    SkillsAddPackage {
+        /// Host that runs the `skills` CLI.
+        host: HostId,
+        /// `owner/repo` or a GitHub URL.
+        package: String,
+        /// Skill names to install; empty installs the package's only skill.
+        #[serde(default)]
+        skills: Vec<String>,
+    },
     /// Compare two versions of one skill.
     SkillsDiff {
         /// Host that owns the registry.
@@ -2709,6 +2748,10 @@ impl ClientRequest {
             | Self::SkillsSetManaged { .. }
             | Self::SkillsSetManagedLabs { .. }
             | Self::SkillsDisabledAction { .. }
+            | Self::SkillsSetOn { .. }
+            | Self::SkillsResolveDuplicate { .. }
+            | Self::SkillsListPackage { .. }
+            | Self::SkillsAddPackage { .. }
             | Self::AddProxyProfile { .. }
             | Self::UpdateProxyProfile { .. }
             | Self::RemoveProxyProfile { .. }

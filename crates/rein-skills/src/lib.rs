@@ -1602,7 +1602,8 @@ mod tests {
             project_root: None,
             shared_project_root: false,
             detected: true,
-            also_reads: Vec::new(),
+            reads_other: Vec::new(),
+            shared_root: None,
         }
     }
 

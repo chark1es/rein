@@ -643,6 +643,20 @@ pub enum ResponseBody {
         /// Changed files.
         diff: crate::skills::SkillDiff,
     },
+    /// The skills a skills.sh package offers.
+    SkillsPackage {
+        /// Package that was listed.
+        package: String,
+        /// Its skills, in the package's order.
+        skills: Vec<crate::skills::SkillPackageEntry>,
+    },
+    /// Skills installed from a skills.sh package.
+    SkillsPackageAdded {
+        /// The skills now in rein.
+        skills: Vec<crate::skills::SkillSummary>,
+        /// What installed them.
+        tool: crate::skills::SkillPackageTool,
+    },
     /// Result of the latest sync.
     SkillSyncStatus {
         /// State, counters and conflicts.

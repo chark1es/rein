@@ -43,7 +43,8 @@ pub const MANAGED_BY: &str = "rein";
 pub struct SkillLayout {
     /// Harness this layout belongs to.
     pub harness: HarnessKind,
-    /// User-scope root that contains one directory per skill.
+    /// The harness's own user-scope root that contains one directory per
+    /// skill.
     pub user_root: Option<PathBuf>,
     /// Project-scope root, when the harness reads skills from the workspace.
     pub project_root: Option<PathBuf>,
@@ -51,56 +52,62 @@ pub struct SkillLayout {
     pub shared_project_root: bool,
     /// Whether the harness executable was found on this host.
     pub detected: bool,
-    /// Other harnesses whose user skill folder this harness also reads, so a
-    /// skill selected for them is visible here too.
-    pub also_reads: Vec<HarnessKind>,
+    /// Other harnesses' user roots this harness also loads skills from
+    /// (OpenCode reads Claude Code's), in its lookup order.
+    pub reads_other: Vec<PathBuf>,
+    /// The shared `~/.agents/skills` folder, when this harness reads it
+    /// (ADR-128).
+    pub shared_root: Option<PathBuf>,
 }
 
-/// A skill discovered in a harness directory.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct InstalledSkill {
-    /// Directory that holds `SKILL.md`.
-    pub path: PathBuf,
-    /// Harness that owns the layout.
-    pub harness: HarnessKind,
-    /// Parsed marker, when rein installed it.
-    pub marker: Option<ManagedMarker>,
-    /// Content version when it can be read.
-    pub version: Option<String>,
-}
+impl SkillLayout {
+    /// Every user-scope folder this harness loads skills from, its own first.
+    pub fn reads(&self) -> Vec<PathBuf> {
+        let mut roots: Vec<PathBuf> = self.user_root.iter().cloned().collect();
+        roots.extend(self.reads_other.iter().cloned());
+        roots.extend(self.shared_root.iter().cloned());
+        roots
+    }
 
-impl InstalledSkill {
-    /// Whether rein owns this copy and may replace or remove it.
-    pub fn managed(&self) -> bool {
-        self.marker.is_some()
+    /// Whether this harness loads skills from `root`.
+    pub fn reads_root(&self, root: &Path) -> bool {
+        self.reads().iter().any(|candidate| same_dir(candidate, root))
     }
 }
 
-/// Result of an install.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct InstalledCopy {
-    /// Absolute directory the harness reads.
-    pub path: PathBuf,
-    /// Version installed.
-    pub version: String,
+/// Whether two directory paths name the same folder (resolving links when
+/// both exist).
+pub fn same_dir(left: &Path, right: &Path) -> bool {
+    if left == right {
+        return true;
+    }
+    match (std::fs::canonicalize(left), std::fs::canonicalize(right)) {
+        (Ok(left), Ok(right)) => left == right,
+        _ => false,
+    }
 }
 
-/// Result of an uninstall.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct UninstalledCopy {
-    /// Whether a matching managed copy was found.
-    pub found: bool,
-    /// Whether the directory was removed entirely.
-    pub removed_directory: bool,
-    /// Directory involved, when found.
-    pub path: Option<PathBuf>,
-    /// The folder is no longer owned by any harness but is not a copy rein
-    /// can rebuild (the user added files, or it is a link): the caller must
-    /// move it to the stash instead of deleting it.
-    pub retire: Option<PathBuf>,
+/// The shared skill folder the `skills` CLI (skills.sh) installs into and
+/// Codex, OpenCode and Antigravity read: `~/.agents/skills`.
+pub fn shared_root(home: &Path) -> PathBuf {
+    home.join(".agents").join("skills")
+}
+
+/// Where the `skills` CLI keeps its global lock file.
+pub fn skills_sh_lock(home: &Path) -> PathBuf {
+    match env_path("XDG_STATE_HOME") {
+        Some(state) => state.join("skills").join(".skill-lock.json"),
+        None => home.join(".agents").join(".skill-lock.json"),
+    }
 }
 
 /// Builds the four layouts for one home directory and optional workspace.
+///
+/// Which user folders each harness reads (docs/skills.md, ADR-128):
+/// - Claude Code: `~/.claude/skills` only;
+/// - Codex: `$CODEX_HOME/skills` and `~/.agents/skills`;
+/// - OpenCode: its own folder, `~/.claude/skills` and `~/.agents/skills`;
+/// - Antigravity: `~/.gemini/config/skills` and `~/.agents/skills` (1.5.20+).
 pub fn detect_layouts(home: &Path, workspace: Option<&Path>) -> Vec<SkillLayout> {
     let claude_user = env_path("CLAUDE_CONFIG_DIR")
         .unwrap_or_else(|| home.join(".claude"))
@@ -115,16 +122,18 @@ pub fn detect_layouts(home: &Path, workspace: Option<&Path>) -> Vec<SkillLayout>
         .unwrap_or_else(|| home.join(".config").join("opencode"))
         .join("skills");
     let antigravity_user = home.join(".gemini").join("config").join("skills");
+    let shared = shared_root(home);
 
     let project = |relative: &str| workspace.map(|root| root.join(relative));
     vec![
         SkillLayout {
             harness: HarnessKind::ClaudeCode,
-            user_root: Some(claude_user),
+            user_root: Some(claude_user.clone()),
             project_root: project(".claude/skills"),
             shared_project_root: false,
             detected: command_exists("claude"),
-            also_reads: Vec::new(),
+            reads_other: Vec::new(),
+            shared_root: None,
         },
         SkillLayout {
             harness: HarnessKind::Codex,
@@ -132,7 +141,8 @@ pub fn detect_layouts(home: &Path, workspace: Option<&Path>) -> Vec<SkillLayout>
             project_root: project(".agents/skills"),
             shared_project_root: true,
             detected: command_exists("codex"),
-            also_reads: Vec::new(),
+            reads_other: Vec::new(),
+            shared_root: Some(shared.clone()),
         },
         SkillLayout {
             harness: HarnessKind::Opencode,
@@ -141,17 +151,19 @@ pub fn detect_layouts(home: &Path, workspace: Option<&Path>) -> Vec<SkillLayout>
             shared_project_root: false,
             detected: command_exists("opencode"),
             // OpenCode also loads Claude Code's skill folder.
-            also_reads: vec![HarnessKind::ClaudeCode],
+            reads_other: vec![claude_user],
+            shared_root: Some(shared.clone()),
         },
         SkillLayout {
             harness: HarnessKind::Antigravity,
             user_root: Some(antigravity_user),
             // `.agents/skills` is the verified first-wins project path shared
-            // with Codex; the marker records both owners.
+            // with Codex.
             project_root: project(".agents/skills"),
             shared_project_root: true,
             detected: command_exists("agy"),
-            also_reads: Vec::new(),
+            reads_other: Vec::new(),
+            shared_root: Some(shared),
         },
     ]
 }
