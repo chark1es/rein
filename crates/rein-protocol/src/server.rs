@@ -643,6 +643,20 @@ pub enum ResponseBody {
         /// Changed files.
         diff: crate::skills::SkillDiff,
     },
+    /// The skills a skills.sh package offers.
+    SkillsPackage {
+        /// Package that was listed.
+        package: String,
+        /// Its skills, in the package's order.
+        skills: Vec<crate::skills::SkillPackageEntry>,
+    },
+    /// Skills installed from a skills.sh package.
+    SkillsPackageAdded {
+        /// The skills now in rein.
+        skills: Vec<crate::skills::SkillSummary>,
+        /// What installed them.
+        tool: crate::skills::SkillPackageTool,
+    },
     /// Result of the latest sync.
     SkillSyncStatus {
         /// State, counters and conflicts.
@@ -1764,6 +1778,17 @@ pub enum Event {
         host: crate::HostId,
         /// When the daemon observed it.
         at: DateTime<Utc>,
+    },
+    /// A folder the skill switch set aside could not go back when the skill
+    /// was turned on, because another folder now sits where it was. It is
+    /// listed under Moved aside (ADR-130). Transient: clients show a notice.
+    SkillFolderKept {
+        /// Host whose folder it is.
+        host: crate::HostId,
+        /// The skill's name.
+        name: String,
+        /// Where it could not go back to.
+        path: String,
     },
     /// The result of a background skill sync.
     ///

@@ -1813,6 +1813,25 @@ impl Connection {
             return None;
         }
 
+        // Adding a skills.sh package runs the skills CLI, which downloads;
+        // answer it from its own task so this socket keeps serving frames.
+        if let Some(host) = handlers::skills::defers_reply(&body) {
+            if let Some(error) = self.local_host_error(host) {
+                return Some(error_frame(id, error));
+            }
+            let skills = Arc::clone(&self.state.skills);
+            let tx = self.tx.clone();
+            let frame_limit = self.frame_limit();
+            tokio::spawn(async move {
+                let frame = match handlers::skills::handle_deferred(skills, body).await {
+                    Ok(body) => response_frame(id, body, frame_limit),
+                    Err(error) => error_frame(id, error),
+                };
+                let _ = tx.send(Outbound::Text(frame)).await;
+            });
+            return None;
+        }
+
         // A folder listing runs `git status` for its badges, and the review
         // reads run git over the whole branch; answer them from their own
         // task so this socket keeps serving frames (ADR-125).

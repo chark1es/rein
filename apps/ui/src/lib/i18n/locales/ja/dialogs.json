@@ -545,11 +545,12 @@
       "git": "Git · {{url}}",
       "gitAt": "Git · {{url}} @ {{commit}}",
       "harness": "{{harness}} からインポート",
-      "connect": "同期済みのレジストリ"
+      "connect": "同期済みのレジストリ",
+      "skillsSh": "skills.sh · {{package}}（{{skill}}）"
     },
     "add": {
       "title": "スキルを追加",
-      "description": "rein はバンドルを各 harness のスキルディレクトリにコピーし、レジストリの行を保持します。元のフォルダーが変更されることはありません。",
+      "description": "rein はこのコンピューターの各 harness が 1 回だけ読み込むようにスキルを配置し、ほかのコンピューターにも同期します。元のファイルは変更しません。",
       "source": "ソース",
       "sourceLabel": "スキルのソース",
       "folder": "フォルダー",
@@ -560,15 +561,26 @@
       "commitHint": "既定は HEAD",
       "subdir": "サブディレクトリ",
       "nameOverride": "名前の上書き",
-      "installFor": "インストール先",
-      "installForOne": "{{harness}} にインストール",
-      "notDetected": "未検出",
       "adding": "追加しています…",
       "submit": "スキルを追加",
       "problems": {
-        "noHarness": "harness を 1 つ以上選んでください。スキルは harness が読み取れる場所でのみ役に立ちます。",
         "noFolder": "SKILL.md を含むフォルダーを入力してください。",
-        "noRepo": "git リポジトリの URL を入力してください。"
+        "noRepo": "git リポジトリの URL を入力してください。",
+        "noPackage": "owner/repo のようにパッケージを入力してください。",
+        "badPackage": "rein はそこからインストールできません。owner/repo、GitHub のリンク、または skills.sh のコマンドを使ってください。",
+        "pickOne": "一覧から 1 つ以上のスキルを選んでください。"
+      },
+      "skillsShTab": "skills.sh",
+      "skillsSh": {
+        "field": "パッケージまたはコマンド",
+        "hint": "owner/repo、owner/repo@skill、GitHub のリンク、または skills.sh からコピーしたコマンド。",
+        "willInstall": "{{package}} から {{skills}} をインストールします。",
+        "willInstallPackage": "{{package}} からインストールします。複数のスキルがある場合は一覧を表示して選んでください。",
+        "list": "スキルを一覧表示",
+        "listing": "一覧を取得中…",
+        "noneListed": "このパッケージにスキルは見つかりませんでした。",
+        "pick": "インストールするスキル",
+        "installing": "インストール中…"
       }
     },
     "import": {
@@ -603,15 +615,8 @@
       "version": "バージョン",
       "source": "ソース",
       "updated": "更新日時",
-      "installs": "インストール",
+      "installs": "harness",
       "thisMachine": "このマシン",
-      "state": "状態",
-      "path": "パス",
-      "enabled": "有効",
-      "disabled": "無効",
-      "managed": "管理中",
-      "userCopy": "ユーザーのコピー",
-      "notInstalled": "未インストール",
       "compareTitle": "バージョンを比較",
       "compareAside": "パスごとのダイジェストの差分",
       "fromVersion": "比較元のバージョン",
@@ -626,12 +631,20 @@
         "modified": "変更"
       },
       "removeTitle": "{{name}} を削除しますか？",
-      "removeBody": "レジストリの行と、rein が管理するすべてのコピーが削除されます。同じ名前のユーザー所有のコピーはそのまま残ります。",
+      "removeBody": "rein が作ったコピーとリンクは削除されます。あなたやほかの harness が作ったフォルダーは別の場所に移され、あとで戻せます。",
       "removeSkill": "スキルを削除",
       "problems": {
         "compare": "これらのバージョンを比較できませんでした。",
         "remove": "スキルはまだレジストリにあります。"
-      }
+      },
+      "onFor": "{{harness}} でオン",
+      "readsFrom": "{{path}} を読み込み（{{place}}）",
+      "notSeen": "まだ認識されていません",
+      "seenTimes_other": "{{count, number}} 個のフォルダーから読み込んでいます",
+      "olderVersion": "v{{version}} を読み込み中。rein は v{{current}}",
+      "stillSees": "別の harness のフォルダーも読み込むため、まだ認識されています",
+      "copyFallback": "このコンピューターではリンクを作れないため、コピーです（Windows では開発者モードが必要です）",
+      "notOnThisComputer": "このコンピューターにはインストールされていません"
     }
   }
 }

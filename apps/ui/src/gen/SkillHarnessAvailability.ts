@@ -25,4 +25,9 @@ project_root: string | null,
  * Harnesses whose user skill folder this one also reads: a skill
  * selected for them is visible to this harness too.
  */
-also_reads: Array<HarnessKind>, };
+also_reads: Array<HarnessKind>, 
+/**
+ * Every user-scope folder this harness loads skills from, its own first
+ * (ADR-130).
+ */
+reads: Array<string>, };

@@ -111,8 +111,6 @@
     "rescan": "Rescan and try again.",
     "resolveFailed": "Couldn't resolve the conflict for {{name}}.",
     "stillOpen": "The conflict is still open.",
-    "syncFailed": "Couldn't sync skills.",
-    "localStillWork": "Local skills still work.",
     "compareFailed": "Couldn't compare those versions.",
     "pickVersions": "Pick two versions the registry still has.",
     "restoreKept_one": "{{count, number}} skill stayed aside",
@@ -124,7 +122,12 @@
       "restore": "Couldn't restore {{name}}.",
       "import": "Couldn't bring in {{name}}.",
       "delete": "Couldn't delete {{name}}."
-    }
+    },
+    "turnOnFailed": "Couldn't turn {{name}} on.",
+    "turnOffFailed": "Couldn't turn {{name}} off.",
+    "duplicateFailed": "Couldn't fix the duplicate {{name}}.",
+    "folderKept": "{{name}} is under Moved aside",
+    "folderKeptBody": "Another folder is now at {{path}}, so the one rein set aside could not go back. Restore it there once the place is free, or delete it."
   },
   "guest": {
     "settingsFailed": "Guest links could not be changed",

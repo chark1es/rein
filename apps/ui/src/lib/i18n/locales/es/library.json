@@ -151,46 +151,21 @@
     }
   },
   "skills": {
-    "summaryShort_one": "instaladas: {{installed, number}} · {{count, number}} harness",
-    "summaryShort_many": "instaladas: {{installed, number}} · {{count, number}} harnesses",
-    "summaryShort_other": "instaladas: {{installed, number}} · {{count, number}} harnesses",
-    "summary_one": "instaladas: {{installed, number}} · {{count, number}} harness detectado · disponibles donde elijas",
-    "summary_many": "instaladas: {{installed, number}} · {{count, number}} harnesses detectados · disponibles donde elijas",
-    "summary_other": "instaladas: {{installed, number}} · {{count, number}} harnesses detectados · disponibles donde elijas",
     "findExisting": "Buscar existentes",
-    "import": "Importar",
     "loading": "Cargando skills",
     "sync": {
-      "syncing": "Sincronizando…",
-      "offline": "Sin conexión",
-      "notSynced": "Aún sin sincronizar",
-      "synced": "Sincronizado",
-      "blocked": "Requiere atención",
-      "idle": "Inactivo",
-      "lastSync": "última sincronización {{when}}",
-      "noSync": "ninguna sincronización completada",
-      "pushed": "enviadas: {{pushed, number}}",
-      "pulled": "recibidas: {{pulled, number}}",
-      "offlineDetail": "Las skills locales siguen funcionando; la sincronización se reanuda cuando el daemon esté en línea.",
-      "idleDetail": "Ejecuta un ciclo para publicar los cambios locales y traer el registro compartido.",
       "conflicts_one": "{{count, number}} conflicto por resolver.",
       "conflicts_many": "{{count, number}} conflictos por resolver.",
       "conflicts_other": "{{count, number}} conflictos por resolver.",
-      "syncNow": "Sincronizar ahora",
-      "signedOut": "Sin sesión",
       "signedOutApp": "Esta app tiene la sesión iniciada, pero las skills se sincronizan desde el daemon de este equipo, que no la tiene.",
       "signedOutDaemon": "Este equipo no ha iniciado sesión en rein-connect.",
-      "signedOutHint": "Ejecuta <code>{{command}}</code> en el equipo. Las skills se siguen instalando aquí; esta página se actualiza cuando inicie sesión."
-    },
-    "found": {
-      "one": "{{name}} está en una carpeta de harness, pero rein no la gestiona.",
-      "many_one": "{{count, number}} skill está en tus carpetas de harness, pero rein no la gestiona.",
-      "many_many": "{{count, number}} skills están en tus carpetas de harness, pero rein no las gestiona.",
-      "many_other": "{{count, number}} skills están en tus carpetas de harness, pero rein no las gestiona.",
-      "bringOne": "Tráela para sincronizarla entre tus máquinas.",
-      "bringMany": "Tráelas para sincronizarlas entre tus máquinas.",
-      "notNow": "Ahora no",
-      "review": "Revisar"
+      "signedOutHint": "Ejecuta <code>{{command}}</code> en el equipo. Las skills se siguen instalando aquí; esta página se actualiza cuando inicie sesión.",
+      "appOffline": "Esta app está sin conexión. Las skills siguen funcionando en el equipo y se sincronizan al volver.",
+      "syncing": "Sincronizando…",
+      "synced": "Sincronizado {{when}}",
+      "waiting": "Esperando la primera sincronización",
+      "offline": "No se puede contactar con rein-connect. rein lo vuelve a intentar solo; las skills siguen funcionando aquí.",
+      "blocked": "Sincronización en pausa: {{hint}}"
     },
     "conflicts": {
       "resolutionFor": "Resolución para {{name}}",
@@ -205,36 +180,18 @@
       "resolve": "Resolver"
     },
     "installed": {
-      "title": "Skills instaladas",
-      "aside": "Cada harness recibe una copia gestionada; las versiones pueden diferir hasta la próxima sincronización",
+      "title": "Skills",
+      "aside": "Activada: cada harness de aquí la carga una vez",
       "emptyTitle": "Aún no hay skills",
-      "emptyBody": "Añade una carpeta con un SKILL.md, clona una desde git o importa lo que tus harnesses ya instalaron."
-    },
-    "row": {
-      "conflicts_one": "{{count, number}} conflicto",
-      "conflicts_many": "{{count, number}} conflictos",
-      "conflicts_other": "{{count, number}} conflictos",
-      "noDirectory": "{{harness}} no tiene directorio de skills en este host",
-      "notInstalled": "no instalada",
-      "harnessesAll": "Todos los harnesses",
-      "harnessesNone": "Ningún harness",
-      "harnessesCount_one": "{{count, number}} harness",
-      "harnessesCount_many": "{{count, number}} harnesses",
-      "harnessesCount_other": "{{count, number}} harnesses",
-      "harnessesFor": "Harnesses de {{skill}}: {{harnesses}}",
-      "driftTitle": "Un harness tiene otra versión",
-      "driftFor": "{{harness}} tiene {{version}}; rein tiene {{current}}",
-      "noFolder": "Sin carpeta",
-      "missing": "falta",
-      "via": "vía {{harness}}",
-      "viaTitle": "{{harness}} también lee la carpeta de skills de {{other}}, así que ve esta skill."
+      "emptyBody": "Añade una desde skills.sh, una carpeta o git. Las que instalas con npx skills aparecen aquí solas."
     },
     "directories": {
-      "title": "Directorios de los harnesses",
-      "aside": "Dónde instala rein las copias gestionadas en esta máquina",
+      "title": "Dónde están las skills",
       "noUserRoot": "Sin directorio de skills del usuario",
       "detected": "Detectado",
-      "notInstalled": "No instalado"
+      "notInstalled": "No instalado",
+      "shared": "compartida",
+      "noLinks": "En este equipo no se pueden crear enlaces (en Windows hace falta el modo de desarrollador), así que Claude Code recibe una copia en lugar de un enlace a la carpeta compartida."
     },
     "managed": {
       "title": "Gestionar las carpetas de skills con rein",
@@ -296,6 +253,51 @@
       "deleteConfirm": "Borrar",
       "imported": "En rein como {{name}}. Este original se guarda hasta que lo borres.",
       "incomplete": "La copia de aquí está completa, pero no se pudo quitar del todo el original de {{path}}."
+    },
+    "summary_one": "{{count, number}} skill · para {{harnesses}}",
+    "summary_many": "{{count, number}} skills · para {{harnesses}}",
+    "summary_other": "{{count, number}} skills · para {{harnesses}}",
+    "summaryNone_one": "{{count, number}} skill · no se encontró ningún harness en este equipo",
+    "summaryNone_many": "{{count, number}} skills · no se encontró ningún harness en este equipo",
+    "summaryNone_other": "{{count, number}} skills · no se encontró ningún harness en este equipo",
+    "row": {
+      "attention": "Requiere atención: ábrela para ver qué",
+      "toggle": "{{name}} en este equipo",
+      "source": {
+        "skillsSh": "skills.sh · {{package}}",
+        "folder": "Carpeta",
+        "git": "Git",
+        "found": "Encontrada en {{harness}}",
+        "connect": "Sincronizada desde otro equipo"
+      }
+    },
+    "place": {
+      "label": "{{kind}} · {{owner}}",
+      "owner": {
+        "rein": "puesta por rein",
+        "skills_sh": "npx skills",
+        "other": "no es de rein"
+      },
+      "kind": {
+        "shared": "carpeta compartida",
+        "link": "enlace",
+        "copy": "copia",
+        "folder": "carpeta"
+      },
+      "version": "v{{version}}"
+    },
+    "duplicates": {
+      "title": "Duplicados",
+      "aside": "Un harness las carga más de una vez",
+      "loadedTwice": "{{harnesses}} carga {{name}} más de una vez",
+      "sameVersion": "Todas las carpetas tienen la misma versión. rein conserva una y aparta las demás.",
+      "differentVersions": "Las carpetas tienen versiones distintas. Elige la que quieres conservar; las demás se apartan, no se borran.",
+      "keepWhich": "Qué {{name}} conservar",
+      "recommended": "recomendada",
+      "fix": "Conservar una",
+      "keepSelected": "Conservar la elegida",
+      "fixing": "Arreglando…",
+      "twins": "{{names}} tienen los mismos archivos con nombres distintos."
     }
   }
 }

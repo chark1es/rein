@@ -58,6 +58,39 @@ pub struct InstallRow {
     pub updated_at: DateTime<Utc>,
 }
 
+/// Something rein put in a harness skill folder (ADR-130). rein removes or
+/// rewrites only what is recorded here (and copies carrying an old
+/// `.rein-managed` marker, which are migrated into this table).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PlacementRow {
+    /// Absolute path of the copy or link.
+    pub path: String,
+    /// Registry id it belongs to.
+    pub skill_id: String,
+    /// What rein put there.
+    pub kind: PlacementKind,
+    /// For a copy, the version its files were when rein wrote them.
+    pub version: String,
+}
+
+/// What rein placed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PlacementKind {
+    /// A folder of files rein wrote (or took over on an import with manage).
+    Copy,
+    /// A link rein made to the shared folder.
+    Link,
+}
+
+impl PlacementKind {
+    fn slug(self) -> &'static str {
+        match self {
+            Self::Copy => "copy",
+            Self::Link => "link",
+        }
+    }
+}
+
 /// A conflict plus the candidate data needed to resolve it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ConflictRow {
@@ -214,6 +247,19 @@ impl Registry {
         .execute(&self.pool)
         .await?;
         sqlx::query(
+            "CREATE TABLE IF NOT EXISTS skill_placements (
+                machine_id TEXT NOT NULL,
+                path       TEXT NOT NULL,
+                skill_id   TEXT NOT NULL,
+                kind       TEXT NOT NULL,
+                version    TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                PRIMARY KEY (machine_id, path)
+            )",
+        )
+        .execute(&self.pool)
+        .await?;
+        sqlx::query(
             "CREATE TABLE IF NOT EXISTS skill_state (
                 key   TEXT PRIMARY KEY,
                 value TEXT NOT NULL
@@ -290,6 +336,8 @@ impl Registry {
         .bind(now.to_rfc3339())
         .execute(&self.pool)
         .await?;
+        self.record_version(&id, &version, &bundle.manifest, now)
+            .await?;
         Ok(SkillRecord {
             id,
             name: bundle.manifest.name.clone(),
@@ -304,24 +352,31 @@ impl Registry {
         })
     }
 
-    /// Replaces the current version of an existing row.
+    /// Replaces the current version of an existing row, only if the row is
+    /// still at `expected_revision` (the revision the caller read). A row
+    /// that changed meanwhile is not overwritten: the call fails with
+    /// [`SkillError::Stale`] and the caller records a conflict instead.
     pub async fn update(
         &self,
         id: &str,
+        expected_revision: i64,
         bundle: &SkillBundle,
         source: &SkillSource,
         now: DateTime<Utc>,
     ) -> Result<SkillRecord, SkillError> {
         let existing = self.get(id).await?;
+        if existing.revision != expected_revision {
+            return Err(SkillError::Stale(id.to_owned()));
+        }
         let version = self.store_version(bundle, now).await?;
         let manifest_json = serde_json::to_string(&bundle.manifest)?;
         let source_json = serde_json::to_string(source)?;
         let revision = existing.revision + 1;
-        sqlx::query(
+        let written = sqlx::query(
             "UPDATE skill_skills
                 SET name = ?, description = ?, latest_version = ?, source_json = ?,
                     manifest_json = ?, revision = ?, updated_at = ?
-              WHERE id = ?",
+              WHERE id = ? AND revision = ? AND deleted = 0",
         )
         .bind(&bundle.manifest.name)
         .bind(&bundle.manifest.description)
@@ -331,8 +386,18 @@ impl Registry {
         .bind(revision)
         .bind(now.to_rfc3339())
         .bind(id)
+        .bind(expected_revision)
         .execute(&self.pool)
         .await?;
+        if written.rows_affected() == 0 {
+            return Err(SkillError::Stale(id.to_owned()));
+        }
+        // The version it replaces is history too: a folder still holding it
+        // is stale, not a new edit.
+        self.record_version(id, &existing.version, &existing.manifest, now)
+            .await?;
+        self.record_version(id, &version, &bundle.manifest, now)
+            .await?;
         Ok(SkillRecord {
             id: id.to_owned(),
             name: bundle.manifest.name.clone(),
@@ -382,6 +447,36 @@ impl Registry {
         .bind(record.created_at.to_rfc3339())
         .bind(record.updated_at.to_rfc3339())
         .bind(if record.deleted { 1i64 } else { 0i64 })
+        .execute(&self.pool)
+        .await?;
+        if !record.deleted {
+            self.record_version(
+                &record.id,
+                &record.version,
+                &record.manifest,
+                record.updated_at,
+            )
+            .await?;
+        }
+        Ok(())
+    }
+
+    /// Remembers that a skill once had `version`.
+    pub async fn record_version(
+        &self,
+        skill_id: &str,
+        version: &str,
+        manifest: &SkillManifest,
+        now: DateTime<Utc>,
+    ) -> Result<(), SkillError> {
+        sqlx::query(
+            "INSERT OR IGNORE INTO skill_versions (skill_id, version, manifest_json, created_at)
+             VALUES (?, ?, ?, ?)",
+        )
+        .bind(skill_id)
+        .bind(version)
+        .bind(serde_json::to_string(manifest)?)
+        .bind(now.to_rfc3339())
         .execute(&self.pool)
         .await?;
         Ok(())
@@ -504,6 +599,97 @@ impl Registry {
         .execute(&self.pool)
         .await?;
         Ok(())
+    }
+
+    /// Everything rein placed on one machine.
+    pub async fn placements(&self, machine_id: &str) -> Result<Vec<PlacementRow>, SkillError> {
+        let rows: Vec<(String, String, String, String)> = sqlx::query_as(
+            "SELECT path, skill_id, kind, version FROM skill_placements
+              WHERE machine_id = ? ORDER BY path",
+        )
+        .bind(machine_id)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows
+            .into_iter()
+            .filter_map(|(path, skill_id, kind, version)| {
+                let kind = match kind.as_str() {
+                    "copy" => PlacementKind::Copy,
+                    "link" => PlacementKind::Link,
+                    _ => return None,
+                };
+                Some(PlacementRow {
+                    path,
+                    skill_id,
+                    kind,
+                    version,
+                })
+            })
+            .collect())
+    }
+
+    /// Records (or replaces) one placement.
+    pub async fn set_placement(
+        &self,
+        machine_id: &str,
+        row: &PlacementRow,
+        now: DateTime<Utc>,
+    ) -> Result<(), SkillError> {
+        sqlx::query(
+            "INSERT INTO skill_placements (machine_id, path, skill_id, kind, version, created_at)
+             VALUES (?, ?, ?, ?, ?, ?)
+             ON CONFLICT(machine_id, path) DO UPDATE SET
+                skill_id = excluded.skill_id,
+                kind = excluded.kind,
+                version = excluded.version",
+        )
+        .bind(machine_id)
+        .bind(&row.path)
+        .bind(&row.skill_id)
+        .bind(row.kind.slug())
+        .bind(&row.version)
+        .bind(now.to_rfc3339())
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Forgets one placement.
+    pub async fn clear_placement(&self, machine_id: &str, path: &str) -> Result<(), SkillError> {
+        sqlx::query("DELETE FROM skill_placements WHERE machine_id = ? AND path = ?")
+            .bind(machine_id)
+            .bind(path)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    /// Whether a version was ever recorded for this skill.
+    pub async fn knows_version(&self, skill_id: &str, version: &str) -> Result<bool, SkillError> {
+        let row: Option<(String,)> =
+            sqlx::query_as("SELECT version FROM skill_versions WHERE skill_id = ? AND version = ?")
+                .bind(skill_id)
+                .bind(version)
+                .fetch_optional(&self.pool)
+                .await?;
+        Ok(row.is_some())
+    }
+
+    /// A digest of every row's id, revision, version and tombstone, the same
+    /// as [`crate::sync::fingerprint_of`] over a push of this state: it
+    /// changes exactly when there is something new to push.
+    pub async fn sync_fingerprint(&self) -> Result<String, SkillError> {
+        let rows: Vec<(String, i64, String, i64)> = sqlx::query_as(
+            "SELECT id, revision, latest_version, deleted FROM skill_skills
+              ORDER BY id, revision, latest_version, deleted",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        let mut hasher = blake3::Hasher::new();
+        for (id, revision, version, deleted) in rows {
+            hasher.update(format!("{id}\0{revision}\0{version}\0{deleted}\n").as_bytes());
+        }
+        Ok(hasher.finalize().to_hex().to_string())
     }
 
     /// Records a content conflict, replacing an older unresolved one for the
@@ -724,6 +910,7 @@ impl SkillRecord {
             updated_at: self.updated_at,
             installs,
             conflicts,
+            skills_sh: None,
         }
     }
 }
@@ -772,7 +959,13 @@ mod tests {
 
         let two = bundle(source.path(), "demo", "two");
         let updated = registry
-            .update(&record.id, &two, &record.source, Utc::now())
+            .update(
+                &record.id,
+                record.revision,
+                &two,
+                &record.source,
+                Utc::now(),
+            )
             .await
             .unwrap();
         assert_eq!(updated.revision, 2);

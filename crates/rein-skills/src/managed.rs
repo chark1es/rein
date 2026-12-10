@@ -71,6 +71,11 @@ pub(crate) struct StashRecord {
     /// the user deletes it.
     #[serde(default)]
     pub imported_as: Option<String>,
+    /// Set aside because the skill is turned off (ADR-130): the registry id
+    /// whose switch owns it. Turning the skill on puts it back, and it is not
+    /// listed under Moved aside meanwhile.
+    #[serde(default)]
+    pub hidden_for: Option<String>,
 }
 
 impl StashRecord {
@@ -225,6 +230,7 @@ impl Stash {
             digest: None,
             original_incomplete: false,
             imported_as: None,
+            hidden_for: None,
         };
         let holder = self.holder(&id);
         std::fs::create_dir_all(&holder)?;
@@ -369,6 +375,17 @@ impl Stash {
         remove_path(&content)?;
         self.forget(record);
         Ok(())
+    }
+
+    /// Records (or clears) which skill's switch set this entry aside.
+    pub fn set_hidden_for(
+        &self,
+        record: &StashRecord,
+        skill_id: Option<&str>,
+    ) -> Result<(), SkillError> {
+        let mut record = record.clone();
+        record.hidden_for = skill_id.map(str::to_owned);
+        self.save(&record)
     }
 
     /// Marks an entry as brought into the registry; the files stay.
@@ -885,7 +902,8 @@ mod tests {
                 project_root: None,
                 shared_project_root: false,
                 detected: true,
-                also_reads: Vec::new(),
+                reads_other: Vec::new(),
+                shared_root: None,
             })
             .collect::<Vec<_>>();
         let roots = user_roots(&layouts);

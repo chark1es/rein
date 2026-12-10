@@ -141,38 +141,19 @@
     }
   },
   "skills": {
-    "summaryShort_other": "已安装 {{installed, number}} 个 · {{count, number}} 个 harness",
-    "summary_other": "已安装 {{installed, number}} 个 · 检测到 {{count, number}} 个 harness · 可在你选择的任何地方使用",
     "findExisting": "查找已有技能",
-    "import": "导入",
     "loading": "正在加载技能",
     "sync": {
-      "syncing": "正在同步…",
-      "offline": "离线",
-      "notSynced": "尚未同步",
-      "synced": "已同步",
-      "blocked": "需要处理",
-      "idle": "空闲",
-      "lastSync": "上次同步：{{when}}",
-      "noSync": "没有已完成的同步",
-      "pushed": "已推送 {{pushed, number}} 个",
-      "pulled": "已拉取 {{pulled, number}} 个",
-      "offlineDetail": "本地技能仍可使用；守护进程上线后会恢复同步。",
-      "idleDetail": "运行一次同步，发布本地更改并拉取共享注册表。",
       "conflicts_other": "有 {{count, number}} 个冲突需要处理。",
-      "syncNow": "立即同步",
-      "signedOut": "未登录",
       "signedOutApp": "此应用已登录，但技能通过这台电脑的守护进程同步，而它尚未登录。",
       "signedOutDaemon": "这台电脑尚未登录 rein-connect。",
-      "signedOutHint": "在这台电脑上运行 <code>{{command}}</code>。技能仍可在本机安装；登录后此页面会自动更新。"
-    },
-    "found": {
-      "one": "{{name}} 在 harness 文件夹中，但不由 rein 管理。",
-      "many_other": "{{count, number}} 个技能在你的 harness 文件夹中，但不由 rein 管理。",
-      "bringOne": "导入后即可在你的各台机器间同步。",
-      "bringMany": "导入后即可在你的各台机器间同步。",
-      "notNow": "以后再说",
-      "review": "查看"
+      "signedOutHint": "在这台电脑上运行 <code>{{command}}</code>。技能仍可在本机安装；登录后此页面会自动更新。",
+      "appOffline": "此应用已离线。技能在电脑上照常可用，恢复连接后会同步。",
+      "syncing": "正在同步…",
+      "synced": "{{when}}已同步",
+      "waiting": "等待首次同步",
+      "offline": "无法连接 rein-connect。rein 会自动重试；技能在这里照常可用。",
+      "blocked": "同步已暂停：{{hint}}"
     },
     "conflicts": {
       "resolutionFor": "{{name}} 的处理方式",
@@ -187,32 +168,18 @@
       "resolve": "解决"
     },
     "installed": {
-      "title": "已安装的技能",
-      "aside": "每个 harness 都有一份托管副本；下次同步前版本可能不同",
+      "title": "技能",
+      "aside": "开启：这里的每个 harness 都只加载一次",
       "emptyTitle": "还没有技能",
-      "emptyBody": "添加一个含有 SKILL.md 的文件夹，从 git 克隆一个，或导入你的 harness 已经安装的技能。"
-    },
-    "row": {
-      "conflicts_other": "{{count, number}} 个冲突",
-      "noDirectory": "{{harness}} 在这台主机上没有技能目录",
-      "notInstalled": "未安装",
-      "harnessesAll": "所有 harness",
-      "harnessesNone": "未用于任何 harness",
-      "harnessesCount_other": "{{count, number}} 个 harness",
-      "harnessesFor": "{{skill}} 的 harness：{{harnesses}}",
-      "driftTitle": "有 harness 的版本不同",
-      "driftFor": "{{harness}} 是 {{version}}；rein 中是 {{current}}",
-      "noFolder": "无文件夹",
-      "missing": "缺失",
-      "via": "通过 {{harness}}",
-      "viaTitle": "{{harness}} 也会读取 {{other}} 的技能文件夹，所以能看到这个技能。"
+      "emptyBody": "从 skills.sh、文件夹或 git 添加技能。用 npx skills 安装的技能会自动出现在这里。"
     },
     "directories": {
-      "title": "Harness 目录",
-      "aside": "rein 在这台机器上安装托管副本的位置",
+      "title": "技能存放位置",
       "noUserRoot": "没有用户技能目录",
       "detected": "已检测到",
-      "notInstalled": "未安装"
+      "notInstalled": "未安装",
+      "shared": "共享",
+      "noLinks": "这台电脑上无法创建链接（在 Windows 上需要开启开发者模式），所以 Claude Code 得到的是副本，而不是指向共享文件夹的链接。"
     },
     "managed": {
       "title": "由 rein 管理技能文件夹",
@@ -262,6 +229,47 @@
       "deleteConfirm": "删除",
       "imported": "已作为 {{name}} 导入 rein。原件会保留，直到你删除它。",
       "incomplete": "这里的副本是完整的，但无法从 {{path}} 完全删除原件。"
+    },
+    "summary_other": "{{count, number}} 个技能 · 用于 {{harnesses}}",
+    "summaryNone_other": "{{count, number}} 个技能 · 这台电脑上没有找到 harness",
+    "row": {
+      "attention": "需要处理：打开查看详情",
+      "toggle": "{{name}} 在这台电脑上",
+      "source": {
+        "skillsSh": "skills.sh · {{package}}",
+        "folder": "文件夹",
+        "git": "Git",
+        "found": "在 {{harness}} 中找到",
+        "connect": "从另一台电脑同步"
+      }
+    },
+    "place": {
+      "label": "{{kind}} · {{owner}}",
+      "owner": {
+        "rein": "由 rein 放置",
+        "skills_sh": "npx skills",
+        "other": "不是 rein 的"
+      },
+      "kind": {
+        "shared": "共享文件夹",
+        "link": "链接",
+        "copy": "副本",
+        "folder": "文件夹"
+      },
+      "version": "v{{version}}"
+    },
+    "duplicates": {
+      "title": "重复",
+      "aside": "有 harness 会多次加载这些技能",
+      "loadedTwice": "{{harnesses}} 多次加载了 {{name}}",
+      "sameVersion": "所有文件夹的版本相同。rein 保留一个，其余的移到一旁。",
+      "differentVersions": "这些文件夹的版本不同。选择要保留的一个；其余的会移到一旁，不会删除。",
+      "keepWhich": "要保留哪个 {{name}}",
+      "recommended": "推荐",
+      "fix": "保留一个",
+      "keepSelected": "保留所选",
+      "fixing": "正在处理…",
+      "twins": "{{names}} 的文件相同，只是名称不同。"
     }
   }
 }

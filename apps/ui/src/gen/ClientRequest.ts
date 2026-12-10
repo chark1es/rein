@@ -1036,7 +1036,51 @@ entry_id: string,
 /**
  * What to do.
  */
-action: SkillDisabledAction, } | { "type": "skills_diff", 
+action: SkillDisabledAction, } | { "type": "skills_set_on", 
+/**
+ * Host that owns the skill.
+ */
+host: HostId, 
+/**
+ * Skill id.
+ */
+skill_id: string, 
+/**
+ * The new state.
+ */
+on: boolean, } | { "type": "skills_resolve_duplicate", 
+/**
+ * Host that owns the folders.
+ */
+host: HostId, 
+/**
+ * The duplicated skill name.
+ */
+name: string, 
+/**
+ * [`crate::skills::SkillPlace::path`] of the folder to keep.
+ */
+keep_path: string, } | { "type": "skills_list_package", 
+/**
+ * Host that runs the `skills` CLI.
+ */
+host: HostId, 
+/**
+ * `owner/repo` or a GitHub URL.
+ */
+package: string, } | { "type": "skills_add_package", 
+/**
+ * Host that runs the `skills` CLI.
+ */
+host: HostId, 
+/**
+ * `owner/repo` or a GitHub URL.
+ */
+package: string, 
+/**
+ * Skill names to install; empty installs the package's only skill.
+ */
+skills: Array<string>, } | { "type": "skills_diff", 
 /**
  * Host that owns the registry.
  */

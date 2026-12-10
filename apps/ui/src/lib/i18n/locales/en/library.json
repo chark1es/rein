@@ -146,42 +146,20 @@
     }
   },
   "skills": {
-    "summaryShort_one": "{{installed, number}} installed · {{count, number}} harness",
-    "summaryShort_other": "{{installed, number}} installed · {{count, number}} harnesses",
-    "summary_one": "{{installed, number}} installed · {{count, number}} harness detected · available wherever you choose",
-    "summary_other": "{{installed, number}} installed · {{count, number}} harnesses detected · available wherever you choose",
     "findExisting": "Find existing",
-    "import": "Import",
     "loading": "Loading skills",
     "sync": {
-      "syncing": "Syncing…",
-      "offline": "Offline",
-      "notSynced": "Not synced yet",
-      "synced": "Synced",
-      "blocked": "Needs attention",
-      "idle": "Idle",
-      "lastSync": "last sync {{when}}",
-      "noSync": "no completed sync",
-      "pushed": "{{pushed, number}} pushed",
-      "pulled": "{{pulled, number}} pulled",
-      "offlineDetail": "Local skills keep working; sync resumes when the daemon is online.",
-      "idleDetail": "Run a cycle to publish local changes and pull the shared registry.",
       "conflicts_one": "{{count, number}} conflict to settle.",
       "conflicts_other": "{{count, number}} conflicts to settle.",
-      "syncNow": "Sync now",
-      "signedOut": "Not signed in",
       "signedOutApp": "This app is signed in, but skills sync from this computer's daemon, which isn't.",
       "signedOutDaemon": "This computer isn't signed in to rein-connect.",
-      "signedOutHint": "Run <code>{{command}}</code> on the computer. Skills still install here; this page updates when it signs in."
-    },
-    "found": {
-      "one": "{{name}} is in a harness folder but not managed by rein.",
-      "many_one": "{{count, number}} skill is in your harness folders but not managed by rein.",
-      "many_other": "{{count, number}} skills are in your harness folders but not managed by rein.",
-      "bringOne": "Bring it in to sync across your machines.",
-      "bringMany": "Bring them in to sync across your machines.",
-      "notNow": "Not now",
-      "review": "Review"
+      "signedOutHint": "Run <code>{{command}}</code> on the computer. Skills still install here; this page updates when it signs in.",
+      "appOffline": "This app is offline. Skills keep working on the computer and sync when it's back.",
+      "syncing": "Syncing…",
+      "synced": "Synced {{when}}",
+      "waiting": "Waiting for the first sync",
+      "offline": "Can't reach rein-connect. rein retries on its own; skills keep working here.",
+      "blocked": "Sync paused: {{hint}}"
     },
     "conflicts": {
       "resolutionFor": "Resolution for {{name}}",
@@ -196,34 +174,18 @@
       "resolve": "Resolve"
     },
     "installed": {
-      "title": "Installed skills",
-      "aside": "Each harness gets a managed copy; versions can differ until the next sync",
+      "title": "Skills",
+      "aside": "On: every harness here loads it once",
       "emptyTitle": "No skills yet",
-      "emptyBody": "Add a folder with a SKILL.md, clone one from git, or import what your harnesses already installed."
-    },
-    "row": {
-      "conflicts_one": "{{count, number}} conflict",
-      "conflicts_other": "{{count, number}} conflicts",
-      "noDirectory": "{{harness}} has no skill directory on this host",
-      "notInstalled": "not installed",
-      "harnessesAll": "All harnesses",
-      "harnessesNone": "No harnesses",
-      "harnessesCount_one": "{{count, number}} harness",
-      "harnessesCount_other": "{{count, number}} harnesses",
-      "harnessesFor": "Harnesses for {{skill}}: {{harnesses}}",
-      "driftTitle": "A harness has a different version",
-      "driftFor": "{{harness}} has {{version}}; rein has {{current}}",
-      "noFolder": "No folder",
-      "missing": "missing",
-      "via": "via {{harness}}",
-      "viaTitle": "{{harness}} also reads {{other}}'s skill folder, so it sees this skill."
+      "emptyBody": "Add one from skills.sh, a folder or git. Skills you install with npx skills show up here on their own."
     },
     "directories": {
-      "title": "Harness directories",
-      "aside": "Where rein installs managed copies on this machine",
+      "title": "Where skills live",
       "noUserRoot": "No user skill directory",
       "detected": "Detected",
-      "notInstalled": "Not installed"
+      "notInstalled": "Not installed",
+      "shared": "shared",
+      "noLinks": "Links don't work on this computer (on Windows they need Developer Mode), so Claude Code gets a copy instead of a link to the shared folder."
     },
     "managed": {
       "title": "Manage skill folders with rein",
@@ -279,6 +241,49 @@
       "deleteConfirm": "Delete",
       "imported": "In rein as {{name}}. This original is kept until you delete it.",
       "incomplete": "The copy here is complete, but part of the original could not be removed from {{path}}."
+    },
+    "summary_one": "{{count, number}} skill · for {{harnesses}}",
+    "summary_other": "{{count, number}} skills · for {{harnesses}}",
+    "summaryNone_one": "{{count, number}} skill · no harness found on this computer",
+    "summaryNone_other": "{{count, number}} skills · no harness found on this computer",
+    "row": {
+      "attention": "Needs attention: open it to see what",
+      "toggle": "{{name}} on this computer",
+      "source": {
+        "skillsSh": "skills.sh · {{package}}",
+        "folder": "Folder",
+        "git": "Git",
+        "found": "Found in {{harness}}",
+        "connect": "Synced from another computer"
+      }
+    },
+    "place": {
+      "label": "{{kind}} · {{owner}}",
+      "owner": {
+        "rein": "placed by rein",
+        "skills_sh": "npx skills",
+        "other": "not rein's"
+      },
+      "kind": {
+        "shared": "shared folder",
+        "link": "link",
+        "copy": "copy",
+        "folder": "folder"
+      },
+      "version": "v{{version}}"
+    },
+    "duplicates": {
+      "title": "Duplicates",
+      "aside": "A harness loads these more than once",
+      "loadedTwice": "{{name}} is loaded more than once by {{harnesses}}",
+      "sameVersion": "Every folder holds the same version. rein keeps one and sets the others aside.",
+      "differentVersions": "The folders hold different versions. Choose the one to keep; the others are set aside, not deleted.",
+      "keepWhich": "Which {{name}} to keep",
+      "recommended": "recommended",
+      "fix": "Keep one",
+      "keepSelected": "Keep selected",
+      "fixing": "Fixing…",
+      "twins": "{{names}} have the same files under different names."
     }
   }
 }

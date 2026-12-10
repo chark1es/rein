@@ -1,9 +1,10 @@
 /**
  * The Skills surface state.
  *
- * The daemon owns the registry, the managed copies and sync. This module sends
- * the `skills_*` requests, keeps the last inventory and applies the transient
- * `SkillsChanged` / `SyncStatus` events. Per-harness enable switches are
+ * The daemon owns the registry, where each skill is placed and sync, which
+ * it runs on its own (ADR-130). This module sends the `skills_*` requests,
+ * keeps the last inventory and applies the transient `SkillsChanged` /
+ * `SyncStatus` events. The per-skill switch and the per-harness checks are
  * optimistic and roll back with an explanation when the daemon refuses.
  */
 import { useSyncExternalStore } from "react";
@@ -23,6 +24,8 @@ import type {
   SkillInventory,
   SkillManagedChoice,
   SkillManagedPreview,
+  SkillPackageEntry,
+  SkillPackageTool,
   SkillSource,
   SkillSummary,
   SkillSyncStatus,
@@ -46,7 +49,6 @@ export type SkillsState = {
   previewing: boolean;
   diff: SkillDiff | null;
   sync: SkillSyncStatus | null;
-  syncing: boolean;
   checkedAt: number | null;
   pending: Record<string, boolean>;
 };
@@ -65,7 +67,6 @@ const initialState: SkillsState = {
   previewing: false,
   diff: null,
   sync: null,
-  syncing: false,
   checkedAt: null,
   pending: {},
 };
@@ -120,8 +121,9 @@ export function skillsHost(): HostId | null {
 }
 
 /**
- * Fills the fields a daemon from before managed mode (ADR-076) leaves out, so
- * the page can read them without guarding each one.
+ * Fills the fields an older daemon leaves out (before managed mode, ADR-076,
+ * and before one switch per skill, ADR-130), so the page can read them
+ * without guarding each one.
  */
 function normalise(inventory: SkillInventory): SkillInventory {
   return {
@@ -129,6 +131,11 @@ function normalise(inventory: SkillInventory): SkillInventory {
     sync: inventory.sync ?? null,
     managed: inventory.managed ?? false,
     managed_labs: inventory.managed_labs ?? false,
+    shared_root: inventory.shared_root ?? null,
+    links: inventory.links ?? true,
+    duplicates: inventory.duplicates ?? [],
+    twins: inventory.twins ?? [],
+    skills: inventory.skills.map(normaliseSkill),
     disabled: (inventory.disabled ?? []).map((entry) => ({
       ...entry,
       imported_as: entry.imported_as ?? null,
@@ -137,8 +144,44 @@ function normalise(inventory: SkillInventory): SkillInventory {
     harnesses: inventory.harnesses.map((entry) => ({
       ...entry,
       also_reads: entry.also_reads ?? [],
+      reads: entry.reads ?? (entry.user_root ? [entry.user_root] : []),
     })),
   };
+}
+
+function normaliseSkill(skill: SkillSummary): SkillSummary {
+  return {
+    ...skill,
+    skills_sh: skill.skills_sh ?? null,
+    installs: skill.installs.map((install) => ({
+      ...install,
+      from: install.from ?? null,
+      seen: install.seen ?? (install.installed ? 1 : 0),
+      copy_fallback: install.copy_fallback ?? false,
+    })),
+  };
+}
+
+/** Whether a skill is on: some harness on this machine has it selected. */
+export function isSkillOn(skill: SkillSummary): boolean {
+  return skill.installs.some((install) => install.enabled);
+}
+
+/**
+ * Whether the row needs a warning mark: a conflict, a duplicate, a harness
+ * it is on for that does not see it, or one that sees an older version.
+ */
+export function skillNeedsAttention(
+  skill: SkillSummary,
+  inventory: SkillInventory | null,
+): boolean {
+  if (skill.conflicts > 0) return true;
+  if (inventory?.duplicates.some((duplicate) => duplicate.name === skill.name)) return true;
+  return skill.installs.some(
+    (install) =>
+      install.enabled &&
+      (!install.installed || (install.version !== null && install.version !== skill.version)),
+  );
 }
 
 function fail(action: SkillsAction, error: unknown): ProtoError {
@@ -195,8 +238,8 @@ export async function loadSkills(options: { force?: boolean } = {}): Promise<voi
     set({
       inventory: normalise(inventory.inventory),
       // The daemon reports its live sign-in state with the inventory, so the
-      // banner is right before anyone presses Sync now.
-      sync: state.syncing ? state.sync : (inventory.inventory.sync ?? state.sync),
+      // status line is right before its first sync event arrives.
+      sync: inventory.inventory.sync ?? state.sync,
       conflicts: conflicts.type === "skill_conflicts" ? conflicts.conflicts : [],
       loading: false,
       refreshing: false,
@@ -209,8 +252,9 @@ export async function loadSkills(options: { force?: boolean } = {}): Promise<voi
   }
 }
 
-function replaceSkill(skill: SkillSummary): SkillInventory | null {
+function replaceSkill(raw: SkillSummary): SkillInventory | null {
   if (!state.inventory) return null;
+  const skill = normaliseSkill(raw);
   const exists = state.inventory.skills.some((entry) => entry.id === skill.id);
   const skills = exists
     ? state.inventory.skills.map((entry) => (entry.id === skill.id ? skill : entry))
@@ -368,6 +412,133 @@ export async function setSkillEnabled(
     const pending = { ...state.pending };
     delete pending[key];
     set({ pending });
+  }
+}
+
+/**
+ * Turns one skill on (every harness on this machine sees it once) or off
+ * (none does). The switch moves at once; a refusal puts it back and says why.
+ */
+export async function setSkillOn(skillId: string, on: boolean): Promise<boolean> {
+  const host = skillsHost();
+  if (!host || !state.inventory) return false;
+  const before = state.inventory;
+  const available = new Set(
+    before.harnesses.filter((entry) => entry.detected).map((entry) => entry.harness),
+  );
+  const optimism = before.skills.map((skill) =>
+    skill.id === skillId
+      ? {
+          ...skill,
+          installs: skill.installs.map((install) => ({
+            ...install,
+            enabled: on && available.has(install.harness),
+          })),
+        }
+      : skill,
+  );
+  const key = `${skillId}:on`;
+  set({
+    inventory: { ...before, skills: optimism },
+    pending: { ...state.pending, [key]: true },
+  });
+  try {
+    const response = await send({ type: "skills_set_on", host, skill_id: skillId, on });
+    if (response.type !== "skill_added") {
+      // i18n-ignore-next-line: a reply of the wrong type is a bug, not a state
+      throw new Error(`The daemon answered \`${response.type}\`, not the updated skill.`);
+    }
+    set({ inventory: replaceSkill(response.skill), checkedAt: Date.now() });
+    return true;
+  } catch (error) {
+    const proto = toProtoError(error);
+    set({ inventory: before });
+    const name = before.skills.find((entry) => entry.id === skillId)?.name ?? skillId;
+    pushToast({
+      title: i18n.t(on ? "shell:skills.turnOnFailed" : "shell:skills.turnOffFailed", { name }),
+      description: joinSentences([proto.message, i18n.t("shell:skills.switchBack"), proto.hint]),
+      variant: "error",
+    });
+    return false;
+  } finally {
+    const pending = { ...state.pending };
+    delete pending[key];
+    set({ pending });
+  }
+}
+
+/** Keeps one folder of a duplicated skill; the others are set aside. */
+export async function resolveSkillDuplicate(name: string, keepPath: string): Promise<boolean> {
+  const host = skillsHost();
+  if (!host) return false;
+  const key = `duplicate:${name}`;
+  set({ pending: { ...state.pending, [key]: true } });
+  try {
+    const response = await send({
+      type: "skills_resolve_duplicate",
+      host,
+      name,
+      keep_path: keepPath,
+    });
+    if (response.type !== "skills") {
+      // i18n-ignore-next-line: a reply of the wrong type is a bug, not a state
+      throw new Error(`The daemon answered \`${response.type}\`, not the skill inventory.`);
+    }
+    set({ inventory: normalise(response.inventory), checkedAt: Date.now() });
+    return true;
+  } catch (error) {
+    const proto = toProtoError(error);
+    pushToast({
+      title: i18n.t("shell:skills.duplicateFailed", { name }),
+      description: joinSentences([proto.message, proto.hint]),
+      variant: "error",
+    });
+    return false;
+  } finally {
+    const pending = { ...state.pending };
+    delete pending[key];
+    set({ pending });
+  }
+}
+
+/** What a skills.sh package offers; `null` with the reason on failure. */
+export async function listSkillPackage(
+  pkg: string,
+): Promise<{ skills: SkillPackageEntry[] } | { error: ProtoError }> {
+  const host = skillsHost();
+  if (!host) return { error: clientProto("unsupported", "noHost") };
+  try {
+    const response = await send({ type: "skills_list_package", host, package: pkg });
+    if (response.type !== "skills_package") {
+      // i18n-ignore-next-line: a reply of the wrong type is a bug, not a state
+      throw new Error(`The daemon answered \`${response.type}\`, not a package listing.`);
+    }
+    return { skills: response.skills };
+  } catch (error) {
+    return { error: toProtoError(error) };
+  }
+}
+
+/**
+ * Installs skills from a skills.sh package (the daemon runs the skills CLI,
+ * or downloads with git when Node.js is missing) and turns them on.
+ */
+export async function addSkillPackage(
+  pkg: string,
+  skills: string[],
+): Promise<{ skills: SkillSummary[]; tool: SkillPackageTool } | { error: ProtoError }> {
+  const host = skillsHost();
+  if (!host) return { error: clientProto("unsupported", "noHost") };
+  try {
+    const response = await send({ type: "skills_add_package", host, package: pkg, skills });
+    if (response.type !== "skills_package_added") {
+      // i18n-ignore-next-line: a reply of the wrong type is a bug, not a state
+      throw new Error(`The daemon answered \`${response.type}\`, not the added skills.`);
+    }
+    await loadSkills({ force: true });
+    return { skills: response.skills, tool: response.tool };
+  } catch (error) {
+    return { error: toProtoError(error) };
   }
 }
 
@@ -601,34 +772,6 @@ export async function resolveSkillConflict(
   }
 }
 
-/** Runs one push/pull cycle. The daemon returns a status even when offline. */
-export async function syncSkillsNow(): Promise<SkillSyncStatus | null> {
-  set({ syncing: true });
-  try {
-    const response = await send({ type: "skills_sync_now" });
-    if (response.type !== "skill_sync_status") {
-      // i18n-ignore-next-line: a reply of the wrong type is a bug, not a state
-      throw new Error(`The daemon answered \`${response.type}\`, not a sync status.`);
-    }
-    set({ sync: response.status, syncing: false, checkedAt: Date.now() });
-    await loadSkills({ force: true });
-    return response.status;
-  } catch (error) {
-    const proto = toProtoError(error);
-    set({ syncing: false });
-    pushToast({
-      title: i18n.t("shell:skills.syncFailed"),
-      description: joinSentences([
-        proto.message,
-        i18n.t("shell:skills.localStillWork"),
-        proto.hint,
-      ]),
-      variant: "error",
-    });
-    return null;
-  }
-}
-
 /** Compares two stored versions of one skill by path. */
 export async function diffSkill(
   skillId: string,
@@ -691,6 +834,15 @@ export function applySkillEvent(event: Event): void {
   if (event.type === "sync_status") {
     set({ sync: event });
     if (event.conflicts > 0) void loadSkills({ force: true });
+    return;
+  }
+  if (event.type === "skill_folder_kept") {
+    // A folder the switch set aside could not go back: say where it went.
+    pushToast({
+      title: i18n.t("shell:skills.folderKept", { name: event.name }),
+      description: i18n.t("shell:skills.folderKeptBody", { path: event.path }),
+    });
+    void loadSkills({ force: true });
   }
 }
 

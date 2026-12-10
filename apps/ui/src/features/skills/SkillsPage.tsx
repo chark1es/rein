@@ -1,9 +1,6 @@
-import type { TFunction } from "i18next";
 import {
-  BlocksIcon,
-  CheckCircle2Icon,
-  ChevronDownIcon,
   ChevronRightIcon,
+  CopyIcon,
   DownloadIcon,
   LogInIcon,
   PlusIcon,
@@ -18,15 +15,16 @@ import { ChipSelect } from "@/components/common/ChipSelect";
 import { LibraryErrorBanner } from "@/components/pages/LibraryErrorBanner";
 import { PhoneLargeTitle, PhoneNavButton, PhoneSettingsBack } from "@/components/shell/PhoneNav";
 import { Button } from "@/components/ui/button";
-import { Menu, MenuCheckboxItem, MenuContent, MenuGroup, MenuTrigger } from "@/components/ui/menu";
 import { LoadingState, Skeleton } from "@/components/ui/skeleton";
+import { Switch } from "@/components/ui/switch";
 import { TruncatedText } from "@/components/ui/tooltip";
 import type {
-  HarnessKind,
   SkillConflict,
-  SkillHarnessAvailability,
-  SkillInstallState,
+  SkillDuplicate,
+  SkillInventory,
+  SkillPlace,
   SkillSummary,
+  SkillTwin,
 } from "@/gen";
 import { useIsPhone } from "@/hooks/use-media-query";
 import { useNow } from "@/hooks/use-now";
@@ -35,129 +33,77 @@ import { formatList, formatRelativeTime } from "@/lib/i18n";
 import { useApp } from "@/lib/store/appStore";
 import { cn } from "@/lib/utils";
 import { useRemote } from "../remote/remoteStore";
+import { homePath, placeLabel, rowSource, shortVersion } from "./labels";
 import { DisabledSkills, ManagedMode } from "./ManagedSkills";
 import { SkillAddDialog, SkillDetailsDialog, SkillImportDialog } from "./SkillDialogs";
 import {
   ensureSkillEvents,
-  isUnmanagedCandidate,
+  isSkillOn,
   loadSkills,
-  previewSkillImport,
   resolveSkillConflict,
-  setSkillEnabled,
-  syncSkillsNow,
+  resolveSkillDuplicate,
+  setSkillOn,
+  skillNeedsAttention,
   useSkills,
 } from "./store";
 
-const ALL_HARNESSES: HarnessKind[] = ["claude_code", "codex", "opencode", "antigravity"];
-
-export function shortVersion(version: string | null): string {
-  return version ? version.slice(0, 6) : "—";
-}
-
-function SyncBanner() {
-  const reported = useSkills((state) => state.sync);
-  const syncing = useSkills((state) => state.syncing);
-  const connection = useApp((state) => state.connection.status);
-  const now = useNow();
-  const { t } = useTranslation(["library", "common"]);
-
-  const offline = connection === "offline";
-  // Offline comes first: with the app's connection down the daemon's
-  // sign-in state is stale, and reconnecting is the thing to do.
-  if (!syncing && !offline && reported?.state === "signed_out") return <SignedOutBanner />;
-  const sync = offline && reported?.state === "signed_out" ? null : reported;
-  const label = syncing
-    ? t("skills.sync.syncing")
-    : !sync
-      ? offline
-        ? t("skills.sync.offline")
-        : t("skills.sync.notSynced")
-      : sync.state === "synced"
-        ? t("skills.sync.synced")
-        : sync.state === "blocked"
-          ? t("skills.sync.blocked")
-          : sync.state === "offline"
-            ? t("skills.sync.offline")
-            : sync.state === "syncing"
-              ? t("skills.sync.syncing")
-              : t("skills.sync.idle");
-
-  const detail = sync
-    ? [
-        sync.last_sync
-          ? t("skills.sync.lastSync", { when: formatRelativeTime(sync.last_sync, now) })
-          : t("skills.sync.noSync"),
-        t("skills.sync.pushed", { pushed: sync.pushed }),
-        t("skills.sync.pulled", { pulled: sync.pulled }),
-      ].join(" · ")
-    : offline
-      ? t("skills.sync.offlineDetail")
-      : t("skills.sync.idleDetail");
-  const summary = sync?.message?.trim() || detail;
-
-  return (
-    <div className={cn("q-banner", "wrap")} style={{ margin: "0 0 18px" }}>
-      {offline ? (
-        <span className="ic">
-          <WifiOffIcon className="q-icon s14" aria-hidden />
-        </span>
-      ) : sync?.state === "blocked" || (sync?.conflicts ?? 0) > 0 ? (
-        <span className="ic q-warn">
-          <TriangleAlertIcon className="q-icon s14" aria-hidden />
-        </span>
-      ) : (
-        <span className={sync?.state === "synced" ? "ic q-ok" : "ic q-faint"}>
-          <RotateCwIcon className="q-icon s14" aria-hidden />
-        </span>
-      )}
-      <span className="grow">
-        <b>{label}</b> · {summary}
-        {sync && (sync.conflicts > 0 || sync.hint) ? (
-          <span className="q-faint">
-            {" "}
-            · {sync.hint ?? t("skills.sync.conflicts", { count: sync.conflicts })}
-          </span>
-        ) : null}
-      </span>
-      <Button
-        variant="ghost"
-        size="sm"
-        className="q-inline-end"
-        onClick={() => void syncSkillsNow()}
-        disabled={syncing}
-      >
-        {syncing ? t("skills.sync.syncing") : t("skills.sync.syncNow")}
-      </Button>
-    </div>
-  );
-}
-
 /**
- * Skill sync runs on the computer, under the daemon's own rein-connect
- * session; the app's sign-in does not carry over. When the app is signed in
- * and the daemon is not, the banner says exactly that instead of repeating
- * "not signed in" to someone who is.
+ * Sync runs by itself (ADR-130); this line only says where it stands. Skill
+ * sync runs on the computer, under the daemon's own rein-connect session: the
+ * app's sign-in does not carry over, and the line says so.
  */
-function SignedOutBanner() {
-  const { t } = useTranslation(["library", "common"]);
+function SyncStatusLine() {
+  const sync = useSkills((state) => state.sync);
+  const conflicts = useSkills((state) => state.conflicts.length);
+  const connection = useApp((state) => state.connection.status);
   const appSignedIn = useRemote((state) => state.user !== null);
   const connectUrl = useRemote((state) => state.connectUrl);
-  return (
-    <div className={cn("q-banner", "wrap")} style={{ margin: "0 0 18px" }} role="status">
-      <span className="ic q-faint">
-        <LogInIcon className="q-icon s14" aria-hidden />
-      </span>
-      <span className="grow">
-        <b>{t("skills.sync.signedOut")}</b> ·{" "}
+  const now = useNow();
+  const { t } = useTranslation(["library", "common"]);
+  if (!sync && connection !== "offline") return null;
+
+  let icon = <RotateCwIcon className="q-icon s14" aria-hidden />;
+  let tone = "q-faint";
+  let text: React.ReactNode;
+  if (connection === "offline") {
+    icon = <WifiOffIcon className="q-icon s14" aria-hidden />;
+    text = t("skills.sync.appOffline");
+  } else if (sync?.state === "signed_out") {
+    icon = <LogInIcon className="q-icon s14" aria-hidden />;
+    text = (
+      <>
         {appSignedIn ? t("skills.sync.signedOutApp") : t("skills.sync.signedOutDaemon")}{" "}
-        <span className="q-faint">
-          <Trans
-            t={t}
-            i18nKey="skills.sync.signedOutHint"
-            values={{ command: `reind login --connect ${connectUrl}` }}
-            components={{ code: <span className="q-mono" /> }}
-          />
-        </span>
+        <Trans
+          t={t}
+          i18nKey="skills.sync.signedOutHint"
+          values={{ command: `reind login --connect ${connectUrl}` }}
+          components={{ code: <span className="q-mono" /> }}
+        />
+      </>
+    );
+  } else if (sync?.state === "blocked") {
+    icon = <TriangleAlertIcon className="q-icon s14" aria-hidden />;
+    tone = "q-warn";
+    text = t("skills.sync.blocked", { hint: sync.hint ?? sync.message ?? "" });
+  } else if (sync?.state === "offline") {
+    icon = <WifiOffIcon className="q-icon s14" aria-hidden />;
+    text = t("skills.sync.offline");
+  } else if (sync?.state === "syncing") {
+    text = t("skills.sync.syncing");
+  } else if (sync?.last_sync) {
+    tone = "q-ok";
+    text = t("skills.sync.synced", { when: formatRelativeTime(sync.last_sync, now) });
+  } else {
+    text = t("skills.sync.waiting");
+  }
+  return (
+    <div className="q-skill-sync" role="status">
+      <span className={cn("inline-flex", tone)}>{icon}</span>
+      <span className="grow">
+        {text}
+        {conflicts > 0 ? (
+          <span className="q-warn"> · {t("skills.sync.conflicts", { count: conflicts })}</span>
+        ) : null}
       </span>
     </div>
   );
@@ -229,132 +175,124 @@ function Conflicts({ conflicts }: { conflicts: SkillConflict[] }) {
   );
 }
 
-/** The harnesses a skill is selected for, as one short phrase. */
-function harnessSummary(skill: SkillSummary, t: TFunction<["library", "common"]>): string {
-  const available = skill.installs.filter((install) => ALL_HARNESSES.includes(install.harness));
-  const enabled = available.filter((install) => install.enabled);
-  if (enabled.length === 0) return t("skills.row.harnessesNone");
-  if (enabled.length === available.length) return t("skills.row.harnessesAll");
-  if (enabled.length <= 2) {
-    return formatList(
-      enabled.map((install) => HARNESS_LABELS[install.harness]),
-      "unit",
-      "short",
-    );
-  }
-  return t("skills.row.harnessesCount", { count: enabled.length });
-}
-
-/** A copy that is behind the registry, or selected but missing. */
-function drifted(skill: SkillSummary, install: SkillInstallState): boolean {
-  if (!install.enabled) return false;
-  return !install.installed || (install.version !== null && install.version !== skill.version);
-}
-
-/**
- * One menu replaces the four switches: a check per harness, with the copy's
- * version at the end of the row. A copy that differs from the registry is the
- * only thing that takes colour, and only inside the menu and as one small mark
- * on the trigger.
- */
-/** Which harnesses read another harness's skill folder (OpenCode reads Claude Code's). */
-const NO_AVAILABILITY: SkillHarnessAvailability[] = [];
-
-function HarnessPicker({ skill }: { skill: SkillSummary }) {
-  const pending = useSkills((state) => state.pending);
-  const availability = useSkills((state) => state.inventory?.harnesses ?? NO_AVAILABILITY);
+function PlaceDetail({
+  place,
+  recommended,
+  inventory,
+}: {
+  place: SkillPlace;
+  recommended: boolean;
+  inventory: SkillInventory | null;
+}) {
   const { t } = useTranslation(["library", "common"]);
-  const installs = new Map<HarnessKind, SkillInstallState>(
-    skill.installs.map((install) => [install.harness, install]),
-  );
-  const drift = skill.installs.some((install) => drifted(skill, install));
   return (
-    <Menu>
-      <MenuTrigger
-        className="q-btn ghost q-skill-harnesses"
-        aria-label={t("skills.row.harnessesFor", {
-          skill: skill.name,
-          harnesses: harnessSummary(skill, t),
-        })}
-      >
-        {drift ? (
-          <span
-            className="q-skill-drift"
-            title={t("skills.row.driftTitle")}
-            role="img"
-            aria-label={t("skills.row.driftTitle")}
-          />
-        ) : null}
-        <span className="truncate">{harnessSummary(skill, t)}</span>
-        <ChevronDownIcon className="q-icon s14 q-faint" aria-hidden />
-      </MenuTrigger>
-      <MenuContent align="end" className="w-64">
-        <MenuGroup aria-label={t("skills.row.harnessesFor", { skill: skill.name, harnesses: "" })}>
-          {ALL_HARNESSES.map((harness) => {
-            const install = installs.get(harness);
-            const enabled = install?.enabled ?? false;
-            const off = !install;
-            const late = install ? drifted(skill, install) : false;
-            // Not selected here, but this harness also reads the folder of
-            // one that is: the agent still sees the skill.
-            const via = enabled
-              ? undefined
-              : availability
-                  .find((entry) => entry.harness === harness)
-                  ?.also_reads.find((other) => installs.get(other)?.enabled);
-            const trailing = via
-              ? t("skills.row.via", { harness: HARNESS_LABELS[via] })
-              : off
-                ? t("skills.row.noFolder")
-                : install.enabled && !install.installed
-                  ? t("skills.row.missing")
-                  : install.version
-                    ? shortVersion(install.version)
-                    : null;
-            return (
-              <MenuCheckboxItem
-                key={harness}
-                value={harness}
-                checked={enabled}
-                disabled={off || Boolean(pending[`${skill.id}:${harness}`])}
-                onCheckedChange={() => {
-                  if (install) void setSkillEnabled(skill.id, harness, !enabled);
-                }}
-              >
-                <span
-                  className="flex min-w-0 items-center justify-between gap-3"
-                  title={
-                    via
-                      ? t("skills.row.viaTitle", {
-                          harness: HARNESS_LABELS[harness],
-                          other: HARNESS_LABELS[via],
-                        })
-                      : off
-                        ? t("skills.row.noDirectory", { harness: HARNESS_LABELS[harness] })
-                        : late
-                          ? t("skills.row.driftFor", {
-                              harness: HARNESS_LABELS[harness],
-                              version: install.installed
-                                ? shortVersion(install.version)
-                                : t("skills.row.notInstalled"),
-                              current: shortVersion(skill.version),
-                            })
-                          : undefined
-                  }
-                >
-                  <span className="truncate">{HARNESS_LABELS[harness]}</span>
-                  {trailing ? (
-                    <span className={cn("text-xs", !via && "q-mono", late ? "q-warn" : "q-faint")}>
-                      {trailing}
-                    </span>
-                  ) : null}
-                </span>
-              </MenuCheckboxItem>
+    <span className="min-w-0 grow">
+      <span className="q-mono block truncate text-xs">{homePath(place.path, inventory)}</span>
+      <span className="q-faint text-xs">
+        {[
+          placeLabel(place, t),
+          place.version
+            ? t("skills.place.version", { version: shortVersion(place.version) })
+            : null,
+          recommended ? t("skills.duplicates.recommended") : null,
+        ]
+          .filter(Boolean)
+          .join(" · ")}
+      </span>
+    </span>
+  );
+}
+
+function DuplicateCard({ duplicate }: { duplicate: SkillDuplicate }) {
+  const isPhone = useIsPhone();
+  const { t } = useTranslation(["library", "common"]);
+  const inventory = useSkills((state) => state.inventory);
+  const pending = useSkills((state) => Boolean(state.pending[`duplicate:${duplicate.name}`]));
+  const [keep, setKeep] = useState(duplicate.places[0]?.path ?? "");
+  const harnesses = formatList(duplicate.harnesses.map((harness) => HARNESS_LABELS[harness]));
+  const group = `dup-${duplicate.name}`;
+  return (
+    <div className="q-conflict q-skill-dup">
+      <CopyIcon className="q-icon q-warn" aria-hidden />
+      {/* On a phone the text takes the row and the button wraps below it. */}
+      <div className="grow min-w-0" style={{ minWidth: isPhone ? "calc(100% - 28px)" : undefined }}>
+        <div className="t">
+          {t("skills.duplicates.loadedTwice", { name: duplicate.name, harnesses })}
+        </div>
+        <div className="q-muted text-xs mt-0.5">
+          {duplicate.same_version
+            ? t("skills.duplicates.sameVersion")
+            : t("skills.duplicates.differentVersions")}
+        </div>
+        <fieldset className="q-skill-dup-places">
+          <legend className="sr-only">
+            {t("skills.duplicates.keepWhich", { name: duplicate.name })}
+          </legend>
+          {duplicate.places.map((place, index) => {
+            const detail = (
+              <PlaceDetail
+                key={place.path}
+                place={place}
+                recommended={index === 0 && !duplicate.same_version}
+                inventory={inventory}
+              />
+            );
+            // Same version: nothing to choose, so the folders are only listed.
+            return duplicate.same_version ? (
+              <div key={place.path} className="q-skill-dup-place">
+                {detail}
+              </div>
+            ) : (
+              <label key={place.path} className="q-skill-dup-place">
+                <input
+                  type="radio"
+                  name={group}
+                  checked={keep === place.path}
+                  onChange={() => setKeep(place.path)}
+                />
+                {detail}
+              </label>
             );
           })}
-        </MenuGroup>
-      </MenuContent>
-    </Menu>
+        </fieldset>
+      </div>
+      <Button
+        variant="secondary"
+        size="sm"
+        disabled={pending || !keep}
+        onClick={() => void resolveSkillDuplicate(duplicate.name, keep)}
+      >
+        {pending
+          ? t("skills.duplicates.fixing")
+          : duplicate.same_version
+            ? t("skills.duplicates.fix")
+            : t("skills.duplicates.keepSelected")}
+      </Button>
+    </div>
+  );
+}
+
+function Duplicates({ duplicates, twins }: { duplicates: SkillDuplicate[]; twins: SkillTwin[] }) {
+  const { t } = useTranslation(["library", "common"]);
+  if (duplicates.length === 0 && twins.length === 0) return null;
+  return (
+    <div className="q-sec">
+      <div className="q-sec-h">
+        <h2>{t("skills.duplicates.title")}</h2>
+        <span className="aside">{t("skills.duplicates.aside")}</span>
+      </div>
+      <div className="flex flex-col gap-2">
+        {duplicates.map((duplicate) => (
+          <DuplicateCard key={duplicate.name} duplicate={duplicate} />
+        ))}
+        {twins.map((twin) => (
+          <div className="q-skill-twin" key={twin.skill_ids.join(":")}>
+            <CopyIcon className="q-icon s14 q-faint" aria-hidden />
+            <span>{t("skills.duplicates.twins", { names: formatList(twin.names) })}</span>
+          </div>
+        ))}
+      </div>
+    </div>
   );
 }
 
@@ -368,24 +306,35 @@ function SkillRow({
   onOpen: () => void;
 }) {
   const { t } = useTranslation(["library", "common"]);
+  const inventory = useSkills((state) => state.inventory);
+  const pending = useSkills((state) => Boolean(state.pending[`${skill.id}:on`]));
+  const on = isSkillOn(skill);
+  const attention = skillNeedsAttention(skill, inventory);
   return (
-    <div className="q-li q-skill-row">
+    <div className={cn("q-li q-skill-row", !on && "q-li-off")}>
       <button type="button" className="grow min-w-0 text-left" onClick={onOpen}>
         <div className="t flex min-w-0 items-center gap-2">
           <span className="truncate">{skill.name}</span>
-          <span className="q-mono text-xs q-faint shrink-0">v{shortVersion(skill.version)}</span>
-          {skill.conflicts > 0 ? (
-            <span className="q-badge warn shrink-0">
-              <TriangleAlertIcon className="q-icon s14" aria-hidden />{" "}
-              {t("skills.row.conflicts", { count: skill.conflicts })}
-            </span>
+          {attention ? (
+            <span
+              className="q-skill-drift"
+              role="img"
+              aria-label={t("skills.row.attention")}
+              title={t("skills.row.attention")}
+            />
           ) : null}
         </div>
         {skill.description ? (
           <TruncatedText className="q-skill-desc">{skill.description}</TruncatedText>
         ) : null}
+        <div className="q-skill-src">{rowSource(skill, t)}</div>
       </button>
-      <HarnessPicker skill={skill} />
+      <Switch
+        checked={on}
+        disabled={pending}
+        aria-label={t("skills.row.toggle", { name: skill.name })}
+        onCheckedChange={(next) => void setSkillOn(skill.id, next)}
+      />
       {isPhone ? null : <ChevronRightIcon className="q-icon s14 q-faint q-li-chev" aria-hidden />}
     </div>
   );
@@ -396,13 +345,12 @@ function SkeletonList({ label }: { label: string }) {
     <LoadingState label={label} bodyClassName="q-list">
       {[0, 1, 2].map((row) => (
         <div className="q-li" key={row} style={{ pointerEvents: "none" }}>
-          <Skeleton shape="block" width={26} height={26} />
           <div className="grow">
             <Skeleton width={`${44 + row * 10}%`} height={12} />
             <Skeleton width={`${62 - row * 8}%`} height={9} style={{ marginTop: 6 }} />
             <Skeleton width="38%" height={8} style={{ marginTop: 6 }} />
           </div>
-          <Skeleton shape="block" className="w-45 h-6" />
+          <Skeleton shape="block" width={32} height={18} style={{ borderRadius: 9 }} />
         </div>
       ))}
     </LoadingState>
@@ -424,6 +372,49 @@ function SummarySkeleton({ width }: { width: number }) {
   );
 }
 
+/** Which folders each harness reads, folded away: rarely needed, never hidden. */
+function Folders({ inventory }: { inventory: SkillInventory }) {
+  const { t } = useTranslation(["library", "common"]);
+  return (
+    <details className="q-skill-folders">
+      <summary>
+        <ChevronRightIcon className="q-icon s14 q-faint q-skill-folders-chev" aria-hidden />
+        {t("skills.directories.title")}
+      </summary>
+      <div className="q-list">
+        {inventory.harnesses.map((entry) => (
+          <div className="q-li" key={entry.harness}>
+            <div className="grow min-w-0">
+              <div className="t">
+                {HARNESS_LABELS[entry.harness]}{" "}
+                <span className="q-faint text-xs">
+                  ·{" "}
+                  {entry.detected
+                    ? t("skills.directories.detected")
+                    : t("skills.directories.notInstalled")}
+                </span>
+              </div>
+              {entry.reads.length > 0 ? (
+                entry.reads.map((root) => (
+                  <div className="s q-mono truncate" key={root}>
+                    {homePath(root, inventory)}
+                    {root === inventory.shared_root ? ` · ${t("skills.directories.shared")}` : null}
+                  </div>
+                ))
+              ) : (
+                <div className="s">{t("skills.directories.noUserRoot")}</div>
+              )}
+            </div>
+          </div>
+        ))}
+      </div>
+      {inventory.links ? null : (
+        <p className="q-faint text-xs">{t("skills.directories.noLinks")}</p>
+      )}
+    </details>
+  );
+}
+
 export function SkillsPage() {
   const isPhone = useIsPhone();
   const localHost = useApp((state) => state.localHostId);
@@ -435,20 +426,13 @@ export function SkillsPage() {
   const conflicts = useSkills((state) => state.conflicts);
   const [addOpen, setAddOpen] = useState(false);
   const [importOpen, setImportOpen] = useState(false);
-  const [details, setDetails] = useState<SkillSummary | null>(null);
-  const preview = useSkills((state) => state.preview);
-  const [foundDismissed, setFoundDismissed] = useState(false);
+  const [detailsId, setDetailsId] = useState<string | null>(null);
+  // The dialog follows the live row, so a change made in it shows at once.
+  const details = inventory?.skills.find((skill) => skill.id === detailsId) ?? null;
 
   useEffect(() => {
     ensureSkillEvents();
   }, []);
-
-  // Look for skills the harnesses already have, so the page can offer to
-  // bring them in. The scan only reads.
-  useEffect(() => {
-    if (localHost) void previewSkillImport({ quiet: true });
-  }, [localHost]);
-  const unmanaged = preview?.candidates.filter(isUnmanagedCandidate) ?? [];
 
   // A deep link can mount this page before the daemon's hello reports the
   // local host; retry as soon as it arrives instead of leaving the error up.
@@ -457,7 +441,13 @@ export function SkillsPage() {
   }, [localHost]);
 
   const skills = inventory?.skills ?? [];
-  const detected = inventory?.harnesses.filter((entry) => entry.detected).length ?? 0;
+  const detected = (inventory?.harnesses ?? [])
+    .filter((entry) => entry.detected)
+    .map((entry) => HARNESS_LABELS[entry.harness]);
+  const summary =
+    detected.length === 0
+      ? t("skills.summaryNone", { count: skills.length })
+      : t("skills.summary", { count: skills.length, harnesses: formatList(detected) });
 
   return (
     <>
@@ -466,13 +456,7 @@ export function SkillsPage() {
           <PhoneLargeTitle
             title={t("settings:nav.skills")}
             back={<PhoneSettingsBack />}
-            summary={
-              loading && !inventory ? (
-                <SummarySkeleton width={150} />
-              ) : (
-                t("skills.summaryShort", { installed: skills.length, count: detected })
-              )
-            }
+            summary={loading && !inventory ? <SummarySkeleton width={150} /> : summary}
             actions={
               <>
                 <PhoneNavButton
@@ -498,14 +482,10 @@ export function SkillsPage() {
                 <div className="grow basis-0">
                   <h1 className="text-xl font-semibold">{t("settings:nav.skills")}</h1>
                   <div className="q-muted mt-1">
-                    {loading && !inventory ? (
-                      <SummarySkeleton width={260} />
-                    ) : (
-                      t("skills.summary", { installed: skills.length, count: detected })
-                    )}
+                    {loading && !inventory ? <SummarySkeleton width={260} /> : summary}
                   </div>
                 </div>
-                <Button variant="secondary" onClick={() => setImportOpen(true)}>
+                <Button variant="ghost" onClick={() => setImportOpen(true)}>
                   <DownloadIcon className="q-icon s14" aria-hidden /> {t("skills.findExisting")}
                 </Button>
                 <Button onClick={() => setAddOpen(true)}>
@@ -514,31 +494,7 @@ export function SkillsPage() {
               </div>
             )}
 
-            <SyncBanner />
-
-            {unmanaged.length > 0 && !foundDismissed && !inventory?.managed ? (
-              <div className="q-banner q-banner-stack" style={{ margin: "0 0 18px" }} role="status">
-                <span className="ic">
-                  <BlocksIcon className="q-icon s14" aria-hidden />
-                </span>
-                <span className="grow">
-                  <b>
-                    {unmanaged.length === 1
-                      ? t("skills.found.one", { name: unmanaged[0]?.name ?? "" })
-                      : t("skills.found.many", { count: unmanaged.length })}
-                  </b>{" "}
-                  {unmanaged.length === 1
-                    ? t("skills.found.bringOne")
-                    : t("skills.found.bringMany")}
-                </span>
-                <Button variant="ghost" size="sm" onClick={() => setFoundDismissed(true)}>
-                  {t("skills.found.notNow")}
-                </Button>
-                <Button size="sm" onClick={() => setImportOpen(true)}>
-                  {t("skills.found.review")}
-                </Button>
-              </div>
-            ) : null}
+            <SyncStatusLine />
 
             <LibraryErrorBanner
               error={error}
@@ -551,8 +507,9 @@ export function SkillsPage() {
             {inventory?.managed_labs ? <ManagedMode /> : null}
 
             <Conflicts conflicts={conflicts} />
+            <Duplicates duplicates={inventory?.duplicates ?? []} twins={inventory?.twins ?? []} />
 
-            <div className="q-sec" style={{ marginTop: conflicts.length > 0 ? 24 : 0 }}>
+            <div className="q-sec">
               <div className="q-sec-h">
                 <h2>{t("skills.installed.title")}</h2>
                 {isPhone ? null : <span className="aside">{t("skills.installed.aside")}</span>}
@@ -568,9 +525,6 @@ export function SkillsPage() {
                       <PlusIcon className="q-icon s14" aria-hidden />{" "}
                       {t("dialogs:skills.add.submit")}
                     </Button>
-                    <Button variant="secondary" onClick={() => setImportOpen(true)}>
-                      <DownloadIcon className="q-icon s14" aria-hidden /> {t("skills.import")}
-                    </Button>
                   </div>
                 </div>
               ) : (
@@ -580,7 +534,7 @@ export function SkillsPage() {
                       key={skill.id}
                       skill={skill}
                       isPhone={isPhone}
-                      onOpen={() => setDetails(skill)}
+                      onOpen={() => setDetailsId(skill.id)}
                     />
                   ))}
                 </div>
@@ -589,41 +543,7 @@ export function SkillsPage() {
 
             <DisabledSkills />
 
-            {inventory && inventory.harnesses.length > 0 ? (
-              <div className="q-sec">
-                <div className="q-sec-h">
-                  <h2>{t("skills.directories.title")}</h2>
-                  <span className="aside">{t("skills.directories.aside")}</span>
-                </div>
-                <div className="q-list">
-                  {inventory.harnesses.map((entry) => (
-                    <div className="q-li" key={entry.harness}>
-                      <span
-                        className={cn("inline-flex", entry.detected ? "q-ok" : "q-faint")}
-                        aria-hidden
-                      >
-                        {entry.detected ? (
-                          <CheckCircle2Icon className="q-icon s14" />
-                        ) : (
-                          <WifiOffIcon className="q-icon s14" />
-                        )}
-                      </span>
-                      <div className="grow">
-                        <div className="t">{HARNESS_LABELS[entry.harness]}</div>
-                        <div className="s q-mono">
-                          {entry.user_root ?? t("skills.directories.noUserRoot")}
-                        </div>
-                      </div>
-                      <span className="q-faint" style={{ fontSize: 12 }}>
-                        {entry.detected
-                          ? t("skills.directories.detected")
-                          : t("skills.directories.notInstalled")}
-                      </span>
-                    </div>
-                  ))}
-                </div>
-              </div>
-            ) : null}
+            {inventory && inventory.harnesses.length > 0 ? <Folders inventory={inventory} /> : null}
           </div>
         </div>
       </main>
@@ -633,7 +553,7 @@ export function SkillsPage() {
       <SkillDetailsDialog
         open={Boolean(details)}
         skill={details}
-        onClose={() => setDetails(null)}
+        onClose={() => setDetailsId(null)}
       />
     </>
   );

@@ -2,10 +2,12 @@
 
 A skill is a directory with a `SKILL.md` entry point plus any references,
 scripts and assets the model should read. rein keeps one registry per user,
-installs each skill into the harnesses the user chooses, and syncs the same
-content-addressed versions between machines through `rein-connect`. The design
-is recorded in [ADR-034](decisions.md#adr-034-skills-are-content-addressed-bundles-installed-as-marked-copies)
-and [ADR-035](decisions.md#adr-035-connect-is-a-sync-mailbox-the-registry-decides-causality).
+places each skill so every harness it is on for loads it exactly once, and
+syncs the same content-addressed versions between machines through
+`rein-connect`, by itself. The design is recorded in
+[ADR-034](decisions.md#adr-034-skills-are-content-addressed-bundles-installed-as-marked-copies),
+[ADR-035](decisions.md#adr-035-connect-is-a-sync-mailbox-the-registry-decides-causality)
+and [ADR-130](decisions.md#adr-130-one-switch-per-skill-placed-once-per-harness-next-to-npx-skills).
 
 ## The bundle model
 
@@ -13,7 +15,7 @@ and [ADR-035](decisions.md#adr-035-connect-is-a-sync-mailbox-the-registry-decide
 `description`; when `name` is absent the directory name is used. Everything in
 the directory is part of the bundle except:
 
-- `.rein-managed`, the ownership marker;
+- `.rein-managed`, the ownership marker older versions wrote;
 - `.git` and `.DS_Store`;
 - symlinks, which are skipped with a warning because they can point outside the
   selected directory.
@@ -31,16 +33,23 @@ under `<data_dir>/skills/bundles/<version>`; SQLite metadata lives in
 
 ## Harness layouts
 
-All four supported harnesses read a native `SKILL.md` directory. The table is
-the contract the installer implements; it is also returned to the UI as
-`SkillHarnessAvailability`.
+All four supported harnesses read a native `SKILL.md` directory. A harness can
+read more than one user folder; "exactly once" counts every one of them. The
+table is the contract `install::detect_layouts` implements; it is returned to
+the UI as `SkillHarnessAvailability` (`reads` lists every folder, its own
+first).
 
-| Harness | User scope | Project scope | Verified |
-| --- | --- | --- | --- |
-| Claude Code | `~/.claude/skills/<name>/SKILL.md` | `.claude/skills` | Yes, 2.1.323: a managed copy was installed and `/skill-name` resolved in a real session |
-| Codex | `$CODEX_HOME/skills` (default `~/.codex/skills`) | `.agents/skills` | Layout and CLI (`codex-cli 0.168.0`) inspected; not exercised by an automated pickup test |
-| OpenCode | `$XDG_CONFIG_HOME/opencode/skills` (default `~/.config/opencode/skills`) | `.opencode/skills` | Layout and `opencode v2.2.7` inspected; it also imports `.claude/skills` and `.agents/skills`. Not exercised by an automated pickup test |
-| Antigravity | `~/.gemini/config/skills` | `.agents/skills` | Layout and `agy 1.5.8` inspected; `.gemini/skills` is checked before `.agents/skills`. Not exercised by an automated pickup test |
+| Harness | Its own user folder | Also reads | Project scope | Verified |
+| --- | --- | --- | --- | --- |
+| Claude Code | `~/.claude/skills` | nothing | `.claude/skills` | Yes, 2.1.323: a copy was installed and `/skill-name` resolved in a real session |
+| Codex | `$CODEX_HOME/skills` (default `~/.codex/skills`) | `~/.agents/skills` | `.agents/skills` | `codex-cli 0.174.0`: both roots are named in the binary (`codex-home-skills`, `user-agent-skills`). Not exercised by an automated pickup test |
+| OpenCode | `$XDG_CONFIG_HOME/opencode/skills` (default `~/.config/opencode/skills`) | `~/.claude/skills`, `~/.agents/skills` | `.opencode/skills` | `opencode v2.4.5`: assumed from its documentation and the skills CLI 1.10.1 agent table (OpenCode reads the shared folder globally); the binary was not conclusive. Not exercised by an automated pickup test |
+| Antigravity | `~/.gemini/config/skills` | `~/.agents/skills` | `.agents/skills` | `agy 1.5.20`: its changelog (in the binary) adds `~/.agents/skills`, with `~/.gemini` winning a name clash. The skills CLI 1.10.1 still links into `~/.gemini/config/skills` for it. Not exercised by an automated pickup test |
+
+`~/.agents/skills` is the **shared folder**: the skills CLI (skills.sh,
+`npx skills add`) keeps its real copy of each skill there and records the
+source in `~/.agents/.skill-lock.json` (`$XDG_STATE_HOME/skills/.skill-lock.json`
+when that is set).
 
 `$CLAUDE_CONFIG_DIR`, `$CODEX_HOME` and `$OPENCODE_CONFIG_DIR` override the user
 roots. Project roots are reported but not installed into: user scope is the only
@@ -65,42 +74,108 @@ skills rein installs for them. Antigravity, like any ACP agent, shows only the c
 advertises; OpenCode shows none. A skill rein installs shows up in the menu once its managed copy is in place,
 like any other.
 
-## Installing and ownership
+## Placing a skill: one switch
 
-An install copies the bundle to `<user-root>/<skill-dir-name>` and writes
-`.rein-managed` beside it:
+Each skill has one switch per computer. **On** means every harness detected on
+this computer loads it exactly once; **off** means none does. The details
+dialog keeps a check per harness for the rare case of wanting a skill in only
+some harnesses (`SkillsSetEnabled`); the switch is `SkillsSetOn`.
 
-```json
-{
-  "managed_by": "rein",
-  "skill_id": "sk_…",
-  "skill_name": "release-notes",
-  "version": "…",
-  "harnesses": ["codex", "antigravity"],
-  "installed_at": "2026-01-01T00:00:00Z"
-}
-```
+Where the files go is decided per skill by `placement::plan`, a pure function
+over the slot `<root>/<skill>` of every root:
 
-Copies, not symlinks, are used because the marker must travel with the copy and
-because Codex and Antigravity can share `.agents/skills`: one copy records both
-owners and removing one harness keeps the copy for the other.
+- The shared folder is preferred: one folder serves Codex, OpenCode and
+  Antigravity. A folder the skills CLI already put there is reused, never
+  copied.
+- Claude Code (which does not read the shared folder) gets a **link** to it,
+  made like the skills CLI makes it (`../../.agents/skills/<name>` on Unix, an
+  absolute directory link on Windows). Without links (Windows without Developer
+  Mode) it gets a **copy**, and then OpenCode would see two folders, so rein
+  uses each harness's own folder instead of the shared one; the details dialog
+  says a copy was used.
+- A link to the shared folder and the shared folder itself are one folder:
+  OpenCode reading both is not a duplicate.
+- Off removes only what rein placed. Someone else's folder (the skills CLI's,
+  or the person's) is **set aside**, restorably, only to hide the skill from a
+  harness it is off for, and turning the skill on puts it back. Off, on, off,
+  on round-trips for every kind of folder without an error or a lost byte. If
+  a new folder took the old one's place meanwhile, the set-aside original is
+  listed under **Moved aside** instead (restore it once the place is free, or
+  delete it) and the app says so (`SkillFolderKept`); it is never left hidden.
+- OpenCode reads Claude Code's folder, so a skill on for Claude Code is visible
+  to OpenCode even when OpenCode is off; the dialog says so.
 
-Ownership rules:
+A skill that is in a folder under another name (`my-review/` declaring
+`name: review`) counts as seen; rein does not place a second copy beside it.
 
-- A directory without a marker is **user-owned**. rein never overwrites,
-  updates or removes it; enabling the skill reports a conflict-style error
-  naming the path.
-- Updating a skill replaces only managed copies and keeps the marker's harness
-  list.
-- Removing a skill removes only matching managed copies. Unresolvable files are
-  logged and the registry row is tombstoned.
-- Enable/disable is per harness **and per machine**. Disabling uninstalls the
-  managed copy but keeps the registry row; enabling reinstalls it. The Skills
-  screen shows this as one menu per skill listing the four harnesses, each with
-  the version of its copy; a copy that differs from the registry is marked.
+### Ownership
 
-The registry can add a skill without installing it (`harnesses: []`), which is
-useful when the user only wants the version available on another machine.
+rein records what it placed in the registry (`skill_placements`: path, copy or
+link, and the version of a copy) instead of writing `.rein-managed` into the
+folder. A marker inside a folder another tool rewrites (`npx skills update`
+replaces the shared folder) was lost, and an older rein wrote one *through* the
+Claude Code link into the skills CLI's folder. On startup and on every scan:
+
+- a copy with an old marker becomes a recorded placement;
+- a marker in the shared folder is removed (it was written through a link and
+  the folder is not rein's);
+- a skill with no on/off rows on this computer starts on for the harnesses that
+  already see it (a skill pulled from another computer starts on everywhere);
+- rein's extra copies that duplicate the shared folder for the same harness are
+  removed (deleted when rein can rebuild them, set aside otherwise).
+
+### Picking up changes on disk
+
+Every 30 seconds (and after each change) the daemon scans every folder a
+detected harness reads:
+
+- a skill folder rein does not know (someone ran `npx skills add` in a
+  terminal) joins the registry, on for the harnesses that see it, with the
+  skills CLI's lock entry as its source;
+- a folder rein tracks that holds a version the registry never had
+  (`npx skills update`, a hand edit) becomes the new registry version, rein's
+  other copies are rewritten, and sync pushes it. Several folders changed in
+  different ways are left for the person (they show as duplicates). A folder
+  holding a version the registry *had* is stale, not an edit.
+
+While `npx skills add` is running from the Add dialog the scan waits, so it
+never imports a half-written folder, and an add waits for a scan that was
+already running. Adding the same package again turns its skill on, and a newer
+version the CLI just wrote updates it; a skill of the same name from anywhere
+else stays a conflict.
+
+Only the production daemon (`reind serve`) manages the person's own folders.
+Any other daemon, every test included, gets a sandbox home under its data
+directory (`<data_dir>/skills/home`) with `$CODEX_HOME` and the other
+overrides ignored, so it never reads or moves a real skill folder
+(`DaemonBuilder::with_skills_home`).
+
+The scan's only write to a folder rein did not make, other than setting it
+aside for a harness the skill is off for, is removing the `.rein-managed`
+marker an older rein wrote into the shared folder through a link.
+
+The **Find existing** review is still there for folders under another name and
+for conflicts; plain new skills no longer need it.
+
+### Duplicates
+
+A duplicate is a skill name a detected harness loads from two or more real
+folders, same version or not (`SkillInventory::duplicates`). The page shows one
+card per name, with every folder, who put it there and its version; the
+skills CLI's folder is recommended, then the newest. **Keep** (`SkillsResolveDuplicate`)
+keeps the chosen folder: every other folder with that name is deleted when
+rein placed it and can rebuild it, and set aside otherwise; a kept folder with
+another version becomes the registry version. rein never resolves a duplicate
+of someone else's folders on its own. Registry skills whose files are the same
+under different names are listed too (`twins`).
+
+### How removal works
+
+Removing a skill turns it off everywhere (rein's copies and links go, anyone
+else's folder is set aside and listed under Moved aside, so it is not imported
+again by the next scan), then tombstones the registry row; sync carries the
+tombstone. Updating a skill rewrites only rein's copies. The removal rule below
+("How rein removes files") applies to all of it.
 
 ## Sources
 
@@ -113,6 +188,37 @@ useful when the user only wants the version available on another machine.
 - `harness_dir`: a directory owned by a harness, recorded together with that
   harness.
 - `connect`: applied by sync, not accepted as a manual source.
+- `skills_sh`: a skill installed by the skills CLI, recorded from its lock
+  file (package, skill, `skillPath`).
+
+### Adding from skills.sh
+
+`SkillsAddPackage { package, skills }` installs with the real skills CLI, so a
+skill added from rein is laid out (and later updated by `npx skills update`)
+exactly like one added in a terminal. The daemon runs, with an argument list
+and never a shell,
+
+```text
+npx --yes skills@1 add <package> --global --yes --json --skill <names…> --agent <detected harnesses…>
+```
+
+(`npx.cmd` on Windows) in a scratch folder under the data directory, with
+`HOME`/`USERPROFILE` set to the home rein reads, telemetry off and a
+180-second limit. The package must be `owner/repo` or an `https://` URL and the
+skill names plain names; both are validated before they become arguments. The
+`--json` result names the folders written; rein reads them and adds them with
+their lock-file source. `SkillsListPackage` runs `skills add <package> --list`
+for the dialog's optional "List skills" step.
+
+Without Node.js, rein clones the repository's default branch itself, finds
+`skills/<name>/SKILL.md`, `<name>/SKILL.md` or any `SKILL.md` declaring the
+name, and adds it as a `git` source pinned to the cloned commit. Both requests
+are answered from their own task, so the socket keeps serving while they run.
+
+The Add dialog takes `owner/repo`, `owner/repo@skill`, a GitHub link (one to a
+single skill under `skills/` picks it) or a whole command copied from skills.sh
+(`npx`, `bunx`, `pnpm dlx`, `yarn dlx`); `skillsSh.ts` reads it and shows what
+will be installed.
 
 `name` on `SkillsAdd` rewrites the `name:` line and the manifest before hashing,
 so the renamed bundle has its own version.
@@ -187,6 +293,28 @@ a visible refusal, not a network error: fix the skill or remove it from the
 registry and sync again.
 
 ### Offline and signed-out
+
+Sync runs by itself: about two seconds after any registry change (a burst of
+changes is one sync, and two syncs never run at once), every five minutes, and
+right after the daemon signs in. A push is sent only when the registry changed
+since the last successful sync; otherwise the sync only pulls. Signed out it
+waits; offline it retries after 30 seconds, doubling up to 10 minutes; a sync the
+secret scanner blocked is retried only when something changes. The page shows
+one status line ("Synced 2 minutes ago", "Waiting for the first sync", the
+signed-out explanation, "Sync paused: …") and no button. A sync does not hold
+the skill folders while it talks to the relay, so the switch never waits on
+the network; only placing what was pulled takes them. A change made while a
+sync is out is pushed by the next one.
+
+A sync runs in three steps: under the folder lock it takes one snapshot of the
+registry (exactly what it pushes); without any lock it pushes and pulls; under
+the lock again it records rejected pushes and applies what it pulled. What it
+records as pushed is the snapshot's fingerprint (or, when only pulled entries
+changed meanwhile, the state now fully on the relay). A registry update is a
+compare-and-set on the revision its caller read, and a pulled version for a
+skill that changed here during the sync is kept as a conflict, so neither
+side is lost. `SkillsSyncNow` stays
+in the protocol for older clients.
 
 `SkillsSyncNow` always returns a status. Skill sync runs under the **daemon's**
 rein-connect session, which signing in on that computer's desktop app creates
@@ -293,8 +421,10 @@ Skills selected in rein stay installed as ordinary managed copies.
 - Hidden folders such as Codex's `.system` are never moved, and only folders
   directly under the root are considered; a nested skill is not seen.
 - OpenCode also reads Claude Code's skill folder, so a skill selected for
-  Claude Code is visible to OpenCode. The harness menu shows this as "via
-  Claude Code" on the OpenCode row (`SkillHarnessAvailability::also_reads`).
+  Claude Code is visible to OpenCode (`SkillHarnessAvailability::reads`).
+- The shared `~/.agents/skills` folder is not swept; skills appearing there
+  are not imported on their own while managed mode is on. A link into the
+  shared folder for a registry skill counts as rein's.
 - Skills that come from a harness plugin live outside the user root and are not
   affected.
 
@@ -344,11 +474,15 @@ Requests are the `skills_*` family in `rein-protocol`:
 - `SkillsList` returns the registry, per-harness install state and availability.
 - `SkillsAdd`, `SkillsUpdate`, `SkillsRemove` mutate the registry and managed
   copies.
-- `SkillsSetEnabled` toggles one harness on this machine.
+- `SkillsSetOn` turns one skill on or off on this machine; `SkillsSetEnabled`
+  toggles one harness.
+- `SkillsResolveDuplicate` keeps one folder of a duplicated skill.
+- `SkillsListPackage` and `SkillsAddPackage` list and install a skills.sh
+  package (answered with `SkillsPackage` and `SkillsPackageAdded`).
 - `SkillsImportPreview`, `SkillsImportCommit`, `SkillsConflicts` and
   `SkillsResolveConflict` implement import and conflict handling.
 - `SkillsDiff` compares any two stored versions by path.
-- `SkillsSyncNow` runs one push/pull cycle.
+- `SkillsSyncNow` runs one push/pull cycle (the app no longer sends it).
 - `SkillsManagedPreview`, `SkillsSetManaged`, `SkillsSetManagedLabs` and
   `SkillsDisabledAction` implement managed mode.
 
@@ -367,9 +501,17 @@ The TypeScript bindings are generated from the Rust types by
 ## Testing
 
 Hermetic unit tests cover frontmatter parsing, hash stability across directory
-layouts, marker exclusion, path traversal, all four installers in temporary
-homes, user-owned refusal, shared-root uninstall, import duplicates and
-conflicts, diffing, the secret scanner and sync vector behaviour.
+layouts, marker exclusion, path traversal, the placement planner (every folder
+kind, with and without links), import duplicates and conflicts, diffing, the
+secret scanner and sync vector behaviour. `reconcile::tests` runs the cases
+from a real machine in temporary homes with real links: an `npx skills` install
+imported on its own and turned off and on (as a whole and for Claude Code
+alone), a plain folder and a shared-folder-only install round-tripped byte for
+byte, the old layout (a marker through the link, three extra copies) folded
+after `npx skills update`, a link-imported skill with no install rows, a hand
+edit picked up as a new version, a duplicate resolved, twins, copies without
+links, `SkillsAddPackage` against a stand-in `npx` that records its arguments,
+and a burst of changes synced once.
 
 Two integration tests are ignored by default:
 

@@ -111,8 +111,6 @@
     "rescan": "Vuelve a explorar e inténtalo de nuevo.",
     "resolveFailed": "No se pudo resolver el conflicto de {{name}}.",
     "stillOpen": "El conflicto sigue abierto.",
-    "syncFailed": "No se pudieron sincronizar las skills.",
-    "localStillWork": "Las skills locales siguen funcionando.",
     "compareFailed": "No se pudieron comparar esas versiones.",
     "pickVersions": "Elige dos versiones que el registro aún tenga.",
     "restoreKept_one": "{{count, number}} skill sigue apartada",
@@ -125,7 +123,12 @@
       "restore": "No se pudo restaurar {{name}}.",
       "import": "No se pudo traer {{name}}.",
       "delete": "No se pudo borrar {{name}}."
-    }
+    },
+    "turnOnFailed": "No se pudo activar {{name}}.",
+    "turnOffFailed": "No se pudo desactivar {{name}}.",
+    "duplicateFailed": "No se pudo arreglar el duplicado de {{name}}.",
+    "folderKept": "{{name}} está en Apartadas",
+    "folderKeptBody": "Ahora hay otra carpeta en {{path}}, así que la que rein apartó no pudo volver. Restáurala cuando ese sitio quede libre o bórrala."
   },
   "guest": {
     "settingsFailed": "No se pudieron cambiar los enlaces de invitado",

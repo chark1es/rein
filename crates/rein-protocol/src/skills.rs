@@ -85,6 +85,17 @@ pub enum SkillSource {
         /// Absolute path that was imported.
         path: String,
     },
+    /// A skill installed with the `skills` CLI (skills.sh, `npx skills add`),
+    /// recorded from its lock file (ADR-130).
+    SkillsSh {
+        /// The package the CLI installed from, e.g. `vercel-labs/agent-skills`.
+        package: String,
+        /// The skill's name inside the package.
+        skill: String,
+        /// Path of `SKILL.md` inside the package, from the lock file.
+        #[serde(default)]
+        skill_path: Option<String>,
+    },
     /// A version pulled from rein-connect.
     Connect {
         /// Skill id on the synced registry.
@@ -111,6 +122,107 @@ pub struct SkillInstallState {
     pub version: Option<String>,
     /// Absolute directory the harness reads, when installed.
     pub path: Option<String>,
+    /// Where the harness reads the skill from (ADR-130). `None` when it does
+    /// not see it.
+    #[serde(default)]
+    pub from: Option<SkillPlace>,
+    /// How many different folders this harness loads the skill from. More
+    /// than one is a duplicate (see [`SkillInventory::duplicates`]).
+    #[serde(default)]
+    #[ts(type = "number")]
+    pub seen: u32,
+    /// rein wanted a link here but this computer cannot make one (on Windows
+    /// a link needs Developer Mode), so it placed a copy instead.
+    #[serde(default)]
+    pub copy_fallback: bool,
+}
+
+/// What kind of folder a harness reads a skill from (ADR-130).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum SkillPlaceKind {
+    /// The shared `~/.agents/skills` folder several harnesses read.
+    Shared,
+    /// A link to the shared folder.
+    Link,
+    /// A copy of the skill's files.
+    Copy,
+    /// Any other folder.
+    Folder,
+}
+
+/// Who put a skill folder where it is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum SkillPlaceOwner {
+    /// rein placed it and may update or remove it.
+    Rein,
+    /// The `skills` CLI (`npx skills add`) installed it.
+    SkillsSh,
+    /// Someone else: the person, or another tool.
+    Other,
+}
+
+/// One folder a skill is loaded from.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct SkillPlace {
+    /// Absolute path of the folder (or link) in a harness skill directory.
+    pub path: String,
+    /// Kind of folder.
+    pub kind: SkillPlaceKind,
+    /// Who put it there.
+    pub owner: SkillPlaceOwner,
+    /// Content version, when it could be read.
+    pub version: Option<String>,
+    /// When `SKILL.md` last changed.
+    #[serde(default)]
+    pub modified_at: Option<DateTime<Utc>>,
+    /// Detected harnesses that read this folder.
+    #[serde(default)]
+    pub harnesses: Vec<HarnessKind>,
+}
+
+/// One skill name that a harness loads from more than one folder (ADR-130).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct SkillDuplicate {
+    /// The skill name both folders declare.
+    pub name: String,
+    /// Registry id, when the name is in rein.
+    pub skill_id: Option<String>,
+    /// Harnesses that load it more than once.
+    pub harnesses: Vec<HarnessKind>,
+    /// Every folder involved, the recommended one first.
+    pub places: Vec<SkillPlace>,
+    /// Whether every folder holds the same version.
+    pub same_version: bool,
+}
+
+/// Registry skills whose files are the same under different names.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct SkillTwin {
+    /// Registry ids, sorted by name.
+    pub skill_ids: Vec<String>,
+    /// Their names, in the same order.
+    pub names: Vec<String>,
+}
+
+/// A skill offered by a skills.sh package.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct SkillPackageEntry {
+    /// Skill name.
+    pub name: String,
+    /// Its description.
+    pub description: String,
+}
+
+/// What added a skills.sh package.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum SkillPackageTool {
+    /// The `skills` CLI through `npx`.
+    Npx,
+    /// rein's own git download, used when Node.js is missing.
+    Git,
 }
 
 /// One harness and the directories rein would use for it.
@@ -128,6 +240,10 @@ pub struct SkillHarnessAvailability {
     /// selected for them is visible to this harness too.
     #[serde(default)]
     pub also_reads: Vec<HarnessKind>,
+    /// Every user-scope folder this harness loads skills from, its own first
+    /// (ADR-130).
+    #[serde(default)]
+    pub reads: Vec<String>,
 }
 
 /// One skill row in the inventory.
@@ -153,6 +269,10 @@ pub struct SkillSummary {
     /// Number of unresolved conflicts for this skill.
     #[ts(type = "number")]
     pub conflicts: u32,
+    /// The package the `skills` CLI installed it from, read from its lock
+    /// file (`vercel-labs/agent-skills`), whatever source rein recorded.
+    #[serde(default)]
+    pub skills_sh: Option<String>,
 }
 
 /// Everything the Skills screen needs in one response.
@@ -181,6 +301,19 @@ pub struct SkillInventory {
     /// brought into rein or deleted.
     #[serde(default)]
     pub disabled: Vec<SkillDisabledEntry>,
+    /// The shared folder several harnesses read (`~/.agents/skills`).
+    #[serde(default)]
+    pub shared_root: Option<String>,
+    /// Whether rein can make folder links on this computer. Without them
+    /// Claude Code gets a copy instead of a link to the shared folder.
+    #[serde(default)]
+    pub links: bool,
+    /// Skills a harness loads from more than one folder.
+    #[serde(default)]
+    pub duplicates: Vec<SkillDuplicate>,
+    /// Registry skills with identical files under different names.
+    #[serde(default)]
+    pub twins: Vec<SkillTwin>,
 }
 
 /// A skill folder rein moved out of a harness directory (ADR-076).

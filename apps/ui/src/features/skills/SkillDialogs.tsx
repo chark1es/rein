@@ -3,6 +3,7 @@ import {
   CheckIcon,
   FolderIcon,
   GitBranchIcon,
+  PackageIcon,
   Trash2Icon,
   TriangleAlertIcon,
 } from "lucide-react";
@@ -28,20 +29,27 @@ import type {
   SkillDiff,
   SkillImportCandidate,
   SkillImportPreview,
+  SkillInstallState,
+  SkillPackageEntry,
   SkillSource,
   SkillSummary,
 } from "@/gen";
 import { HARNESS_LABELS } from "@/lib/entities";
-import { formatDateTime, formatNumber, formatRelativeTime, i18n } from "@/lib/i18n";
+import { formatDateTime, formatList, formatNumber, formatRelativeTime, i18n } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
+import { homePath, placeLabel } from "./labels";
+import { parseSkillsShInput } from "./skillsSh";
 import {
   addSkill,
+  addSkillPackage,
   commitSkillImport,
   diffSkill,
   getSkillsState,
   isUnmanagedCandidate,
+  listSkillPackage,
   previewSkillImport,
   removeSkill,
+  setSkillEnabled,
   useSkills,
 } from "./store";
 
@@ -49,6 +57,8 @@ const ALL_HARNESSES: HarnessKind[] = ["claude_code", "codex", "opencode", "antig
 const NO_AVAILABILITY: never[] = [];
 /** An example repository for the placeholder: a URL, the same in every language. */
 const EXAMPLE_REPO = "git@github.com:acme/skills.git";
+/** An example skills.sh package for the placeholder, the same in every language. */
+const EXAMPLE_PACKAGE = "vercel-labs/agent-skills";
 
 function FieldLabel({
   children,
@@ -90,6 +100,11 @@ export function sourceLabel(source: SkillSource): string {
       return i18n.t("dialogs:skills.source.harness", { harness: HARNESS_LABELS[source.harness] });
     case "connect":
       return i18n.t("dialogs:skills.source.connect");
+    case "skills_sh":
+      return i18n.t("dialogs:skills.source.skillsSh", {
+        package: source.package,
+        skill: source.skill,
+      });
   }
 }
 
@@ -98,58 +113,106 @@ export function sourceLabel(source: SkillSource): string {
 // ---------------------------------------------------------------------------
 
 export function SkillAddDialog({ open, onClose }: { open: boolean; onClose: () => void }) {
-  const availability = useSkills((state) => state.inventory?.harnesses) ?? NO_AVAILABILITY;
-  const [mode, setMode] = useState<"local_folder" | "git">("local_folder");
+  const [mode, setMode] = useState<"skills_sh" | "local_folder" | "git">("skills_sh");
+  const [pkg, setPkg] = useState("");
   const [path, setPath] = useState("");
   const [url, setUrl] = useState("");
   const [commit, setCommit] = useState("");
   const [subdir, setSubdir] = useState("");
   const [name, setName] = useState("");
   const { t } = useTranslation(["dialogs", "common"]);
-  const [harnesses, setHarnesses] = useState<HarnessKind[]>(ALL_HARNESSES);
   const [busy, setBusy] = useState(false);
-  const [problem, setProblem] = useState<"noHarness" | "noFolder" | "noRepo" | "secret" | null>(
-    null,
-  );
+  const [listing, setListing] = useState(false);
+  const [offered, setOffered] = useState<SkillPackageEntry[] | null>(null);
+  const [picked, setPicked] = useState<Record<string, boolean>>({});
+  const [problem, setProblem] = useState<
+    | { kind: "noFolder" | "noRepo" | "noPackage" | "badPackage" | "secret" | "pickOne" }
+    | { kind: "daemon"; message: string }
+    | null
+  >(null);
 
   useEffect(() => {
     if (!open) return;
-    setMode("local_folder");
+    setMode("skills_sh");
+    setPkg("");
     setPath("");
     setUrl("");
     setCommit("");
     setSubdir("");
     setName("");
-    // Snapshot the detected harnesses once, when the dialog opens. Reading the
-    // store lazily keeps a late inventory load from wiping what the user has
-    // already typed into the form.
-    const detected = (getSkillsState().inventory?.harnesses ?? NO_AVAILABILITY)
-      .filter((entry) => entry.detected)
-      .map((entry) => entry.harness);
-    setHarnesses(detected.length > 0 ? detected : ALL_HARNESSES);
     setBusy(false);
+    setListing(false);
+    setOffered(null);
+    setPicked({});
     setProblem(null);
   }, [open]);
 
-  const toggle = (harness: HarnessKind) => {
-    setHarnesses((current) =>
-      current.includes(harness)
-        ? current.filter((entry) => entry !== harness)
-        : [...current, harness],
-    );
+  const parsed = mode === "skills_sh" ? parseSkillsShInput(pkg) : null;
+  // A new package means a new list.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: reset when the package changes
+  useEffect(() => {
+    setOffered(null);
+    setPicked({});
+  }, [parsed?.package]);
+
+  const chosenSkills = (): string[] => {
+    const fromList = Object.entries(picked)
+      .filter(([, on]) => on)
+      .map(([skill]) => skill);
+    return Array.from(new Set([...(parsed?.skills ?? []), ...fromList]));
+  };
+
+  const listPackage = async () => {
+    if (!parsed) {
+      setProblem({ kind: pkg.trim() ? "badPackage" : "noPackage" });
+      return;
+    }
+    setListing(true);
+    setProblem(null);
+    const result = await listSkillPackage(parsed.package);
+    setListing(false);
+    if ("error" in result) {
+      setProblem({
+        kind: "daemon",
+        message: [result.error.message, result.error.hint].filter(Boolean).join(" "),
+      });
+      return;
+    }
+    setOffered(result.skills);
+    setPicked(Object.fromEntries((parsed.skills ?? []).map((skill) => [skill, true])));
   };
 
   const submit = async () => {
-    if (harnesses.length === 0) {
-      setProblem("noHarness");
+    setProblem(null);
+    if (mode === "skills_sh") {
+      if (!parsed) {
+        setProblem({ kind: pkg.trim() ? "badPackage" : "noPackage" });
+        return;
+      }
+      const skills = chosenSkills();
+      if (offered && offered.length > 1 && skills.length === 0) {
+        setProblem({ kind: "pickOne" });
+        return;
+      }
+      setBusy(true);
+      const result = await addSkillPackage(parsed.package, skills);
+      setBusy(false);
+      if ("error" in result) {
+        setProblem({
+          kind: "daemon",
+          message: [result.error.message, result.error.hint].filter(Boolean).join(" "),
+        });
+        return;
+      }
+      onClose();
       return;
     }
     if (mode === "local_folder" && !path.trim()) {
-      setProblem("noFolder");
+      setProblem({ kind: "noFolder" });
       return;
     }
     if (mode === "git" && !url.trim()) {
-      setProblem("noRepo");
+      setProblem({ kind: "noRepo" });
       return;
     }
     const source: SkillSource =
@@ -161,17 +224,29 @@ export function SkillAddDialog({ open, onClose }: { open: boolean; onClose: () =
             commit: commit.trim() || "HEAD",
             subdir: subdir.trim() || null,
           };
+    // On for every harness this computer has, like the switch.
+    const detected = (getSkillsState().inventory?.harnesses ?? NO_AVAILABILITY)
+      .filter((entry) => entry.detected)
+      .map((entry) => entry.harness);
     setBusy(true);
-    setProblem(null);
     const added = await addSkill({
       source,
-      harnesses,
+      harnesses: detected.length > 0 ? detected : ALL_HARNESSES,
       name: name.trim() || null,
     });
     setBusy(false);
     if (added) onClose();
-    else setProblem("secret");
+    else setProblem({ kind: "secret" });
   };
+
+  const preview = parsed
+    ? parsed.skills.length > 0
+      ? t("skills.add.skillsSh.willInstall", {
+          skills: formatList(parsed.skills),
+          package: parsed.package,
+        })
+      : t("skills.add.skillsSh.willInstallPackage", { package: parsed.package })
+    : null;
 
   return (
     <Dialog open={open} onOpenChange={(value) => (value ? undefined : onClose())}>
@@ -189,9 +264,15 @@ export function SkillAddDialog({ open, onClose }: { open: boolean; onClose: () =
                 aria-label={t("skills.add.sourceLabel")}
                 value={mode}
                 onValueChange={(value) => {
-                  if (value === "local_folder" || value === "git") setMode(value);
+                  if (value === "skills_sh" || value === "local_folder" || value === "git") {
+                    setMode(value);
+                    setProblem(null);
+                  }
                 }}
               >
+                <SegmentedControlItem value="skills_sh">
+                  <PackageIcon aria-hidden /> {t("skills.add.skillsShTab")}
+                </SegmentedControlItem>
                 <SegmentedControlItem value="local_folder">
                   <FolderIcon aria-hidden /> {t("skills.add.folder")}
                 </SegmentedControlItem>
@@ -201,7 +282,64 @@ export function SkillAddDialog({ open, onClose }: { open: boolean; onClose: () =
               </SegmentedControl>
             </div>
 
-            {mode === "local_folder" ? (
+            {mode === "skills_sh" ? (
+              <div className="flex flex-col gap-1">
+                <FieldLabel htmlFor="skill-package">{t("skills.add.skillsSh.field")}</FieldLabel>
+                <div className="flex gap-2">
+                  <Input
+                    id="skill-package"
+                    className="grow"
+                    value={pkg}
+                    onChange={(event) => setPkg(event.target.value)}
+                    placeholder={EXAMPLE_PACKAGE}
+                    spellCheck={false}
+                    autoComplete="off"
+                  />
+                  <Button
+                    variant="secondary"
+                    onClick={() => void listPackage()}
+                    disabled={listing || busy || !parsed}
+                  >
+                    {listing ? t("skills.add.skillsSh.listing") : t("skills.add.skillsSh.list")}
+                  </Button>
+                </div>
+                <span className="text-xs text-[var(--fg-3)]">
+                  {preview ?? t("skills.add.skillsSh.hint")}
+                </span>
+                {offered ? (
+                  offered.length === 0 ? (
+                    <span className="text-xs text-[var(--fg-3)]">
+                      {t("skills.add.skillsSh.noneListed")}
+                    </span>
+                  ) : (
+                    <fieldset className="q-list mt-1" style={{ maxHeight: 220, overflow: "auto" }}>
+                      <legend className="sr-only">{t("skills.add.skillsSh.pick")}</legend>
+                      {offered.map((entry) => (
+                        <label className="q-li" key={entry.name}>
+                          <input
+                            type="checkbox"
+                            className="q-check"
+                            checked={Boolean(picked[entry.name])}
+                            onChange={(event) =>
+                              setPicked((current) => ({
+                                ...current,
+                                [entry.name]: event.target.checked,
+                              }))
+                            }
+                          />
+                          <span className="grow min-w-0">
+                            <span className="t block">{entry.name}</span>
+                            {entry.description ? (
+                              <span className="s block truncate">{entry.description}</span>
+                            ) : null}
+                          </span>
+                        </label>
+                      ))}
+                    </fieldset>
+                  )
+                ) : null}
+              </div>
+            ) : mode === "local_folder" ? (
               <div className="flex flex-col gap-1">
                 <FieldLabel htmlFor="skill-path">{t("skills.add.folderField")}</FieldLabel>
                 <Input
@@ -258,56 +396,29 @@ export function SkillAddDialog({ open, onClose }: { open: boolean; onClose: () =
               </>
             )}
 
-            <div className="flex flex-col gap-1">
-              <FieldLabel htmlFor="skill-name" hint={t("fields.optional")}>
-                {t("skills.add.nameOverride")}
-              </FieldLabel>
-              <Input
-                id="skill-name"
-                value={name}
-                onChange={(event) => setName(event.target.value)}
-                placeholder="release-notes"
-                spellCheck={false}
-                autoComplete="off"
-              />
-            </div>
-
-            <div className="flex flex-col gap-1.5">
-              <span className="text-xs text-[var(--fg-3)]">{t("skills.add.installFor")}</span>
-              <div className="grid grid-cols-2 gap-1.5">
-                {ALL_HARNESSES.map((harness) => {
-                  const state = availability.find((entry) => entry.harness === harness);
-                  const checked = harnesses.includes(harness);
-                  return (
-                    <label
-                      key={harness}
-                      className="flex flex-wrap items-center gap-x-2 rounded-md bg-bg-raised px-2 py-1.5 text-sm text-fg shadow-[inset_0_0_0_1px_var(--line-2)]"
-                    >
-                      <input
-                        type="checkbox"
-                        checked={checked}
-                        onChange={() => toggle(harness)}
-                        aria-label={t("skills.add.installForOne", {
-                          harness: HARNESS_LABELS[harness],
-                        })}
-                      />
-                      <span className="grow">{HARNESS_LABELS[harness]}</span>
-                      {state && !state.detected ? (
-                        <span className="text-xs text-[var(--fg-3)]">
-                          {t("skills.add.notDetected")}
-                        </span>
-                      ) : null}
-                    </label>
-                  );
-                })}
+            {mode === "skills_sh" ? null : (
+              <div className="flex flex-col gap-1">
+                <FieldLabel htmlFor="skill-name" hint={t("fields.optional")}>
+                  {t("skills.add.nameOverride")}
+                </FieldLabel>
+                <Input
+                  id="skill-name"
+                  value={name}
+                  onChange={(event) => setName(event.target.value)}
+                  placeholder="release-notes"
+                  spellCheck={false}
+                  autoComplete="off"
+                />
               </div>
-            </div>
+            )}
 
             {problem ? (
               <div className="q-banner err">
-                {problem === "secret"
+                {problem.kind === "secret"
                   ? t("skills.secretRefusal")
-                  : t(`skills.add.problems.${problem}`)}
+                  : problem.kind === "daemon"
+                    ? problem.message
+                    : t(`skills.add.problems.${problem.kind}`)}
               </div>
             ) : null}
           </div>
@@ -316,8 +427,12 @@ export function SkillAddDialog({ open, onClose }: { open: boolean; onClose: () =
           <Button variant="ghost" onClick={onClose}>
             {t("common:cancel")}
           </Button>
-          <Button onClick={() => void submit()} disabled={busy}>
-            {busy ? t("skills.add.adding") : t("skills.add.submit")}
+          <Button onClick={() => void submit()} disabled={busy || listing}>
+            {busy
+              ? mode === "skills_sh"
+                ? t("skills.add.skillsSh.installing")
+                : t("skills.add.adding")
+              : t("skills.add.submit")}
           </Button>
         </DialogFooter>
       </DialogContent>
@@ -609,6 +724,67 @@ export function SkillRowsSkeleton({ label, kind }: { label: string; kind: "impor
 // Details, versions and diff
 // ---------------------------------------------------------------------------
 
+/**
+ * One harness in the details dialog: whether the skill is on for it, and
+ * where it reads it from. This is where the old per-harness choice lives now
+ * (ADR-130); the list has one switch per skill.
+ */
+function HarnessChoice({ skill, install }: { skill: SkillSummary; install: SkillInstallState }) {
+  const { t } = useTranslation(["dialogs", "common"]);
+  const { t: library } = useTranslation(["library", "common"]);
+  const inventory = useSkills((state) => state.inventory);
+  const pending = useSkills((state) => Boolean(state.pending[`${skill.id}:${install.harness}`]));
+  const availability = inventory?.harnesses.find((entry) => entry.harness === install.harness);
+  const detected = availability?.detected ?? true;
+  const from = install.from;
+  const notes: string[] = [];
+  if (!detected) notes.push(t("skills.details.notOnThisComputer"));
+  else if (from) {
+    notes.push(
+      t("skills.details.readsFrom", {
+        path: homePath(from.path, inventory),
+        place: placeLabel(from, library),
+      }),
+    );
+  } else if (install.enabled) notes.push(t("skills.details.notSeen"));
+  if (install.seen > 1) notes.push(t("skills.details.seenTimes", { count: install.seen }));
+  if (install.installed && from?.version && from.version !== skill.version) {
+    notes.push(
+      t("skills.details.olderVersion", {
+        version: from.version.slice(0, 6),
+        current: skill.version.slice(0, 6),
+      }),
+    );
+  }
+  if (!install.enabled && install.installed) notes.push(t("skills.details.stillSees"));
+  if (install.copy_fallback) notes.push(t("skills.details.copyFallback"));
+  const warn =
+    install.seen > 1 ||
+    (install.enabled && !install.installed && detected) ||
+    (!install.enabled && install.installed) ||
+    Boolean(install.installed && from?.version && from.version !== skill.version);
+  return (
+    <label className={cn("q-li", !detected && "q-li-off")}>
+      <input
+        type="checkbox"
+        className="q-check"
+        checked={install.enabled}
+        disabled={!detected || pending}
+        onChange={(event) => void setSkillEnabled(skill.id, install.harness, event.target.checked)}
+        aria-label={t("skills.details.onFor", { harness: HARNESS_LABELS[install.harness] })}
+      />
+      <span className="grow min-w-0">
+        <span className="t block">{HARNESS_LABELS[install.harness]}</span>
+        {notes.map((note) => (
+          <span className={cn("s block", warn ? "q-warn" : undefined)} key={note}>
+            {note}
+          </span>
+        ))}
+      </span>
+    </label>
+  );
+}
+
 export function SkillDetailsDialog({
   open,
   skill,
@@ -696,42 +872,11 @@ export function SkillDetailsDialog({
             <h2>{t("skills.details.installs")}</h2>
             <span className="aside">{t("skills.details.thisMachine")}</span>
           </div>
-          <table className="q-tbl">
-            <thead>
-              <tr>
-                <th style={{ width: "22%" }}>{t("fields.harness")}</th>
-                <th style={{ width: "18%" }}>{t("skills.details.version")}</th>
-                <th style={{ width: "16%" }}>{t("skills.details.state")}</th>
-                <th>{t("skills.details.path")}</th>
-              </tr>
-            </thead>
-            <tbody>
-              {skill.installs.map((install) => (
-                <tr key={install.harness}>
-                  <td>{HARNESS_LABELS[install.harness]}</td>
-                  <td className="q-mono">{install.version?.slice(0, 8) ?? "—"}</td>
-                  <td>
-                    {install.installed ? (
-                      <span className={install.enabled ? "q-ok" : "q-faint"}>
-                        {install.enabled
-                          ? t("skills.details.enabled")
-                          : t("skills.details.disabled")}
-                        {" · "}
-                        {install.managed
-                          ? t("skills.details.managed")
-                          : t("skills.details.userCopy")}
-                      </span>
-                    ) : (
-                      <span className="q-faint">{t("skills.details.notInstalled")}</span>
-                    )}
-                  </td>
-                  <td className="q-mono q-faint" style={{ maxWidth: 280, overflow: "hidden" }}>
-                    {install.path ?? "—"}
-                  </td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
+          <div className="q-list">
+            {skill.installs.map((install) => (
+              <HarnessChoice key={install.harness} skill={skill} install={install} />
+            ))}
+          </div>
 
           <div className="q-sec-h" style={{ marginTop: 4 }}>
             <h2>{t("skills.details.compareTitle")}</h2>

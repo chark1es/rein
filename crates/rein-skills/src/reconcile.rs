@@ -1,0 +1,2514 @@
+//! Keeping the harness folders in line with the registry (ADR-130).
+//!
+//! One pass, run after every change and periodically:
+//!
+//! 1. **Migrate.** Copies an older rein marked with `.rein-managed` are
+//!    recorded as rein's placements; a marker that an older rein wrote
+//!    through a link into the shared folder (someone else's) is removed.
+//! 2. **Import.** A skill that appears in any folder a detected harness reads
+//!    (`npx skills add` in a terminal, say) joins the registry on its own,
+//!    on for the harnesses that already see it.
+//! 3. **Pick up edits.** A folder rein tracks that now holds a version the
+//!    registry never had (`npx skills update`, a hand edit) becomes the new
+//!    registry version, which sync then pushes.
+//! 4. **Place.** [`crate::placement::plan`] decides, per skill, what each
+//!    folder should hold so every harness it is on for sees it exactly once,
+//!    and the pass applies that: copies and links rein made are written or
+//!    removed; someone else's folder is only ever set aside, restorably.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::path::{Path, PathBuf};
+
+use chrono::{DateTime, Utc};
+use rein_protocol::{
+    HarnessKind, SkillDuplicate, SkillInstallState, SkillPlace, SkillPlaceKind, SkillPlaceOwner,
+    SkillSource, SkillTwin,
+};
+
+use crate::error::SkillError;
+use crate::install;
+use crate::model::{self, SKILL_FILE, SkillBundle};
+use crate::placement::{self, Action, Identity, Placed, RootSlot, Slot};
+use crate::skillssh::{self, LockEntry};
+use crate::store::{InstallRow, PlacementKind, PlacementRow, SkillRecord};
+use crate::{SkillsService, managed};
+
+/// One root rein looks at.
+#[derive(Clone, Debug)]
+pub(crate) struct Root {
+    pub path: PathBuf,
+    pub shared: bool,
+    /// Detected harnesses that read it.
+    pub readers: Vec<HarnessKind>,
+}
+
+/// One skill folder (or link to one) directly under a root.
+#[derive(Clone, Debug)]
+pub(crate) struct DiskEntry {
+    pub root: PathBuf,
+    pub shared: bool,
+    pub path: PathBuf,
+    /// Folder name.
+    pub dir: String,
+    pub link: bool,
+    /// The real folder it resolves to.
+    pub identity: PathBuf,
+    pub name: String,
+    pub version: Option<String>,
+    pub modified: Option<DateTime<Utc>>,
+    pub readers: Vec<HarnessKind>,
+}
+
+/// Everything one pass reads from disk and the registry.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Disk {
+    pub entries: Vec<DiskEntry>,
+    pub placements: HashMap<String, PlacementRow>,
+    pub lock: BTreeMap<String, LockEntry>,
+}
+
+impl Disk {
+    fn named<'a>(&'a self, name: &'a str) -> impl Iterator<Item = &'a DiskEntry> + 'a {
+        self.entries.iter().filter(move |entry| entry.name == name)
+    }
+}
+
+fn path_key(path: &Path) -> String {
+    path.display().to_string()
+}
+
+fn canonical(path: &Path) -> Option<PathBuf> {
+    std::fs::canonicalize(path).ok()
+}
+
+impl SkillsService {
+    /// Every root any harness reads, the shared folder first.
+    pub(crate) fn roots(&self) -> Vec<Root> {
+        let mut roots: Vec<Root> = Vec::new();
+        let mut push = |path: &Path, shared: bool| {
+            if roots.iter().any(|root| install::same_dir(&root.path, path)) {
+                return;
+            }
+            let readers = self
+                .layouts
+                .iter()
+                .filter(|layout| layout.detected && layout.reads_root(path))
+                .map(|layout| layout.harness)
+                .collect();
+            roots.push(Root {
+                path: path.to_path_buf(),
+                shared,
+                readers,
+            });
+        };
+        if let Some(shared) = &self.shared {
+            push(shared, true);
+        }
+        for layout in &self.layouts {
+            for root in layout.reads() {
+                let shared = self.shared.as_deref() == Some(root.as_path());
+                push(&root, shared);
+            }
+        }
+        roots
+    }
+
+    fn detected(&self) -> Vec<HarnessKind> {
+        self.layouts
+            .iter()
+            .filter(|layout| layout.detected)
+            .map(|layout| layout.harness)
+            .collect()
+    }
+
+    /// Reads every root, rein's placements and the skills.sh lock file.
+    pub(crate) async fn disk(&self) -> Result<Disk, SkillError> {
+        let mut entries = Vec::new();
+        for root in self.roots() {
+            let Ok(read) = std::fs::read_dir(&root.path) else {
+                continue;
+            };
+            let mut children: Vec<_> = read.filter_map(Result::ok).collect();
+            children.sort_by_key(|entry| entry.file_name());
+            for child in children {
+                let dir = child.file_name().to_string_lossy().into_owned();
+                // Hidden folders (Codex's `.system`, rein's staging) are not
+                // skills a person installed.
+                if dir.starts_with('.') {
+                    continue;
+                }
+                let path = child.path();
+                // Following links: a broken link is skipped.
+                if !path.is_dir() || !path.join(SKILL_FILE).is_file() {
+                    continue;
+                }
+                let Some(identity) = canonical(&path) else {
+                    continue;
+                };
+                let (name, version) = match model::read_bundle(&path) {
+                    Ok(bundle) => (bundle.manifest.name.clone(), Some(bundle.version())),
+                    Err(error) => {
+                        tracing::debug!(path = %path.display(), %error, "could not read a skill folder");
+                        (dir.clone(), None)
+                    }
+                };
+                let modified = std::fs::metadata(path.join(SKILL_FILE))
+                    .and_then(|meta| meta.modified())
+                    .ok()
+                    .map(DateTime::<Utc>::from);
+                entries.push(DiskEntry {
+                    root: root.path.clone(),
+                    shared: root.shared,
+                    link: install::is_link(&path),
+                    path,
+                    dir,
+                    identity,
+                    name,
+                    version,
+                    modified,
+                    readers: root.readers.clone(),
+                });
+            }
+        }
+        let placements = self
+            .registry
+            .placements(&self.machine_id)
+            .await?
+            .into_iter()
+            .map(|row| (row.path.clone(), row))
+            .collect();
+        let lock = self
+            .skills_sh_lock
+            .as_deref()
+            .map(skillssh::read_lock)
+            .unwrap_or_default();
+        Ok(Disk {
+            entries,
+            placements,
+            lock,
+        })
+    }
+
+    /// The canonical path of a skill's folder in the shared root.
+    fn shared_identity(&self, dir: &str) -> Option<PathBuf> {
+        self.shared
+            .as_ref()
+            .and_then(|shared| canonical(&shared.join(dir)))
+    }
+
+    /// How one folder is shown: kind and owner.
+    pub(crate) fn place_of(&self, disk: &Disk, entry: &DiskEntry) -> SkillPlace {
+        let placed = disk.placements.get(&path_key(&entry.path));
+        let in_shared =
+            entry.shared || self.shared_identity(&entry.dir).as_ref() == Some(&entry.identity);
+        let kind = match placed.map(|row| row.kind) {
+            _ if entry.shared => SkillPlaceKind::Shared,
+            Some(PlacementKind::Link) => SkillPlaceKind::Link,
+            Some(PlacementKind::Copy) => SkillPlaceKind::Copy,
+            None if entry.link && in_shared => SkillPlaceKind::Link,
+            None => SkillPlaceKind::Folder,
+        };
+        let owner = if placed.is_some() {
+            SkillPlaceOwner::Rein
+        } else if in_shared && disk.lock.contains_key(&entry.name) {
+            SkillPlaceOwner::SkillsSh
+        } else {
+            SkillPlaceOwner::Other
+        };
+        SkillPlace {
+            path: entry.path.display().to_string(),
+            kind,
+            owner,
+            version: entry.version.clone(),
+            modified_at: entry.modified,
+            harnesses: entry.readers.clone(),
+        }
+    }
+
+    /// Per-harness state for one skill, from what is on disk.
+    pub(crate) fn install_states(
+        &self,
+        disk: &Disk,
+        record: &SkillRecord,
+        installs: &[InstallRow],
+    ) -> Vec<SkillInstallState> {
+        self.layouts
+            .iter()
+            .map(|layout| {
+                let row = installs
+                    .iter()
+                    .find(|row| row.skill_id == record.id && row.harness == layout.harness);
+                // In the harness's own lookup order.
+                let mut seen: Vec<&DiskEntry> = Vec::new();
+                for root in layout.reads() {
+                    for entry in disk.named(&record.name) {
+                        if install::same_dir(&entry.root, &root)
+                            && !seen.iter().any(|other| other.identity == entry.identity)
+                        {
+                            seen.push(entry);
+                        }
+                    }
+                }
+                let from = seen.first().map(|entry| self.place_of(disk, entry));
+                let copy_fallback = !self.links
+                    && layout.shared_root.is_none()
+                    && from.as_ref().is_some_and(|place| {
+                        place.owner == SkillPlaceOwner::Rein && place.kind == SkillPlaceKind::Copy
+                    })
+                    && disk.named(&record.name).any(|entry| entry.shared);
+                SkillInstallState {
+                    harness: layout.harness,
+                    installed: !seen.is_empty(),
+                    managed: from
+                        .as_ref()
+                        .is_some_and(|place| place.owner == SkillPlaceOwner::Rein),
+                    enabled: row.is_some_and(|row| row.enabled),
+                    version: from.as_ref().and_then(|place| place.version.clone()),
+                    path: from.as_ref().map(|place| place.path.clone()),
+                    from,
+                    seen: seen.len() as u32,
+                    copy_fallback,
+                }
+            })
+            .collect()
+    }
+
+    /// The package the skills.sh CLI installed a skill from, when its folder
+    /// in the shared root is the CLI's.
+    pub(crate) fn skills_sh_source(&self, disk: &Disk, name: &str) -> Option<String> {
+        let entry = disk.lock.get(name)?;
+        disk.named(name)
+            .any(|found| found.shared)
+            .then(|| entry.source.clone())
+    }
+
+    // ------------------------------------------------------------------
+    // The pass
+    // ------------------------------------------------------------------
+
+    /// One full pass over every skill. Returns whether anything changed.
+    /// The caller holds the folder lock.
+    pub(crate) async fn reconcile_all_locked(&self) -> Result<bool, SkillError> {
+        let mut changed = false;
+        let disk = self.disk().await?;
+        changed |= self.migrate_locked(&disk).await?;
+        if !self.managed().await? {
+            changed |= self.auto_import_locked(&disk).await?;
+        }
+        for record in self.registry.list().await? {
+            match self.reconcile_skill_locked(&record.id).await {
+                Ok(moved) => changed |= moved,
+                Err(error) => {
+                    tracing::warn!(skill = %record.name, %error, "could not place a skill");
+                }
+            }
+        }
+        Ok(changed)
+    }
+
+    /// Records copies an older rein marked, and takes stale markers out of
+    /// folders that are not rein's.
+    async fn migrate_locked(&self, disk: &Disk) -> Result<bool, SkillError> {
+        let records = self.registry.list().await?;
+        let mut changed = false;
+        for entry in &disk.entries {
+            if entry.link {
+                continue;
+            }
+            let Some(marker) = install::read_marker(&entry.path) else {
+                continue;
+            };
+            if entry.shared {
+                // An older rein adopted a link into here and wrote its marker
+                // through it: this folder is someone else's (the skills CLI's).
+                install::remove_marker(&entry.path)?;
+                changed = true;
+                continue;
+            }
+            let key = path_key(&entry.path);
+            if disk.placements.contains_key(&key)
+                || !records.iter().any(|record| record.id == marker.skill_id)
+            {
+                continue;
+            }
+            self.registry
+                .set_placement(
+                    &self.machine_id,
+                    &PlacementRow {
+                        path: key,
+                        skill_id: marker.skill_id.clone(),
+                        kind: PlacementKind::Copy,
+                        version: marker.version.clone(),
+                    },
+                    Utc::now(),
+                )
+                .await?;
+            changed = true;
+        }
+        Ok(changed)
+    }
+
+    /// Brings skills that appeared in a harness folder into the registry.
+    async fn auto_import_locked(&self, disk: &Disk) -> Result<bool, SkillError> {
+        let mut by_name: BTreeMap<&str, Vec<&DiskEntry>> = BTreeMap::new();
+        for entry in &disk.entries {
+            // Only folders where rein would place the skill, readable, and
+            // read by a harness on this machine.
+            let at_install_path =
+                install::skill_dir_name(&entry.name).is_ok_and(|dir| dir == entry.dir);
+            if entry.version.is_none() || entry.readers.is_empty() || !at_install_path {
+                continue;
+            }
+            by_name.entry(entry.name.as_str()).or_default().push(entry);
+        }
+        let mut changed = false;
+        for (name, mut found) in by_name {
+            if self.registry.find_by_name(name).await?.is_some() {
+                continue;
+            }
+            // The shared folder first (the skills CLI keeps it current), then
+            // the newest.
+            found.sort_by(|left, right| {
+                right
+                    .shared
+                    .cmp(&left.shared)
+                    .then_with(|| right.modified.cmp(&left.modified))
+            });
+            let preferred = found[0];
+            let bundle = match model::read_bundle(&preferred.path) {
+                Ok(bundle) => bundle,
+                Err(error) => {
+                    tracing::debug!(%error, path = %preferred.path.display(), "not importing an unreadable skill");
+                    continue;
+                }
+            };
+            let source = match disk.lock.get(name) {
+                Some(lock) if preferred.shared => SkillSource::SkillsSh {
+                    package: lock.source.clone(),
+                    skill: name.to_owned(),
+                    skill_path: lock.skill_path.clone(),
+                },
+                _ => SkillSource::HarnessDir {
+                    harness: preferred.readers[0],
+                    path: preferred.path.display().to_string(),
+                },
+            };
+            let now = Utc::now();
+            let record = self.registry.insert(&bundle, &source, now).await?;
+            // Other versions found now are older copies, not new edits.
+            for other in &found[1..] {
+                if let (Some(version), Ok(other_bundle)) =
+                    (&other.version, model::read_bundle(&other.path))
+                {
+                    self.registry
+                        .record_version(&record.id, version, &other_bundle.manifest, now)
+                        .await?;
+                }
+            }
+            let visible: HashSet<HarnessKind> = disk
+                .named(name)
+                .flat_map(|entry| entry.readers.iter().copied())
+                .collect();
+            for harness in self.detected() {
+                self.registry
+                    .set_install(
+                        &record.id,
+                        harness,
+                        &self.machine_id,
+                        "",
+                        visible.contains(&harness),
+                        now,
+                    )
+                    .await?;
+            }
+            tracing::info!(skill = %name, path = %preferred.path.display(), "brought a new skill folder into rein");
+            changed = true;
+        }
+        Ok(changed)
+    }
+
+    /// Gives every detected harness an on/off row. A skill with no rows on
+    /// this machine (pulled from another one) is on everywhere; a harness
+    /// that was detected later starts as it sees the skill today.
+    async fn init_rows_locked(&self, record: &SkillRecord, disk: &Disk) -> Result<(), SkillError> {
+        let rows: Vec<InstallRow> = self
+            .registry
+            .installs(&self.machine_id)
+            .await?
+            .into_iter()
+            .filter(|row| row.skill_id == record.id)
+            .collect();
+        let visible: HashSet<HarnessKind> = disk
+            .named(&record.name)
+            .flat_map(|entry| entry.readers.iter().copied())
+            .collect();
+        let fresh = rows.is_empty() && visible.is_empty();
+        for harness in self.detected() {
+            if rows.iter().any(|row| row.harness == harness) {
+                continue;
+            }
+            self.registry
+                .set_install(
+                    &record.id,
+                    harness,
+                    &self.machine_id,
+                    "",
+                    fresh || visible.contains(&harness),
+                    Utc::now(),
+                )
+                .await?;
+        }
+        Ok(())
+    }
+
+    /// A folder rein tracks holds a version the registry never had: that is
+    /// a local edit (or `npx skills update`), and becomes the new version.
+    async fn pick_up_local_change(
+        &self,
+        record: &SkillRecord,
+        disk: &Disk,
+        dir: &str,
+    ) -> Result<Option<SkillRecord>, SkillError> {
+        let mut candidates: Vec<(&DiskEntry, String)> = Vec::new();
+        for entry in disk.named(&record.name) {
+            if entry.dir != dir || entry.readers.is_empty() {
+                continue;
+            }
+            let Some(version) = &entry.version else {
+                continue;
+            };
+            if *version == record.version {
+                continue;
+            }
+            if let Some(row) = disk.placements.get(&path_key(&entry.path))
+                && row.kind == PlacementKind::Copy
+                && row.version == *version
+            {
+                // rein's own copy, merely behind.
+                continue;
+            }
+            if self.registry.knows_version(&record.id, version).await? {
+                continue;
+            }
+            if candidates
+                .iter()
+                .all(|(other, _)| other.identity != entry.identity)
+            {
+                candidates.push((entry, version.clone()));
+            }
+        }
+        let versions: BTreeSet<&String> = candidates.iter().map(|(_, version)| version).collect();
+        if versions.len() != 1 {
+            if versions.len() > 1 {
+                tracing::info!(skill = %record.name, "several folders changed differently; leaving them for the person");
+            }
+            return Ok(None);
+        }
+        // The shared folder's copy wins as the source when it is one of them.
+        candidates.sort_by_key(|(entry, _)| std::cmp::Reverse(entry.shared));
+        let entry = candidates[0].0;
+        let bundle = model::read_bundle(&entry.path)?;
+        if bundle.manifest.name != record.name {
+            return Ok(None);
+        }
+        let in_shared = entry.shared || self.shared_identity(dir).as_ref() == Some(&entry.identity);
+        let source = match disk.lock.get(&record.name) {
+            Some(lock) if in_shared => SkillSource::SkillsSh {
+                package: lock.source.clone(),
+                skill: record.name.clone(),
+                skill_path: lock.skill_path.clone(),
+            },
+            _ => record.source.clone(),
+        };
+        tracing::info!(skill = %record.name, path = %entry.path.display(), "picked up a new version from disk");
+        match self
+            .registry
+            .update(&record.id, record.revision, &bundle, &source, Utc::now())
+            .await
+        {
+            Ok(updated) => Ok(Some(updated)),
+            // The row changed after it was read (another version arrived):
+            // the edit on disk is kept as a conflict, not written over it.
+            Err(SkillError::Stale(_)) => {
+                let current = self.registry.get(&record.id).await?;
+                self.registry
+                    .record_conflict(
+                        &current.id,
+                        &current.name,
+                        Some(&current.version),
+                        &bundle,
+                        &source,
+                        "the skill changed on disk while another version arrived",
+                        Utc::now(),
+                    )
+                    .await?;
+                Ok(None)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Brings one skill's folders in line. The caller holds the folder lock.
+    pub(crate) async fn reconcile_skill_locked(&self, skill_id: &str) -> Result<bool, SkillError> {
+        let mut record = self.registry.get(skill_id).await?;
+        let dir = install::skill_dir_name(&record.name)?;
+        let disk = self.disk().await?;
+        self.init_rows_locked(&record, &disk).await?;
+        let mut changed = false;
+        if let Some(updated) = self.pick_up_local_change(&record, &disk, &dir).await? {
+            record = updated;
+            changed = true;
+        }
+        let rows: Vec<InstallRow> = self
+            .registry
+            .installs(&self.machine_id)
+            .await?
+            .into_iter()
+            .filter(|row| row.skill_id == record.id)
+            .collect();
+        let mut wanted = HashSet::new();
+        let mut off = HashSet::new();
+        for harness in self.detected() {
+            if rows.iter().any(|row| row.harness == harness && row.enabled) {
+                wanted.insert(harness);
+            } else {
+                off.insert(harness);
+            }
+        }
+
+        let roots = self.roots();
+        let shared_dir = self.shared.as_ref().map(|shared| shared.join(&dir));
+        let shared_identity = shared_dir.as_deref().and_then(canonical);
+        let mut slots = Vec::with_capacity(roots.len());
+        let mut rows_at: Vec<Option<PlacementRow>> = Vec::with_capacity(roots.len());
+        for root in &roots {
+            let path = root.path.join(&dir);
+            let placed = disk
+                .placements
+                .get(&path_key(&path))
+                .filter(|row| row.skill_id == record.id)
+                .cloned();
+            let present = std::fs::symlink_metadata(&path).is_ok();
+            let link = install::is_link(&path);
+            let slot = match (&placed, present) {
+                (_, false) => {
+                    if placed.is_some() {
+                        self.registry
+                            .clear_placement(&self.machine_id, &path_key(&path))
+                            .await?;
+                    }
+                    Slot::Empty
+                }
+                (Some(row), true) if row.kind == PlacementKind::Link && link => Slot::ReinLink,
+                (Some(row), true) if row.kind == PlacementKind::Copy && !link && path.is_dir() => {
+                    Slot::ReinCopy
+                }
+                (stale, true) => {
+                    if stale.is_some() {
+                        // What rein recorded is not what is there now.
+                        self.registry
+                            .clear_placement(&self.machine_id, &path_key(&path))
+                            .await?;
+                    }
+                    let identity = if root.shared {
+                        path.is_dir().then_some(Identity::Shared)
+                    } else {
+                        canonical(&path).map(|real| {
+                            if Some(&real) == shared_identity.as_ref() {
+                                Identity::Shared
+                            } else {
+                                Identity::Path(real)
+                            }
+                        })
+                    };
+                    Slot::Foreign { identity, link }
+                }
+            };
+            let keep_row = matches!(slot, Slot::ReinCopy | Slot::ReinLink);
+            rows_at.push(placed.filter(|_| keep_row));
+            slots.push(RootSlot {
+                root: root.path.clone(),
+                shared: root.shared,
+                slot,
+                readers: root.readers.clone(),
+            });
+        }
+        // The skill under another folder name: rein leaves it alone, but the
+        // harnesses that read it do see it.
+        let fixed: Vec<placement::Sighting> = disk
+            .named(&record.name)
+            .filter(|entry| entry.dir != dir && !entry.readers.is_empty())
+            .map(|entry| placement::Sighting {
+                readers: entry.readers.clone(),
+                identity: if Some(&entry.identity) == shared_identity.as_ref() {
+                    Identity::Shared
+                } else {
+                    Identity::Path(entry.identity.clone())
+                },
+            })
+            .collect();
+        let plan = placement::plan(&slots, &fixed, &wanted, &off, self.links);
+        if plan.actions.iter().all(|action| *action == Action::Keep)
+            && !slots.iter().zip(&rows_at).any(|(slot, row)| {
+                slot.slot == Slot::ReinCopy
+                    && row
+                        .as_ref()
+                        .is_some_and(|row| row.version != record.version)
+            })
+        {
+            return Ok(changed);
+        }
+
+        let bundle = self.registry.bundle(&record.version).await?;
+        for ((slot, row), action) in slots.iter().zip(&rows_at).zip(&plan.actions) {
+            let path = slot.root.join(&dir);
+            let result = self
+                .apply(
+                    &record,
+                    &bundle,
+                    slot,
+                    row.as_ref(),
+                    *action,
+                    &path,
+                    shared_dir.as_deref(),
+                )
+                .await;
+            match result {
+                Ok(moved) => changed |= moved,
+                Err(error) => tracing::warn!(
+                    skill = %record.name,
+                    path = %path.display(),
+                    ?action,
+                    %error,
+                    "could not update a skill folder"
+                ),
+            }
+        }
+        Ok(changed)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn apply(
+        &self,
+        record: &SkillRecord,
+        bundle: &SkillBundle,
+        slot: &RootSlot,
+        row: Option<&PlacementRow>,
+        action: Action,
+        path: &Path,
+        shared_dir: Option<&Path>,
+    ) -> Result<bool, SkillError> {
+        match action {
+            Action::Keep => {
+                if slot.slot == Slot::ReinCopy
+                    && let Some(row) = row
+                    && row.version != record.version
+                {
+                    self.refresh_copy(record, bundle, path, row).await?;
+                    return Ok(true);
+                }
+                Ok(false)
+            }
+            Action::PlaceCopy => {
+                self.place(record, bundle, slot, Placed::Copy, path, shared_dir)
+                    .await?;
+                Ok(true)
+            }
+            Action::PlaceLink => {
+                self.place(record, bundle, slot, Placed::Link, path, shared_dir)
+                    .await?;
+                Ok(true)
+            }
+            Action::Remove => {
+                if let Some(row) = row {
+                    self.remove_placed(path, row).await?;
+                }
+                Ok(true)
+            }
+            Action::Replace(kind) => {
+                if let Some(row) = row {
+                    self.remove_placed(path, row).await?;
+                }
+                self.place(record, bundle, slot, kind, path, shared_dir)
+                    .await?;
+                Ok(true)
+            }
+            Action::SetAside => {
+                self.hide(record, path, &slot.readers)?;
+                Ok(true)
+            }
+            Action::SetAsideAndPlace(kind) => {
+                self.hide(record, path, &slot.readers)?;
+                self.place(record, bundle, slot, kind, path, shared_dir)
+                    .await?;
+                Ok(true)
+            }
+        }
+    }
+
+    /// Writes a copy, or a link to the shared folder (a copy when links do
+    /// not work after all), and records it.
+    async fn place(
+        &self,
+        record: &SkillRecord,
+        bundle: &SkillBundle,
+        slot: &RootSlot,
+        kind: Placed,
+        path: &Path,
+        shared_dir: Option<&Path>,
+    ) -> Result<(), SkillError> {
+        let dir = path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let linked = match (kind, shared_dir) {
+            (Placed::Link, Some(target)) => match install::make_link(target, path) {
+                Ok(()) => true,
+                Err(error) => {
+                    tracing::warn!(%error, path = %path.display(), "could not make a link; placing a copy");
+                    false
+                }
+            },
+            _ => false,
+        };
+        if !linked {
+            install::write_copy(&slot.root, &dir, bundle)?;
+        }
+        self.registry
+            .set_placement(
+                &self.machine_id,
+                &PlacementRow {
+                    path: path_key(path),
+                    skill_id: record.id.clone(),
+                    kind: if linked {
+                        PlacementKind::Link
+                    } else {
+                        PlacementKind::Copy
+                    },
+                    version: record.version.clone(),
+                },
+                Utc::now(),
+            )
+            .await
+    }
+
+    /// Brings rein's copy to the registry version; a copy with edits rein
+    /// cannot rebuild is set aside (listed) and replaced.
+    async fn refresh_copy(
+        &self,
+        record: &SkillRecord,
+        bundle: &SkillBundle,
+        path: &Path,
+        row: &PlacementRow,
+    ) -> Result<(), SkillError> {
+        let previous = self
+            .registry
+            .bundle(&row.version)
+            .await
+            .ok()
+            .map(|bundle| bundle.manifest);
+        match install::rewrite_copy(path, bundle, previous.as_ref()) {
+            Ok(()) => {}
+            Err(SkillError::Retire { .. }) => {
+                install::remove_marker(path)?;
+                self.stash_path(path, &self.root_harnesses_of(path))?;
+                let root = path.parent().unwrap_or(path);
+                let dir = path
+                    .file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                install::write_copy(root, &dir, bundle)?;
+            }
+            Err(error) => return Err(error),
+        }
+        self.registry
+            .set_placement(
+                &self.machine_id,
+                &PlacementRow {
+                    version: record.version.clone(),
+                    ..row.clone()
+                },
+                Utc::now(),
+            )
+            .await
+    }
+
+    /// Removes one thing rein placed: a link as a link, a copy only when rein
+    /// can rebuild it (otherwise it is set aside and listed).
+    pub(crate) async fn remove_placed(
+        &self,
+        path: &Path,
+        row: &PlacementRow,
+    ) -> Result<(), SkillError> {
+        match row.kind {
+            PlacementKind::Link => {
+                if install::is_link(path) {
+                    install::remove_link(path)?;
+                }
+            }
+            PlacementKind::Copy => {
+                let manifest = self
+                    .registry
+                    .bundle(&row.version)
+                    .await
+                    .ok()
+                    .map(|bundle| bundle.manifest);
+                if managed::exists(path) && !install::delete_if_pristine(path, manifest.as_ref())? {
+                    install::remove_marker(path)?;
+                    self.stash_path(path, &self.root_harnesses_of(path))?;
+                }
+            }
+        }
+        self.registry
+            .clear_placement(&self.machine_id, &row.path)
+            .await
+    }
+
+    /// Sets someone else's folder aside because the skill is off for a
+    /// harness that reads it; turning the skill on puts it back.
+    fn hide(
+        &self,
+        record: &SkillRecord,
+        path: &Path,
+        readers: &[HarnessKind],
+    ) -> Result<(), SkillError> {
+        let (name, description) = (record.name.clone(), record.description.clone());
+        let stashed = self.stash.put(path, readers.to_vec(), name, description)?;
+        self.stash.set_hidden_for(&stashed, Some(&record.id))?;
+        tracing::info!(skill = %record.name, from = %path.display(), "set a skill folder aside while the skill is off");
+        Ok(())
+    }
+
+    /// Harnesses that read the root `path` sits in.
+    pub(crate) fn root_harnesses_of(&self, path: &Path) -> Vec<HarnessKind> {
+        let Some(root) = path.parent() else {
+            return Vec::new();
+        };
+        self.layouts
+            .iter()
+            .filter(|layout| layout.reads_root(root))
+            .map(|layout| layout.harness)
+            .collect()
+    }
+
+    /// Puts back what the skill's switch set aside, so the next placement
+    /// starts from the person's own folders again. Something rein placed
+    /// meanwhile at the same path is removed first.
+    pub(crate) async fn restore_hidden_locked(
+        &self,
+        skill_id: &str,
+    ) -> Result<Vec<(String, String)>, SkillError> {
+        let mut kept = Vec::new();
+        let placements = self.registry.placements(&self.machine_id).await?;
+        for record in self.stash.list() {
+            if record.hidden_for.as_deref() != Some(skill_id) {
+                continue;
+            }
+            let at = path_key(&record.original_path);
+            if let Some(row) = placements.iter().find(|row| row.path == at) {
+                self.remove_placed(&record.original_path, row).await?;
+            }
+            if let Err(error) = self.stash.restore(&record) {
+                // Something else now sits where it was (a new folder with the
+                // same name). The switch no longer owns this entry: it is
+                // listed under Moved aside, where the person can see it,
+                // restore it once the path is free, or delete it.
+                tracing::warn!(
+                    name = %record.name,
+                    %error,
+                    "a set-aside skill folder could not go back; listed under Moved aside"
+                );
+                self.stash.set_hidden_for(&record, None)?;
+                kept.push((
+                    record.name.clone(),
+                    record.original_path.display().to_string(),
+                ));
+            }
+        }
+        Ok(kept)
+    }
+
+    /// Lists what the switch set aside under Moved aside, for a skill that
+    /// is leaving the registry.
+    pub(crate) fn unhide(&self, skill_id: &str) -> Result<(), SkillError> {
+        for record in self.stash.list() {
+            if record.hidden_for.as_deref() == Some(skill_id) {
+                self.stash.set_hidden_for(&record, None)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Removes everything rein placed for a skill (a tombstone from sync).
+    pub(crate) async fn drop_placements_locked(&self, skill_id: &str) -> Result<(), SkillError> {
+        for row in self.registry.placements(&self.machine_id).await? {
+            if row.skill_id == skill_id {
+                let path = PathBuf::from(&row.path);
+                if let Err(error) = self.remove_placed(&path, &row).await {
+                    tracing::warn!(path = %row.path, %error, "could not remove a copy of a deleted skill");
+                }
+            }
+        }
+        self.unhide(skill_id)
+    }
+
+    // ------------------------------------------------------------------
+    // Duplicates
+    // ------------------------------------------------------------------
+
+    /// Skill names a detected harness loads from more than one folder.
+    pub(crate) fn duplicates(&self, disk: &Disk, records: &[SkillRecord]) -> Vec<SkillDuplicate> {
+        let mut by_name: BTreeMap<&str, HashSet<HarnessKind>> = BTreeMap::new();
+        for layout in self.layouts.iter().filter(|layout| layout.detected) {
+            let mut seen: BTreeMap<&str, BTreeSet<&PathBuf>> = BTreeMap::new();
+            for entry in &disk.entries {
+                if layout.reads_root(&entry.root) {
+                    seen.entry(&entry.name).or_default().insert(&entry.identity);
+                }
+            }
+            for (name, identities) in seen {
+                if identities.len() > 1 {
+                    by_name.entry(name).or_default().insert(layout.harness);
+                }
+            }
+        }
+        by_name
+            .into_iter()
+            .map(|(name, harnesses)| {
+                // One place per real folder; the folder itself rather than a
+                // link to it.
+                let mut places: Vec<&DiskEntry> = Vec::new();
+                for entry in disk.named(name) {
+                    if !entry
+                        .readers
+                        .iter()
+                        .any(|reader| harnesses.contains(reader))
+                    {
+                        continue;
+                    }
+                    match places
+                        .iter()
+                        .position(|other| other.identity == entry.identity)
+                    {
+                        Some(index) if places[index].link && !entry.link => places[index] = entry,
+                        Some(_) => {}
+                        None => places.push(entry),
+                    }
+                }
+                let mut places: Vec<SkillPlace> = places
+                    .into_iter()
+                    .map(|entry| self.place_of(disk, entry))
+                    .collect();
+                // Recommended first: the skills CLI's folder (it keeps it
+                // updated), then the newest.
+                places.sort_by(|left, right| {
+                    (right.owner == SkillPlaceOwner::SkillsSh)
+                        .cmp(&(left.owner == SkillPlaceOwner::SkillsSh))
+                        .then_with(|| right.modified_at.cmp(&left.modified_at))
+                });
+                let versions: BTreeSet<&Option<String>> =
+                    places.iter().map(|place| &place.version).collect();
+                SkillDuplicate {
+                    name: name.to_owned(),
+                    skill_id: records
+                        .iter()
+                        .find(|record| record.name == name)
+                        .map(|record| record.id.clone()),
+                    harnesses: {
+                        let mut harnesses: Vec<HarnessKind> = harnesses.into_iter().collect();
+                        harnesses.sort_by_key(|harness| harness.slug());
+                        harnesses
+                    },
+                    same_version: versions.len() == 1,
+                    places,
+                }
+            })
+            .collect()
+    }
+
+    /// Registry skills whose files are the same under different names.
+    pub(crate) async fn twins(&self, records: &[SkillRecord]) -> Vec<SkillTwin> {
+        let mut groups: BTreeMap<String, Vec<&SkillRecord>> = BTreeMap::new();
+        for record in records {
+            let cached = self
+                .content_keys
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .get(&record.version)
+                .cloned();
+            let key = match cached {
+                Some(key) => key,
+                None => {
+                    let Ok(bundle) = self.registry.bundle(&record.version).await else {
+                        continue;
+                    };
+                    let key = content_key(&bundle);
+                    self.content_keys
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .insert(record.version.clone(), key.clone());
+                    key
+                }
+            };
+            groups.entry(key).or_default().push(record);
+        }
+        groups
+            .into_values()
+            .filter(|group| group.len() > 1)
+            .map(|group| SkillTwin {
+                skill_ids: group.iter().map(|record| record.id.clone()).collect(),
+                names: group.iter().map(|record| record.name.clone()).collect(),
+            })
+            .collect()
+    }
+}
+
+/// A digest of a bundle's files with the `name:` line of `SKILL.md` left out,
+/// so the same skill under another name has the same key.
+fn content_key(bundle: &SkillBundle) -> String {
+    let mut hasher = blake3::Hasher::new();
+    for (path, bytes) in &bundle.files {
+        hasher.update(path.as_bytes());
+        hasher.update(b"\0");
+        if path == SKILL_FILE {
+            let text = String::from_utf8_lossy(bytes);
+            let mut skipped = false;
+            for line in text.lines() {
+                if !skipped && line.trim_start().starts_with("name:") {
+                    skipped = true;
+                    continue;
+                }
+                hasher.update(line.as_bytes());
+                hasher.update(b"\n");
+            }
+        } else {
+            hasher.update(bytes);
+        }
+        hasher.update(b"\0");
+    }
+    hasher.finalize().to_hex().to_string()
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    //! The cases from the person's own machine (ADR-130), in temporary homes
+    //! with real links.
+
+    use std::os::unix::fs::symlink;
+    use std::sync::Arc;
+
+    use rein_protocol::{HostId, SkillPlaceOwner, SkillSyncState};
+
+    use super::*;
+    use crate::install::{ManagedMarker, SkillLayout};
+    use crate::store::PlacementKind;
+
+    struct Home {
+        _data: tempfile::TempDir,
+        home: tempfile::TempDir,
+        service: SkillsService,
+    }
+
+    impl Home {
+        fn path(&self, relative: &str) -> PathBuf {
+            self.home.path().join(relative)
+        }
+        fn shared(&self, name: &str) -> PathBuf {
+            self.path(".agents/skills").join(name)
+        }
+        fn claude(&self, name: &str) -> PathBuf {
+            self.path(".claude/skills").join(name)
+        }
+        fn codex(&self, name: &str) -> PathBuf {
+            self.path(".codex/skills").join(name)
+        }
+        fn opencode(&self, name: &str) -> PathBuf {
+            self.path(".config/opencode/skills").join(name)
+        }
+        fn gemini(&self, name: &str) -> PathBuf {
+            self.path(".gemini/config/skills").join(name)
+        }
+        async fn skill(&self, name: &str) -> rein_protocol::SkillSummary {
+            self.service
+                .list()
+                .await
+                .unwrap()
+                .skills
+                .into_iter()
+                .find(|skill| skill.name == name)
+                .unwrap_or_else(|| panic!("{name} is not in the registry"))
+        }
+        async fn rescan(&self) {
+            self.service.rescan().await.unwrap();
+        }
+        fn write_lock(&self, entries: &[(&str, &str)]) {
+            let skills: serde_json::Map<String, serde_json::Value> = entries
+                .iter()
+                .map(|(name, source)| {
+                    (
+                        (*name).to_owned(),
+                        serde_json::json!({
+                            "source": source,
+                            "sourceType": "github",
+                            "skillPath": format!("skills/{name}/SKILL.md"),
+                        }),
+                    )
+                })
+                .collect();
+            std::fs::write(
+                self.path(".agents/.skill-lock.json"),
+                serde_json::to_vec(&serde_json::json!({"version": 3, "skills": skills})).unwrap(),
+            )
+            .unwrap();
+        }
+        /// What `npx skills add` leaves: the folder in the shared root, a
+        /// relative link for Claude Code, and a lock entry.
+        fn npx_install(&self, name: &str, note: &str) {
+            write_skill(&self.shared(name), name, note);
+            std::fs::create_dir_all(self.path(".claude/skills")).unwrap();
+            if std::fs::symlink_metadata(self.claude(name)).is_err() {
+                symlink(
+                    PathBuf::from("../../.agents/skills").join(name),
+                    self.claude(name),
+                )
+                .unwrap();
+            }
+            self.write_lock(&[(name, "owner/repo")]);
+        }
+    }
+
+    fn write_skill(dir: &Path, name: &str, note: &str) {
+        std::fs::create_dir_all(dir).unwrap();
+        std::fs::write(
+            dir.join(SKILL_FILE),
+            format!("---\nname: {name}\ndescription: About {name}\n---\n\n{note}\n"),
+        )
+        .unwrap();
+    }
+
+    fn layouts(home: &Path) -> Vec<SkillLayout> {
+        let shared = home.join(".agents/skills");
+        let claude = home.join(".claude/skills");
+        let layout =
+            |harness, own: &str, reads_other: Vec<PathBuf>, shared: Option<PathBuf>| SkillLayout {
+                harness,
+                user_root: Some(home.join(own)),
+                project_root: None,
+                shared_project_root: false,
+                detected: true,
+                reads_other,
+                shared_root: shared,
+            };
+        vec![
+            layout(HarnessKind::ClaudeCode, ".claude/skills", Vec::new(), None),
+            layout(
+                HarnessKind::Codex,
+                ".codex/skills",
+                Vec::new(),
+                Some(shared.clone()),
+            ),
+            layout(
+                HarnessKind::Opencode,
+                ".config/opencode/skills",
+                vec![claude],
+                Some(shared.clone()),
+            ),
+            layout(
+                HarnessKind::Antigravity,
+                ".gemini/config/skills",
+                Vec::new(),
+                Some(shared),
+            ),
+        ]
+    }
+
+    async fn home() -> Home {
+        let data = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let service = SkillsService::with_layouts(
+            data.path(),
+            HostId::new("host_test"),
+            layouts(home.path()),
+            None,
+        )
+        .await
+        .unwrap();
+        Home {
+            _data: data,
+            home,
+            service,
+        }
+    }
+
+    fn is_link(path: &Path) -> bool {
+        install::is_link(path)
+    }
+
+    fn body(path: &Path) -> String {
+        std::fs::read_to_string(path.join(SKILL_FILE)).unwrap()
+    }
+
+    /// Every harness on, each sees it exactly once.
+    fn seen_once_everywhere(skill: &rein_protocol::SkillSummary) {
+        for state in &skill.installs {
+            assert!(state.enabled, "{:?} is on", state.harness);
+            assert_eq!(state.seen, 1, "{:?} sees it once", state.harness);
+        }
+    }
+
+    fn seen_nowhere(skill: &rein_protocol::SkillSummary) {
+        for state in &skill.installs {
+            assert!(!state.enabled, "{:?} is off", state.harness);
+            assert_eq!(state.seen, 0, "{:?} does not see it", state.harness);
+        }
+    }
+
+    async fn round_trip(home: &Home, name: &str) {
+        let id = home.skill(name).await.id;
+        for _ in 0..2 {
+            let off = home.service.set_on(&id, false).await.unwrap();
+            seen_nowhere(&off);
+            let on = home.service.set_on(&id, true).await.unwrap();
+            seen_once_everywhere(&on);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_skill_added_from_a_folder_goes_to_the_shared_folder_with_a_link_for_claude() {
+        let home = home().await;
+        let source = tempfile::tempdir().unwrap();
+        write_skill(&source.path().join("lint"), "lint", "one");
+        let all = [
+            HarnessKind::ClaudeCode,
+            HarnessKind::Codex,
+            HarnessKind::Opencode,
+            HarnessKind::Antigravity,
+        ];
+        let summary = home
+            .service
+            .add(
+                &SkillSource::LocalFolder {
+                    path: source.path().join("lint").display().to_string(),
+                },
+                &all,
+                None,
+            )
+            .await
+            .unwrap();
+        seen_once_everywhere(&summary);
+        assert!(home.shared("lint").is_dir() && !is_link(&home.shared("lint")));
+        assert!(is_link(&home.claude("lint")));
+        assert_eq!(
+            std::fs::read_link(home.claude("lint")).unwrap(),
+            PathBuf::from("../../.agents/skills/lint")
+        );
+        for other in [
+            home.codex("lint"),
+            home.opencode("lint"),
+            home.gemini("lint"),
+        ] {
+            assert!(std::fs::symlink_metadata(other).is_err());
+        }
+        round_trip(&home, "lint").await;
+        // Off removes rein's own copy and link outright: rein can rebuild them.
+        let id = home.skill("lint").await.id;
+        home.service.set_on(&id, false).await.unwrap();
+        assert!(std::fs::symlink_metadata(home.shared("lint")).is_err());
+        assert!(std::fs::symlink_metadata(home.claude("lint")).is_err());
+        assert!(home.service.list().await.unwrap().disabled.is_empty());
+    }
+
+    // `npx skills add` in a terminal: rein brings it in on its own, shows
+    // where it came from, and never moves it while it is on.
+    #[tokio::test]
+    async fn an_npx_install_is_imported_on_its_own_and_round_trips() {
+        let home = home().await;
+        home.npx_install("unslop", "v1");
+        home.rescan().await;
+        let skill = home.skill("unslop").await;
+        seen_once_everywhere(&skill);
+        assert_eq!(skill.skills_sh.as_deref(), Some("owner/repo"));
+        assert!(matches!(skill.source, SkillSource::SkillsSh { .. }));
+        let claude = &skill.installs[0];
+        assert_eq!(
+            claude.from.as_ref().unwrap().owner,
+            SkillPlaceOwner::SkillsSh
+        );
+        assert!(home.service.list().await.unwrap().duplicates.is_empty());
+
+        round_trip(&home, "unslop").await;
+        // Off set the npx folder and link aside; on put them back exactly.
+        assert!(is_link(&home.claude("unslop")));
+        assert_eq!(
+            body(&home.shared("unslop")),
+            "---\nname: unslop\ndescription: About unslop\n---\n\nv1\n"
+        );
+        assert!(home.service.list().await.unwrap().disabled.is_empty());
+    }
+
+    // "Unselecting breaks it": turning Claude Code off for an npx skill left
+    // the link (Claude still saw it), and turning it back on failed on the
+    // link. Now off hides it from Claude only, and on brings the link back.
+    #[tokio::test]
+    async fn off_and_on_for_one_harness_works_on_an_npx_link() {
+        let home = home().await;
+        home.npx_install("unslop", "v1");
+        home.rescan().await;
+        let id = home.skill("unslop").await.id;
+        for _ in 0..2 {
+            let off = home
+                .service
+                .set_enabled(&id, HarnessKind::ClaudeCode, false)
+                .await
+                .unwrap();
+            let claude = &off.installs[0];
+            assert!(!claude.enabled && claude.seen == 0);
+            assert!(std::fs::symlink_metadata(home.claude("unslop")).is_err());
+            assert!(home.shared("unslop").is_dir(), "Codex still reads it");
+            for state in &off.installs[1..] {
+                assert_eq!(state.seen, 1, "{:?}", state.harness);
+            }
+            let on = home
+                .service
+                .set_enabled(&id, HarnessKind::ClaudeCode, true)
+                .await
+                .unwrap();
+            seen_once_everywhere(&on);
+            assert!(is_link(&home.claude("unslop")));
+        }
+    }
+
+    // A plain folder the person made in Claude Code's folder.
+    #[tokio::test]
+    async fn a_plain_folder_round_trips_without_losing_a_byte() {
+        let home = home().await;
+        write_skill(&home.claude("notes"), "notes", "mine");
+        std::fs::write(home.claude("notes").join("extra.txt"), "byte for byte").unwrap();
+        std::fs::create_dir_all(home.claude("notes").join(".git")).unwrap();
+        std::fs::write(home.claude("notes").join(".git/HEAD"), "ref").unwrap();
+        home.rescan().await;
+        let skill = home.skill("notes").await;
+        // Imported as it is: Claude Code and OpenCode (which reads Claude's
+        // folder) see it; nothing was copied anywhere.
+        let enabled: Vec<HarnessKind> = skill
+            .installs
+            .iter()
+            .filter(|state| state.enabled)
+            .map(|state| state.harness)
+            .collect();
+        assert_eq!(
+            enabled,
+            vec![HarnessKind::ClaudeCode, HarnessKind::Opencode]
+        );
+        assert!(std::fs::symlink_metadata(home.shared("notes")).is_err());
+
+        let id = skill.id;
+        let off = home.service.set_on(&id, false).await.unwrap();
+        seen_nowhere(&off);
+        // Set aside, not deleted, and not listed under Moved aside: the
+        // switch owns it.
+        assert!(std::fs::symlink_metadata(home.claude("notes")).is_err());
+        assert!(home.service.list().await.unwrap().disabled.is_empty());
+        let on = home.service.set_on(&id, true).await.unwrap();
+        seen_once_everywhere(&on);
+        assert_eq!(
+            std::fs::read_to_string(home.claude("notes").join("extra.txt")).unwrap(),
+            "byte for byte"
+        );
+        assert!(home.claude("notes").join(".git/HEAD").is_file());
+        // On for everyone: Codex and Antigravity get copies of their own
+        // (a shared copy would show OpenCode a second folder).
+        assert!(home.codex("notes").is_dir() && home.gemini("notes").is_dir());
+        let off = home.service.set_on(&id, false).await.unwrap();
+        seen_nowhere(&off);
+        assert!(std::fs::symlink_metadata(home.codex("notes")).is_err());
+        let on = home.service.set_on(&id, true).await.unwrap();
+        seen_once_everywhere(&on);
+    }
+
+    // An npx folder only (no Claude link): Codex, OpenCode and Antigravity
+    // read it directly.
+    #[tokio::test]
+    async fn an_npx_folder_without_a_link_round_trips() {
+        let home = home().await;
+        write_skill(&home.shared("plain"), "plain", "v1");
+        home.write_lock(&[("plain", "owner/repo")]);
+        home.rescan().await;
+        let skill = home.skill("plain").await;
+        assert!(!skill.installs[0].enabled, "Claude Code did not see it");
+        let id = skill.id;
+        let on = home.service.set_on(&id, true).await.unwrap();
+        seen_once_everywhere(&on);
+        assert!(is_link(&home.claude("plain")));
+        round_trip(&home, "plain").await;
+        assert!(home.shared("plain").is_dir());
+    }
+
+    // The person's machine on 12-05: rein imported an npx skill, wrote its
+    // marker through the Claude link into ~/.agents/skills, and copied it
+    // into the Codex, OpenCode and Antigravity folders, so Codex loaded it
+    // twice. Then `npx skills update` rewrote the shared folder.
+    #[tokio::test]
+    async fn the_old_layout_is_folded_and_the_npx_update_is_picked_up() {
+        let home = home().await;
+        home.npx_install("unslop", "v1");
+        let old = model::read_bundle(&home.shared("unslop")).unwrap();
+        let record = home
+            .service
+            .registry
+            .insert(
+                &old,
+                &SkillSource::HarnessDir {
+                    harness: HarnessKind::ClaudeCode,
+                    path: home.claude("unslop").display().to_string(),
+                },
+                Utc::now(),
+            )
+            .await
+            .unwrap();
+        let marker = |harnesses: Vec<HarnessKind>| ManagedMarker {
+            managed_by: install::MANAGED_BY.to_owned(),
+            skill_id: record.id.clone(),
+            skill_name: "unslop".into(),
+            version: record.version.clone(),
+            harnesses,
+            installed_at: Utc::now(),
+        };
+        // The marker written through the link, and three full copies.
+        install::write_marker(
+            &home.shared("unslop"),
+            &marker(vec![HarnessKind::ClaudeCode]),
+        )
+        .unwrap();
+        for (copy, harness) in [
+            (home.codex("unslop"), HarnessKind::Codex),
+            (home.opencode("unslop"), HarnessKind::Opencode),
+            (home.gemini("unslop"), HarnessKind::Antigravity),
+        ] {
+            let root = copy.parent().unwrap().to_path_buf();
+            install::write_copy(&root, "unslop", &old).unwrap();
+            install::write_marker(&copy, &marker(vec![harness])).unwrap();
+            home.service
+                .registry
+                .set_install(
+                    &record.id,
+                    harness,
+                    &home.service.machine_id,
+                    "",
+                    true,
+                    Utc::now(),
+                )
+                .await
+                .unwrap();
+        }
+        home.service
+            .registry
+            .set_install(
+                &record.id,
+                HarnessKind::ClaudeCode,
+                &home.service.machine_id,
+                "",
+                true,
+                Utc::now(),
+            )
+            .await
+            .unwrap();
+        let before = home.service.list().await.unwrap();
+        let codex_twice = before
+            .duplicates
+            .iter()
+            .find(|duplicate| duplicate.name == "unslop")
+            .unwrap();
+        assert!(codex_twice.harnesses.contains(&HarnessKind::Codex));
+
+        // npx skills update rewrites the shared folder (dropping the marker).
+        std::fs::remove_dir_all(home.shared("unslop")).unwrap();
+        write_skill(&home.shared("unslop"), "unslop", "v2");
+
+        home.rescan().await;
+        let after = home.service.list().await.unwrap();
+        let skill = after
+            .skills
+            .iter()
+            .find(|skill| skill.name == "unslop")
+            .unwrap();
+        let fresh = model::read_bundle(&home.shared("unslop"))
+            .unwrap()
+            .version();
+        assert_eq!(skill.version, fresh, "the npx update is the new version");
+        assert!(matches!(skill.source, SkillSource::SkillsSh { .. }));
+        seen_once_everywhere(skill);
+        assert!(after.duplicates.is_empty());
+        for copy in [
+            home.codex("unslop"),
+            home.opencode("unslop"),
+            home.gemini("unslop"),
+        ] {
+            assert!(
+                std::fs::symlink_metadata(copy).is_err(),
+                "rein's extra copy is gone"
+            );
+        }
+        assert!(install::read_marker(&home.shared("unslop")).is_none());
+        assert!(
+            after.disabled.is_empty(),
+            "the copies were rebuildable, so nothing was kept aside"
+        );
+    }
+
+    // impeccable / web-design-guidelines on 12-10: imported through the
+    // Claude link with no install rows, so the page said no harness had it.
+    #[tokio::test]
+    async fn a_link_imported_skill_shows_who_sees_it() {
+        let home = home().await;
+        home.npx_install("impeccable", "v1");
+        let bundle = model::read_bundle(&home.shared("impeccable")).unwrap();
+        home.service
+            .registry
+            .insert(
+                &bundle,
+                &SkillSource::HarnessDir {
+                    harness: HarnessKind::ClaudeCode,
+                    path: home.claude("impeccable").display().to_string(),
+                },
+                Utc::now(),
+            )
+            .await
+            .unwrap();
+        home.rescan().await;
+        let skill = home.skill("impeccable").await;
+        seen_once_everywhere(&skill);
+        // Nothing moved.
+        assert!(is_link(&home.claude("impeccable")));
+        assert!(
+            home.service
+                .registry
+                .placements(&home.service.machine_id)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_hand_edit_to_reins_copy_becomes_the_new_version() {
+        let home = home().await;
+        let source = tempfile::tempdir().unwrap();
+        write_skill(&source.path().join("lint"), "lint", "one");
+        let summary = home
+            .service
+            .add(
+                &SkillSource::LocalFolder {
+                    path: source.path().join("lint").display().to_string(),
+                },
+                &[
+                    HarnessKind::ClaudeCode,
+                    HarnessKind::Codex,
+                    HarnessKind::Opencode,
+                    HarnessKind::Antigravity,
+                ],
+                None,
+            )
+            .await
+            .unwrap();
+        std::fs::write(home.shared("lint").join("tips.md"), "new").unwrap();
+        home.rescan().await;
+        let skill = home.skill("lint").await;
+        assert_ne!(skill.version, summary.version);
+        let row = home
+            .service
+            .registry
+            .placements(&home.service.machine_id)
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|row| row.path == home.shared("lint").display().to_string())
+            .unwrap();
+        assert_eq!(row.kind, PlacementKind::Copy);
+        assert_eq!(row.version, skill.version);
+    }
+
+    #[tokio::test]
+    async fn a_different_version_in_codexs_own_folder_is_a_duplicate_to_resolve() {
+        let home = home().await;
+        home.npx_install("unslop", "v2-from-npx");
+        write_skill(&home.codex("unslop"), "unslop", "v1-by-hand");
+        home.rescan().await;
+        let inventory = home.service.list().await.unwrap();
+        let duplicate = &inventory.duplicates[0];
+        assert_eq!(duplicate.name, "unslop");
+        assert_eq!(duplicate.harnesses, vec![HarnessKind::Codex]);
+        assert!(!duplicate.same_version);
+        // The skills CLI's folder is recommended.
+        assert_eq!(duplicate.places[0].owner, SkillPlaceOwner::SkillsSh);
+        assert!(
+            home.codex("unslop").is_dir(),
+            "the person's folder is not moved on its own"
+        );
+
+        let keep = duplicate.places[0].path.clone();
+        let inventory = home
+            .service
+            .resolve_duplicate("unslop", &keep)
+            .await
+            .unwrap();
+        assert!(inventory.duplicates.is_empty());
+        assert!(std::fs::symlink_metadata(home.codex("unslop")).is_err());
+        // Set aside, listed and restorable, never deleted.
+        assert_eq!(inventory.disabled.len(), 1);
+        assert!(
+            inventory.disabled[0]
+                .original_path
+                .ends_with(".codex/skills/unslop")
+        );
+        let skill = inventory
+            .skills
+            .iter()
+            .find(|skill| skill.name == "unslop")
+            .unwrap();
+        seen_once_everywhere(skill);
+    }
+
+    #[tokio::test]
+    async fn two_skills_with_the_same_files_under_different_names_are_twins() {
+        let home = home().await;
+        write_skill(&home.shared("alpha"), "alpha", "same body");
+        write_skill(&home.shared("beta"), "beta", "same body");
+        // The descriptions differ by name; make them equal.
+        for name in ["alpha", "beta"] {
+            std::fs::write(
+                home.shared(name).join(SKILL_FILE),
+                format!("---\nname: {name}\ndescription: Same\n---\n\nsame body\n"),
+            )
+            .unwrap();
+        }
+        home.rescan().await;
+        let twins = home.service.list().await.unwrap().twins;
+        assert_eq!(twins.len(), 1);
+        assert_eq!(twins[0].names, vec!["alpha".to_owned(), "beta".to_owned()]);
+    }
+
+    #[tokio::test]
+    async fn without_links_claude_gets_a_copy_and_the_dialog_can_say_so() {
+        let mut home = home().await;
+        home.service.links = false;
+        let source = tempfile::tempdir().unwrap();
+        write_skill(&source.path().join("lint"), "lint", "one");
+        let summary = home
+            .service
+            .add(
+                &SkillSource::LocalFolder {
+                    path: source.path().join("lint").display().to_string(),
+                },
+                &[
+                    HarnessKind::ClaudeCode,
+                    HarnessKind::Codex,
+                    HarnessKind::Opencode,
+                    HarnessKind::Antigravity,
+                ],
+                None,
+            )
+            .await
+            .unwrap();
+        seen_once_everywhere(&summary);
+        assert!(home.claude("lint").is_dir() && !is_link(&home.claude("lint")));
+        assert!(std::fs::symlink_metadata(home.shared("lint")).is_err());
+    }
+
+    /// A stand-in for `npx` that does what `npx skills add -g` does and
+    /// records its arguments.
+    fn fake_npx(dir: &Path) -> PathBuf {
+        let script = dir.join("npx");
+        std::fs::write(
+            &script,
+            r#"#!/bin/sh
+printf '%s\n' "$@" > "$HOME/npx-args"
+name=web-design-guidelines
+mkdir -p "$HOME/.agents/skills/$name" "$HOME/.claude/skills"
+body=$(cat "$HOME/npx-body" 2>/dev/null || echo Body)
+rm -rf "$HOME/.agents/skills/$name"
+mkdir -p "$HOME/.agents/skills/$name"
+printf -- '---\nname: %s\ndescription: Review UI code\n---\n\n%s\n' "$name" "$body" > "$HOME/.agents/skills/$name/SKILL.md"
+[ -e "$HOME/.claude/skills/$name" ] || ln -s "../../.agents/skills/$name" "$HOME/.claude/skills/$name"
+printf '{"version":3,"skills":{"%s":{"source":"vercel-labs/agent-skills","skillPath":"skills/%s/SKILL.md"}}}' "$name" "$name" > "$HOME/.agents/.skill-lock.json"
+echo 'Installation Summary'
+printf '[\n {"name": "%s", "status": "installed", "path": "%s"}\n]\n' "$name" "$HOME/.agents/skills/$name"
+"#,
+        )
+        .unwrap();
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        script
+    }
+
+    #[tokio::test]
+    async fn adding_a_package_runs_the_skills_cli_without_a_shell() {
+        let home = home().await;
+        let bin = tempfile::tempdir().unwrap();
+        home.service.set_npx(Some(fake_npx(bin.path())));
+        let (skills, tool) = home
+            .service
+            .add_package(
+                "vercel-labs/agent-skills",
+                &["web-design-guidelines".to_owned()],
+            )
+            .await
+            .unwrap();
+        assert_eq!(tool, rein_protocol::SkillPackageTool::Npx);
+        assert_eq!(skills.len(), 1);
+        seen_once_everywhere(&skills[0]);
+        assert_eq!(
+            skills[0].source,
+            SkillSource::SkillsSh {
+                package: "vercel-labs/agent-skills".into(),
+                skill: "web-design-guidelines".into(),
+                skill_path: Some("skills/web-design-guidelines/SKILL.md".into()),
+            }
+        );
+        let args = std::fs::read_to_string(home.path("npx-args")).unwrap();
+        let args: Vec<&str> = args.lines().collect();
+        assert_eq!(
+            args,
+            vec![
+                "--yes",
+                "skills@1",
+                "add",
+                "vercel-labs/agent-skills",
+                "--global",
+                "--yes",
+                "--json",
+                "--skill",
+                "web-design-guidelines",
+                "--agent",
+                "claude-code",
+                "codex",
+                "opencode",
+                "antigravity",
+            ]
+        );
+        // rein left the CLI's layout exactly as it made it.
+        assert!(is_link(&home.claude("web-design-guidelines")));
+        assert!(
+            home.service
+                .registry
+                .placements(&home.service.machine_id)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+
+        assert!(
+            home.service
+                .add_package("owner/repo; rm -rf ~", &[])
+                .await
+                .is_err()
+        );
+        assert!(
+            home.service
+                .add_package("owner/repo", &["--all".to_owned()])
+                .await
+                .is_err()
+        );
+    }
+
+    /// Counts pushes and pulls.
+    #[derive(Default)]
+    struct CountingApi {
+        pushes: std::sync::atomic::AtomicUsize,
+        pulls: std::sync::atomic::AtomicUsize,
+        /// The (skill, version) pairs of the last push.
+        last_push: std::sync::Mutex<Vec<(String, String)>>,
+        /// What the next pull returns.
+        to_pull: std::sync::Mutex<Vec<rein_protocol::SkillSyncEntry>>,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::SkillSyncApi for CountingApi {
+        async fn push(
+            &self,
+            request: rein_protocol::SkillSyncPush,
+        ) -> Result<rein_protocol::SkillSyncPushResponse, SkillError> {
+            self.pushes
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            *self.last_push.lock().unwrap() = request
+                .entries
+                .iter()
+                .map(|entry| (entry.skill_id.clone(), entry.version.clone()))
+                .collect();
+            Ok(rein_protocol::SkillSyncPushResponse {
+                accepted: request
+                    .entries
+                    .iter()
+                    .map(|entry| rein_protocol::SkillSyncAck {
+                        skill_id: entry.skill_id.clone(),
+                        version: entry.version.clone(),
+                        etag: None,
+                        accepted: true,
+                        reason: None,
+                    })
+                    .collect(),
+                rejected: Vec::new(),
+                conflicts: Vec::new(),
+                etag: Some("e1".into()),
+                server_time: Utc::now(),
+            })
+        }
+        async fn pull(
+            &self,
+            _request: rein_protocol::SkillSyncPull,
+        ) -> Result<rein_protocol::SkillSyncPullResponse, SkillError> {
+            self.pulls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(rein_protocol::SkillSyncPullResponse {
+                entries: std::mem::take(&mut *self.to_pull.lock().unwrap()),
+                conflicts: Vec::new(),
+                etag: Some("e1".into()),
+                server_time: Utc::now(),
+            })
+        }
+    }
+
+    // No button: a burst of changes is pushed once, a little later; a sync
+    // with nothing new only pulls.
+    #[tokio::test]
+    async fn changes_sync_on_their_own_once_per_burst() {
+        let data = tempfile::tempdir().unwrap();
+        let home_dir = tempfile::tempdir().unwrap();
+        let api = Arc::new(CountingApi::default());
+        let mut service = SkillsService::with_layouts(
+            data.path(),
+            HostId::new("host_test"),
+            layouts(home_dir.path()),
+            Some(Arc::clone(&api) as Arc<dyn crate::SkillSyncApi>),
+        )
+        .await
+        .unwrap();
+        let debounce = std::time::Duration::from_millis(500);
+        let period = std::time::Duration::from_millis(3000);
+        service.timing = crate::SyncTiming {
+            debounce,
+            period,
+            ..crate::SyncTiming::default()
+        };
+        let service = Arc::new(service);
+        let task = tokio::spawn(Arc::clone(&service).run_sync());
+        // The first sync after start.
+        tokio::time::sleep(debounce * 3).await;
+        let pushes = || api.pushes.load(std::sync::atomic::Ordering::SeqCst);
+        let pulls = || api.pulls.load(std::sync::atomic::Ordering::SeqCst);
+        assert_eq!((pushes(), pulls()), (1, 1));
+
+        let source = tempfile::tempdir().unwrap();
+        for name in ["a", "b", "c"] {
+            write_skill(&source.path().join(name), name, "x");
+            service
+                .add(
+                    &SkillSource::LocalFolder {
+                        path: source.path().join(name).display().to_string(),
+                    },
+                    &[],
+                    None,
+                )
+                .await
+                .unwrap();
+        }
+        tokio::time::sleep(debounce * 4).await;
+        assert_eq!(pushes(), 2, "three adds, one push");
+        assert_eq!(service.sync_status().state, SkillSyncState::Synced);
+
+        // The periodic sync with nothing new pulls only.
+        tokio::time::sleep(period + debounce * 2).await;
+        assert_eq!(pushes(), 2);
+        assert_eq!(pulls(), 3);
+        task.abort();
+    }
+
+    // R1 P1-2: a folder the switch set aside, whose path is taken by the
+    // time the skill is turned on, must not vanish into the stash.
+    #[tokio::test]
+    async fn a_hidden_folder_whose_place_is_taken_is_listed_not_lost() {
+        let home = home().await;
+        write_skill(&home.claude("notes"), "notes", "mine");
+        std::fs::write(home.claude("notes").join("extra.txt"), "keep me").unwrap();
+        home.rescan().await;
+        let id = home.skill("notes").await.id;
+        home.service.set_on(&id, false).await.unwrap();
+        assert!(home.service.list().await.unwrap().disabled.is_empty());
+        // Meanwhile a new folder with the same name appears.
+        write_skill(&home.claude("notes"), "notes", "a newer one");
+        let mut notices = home.service.subscribe();
+        let on = home.service.set_on(&id, true).await.unwrap();
+        // R2 P2-C: the person is told, not only the log.
+        let mut kept = Vec::new();
+        while let Ok(notice) = notices.try_recv() {
+            if let crate::SkillNotice::FolderKept { name, path } = notice {
+                kept.push((name, path));
+            }
+        }
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].0, "notes");
+        assert!(kept[0].1.ends_with(".claude/skills/notes"));
+        assert!(on.installs[0].enabled);
+        let disabled = home.service.list().await.unwrap().disabled;
+        assert_eq!(
+            disabled.len(),
+            1,
+            "the original is listed under Moved aside"
+        );
+        assert!(disabled[0].original_path.ends_with(".claude/skills/notes"));
+        let record = home.service.stash.get(&disabled[0].id).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(home.service.stash.content(&record).join("extra.txt")).unwrap(),
+            "keep me"
+        );
+        // The new folder is left as it is.
+        assert!(body(&home.claude("notes")).contains("a newer one"));
+    }
+
+    // R1 P1-1: the scan's only write to a folder rein did not create is
+    // taking out the marker an older rein wrote into it through a link.
+    #[tokio::test]
+    async fn the_migration_only_removes_reins_own_marker_from_the_shared_folder() {
+        let home = home().await;
+        home.npx_install("unslop", "v1");
+        std::fs::write(home.shared("unslop").join("notes.md"), "theirs").unwrap();
+        install::write_marker(
+            &home.shared("unslop"),
+            &ManagedMarker {
+                managed_by: install::MANAGED_BY.to_owned(),
+                skill_id: "sk_old".into(),
+                skill_name: "unslop".into(),
+                version: "old".into(),
+                harnesses: vec![HarnessKind::ClaudeCode],
+                installed_at: Utc::now(),
+            },
+        )
+        .unwrap();
+        home.rescan().await;
+        assert!(install::read_marker(&home.shared("unslop")).is_none());
+        // Putting the marker back gives the tree it had: nothing else changed.
+        install::write_marker(
+            &home.shared("unslop"),
+            &ManagedMarker {
+                managed_by: install::MANAGED_BY.to_owned(),
+                skill_id: "sk_old".into(),
+                skill_name: "unslop".into(),
+                version: "old".into(),
+                harnesses: vec![HarnessKind::ClaudeCode],
+                installed_at: Utc::now(),
+            },
+        )
+        .unwrap();
+        let mut names: Vec<String> = std::fs::read_dir(home.shared("unslop"))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        assert_eq!(names, vec![".rein-managed", "SKILL.md", "notes.md"]);
+        assert_eq!(
+            std::fs::read_to_string(home.shared("unslop").join("notes.md")).unwrap(),
+            "theirs"
+        );
+        assert!(is_link(&home.claude("unslop")), "the link is untouched");
+    }
+
+    // R1 P2-4: adding a package again after it moved on is an update; the
+    // CLI already rewrote its folder.
+    #[tokio::test]
+    async fn re_adding_a_newer_package_updates_instead_of_conflicting() {
+        let home = home().await;
+        let bin = tempfile::tempdir().unwrap();
+        home.service.set_npx(Some(fake_npx(bin.path())));
+        let skills = ["web-design-guidelines".to_owned()];
+        let (first, _) = home
+            .service
+            .add_package("vercel-labs/agent-skills", &skills)
+            .await
+            .unwrap();
+        std::fs::write(home.path("npx-body"), "Body v2").unwrap();
+        let (second, _) = home
+            .service
+            .add_package("vercel-labs/agent-skills", &skills)
+            .await
+            .unwrap();
+        assert_eq!(second[0].id, first[0].id);
+        assert_ne!(second[0].version, first[0].version);
+        assert!(home.service.conflicts().await.unwrap().is_empty());
+        seen_once_everywhere(&second[0]);
+    }
+
+    // R1 P2-5: the periodic scan stays out of the shared folder while the
+    // skills CLI is still writing into it.
+    #[tokio::test]
+    async fn the_scan_waits_while_a_package_add_runs() {
+        let home = home().await;
+        let running = crate::PackageRun::start(&home.service.packages_running);
+        write_skill(&home.shared("half"), "half", "being written");
+        home.service.scan_tick().await;
+        assert!(
+            home.service
+                .registry
+                .find_by_name("half")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        drop(running);
+        home.service.scan_tick().await;
+        assert!(
+            home.service
+                .registry
+                .find_by_name("half")
+                .await
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    /// A relay whose push waits until the test lets it answer.
+    struct GatedApi {
+        inner: CountingApi,
+        entered: tokio::sync::Notify,
+        release: tokio::sync::Notify,
+        gate: std::sync::atomic::AtomicBool,
+        gate_pull: std::sync::atomic::AtomicBool,
+    }
+
+    impl GatedApi {
+        fn new(gate_push: bool, gate_pull: bool) -> Self {
+            Self {
+                inner: CountingApi::default(),
+                entered: tokio::sync::Notify::new(),
+                release: tokio::sync::Notify::new(),
+                gate: std::sync::atomic::AtomicBool::new(gate_push),
+                gate_pull: std::sync::atomic::AtomicBool::new(gate_pull),
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl crate::SkillSyncApi for GatedApi {
+        async fn push(
+            &self,
+            request: rein_protocol::SkillSyncPush,
+        ) -> Result<rein_protocol::SkillSyncPushResponse, SkillError> {
+            if self.gate.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                self.entered.notify_one();
+                self.release.notified().await;
+            }
+            self.inner.push(request).await
+        }
+        async fn pull(
+            &self,
+            request: rein_protocol::SkillSyncPull,
+        ) -> Result<rein_protocol::SkillSyncPullResponse, SkillError> {
+            if self
+                .gate_pull
+                .swap(false, std::sync::atomic::Ordering::SeqCst)
+            {
+                self.entered.notify_one();
+                self.release.notified().await;
+            }
+            self.inner.pull(request).await
+        }
+    }
+
+    // R1 P2-6: a change made while a sync is out (the folders are free
+    // meanwhile) is still pushed by the next sync.
+    #[tokio::test]
+    async fn a_change_during_a_sync_is_pushed_by_the_next_one() {
+        let data = tempfile::tempdir().unwrap();
+        let home_dir = tempfile::tempdir().unwrap();
+        let api = Arc::new(GatedApi::new(true, false));
+        let service = Arc::new(
+            SkillsService::with_layouts(
+                data.path(),
+                HostId::new("host_test"),
+                layouts(home_dir.path()),
+                Some(Arc::clone(&api) as Arc<dyn crate::SkillSyncApi>),
+            )
+            .await
+            .unwrap(),
+        );
+        let syncing = tokio::spawn({
+            let service = Arc::clone(&service);
+            async move { service.sync_now().await }
+        });
+        api.entered.notified().await;
+        // The push is out; adding a skill does not wait for it.
+        let source = tempfile::tempdir().unwrap();
+        write_skill(&source.path().join("x"), "x", "x");
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            service.add(
+                &SkillSource::LocalFolder {
+                    path: source.path().join("x").display().to_string(),
+                },
+                &[],
+                None,
+            ),
+        )
+        .await
+        .expect("the add did not wait for the relay")
+        .unwrap();
+        api.release.notify_one();
+        syncing.await.unwrap().unwrap();
+        let pushes = || api.inner.pushes.load(std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(pushes(), 1);
+        service.sync_now().await.unwrap();
+        assert_eq!(
+            pushes(),
+            2,
+            "the change made during the first sync is pushed"
+        );
+        service.sync_now().await.unwrap();
+        assert_eq!(pushes(), 2, "and then nothing is left to push");
+    }
+
+    // R1 P2-7: without links (Windows without Developer Mode) a plain
+    // folder skill still turns off and on again intact, each harness seeing
+    // it once.
+    #[tokio::test]
+    async fn without_links_a_folder_skill_round_trips() {
+        let mut home = home().await;
+        home.service.links = false;
+        write_skill(&home.claude("notes"), "notes", "mine");
+        std::fs::write(home.claude("notes").join("extra.txt"), "byte for byte").unwrap();
+        home.rescan().await;
+        round_trip(&home, "notes").await;
+        assert_eq!(
+            std::fs::read_to_string(home.claude("notes").join("extra.txt")).unwrap(),
+            "byte for byte"
+        );
+        assert!(!is_link(&home.claude("notes")));
+        assert!(home.service.list().await.unwrap().disabled.is_empty());
+    }
+
+    // R1 P2-7: without links, an npx install (its own link included) turns
+    // off and on again and comes back exactly as the CLI made it.
+    #[tokio::test]
+    async fn without_links_an_npx_skill_round_trips() {
+        let mut home = home().await;
+        home.service.links = false;
+        home.npx_install("unslop", "v1");
+        home.rescan().await;
+        round_trip(&home, "unslop").await;
+        assert!(
+            is_link(&home.claude("unslop")),
+            "the CLI's own link is back"
+        );
+        assert!(home.shared("unslop").is_dir());
+        assert!(home.service.list().await.unwrap().disabled.is_empty());
+    }
+
+    async fn synced_service(
+        api: Arc<dyn crate::SkillSyncApi>,
+    ) -> (tempfile::TempDir, tempfile::TempDir, Arc<SkillsService>) {
+        let data = tempfile::tempdir().unwrap();
+        let home_dir = tempfile::tempdir().unwrap();
+        let service = SkillsService::with_layouts(
+            data.path(),
+            HostId::new("host_test"),
+            layouts(home_dir.path()),
+            Some(api),
+        )
+        .await
+        .unwrap();
+        (data, home_dir, Arc::new(service))
+    }
+
+    async fn add_folder(service: &SkillsService, name: &str, body: &str) -> SkillRecord {
+        let source = tempfile::tempdir().unwrap();
+        write_skill(&source.path().join(name), name, body);
+        let summary = service
+            .add(
+                &SkillSource::LocalFolder {
+                    path: source.path().join(name).display().to_string(),
+                },
+                &[],
+                None,
+            )
+            .await
+            .unwrap();
+        service.registry.get(&summary.id).await.unwrap()
+    }
+
+    fn bundle_with(name: &str, body: &str) -> SkillBundle {
+        let dir = tempfile::tempdir().unwrap();
+        write_skill(&dir.path().join(name), name, body);
+        model::read_bundle(&dir.path().join(name)).unwrap()
+    }
+
+    // R2 P1-A (1): a scan that wrote a new version and still holds the
+    // folders (its `emit_changed` has not run) while a sync starts. The sync
+    // snapshots only once the scan is done, so it pushes the new version, and
+    // what it records as pushed is exactly what it sent.
+    #[tokio::test]
+    async fn a_sync_during_a_scan_pushes_what_the_scan_wrote() {
+        let api = Arc::new(CountingApi::default());
+        let (_data, _home, service) =
+            synced_service(Arc::clone(&api) as Arc<dyn crate::SkillSyncApi>).await;
+        let record = add_folder(&service, "lint", "v1").await;
+        service.sync_now().await.unwrap();
+
+        // The scan: holds the folders, writes V2, has not emitted yet.
+        let scan = service.fs.lock().await;
+        let v2 = bundle_with("lint", "v2 from disk");
+        service
+            .registry
+            .update(&record.id, record.revision, &v2, &record.source, Utc::now())
+            .await
+            .unwrap();
+        let syncing = tokio::spawn({
+            let service = Arc::clone(&service);
+            async move { service.sync_now().await }
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        assert!(!syncing.is_finished(), "the snapshot waits for the scan");
+        drop(scan);
+        syncing.await.unwrap().unwrap();
+
+        let pushed = api.last_push.lock().unwrap().clone();
+        assert!(
+            pushed.contains(&(record.id.clone(), v2.version())),
+            "{pushed:?}"
+        );
+        let pushes = api.pushes.load(std::sync::atomic::Ordering::SeqCst);
+        // Nothing is left to push, and nothing was recorded as pushed that
+        // was not sent.
+        service.sync_now().await.unwrap();
+        assert_eq!(api.pushes.load(std::sync::atomic::Ordering::SeqCst), pushes);
+    }
+
+    // R2 P1-A (2): a pulled V2 arrives for a skill this computer changed to
+    // V1′ while the network call was out. Neither is lost: V1′ stays and V2
+    // is a conflict to settle.
+    #[tokio::test]
+    async fn a_pulled_version_meeting_a_local_change_becomes_a_conflict() {
+        let api = Arc::new(GatedApi::new(false, true));
+        let (_data, _home, service) =
+            synced_service(Arc::clone(&api) as Arc<dyn crate::SkillSyncApi>).await;
+        let record = add_folder(&service, "lint", "v1").await;
+        // Another computer's V2, newer by the clock.
+        let remote = bundle_with("lint", "v2 from another computer");
+        let mut vector = rein_protocol::SkillVersionVector::default();
+        vector.clocks.insert("machine-other".into(), 7);
+        api.inner
+            .to_pull
+            .lock()
+            .unwrap()
+            .push(rein_protocol::SkillSyncEntry {
+                skill_id: record.id.clone(),
+                name: "lint".into(),
+                description: remote.manifest.description.clone(),
+                version: remote.version(),
+                manifest: remote.manifest.clone(),
+                files: remote.wire_files(),
+                vector,
+                updated_at: Utc::now() + chrono::Duration::hours(1),
+                deleted: false,
+                expected_etag: None,
+            });
+        let syncing = tokio::spawn({
+            let service = Arc::clone(&service);
+            async move { service.sync_now().await }
+        });
+        api.entered.notified().await;
+        // While the pull is out, the scan picks up an edit (V1′).
+        let local = bundle_with("lint", "v1 edited here");
+        {
+            let _scan = service.fs.lock().await;
+            let current = service.registry.get(&record.id).await.unwrap();
+            service
+                .registry
+                .update(
+                    &record.id,
+                    current.revision,
+                    &local,
+                    &current.source,
+                    Utc::now(),
+                )
+                .await
+                .unwrap();
+        }
+        api.release.notify_one();
+        syncing.await.unwrap().unwrap();
+
+        let after = service.registry.get(&record.id).await.unwrap();
+        assert_eq!(after.version, local.version(), "the local change is kept");
+        let conflicts = service.conflicts().await.unwrap();
+        assert_eq!(conflicts.len(), 1);
+        assert_eq!(conflicts[0].remote_version, remote.version());
+        assert!(
+            service.registry.bundle(&remote.version()).await.is_ok(),
+            "V2 is kept too"
+        );
+    }
+
+    // R2 P1-A (c): an update against a revision that moved on is refused,
+    // never written over.
+    #[tokio::test]
+    async fn an_update_against_a_stale_revision_is_refused() {
+        let (_data, _home, service) =
+            synced_service(Arc::new(CountingApi::default()) as Arc<dyn crate::SkillSyncApi>).await;
+        let record = add_folder(&service, "lint", "v1").await;
+        let first = bundle_with("lint", "first");
+        service
+            .registry
+            .update(
+                &record.id,
+                record.revision,
+                &first,
+                &record.source,
+                Utc::now(),
+            )
+            .await
+            .unwrap();
+        let second = bundle_with("lint", "second");
+        let stale = service
+            .registry
+            .update(
+                &record.id,
+                record.revision,
+                &second,
+                &record.source,
+                Utc::now(),
+            )
+            .await;
+        assert!(matches!(stale, Err(SkillError::Stale(_))));
+        assert_eq!(
+            service.registry.get(&record.id).await.unwrap().version,
+            first.version()
+        );
+    }
+
+    // R2 P2-A: a skill of the same name that did not come from this
+    // skills.sh package is not replaced by adding the package; it is a
+    // conflict, as for any other source.
+    #[tokio::test]
+    async fn adding_a_package_never_replaces_a_skill_from_elsewhere() {
+        let home = home().await;
+        let source = tempfile::tempdir().unwrap();
+        write_skill(
+            &source.path().join("web-design-guidelines"),
+            "web-design-guidelines",
+            "mine",
+        );
+        home.service
+            .add(
+                &SkillSource::LocalFolder {
+                    path: source
+                        .path()
+                        .join("web-design-guidelines")
+                        .display()
+                        .to_string(),
+                },
+                &[],
+                None,
+            )
+            .await
+            .unwrap();
+        let mine = home.skill("web-design-guidelines").await;
+        let bin = tempfile::tempdir().unwrap();
+        home.service.set_npx(Some(fake_npx(bin.path())));
+        let added = home
+            .service
+            .add_package(
+                "vercel-labs/agent-skills",
+                &["web-design-guidelines".to_owned()],
+            )
+            .await;
+        assert!(matches!(added, Err(SkillError::Conflict(_))), "{added:?}");
+        assert_eq!(
+            home.skill("web-design-guidelines").await.version,
+            mine.version
+        );
+        assert_eq!(home.service.conflicts().await.unwrap().len(), 1);
+    }
+
+    // R2 P2-A: adding a package again after its skill was switched off turns
+    // it back on; the folder the CLI just wrote is not set aside.
+    #[tokio::test]
+    async fn re_adding_a_switched_off_package_turns_it_on() {
+        let home = home().await;
+        let bin = tempfile::tempdir().unwrap();
+        home.service.set_npx(Some(fake_npx(bin.path())));
+        let skills = ["web-design-guidelines".to_owned()];
+        let (first, _) = home
+            .service
+            .add_package("vercel-labs/agent-skills", &skills)
+            .await
+            .unwrap();
+        home.service.set_on(&first[0].id, false).await.unwrap();
+        for newer in [false, true] {
+            if newer {
+                home.service.set_on(&first[0].id, false).await.unwrap();
+                std::fs::write(home.path("npx-body"), "Body v2").unwrap();
+            }
+            let (again, _) = home
+                .service
+                .add_package("vercel-labs/agent-skills", &skills)
+                .await
+                .unwrap();
+            seen_once_everywhere(&again[0]);
+            assert!(home.shared("web-design-guidelines").is_dir());
+            assert!(is_link(&home.claude("web-design-guidelines")));
+        }
+        assert!(home.service.conflicts().await.unwrap().is_empty());
+    }
+
+    // R2 P2-B: a scan that is running when a package add starts finishes
+    // before the CLI writes anything, and a rescan never runs while it does.
+    #[tokio::test]
+    async fn a_package_add_waits_for_a_running_scan_and_rescans_wait_for_it() {
+        let home = Arc::new(home().await);
+        let bin = tempfile::tempdir().unwrap();
+        home.service.set_npx(Some(fake_npx(bin.path())));
+        let scan = home.service.fs.lock().await;
+        let adding = tokio::spawn({
+            let home = Arc::clone(&home);
+            async move {
+                home.service
+                    .add_package(
+                        "vercel-labs/agent-skills",
+                        &["web-design-guidelines".to_owned()],
+                    )
+                    .await
+            }
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        assert_eq!(
+            home.service
+                .packages_running
+                .load(std::sync::atomic::Ordering::SeqCst),
+            1
+        );
+        assert!(
+            !home.path("npx-args").exists(),
+            "the CLI waits for the scan that was running"
+        );
+        drop(scan);
+        adding.await.unwrap().unwrap();
+
+        let running = crate::PackageRun::start(&home.service.packages_running);
+        write_skill(&home.shared("half"), "half", "being written");
+        assert!(!home.service.rescan().await.unwrap());
+        assert!(
+            home.service
+                .registry
+                .find_by_name("half")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        drop(running);
+        home.service.rescan().await.unwrap();
+        assert!(
+            home.service
+                .registry
+                .find_by_name("half")
+                .await
+                .unwrap()
+                .is_some()
+        );
+    }
+}

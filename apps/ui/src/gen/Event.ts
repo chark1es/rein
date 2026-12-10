@@ -355,7 +355,19 @@ host: HostId,
 /**
  * When the daemon observed it.
  */
-at: string, } | { "type": "sync_status" } & SkillSyncStatus | { "type": "transport_status" } & TransportStatus | { "type": "memory_changed", 
+at: string, } | { "type": "skill_folder_kept", 
+/**
+ * Host whose folder it is.
+ */
+host: HostId, 
+/**
+ * The skill's name.
+ */
+name: string, 
+/**
+ * Where it could not go back to.
+ */
+path: string, } | { "type": "sync_status" } & SkillSyncStatus | { "type": "transport_status" } & TransportStatus | { "type": "memory_changed", 
 /**
  * The memories that changed; empty when settings changed.
  */

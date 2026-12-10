@@ -23,9 +23,29 @@ All notable changes to rein are recorded here. The format follows
 
 ### Changed
 
+- **Skills: one switch per skill.** The Skills page lists each skill once with a single on/off
+  switch: on, every harness on the computer loads it exactly once; off, none does. Choosing
+  harnesses one by one moved into the skill's details, which also say where each harness reads it
+  from. rein now works with `npx skills`: it reuses the shared `~/.agents/skills` folder, gives
+  Claude Code a link to it (a copy where links don't work), and no longer copies a skill into
+  Codex, OpenCode and Antigravity folders that already read the shared one. Existing extra copies
+  are folded on their own. See [docs/skills.md](docs/skills.md) (ADR-130).
+- **Skills sync on their own.** There is no Sync now button: the daemon syncs a couple of seconds
+  after a change, every few minutes, and after sign-in, backing off while the relay is
+  unreachable. One quiet line says where it stands.
 - **No header on each turn.** Replies in a thread no longer start with a "Claude Code on
   <computer> · 19:48" line. Fork from here moved next to Copy under the reply. While the agent works,
   the line under the reply just says what it is doing ("Thinking"), without the dot and "live".
+
+### Added
+
+- **Add skills from skills.sh.** The Add dialog's first source takes `owner/repo`,
+  `owner/repo@skill`, a GitHub link or a command copied from skills.sh, and runs the real
+  `npx skills add` for you (or downloads with git when Node.js is missing).
+- **Skills appear on their own.** A skill you install in a terminal, and a new version from
+  `npx skills update` or a hand edit, are picked up within a minute and synced.
+- **Duplicates.** The page names a skill a harness loads from more than one folder, shows each
+  folder with its version, and keeps the one you choose; the others are set aside, never deleted.
 
 ### Fixed
 
@@ -33,6 +53,11 @@ All notable changes to rein are recorded here. The format follows
   without its MCP token, so Claude Code reported "Dynamic Client Registration rejected" and Codex,
   OpenCode and ACP agents quietly lost rein's tools. The proxy's settings are now added beside the
   token instead of replacing it, and Claude Code's log warns if a session ever starts without one.
+
+- Turning a harness off for a skill installed with `npx skills` did nothing, and turning it back
+  on failed.
+- rein wrote its marker through Claude Code's link into the `npx skills` folder.
+- Skills imported through a link said no harness used them.
 
 ## 2.4.0 — 2026-12-09
 

@@ -154,6 +154,24 @@ pub struct DaemonBuilder {
     linear_endpoint: Option<String>,
     /// Replaces terminal shell detection; tests gate it.
     shell_detector: Option<crate::terminal::ShellDetector>,
+    /// Which home folder's skill folders the skill service manages.
+    skills_home: SkillsHome,
+}
+
+/// Which skill folders a daemon manages (ADR-130).
+///
+/// Only the production entry point ([`serve`]) manages the person's own
+/// folders. Every other daemon (all the tests) gets a sandbox home under its
+/// data directory, so it can never read, rewrite or set aside a real skill.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum SkillsHome {
+    /// `<data_dir>/skills/home`, with harness env overrides ignored.
+    #[default]
+    Sandbox,
+    /// The person's home folder, with `$CODEX_HOME` and the other overrides.
+    User,
+    /// A given folder as the home, overrides ignored.
+    At(std::path::PathBuf),
 }
 
 impl DaemonBuilder {
@@ -178,7 +196,16 @@ impl DaemonBuilder {
             detect_title_agents: true,
             linear_endpoint: None,
             shell_detector: None,
+            skills_home: SkillsHome::Sandbox,
         }
+    }
+
+    /// Chooses which skill folders the daemon manages. The default is a
+    /// sandbox under the data directory; [`serve`] passes
+    /// [`SkillsHome::User`].
+    pub fn with_skills_home(mut self, home: SkillsHome) -> Self {
+        self.skills_home = home;
+        self
     }
 
     /// Replaces how the terminal shell picker finds installed shells.
@@ -678,11 +705,32 @@ impl DaemonBuilder {
         // `reind login` after the daemon started is seen without a restart.
         let sync_api: Option<Arc<dyn rein_skills::SkillSyncApi>> =
             Some(connect as Arc<dyn rein_skills::SkillSyncApi>);
-        let skills = Arc::new(
-            rein_skills::SkillsService::open(&self.config.data_dir, hosts.local_id(), sync_api)
+        let skills = match &self.skills_home {
+            SkillsHome::User => {
+                rein_skills::SkillsService::open(&self.config.data_dir, hosts.local_id(), sync_api)
+                    .await
+            }
+            SkillsHome::Sandbox => {
+                rein_skills::SkillsService::open_sandbox(
+                    &self.config.data_dir,
+                    hosts.local_id(),
+                    sync_api,
+                    &self.config.data_dir.join("skills").join("home"),
+                )
                 .await
-                .map_err(|error| anyhow::anyhow!("open the skill registry: {error}"))?,
-        );
+            }
+            SkillsHome::At(home) => {
+                rein_skills::SkillsService::open_sandbox(
+                    &self.config.data_dir,
+                    hosts.local_id(),
+                    sync_api,
+                    home,
+                )
+                .await
+            }
+        };
+        let skills =
+            Arc::new(skills.map_err(|error| anyhow::anyhow!("open the skill registry: {error}"))?);
 
         let secure = match self.secure {
             Some(service) => Some(service),
@@ -2117,7 +2165,11 @@ async fn watch_direct_pairing(
 /// The harness registry from `rein-harness` plugs in here once the Claude
 /// adapter lands; this function deliberately contains no fake adapter.
 pub async fn serve(config: Config) -> anyhow::Result<()> {
-    let daemon = DaemonBuilder::new(config).build().await?;
+    // The one place a daemon manages the person's own skill folders.
+    let daemon = DaemonBuilder::new(config)
+        .with_skills_home(SkillsHome::User)
+        .build()
+        .await?;
     let models = daemon.harness_models();
     let restart = daemon.host_updates().restart_signal();
     let bound = daemon.bind().await?;

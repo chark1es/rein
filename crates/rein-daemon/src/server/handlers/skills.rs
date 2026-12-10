@@ -30,7 +30,48 @@ pub(super) fn matches(request: &ClientRequest) -> bool {
             | ClientRequest::SkillsSetManaged { .. }
             | ClientRequest::SkillsSetManagedLabs { .. }
             | ClientRequest::SkillsDisabledAction { .. }
+            | ClientRequest::SkillsSetOn { .. }
+            | ClientRequest::SkillsResolveDuplicate { .. }
+            | ClientRequest::SkillsListPackage { .. }
+            | ClientRequest::SkillsAddPackage { .. }
     )
+}
+
+/// Package requests run the skills CLI (a download, up to minutes), so they
+/// are answered from their own task and the socket keeps serving (ADR-130).
+pub(crate) fn defers_reply(request: &ClientRequest) -> Option<&rein_protocol::HostId> {
+    match request {
+        ClientRequest::SkillsListPackage { host, .. }
+        | ClientRequest::SkillsAddPackage { host, .. } => Some(host),
+        _ => None,
+    }
+}
+
+/// Answers a deferred package request.
+pub(crate) async fn handle_deferred(
+    skills: std::sync::Arc<rein_skills::SkillsService>,
+    request: ClientRequest,
+) -> Result<ResponseBody, ProtoError> {
+    match request {
+        ClientRequest::SkillsListPackage { package, .. } => skills
+            .list_package(&package)
+            .await
+            .map(|entries| ResponseBody::SkillsPackage {
+                package,
+                skills: entries,
+            })
+            .map_err(rein_skills::SkillError::into_proto),
+        ClientRequest::SkillsAddPackage {
+            package,
+            skills: names,
+            ..
+        } => skills
+            .add_package(&package, &names)
+            .await
+            .map(|(skills, tool)| ResponseBody::SkillsPackageAdded { skills, tool })
+            .map_err(rein_skills::SkillError::into_proto),
+        other => Err(crate::server::not_implemented(&other)),
+    }
 }
 
 /// Handles one skills request.
@@ -235,6 +276,41 @@ pub(super) async fn handle(
                 .map(|inventory| ResponseBody::Skills { inventory })
                 .map_err(rein_skills::SkillError::into_proto)
         }
+        ClientRequest::SkillsSetOn { host, skill_id, on } => {
+            if let Some(error) = conn.local_host_error(&host) {
+                return Err(error);
+            }
+            conn.state
+                .skills
+                .set_on(&skill_id, on)
+                .await
+                .map(|skill| ResponseBody::SkillAdded { skill })
+                .map_err(rein_skills::SkillError::into_proto)
+        }
+        ClientRequest::SkillsResolveDuplicate {
+            host,
+            name,
+            keep_path,
+        } => {
+            if let Some(error) = conn.local_host_error(&host) {
+                return Err(error);
+            }
+            conn.state
+                .skills
+                .resolve_duplicate(&name, &keep_path)
+                .await
+                .map(|inventory| ResponseBody::Skills { inventory })
+                .map_err(rein_skills::SkillError::into_proto)
+        }
+        request @ (ClientRequest::SkillsListPackage { .. }
+        | ClientRequest::SkillsAddPackage { .. }) => {
+            if let Some(host) = defers_reply(&request)
+                && let Some(error) = conn.local_host_error(host)
+            {
+                return Err(error);
+            }
+            handle_deferred(std::sync::Arc::clone(&conn.state.skills), request).await
+        }
         other => Err(crate::server::not_implemented(&other)),
     }
 }
@@ -259,6 +335,11 @@ pub(super) fn spawn(conn: &Connection) -> JoinHandle<()> {
                     at: chrono::Utc::now(),
                 },
                 rein_skills::SkillNotice::Sync(status) => Event::SyncStatus(status),
+                rein_skills::SkillNotice::FolderKept { name, path } => Event::SkillFolderKept {
+                    host: host.clone(),
+                    name,
+                    path,
+                },
             };
             Some(ForwardFrame::transient(ServerFrame::Event {
                 seq: last.load(Ordering::Relaxed),
