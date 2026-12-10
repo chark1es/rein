@@ -198,6 +198,7 @@ body {
   position: relative;
   display: inline-flex;
   align-items: center;
+  justify-content: center;
   gap: 6px;
   height: 28px;
   padding: 0 10px;
@@ -5050,8 +5051,6 @@ dl.q-tool-io-in {
   justify-content: space-between;
   padding-left: 56px;
   font-size: 11px;
-  letter-spacing: 0.02em;
-  text-transform: uppercase;
   color: var(--fg-3);
 }
 .q-line-chart-tip {
@@ -8074,6 +8073,8 @@ html.q-scanning #root {
 }
 .q-swap-i {
   grid-area: 1 / 1;
+  justify-self: center;
+  text-align: center;
   visibility: hidden;
 }
 .q-swap-i[data-on] {
