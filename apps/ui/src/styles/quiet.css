@@ -6559,10 +6559,10 @@ dl.q-tool-io-in {
 .q-ph-node.kid {
   padding-left: 36px;
 }
-.q-ph-node.sel {
+.q-ph-li.sel {
   background: var(--accent-soft);
 }
-.dark .q-ph-node.sel {
+.dark .q-ph-li.sel {
   background: color-mix(in oklch, var(--accent-soft) 70%, var(--fill));
 }
 .q-ph-comp {
@@ -6692,6 +6692,9 @@ dl.q-tool-io-in {
   display: flex;
   gap: 10px;
 }
+.q-ph-ask-f > .q-btn {
+  flex: 1;
+}
 .q-ph-scrim {
   position: absolute;
   inset: 0;
@@ -6709,7 +6712,7 @@ dl.q-tool-io-in {
   padding: 12px 14px;
   border-radius: 12px;
   white-space: normal;
-  overflow-wrap: anywhere;
+  overflow-wrap: break-word;
 }
 /* A command on a dark sheet sits in a sunk well, like an approval card's. */
 .dark .q-ph-sheet-cmd {
