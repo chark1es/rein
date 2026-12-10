@@ -124,7 +124,9 @@
     },
     "turnOnFailed": "无法开启 {{name}}。",
     "turnOffFailed": "无法关闭 {{name}}。",
-    "duplicateFailed": "无法处理重复的 {{name}}。"
+    "duplicateFailed": "无法处理重复的 {{name}}。",
+    "folderKept": "{{name}} 在“已移到一旁”中",
+    "folderKeptBody": "{{path}} 现在有另一个文件夹，所以 rein 移到一旁的那个无法放回。等那里空出来后再恢复，或者删除它。"
   },
   "guest": {
     "settingsFailed": "无法更改访客链接",

@@ -126,7 +126,9 @@
     },
     "turnOnFailed": "No se pudo activar {{name}}.",
     "turnOffFailed": "No se pudo desactivar {{name}}.",
-    "duplicateFailed": "No se pudo arreglar el duplicado de {{name}}."
+    "duplicateFailed": "No se pudo arreglar el duplicado de {{name}}.",
+    "folderKept": "{{name}} está en Apartadas",
+    "folderKeptBody": "Ahora hay otra carpeta en {{path}}, así que la que rein apartó no pudo volver. Restáurala cuando ese sitio quede libre o bórrala."
   },
   "guest": {
     "settingsFailed": "No se pudieron cambiar los enlaces de invitado",

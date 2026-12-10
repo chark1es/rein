@@ -124,7 +124,9 @@
     },
     "turnOnFailed": "{{name}} をオンにできませんでした。",
     "turnOffFailed": "{{name}} をオフにできませんでした。",
-    "duplicateFailed": "重複している {{name}} を修正できませんでした。"
+    "duplicateFailed": "重複している {{name}} を修正できませんでした。",
+    "folderKept": "{{name}} は「移動したスキル」にあります",
+    "folderKeptBody": "{{path}} に別のフォルダーがあるため、rein が移動したフォルダーを戻せませんでした。その場所が空いたら元に戻すか、削除してください。"
   },
   "guest": {
     "settingsFailed": "ゲストリンクを変更できませんでした",

@@ -834,6 +834,15 @@ export function applySkillEvent(event: Event): void {
   if (event.type === "sync_status") {
     set({ sync: event });
     if (event.conflicts > 0) void loadSkills({ force: true });
+    return;
+  }
+  if (event.type === "skill_folder_kept") {
+    // A folder the switch set aside could not go back: say where it went.
+    pushToast({
+      title: i18n.t("shell:skills.folderKept", { name: event.name }),
+      description: i18n.t("shell:skills.folderKeptBody", { path: event.path }),
+    });
+    void loadSkills({ force: true });
   }
 }
 

@@ -517,4 +517,18 @@ describe("Skills store", () => {
     expect(await resolveSkillDuplicate("review", "/home/atlas/.agents/skills/review")).toBe(true);
     expect(getSkillsState().inventory?.duplicates).toEqual([]);
   });
+
+  // R2 P2-C: a folder that could not go back is announced, not only logged.
+  it("says where a set-aside folder went when it could not go back", () => {
+    setSkillsRequesterForTests(() => new Promise<never>(() => undefined));
+    applySkillEvent({
+      type: "skill_folder_kept",
+      host: "atlas",
+      name: "notes",
+      path: "/home/atlas/.claude/skills/notes",
+    });
+    const toast = lastToast();
+    expect(toast?.title).toBe("notes is under Moved aside");
+    expect(toast?.description).toContain("/home/atlas/.claude/skills/notes");
+  });
 });

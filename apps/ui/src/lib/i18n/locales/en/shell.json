@@ -125,7 +125,9 @@
     },
     "turnOnFailed": "Couldn't turn {{name}} on.",
     "turnOffFailed": "Couldn't turn {{name}} off.",
-    "duplicateFailed": "Couldn't fix the duplicate {{name}}."
+    "duplicateFailed": "Couldn't fix the duplicate {{name}}.",
+    "folderKept": "{{name}} is under Moved aside",
+    "folderKeptBody": "Another folder is now at {{path}}, so the one rein set aside could not go back. Restore it there once the place is free, or delete it."
   },
   "guest": {
     "settingsFailed": "Guest links could not be changed",
