@@ -263,7 +263,8 @@ body {
     background: var(--danger-soft);
   }
 }
-.q-btn[disabled] {
+.q-btn[disabled],
+.q-btn[aria-disabled="true"] {
   opacity: 0.45;
   cursor: not-allowed;
 }
