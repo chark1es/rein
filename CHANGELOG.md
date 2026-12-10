@@ -17,6 +17,9 @@ All notable changes to rein are recorded here. The format follows
 - **Skills sync on their own.** There is no Sync now button: the daemon syncs a couple of seconds
   after a change, every few minutes, and after sign-in, backing off while the relay is
   unreachable. One quiet line says where it stands.
+- **No header on each turn.** Replies in a thread no longer start with a "Claude Code on
+  <computer> · 19:48" line. Fork from here moved next to Copy under the reply. While the agent works,
+  the line under the reply just says what it is doing ("Thinking"), without the dot and "live".
 
 ### Added
 
@@ -29,6 +32,10 @@ All notable changes to rein are recorded here. The format follows
   folder with its version, and keeps the one you choose; the others are set aside, never deleted.
 
 ### Fixed
+- **Threads routed through a CLIProxyAPI profile have rein's tools again.** The session was started
+  without its MCP token, so Claude Code reported "Dynamic Client Registration rejected" and Codex,
+  OpenCode and ACP agents quietly lost rein's tools. The proxy's settings are now added beside the
+  token instead of replacing it, and Claude Code's log warns if a session ever starts without one.
 
 - Turning a harness off for a skill installed with `npx skills` did nothing, and turning it back
   on failed.

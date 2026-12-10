@@ -1999,14 +1999,6 @@ button.q-att-edit:focus-visible .q-att-edit-badge {
 .q-ph-composer .q-att-tray {
   margin: 0;
 }
-.q-ag-head {
-  display: flex;
-  align-items: center;
-  gap: 7px;
-  font-size: 12px;
-  color: var(--fg-3);
-  margin-bottom: 8px;
-}
 .q-fork-line {
   display: flex;
   align-items: center;
@@ -2092,6 +2084,7 @@ button.q-att-edit:focus-visible .q-att-edit-badge {
 .q-msg:hover .q-msg-act,
 .q-you-msg:hover .q-msg-act,
 .q-msg-act:focus-visible,
+.q-msg-act[aria-expanded="true"],
 .q-msg-act[data-copied] {
   opacity: 1;
 }
@@ -2324,10 +2317,6 @@ button.q-att-edit:focus-visible .q-att-edit-badge {
   .q-viewer-img[data-animate] {
     transition: none;
   }
-}
-.q-ag-head b {
-  color: var(--fg-2);
-  font-weight: 500;
 }
 .q-prose {
   font-size: 14px;

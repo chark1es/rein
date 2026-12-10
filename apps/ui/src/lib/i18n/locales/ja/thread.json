@@ -85,7 +85,6 @@
     "finished": "{{time}} に完了 · {{duration}} · {{tokens}} トークン · 約 {{cost}}"
   },
   "turn": {
-    "onHost": "{{host}} 上",
     "actions": "ターンの操作",
     "forkFromTurn": "このターンからフォーク",
     "forkFromHere": "ここからフォーク",
@@ -106,7 +105,6 @@
     "failed": "ターンが失敗しました。これ以降は実行されていません。",
     "interrupted": "ターンが中断されました。これ以降は実行されていません。",
     "paused": "{{time}} で一時停止 · 再接続すると追いつきます",
-    "live": "{{state}} · ライブ",
     "stopped": {
       "token_limit": "停止：エージェントがトークン上限に達しました。",
       "turn_limit": "停止：エージェントがターンのリクエスト上限に達しました。"
