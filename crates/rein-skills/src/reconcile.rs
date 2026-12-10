@@ -2015,4 +2015,113 @@ printf '[\n {"name": "%s", "status": "installed", "path": "%s"}\n]\n' "$name" "$
                 .is_some()
         );
     }
+
+    // R1 P2-6: a sync does not hold the folders while it talks to the relay,
+    // so the switch never waits on a slow network.
+    #[tokio::test]
+    async fn a_sync_with_nothing_to_apply_never_waits_for_the_folders() {
+        let data = tempfile::tempdir().unwrap();
+        let home_dir = tempfile::tempdir().unwrap();
+        let api = Arc::new(CountingApi::default());
+        let service = SkillsService::with_layouts(
+            data.path(),
+            HostId::new("host_test"),
+            layouts(home_dir.path()),
+            Some(Arc::clone(&api) as Arc<dyn crate::SkillSyncApi>),
+        )
+        .await
+        .unwrap();
+        let held = service.fs.lock().await;
+        let status = tokio::time::timeout(std::time::Duration::from_secs(5), service.sync_now())
+            .await
+            .expect("the sync finished while the folders were busy")
+            .unwrap();
+        assert_eq!(status.state, SkillSyncState::Synced);
+        drop(held);
+    }
+
+    /// A relay whose push waits until the test lets it answer.
+    struct GatedApi {
+        inner: CountingApi,
+        entered: tokio::sync::Notify,
+        release: tokio::sync::Notify,
+        gate: std::sync::atomic::AtomicBool,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::SkillSyncApi for GatedApi {
+        async fn push(
+            &self,
+            request: rein_protocol::SkillSyncPush,
+        ) -> Result<rein_protocol::SkillSyncPushResponse, SkillError> {
+            if self.gate.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                self.entered.notify_one();
+                self.release.notified().await;
+            }
+            self.inner.push(request).await
+        }
+        async fn pull(
+            &self,
+            request: rein_protocol::SkillSyncPull,
+        ) -> Result<rein_protocol::SkillSyncPullResponse, SkillError> {
+            self.inner.pull(request).await
+        }
+    }
+
+    // R1 P2-6: a change made while a sync is out (the folders are free
+    // meanwhile) is still pushed by the next sync.
+    #[tokio::test]
+    async fn a_change_during_a_sync_is_pushed_by_the_next_one() {
+        let data = tempfile::tempdir().unwrap();
+        let home_dir = tempfile::tempdir().unwrap();
+        let api = Arc::new(GatedApi {
+            inner: CountingApi::default(),
+            entered: tokio::sync::Notify::new(),
+            release: tokio::sync::Notify::new(),
+            gate: std::sync::atomic::AtomicBool::new(true),
+        });
+        let service = Arc::new(
+            SkillsService::with_layouts(
+                data.path(),
+                HostId::new("host_test"),
+                layouts(home_dir.path()),
+                Some(Arc::clone(&api) as Arc<dyn crate::SkillSyncApi>),
+            )
+            .await
+            .unwrap(),
+        );
+        let syncing = tokio::spawn({
+            let service = Arc::clone(&service);
+            async move { service.sync_now().await }
+        });
+        api.entered.notified().await;
+        // The push is out; adding a skill does not wait for it.
+        let source = tempfile::tempdir().unwrap();
+        write_skill(&source.path().join("x"), "x", "x");
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            service.add(
+                &SkillSource::LocalFolder {
+                    path: source.path().join("x").display().to_string(),
+                },
+                &[],
+                None,
+            ),
+        )
+        .await
+        .expect("the add did not wait for the relay")
+        .unwrap();
+        api.release.notify_one();
+        syncing.await.unwrap().unwrap();
+        let pushes = || api.inner.pushes.load(std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(pushes(), 1);
+        service.sync_now().await.unwrap();
+        assert_eq!(
+            pushes(),
+            2,
+            "the change made during the first sync is pushed"
+        );
+        service.sync_now().await.unwrap();
+        assert_eq!(pushes(), 2, "and then nothing is left to push");
+    }
 }

@@ -110,6 +110,8 @@ pub struct SkillsService {
     timing: SyncTiming,
     /// skills.sh package adds whose CLI is still running.
     packages_running: std::sync::atomic::AtomicUsize,
+    /// Counts local changes, so a sync knows whether one landed meanwhile.
+    local_changes: std::sync::atomic::AtomicU64,
 }
 
 /// Counts one running package add for as long as it lives.
@@ -244,6 +246,7 @@ impl SkillsService {
             content_keys: Mutex::new(HashMap::new()),
             timing: SyncTiming::default(),
             packages_running: std::sync::atomic::AtomicUsize::new(0),
+            local_changes: std::sync::atomic::AtomicU64::new(0),
         })
     }
 
@@ -1062,7 +1065,10 @@ impl SkillsService {
             }
         };
         let _gate = self.sync_gate.lock().await;
-        let _fs = self.fs.lock().await;
+        // The folders are not locked across the network: the switch and the
+        // dialogs keep working while a slow relay answers. Only applying what
+        // was pulled takes the lock, below.
+        let changes_before = self.local_changes.load(std::sync::atomic::Ordering::SeqCst);
 
         self.set_status(SkillSyncStatus {
             state: SkillSyncState::Syncing,
@@ -1076,6 +1082,11 @@ impl SkillsService {
         let report = sync::sync_now(&self.registry, api.as_ref(), &machine_id, cursor, push).await;
         let status = match report {
             Ok(report) => {
+                let _fs = if report.applied.is_empty() {
+                    None
+                } else {
+                    Some(self.fs.lock().await)
+                };
                 for skill_id in &report.applied {
                     match self.registry.get(skill_id).await {
                         Ok(record) => {
@@ -1097,9 +1108,18 @@ impl SkillsService {
                 }
                 if report.status.state == SkillSyncState::Synced {
                     // What is in the registry now is on the relay (or came
-                    // from it), so nothing needs pushing until it changes.
-                    let after = self.registry.sync_fingerprint().await?;
-                    self.registry.set_state(SYNC_PUSHED_KEY, &after).await?;
+                    // from it), so nothing needs pushing until it changes,
+                    // unless something changed here while the sync ran:
+                    // then the state it pushed is recorded and the change
+                    // is pushed next time.
+                    let quiet = self.local_changes.load(std::sync::atomic::Ordering::SeqCst)
+                        == changes_before;
+                    let pushed = if quiet {
+                        self.registry.sync_fingerprint().await?
+                    } else {
+                        fingerprint
+                    };
+                    self.registry.set_state(SYNC_PUSHED_KEY, &pushed).await?;
                 }
                 if !report.applied.is_empty() {
                     // Not `emit_changed`: what sync applied needs no push.
@@ -1729,6 +1749,8 @@ impl SkillsService {
 
     /// Tells clients the skills changed and wakes the background sync.
     fn emit_changed(&self) {
+        self.local_changes
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let _ = self.notify.send(SkillNotice::Changed);
         self.sync_wake.notify_one();
     }
