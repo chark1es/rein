@@ -17,10 +17,17 @@ export type ResolvedImage =
  * Answers already given, per computer, thread and path. A message that
  * scrolls back into view (the stream is virtualised) or mounts again asks no
  * second time. Failed requests (offline, a timeout) are not kept, so the next
- * mount tries again. Bounded, oldest out.
+ * mount tries again. A file that is missing, too large or not an image may be
+ * fixed by the agent a moment later, so that answer is kept only for
+ * {@link RETRY_UNAVAILABLE_MS}: the next mount or viewer open after it asks
+ * again. Bounded, oldest out.
  */
-const answered = new Map<string, Promise<ResolvedImage>>();
+type Answer = { image: Promise<ResolvedImage>; expiresAt: number };
+const answered = new Map<string, Answer>();
 const MAX_ANSWERED = 300;
+
+/** How long a "missing / too large / not an image" answer is trusted. */
+export const RETRY_UNAVAILABLE_MS = 15_000;
 
 /** The client of the computer a thread lives on, or null when it is not connected. */
 export function threadClient(threadId: string): ReinClient | null {
@@ -35,11 +42,14 @@ function nameOf(path: string): string {
 export function resolveMessageImage(threadId: string, path: string): Promise<ResolvedImage> {
   const key = `${threadId}\u0000${path}`;
   const known = answered.get(key);
-  if (known) return known;
+  if (known && known.expiresAt > Date.now()) return known.image;
+  if (known) answered.delete(key);
   const client = threadClient(threadId);
   // i18n-ignore-next-line: never shown; the image shows its own fallback
   if (!client) return Promise.reject(new Error("The thread's computer is not connected."));
   const { threadId: own } = splitThreadId(threadId);
+  // Trusted until the daemon says the file can't be shown.
+  const entry: { expiresAt: number } = { expiresAt: Number.POSITIVE_INFINITY };
   const pending = client
     .request({ type: "resolve_message_image", thread_id: own, path })
     .then((response): ResolvedImage => {
@@ -47,27 +57,34 @@ export function resolveMessageImage(threadId: string, path: string): Promise<Res
         return { state: "unavailable", reason: "refused", name: nameOf(path) };
       }
       const image = response.image;
-      return image.state === "ready"
-        ? { state: "ready", blob: image.blob }
-        : { state: "unavailable", reason: image.reason, name: image.name };
+      if (image.state === "ready") return { state: "ready", blob: image.blob };
+      if (entry.expiresAt === Number.POSITIVE_INFINITY) {
+        entry.expiresAt = Date.now() + RETRY_UNAVAILABLE_MS;
+      }
+      return { state: "unavailable", reason: image.reason, name: image.name };
     })
     .catch((error: unknown): ResolvedImage => {
       const code = toProtoError(error).code;
       // A refusal is the daemon's answer. Only an older daemon's is kept: a
       // message the daemon has not recorded yet may name the path next time.
       if (code === "forbidden" || code === "not_implemented" || code === "invalid_request") {
-        if (code === "forbidden") answered.delete(key);
+        if (code === "forbidden") forget(key, entry);
         return { state: "unavailable", reason: "refused", name: nameOf(path) };
       }
-      answered.delete(key);
+      forget(key, entry);
       throw error;
     });
-  answered.set(key, pending);
+  answered.set(key, Object.assign(entry, { image: pending }));
   if (answered.size > MAX_ANSWERED) {
     const oldest = answered.keys().next().value;
     if (oldest !== undefined) answered.delete(oldest);
   }
   return pending;
+}
+
+/** Drops `entry` unless a newer request has already replaced it. */
+function forget(key: string, entry: { expiresAt: number }): void {
+  if (answered.get(key) === entry) answered.delete(key);
 }
 
 /** The blob as the image viewer pages it: it shows attachments. */
