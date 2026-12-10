@@ -28,7 +28,19 @@ harness: HarnessKind,
 /**
  * Absolute path that was imported.
  */
-path: string, } | { "type": "connect", 
+path: string, } | { "type": "skills_sh", 
+/**
+ * The package the CLI installed from, e.g. `vercel-labs/agent-skills`.
+ */
+package: string, 
+/**
+ * The skill's name inside the package.
+ */
+skill: string, 
+/**
+ * Path of `SKILL.md` inside the package, from the lock file.
+ */
+skill_path: string | null, } | { "type": "connect", 
 /**
  * Skill id on the synced registry.
  */

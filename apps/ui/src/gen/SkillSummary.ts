@@ -41,4 +41,9 @@ installs: Array<SkillInstallState>,
 /**
  * Number of unresolved conflicts for this skill.
  */
-conflicts: number, };
+conflicts: number, 
+/**
+ * The package the `skills` CLI installed it from, read from its lock
+ * file (`vercel-labs/agent-skills`), whatever source rein recorded.
+ */
+skills_sh: string | null, };

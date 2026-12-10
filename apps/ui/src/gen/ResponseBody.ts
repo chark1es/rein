@@ -115,6 +115,8 @@ import type { SkillDiff } from "./SkillDiff";
 import type { SkillImportPreview } from "./SkillImportPreview";
 import type { SkillInventory } from "./SkillInventory";
 import type { SkillManagedPreview } from "./SkillManagedPreview";
+import type { SkillPackageEntry } from "./SkillPackageEntry";
+import type { SkillPackageTool } from "./SkillPackageTool";
 import type { SkillSummary } from "./SkillSummary";
 import type { SkillSyncStatus } from "./SkillSyncStatus";
 import type { SkippedWorktree } from "./SkippedWorktree";
@@ -591,7 +593,23 @@ preview: SkillManagedPreview, } | { "type": "skill_diff",
 /**
  * Changed files.
  */
-diff: SkillDiff, } | { "type": "skill_sync_status", 
+diff: SkillDiff, } | { "type": "skills_package", 
+/**
+ * Package that was listed.
+ */
+package: string, 
+/**
+ * Its skills, in the package's order.
+ */
+skills: Array<SkillPackageEntry>, } | { "type": "skills_package_added", 
+/**
+ * The skills now in rein.
+ */
+skills: Array<SkillSummary>, 
+/**
+ * What installed them.
+ */
+tool: SkillPackageTool, } | { "type": "skill_sync_status", 
 /**
  * State, counters and conflicts.
  */
