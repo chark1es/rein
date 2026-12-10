@@ -664,6 +664,21 @@ pub enum ClientRequest {
         #[serde(default)]
         thumbnail: bool,
     },
+    /// Copy an image an agent showed in a thread into the blob store.
+    ///
+    /// `path` is the destination of a Markdown image or file link exactly as
+    /// the client parsed it from an assistant message (`/tmp/shot.png`,
+    /// `C:\Users\a\shot.png`, `file:///…`, or workspace-relative). The
+    /// daemon refuses a path that no assistant message of `thread_id` names,
+    /// and anything that is not a regular image file under its size cap
+    /// (ADR-128). The answer names a blob to fetch with [`Self::GetBlob`], so
+    /// the bytes travel the same way an attachment's do.
+    ResolveMessageImage {
+        /// Thread whose assistant messages must name the path.
+        thread_id: ThreadId,
+        /// The Markdown destination as written.
+        path: String,
+    },
     // ------------------------------------------------------------------
     // Terminal, filesystem, MCP, skills, proxy, usage and forge requests.
     // ------------------------------------------------------------------
@@ -2543,6 +2558,7 @@ impl ClientRequest {
             | Self::Subscribe { .. }
             | Self::WatchThreads { .. }
             | Self::GetBlob { .. }
+            | Self::ResolveMessageImage { .. }
             | Self::McpList
             | Self::SkillsList { .. }
             | Self::SkillsConflicts { .. }

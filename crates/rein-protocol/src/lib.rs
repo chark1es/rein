@@ -71,7 +71,10 @@ pub use binary::{
     PTY_INPUT_POSITION_BITS, PTY_INPUT_POSITION_MAX, PTY_INPUT_POSITION_SHIFT, PTY_INPUT_REPLY,
     pty_input_reply_ordinal, pty_input_reply_position, pty_input_reply_seq,
 };
-pub use blob::{Attachment, BlobDownload, BlobInfo, BlobRange, UploadState, UploadTicket};
+pub use blob::{
+    Attachment, BlobDownload, BlobInfo, BlobRange, MessageImage, MessageImageUnavailable,
+    UploadState, UploadTicket,
+};
 pub use client::{ClientFrame, ClientRequest, QueueAction, QueueDirection};
 pub use common::{
     ActivePlacement, AgentState, ApprovalDecision, ApprovalKind, ApprovalOption,
