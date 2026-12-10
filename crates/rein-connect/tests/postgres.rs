@@ -8319,3 +8319,48 @@ async fn a_daemon_without_admin_still_cannot_remove_or_rename_another_device() {
     let (status, _) = send(&state, request(Method::GET, "/v1/me", Some(&second), None)).await;
     assert_eq!(status, StatusCode::OK, "the second computer is untouched");
 }
+
+#[tokio::test]
+#[ignore = "requires REIN_TEST_DATABASE_URL (use ./scripts/test-connect.sh)"]
+async fn rotate_session_does_not_deadlock_on_a_one_connection_pool() {
+    // Regression test: `rotate_session` holds a transaction open while reading
+    // the successor's token scopes. Querying `&self.pool` from inside that
+    // transaction deadlocks whenever `database_max_connections` concurrent
+    // refreshes run (reproduced deterministically with max_connections = 1).
+    let state = test_state_with(|config| {
+        config.database_max_connections = 1;
+    })
+    .await;
+    let phone = actor(&state, ConnectDeviceKind::Mobile, None).await;
+    // Normal rotation.
+    let first = tokio::time::timeout(
+        Duration::from_secs(5),
+        state.store.rotate_session(
+            &state.keystore,
+            &state.config,
+            &state.envelope,
+            &phone.refresh,
+            None,
+            None,
+        ),
+    )
+    .await
+    .expect("rotation must not deadlock on a 1-connection pool")
+    .expect("first rotation");
+    // Grace-window replay also reads scopes inside the same transaction.
+    let replay = tokio::time::timeout(
+        Duration::from_secs(5),
+        state.store.rotate_session(
+            &state.keystore,
+            &state.config,
+            &state.envelope,
+            &phone.refresh,
+            None,
+            None,
+        ),
+    )
+    .await
+    .expect("grace replay must not deadlock on a 1-connection pool")
+    .expect("grace replay");
+    assert_eq!(replay.tokens.refresh_token, first.tokens.refresh_token);
+}

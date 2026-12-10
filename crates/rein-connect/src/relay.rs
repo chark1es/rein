@@ -2041,7 +2041,10 @@ async fn upgrade_inner(
     if approval.is_some() {
         return Err(crate::api::approval_pending_error());
     }
-    let scopes = state.store.device_scopes(device.id).await?;
+    let scopes = state
+        .store
+        .device_scopes_for(device.id, &device.kind)
+        .await?;
     let authed = Authed {
         claims,
         user,
@@ -3216,6 +3219,7 @@ mod tests {
             display_name: None,
             avatar_url: None,
             created_at: Utc::now(),
+            require_device_approval: false,
         };
         let device = DeviceRow {
             id: Uuid::now_v7(),
