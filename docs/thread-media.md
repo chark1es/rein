@@ -22,7 +22,11 @@ slash, or `<C:\path with spaces\a.png>`), `file://` URLs, or relative to the thr
   deletes its temporary file. The app never opens the path itself.
 - Only an image the agent named in this thread is shown, only PNG, JPEG, GIF, WebP, AVIF, BMP or
   SVG whose bytes match, and only up to 20 MB. Anything else shows its file name and why ("Not
-  found on its computer", "Too large to show", "Not an image rein can show").
+  found on its computer", "Too large to show", "Not an image rein can show"). The app asks again
+  15 seconds later at the earliest (when the message is shown again or the viewer opens), so an
+  image the agent writes or shrinks after its reply appears.
+- A path written with `.` or `..` (`/a/../b.png`) is never shown, and a symlink the agent made on
+  the way, to the folder or to the file, only leads to a file the thread also names.
 - A web image (`https://…`) is left as it was.
 - Guest links show the agent's text as written; they do not load these images.
 

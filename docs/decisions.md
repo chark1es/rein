@@ -8504,10 +8504,22 @@ thread (a phone, the web app through the relay).
   `GetThread` and `GetBlob`). The daemon serves a path only when an assistant message of that
   thread names it, as a Markdown image, link or reference definition; it reads the thread's
   completed assistant messages (incrementally, cached for 32 threads) and compares paths after
-  folding spellings (`/` or `\` and case on a drive, `.` and `..`, percent-encoding, `file://`).
-  A path no message names is refused as `forbidden`, as is one in another thread. Only a regular
-  file is read; a directory is "not an image". A final symlink is followed only to a file the
-  thread also names. Only PNG, JPEG, GIF, WebP, AVIF, BMP and SVG are served, and the bytes must
+  folding spellings (`/` or `\` and case on a drive, repeated separators, percent-encoding,
+  `file://`). A path no message names is refused as `forbidden`, as is one in another thread.
+- **No `.` or `..`, and symlinks must land on a named path.** `..` is never folded as text: the OS
+  resolves it after following the symlinks before it, so `/A/l/../shot.png` is `/B/shot.png` when
+  `/A/l` leads to `/B/inner`, while the text folds to the named `/A/shot.png`. A path with a `.`
+  or `..` segment is neither counted as named nor served, on every platform. After
+  `canonicalize`, the real path must be the requested one or another path the thread names. The
+  one exception is a difference no symlink of the agent's made: macOS's root-owned `/tmp` ->
+  `/private/tmp` and `/var` links, and Windows 8.3 short names (`RUNNER~1`), where comparing the
+  canonical path alone would refuse every screenshot in the temp folder. Any other symlink on the
+  way (a directory in the middle, or the file itself) must lead to a path the thread also names.
+- **One open, checks on the handle.** The canonical path is opened once (on unix with
+  `O_NOFOLLOW`, so a last component swapped for a symlink is refused, and `O_NONBLOCK`, so a FIFO
+  cannot hold a blocking-pool thread waiting for a writer). Its handle's metadata must be a regular
+  file within the cap, and the read goes through `take(cap + 1)`, so a file that grows after the
+  check is refused rather than read whole. A directory is "not an image". Only PNG, JPEG, GIF, WebP, AVIF, BMP and SVG are served, and the bytes must
   match the extension (SVG by its leading markup). A path may be outside the workspace (agents
   save screenshots to `%TEMP%` and `/tmp`); the "named by the agent in this thread" rule is what
   allows that. Network paths (`\\server\share`, `file://server/…`) and `~` paths are never read.
@@ -8526,7 +8538,9 @@ thread (a phone, the web app through the relay).
   destinations as written (CommonMark would read the `\.` in `C:\me\.cache` as an escape), and the
   URL policy keeps drive and `file:` URLs that react-markdown would empty. Answers are remembered
   per computer, thread and path, so a message scrolling back into the virtualised stream asks
-  nothing.
+  nothing. A ready image is kept for the session; "missing", "too large" and "not an image" are
+  kept for 15 s only, so the next mount or viewer open after that asks again and an image the
+  agent writes after its reply appears.
 - **File references.** A link to a local path (absolute, `file://` or workspace-relative, with
   `:line`, `:line:col`, `#L42` or `#L42-L50`) renders as an inline reference: a file glyph and the
   link text, or the file name and line when the text is just the path, and the full path in a
