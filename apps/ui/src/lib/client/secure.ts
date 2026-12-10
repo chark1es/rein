@@ -44,11 +44,20 @@ const PENDING_KEY = "rein.secure.pending";
 const SESSION_KEY = "rein.secure.session";
 const PAIRING_URI_KEY = "rein.secure.pairing-uri";
 
+const textEncoder = new TextEncoder();
+
 /**
  * How often the wasm core runs probes, retransmits, delayed acks and path
- * selection while frames move (or the session is still being set up).
+ * selection while frames move (or the session is still being set up), when
+ * running against a core that does not expose `next_deadline`.
  */
 const TICK_MS = 50;
+
+/**
+ * Shortest gap between two engine ticks when sleeping until
+ * `wasm.next_deadline` (matches `rein_transport::client::ClientConfig`).
+ */
+const MIN_TICK_GAP_MS = 25;
 
 /**
  * The tick with no frames moving: the engine's probe interval, so a path is
@@ -355,6 +364,10 @@ export class SecureTransport implements Transport {
   private timer: ReturnType<typeof setTimeout> | null = null;
   /** The delay the pending tick was set with. */
   private timerDelay = 0;
+  /** The `nowMs()` target of the pending engine-deadline timer. */
+  private timerDeadline = 0;
+  /** When `wasm.tick` last ran, used to enforce `MIN_TICK_GAP_MS`. */
+  private lastTickAt = 0;
   /** When a frame last went out or came in. */
   private lastTrafficAt = 0;
   private sessionId: string | null = null;
@@ -420,11 +433,12 @@ export class SecureTransport implements Transport {
     if (!this.wasm) throw new ReinRequestError(clientProto("internal", "transportStarting"));
     this.noteTraffic();
     if (typeof data === "string") {
-      this.wasm.send(new TextEncoder().encode(data), false, nowMs());
-      return;
+      this.wasm.send(textEncoder.encode(data), false, nowMs());
+    } else {
+      const bytes = data instanceof Uint8Array ? data : new Uint8Array(data);
+      this.wasm.send(bytes, true, nowMs());
     }
-    const bytes = data instanceof Uint8Array ? data : new Uint8Array(data);
-    this.wasm.send(bytes, true, nowMs());
+    this.syncEngineTick();
   }
 
   /**
@@ -442,7 +456,9 @@ export class SecureTransport implements Transport {
       this.wasm.redial_now(nowMs());
     } catch (error) {
       this.reportFailure(error);
+      return;
     }
+    this.syncEngineTick();
   }
 
   /**
@@ -485,6 +501,7 @@ export class SecureTransport implements Transport {
     this.registerPath(index, path);
     this.replacement = { index, of };
     this.dial(index);
+    this.syncEngineTick();
   }
 
   /**
@@ -542,6 +559,7 @@ export class SecureTransport implements Transport {
     } catch {
       // The engine may already be closed.
     }
+    this.syncEngineTick();
   }
 
   private clearResumeRace(): void {
@@ -650,6 +668,7 @@ export class SecureTransport implements Transport {
 
       this.openSockets();
       this.noteTraffic();
+      this.syncEngineTick();
       this.stopWatching = this.options.remote?.watchPaths?.(() => this.reconcilePaths()) ?? null;
     } catch (error) {
       this.reportFailure(error);
@@ -932,6 +951,7 @@ export class SecureTransport implements Transport {
       }
       // A new path probes and handshakes on the core's tick: tick fast.
       this.noteTraffic();
+      this.syncEngineTick();
       const queued = this.outbound[index]?.splice(0) ?? [];
       for (const packet of queued) this.sendPathPacket(index, socket, packet);
     };
@@ -984,6 +1004,7 @@ export class SecureTransport implements Transport {
     } catch {
       // The engine may already be closed.
     }
+    this.syncEngineTick();
     // Before a session exists nothing re-dials: when every socket is gone
     // the attempt is over and `ReinClient` retries it.
     const live = this.livePaths();
@@ -1025,6 +1046,7 @@ export class SecureTransport implements Transport {
     } catch {
       // The engine may already be closed.
     }
+    this.syncEngineTick();
     if (this.notifiedClose || this.lastStatus?.active) return;
     // With a session, the engine re-dials the relay in 0–3 s and resumes it:
     // stay open (and keep `ReinClient`'s session) and say why it is degraded.
@@ -1083,6 +1105,7 @@ export class SecureTransport implements Transport {
     if (!latest || latest.length === 0 || !this.wasm || this.notifiedClose) return;
     const same = (a: PathConfig, b: PathConfig) =>
       a.kind === b.kind && (a.kind === "relay" || a.endpoint === b.endpoint);
+    let mutated = false;
     for (const index of this.livePaths()) {
       const path = this.paths[index];
       if (!path || latest.some((candidate) => same(candidate, path))) continue;
@@ -1090,6 +1113,7 @@ export class SecureTransport implements Transport {
       this.retireSocket(index);
       this.closedPaths.delete(index);
       this.pathFailures[index] = null;
+      mutated = true;
       try {
         this.wasm.remove_path(index, nowMs());
       } catch {
@@ -1108,9 +1132,11 @@ export class SecureTransport implements Transport {
       } catch {
         continue;
       }
+      mutated = true;
       this.registerPath(index, candidate);
       this.dial(index);
     }
+    if (mutated) this.syncEngineTick();
   }
 
   /** Sets up the per-path state of a path the engine just added. */
@@ -1174,9 +1200,7 @@ export class SecureTransport implements Transport {
 
   private sendRelayOpen(index: number, socket: WebSocket): void {
     const machineId = this.options.remote?.machineId ?? "";
-    const payload = encodeBase64Url(
-      new TextEncoder().encode(JSON.stringify({ machine_id: machineId })),
-    );
+    const payload = encodeBase64Url(textEncoder.encode(JSON.stringify({ machine_id: machineId })));
     try {
       socket.send(
         JSON.stringify({ conn_id: this.relayConnIds[index] ?? "", kind: "open", payload }),
@@ -1266,11 +1290,7 @@ export class SecureTransport implements Transport {
           this.reportPathError(index, { kind: "relayBadPayload" });
           return;
         }
-        const buffer = bytes.buffer.slice(
-          bytes.byteOffset,
-          bytes.byteOffset + bytes.byteLength,
-        ) as ArrayBuffer;
-        this.receive(index, buffer);
+        this.receive(index, bytes);
         break;
       }
       case "close":
@@ -1305,22 +1325,28 @@ export class SecureTransport implements Transport {
     return null;
   }
 
-  private receive(index: number, data: ArrayBuffer): void {
+  private receive(index: number, data: ArrayBuffer | Uint8Array): void {
     this.inbound[index] = (this.inbound[index] ?? 0) + 1;
+    const bytes = data instanceof Uint8Array ? data : new Uint8Array(data);
     try {
-      this.wasm?.receive(index, new Uint8Array(data), nowMs());
+      this.wasm?.receive(index, bytes, nowMs());
     } catch (error) {
       // A malformed or unauthenticated packet fails only its own path inside
       // the engine; the session goes on over the others (or a re-dial).
       if (!this.established) this.reportFailure(error);
+      return;
     }
+    this.syncEngineTick();
   }
 
   private tick(): void {
     this.timer = null;
+    this.timerDeadline = 0;
     if (!this.wasm) return;
+    const now = nowMs();
+    this.lastTickAt = now;
     try {
-      this.wasm.tick(nowMs());
+      this.wasm.tick(now);
     } catch (error) {
       this.reportFailure(error);
       return;
@@ -1331,10 +1357,14 @@ export class SecureTransport implements Transport {
   }
 
   /**
-   * Sets the next tick: fast while frames move or the session is being set
-   * up, slower when quiet, slower still while the page is hidden.
+   * Sets the next tick: driven by `wasm.next_deadline` when available
+   * (ADR-127), otherwise falling back to fast/idle/hidden polling.
    */
   private scheduleTick(): void {
+    if (this.wasm && typeof this.wasm.next_deadline === "function") {
+      this.syncEngineTick();
+      return;
+    }
     if (this.timer !== null) return;
     this.timerDelay = nextTickDelay({
       established: this.established,
@@ -1344,10 +1374,43 @@ export class SecureTransport implements Transport {
     this.timer = setTimeout(() => this.tick(), this.timerDelay);
   }
 
+  /**
+   * Aligns the browser timer with `wasm.next_deadline(now)` so an idle tab
+   * sleeps until the engine actually has work instead of waking every 250 ms
+   * (ADR-127). Must only be called outside wasm callbacks so `wasm` is never
+   * re-entered recursively.
+   */
+  private syncEngineTick(): void {
+    if (!this.wasm || this.notifiedClose || this.closedByUs) return;
+    if (typeof this.wasm.next_deadline !== "function") return;
+    const now = nowMs();
+    let deadline: number | undefined;
+    try {
+      deadline = this.wasm.next_deadline(now);
+    } catch {
+      return;
+    }
+    if (deadline === undefined) {
+      this.stopTimer();
+      return;
+    }
+    const floor = this.lastTickAt > 0 ? this.lastTickAt + MIN_TICK_GAP_MS : now;
+    const target = Math.max(deadline, floor);
+    const delay = Math.max(0, Math.ceil(target - now));
+    if (this.timer !== null && Math.abs(target - this.timerDeadline) < 5) return;
+    this.stopTimer();
+    this.timerDeadline = target;
+    this.timerDelay = delay;
+    this.timer = setTimeout(() => this.tick(), delay);
+  }
+
   /** A frame went out or came in: ticks come fast again, from now. */
   private noteTraffic(): void {
     this.lastTrafficAt = nowMs();
     if (!this.wasm || this.notifiedClose || this.closedByUs) return;
+    // When deadline-driven, the outer call into wasm invokes `syncEngineTick()`
+    // as soon as wasm returns (never re-enter wasm from inside a callback).
+    if (typeof this.wasm.next_deadline === "function") return;
     if (this.timer !== null && this.timerDelay <= TICK_MS) return;
     this.stopTimer();
     this.scheduleTick();
@@ -1503,6 +1566,7 @@ export class SecureTransport implements Transport {
       // Already freed.
     }
     this.wasm = null;
+    this.lastTickAt = 0;
     this.engineClosed = false;
     this.established = false;
     this.resumeAttempted = false;
@@ -1563,6 +1627,7 @@ export class SecureTransport implements Transport {
       clearTimeout(this.timer);
       this.timer = null;
     }
+    this.timerDeadline = 0;
   }
 
   private persistSession(session: StoredSession): void {

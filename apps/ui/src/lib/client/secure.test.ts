@@ -64,6 +64,9 @@ type FakeCore = {
 };
 
 const cores = vi.hoisted(() => [] as FakeCore[]);
+const deadlineMode = vi.hoisted(() => ({
+  fn: null as ((nowMs: number) => number | undefined) | null,
+}));
 
 vi.mock("@/gen/transport-wasm/rein_transport_wasm", () => ({
   connect: (json: string) => {
@@ -78,7 +81,7 @@ vi.mock("@/gen/transport-wasm/rein_transport_wasm", () => ({
       core.callbacks[name] = callback;
     };
     let pathCount = core.config.paths?.length ?? 0;
-    return {
+    const base = {
       status_json: () => "{}",
       send: record("send"),
       tick: () => {
@@ -107,6 +110,13 @@ vi.mock("@/gen/transport-wasm/rein_transport_wasm", () => ({
       close: record("close"),
       free: () => undefined,
     };
+    if (deadlineMode.fn) {
+      return {
+        ...base,
+        next_deadline: (now: number) => deadlineMode.fn?.(now),
+      };
+    }
+    return base;
   },
   generate_identity: () => {
     identities.count += 1;
@@ -946,6 +956,53 @@ describe("secure transport on resume (ADR-113)", () => {
       } finally {
         vi.useRealTimers();
         vi.unstubAllGlobals();
+      }
+    });
+  });
+
+  it("sleeps until wasm.next_deadline instead of polling at the idle interval", async () => {
+    await withSockets(async () => {
+      try {
+        vi.useFakeTimers({
+          toFake: [
+            "setTimeout",
+            "clearTimeout",
+            "setInterval",
+            "clearInterval",
+            "Date",
+            "performance",
+          ],
+        });
+        let relativeDeadline: number | undefined = 5_000;
+        deadlineMode.fn = (now: number) =>
+          relativeDeadline === undefined ? undefined : now + relativeDeadline;
+
+        const { transport, core } = await established("test.tick.deadline");
+        expect(transport.tickDelayForTests()).toBe(5_000);
+
+        // Over 60 seconds idle, the adapter wakes at most every 5 seconds
+        // (12 ticks) rather than 4 times a second (240 ticks).
+        const before = core.ticks;
+        await vi.advanceTimersByTimeAsync(60_000);
+        expect(core.ticks - before).toBe(12);
+
+        // Sending a frame that moves the engine's deadline earlier (e.g. a
+        // 40 ms delayed ack / retransmit) reschedules the timer immediately.
+        relativeDeadline = 40;
+        transport.send("{}");
+        expect(transport.tickDelayForTests()).toBe(40);
+        await vi.advanceTimersByTimeAsync(40);
+        expect(core.ticks - before).toBe(13);
+
+        // An undefined deadline (closed engine) disarms the timer completely.
+        relativeDeadline = undefined;
+        transport.send("{}");
+        expect(transport.tickDelayForTests()).toBeNull();
+
+        transport.close();
+      } finally {
+        deadlineMode.fn = null;
+        vi.useRealTimers();
       }
     });
   });
