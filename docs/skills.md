@@ -98,7 +98,10 @@ over the slot `<root>/<skill>` of every root:
 - Off removes only what rein placed. Someone else's folder (the skills CLI's,
   or the person's) is **set aside**, restorably, only to hide the skill from a
   harness it is off for, and turning the skill on puts it back. Off, on, off,
-  on round-trips for every kind of folder without an error or a lost byte.
+  on round-trips for every kind of folder without an error or a lost byte. If
+  a new folder took the old one's place meanwhile, the set-aside original is
+  listed under **Moved aside** instead (restore it once the place is free, or
+  delete it); it is never left hidden.
 - OpenCode reads Claude Code's folder, so a skill on for Claude Code is visible
   to OpenCode even when OpenCode is off; the dialog says so.
 
@@ -134,6 +137,20 @@ detected harness reads:
   other copies are rewritten, and sync pushes it. Several folders changed in
   different ways are left for the person (they show as duplicates). A folder
   holding a version the registry *had* is stale, not an edit.
+
+While `npx skills add` is running from the Add dialog the scan waits, so it
+never imports a half-written folder. Adding a package again after it moved on
+updates the skill (the CLI already rewrote its folder); it is not a conflict.
+
+Only the production daemon (`reind serve`) manages the person's own folders.
+Any other daemon, every test included, gets a sandbox home under its data
+directory (`<data_dir>/skills/home`) with `$CODEX_HOME` and the other
+overrides ignored, so it never reads or moves a real skill folder
+(`DaemonBuilder::with_skills_home`).
+
+The scan's only write to a folder rein did not make, other than setting it
+aside for a harness the skill is off for, is removing the `.rein-managed`
+marker an older rein wrote into the shared folder through a link.
 
 The **Find existing** review is still there for folders under another name and
 for conflicts; plain new skills no longer need it.
@@ -282,7 +299,10 @@ since the last successful sync; otherwise the sync only pulls. Signed out it
 waits; offline it retries after 30 seconds, doubling up to 10 minutes; a sync the
 secret scanner blocked is retried only when something changes. The page shows
 one status line ("Synced 2 minutes ago", "Waiting for the first sync", the
-signed-out explanation, "Sync paused: …") and no button. `SkillsSyncNow` stays
+signed-out explanation, "Sync paused: …") and no button. A sync does not hold
+the skill folders while it talks to the relay, so the switch never waits on
+the network; only placing what was pulled takes them. A change made while a
+sync is out is pushed by the next one. `SkillsSyncNow` stays
 in the protocol for older clients.
 
 `SkillsSyncNow` always returns a status. Skill sync runs under the **daemon's**

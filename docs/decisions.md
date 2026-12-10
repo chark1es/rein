@@ -8530,3 +8530,11 @@ ran only from a button.
   duplicate) settles it.
 - Managed mode (ADR-076) stays Labs-only and unchanged in scope; its sweep reads ownership from
   the placements and treats a link into the shared folder of a registry skill as rein's.
+
+**Amendment (review round 1).** Only `reind serve` manages the person's own skill folders
+(`SkillsHome::User`); every other daemon builder, all tests included, gets a sandbox home under its
+data directory with the harness environment overrides ignored, so a test can never read, rewrite
+or set aside a real skill. A folder the switch set aside whose place is taken when the skill is
+turned on is handed to Moved aside rather than left hidden. The scan waits while a skills.sh add
+is writing; re-adding a package that moved on is an update. A sync takes the folder lock only to
+place what it pulled, and a change made during a sync is pushed by the next.
