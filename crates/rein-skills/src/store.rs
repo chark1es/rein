@@ -352,24 +352,31 @@ impl Registry {
         })
     }
 
-    /// Replaces the current version of an existing row.
+    /// Replaces the current version of an existing row, only if the row is
+    /// still at `expected_revision` (the revision the caller read). A row
+    /// that changed meanwhile is not overwritten: the call fails with
+    /// [`SkillError::Stale`] and the caller records a conflict instead.
     pub async fn update(
         &self,
         id: &str,
+        expected_revision: i64,
         bundle: &SkillBundle,
         source: &SkillSource,
         now: DateTime<Utc>,
     ) -> Result<SkillRecord, SkillError> {
         let existing = self.get(id).await?;
+        if existing.revision != expected_revision {
+            return Err(SkillError::Stale(id.to_owned()));
+        }
         let version = self.store_version(bundle, now).await?;
         let manifest_json = serde_json::to_string(&bundle.manifest)?;
         let source_json = serde_json::to_string(source)?;
         let revision = existing.revision + 1;
-        sqlx::query(
+        let written = sqlx::query(
             "UPDATE skill_skills
                 SET name = ?, description = ?, latest_version = ?, source_json = ?,
                     manifest_json = ?, revision = ?, updated_at = ?
-              WHERE id = ?",
+              WHERE id = ? AND revision = ? AND deleted = 0",
         )
         .bind(&bundle.manifest.name)
         .bind(&bundle.manifest.description)
@@ -379,8 +386,12 @@ impl Registry {
         .bind(revision)
         .bind(now.to_rfc3339())
         .bind(id)
+        .bind(expected_revision)
         .execute(&self.pool)
         .await?;
+        if written.rows_affected() == 0 {
+            return Err(SkillError::Stale(id.to_owned()));
+        }
         // The version it replaces is history too: a folder still holding it
         // is stale, not a new edit.
         self.record_version(id, &existing.version, &existing.manifest, now)
@@ -664,11 +675,13 @@ impl Registry {
         Ok(row.is_some())
     }
 
-    /// A digest of every row's id, revision, version and tombstone: it
+    /// A digest of every row's id, revision, version and tombstone, the same
+    /// as [`crate::sync::fingerprint_of`] over a push of this state: it
     /// changes exactly when there is something new to push.
     pub async fn sync_fingerprint(&self) -> Result<String, SkillError> {
         let rows: Vec<(String, i64, String, i64)> = sqlx::query_as(
-            "SELECT id, revision, latest_version, deleted FROM skill_skills ORDER BY id",
+            "SELECT id, revision, latest_version, deleted FROM skill_skills
+              ORDER BY id, revision, latest_version, deleted",
         )
         .fetch_all(&self.pool)
         .await?;
@@ -946,7 +959,13 @@ mod tests {
 
         let two = bundle(source.path(), "demo", "two");
         let updated = registry
-            .update(&record.id, &two, &record.source, Utc::now())
+            .update(
+                &record.id,
+                record.revision,
+                &two,
+                &record.source,
+                Utc::now(),
+            )
             .await
             .unwrap();
         assert_eq!(updated.revision, 2);

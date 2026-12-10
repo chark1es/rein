@@ -276,6 +276,7 @@ async fn two_registries_sync_a_skill_and_surface_a_concurrent_edit() {
     registry_b
         .update(
             &record.id,
+            record.revision,
             &two,
             &rein_protocol::SkillSource::LocalFolder {
                 path: "/skills/demo".into(),

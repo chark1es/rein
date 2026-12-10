@@ -521,11 +521,31 @@ impl SkillsService {
             _ => record.source.clone(),
         };
         tracing::info!(skill = %record.name, path = %entry.path.display(), "picked up a new version from disk");
-        let updated = self
+        match self
             .registry
-            .update(&record.id, &bundle, &source, Utc::now())
-            .await?;
-        Ok(Some(updated))
+            .update(&record.id, record.revision, &bundle, &source, Utc::now())
+            .await
+        {
+            Ok(updated) => Ok(Some(updated)),
+            // The row changed after it was read (another version arrived):
+            // the edit on disk is kept as a conflict, not written over it.
+            Err(SkillError::Stale(_)) => {
+                let current = self.registry.get(&record.id).await?;
+                self.registry
+                    .record_conflict(
+                        &current.id,
+                        &current.name,
+                        Some(&current.version),
+                        &bundle,
+                        &source,
+                        "the skill changed on disk while another version arrived",
+                        Utc::now(),
+                    )
+                    .await?;
+                Ok(None)
+            }
+            Err(error) => Err(error),
+        }
     }
 
     /// Brings one skill's folders in line. The caller holds the folder lock.
@@ -1788,6 +1808,10 @@ printf '[\n {"name": "%s", "status": "installed", "path": "%s"}\n]\n' "$name" "$
     struct CountingApi {
         pushes: std::sync::atomic::AtomicUsize,
         pulls: std::sync::atomic::AtomicUsize,
+        /// The (skill, version) pairs of the last push.
+        last_push: std::sync::Mutex<Vec<(String, String)>>,
+        /// What the next pull returns.
+        to_pull: std::sync::Mutex<Vec<rein_protocol::SkillSyncEntry>>,
     }
 
     #[async_trait::async_trait]
@@ -1798,6 +1822,11 @@ printf '[\n {"name": "%s", "status": "installed", "path": "%s"}\n]\n' "$name" "$
         ) -> Result<rein_protocol::SkillSyncPushResponse, SkillError> {
             self.pushes
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            *self.last_push.lock().unwrap() = request
+                .entries
+                .iter()
+                .map(|entry| (entry.skill_id.clone(), entry.version.clone()))
+                .collect();
             Ok(rein_protocol::SkillSyncPushResponse {
                 accepted: request
                     .entries
@@ -1822,7 +1851,7 @@ printf '[\n {"name": "%s", "status": "installed", "path": "%s"}\n]\n' "$name" "$
         ) -> Result<rein_protocol::SkillSyncPullResponse, SkillError> {
             self.pulls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             Ok(rein_protocol::SkillSyncPullResponse {
-                entries: Vec::new(),
+                entries: std::mem::take(&mut *self.to_pull.lock().unwrap()),
                 conflicts: Vec::new(),
                 etag: Some("e1".into()),
                 server_time: Utc::now(),
@@ -2016,36 +2045,25 @@ printf '[\n {"name": "%s", "status": "installed", "path": "%s"}\n]\n' "$name" "$
         );
     }
 
-    // R1 P2-6: a sync does not hold the folders while it talks to the relay,
-    // so the switch never waits on a slow network.
-    #[tokio::test]
-    async fn a_sync_with_nothing_to_apply_never_waits_for_the_folders() {
-        let data = tempfile::tempdir().unwrap();
-        let home_dir = tempfile::tempdir().unwrap();
-        let api = Arc::new(CountingApi::default());
-        let service = SkillsService::with_layouts(
-            data.path(),
-            HostId::new("host_test"),
-            layouts(home_dir.path()),
-            Some(Arc::clone(&api) as Arc<dyn crate::SkillSyncApi>),
-        )
-        .await
-        .unwrap();
-        let held = service.fs.lock().await;
-        let status = tokio::time::timeout(std::time::Duration::from_secs(5), service.sync_now())
-            .await
-            .expect("the sync finished while the folders were busy")
-            .unwrap();
-        assert_eq!(status.state, SkillSyncState::Synced);
-        drop(held);
-    }
-
     /// A relay whose push waits until the test lets it answer.
     struct GatedApi {
         inner: CountingApi,
         entered: tokio::sync::Notify,
         release: tokio::sync::Notify,
         gate: std::sync::atomic::AtomicBool,
+        gate_pull: std::sync::atomic::AtomicBool,
+    }
+
+    impl GatedApi {
+        fn new(gate_push: bool, gate_pull: bool) -> Self {
+            Self {
+                inner: CountingApi::default(),
+                entered: tokio::sync::Notify::new(),
+                release: tokio::sync::Notify::new(),
+                gate: std::sync::atomic::AtomicBool::new(gate_push),
+                gate_pull: std::sync::atomic::AtomicBool::new(gate_pull),
+            }
+        }
     }
 
     #[async_trait::async_trait]
@@ -2064,6 +2082,13 @@ printf '[\n {"name": "%s", "status": "installed", "path": "%s"}\n]\n' "$name" "$
             &self,
             request: rein_protocol::SkillSyncPull,
         ) -> Result<rein_protocol::SkillSyncPullResponse, SkillError> {
+            if self
+                .gate_pull
+                .swap(false, std::sync::atomic::Ordering::SeqCst)
+            {
+                self.entered.notify_one();
+                self.release.notified().await;
+            }
             self.inner.pull(request).await
         }
     }
@@ -2074,12 +2099,7 @@ printf '[\n {"name": "%s", "status": "installed", "path": "%s"}\n]\n' "$name" "$
     async fn a_change_during_a_sync_is_pushed_by_the_next_one() {
         let data = tempfile::tempdir().unwrap();
         let home_dir = tempfile::tempdir().unwrap();
-        let api = Arc::new(GatedApi {
-            inner: CountingApi::default(),
-            entered: tokio::sync::Notify::new(),
-            release: tokio::sync::Notify::new(),
-            gate: std::sync::atomic::AtomicBool::new(true),
-        });
+        let api = Arc::new(GatedApi::new(true, false));
         let service = Arc::new(
             SkillsService::with_layouts(
                 data.path(),
@@ -2159,5 +2179,186 @@ printf '[\n {"name": "%s", "status": "installed", "path": "%s"}\n]\n' "$name" "$
         );
         assert!(home.shared("unslop").is_dir());
         assert!(home.service.list().await.unwrap().disabled.is_empty());
+    }
+
+    async fn synced_service(
+        api: Arc<dyn crate::SkillSyncApi>,
+    ) -> (tempfile::TempDir, tempfile::TempDir, Arc<SkillsService>) {
+        let data = tempfile::tempdir().unwrap();
+        let home_dir = tempfile::tempdir().unwrap();
+        let service = SkillsService::with_layouts(
+            data.path(),
+            HostId::new("host_test"),
+            layouts(home_dir.path()),
+            Some(api),
+        )
+        .await
+        .unwrap();
+        (data, home_dir, Arc::new(service))
+    }
+
+    async fn add_folder(service: &SkillsService, name: &str, body: &str) -> SkillRecord {
+        let source = tempfile::tempdir().unwrap();
+        write_skill(&source.path().join(name), name, body);
+        let summary = service
+            .add(
+                &SkillSource::LocalFolder {
+                    path: source.path().join(name).display().to_string(),
+                },
+                &[],
+                None,
+            )
+            .await
+            .unwrap();
+        service.registry.get(&summary.id).await.unwrap()
+    }
+
+    fn bundle_with(name: &str, body: &str) -> SkillBundle {
+        let dir = tempfile::tempdir().unwrap();
+        write_skill(&dir.path().join(name), name, body);
+        model::read_bundle(&dir.path().join(name)).unwrap()
+    }
+
+    // R2 P1-A (1): a scan that wrote a new version and still holds the
+    // folders (its `emit_changed` has not run) while a sync starts. The sync
+    // snapshots only once the scan is done, so it pushes the new version, and
+    // what it records as pushed is exactly what it sent.
+    #[tokio::test]
+    async fn a_sync_during_a_scan_pushes_what_the_scan_wrote() {
+        let api = Arc::new(CountingApi::default());
+        let (_data, _home, service) =
+            synced_service(Arc::clone(&api) as Arc<dyn crate::SkillSyncApi>).await;
+        let record = add_folder(&service, "lint", "v1").await;
+        service.sync_now().await.unwrap();
+
+        // The scan: holds the folders, writes V2, has not emitted yet.
+        let scan = service.fs.lock().await;
+        let v2 = bundle_with("lint", "v2 from disk");
+        service
+            .registry
+            .update(&record.id, record.revision, &v2, &record.source, Utc::now())
+            .await
+            .unwrap();
+        let syncing = tokio::spawn({
+            let service = Arc::clone(&service);
+            async move { service.sync_now().await }
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        assert!(!syncing.is_finished(), "the snapshot waits for the scan");
+        drop(scan);
+        syncing.await.unwrap().unwrap();
+
+        let pushed = api.last_push.lock().unwrap().clone();
+        assert!(
+            pushed.contains(&(record.id.clone(), v2.version())),
+            "{pushed:?}"
+        );
+        let pushes = api.pushes.load(std::sync::atomic::Ordering::SeqCst);
+        // Nothing is left to push, and nothing was recorded as pushed that
+        // was not sent.
+        service.sync_now().await.unwrap();
+        assert_eq!(api.pushes.load(std::sync::atomic::Ordering::SeqCst), pushes);
+    }
+
+    // R2 P1-A (2): a pulled V2 arrives for a skill this computer changed to
+    // V1′ while the network call was out. Neither is lost: V1′ stays and V2
+    // is a conflict to settle.
+    #[tokio::test]
+    async fn a_pulled_version_meeting_a_local_change_becomes_a_conflict() {
+        let api = Arc::new(GatedApi::new(false, true));
+        let (_data, _home, service) =
+            synced_service(Arc::clone(&api) as Arc<dyn crate::SkillSyncApi>).await;
+        let record = add_folder(&service, "lint", "v1").await;
+        // Another computer's V2, newer by the clock.
+        let remote = bundle_with("lint", "v2 from another computer");
+        let mut vector = rein_protocol::SkillVersionVector::default();
+        vector.clocks.insert("machine-other".into(), 7);
+        api.inner
+            .to_pull
+            .lock()
+            .unwrap()
+            .push(rein_protocol::SkillSyncEntry {
+                skill_id: record.id.clone(),
+                name: "lint".into(),
+                description: remote.manifest.description.clone(),
+                version: remote.version(),
+                manifest: remote.manifest.clone(),
+                files: remote.wire_files(),
+                vector,
+                updated_at: Utc::now() + chrono::Duration::hours(1),
+                deleted: false,
+                expected_etag: None,
+            });
+        let syncing = tokio::spawn({
+            let service = Arc::clone(&service);
+            async move { service.sync_now().await }
+        });
+        api.entered.notified().await;
+        // While the pull is out, the scan picks up an edit (V1′).
+        let local = bundle_with("lint", "v1 edited here");
+        {
+            let _scan = service.fs.lock().await;
+            let current = service.registry.get(&record.id).await.unwrap();
+            service
+                .registry
+                .update(
+                    &record.id,
+                    current.revision,
+                    &local,
+                    &current.source,
+                    Utc::now(),
+                )
+                .await
+                .unwrap();
+        }
+        api.release.notify_one();
+        syncing.await.unwrap().unwrap();
+
+        let after = service.registry.get(&record.id).await.unwrap();
+        assert_eq!(after.version, local.version(), "the local change is kept");
+        let conflicts = service.conflicts().await.unwrap();
+        assert_eq!(conflicts.len(), 1);
+        assert_eq!(conflicts[0].remote_version, remote.version());
+        assert!(
+            service.registry.bundle(&remote.version()).await.is_ok(),
+            "V2 is kept too"
+        );
+    }
+
+    // R2 P1-A (c): an update against a revision that moved on is refused,
+    // never written over.
+    #[tokio::test]
+    async fn an_update_against_a_stale_revision_is_refused() {
+        let (_data, _home, service) =
+            synced_service(Arc::new(CountingApi::default()) as Arc<dyn crate::SkillSyncApi>).await;
+        let record = add_folder(&service, "lint", "v1").await;
+        let first = bundle_with("lint", "first");
+        service
+            .registry
+            .update(
+                &record.id,
+                record.revision,
+                &first,
+                &record.source,
+                Utc::now(),
+            )
+            .await
+            .unwrap();
+        let second = bundle_with("lint", "second");
+        let stale = service
+            .registry
+            .update(
+                &record.id,
+                record.revision,
+                &second,
+                &record.source,
+                Utc::now(),
+            )
+            .await;
+        assert!(matches!(stale, Err(SkillError::Stale(_))));
+        assert_eq!(
+            service.registry.get(&record.id).await.unwrap().version,
+            first.version()
+        );
     }
 }

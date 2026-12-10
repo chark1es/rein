@@ -39,6 +39,9 @@ pub enum SkillError {
     /// Two different versions claim the same name.
     #[error("{0}")]
     Conflict(String),
+    /// The row changed after the caller read it (compare-and-set failed).
+    #[error("skill {0:?} changed while this change was being made")]
+    Stale(String),
     /// A managed copy holds files rein cannot rebuild, so it must be moved
     /// to the stash before rein replaces or removes it.
     #[error("{path} has files rein did not install")]
@@ -82,6 +85,7 @@ impl SkillError {
             Self::Conflict(_) => {
                 Some("Open the conflict and choose which version to keep".to_owned())
             }
+            Self::Stale(_) => Some("Refresh the list and try again".to_owned()),
             Self::Sync(_) => Some(
                 "Sign the daemon in to connect, or retry when the relay is reachable".to_owned(),
             ),
@@ -99,6 +103,7 @@ impl SkillError {
             Self::NotFound(_) => ProtoErrorCode::NotFound,
             Self::UserOwned { .. }
             | Self::Conflict(_)
+            | Self::Stale(_)
             | Self::Blocked { .. }
             | Self::Retire { .. } => ProtoErrorCode::Conflict,
             Self::Secrets(_) => ProtoErrorCode::Forbidden,

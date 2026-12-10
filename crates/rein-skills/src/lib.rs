@@ -110,8 +110,6 @@ pub struct SkillsService {
     timing: SyncTiming,
     /// skills.sh package adds whose CLI is still running.
     packages_running: std::sync::atomic::AtomicUsize,
-    /// Counts local changes, so a sync knows whether one landed meanwhile.
-    local_changes: std::sync::atomic::AtomicU64,
 }
 
 /// Counts one running package add for as long as it lives.
@@ -246,7 +244,6 @@ impl SkillsService {
             content_keys: Mutex::new(HashMap::new()),
             timing: SyncTiming::default(),
             packages_running: std::sync::atomic::AtomicUsize::new(0),
-            local_changes: std::sync::atomic::AtomicU64::new(0),
         })
     }
 
@@ -532,7 +529,15 @@ impl SkillsService {
         }
         let record = self
             .registry
-            .update(skill_id, &loaded.bundle, &loaded.source, Utc::now())
+            // Read before the source was loaded: a change that landed since
+            // fails the compare-and-set instead of being overwritten.
+            .update(
+                skill_id,
+                existing.revision,
+                &loaded.bundle,
+                &loaded.source,
+                Utc::now(),
+            )
             .await?;
         self.reconcile_skill_locked(&record.id).await?;
         self.emit_changed();
@@ -670,7 +675,7 @@ impl SkillsService {
                     _ => record.source.clone(),
                 };
                 self.registry
-                    .update(&record.id, &bundle, &source, now)
+                    .update(&record.id, record.revision, &bundle, &source, now)
                     .await?;
             }
             if let Some(record) = self.registry.find_by_name(name).await? {
@@ -761,7 +766,13 @@ impl SkillsService {
                     Some(existing) if existing.version != loaded.bundle.version() => {
                         let record = self
                             .registry
-                            .update(&existing.id, &loaded.bundle, &loaded.source, Utc::now())
+                            .update(
+                                &existing.id,
+                                existing.revision,
+                                &loaded.bundle,
+                                &loaded.source,
+                                Utc::now(),
+                            )
                             .await?;
                         self.reconcile_skill_locked(&record.id).await?;
                         self.emit_changed();
@@ -985,7 +996,13 @@ impl SkillsService {
                     Ok(existing) => {
                         let record = self
                             .registry
-                            .update(&existing.id, &candidate, &row.candidate_source, now)
+                            .update(
+                                &existing.id,
+                                existing.revision,
+                                &candidate,
+                                &row.candidate_source,
+                                now,
+                            )
                             .await?;
                         self.reconcile_skill_locked(&record.id).await?;
                     }
@@ -1065,28 +1082,42 @@ impl SkillsService {
             }
         };
         let _gate = self.sync_gate.lock().await;
-        // The folders are not locked across the network: the switch and the
-        // dialogs keep working while a slow relay answers. Only applying what
-        // was pulled takes the lock, below.
-        let changes_before = self.local_changes.load(std::sync::atomic::Ordering::SeqCst);
-
         self.set_status(SkillSyncStatus {
             state: SkillSyncState::Syncing,
             ..self.sync_status()
         });
-        let cursor = self.registry.state("sync_etag").await?;
-        let fingerprint = self.registry.sync_fingerprint().await?;
-        let push =
-            self.registry.state(SYNC_PUSHED_KEY).await?.as_deref() != Some(fingerprint.as_str());
         let machine_id = self.machine_id.clone();
-        let report = sync::sync_now(&self.registry, api.as_ref(), &machine_id, cursor, push).await;
-        let status = match report {
-            Ok(report) => {
-                let _fs = if report.applied.is_empty() {
-                    None
-                } else {
-                    Some(self.fs.lock().await)
-                };
+
+        // 1. Under the folder lock: one consistent snapshot of the registry.
+        //    Exactly these entries are pushed.
+        let (prepared, push) = {
+            let _fs = self.fs.lock().await;
+            let cursor = self.registry.state("sync_etag").await?;
+            match sync::prepare(&self.registry, &machine_id, cursor).await? {
+                sync::Prepare::Ready(prepared) => {
+                    let stored = self.registry.state(SYNC_PUSHED_KEY).await?;
+                    let push = stored.as_deref() != Some(prepared.fingerprint.as_str());
+                    (prepared, push)
+                }
+                sync::Prepare::Blocked(status) => {
+                    self.set_status(status.clone());
+                    self.emit_sync(status.clone());
+                    return Ok(status);
+                }
+            }
+        };
+
+        // 2. Without any lock, only the network: the switch and the dialogs
+        //    keep working while a slow relay answers.
+        let exchanged = sync::exchange(api.as_ref(), &prepared, push).await;
+
+        // 3. Under the folder lock again: every registry write (rejected
+        //    pushes, pulled entries) and placing what was pulled.
+        let status = match exchanged {
+            Ok(exchanged) => {
+                let _fs = self.fs.lock().await;
+                let report =
+                    sync::finish(&self.registry, &machine_id, &prepared, exchanged).await?;
                 for skill_id in &report.applied {
                     match self.registry.get(skill_id).await {
                         Ok(record) => {
@@ -1106,21 +1137,7 @@ impl SkillsService {
                         ),
                     }
                 }
-                if report.status.state == SkillSyncState::Synced {
-                    // What is in the registry now is on the relay (or came
-                    // from it), so nothing needs pushing until it changes,
-                    // unless something changed here while the sync ran:
-                    // then the state it pushed is recorded and the change
-                    // is pushed next time.
-                    let quiet = self.local_changes.load(std::sync::atomic::Ordering::SeqCst)
-                        == changes_before;
-                    let pushed = if quiet {
-                        self.registry.sync_fingerprint().await?
-                    } else {
-                        fingerprint
-                    };
-                    self.registry.set_state(SYNC_PUSHED_KEY, &pushed).await?;
-                }
+                self.record_pushed(&prepared, &report.applied).await?;
                 if !report.applied.is_empty() {
                     // Not `emit_changed`: what sync applied needs no push.
                     let _ = self.notify.send(SkillNotice::Changed);
@@ -1144,6 +1161,55 @@ impl SkillsService {
         self.set_status(status.clone());
         self.emit_sync(status.clone());
         Ok(status)
+    }
+
+    /// Records what is on the relay after a successful sync. Called under
+    /// the folder lock, right after the pulled entries were applied.
+    ///
+    /// The snapshot's fingerprint is what was pushed. When nothing but the
+    /// pulled entries changed since the snapshot (no edit landed here while
+    /// the network call was out), the registry as it is now is fully on the
+    /// relay, so its fingerprint is recorded and the pulled entries are not
+    /// pushed back. Otherwise the snapshot's is recorded, and the next sync
+    /// pushes the local change.
+    async fn record_pushed(
+        &self,
+        prepared: &sync::Prepared,
+        applied: &[String],
+    ) -> Result<(), SkillError> {
+        let sent: std::collections::BTreeMap<&str, (i64, &str, bool)> = prepared
+            .entries
+            .iter()
+            .map(|entry| {
+                (
+                    entry.skill_id.as_str(),
+                    (
+                        entry
+                            .vector
+                            .clocks
+                            .get(&self.machine_id)
+                            .copied()
+                            .unwrap_or(0),
+                        entry.version.as_str(),
+                        entry.deleted,
+                    ),
+                )
+            })
+            .collect();
+        let now = self.registry.list_for_sync().await?;
+        let changed_here = now.iter().any(|record| {
+            !applied.contains(&record.id)
+                && sent.get(record.id.as_str())
+                    != Some(&(record.revision, record.version.as_str(), record.deleted))
+        }) || sent
+            .keys()
+            .any(|id| !now.iter().any(|record| record.id == *id));
+        let fingerprint = if changed_here {
+            prepared.fingerprint.clone()
+        } else {
+            self.registry.sync_fingerprint().await?
+        };
+        self.registry.set_state(SYNC_PUSHED_KEY, &fingerprint).await
     }
 
     async fn summary_now(&self, skill_id: &str) -> Result<SkillSummary, SkillError> {
@@ -1749,8 +1815,6 @@ impl SkillsService {
 
     /// Tells clients the skills changed and wakes the background sync.
     fn emit_changed(&self) {
-        self.local_changes
-            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let _ = self.notify.send(SkillNotice::Changed);
         self.sync_wake.notify_one();
     }

@@ -93,40 +93,111 @@ pub async fn build_entries(
     Ok(entries)
 }
 
-/// Runs one push/pull cycle. With `push` false (nothing changed locally
-/// since the last push) only the pull runs, so a periodic sync costs the
-/// relay one small request.
-pub async fn sync_now(
+/// What a sync read from the registry before it went to the network.
+///
+/// Taken under the caller's lock, so it is one consistent state: exactly
+/// these entries are pushed, and [`Prepared::fingerprint`] is what the
+/// caller records as pushed once the push succeeds.
+#[derive(Clone, Debug)]
+pub struct Prepared {
+    /// The entries to push (every row, tombstones included).
+    pub entries: Vec<SkillSyncEntry>,
+    /// A digest of exactly those entries (see [`fingerprint_of`]).
+    pub fingerprint: String,
+    /// Each live row's local revision at the snapshot, so the finish can
+    /// tell a row changed here while the network call was out.
+    pub revisions: std::collections::BTreeMap<String, i64>,
+    /// The pull cursor.
+    pub cursor: Option<String>,
+}
+
+/// The first step: the snapshot, or a blocked status when a bundle holds a
+/// secret (nothing leaves the machine then).
+pub enum Prepare {
+    /// Ready to talk to the relay.
+    Ready(Prepared),
+    /// The secret scanner refused; this is the status to show.
+    Blocked(SkillSyncStatus),
+}
+
+/// A digest of the entries a push sends: id, local revision, version and
+/// tombstone of each. It equals [`Registry::sync_fingerprint`] for the same
+/// registry state.
+pub fn fingerprint_of(entries: &[SkillSyncEntry], machine_id: &str) -> String {
+    let mut rows: Vec<(&str, i64, &str, i64)> = entries
+        .iter()
+        .map(|entry| {
+            (
+                entry.skill_id.as_str(),
+                entry.vector.clocks.get(machine_id).copied().unwrap_or(0),
+                entry.version.as_str(),
+                i64::from(entry.deleted),
+            )
+        })
+        .collect();
+    rows.sort();
+    let mut hasher = blake3::Hasher::new();
+    for (id, revision, version, deleted) in rows {
+        hasher.update(format!("{id}\0{revision}\0{version}\0{deleted}\n").as_bytes());
+    }
+    hasher.finalize().to_hex().to_string()
+}
+
+/// Step 1, under the caller's lock: snapshot the registry.
+pub async fn prepare(
     registry: &Registry,
-    api: &dyn SkillSyncApi,
     machine_id: &str,
     cursor: Option<String>,
-    push: bool,
-) -> Result<SyncReport, SkillError> {
-    let entries = match build_entries(registry, machine_id, true).await {
-        Ok(entries) => entries,
+) -> Result<Prepare, SkillError> {
+    match build_entries(registry, machine_id, true).await {
+        Ok(entries) => {
+            let fingerprint = fingerprint_of(&entries, machine_id);
+            let revisions = registry.revisions().await?;
+            Ok(Prepare::Ready(Prepared {
+                entries,
+                fingerprint,
+                revisions,
+                cursor,
+            }))
+        }
         Err(SkillError::Secrets(findings)) => {
             let proto = SkillError::Secrets(findings).into_proto();
-            return Ok(SyncReport {
-                status: SkillSyncStatus {
-                    state: SkillSyncState::Blocked,
-                    last_sync: None,
-                    pushed: 0,
-                    pulled: 0,
-                    conflicts: registry.conflicts().await?.len() as u32,
-                    etag: cursor,
-                    message: Some(proto.message),
-                    hint: proto.hint,
-                },
-                applied: Vec::new(),
-            });
+            Ok(Prepare::Blocked(SkillSyncStatus {
+                state: SkillSyncState::Blocked,
+                last_sync: None,
+                pushed: 0,
+                pulled: 0,
+                conflicts: registry.conflicts().await?.len() as u32,
+                etag: cursor,
+                message: Some(proto.message),
+                hint: proto.hint,
+            }))
         }
-        Err(error) => return Err(error),
-    };
+        Err(error) => Err(error),
+    }
+}
 
-    let push = if push {
+/// What the relay answered.
+#[derive(Clone, Debug)]
+pub struct Exchanged {
+    /// The push answer (empty when nothing was pushed).
+    pub push: SkillSyncPushResponse,
+    /// The pull answer.
+    pub pull: SkillSyncPullResponse,
+    /// Whether the entries were pushed.
+    pub pushed: bool,
+}
+
+/// Step 2, without any lock: only network I/O. Pushes the snapshot when
+/// `push` is set, then pulls.
+pub async fn exchange(
+    api: &dyn SkillSyncApi,
+    prepared: &Prepared,
+    push: bool,
+) -> Result<Exchanged, SkillError> {
+    let answer = if push {
         api.push(SkillSyncPush {
-            entries: entries.clone(),
+            entries: prepared.entries.clone(),
         })
         .await?
     } else {
@@ -138,6 +209,29 @@ pub async fn sync_now(
             server_time: Utc::now(),
         }
     };
+    let pull = api
+        .pull(SkillSyncPull {
+            since: prepared.cursor.clone(),
+        })
+        .await?;
+    Ok(Exchanged {
+        push: answer,
+        pull,
+        pushed: push,
+    })
+}
+
+/// Step 3, under the caller's lock: record rejected pushes as conflicts and
+/// apply what was pulled. A row that changed here after the snapshot (the
+/// scan picked up an edit while the network call was out) is not
+/// overwritten: the pulled version becomes a conflict to settle.
+pub async fn finish(
+    registry: &Registry,
+    machine_id: &str,
+    prepared: &Prepared,
+    exchanged: Exchanged,
+) -> Result<SyncReport, SkillError> {
+    let Exchanged { push, pull, .. } = exchanged;
     let accepted = push.accepted.len() as u32;
     let rejected = push.rejected.len() as u32;
 
@@ -152,7 +246,8 @@ pub async fn sync_now(
         else {
             continue;
         };
-        let Some(entry) = entries
+        let Some(entry) = prepared
+            .entries
             .iter()
             .find(|entry| entry.skill_id == ack.skill_id && !entry.deleted)
         else {
@@ -175,20 +270,15 @@ pub async fn sync_now(
             .await?;
     }
 
-    let pull = api
-        .pull(SkillSyncPull {
-            since: cursor.clone(),
-        })
-        .await?;
     let mut applied = Vec::new();
     for entry in &pull.entries {
-        if apply_entry(registry, entry, machine_id).await? {
+        if apply_entry_since(registry, entry, machine_id, Some(&prepared.revisions)).await? {
             applied.push(entry.skill_id.clone());
         }
     }
 
     let conflicts = registry.conflicts().await?.len() as u32;
-    let etag = pull.etag.or(push.etag).or(cursor);
+    let etag = pull.etag.or(push.etag).or_else(|| prepared.cursor.clone());
     if let Some(etag) = &etag {
         registry.set_state("sync_etag", etag).await?;
     }
@@ -218,13 +308,54 @@ pub async fn sync_now(
     })
 }
 
+/// Runs one push/pull cycle in one go (no lock to give back between the
+/// steps). With `push` false only the pull runs.
+pub async fn sync_now(
+    registry: &Registry,
+    api: &dyn SkillSyncApi,
+    machine_id: &str,
+    cursor: Option<String>,
+    push: bool,
+) -> Result<SyncReport, SkillError> {
+    let prepared = match prepare(registry, machine_id, cursor).await? {
+        Prepare::Ready(prepared) => prepared,
+        Prepare::Blocked(status) => {
+            return Ok(SyncReport {
+                status,
+                applied: Vec::new(),
+            });
+        }
+    };
+    let exchanged = exchange(api, &prepared, push).await?;
+    finish(registry, machine_id, &prepared, exchanged).await
+}
+
 /// Applies one pulled entry. Returns whether the local copy changed.
 pub async fn apply_entry(
     registry: &Registry,
     entry: &SkillSyncEntry,
     machine_id: &str,
 ) -> Result<bool, SkillError> {
+    apply_entry_since(registry, entry, machine_id, None).await
+}
+
+/// [`apply_entry`], knowing each row's revision when the sync took its
+/// snapshot: a row that changed since then changed here, concurrently with
+/// the remote version, so the remote version is kept as a conflict rather
+/// than written over the local change.
+async fn apply_entry_since(
+    registry: &Registry,
+    entry: &SkillSyncEntry,
+    machine_id: &str,
+    snapshot: Option<&std::collections::BTreeMap<String, i64>>,
+) -> Result<bool, SkillError> {
     let local = registry.get(&entry.skill_id).await.ok();
+    let changed_here = match (snapshot, &local) {
+        (Some(revisions), Some(record)) => {
+            revisions.get(&record.id).copied() != Some(record.revision)
+        }
+        _ => false,
+    };
     let local_vector = local
         .as_ref()
         .map(|record| {
@@ -244,8 +375,9 @@ pub async fn apply_entry(
     let remote_newer = local
         .as_ref()
         .is_none_or(|existing| entry.updated_at >= existing.updated_at);
-    let remote_wins = entry.vector.dominates(&local_vector)
-        || (entry.vector.concurrent(&local_vector) && remote_newer);
+    let remote_wins = !changed_here
+        && (entry.vector.dominates(&local_vector)
+            || (entry.vector.concurrent(&local_vector) && remote_newer));
     if !remote_wins {
         if let Some(existing) = &local {
             let bundle = if entry.deleted {
@@ -264,7 +396,11 @@ pub async fn apply_entry(
                             skill_id: entry.skill_id.clone(),
                             version: entry.version.clone(),
                         },
-                        "the remote version is older or concurrent",
+                        if changed_here {
+                            "this computer changed the skill while another version arrived"
+                        } else {
+                            "the remote version is older or concurrent"
+                        },
                         Utc::now(),
                     )
                     .await?;
