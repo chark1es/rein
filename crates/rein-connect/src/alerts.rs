@@ -920,9 +920,14 @@ impl AlertService {
             }
         };
         for alert in alerts {
-            for device in &devices {
-                self.send_to(device, &alert).await;
+            let Some((last, rest)) = devices.split_last() else {
+                break;
+            };
+            let data = alert.data();
+            for device in rest {
+                self.send_data(device, data.clone()).await;
             }
+            self.send_data(last, data).await;
         }
     }
 
@@ -945,12 +950,18 @@ impl AlertService {
                 return;
             }
         };
-        for device in &devices {
-            if !device_shows_live_updates(device) {
-                continue;
-            }
-            self.send_to(device, &alert).await;
+        let eligible: Vec<&PushDeviceRow> = devices
+            .iter()
+            .filter(|device| device_shows_live_updates(device))
+            .collect();
+        let Some((&last, rest)) = eligible.split_last() else {
+            return;
+        };
+        let data = alert.data();
+        for &device in rest {
+            self.send_data(device, data.clone()).await;
         }
+        self.send_data(last, data).await;
     }
 
     /// Tells the account's other phones that a device signed in (ADR-121).
@@ -972,11 +983,6 @@ impl AlertService {
         for device in devices.iter().filter(|device| device.device_id != own) {
             self.send_data(device, data.clone()).await;
         }
-    }
-
-    /// Delivers one alert to one phone over its own platform's transport.
-    async fn send_to(&self, device: &PushDeviceRow, alert: &PushAlert) {
-        self.send_data(device, alert.data()).await;
     }
 
     /// Delivers one data payload to one phone.

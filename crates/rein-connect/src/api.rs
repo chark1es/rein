@@ -5,7 +5,6 @@
 //! terminal output and file contents never touch it. Everything that needs to
 //! reach a machine travels through [`crate::relay`] as opaque bytes.
 
-use std::collections::HashSet;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -478,7 +477,10 @@ impl FromRequestParts<AppState> for Authed {
         if approval.is_some() && !allowed_while_waiting(&parts.method, parts.uri.path()) {
             return Err(approval_pending_error());
         }
-        let scopes = state.store.device_scopes(device.id).await?;
+        let scopes = state
+            .store
+            .device_scopes_for(device.id, &device.kind)
+            .await?;
         Ok(Authed {
             claims,
             user,
@@ -1621,6 +1623,8 @@ async fn me(State(state): State<AppState>, authed: Authed) -> Result<Json<Connec
     if waiting_self {
         devices.retain(|device| device.id == own);
     }
+    // Read after the device list, not taken from sign-in: an approval that
+    // lands while this request runs must not hand back a spent code.
     let waiting = state
         .store
         .pending_approvals(authed.user.id)
@@ -1770,10 +1774,12 @@ async fn delete_account(
 /// The account's devices, each carrying the scopes it holds right now.
 async fn device_wires(state: &AppState, user_id: Uuid) -> Result<Vec<ConnectDevice>> {
     let rows = state.store.devices(user_id).await?;
+    let kinds: Vec<(Uuid, &str)> = rows.iter().map(|row| (row.id, row.kind.as_str())).collect();
+    let mut scopes_by_device = state.store.device_scopes_batch(&kinds).await?;
     let mut out = Vec::with_capacity(rows.len());
     for row in &rows {
         let mut wire = row.to_wire();
-        wire.scopes = state.store.device_scopes(row.id).await?;
+        wire.scopes = scopes_by_device.remove(&row.id).unwrap_or_default();
         out.push(wire);
     }
     Ok(out)
@@ -2087,12 +2093,10 @@ async fn list_machines(
 ) -> Result<(HeaderMap, Json<Vec<MachineSummary>>)> {
     let online = state.relay.online_machines(authed.user.id).await;
     let mut machines = state.store.machines(authed.user.id, &online).await?;
-    let linked: HashSet<Uuid> = state
+    let (linked, vouched) = state
         .store
-        .device_machines(authed.device.id)
-        .await?
-        .into_iter()
-        .collect();
+        .device_machine_links(authed.device.id, authed.device.machine_id)
+        .await?;
     let is_linked = |machine: &MachineSummary| {
         Uuid::parse_str(&machine.id).is_ok_and(|id| linked.contains(&id))
     };
@@ -2100,10 +2104,6 @@ async fn list_machines(
     // (ADR-097) once its daemon said it admits devices the account vouches
     // for. An older daemon, and a pairing claimed with a code, keep the code
     // comparison, and the client keeps asking for one.
-    let vouched = state
-        .store
-        .account_linked_machines(authed.device.id)
-        .await?;
     for machine in &mut machines {
         machine.account_trusted =
             Uuid::parse_str(&machine.id).is_ok_and(|id| vouched.contains(&id));

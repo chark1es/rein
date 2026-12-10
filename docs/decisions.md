@@ -8779,3 +8779,65 @@ the window.
   while one is open; the Windows and Linux controls stay usable.
 - The phone app, the hosted web app and the browser build are unchanged: there is no
   `data-chrome` and nothing is installed.
+
+## ADR-132: The relay batches its database work; the browser sleeps until the engine's deadline
+
+**Status:** Accepted (2026-12-10).
+
+**Problem.** A review of rein-connect (2026-12-10) found per-request and per-message work that grew
+with the account or ran when nothing happened. Each authenticated request took four to six
+queries before its handler ran and `GET /v1/machines` one plus four per machine. Every relayed data frame took two async locks and cloned its
+session, and a socket's disconnect scanned every session on the relay. A refresh read its scopes
+on the pool while holding a transaction, so enough concurrent refreshes held every connection and
+waited on each other until the acquire timeout. The browser transport ticked every 250 ms while
+idle, although ADR-127 gave it `next_deadline`.
+
+**Decision.**
+
+- **Fewer round-trips, same answers.** Sign-in checks, scopes, the machine list and device
+  lists are joined or batched, and `sync_usage` inserts 250 rows per statement. A refresh reads
+  its scopes on its own transaction and signs after commit. What a response reports as current
+  (pending approvals, the account's approval setting) is still read when the response is built,
+  not taken from the sign-in check. Presence heartbeats stay one `UPDATE` per daemon: a batched
+  update was tried and dropped, because one row held by another writer made the whole batch,
+  and every daemon's row it had already locked, wait.
+- **Batched sweeps count what they picked.** Each retention statement picks up to 5,000 old rows,
+  deletes (or slims) them with the age condition checked again on the row itself, and returns how
+  many it picked and how many it changed: Postgres rechecks only the key under the row lock, so a
+  row refreshed while the sweep waited would otherwise go too. A row deleted with its account or
+  refreshed meanwhile is picked but not changed, so the sweep goes on while it picked a full
+  batch; every picked row has left the old set either way, so it ends.
+- **The hub's maps take synchronous locks,** never held across an await, and sessions are indexed
+  by socket so a disconnect touches only its own. Guest exchanges are untouched: failing them
+  the moment their socket went away was tried and dropped, because each phase of an exchange
+  (admission, answer) already answers a lost socket with its own code and timing, which clients
+  see.
+- **Writes stay one message per write.** Coalescing waiting messages into one flush was tried and
+  dropped: a batch shares one write timeout, so a slow link that would have sent each message
+  within its own deadline could time out the batch and lose the socket.
+- **Push token failures are shared.** An FCM token exchange runs under the token lock; callers
+  that waited on one that failed get its error at once, so an outage costs one timeout rather than
+  one per waiting alert.
+- **A quiet browser sleeps until `next_deadline`.** While the session is being set up, or within
+  5 s of a frame, a wake or a re-dial, the browser still ticks at least every 50 ms as before: the
+  engine decides races on its tick (which path's wake probe answered first, path switches) that
+  its deadline does not announce. Once quiet, it sleeps until the engine's deadline, at least
+  25 ms after its last tick, and once a minute when nothing is due, as the native client does. A
+  packet the engine refuses ticks it within 25 ms, whatever arrives next, so a path it just
+  failed is re-dialed promptly. A pending tick is only ever moved earlier, so a stream of packets
+  cannot keep pushing it back. A reply that changes a path's RTT makes the engine's next deadline
+  "now" (`ranking_stale`), so paths are ranked again at once rather than at the next probe, and
+  so does a wake in which another confirmed path has answered before the active one (ADR-113);
+  the native client gets the same.
+- **The daemon still reads its saved session on every 5 s poll.** Skipping the read when a stat
+  of the file looked unchanged was tried and dropped: every version of it left an interleaving
+  with a login or logout written by another process in which the daemon kept a session the file
+  no longer held, and the read it saved is a few hundred bytes every 5 s.
+
+### Consequences
+
+- Nothing on the wire changes; clients on older releases see the same frames, routes and errors.
+- Several first tries were dropped in review (socket write batching, failing guest exchanges at
+  once, batched presence, the daemon's stat-gated session poll), each because it changed timing
+  or codes a client or another process could see. What remains changes how much work is done,
+  not what anyone observes.

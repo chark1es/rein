@@ -382,15 +382,27 @@ impl SessionLayer {
         out
     }
 
-    /// Current cumulative ack and bitmap to attach to outgoing records.
+    /// Current cumulative ack and selective-ack bitmap to attach to outgoing
+    /// records.
+    ///
+    /// Bit `k` (`0..32`) is set when sequence `recv_next + 1 + k` (i.e.
+    /// `ack + 2 + k`) has been received out of order while waiting for
+    /// `recv_next`.
     pub fn ack_state(&self) -> (u64, u32) {
         let ack = self.recv_next.saturating_sub(1);
+        if self.recv_out_of_order.is_empty() {
+            return (ack, 0);
+        }
+        let base = self.recv_next.saturating_add(1);
         let mut bits = 0u32;
-        for bit in 0..64u64 {
-            let seq = ack.saturating_sub(bit + 1);
-            if self.recv_out_of_order.contains_key(&seq) {
-                bits |= 1 << bit;
+        for &seq in self.recv_out_of_order.keys() {
+            let Some(offset) = seq.checked_sub(base) else {
+                continue;
+            };
+            if offset >= 32 {
+                break;
             }
+            bits |= 1u32 << offset;
         }
         (ack, bits)
     }
@@ -838,5 +850,26 @@ mod tests {
             ResumeTicket::decode("nope").unwrap_err(),
             SessionError::BadTicket
         );
+    }
+
+    #[test]
+    fn ack_state_reports_out_of_order_sack_bits_without_overflow() {
+        let mut receiver = SessionLayer::new();
+        // In-order packet 1 advances recv_next to 2; ack = 1, bits = 0.
+        let mut p1 = data(false, b"one".to_vec());
+        p1.seq = 1;
+        p1.msg_id = 1;
+        receiver.on_record(p1, 0).unwrap();
+        assert_eq!(receiver.ack_state(), (1, 0));
+
+        // Packet 2 is missing. Packets 3, 5, 34 (offset 0, 2, 31) and 40 (offset 37 >= 32)
+        // arrive out of order: bits 0, 2, 31 must be set and offset >= 32 must not overflow.
+        for seq in [3u64, 5, 34, 40] {
+            let mut pkt = data(false, format!("p{seq}").into_bytes());
+            pkt.seq = seq;
+            pkt.msg_id = seq;
+            receiver.on_record(pkt, 0).unwrap();
+        }
+        assert_eq!(receiver.ack_state(), (1, (1 << 0) | (1 << 2) | (1 << 31)));
     }
 }

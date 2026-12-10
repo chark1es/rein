@@ -1618,8 +1618,11 @@ async fn serve_socket(
     ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut credentials = tokio::time::interval_at(start + CREDENTIALS_POLL, CREDENTIALS_POLL);
     credentials.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    let silence = tokio::time::sleep(SILENCE_LIMIT);
+    let silence = tokio::time::sleep_until(start + SILENCE_LIMIT);
     tokio::pin!(silence);
+    // Track last inbound timestamp and reset `silence` lazily when it fires,
+    // avoiding per-frame Tokio timer-wheel churn.
+    let mut last_inbound = start;
     // Guest frames never run on this loop: each exchange is a task with its
     // own queue clone and a concurrency permit.
     let guests = GuestRelay::new(Arc::new(state.clone()), out_tx.clone());
@@ -1632,7 +1635,7 @@ async fn serve_socket(
             incoming = stream.next() => {
                 // Any frame at all, control frames included, proves the relay
                 // is alive.
-                silence.as_mut().reset(tokio::time::Instant::now() + SILENCE_LIMIT);
+                last_inbound = tokio::time::Instant::now();
                 match incoming {
                     Some(Ok(Message::Text(text))) => {
                         let event: RelayServerEvent = match serde_json::from_str(&text) {
@@ -1709,6 +1712,11 @@ async fn serve_socket(
                 }
             }
             _ = &mut silence => {
+                let deadline = last_inbound + SILENCE_LIMIT;
+                if tokio::time::Instant::now() < deadline {
+                    silence.as_mut().reset(deadline);
+                    continue;
+                }
                 tracing::warn!(
                     limit = ?SILENCE_LIMIT,
                     "the relay went silent; dropping the socket and reconnecting"

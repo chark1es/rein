@@ -10,7 +10,7 @@
 //! server. The service account private key is never logged or serialised.
 
 use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use base64::Engine as _;
@@ -31,6 +31,19 @@ struct ServiceAccount {
     project_id: String,
     client_email: String,
     private_key: String,
+    #[serde(skip)]
+    signing_key: OnceLock<RsaPrivateKey>,
+}
+
+impl ServiceAccount {
+    fn signing_key(&self) -> Result<&RsaPrivateKey, String> {
+        if let Some(key) = self.signing_key.get() {
+            return Ok(key);
+        }
+        let parsed = RsaPrivateKey::from_pkcs8_pem(&self.private_key)
+            .map_err(|error| format!("service account key is not PKCS#8 PEM: {error}"))?;
+        Ok(self.signing_key.get_or_init(|| parsed))
+    }
 }
 
 impl std::fmt::Debug for ServiceAccount {
@@ -48,6 +61,16 @@ impl std::fmt::Debug for ServiceAccount {
 struct CachedToken {
     value: String,
     expires_at: DateTime<Utc>,
+}
+
+/// The access token, and how the last exchange for one failed.
+#[derive(Debug, Default)]
+struct TokenState {
+    cached: Option<CachedToken>,
+    /// When the last exchange failed, and why. A caller that was already
+    /// waiting when it failed gets the same answer rather than trying again
+    /// in turn, so an outage costs one timeout, not one per waiting alert.
+    failed: Option<(std::time::Instant, String)>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -216,7 +239,7 @@ pub struct FcmClient {
     account: Option<ServiceAccount>,
     token_url: String,
     endpoint: String,
-    token: Mutex<Option<CachedToken>>,
+    token: Mutex<TokenState>,
 }
 
 impl std::fmt::Debug for FcmClient {
@@ -251,7 +274,7 @@ impl FcmClient {
             account,
             token_url: config.fcm_token_url.clone(),
             endpoint: config.fcm_url.trim_end_matches('/').to_string(),
-            token: Mutex::new(None),
+            token: Mutex::new(TokenState::default()),
         }
     }
 
@@ -262,7 +285,7 @@ impl FcmClient {
             account: None,
             token_url: String::new(),
             endpoint: String::new(),
-            token: Mutex::new(None),
+            token: Mutex::new(TokenState::default()),
         }
     }
 
@@ -297,17 +320,26 @@ impl FcmClient {
             urlencoding(&account.project_id)
         );
         let mut reauthorised = false;
+        // Set only by a 401, for the retry right after it.
+        let mut refused: Option<(std::time::Instant, String)> = None;
         let mut attempt = 0u32;
         loop {
-            let token = match self.access_token(account).await {
-                Ok(token) => token,
-                Err(error) => return Err(error),
+            // Each token request is timed from when it starts, so a retry
+            // after a backoff never inherits an exchange that failed while it
+            // slept; a 401's retry is timed from the 401.
+            let (asked, rejected) = match refused.take() {
+                Some((at, token)) => (at, Some(token)),
+                None => (std::time::Instant::now(), None),
             };
+            let token = self
+                .access_token(account, asked, rejected.as_deref())
+                .await?;
             let response = self
                 .http
                 .post(&url)
                 .bearer_auth(&token)
-                .json(&body)
+                .header("content-type", "application/json")
+                .body(encoded.clone())
                 .send()
                 .await;
             let response = match response {
@@ -330,8 +362,11 @@ impl FcmClient {
                 return Ok(());
             }
             if status.as_u16() == 401 && !reauthorised {
+                // Dropping the refused token and getting a new one are one
+                // step, timed from now: an exchange that was already running
+                // when this 401 came back is shared, failure included.
                 reauthorised = true;
-                *self.token.lock().await = None;
+                refused = Some((std::time::Instant::now(), token));
                 continue;
             }
             if is_unregistered(status.as_u16(), &text) {
@@ -351,17 +386,61 @@ impl FcmClient {
     }
 
     /// Returns a cached token until shortly before it expires.
-    async fn access_token(&self, account: &ServiceAccount) -> Result<String, SendError> {
-        let now = Utc::now();
+    ///
+    /// Holds the token mutex across the OAuth2 exchange so concurrent alerts
+    /// arriving right after expiry share a single token refresh instead of
+    /// stampeding the token endpoint. Callers that waited on an exchange that
+    /// failed get its error at once instead of each trying again in turn.
+    ///
+    /// `asked` is when the caller started wanting a token; `rejected` is a
+    /// token FCM just refused, dropped from the cache if it is still there.
+    async fn access_token(
+        &self,
+        account: &ServiceAccount,
+        asked: std::time::Instant,
+        rejected: Option<&str>,
+    ) -> Result<String, SendError> {
+        let mut state = self.token.lock().await;
+        if let Some(rejected) = rejected
+            && state
+                .cached
+                .as_ref()
+                .is_some_and(|entry| entry.value == rejected)
         {
-            let cached = self.token.lock().await;
-            if let Some(cached) = cached.as_ref()
-                && cached.expires_at > now + chrono::Duration::seconds(60)
-            {
-                return Ok(cached.value.clone());
+            state.cached = None;
+        }
+        let now = Utc::now();
+        if let Some(entry) = state.cached.as_ref()
+            && entry.expires_at > now + chrono::Duration::seconds(60)
+        {
+            return Ok(entry.value.clone());
+        }
+        if let Some((at, error)) = &state.failed
+            && *at >= asked
+        {
+            return Err(SendError::Failed(error.clone()));
+        }
+        match self.exchange_token(account, now).await {
+            Ok(token) => {
+                let value = token.value.clone();
+                state.cached = Some(token);
+                state.failed = None;
+                Ok(value)
+            }
+            Err(error) => {
+                state.failed = Some((std::time::Instant::now(), error.clone()));
+                Err(SendError::Failed(error))
             }
         }
-        let assertion = sign_assertion(account, now).map_err(SendError::Failed)?;
+    }
+
+    /// Trades a signed assertion for a new access token.
+    async fn exchange_token(
+        &self,
+        account: &ServiceAccount,
+        now: DateTime<Utc>,
+    ) -> Result<CachedToken, String> {
+        let assertion = sign_assertion(account, now)?;
         let response = self
             .http
             .post(&self.token_url)
@@ -371,30 +450,27 @@ impl FcmClient {
             ])
             .send()
             .await
-            .map_err(|error| {
-                SendError::Failed(format!("token request failed: {}", error.without_url()))
-            })?;
+            .map_err(|error| format!("token request failed: {}", error.without_url()))?;
         let status = response.status();
         let text = response.text().await.unwrap_or_default();
         if !status.is_success() {
-            return Err(SendError::Failed(format!(
+            return Err(format!(
                 "token endpoint answered {}: {}",
                 status.as_u16(),
                 text.chars().take(300).collect::<String>()
-            )));
+            ));
         }
         let body: TokenResponse = serde_json::from_str(&text)
-            .map_err(|error| SendError::Failed(format!("token response is not JSON: {error}")))?;
+            .map_err(|error| format!("token response is not JSON: {error}"))?;
         let expires_in = if body.expires_in > 0 {
             body.expires_in
         } else {
             3600
         };
-        *self.token.lock().await = Some(CachedToken {
-            value: body.access_token.clone(),
+        Ok(CachedToken {
+            value: body.access_token,
             expires_at: now + chrono::Duration::seconds(expires_in),
-        });
-        Ok(body.access_token)
+        })
     }
 }
 
@@ -454,8 +530,7 @@ fn sign_assertion(account: &ServiceAccount, now: DateTime<Utc>) -> Result<String
         Ok(URL_SAFE_NO_PAD.encode(bytes))
     };
     let unsigned = format!("{}.{}", encode(&header)?, encode(&claims)?);
-    let key = RsaPrivateKey::from_pkcs8_pem(&account.private_key)
-        .map_err(|error| format!("service account key is not PKCS#8 PEM: {error}"))?;
+    let key = account.signing_key()?;
     let digest = Sha256::digest(unsigned.as_bytes());
     let signature = key
         .sign(Pkcs1v15Sign::new::<Sha256>(), &digest)
@@ -704,10 +779,11 @@ mod tests {
                 project_id: "demo".to_string(),
                 client_email: "relay@demo.iam.gserviceaccount.test".to_string(),
                 private_key: String::new(),
+                signing_key: OnceLock::new(),
             }),
             token_url: "http://127.0.0.1:1/token".to_string(),
             endpoint: "http://127.0.0.1:1".to_string(),
-            token: Mutex::new(None),
+            token: Mutex::new(TokenState::default()),
         };
         let error = client
             .send(&message(PushPlatform::Ios))

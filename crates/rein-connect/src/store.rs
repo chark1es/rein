@@ -42,6 +42,10 @@ pub struct UserRow {
     pub avatar_url: Option<String>,
     /// Creation time.
     pub created_at: DateTime<Utc>,
+    /// Whether new sign-ins require approval from an existing device (ADR-121).
+    /// Populated by `authenticate` and `user`; queries that omit it get `false`.
+    #[sqlx(default)]
+    pub require_device_approval: bool,
 }
 
 /// An identity row.
@@ -768,7 +772,8 @@ impl Store {
     /// Finds a user.
     pub async fn user(&self, id: Uuid) -> Result<UserRow> {
         sqlx::query_as::<_, UserRow>(
-            "SELECT id, email, display_name, avatar_url, created_at FROM users WHERE id = $1",
+            "SELECT id, email, display_name, avatar_url, created_at, require_device_approval
+             FROM users WHERE id = $1",
         )
         .bind(id)
         .fetch_optional(&self.pool)
@@ -875,7 +880,18 @@ impl Store {
             .await?,
             // An expired refresh token is refused whether or not its row
             // exists, so the row (with its IP and user agent) has no use left.
-            sessions: delete("DELETE FROM sessions WHERE expires_at < $1", expired_before).await?,
+            sessions: self
+                .in_batches(
+                    "WITH picked AS (
+                         SELECT id FROM sessions WHERE expires_at < $1 LIMIT $2),
+                     done AS (
+                         DELETE FROM sessions AS s USING picked
+                         WHERE s.id = picked.id AND s.expires_at < $1
+                         RETURNING 1)
+                     SELECT (SELECT count(*) FROM picked), (SELECT count(*) FROM done)",
+                    expired_before,
+                )
+                .await?,
             limit_snapshots: delete(
                 "DELETE FROM account_limit_snapshots WHERE received_at < $1",
                 limits_before,
@@ -891,14 +907,30 @@ impl Store {
             // find a long history (ADR-127).
             counts.audit = self
                 .in_batches(
-                    "DELETE FROM audit_log WHERE id IN (
-                         SELECT id FROM audit_log WHERE at < $1 LIMIT $2)",
+                    "WITH picked AS (
+                         SELECT id FROM audit_log WHERE at < $1 LIMIT $2),
+                     done AS (
+                         DELETE FROM audit_log AS a USING picked
+                         WHERE a.id = picked.id AND a.at < $1
+                         RETURNING 1)
+                     SELECT (SELECT count(*) FROM picked), (SELECT count(*) FROM done)",
                     before,
                 )
                 .await?;
         }
         if let Some(before) = usage_before {
-            counts.usage = delete("DELETE FROM usage_events WHERE ts < $1", before).await?;
+            counts.usage = self
+                .in_batches(
+                    "WITH picked AS (
+                         SELECT id FROM usage_events WHERE ts < $1 LIMIT $2),
+                     done AS (
+                         DELETE FROM usage_events AS u USING picked
+                         WHERE u.id = picked.id AND u.ts < $1
+                         RETURNING 1)
+                     SELECT (SELECT count(*) FROM picked), (SELECT count(*) FROM done)",
+                    before,
+                )
+                .await?;
         }
         // An account link lasts only while its device holds a live session
         // (ADR-097). Sessions that ran out since the last sweep take their
@@ -928,32 +960,43 @@ impl Store {
     /// use and are cleared.
     pub async fn tombstone_rotated_sessions(&self, before: DateTime<Utc>) -> Result<u64> {
         self.in_batches(
-            "UPDATE sessions SET successor_secret = NULL, ip = NULL, user_agent = NULL
-             WHERE id IN (
+            "WITH picked AS (
                  SELECT id FROM sessions
                  WHERE rotated_at IS NOT NULL AND rotated_at < $1
                    AND (successor_secret IS NOT NULL OR ip IS NOT NULL OR user_agent IS NOT NULL)
-                 LIMIT $2)",
+                 LIMIT $2),
+             done AS (
+                 UPDATE sessions AS s
+                 SET successor_secret = NULL, ip = NULL, user_agent = NULL
+                 FROM picked WHERE s.id = picked.id
+                 RETURNING 1)
+             SELECT (SELECT count(*) FROM picked), (SELECT count(*) FROM done)",
             before,
         )
         .await
     }
 
-    /// Runs a `... LIMIT $2` statement over rows before `$1` until it touches
-    /// nothing, so the first sweep of a large backlog is many short
-    /// statements, each well inside the statement timeout, instead of one
-    /// long one that is cancelled every time.
+    /// Runs a batched sweep over rows before `$1` until it is done, so the
+    /// first sweep of a large backlog is many short statements, each well
+    /// inside the statement timeout, instead of one long one that is
+    /// cancelled every time.
+    ///
+    /// Each statement picks up to `$2` rows and changes them, returning how
+    /// many it picked and how many it changed. It may change fewer than it
+    /// picked (a row deleted with its account, or refreshed, while the sweep
+    /// waited for it), so only a pick short of a full batch ends the sweep:
+    /// every picked row has left the set either way, so the set shrinks each
+    /// round and the sweep ends.
     async fn in_batches(&self, sql: &'static str, before: DateTime<Utc>) -> Result<u64> {
         let mut total = 0;
         loop {
-            let done = sqlx::query(sql)
+            let (picked, changed): (i64, i64) = sqlx::query_as(sql)
                 .bind(before)
                 .bind(SWEEP_BATCH)
-                .execute(&self.pool)
-                .await?
-                .rows_affected();
-            total += done;
-            if done < SWEEP_BATCH as u64 {
+                .fetch_one(&self.pool)
+                .await?;
+            total += changed.max(0) as u64;
+            if picked < SWEEP_BATCH {
                 return Ok(total);
             }
         }
@@ -962,13 +1005,21 @@ impl Store {
     /// Deletes push de-duplication rows not touched since `before`. A
     /// transition that old is never sent again, so its row guards nothing.
     pub async fn sweep_push_thread_states(&self, before: DateTime<Utc>) -> Result<u64> {
-        Ok(
-            sqlx::query("DELETE FROM push_thread_states WHERE updated_at < $1")
-                .bind(before)
-                .execute(&self.pool)
-                .await?
-                .rows_affected(),
+        // The age is checked again on the row being deleted: a state
+        // refreshed while the sweep waited for it is kept.
+        self.in_batches(
+            "WITH picked AS (
+                 SELECT user_id, thread_id FROM push_thread_states
+                 WHERE updated_at < $1 LIMIT $2),
+             done AS (
+                 DELETE FROM push_thread_states AS p USING picked
+                 WHERE p.user_id = picked.user_id AND p.thread_id = picked.thread_id
+                   AND p.updated_at < $1
+                 RETURNING 1)
+             SELECT (SELECT count(*) FROM picked), (SELECT count(*) FROM done)",
+            before,
         )
+        .await
     }
 
     /// Upserts the identity and device for a successful login.
@@ -1809,27 +1860,53 @@ impl Store {
     /// they are paired like a remote. The scopes of its account links
     /// (ADR-097) are added to that base; they never take anything away.
     pub async fn device_scopes(&self, device_id: Uuid) -> Result<Vec<PairScope>> {
+        device_scopes_in(&self.pool, device_id).await
+    }
+
+    /// Like [`Self::device_scopes`], reusing an already-loaded `device_kind`
+    /// so an unpaired device does not re-read `devices.kind`.
+    pub async fn device_scopes_for(
+        &self,
+        device_id: Uuid,
+        device_kind: &str,
+    ) -> Result<Vec<PairScope>> {
         let rows: Vec<(Vec<String>, String)> =
             sqlx::query_as("SELECT scopes, origin FROM machine_devices WHERE device_id = $1")
                 .bind(device_id)
                 .fetch_all(&self.pool)
                 .await?;
-        let paired: Vec<&Vec<String>> = rows
-            .iter()
-            .filter(|(_, origin)| origin != "account")
-            .map(|(scopes, _)| scopes)
-            .collect();
-        let mut scopes = if paired.is_empty() {
-            self.unpaired_default(device_id).await?
-        } else {
-            paired.iter().flat_map(|row| parse_scopes(row)).collect()
-        };
-        scopes.extend(
-            rows.iter()
-                .filter(|(_, origin)| origin == "account")
-                .flat_map(|(row, _)| parse_scopes(row)),
-        );
-        Ok(PairScope::normalize(scopes))
+        Ok(resolve_device_scopes(Some(device_kind), &rows))
+    }
+
+    /// Loads [`Self::device_scopes`] for many devices in one query.
+    pub async fn device_scopes_batch(
+        &self,
+        devices: &[(Uuid, &str)],
+    ) -> Result<std::collections::HashMap<Uuid, Vec<PairScope>>> {
+        if devices.is_empty() {
+            return Ok(std::collections::HashMap::new());
+        }
+        let ids: Vec<Uuid> = devices.iter().map(|(id, _)| *id).collect();
+        let rows: Vec<(Uuid, Vec<String>, String)> = sqlx::query_as(
+            "SELECT device_id, scopes, origin FROM machine_devices WHERE device_id = ANY($1)",
+        )
+        .bind(&ids)
+        .fetch_all(&self.pool)
+        .await?;
+        let mut by_device: std::collections::HashMap<Uuid, Vec<(Vec<String>, String)>> =
+            std::collections::HashMap::with_capacity(devices.len());
+        for (device_id, scopes, origin) in rows {
+            by_device
+                .entry(device_id)
+                .or_default()
+                .push((scopes, origin));
+        }
+        let mut out = std::collections::HashMap::with_capacity(devices.len());
+        for &(device_id, kind) in devices {
+            let links = by_device.get(&device_id).map(Vec::as_slice).unwrap_or(&[]);
+            out.insert(device_id, resolve_device_scopes(Some(kind), links));
+        }
+        Ok(out)
     }
 
     /// What a device with no pairing link holds: `view` for a phone, every
@@ -1839,10 +1916,7 @@ impl Store {
             .bind(device_id)
             .fetch_optional(&self.pool)
             .await?;
-        Ok(match kind.as_deref() {
-            Some("mobile") => vec![PairScope::View],
-            _ => PairScope::ALL.to_vec(),
-        })
+        Ok(unpaired_default_for(kind.as_deref()))
     }
 
     /// [`Self::device_scopes`] spelled for a token claim.
@@ -2022,6 +2096,40 @@ impl Store {
         .collect())
     }
 
+    /// Every machine `device_id` is linked to (or runs via `own_machine_id`),
+    /// together with the subset the account vouches for (ADR-097), in one
+    /// query.
+    pub async fn device_machine_links(
+        &self,
+        device_id: Uuid,
+        own_machine_id: Option<Uuid>,
+    ) -> Result<(
+        std::collections::HashSet<Uuid>,
+        std::collections::HashSet<Uuid>,
+    )> {
+        let rows: Vec<(Uuid, bool)> = sqlx::query_as(&format!(
+            "SELECT md.machine_id, (md.origin = 'account' AND m.account_links) AS vouched
+             FROM machine_devices md
+             JOIN machines m ON m.id = md.machine_id
+             WHERE md.device_id = $1 AND {LINK_IN_EFFECT}"
+        ))
+        .bind(device_id)
+        .fetch_all(&self.pool)
+        .await?;
+        let mut linked = std::collections::HashSet::with_capacity(rows.len() + 1);
+        let mut vouched = std::collections::HashSet::new();
+        for (machine_id, is_vouched) in rows {
+            linked.insert(machine_id);
+            if is_vouched {
+                vouched.insert(machine_id);
+            }
+        }
+        if let Some(own) = own_machine_id {
+            linked.insert(own);
+        }
+        Ok((linked, vouched))
+    }
+
     /// Records what a machine's daemon said about account links on its relay
     /// hello, and links or unlinks the account's devices to match, under the
     /// account's link lock. Returns whether the answer changed.
@@ -2118,32 +2226,25 @@ impl Store {
         device_id: Uuid,
         machine_id: Uuid,
     ) -> Result<bool> {
-        let count: Option<i64> = sqlx::query_scalar(&format!(
-            "SELECT COUNT(*) FROM machine_devices md
-             JOIN machines m ON m.id = md.machine_id
-             JOIN devices d ON d.id = md.device_id
-             WHERE md.machine_id = $1 AND md.device_id = $2 AND m.user_id = $3
-             AND d.user_id = $3 AND d.revoked_at IS NULL AND {LINK_IN_EFFECT}"
+        let allowed: bool = sqlx::query_scalar(&format!(
+            "SELECT EXISTS (
+                 SELECT 1 FROM machine_devices md
+                 JOIN machines m ON m.id = md.machine_id
+                 JOIN devices d ON d.id = md.device_id
+                 WHERE md.machine_id = $1 AND md.device_id = $2 AND m.user_id = $3
+                   AND d.user_id = $3 AND d.revoked_at IS NULL AND {LINK_IN_EFFECT}
+             ) OR EXISTS (
+                 SELECT 1 FROM machines m
+                 JOIN devices d ON d.id = m.daemon_device_id
+                 WHERE m.id = $1 AND m.user_id = $3 AND d.id = $2 AND d.revoked_at IS NULL
+             )"
         ))
         .bind(machine_id)
         .bind(device_id)
         .bind(user_id)
         .fetch_one(&self.pool)
         .await?;
-        if count.unwrap_or(0) > 0 {
-            return Ok(true);
-        }
-        // A daemon owns its own machine and may also reach it.
-        let own: Option<i64> = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM machines m JOIN devices d ON d.id = m.daemon_device_id
-             WHERE m.id = $1 AND m.user_id = $2 AND d.id = $3 AND d.revoked_at IS NULL",
-        )
-        .bind(machine_id)
-        .bind(user_id)
-        .bind(device_id)
-        .fetch_one(&self.pool)
-        .await?;
-        Ok(own.unwrap_or(0) > 0)
+        Ok(allowed)
     }
 
     /// Finds a machine by id.
@@ -2166,38 +2267,77 @@ impl Store {
         user_id: Uuid,
         online: &std::collections::HashMap<Uuid, DateTime<Utc>>,
     ) -> Result<Vec<MachineSummary>> {
-        let rows = sqlx::query_as::<_, MachineRow>(
-            "SELECT id, user_id, name, daemon_device_id, created_at, updated_at
-             FROM machines WHERE user_id = $1 ORDER BY created_at ASC",
+        #[derive(FromRow)]
+        struct MachineListRow {
+            id: Uuid,
+            name: String,
+            daemon_device_id: Option<Uuid>,
+            last_seen: Option<DateTime<Utc>>,
+            last_seen_at: Option<DateTime<Utc>>,
+        }
+
+        let rows = sqlx::query_as::<_, MachineListRow>(
+            "SELECT m.id, m.name, m.daemon_device_id,
+                    d.last_seen,
+                    p.last_seen_at
+             FROM machines m
+             LEFT JOIN devices d ON d.id = m.daemon_device_id
+             LEFT JOIN presence p ON p.device_id = m.daemon_device_id
+             WHERE m.user_id = $1
+             ORDER BY m.created_at ASC",
         )
         .bind(user_id)
         .fetch_all(&self.pool)
         .await?;
+        if rows.is_empty() {
+            return Ok(Vec::new());
+        }
+        let machine_ids: Vec<Uuid> = rows.iter().map(|row| row.id).collect();
+        let host_rows = sqlx::query_as::<_, HostRow>(&format!(
+            "SELECT {HOST_COLUMNS}
+             WHERE h.machine_id = ANY($1)
+             ORDER BY h.machine_id ASC, h.ordinal ASC, h.created_at ASC, h.id ASC"
+        ))
+        .bind(&machine_ids)
+        .fetch_all(&self.pool)
+        .await?;
+        let mut hosts_by_machine: std::collections::HashMap<Uuid, Vec<MachineHost>> =
+            std::collections::HashMap::with_capacity(rows.len());
+        for host in &host_rows {
+            hosts_by_machine
+                .entry(host.machine_id)
+                .or_default()
+                .push(host.to_wire());
+        }
+        let addr_rows: Vec<(Uuid, String)> = sqlx::query_as(
+            "SELECT machine_id, address FROM machine_addresses
+             WHERE machine_id = ANY($1)
+             ORDER BY machine_id ASC, ordinal ASC, address ASC",
+        )
+        .bind(&machine_ids)
+        .fetch_all(&self.pool)
+        .await?;
+        let mut addrs_by_machine: std::collections::HashMap<Uuid, Vec<String>> =
+            std::collections::HashMap::with_capacity(rows.len());
+        for (machine_id, address) in addr_rows {
+            addrs_by_machine
+                .entry(machine_id)
+                .or_default()
+                .push(address);
+        }
         let mut out = Vec::with_capacity(rows.len());
         for row in rows {
-            let hosts = self.hosts(row.id).await?;
-            let addresses = self.addresses(row.id).await?;
-            let (last_seen, last_seen_at) = match row.daemon_device_id {
-                Some(device_id) => (
-                    self.device(device_id)
-                        .await
-                        .ok()
-                        .and_then(|device| device.last_seen),
-                    self.presence_last_seen(device_id).await?,
-                ),
-                None => (None, None),
-            };
             let online_since = online.get(&row.id).copied();
             out.push(MachineSummary {
                 id: row.id.to_string(),
-                name: row.name.clone(),
+                name: row.name,
                 online: online_since.is_some(),
-                last_seen,
-                last_seen_at,
+                last_seen: row.last_seen,
+                last_seen_at: row.last_seen_at,
                 online_since,
                 daemon_device_id: row.daemon_device_id.map(|id| id.to_string()),
-                hosts: hosts.iter().map(HostRow::to_wire).collect(),
-                addresses,
+                hosts: hosts_by_machine.remove(&row.id).unwrap_or_default(),
+                addresses: addrs_by_machine.remove(&row.id).unwrap_or_default(),
                 account_trusted: false,
             });
         }
@@ -2343,8 +2483,19 @@ impl Store {
     /// Whether a machine's main host is switched on. A machine with no hosts
     /// listed yet has nothing switched off.
     pub async fn machine_enabled(&self, machine_id: Uuid) -> Result<bool> {
-        let hosts = self.hosts(machine_id).await?;
-        Ok(main_host(&hosts).is_none_or(|host| host.enabled))
+        let enabled: Option<bool> = sqlx::query_scalar(
+            "SELECT COALESCE(s.enabled, TRUE)
+             FROM machine_hosts h
+             LEFT JOIN machine_host_settings s
+               ON s.machine_id = h.machine_id AND s.name = h.name
+             WHERE h.machine_id = $1
+             ORDER BY (h.kind = 'host') DESC, h.ordinal ASC, h.created_at ASC, h.id ASC
+             LIMIT 1",
+        )
+        .bind(machine_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(enabled.unwrap_or(true))
     }
 
     /// Creates a pairing with a fresh single-use short code.
@@ -2895,6 +3046,11 @@ impl Store {
                     })?;
                 let aad = format!("successor:{}", current.id);
                 let successor_refresh = envelope.open_str(&sealed, aad.as_bytes())?;
+                // Read scopes on the transaction's own connection (never
+                // `&self.pool` while holding `tx`, which can deadlock the pool
+                // under concurrent refreshes) and sign after commit.
+                let scopes = token_scopes_in(&mut *tx, successor.device_id).await?;
+                tx.commit().await?;
                 let access_token = issue_access_token(
                     keystore,
                     &successor.user_id.to_string(),
@@ -2902,10 +3058,9 @@ impl Store {
                     &successor.id.to_string(),
                     &successor.family_id.to_string(),
                     &successor.access_jti.to_string(),
-                    &self.token_scopes(successor.device_id).await?,
+                    &scopes,
                     config.session_ttl_secs,
                 )?;
-                tx.commit().await?;
                 return Ok(IssuedSession {
                     tokens: ConnectSessionTokens {
                         access_token,
@@ -2987,6 +3142,8 @@ impl Store {
         .execute(&mut *tx)
         .await?;
 
+        let scopes = token_scopes_in(&mut *tx, successor.device_id).await?;
+        tx.commit().await?;
         let access_token = issue_access_token(
             keystore,
             &successor.user_id.to_string(),
@@ -2994,10 +3151,9 @@ impl Store {
             &successor.id.to_string(),
             &successor.family_id.to_string(),
             &successor.access_jti.to_string(),
-            &self.token_scopes(successor.device_id).await?,
+            &scopes,
             config.session_ttl_secs,
         )?;
-        tx.commit().await?;
         // The rotated session lasts longer: the daemons this device reaches
         // through its account are told the later expiry.
         self.relist_account_links_of(successor.device_id).await;
@@ -3035,23 +3191,124 @@ impl Store {
 
     /// Loads and validates the session behind an access token.
     pub async fn authenticate(&self, claims: &AccessClaims) -> Result<Authenticated> {
+        #[derive(FromRow)]
+        struct AuthRow {
+            s_id: Uuid,
+            s_family_id: Uuid,
+            s_user_id: Uuid,
+            s_device_id: Uuid,
+            s_refresh_hash: String,
+            s_access_jti: Uuid,
+            s_issued_at: DateTime<Utc>,
+            s_expires_at: DateTime<Utc>,
+            s_rotated_at: Option<DateTime<Utc>>,
+            s_replaced_by: Option<Uuid>,
+            s_successor_secret: Option<Vec<u8>>,
+            s_revoked_at: Option<DateTime<Utc>>,
+            s_revoke_reason: Option<String>,
+            d_id: Uuid,
+            d_user_id: Uuid,
+            d_machine_id: Option<Uuid>,
+            d_kind: String,
+            d_name: String,
+            d_proof_public_key: Vec<u8>,
+            d_noise_static_public_key: Option<Vec<u8>>,
+            d_platform: Option<String>,
+            d_last_seen: Option<DateTime<Utc>>,
+            d_revoked_at: Option<DateTime<Utc>>,
+            d_created_at: DateTime<Utc>,
+            u_id: Uuid,
+            u_email: Option<String>,
+            u_display_name: Option<String>,
+            u_avatar_url: Option<String>,
+            u_created_at: DateTime<Utc>,
+            u_require_device_approval: bool,
+            a_code: Option<String>,
+            a_expires_at: Option<DateTime<Utc>>,
+        }
+
         let session_id = Uuid::parse_str(&claims.session_id)
             .map_err(|_| AppError::unauthorized("invalid_token", "bad session id"))?;
         let device_id = Uuid::parse_str(&claims.device_id)
             .map_err(|_| AppError::unauthorized("invalid_token", "bad device id"))?;
         let user_id = Uuid::parse_str(&claims.sub)
             .map_err(|_| AppError::unauthorized("invalid_token", "bad user id"))?;
-        let session = sqlx::query_as::<_, SessionRow>(
-            "SELECT id, family_id, user_id, device_id, refresh_hash, access_jti, issued_at,
-             expires_at, rotated_at, replaced_by, successor_secret, revoked_at, revoke_reason
-             FROM sessions WHERE id = $1",
+        let row = sqlx::query_as::<_, AuthRow>(
+            "SELECT
+                 s.id AS s_id,
+                 s.family_id AS s_family_id,
+                 s.user_id AS s_user_id,
+                 s.device_id AS s_device_id,
+                 s.refresh_hash AS s_refresh_hash,
+                 s.access_jti AS s_access_jti,
+                 s.issued_at AS s_issued_at,
+                 s.expires_at AS s_expires_at,
+                 s.rotated_at AS s_rotated_at,
+                 s.replaced_by AS s_replaced_by,
+                 s.successor_secret AS s_successor_secret,
+                 s.revoked_at AS s_revoked_at,
+                 s.revoke_reason AS s_revoke_reason,
+                 d.id AS d_id,
+                 d.user_id AS d_user_id,
+                 d.machine_id AS d_machine_id,
+                 d.kind AS d_kind,
+                 d.name AS d_name,
+                 d.proof_public_key AS d_proof_public_key,
+                 d.noise_static_public_key AS d_noise_static_public_key,
+                 d.platform AS d_platform,
+                 d.last_seen AS d_last_seen,
+                 d.revoked_at AS d_revoked_at,
+                 d.created_at AS d_created_at,
+                 u.id AS u_id,
+                 u.email AS u_email,
+                 u.display_name AS u_display_name,
+                 u.avatar_url AS u_avatar_url,
+                 u.created_at AS u_created_at,
+                 u.require_device_approval AS u_require_device_approval,
+                 a.code AS a_code,
+                 a.expires_at AS a_expires_at
+             FROM sessions s
+             JOIN devices d ON d.id = s.device_id
+             JOIN users u ON u.id = s.user_id
+             LEFT JOIN device_approvals a ON a.device_id = d.id
+             WHERE s.id = $1",
         )
         .bind(session_id)
         .fetch_optional(&self.pool)
         .await?
         .ok_or_else(|| AppError::unauthorized("invalid_token", "session no longer exists"))?;
+
+        let session = SessionRow {
+            id: row.s_id,
+            family_id: row.s_family_id,
+            user_id: row.s_user_id,
+            device_id: row.s_device_id,
+            refresh_hash: row.s_refresh_hash,
+            access_jti: row.s_access_jti,
+            issued_at: row.s_issued_at,
+            expires_at: row.s_expires_at,
+            rotated_at: row.s_rotated_at,
+            replaced_by: row.s_replaced_by,
+            successor_secret: row.s_successor_secret,
+            revoked_at: row.s_revoked_at,
+            revoke_reason: row.s_revoke_reason,
+        };
+        let device = DeviceRow {
+            id: row.d_id,
+            user_id: row.d_user_id,
+            machine_id: row.d_machine_id,
+            kind: row.d_kind,
+            name: row.d_name,
+            proof_public_key: row.d_proof_public_key,
+            noise_static_public_key: row.d_noise_static_public_key,
+            platform: row.d_platform,
+            last_seen: row.d_last_seen,
+            revoked_at: row.d_revoked_at,
+            created_at: row.d_created_at,
+            host_machine_id: None,
+        };
         if session.revoked_at.is_some() {
-            if device_revoked_in(&self.pool, session.device_id).await? {
+            if device.revoked_at.is_some() {
                 return Err(revoked_device_session_error());
             }
             return Err(AppError::unauthorized(
@@ -3069,11 +3326,17 @@ impl Store {
                 "access token does not match its session",
             ));
         }
-        let device = self.device(device_id).await?;
         if device.revoked_at.is_some() {
             return Err(revoked_device_session_error());
         }
-        let approval = self.pending_approval(device_id).await?;
+        let approval = row
+            .a_code
+            .zip(row.a_expires_at)
+            .map(|(code, expires_at)| PendingApproval {
+                device_id: device.id,
+                code,
+                expires_at,
+            });
         if let Some(waiting) = &approval
             && waiting.expires_at <= Utc::now()
         {
@@ -3086,7 +3349,14 @@ impl Store {
                 .await?;
             return Err(revoked_device_session_error());
         }
-        let user = self.user(user_id).await?;
+        let user = UserRow {
+            id: row.u_id,
+            email: row.u_email,
+            display_name: row.u_display_name,
+            avatar_url: row.u_avatar_url,
+            created_at: row.u_created_at,
+            require_device_approval: row.u_require_device_approval,
+        };
         Ok(Authenticated {
             user,
             device,
@@ -3366,57 +3636,64 @@ impl Store {
         machine_id: Option<Uuid>,
         rows: &[UsageSyncRow],
     ) -> Result<UsageSyncResponse> {
+        if rows.is_empty() {
+            return Ok(UsageSyncResponse::default());
+        }
+        // 30 bind parameters per row: 250 rows = 7,500 binds, well below
+        // Postgres's 65,535 parameter ceiling.
+        const USAGE_INSERT_CHUNK: usize = 250;
         let mut response = UsageSyncResponse::default();
         let mut transaction = self.pool.begin().await?;
-        for row in rows {
-            let result = sqlx::query(
-                "INSERT INTO usage_events
-                 (user_id, machine_id, row_id, thread_id, run_id, workspace, machine, account,
-                  harness, model, provider, credential_id, source, correlation_id, tokens_in,
-                  tokens_out, tokens_cached, tokens_cached_creation, cost_micros, cost_source,
-                  price_table, ttft_ms, tps, generation_ms, wall_ms, started_at, completed_at,
-                  ts, raw, deduped, synced_at)
-                 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,
-                         $19,$20,$21,$22,$23,$24,$25,$26,$27,$28,$29,$30,now())
-                 ON CONFLICT DO NOTHING",
-            )
-            .bind(user_id)
-            .bind(machine_id)
-            .bind(&row.row_id)
-            .bind(&row.thread_id)
-            .bind(&row.run_id)
-            .bind(&row.workspace)
-            .bind(&row.machine)
-            .bind(&row.account)
-            .bind(&row.harness)
-            .bind(&row.model)
-            .bind(&row.provider)
-            .bind(&row.credential)
-            .bind(provenance_label(row.source))
-            .bind(&row.correlation_id)
-            .bind(row.tokens_in as i64)
-            .bind(row.tokens_out as i64)
-            .bind(row.tokens_cached_read as i64)
-            .bind(row.tokens_cached_creation as i64)
-            .bind(row.cost_micros as i64)
-            .bind(cost_source_label(row.cost_source))
-            .bind(&row.price_table)
-            .bind(row.ttft_ms.map(|value| value as i64))
-            .bind(row.tps)
-            .bind(row.generation_ms as i64)
-            .bind(row.wall_ms as i64)
-            .bind(row.started_at)
-            .bind(row.completed_at)
-            .bind(row.ts)
-            .bind(&row.raw)
-            .bind(row.deduped)
-            .execute(&mut *transaction)
-            .await?;
-            if result.rows_affected() > 0 {
-                response.accepted += 1;
-            } else {
-                response.duplicates += 1;
-            }
+        for chunk in rows.chunks(USAGE_INSERT_CHUNK) {
+            let mut query = sqlx::QueryBuilder::<Postgres>::new(
+                "INSERT INTO usage_events \
+                 (user_id, machine_id, row_id, thread_id, run_id, workspace, machine, account, \
+                  harness, model, provider, credential_id, source, correlation_id, tokens_in, \
+                  tokens_out, tokens_cached, tokens_cached_creation, cost_micros, cost_source, \
+                  price_table, ttft_ms, tps, generation_ms, wall_ms, started_at, completed_at, \
+                  ts, raw, deduped, synced_at) ",
+            );
+            query.push_values(chunk, |mut b, row| {
+                b.push_bind(user_id)
+                    .push_bind(machine_id)
+                    .push_bind(&row.row_id)
+                    .push_bind(&row.thread_id)
+                    .push_bind(&row.run_id)
+                    .push_bind(&row.workspace)
+                    .push_bind(&row.machine)
+                    .push_bind(&row.account)
+                    .push_bind(&row.harness)
+                    .push_bind(&row.model)
+                    .push_bind(&row.provider)
+                    .push_bind(&row.credential)
+                    .push_bind(provenance_label(row.source))
+                    .push_bind(&row.correlation_id)
+                    .push_bind(row.tokens_in as i64)
+                    .push_bind(row.tokens_out as i64)
+                    .push_bind(row.tokens_cached_read as i64)
+                    .push_bind(row.tokens_cached_creation as i64)
+                    .push_bind(row.cost_micros as i64)
+                    .push_bind(cost_source_label(row.cost_source))
+                    .push_bind(&row.price_table)
+                    .push_bind(row.ttft_ms.map(|value| value as i64))
+                    .push_bind(row.tps)
+                    .push_bind(row.generation_ms as i64)
+                    .push_bind(row.wall_ms as i64)
+                    .push_bind(row.started_at)
+                    .push_bind(row.completed_at)
+                    .push_bind(row.ts)
+                    .push_bind(&row.raw)
+                    .push_bind(row.deduped)
+                    .push("now()");
+            });
+            query.push(" ON CONFLICT DO NOTHING");
+            let inserted = query
+                .build()
+                .execute(&mut *transaction)
+                .await?
+                .rows_affected();
+            response.accepted += inserted;
+            response.duplicates += (chunk.len() as u64).saturating_sub(inserted);
         }
         transaction.commit().await?;
         Ok(response)
@@ -3903,6 +4180,64 @@ impl Store {
         .await
         .map_err(Into::into)
     }
+}
+
+fn unpaired_default_for(kind: Option<&str>) -> Vec<PairScope> {
+    match kind {
+        Some("mobile") => vec![PairScope::View],
+        _ => PairScope::ALL.to_vec(),
+    }
+}
+
+fn resolve_device_scopes(
+    device_kind: Option<&str>,
+    links: &[(Vec<String>, String)],
+) -> Vec<PairScope> {
+    let paired: Vec<&Vec<String>> = links
+        .iter()
+        .filter(|(_, origin)| origin != "account")
+        .map(|(scopes, _)| scopes)
+        .collect();
+    let mut scopes = if paired.is_empty() {
+        unpaired_default_for(device_kind)
+    } else {
+        paired.iter().flat_map(|row| parse_scopes(row)).collect()
+    };
+    scopes.extend(
+        links
+            .iter()
+            .filter(|(_, origin)| origin == "account")
+            .flat_map(|(row, _)| parse_scopes(row)),
+    );
+    PairScope::normalize(scopes)
+}
+
+async fn device_scopes_in<'e, E>(executor: E, device_id: Uuid) -> Result<Vec<PairScope>>
+where
+    E: sqlx::Executor<'e, Database = Postgres>,
+{
+    let rows: Vec<(String, Option<Vec<String>>, Option<String>)> = sqlx::query_as(
+        "SELECT d.kind, md.scopes, md.origin
+         FROM devices d
+         LEFT JOIN machine_devices md ON md.device_id = d.id
+         WHERE d.id = $1",
+    )
+    .bind(device_id)
+    .fetch_all(executor)
+    .await?;
+    let kind = rows.first().map(|(kind, _, _)| kind.as_str());
+    let links: Vec<(Vec<String>, String)> = rows
+        .iter()
+        .filter_map(|(_, scopes, origin)| Some((scopes.clone()?, origin.clone()?)))
+        .collect();
+    Ok(resolve_device_scopes(kind, &links))
+}
+
+async fn token_scopes_in<'e, E>(executor: E, device_id: Uuid) -> Result<Vec<String>>
+where
+    E: sqlx::Executor<'e, Database = Postgres>,
+{
+    Ok(scope_strings(&device_scopes_in(executor, device_id).await?))
 }
 
 /// Whether a device has been revoked.

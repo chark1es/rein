@@ -271,6 +271,10 @@ pub struct TransportEngine {
     next_path_id: PathId,
     active: Option<PathId>,
     better_candidate: Option<(PathId, u32)>,
+    /// A new RTT put another path ahead of the active one since paths were
+    /// last ranked; [`Self::next_deadline`] asks for a tick at once so the
+    /// switch is considered now rather than at the next probe.
+    ranking_stale: bool,
     established: bool,
     closed: bool,
     queued: VecDeque<AppFrame>,
@@ -323,6 +327,7 @@ impl TransportEngine {
             next_path_id: 1,
             active: None,
             better_candidate: None,
+            ranking_stale: false,
             established: false,
             closed: false,
             queued: VecDeque::new(),
@@ -1071,6 +1076,14 @@ impl TransportEngine {
                     });
                     runtime.pending_ping = None;
                     runtime.failure = None;
+                    // A sample that puts another path ahead of the active one
+                    // is worth ranking at once rather than at the next probe;
+                    // one that changes nothing costs no extra wake-up.
+                    if self.active.is_some()
+                        && self.ranked_ready_paths().first().copied() != self.active
+                    {
+                        self.ranking_stale = true;
+                    }
                     // The RTT is part of the status; report it now rather
                     // than at the next tick, which may be seconds away.
                     self.maybe_emit_status(effects, false, None, false);
@@ -1336,6 +1349,25 @@ impl TransportEngine {
             if self.better_candidate.is_some() {
                 consider(now_ms.saturating_add(SWITCH_EVALUATE_MS));
             }
+            // A new RTT may make another path the better one; rank them now,
+            // as the fixed-interval tick did, not at the next probe.
+            if self.ranking_stale {
+                consider(now_ms);
+            }
+            // During a wake, another confirmed path may already be ready to
+            // take over from an active one that has not answered: the next
+            // tick switches to it, so that tick is due now (ADR-113).
+            if let Some(active) = self.active
+                && self
+                    .paths
+                    .get(&active)
+                    .is_some_and(|runtime| runtime.wake_deadline.is_some())
+                && self
+                    .wake_answer(active, &self.ranked_ready_paths())
+                    .is_some()
+            {
+                consider(now_ms);
+            }
         }
         next.map(|at| at.max(now_ms))
     }
@@ -1449,6 +1481,7 @@ impl TransportEngine {
     }
 
     fn evaluate_active(&mut self, now_ms: u64, effects: &mut Vec<Effect>) {
+        self.ranking_stale = false;
         let ordered = self.ranked_ready_paths();
         let Some(best) = ordered.first().copied() else {
             if self.active.is_some() {

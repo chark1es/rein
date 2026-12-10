@@ -44,6 +44,11 @@ All notable changes to rein are recorded here. The format follows
   <computer> · 19:48" line. Fork from here moved next to Copy under the reply. While the agent works,
   the line under the reply just says what it is doing ("Thinking"), without the dot and "live".
 
+- **rein-connect does less work per message and per request.** Signing in on each request takes
+  one database query instead of four to six, and the machine list three instead of one plus four
+  per machine. A web app connection left quiet sleeps until it has something to do instead of
+  waking four times a second (ADR-132).
+
 ### Added
 
 - **Add skills from skills.sh.** The Add dialog's first source takes `owner/repo`,
@@ -55,6 +60,9 @@ All notable changes to rein are recorded here. The format follows
   folder with its version, and keeps the one you choose; the others are set aside, never deleted.
 
 ### Fixed
+
+- **Several refreshes of the same sign-in at once can no longer tie up every database connection
+  on the relay** until they all time out.
 
 - **The phone stays signed in to rein-connect, as the same device.** The Android and iOS apps
   saved your session and device key but never read them back, so every cold start signed you out,

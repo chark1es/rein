@@ -59,11 +59,16 @@ type FakeCore = {
   calls: Array<[string, ...unknown[]]>;
   /** Runs inside `path_closed`, like the engine ending the session there. */
   onPathClosed?: () => void;
+  /** Runs inside `receive`, e.g. to throw like a packet the engine refuses. */
+  onReceive?: () => void;
   /** How many times the adapter ticked the core. */
   ticks: number;
 };
 
 const cores = vi.hoisted(() => [] as FakeCore[]);
+const deadlineMode = vi.hoisted(() => ({
+  fn: null as ((nowMs: number) => number | undefined) | null,
+}));
 
 vi.mock("@/gen/transport-wasm/rein_transport_wasm", () => ({
   connect: (json: string) => {
@@ -78,7 +83,7 @@ vi.mock("@/gen/transport-wasm/rein_transport_wasm", () => ({
       core.callbacks[name] = callback;
     };
     let pathCount = core.config.paths?.length ?? 0;
-    return {
+    const base = {
       status_json: () => "{}",
       send: record("send"),
       tick: () => {
@@ -89,7 +94,10 @@ vi.mock("@/gen/transport-wasm/rein_transport_wasm", () => ({
         core.calls.push(["path_closed", ...args]);
         core.onPathClosed?.();
       },
-      receive: record("receive"),
+      receive: (...args: unknown[]) => {
+        core.calls.push(["receive", ...args]);
+        core.onReceive?.();
+      },
       redial_now: record("redial_now"),
       remove_path: record("remove_path"),
       path_restarting: record("path_restarting"),
@@ -107,6 +115,13 @@ vi.mock("@/gen/transport-wasm/rein_transport_wasm", () => ({
       close: record("close"),
       free: () => undefined,
     };
+    if (deadlineMode.fn) {
+      return {
+        ...base,
+        next_deadline: (now: number) => deadlineMode.fn?.(now),
+      };
+    }
+    return base;
   },
   generate_identity: () => {
     identities.count += 1;
@@ -946,6 +961,89 @@ describe("secure transport on resume (ADR-113)", () => {
       } finally {
         vi.useRealTimers();
         vi.unstubAllGlobals();
+      }
+    });
+  });
+
+  it("sleeps until wasm.next_deadline instead of polling at the idle interval", async () => {
+    await withSockets(async () => {
+      try {
+        vi.useFakeTimers({
+          toFake: [
+            "setTimeout",
+            "clearTimeout",
+            "setInterval",
+            "clearInterval",
+            "Date",
+            "performance",
+          ],
+        });
+        let relativeDeadline: number | undefined = 5_000;
+        deadlineMode.fn = (now: number) =>
+          relativeDeadline === undefined ? undefined : now + relativeDeadline;
+
+        const { transport, core, old } = await established("test.tick.deadline");
+        // Just set up, it still ticks every 50 ms, as it always did, so the
+        // engine's races (wake probes, path switches) run on time.
+        expect(transport.tickDelayForTests()).toBe(50);
+        // Packets every 10 ms do not push that tick back.
+        const beforeBurst = core.ticks;
+        for (let i = 0; i < 5; i += 1) {
+          await vi.advanceTimersByTimeAsync(10);
+          answer(old);
+        }
+        expect(core.ticks - beforeBurst).toBeGreaterThanOrEqual(1);
+
+        // Quiet for longer than the active window, it sleeps on the engine's
+        // deadline: over 60 seconds it wakes every 5 seconds (12 ticks), not
+        // 4 times a second (240 ticks).
+        await vi.advanceTimersByTimeAsync(10_000);
+        expect(transport.tickDelayForTests()).toBe(5_000);
+        const before = core.ticks;
+        await vi.advanceTimersByTimeAsync(60_000);
+        expect(core.ticks - before).toBe(12);
+
+        // A frame going out brings the fast tick back; an earlier engine
+        // deadline (a 40 ms delayed ack) still wins.
+        relativeDeadline = 40;
+        transport.send("{}");
+        expect(transport.tickDelayForTests()).toBe(40);
+        // A later target never pushes back a tick already due sooner.
+        relativeDeadline = 5_000;
+        transport.send("{}");
+        expect(transport.tickDelayForTests()).toBe(40);
+        await vi.advanceTimersByTimeAsync(40);
+        expect(transport.tickDelayForTests()).toBe(50);
+
+        // With nothing due and nothing moving, it still ticks once a minute,
+        // as the native client does, instead of never again.
+        relativeDeadline = undefined;
+        await vi.advanceTimersByTimeAsync(10_000);
+        expect(transport.tickDelayForTests()).toBe(60_000);
+
+        // A packet the engine refuses fails its path, which is re-dialed on
+        // the next tick: that tick comes within 25 ms, and a good packet
+        // arriving first does not push it back.
+        relativeDeadline = 5_000;
+        await vi.advanceTimersByTimeAsync(60_000);
+        expect(transport.tickDelayForTests()).toBe(5_000);
+        core.onReceive = () => {
+          throw new Error("bad packet");
+        };
+        const beforeBad = core.ticks;
+        answer(old);
+        expect(transport.tickDelayForTests()).toBeLessThanOrEqual(25);
+        delete core.onReceive;
+        answer(old);
+        expect(transport.tickDelayForTests()).toBeLessThanOrEqual(25);
+        await vi.advanceTimersByTimeAsync(25);
+        expect(core.ticks - beforeBad).toBe(1);
+        expect(transport.tickDelayForTests()).toBe(5_000);
+
+        transport.close();
+      } finally {
+        deadlineMode.fn = null;
+        vi.useRealTimers();
       }
     });
   });

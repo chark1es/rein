@@ -245,3 +245,149 @@ async fn an_expired_token_is_refreshed() {
     client.send(&message).await.expect("second");
     assert_eq!(tokens.load(Ordering::SeqCst), 2);
 }
+
+#[tokio::test]
+async fn concurrent_sends_exchange_the_oauth_token_once() {
+    let server = MockServer::start().await;
+    let tokens = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&tokens);
+    Mock::given(method("POST"))
+        .and(path("/token"))
+        .respond_with(move |_request: &Request| {
+            counter.fetch_add(1, Ordering::SeqCst);
+            ResponseTemplate::new(200)
+                .set_delay(std::time::Duration::from_millis(50))
+                .set_body_json(serde_json::json!({
+                    "access_token": "shared-access-token",
+                    "expires_in": 3600,
+                }))
+        })
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/v1/projects/demo/messages:send"))
+        .respond_with(ResponseTemplate::new(200))
+        .mount(&server)
+        .await;
+    let client = Arc::new(client(&server, Some(String::new()), "demo"));
+    let mut joins = Vec::new();
+    for index in 0..8 {
+        let client = Arc::clone(&client);
+        joins.push(tokio::spawn(async move {
+            let message = PushMessage {
+                token: &format!("device-token-{index}"),
+                platform: PushPlatform::Android,
+                package_name: None,
+                data: data(),
+            };
+            client.send(&message).await.expect("send");
+        }));
+    }
+    for join in joins {
+        join.await.expect("join");
+    }
+    assert_eq!(
+        tokens.load(Ordering::SeqCst),
+        1,
+        "concurrent sends should share a single OAuth2 token exchange"
+    );
+}
+
+#[tokio::test]
+async fn sends_waiting_on_a_failed_token_exchange_share_its_failure() {
+    let server = MockServer::start().await;
+    let tokens = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&tokens);
+    Mock::given(method("POST"))
+        .and(path("/token"))
+        .respond_with(move |_request: &Request| {
+            counter.fetch_add(1, Ordering::SeqCst);
+            ResponseTemplate::new(503).set_delay(std::time::Duration::from_millis(300))
+        })
+        .mount(&server)
+        .await;
+    let client = Arc::new(client(&server, Some(String::new()), "demo"));
+    let started = std::time::Instant::now();
+    let mut joins = Vec::new();
+    for index in 0..8 {
+        let client = Arc::clone(&client);
+        joins.push(tokio::spawn(async move {
+            let message = PushMessage {
+                token: &format!("device-token-{index}"),
+                platform: PushPlatform::Android,
+                package_name: None,
+                data: data(),
+            };
+            client.send(&message).await
+        }));
+    }
+    for join in joins {
+        assert!(matches!(
+            join.await.expect("join"),
+            Err(SendError::Failed(_))
+        ));
+    }
+    // One exchange failed and every send waiting on it got that answer, so
+    // the burst took one endpoint delay, not eight in a row.
+    assert_eq!(tokens.load(Ordering::SeqCst), 1);
+    assert!(started.elapsed() < std::time::Duration::from_millis(1_500));
+
+    // A send that starts after the failure tries again.
+    let message = PushMessage {
+        token: "device-token-late",
+        platform: PushPlatform::Android,
+        package_name: None,
+        data: data(),
+    };
+    assert!(client.send(&message).await.is_err());
+    assert_eq!(tokens.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn concurrent_401s_share_one_failed_refresh() {
+    let server = MockServer::start().await;
+    let tokens = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&tokens);
+    // The first exchange works; every refresh after it fails slowly.
+    Mock::given(method("POST"))
+        .and(path("/token"))
+        .respond_with(move |_request: &Request| {
+            if counter.fetch_add(1, Ordering::SeqCst) == 0 {
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "access_token": "soon-refused-token",
+                    "expires_in": 3600,
+                }))
+            } else {
+                ResponseTemplate::new(503).set_delay(std::time::Duration::from_millis(300))
+            }
+        })
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/v1/projects/demo/messages:send"))
+        .respond_with(ResponseTemplate::new(401))
+        .mount(&server)
+        .await;
+    let client = Arc::new(client(&server, Some(String::new()), "demo"));
+    let started = std::time::Instant::now();
+    let mut joins = Vec::new();
+    for index in 0..4 {
+        let client = Arc::clone(&client);
+        joins.push(tokio::spawn(async move {
+            let message = PushMessage {
+                token: &format!("device-token-{index}"),
+                platform: PushPlatform::Android,
+                package_name: None,
+                data: data(),
+            };
+            client.send(&message).await
+        }));
+    }
+    for join in joins {
+        assert!(join.await.expect("join").is_err());
+    }
+    // One exchange for the first token, then the 401s share one failed
+    // refresh instead of each running its own in turn.
+    assert_eq!(tokens.load(Ordering::SeqCst), 2);
+    assert!(started.elapsed() < std::time::Duration::from_millis(1_000));
+}
