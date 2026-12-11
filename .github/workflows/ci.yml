@@ -315,7 +315,9 @@ jobs:
           bin="${GITHUB_WORKSPACE}/target/debug/agy-fixture"
           [[ -x "${bin}" ]] || { echo "missing agy-fixture at ${bin}" >&2; exit 1; }
           echo "REIN_AGY_FIXTURE=${bin}" >> "${GITHUB_ENV}"
-      - run: cargo nextest run -p rein-daemon --tests --locked --profile ci
+      # `--test '*'` selects only the integration test binaries; `--tests`
+      # would also rebuild and rerun the lib/bin unit tests the job above runs.
+      - run: cargo nextest run -p rein-daemon --test '*' --locked --profile ci
 
   # The close path's Windows fallback (a cloned console handle) and the `.cmd`
   # shim spawns only run on Windows, so their unit tests get their own job
