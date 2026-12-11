@@ -415,9 +415,12 @@ pub fn window_start_drag<R: Runtime>(
 
 /// Windows: the page's finger `seq` is `x`, `y` physical pixels from where
 /// it went down, so the main window moves that far from where it was then,
-/// if that touch is still the one moving it, the newest press and not
-/// lifted (`window_start_drag` with `touch`, `title_bar::PagePresses`). The
-/// window moves inside this command. Does nothing elsewhere.
+/// inside this command, if that touch is still the one moving it: the
+/// newest press, not ended (`window_start_drag` with `touch`,
+/// `title_bar::PagePresses`). With `end` the finger has ended: `"lift"`
+/// moves the window to `x`, `y` the same way, `"cancel"` moves nothing, and
+/// after either the drag is over and no later call for that finger does
+/// anything. Does nothing elsewhere.
 #[tauri::command]
 pub fn window_touch_move<R: Runtime>(
     window: WebviewWindow<R>,
@@ -425,6 +428,7 @@ pub fn window_touch_move<R: Runtime>(
     seq: u64,
     x: f64,
     y: f64,
+    end: Option<String>,
 ) -> Result<(), String> {
     #[cfg(windows)]
     {
@@ -432,12 +436,13 @@ pub fn window_touch_move<R: Runtime>(
             return Ok(());
         }
         let hwnd = window.hwnd().map_err(|error| error.to_string())?;
-        windows::touch_move(hwnd.0, crate::title_bar::PagePress { page, seq }, x, y);
+        let press = crate::title_bar::PagePress { page, seq };
+        windows::touch_move(hwnd.0, press, x, y, end.as_deref());
         Ok(())
     }
     #[cfg(not(windows))]
     {
-        let _ = (window, page, seq, x, y);
+        let _ = (window, page, seq, x, y, end);
         Ok(())
     }
 }
@@ -646,12 +651,16 @@ mod windows {
         Ok(())
     }
 
-    /// The page's offset for the touch `press`: if it is the one moving the
-    /// window, the window moves now, inside this command
-    /// (`PagePresses::touch_move`), so no move is left waiting to land
-    /// after the finger's end or a newer press.
-    pub fn touch_move(hwnd: HWND, press: PagePress, x: f64, y: f64) {
-        let spot = presses().touch_move(press, x, y);
+    /// The page's offset for the touch `press`, or its end (`"lift"` at that
+    /// offset, `"cancel"`): if it is the one moving the window, the window
+    /// moves now, inside this command (`PagePresses::touch_move`,
+    /// `touch_end`), so no move is left waiting to land after the finger's
+    /// end or a newer press.
+    pub fn touch_move(hwnd: HWND, press: PagePress, x: f64, y: f64, end: Option<&str>) {
+        let spot = match end {
+            None => presses().touch_move(press, x, y),
+            Some(end) => presses().touch_end(press, (end == "lift").then_some((x, y))),
+        };
         if let Some(spot) = spot {
             place(hwnd, spot);
         }

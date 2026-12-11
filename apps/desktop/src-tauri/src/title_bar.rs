@@ -606,6 +606,21 @@ impl PagePresses {
         ))
     }
 
+    /// The touch `press` ended: lifted at `lift` (its last offset, as for
+    /// `touch_move`), or cancelled (`None`). A lift's last offset moves the
+    /// window in this same command; a cancel moves nothing. Either way the
+    /// press is released and the finger's drag is over: no later move or
+    /// start for it does anything. The spot to put the window's corner at,
+    /// if the lift moves it.
+    pub fn touch_end(&mut self, press: PagePress, lift: Option<(f64, f64)>) -> Option<(i32, i32)> {
+        let spot = lift.and_then(|(x, y)| self.touch_move(press, x, y));
+        self.report(press, false);
+        if self.touch.is_some_and(|touch| touch.press == press) {
+            self.touch = None;
+        }
+        spot
+    }
+
     /// The window's loop, ready to drag `now`: true, once, if the waiting
     /// request's press is still the newest one, held as far as the page has
     /// said, never dragged, young enough, and the loop got to it within
@@ -1254,6 +1269,43 @@ mod tests {
         assert_eq!(presses.touch_move(page_press(1), 10.0, 10.0), None);
         // A touch only starts once.
         assert!(!presses.touch_start(page_press(1), PRESSED, shell_at(PRESSED + 4.0), origin));
+    }
+
+    /// GPT and DeepSeek round 5: a lift and a cancel are two ends. A lift's
+    /// last offset moves the window in its own command; a cancel moves
+    /// nothing, even after a move has reached the shell. After either, no
+    /// move or start for that finger does anything.
+    #[test]
+    fn a_finger_ends_once_by_its_lift_or_a_cancel() {
+        let mut presses = PagePresses::new();
+        assert!(presses.touch_start(page_press(1), PRESSED, shell_at(PRESSED + 3.0), (100, 0)));
+        assert_eq!(presses.touch_move(page_press(1), 30.0, 0.0), Some((130, 0)));
+        assert_eq!(
+            presses.touch_end(page_press(1), Some((40.0, 5.0))),
+            Some((140, 5))
+        );
+        assert_eq!(presses.touch_move(page_press(1), 50.0, 0.0), None);
+        assert_eq!(presses.touch_end(page_press(1), Some((60.0, 0.0))), None);
+
+        // A cancel after a move has reached the shell: nothing more moves.
+        let mut presses = PagePresses::new();
+        assert!(presses.touch_start(page_press(1), PRESSED, shell_at(PRESSED + 3.0), (100, 0)));
+        assert_eq!(presses.touch_move(page_press(1), 30.0, 0.0), Some((130, 0)));
+        assert_eq!(presses.touch_end(page_press(1), None), None);
+        assert_eq!(presses.touch_move(page_press(1), 40.0, 0.0), None);
+        assert_eq!(presses.touch_end(page_press(1), Some((40.0, 0.0))), None);
+
+        // A cancel that beats the start to the shell: the start is refused.
+        let mut presses = PagePresses::new();
+        assert_eq!(presses.touch_end(page_press(1), None), None);
+        assert!(!presses.touch_start(page_press(1), PRESSED, shell_at(PRESSED + 3.0), (0, 0)));
+        assert_eq!(presses.touch_move(page_press(1), 10.0, 0.0), None);
+
+        // Another finger's end leaves this one's drag alone.
+        let mut presses = PagePresses::new();
+        assert!(presses.touch_start(page_press(2), PRESSED, shell_at(PRESSED + 3.0), (0, 0)));
+        assert_eq!(presses.touch_end(page_press(1), None), None);
+        assert_eq!(presses.touch_move(page_press(2), 10.0, 0.0), Some((10, 0)));
     }
 
     #[test]

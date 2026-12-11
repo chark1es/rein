@@ -123,6 +123,13 @@ export type WindowBridge = {
    * where it went down, so the shell puts the window that far from where it was.
    */
   touchMove(press: PressNumber, x: number, y: number): Promise<void>;
+  /**
+   * Windows, a finger: the touch `press` has ended, once. `last` is its
+   * final offset, which moves the window as `touchMove` does; `null` moves
+   * nothing (a cancel, or a tap that never left the slop). Either way the
+   * shell stops following it.
+   */
+  touchEnd(press: PressNumber, last: { x: number; y: number } | null): Promise<void>;
   /** Windows: tells the shell the page's press `press` went down (`down`) or was released. */
   reportPress(press: PressNumber, down: boolean): Promise<void>;
   /**
@@ -171,6 +178,10 @@ export function windowBridge(): WindowBridge | null {
     },
     touchMove: async ({ page, seq }, x, y) => {
       await shell.invoke("window_touch_move", { page, seq, x, y });
+    },
+    touchEnd: async ({ page, seq }, last) => {
+      const end = last ? "lift" : "cancel";
+      await shell.invoke("window_touch_move", { page, seq, x: last?.x ?? 0, y: last?.y ?? 0, end });
     },
     reportPress: async ({ page, seq }, down) => {
       await shell.invoke("window_press", { page, seq, down });
@@ -496,17 +507,15 @@ export const TOUCH_SLOP_PX = 4;
  * each move's own distance (`screenX`/`screenY`) times the
  * `devicePixelRatio` at that move, so it stays right when the window
  * crosses onto a monitor with another scale. The shell moves the window by
- * it from where it was when the finger went down, only while that touch is
- * the newest press and not lifted.
+ * it, inside that call, from where it was when the finger went down.
  *
- * Each finger is one gesture that owns its request, its call in flight, its
- * waiting offset and its end, so nothing one gesture's calls do when they
- * come back can send or drop another's. A lift sends the last offset (after
- * the request, if that is still on its way) and only then tells the shell
- * the finger is up; a cancel drops what was waiting and tells it at once,
- * as does a newer primary press (`PressLog.follow`). Drag regions take no
- * browser panning (`touch-action: none`, `addTouchDragStyle`), or the
- * browser would cancel the touch to scroll. Returns the uninstaller.
+ * Each finger is one gesture, and it ends once (`touchEnd`): a lift sends
+ * its last offset with the end, as soon as the request has resolved,
+ * without waiting for a move still on its way; a cancel ends it at once and
+ * moves nothing. The shell ignores anything for a finger after its end.
+ * Drag regions take no browser panning (`touch-action: none`,
+ * `addTouchDragStyle`), or the browser would cancel the touch to scroll.
+ * Returns the uninstaller.
  */
 function followTouch(bridge: WindowBridge, doc: Document, presses: PressLog): () => void {
   const view = doc.defaultView;
@@ -523,39 +532,40 @@ function followTouch(bridge: WindowBridge, doc: Document, presses: PressLog): ()
     y: number;
     /** Past the slop: the window follows from here on. */
     moving: boolean;
-    /** The request or a move is on its way to the shell. */
+    /** The request has resolved: the shell follows this finger, if it took it. */
+    ready: boolean;
+    /** A move is on its way to the shell. */
     busy: boolean;
     /** An offset the shell has not been sent yet. */
     waiting: boolean;
-    /** The finger lifted: its last offset goes, then its release. */
-    lifted: boolean;
-    /** Its release has gone to the shell: nothing more of it goes. */
-    done: boolean;
+    /** How the finger ended, once it has. */
+    end: "lift" | "cancel" | null;
+    /** Its end has gone to the shell: nothing more of it goes. */
+    closed: boolean;
   };
   let active: Gesture | null = null;
-  const finish = (gesture: Gesture) => {
-    if (gesture.done) return;
-    gesture.done = true;
-    void bridge.reportPress(gesture.press, false).catch(() => undefined);
-  };
-  /** Sends the gesture's next call, if nothing of its own is on its way. */
+  /** Sends the gesture's next call, if it may go now. */
   const pump = (gesture: Gesture) => {
-    if (gesture.done || gesture.busy) return;
-    if (gesture.waiting) {
-      gesture.waiting = false;
-      gesture.busy = true;
-      void bridge
-        .touchMove(gesture.press, gesture.x, gesture.y)
-        .catch(() => undefined)
-        .finally(() => {
-          gesture.busy = false;
-          pump(gesture);
-        });
+    if (gesture.closed) return;
+    if (gesture.end === "cancel" || (gesture.end === "lift" && gesture.ready)) {
+      gesture.closed = true;
+      const last = gesture.end === "lift" && gesture.moving ? { x: gesture.x, y: gesture.y } : null;
+      void bridge.touchEnd(gesture.press, last).catch(() => undefined);
       return;
     }
-    if (gesture.lifted) finish(gesture);
+    if (!gesture.ready || gesture.busy || !gesture.waiting) return;
+    gesture.waiting = false;
+    gesture.busy = true;
+    void bridge
+      .touchMove(gesture.press, gesture.x, gesture.y)
+      .catch(() => undefined)
+      .finally(() => {
+        gesture.busy = false;
+        pump(gesture);
+      });
   };
-  const follow = (gesture: Gesture, event: PointerEvent) => {
+  /** Adds the finger's move to its offset. */
+  const track = (gesture: Gesture, event: PointerEvent) => {
     if (event.screenX === gesture.lastX && event.screenY === gesture.lastY) return;
     const scale = view?.devicePixelRatio || 1;
     gesture.x += (event.screenX - gesture.lastX) * scale;
@@ -570,18 +580,13 @@ function followTouch(bridge: WindowBridge, doc: Document, presses: PressLog): ()
     }
     gesture.moving = true;
     gesture.waiting = true;
-    pump(gesture);
   };
   const end = (gesture: Gesture, lift: PointerEvent | null) => {
     if (active === gesture) active = null;
-    if (lift) {
-      if (lift.pointerId === gesture.pointerId) follow(gesture, lift);
-      gesture.lifted = true;
-      pump(gesture);
-      return;
-    }
+    if (lift?.pointerId === gesture.pointerId) track(gesture, lift);
+    gesture.end = lift ? "lift" : "cancel";
     gesture.waiting = false;
-    finish(gesture);
+    pump(gesture);
   };
   const onDown = (event: PointerEvent) => {
     if (event.pointerType !== "touch" || event.button !== 0 || event.defaultPrevented) return;
@@ -600,11 +605,11 @@ function followTouch(bridge: WindowBridge, doc: Document, presses: PressLog): ()
       x: 0,
       y: 0,
       moving: false,
-      // The moves wait for the request, so the shell always hears it first.
-      busy: true,
+      ready: false,
+      busy: false,
       waiting: false,
-      lifted: false,
-      done: false,
+      end: null,
+      closed: false,
     };
     active = gesture;
     presses.follow(press, (lift) => end(gesture, lift));
@@ -612,13 +617,15 @@ function followTouch(bridge: WindowBridge, doc: Document, presses: PressLog): ()
       .touchDrag({ ...press, pressedAt: at })
       .catch(() => undefined)
       .finally(() => {
-        gesture.busy = false;
+        gesture.ready = true;
         pump(gesture);
       });
   };
   const onMove = (event: PointerEvent) => {
     const gesture = active;
-    if (gesture && event.pointerId === gesture.pointerId) follow(gesture, event);
+    if (!gesture || event.pointerId !== gesture.pointerId) return;
+    track(gesture, event);
+    pump(gesture);
   };
   // Bubbling, so a control that cancels its own pointer-down keeps it.
   doc.addEventListener("pointerdown", onDown);
