@@ -23,7 +23,7 @@ import type {
  * a new kind of frame cannot leak another computer's data by forgetting it.
  *
  * A few frames are about one computer's own work that the person started
- * there and must hear the end of wherever it is now (a clone): those are
+ * there and must hear the end of wherever it is now (a clone, an import): those are
  * delivered from every connected computer, and their listeners resolve the
  * computer with [`frameMachine`] (ADR-134).
  */
@@ -87,9 +87,9 @@ const proxy = frameChannel<ProxyEvent>();
 const harness = frameChannel<HarnessUpdateEvent>();
 const harnessSetup = frameChannel<HarnessSetupEvent>();
 const schedule = frameChannel<ScheduleEvent>();
-const importRun = frameChannel<ImportEvent>();
-// A clone ends on the computer it ran on, in front or not: its project joins
-// that computer's list and its toast names it (ADR-134).
+// An import or a clone ends on the computer it ran on, in front or not: its
+// projects join that computer's list and its toast names it (ADR-134).
+const importRun = frameChannel<ImportEvent>({ everyComputer: true });
 const projectClone = frameChannel<ProjectCloneEvent>({ everyComputer: true });
 const harnessModels = frameChannel<HarnessModelCatalog>();
 

@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
-import type { ImportProject, ImportScan } from "@/gen";
+import type { ImportProgress, ImportProject, ImportScan } from "@/gen";
 
 const { request } = vi.hoisted(() => ({ request: vi.fn() }));
 // Each computer's own client; one not listed answers through `request`.
@@ -9,6 +9,7 @@ const clients = vi.hoisted(
 );
 const { loadProjects } = vi.hoisted(() => ({ loadProjects: vi.fn() }));
 const local = vi.hoisted(() => ({ host: "host_local" as string | null }));
+const pushToast = vi.hoisted(() => vi.fn());
 
 vi.mock("@/lib/store/appStore", () => ({
   machineRef: (key?: string | null) => ({
@@ -18,16 +19,18 @@ vi.mock("@/lib/store/appStore", () => ({
   frontMachine: () => "local",
   getState: () => ({ localHostId: local.host }),
   sliceFor: () => ({ localHostId: local.host }),
-  pushToast: vi.fn(),
+  pushToast,
 }));
 
 vi.mock("./store", () => ({ loadProjects }));
 
 import { clientProto } from "@/lib/client/errors";
+import { emitImportFrame, setFrameFront, setFrameMachine } from "@/lib/client/frames";
 import { setLocalePreference } from "@/lib/i18n";
 
 import {
   applyImportEvent,
+  detachImport,
   getImportState,
   importErrorText,
   loadImportScan,
@@ -81,20 +84,48 @@ function scan(): ImportScan {
   };
 }
 
+function run(patch: Partial<ImportProgress> = {}): ImportProgress {
+  return {
+    import_id: "imp_1",
+    running: true,
+    projects_done: 0,
+    projects_total: 1,
+    conversations_done: 0,
+    conversations_total: 4,
+    imported: 0,
+    skipped: 0,
+    failed: 0,
+    current_project: "api",
+    warnings: [],
+    finished_at: null,
+    ...patch,
+  };
+}
+
+const ended = (patch: Partial<ImportProgress> = {}) =>
+  run({
+    running: false,
+    projects_done: 1,
+    conversations_done: 4,
+    imported: 4,
+    current_project: null,
+    finished_at: "2026-11-20T10:00:02Z",
+    ...patch,
+  });
+
 beforeEach(() => {
   resetImportStoreForTests();
   request.mockReset();
   loadProjects.mockReset();
+  pushToast.mockReset();
+  setFrameMachine(null);
+  setFrameFront(null);
   for (const key of Object.keys(clients)) delete clients[key];
 });
 
 describe("import discovery", () => {
   it("checks only recommended projects and can review everything", async () => {
     request.mockResolvedValueOnce({ type: "session_imports", scan: scan() });
-    request.mockResolvedValueOnce({
-      type: "session_import_status",
-      progress: null,
-    });
     await loadImportScan();
     expect(request).toHaveBeenCalledWith({
       type: "scan_session_imports",
@@ -182,20 +213,24 @@ describe("import progress", () => {
   });
 
   it("counts imported, skipped and failed conversations", () => {
-    applyImportEvent({
-      import_id: "imp_1",
-      running: true,
-      projects_done: 1,
-      projects_total: 2,
-      conversations_done: 3,
-      conversations_total: 8,
-      imported: 2,
-      skipped: 1,
-      failed: 0,
-      current_project: "api",
-      warnings: ["one transcript was too large"],
-      finished_at: null,
-    });
+    resetImportStoreForTests({ machine: "local", progress: run() });
+    applyImportEvent(
+      {
+        import_id: "imp_1",
+        running: true,
+        projects_done: 1,
+        projects_total: 2,
+        conversations_done: 3,
+        conversations_total: 8,
+        imported: 2,
+        skipped: 1,
+        failed: 0,
+        current_project: "api",
+        warnings: ["one transcript was too large"],
+        finished_at: null,
+      },
+      "local",
+    );
     const state = getImportState();
     expect(state.progress?.imported).toBe(2);
     expect(state.progress?.skipped).toBe(1);
@@ -203,68 +238,13 @@ describe("import progress", () => {
   });
 
   it("refreshes the list when a run finishes", async () => {
-    resetImportStoreForTests({ machine: "local" });
+    resetImportStoreForTests({ machine: "local", progress: run() });
     request.mockResolvedValue({ type: "session_imports", scan: scan() });
-    applyImportEvent({
-      import_id: "imp_1",
-      running: true,
-      projects_done: 0,
-      projects_total: 1,
-      conversations_done: 0,
-      conversations_total: 1,
-      imported: 0,
-      skipped: 0,
-      failed: 0,
-      current_project: "api",
-      warnings: [],
-      finished_at: null,
-    });
-    applyImportEvent({
-      import_id: "imp_1",
-      running: false,
-      projects_done: 1,
-      projects_total: 1,
-      conversations_done: 1,
-      conversations_total: 1,
-      imported: 1,
-      skipped: 0,
-      failed: 0,
-      current_project: null,
-      warnings: [],
-      finished_at: "2026-11-20T10:00:02Z",
-    });
+    applyImportEvent(run(), "local");
+    applyImportEvent(ended({ imported: 1 }), "local");
     // Forced: a list asked before the import ended would miss its projects.
     await vi.waitFor(() => expect(loadProjects).toHaveBeenCalledWith("local", { force: true }));
     expect(getImportState().progress?.running).toBe(false);
-  });
-
-  it("shows the current counts when the dialog is reopened mid-run", async () => {
-    const progress = {
-      import_id: "imp_7",
-      running: true,
-      projects_done: 1,
-      projects_total: 2,
-      conversations_done: 37,
-      conversations_total: 60,
-      imported: 30,
-      skipped: 7,
-      failed: 0,
-      current_project: "api",
-      warnings: ["one transcript was too large"],
-      finished_at: null,
-    };
-    request.mockResolvedValueOnce({ type: "session_imports", scan: scan() });
-    request.mockResolvedValueOnce({ type: "session_import_status", progress });
-    await loadImportScan();
-    // The scan read is followed by the status read without another click.
-    await vi.waitFor(() =>
-      expect(request).toHaveBeenLastCalledWith({
-        type: "session_import_status",
-        host: "host_local",
-      }),
-    );
-    await vi.waitFor(() => expect(getImportState().progress?.conversations_done).toBe(37));
-    expect(getImportState().progress?.conversations_total).toBe(60);
   });
 
   it("keeps the scan's warnings for the panel", async () => {
@@ -273,7 +253,6 @@ describe("import progress", () => {
       "api holds more than 4 GiB of transcripts; older conversations were not scanned.",
     ];
     request.mockResolvedValueOnce({ type: "session_imports", scan: withWarnings });
-    request.mockResolvedValueOnce({ type: "session_import_status", progress: null });
     await loadImportScan();
     expect(getImportState().scan?.warnings).toEqual([
       "api holds more than 4 GiB of transcripts; older conversations were not scanned.",
@@ -297,10 +276,7 @@ describe("import on the dialog's computer (ADR-134)", () => {
     studioScan.projects = [
       project({ key: "path:/srv/studio-api", path: "/srv/studio-api", name: "studio-api" }),
     ];
-    const studio = vi
-      .fn()
-      .mockResolvedValueOnce({ type: "session_imports", scan: studioScan })
-      .mockResolvedValueOnce({ type: "session_import_status", progress: null });
+    const studio = vi.fn().mockResolvedValueOnce({ type: "session_imports", scan: studioScan });
     clients.mac = { request: mac };
     clients.studio = { request: studio };
 
@@ -335,7 +311,7 @@ describe("import on the dialog's computer (ADR-134)", () => {
         finished_at: null,
       },
     });
-    await startImport("studio");
+    await startImport();
     expect(studio).toHaveBeenLastCalledWith({
       type: "import_sessions",
       host: "host_local",
@@ -361,21 +337,8 @@ describe("import on the dialog's computer (ADR-134)", () => {
     });
   });
 
-  it("imports nothing when the selection shown is another computer's", async () => {
-    resetImportStoreForTests({
-      machine: "mac",
-      scan: scan(),
-      selected: ["path:/home/me/api"],
-    });
-    const studio = vi.fn();
-    clients.studio = { request: studio };
-    await startImport("studio");
-    expect(studio).not.toHaveBeenCalled();
-    expect(request).not.toHaveBeenCalled();
-  });
-
   it("ignores another computer's progress frames", () => {
-    resetImportStoreForTests({ machine: "studio" });
+    resetImportStoreForTests({ machine: "studio", progress: run({ import_id: "imp_s" }) });
     applyImportEvent(
       {
         import_id: "imp_mac",
@@ -393,6 +356,60 @@ describe("import on the dialog's computer (ADR-134)", () => {
       },
       "mac",
     );
+    expect(getImportState().progress?.import_id).toBe("imp_s");
+  });
+});
+
+describe("an import's end, on every computer (ADR-134)", () => {
+  it("refreshes a background computer's projects when its run ends, with no dialog showing it", () => {
+    const studioClient = {};
+    setFrameMachine((source) => (source === studioClient ? "studio" : "local"));
+    // The Mac is in front: only its frames pass the front-only filter.
+    setFrameFront((source) => source !== studioClient);
+    emitImportFrame(studioClient, { progress: run() });
+    emitImportFrame(studioClient, { progress: ended() });
+    expect(loadProjects).toHaveBeenCalledWith("studio", { force: true });
+    // Not started here: no toast.
+    expect(pushToast).not.toHaveBeenCalled();
+  });
+
+  it("ends a run started here in a toast once its dialog closed, and no later dialog shows it", async () => {
+    resetImportStoreForTests({ machine: "local", scan: scan(), selected: ["path:/home/me/api"] });
+    request.mockResolvedValueOnce({ type: "session_import_status", progress: run() });
+    await startImport();
+    expect(getImportState().progress?.import_id).toBe("imp_1");
+    detachImport();
     expect(getImportState().progress).toBeNull();
+    // A new dialog on the same computer reads its scan, not the run.
+    request.mockResolvedValueOnce({ type: "session_imports", scan: scan() });
+    await loadImportScan("local");
+    applyImportEvent(run({ conversations_done: 2 }), "local");
+    expect(getImportState().progress).toBeNull();
+    applyImportEvent(ended(), "local");
+    expect(getImportState().progress).toBeNull();
+    expect(loadProjects).toHaveBeenCalledWith("local", { force: true });
+    expect(pushToast).toHaveBeenCalledWith(
+      expect.objectContaining({ title: "Imported 4 conversations.", variant: "success" }),
+    );
+  });
+
+  it("takes a run's end that beat its start's reply as the end", async () => {
+    resetImportStoreForTests({ machine: "local", scan: scan(), selected: ["path:/home/me/api"] });
+    let answer: (value: unknown) => void = () => undefined;
+    request.mockReturnValueOnce(
+      new Promise((resolve) => {
+        answer = resolve;
+      }),
+    );
+    const started = startImport();
+    detachImport();
+    applyImportEvent(run(), "local");
+    applyImportEvent(ended(), "local");
+    answer({ type: "session_import_status", progress: run() });
+    await started;
+    expect(pushToast).toHaveBeenCalledTimes(1);
+    expect(pushToast).toHaveBeenCalledWith(
+      expect.objectContaining({ title: "Imported 4 conversations." }),
+    );
   });
 });

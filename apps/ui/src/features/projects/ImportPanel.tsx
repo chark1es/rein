@@ -2,19 +2,17 @@
  * The import pane inside Add project.
  *
  * It lists only what the daemon actually found, offers the recommended projects
- * checked, and shows a run's progress while it works. A person can close the
- * dialog and the daemon keeps importing; reopening asks for the current run.
+ * checked, and shows the progress of the run it started. A person can close
+ * the dialog and the daemon keeps importing; its end comes as a toast.
  */
 import { ArrowDownToLineIcon, CheckIcon, FolderGit2Icon, FolderIcon } from "lucide-react";
 import { useEffect } from "react";
 import { useTranslation } from "react-i18next";
 
 import { LoadingState, Skeleton } from "@/components/ui/skeleton";
-import { frameMachine, onImportFrame } from "@/lib/client/frames";
 import type { MachineKey } from "@/lib/store/machines";
 import { cn } from "@/lib/utils";
 import {
-  applyImportEvent,
   importErrorText,
   loadImportScan,
   selectAllImportProjects,
@@ -47,13 +45,6 @@ export function ImportPanel({ machine }: { machine: MachineKey }) {
   useEffect(() => {
     void loadImportScan(machine);
   }, [machine]);
-  useEffect(
-    () =>
-      onImportFrame((event, source) =>
-        applyImportEvent(event.progress, frameMachine(source, machine)),
-      ),
-    [machine],
-  );
 
   const projects = visibleProjects(scan, reviewAll);
   const groups = [
@@ -235,7 +226,7 @@ export function ImportPanel({ machine }: { machine: MachineKey }) {
   );
 }
 
-/** Runs the checked imports on computer `machine`, the dialog's. */
-export async function submitImport(machine: MachineKey): Promise<void> {
-  await startImport(machine);
+/** Runs the checked imports on the computer the pane shows, the dialog's. */
+export async function submitImport(): Promise<void> {
+  await startImport();
 }

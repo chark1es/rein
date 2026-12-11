@@ -147,6 +147,7 @@ describe("a clone's computer (ADR-134)", () => {
     // daemon answers that it reused a checkout already there.
     beginAddThenThread();
     appState.ui.addProjectOpen = true;
+    cloneDialogShown(true);
     let answer: (value: unknown) => void = () => undefined;
     studioRequest.mockReturnValueOnce(
       new Promise((resolve) => {
@@ -264,13 +265,13 @@ describe("a clone's computer (ADR-134)", () => {
     });
   });
 
-  it("says another clone's ending once a waiting start's reply shows it was not this one", async () => {
+  it("lists a clone this view did not start on its computer, and says nothing of it", () => {
     const studioClient = {};
     setFrameMachine((source) => (source === studioClient ? "studio" : "local"));
-    beginAddThenThread();
-    const reply = later<unknown>();
-    studioRequest.mockReturnValueOnce(reply.promise);
-    const started = startClone({ url: "acme/api", parent: null, folder: null }, "studio");
+    setFrameFront((source) => source !== studioClient);
+    emitProjectCloneFrame(studioClient, {
+      clone: clone({ clone_id: "cln_other", host: "host_studio" }),
+    });
     emitProjectCloneFrame(studioClient, {
       clone: clone({
         clone_id: "cln_other",
@@ -280,20 +281,26 @@ describe("a clone's computer (ADR-134)", () => {
         project: studioProject,
       }),
     });
+    expect(projects.rememberProject).toHaveBeenCalledWith(studioProject, "studio");
+    expect(toasts.progressToast).not.toHaveBeenCalled();
     expect(toasts.pushToast).not.toHaveBeenCalled();
-    reply.resolve({ type: "project_clone", clone: clone({ host: "host_studio" }) });
-    await started;
-    expect(toasts.pushToast).toHaveBeenCalledTimes(1);
-    expect(toasts.pushToast.mock.calls[0]?.[0].action).toBeUndefined();
   });
 
-  it("hears a clone end on a computer in the background, and updates that computer", () => {
+  it("hears a clone end on a computer in the background, and updates that computer", async () => {
     const studioClient = {};
     setFrameMachine((source) => (source === studioClient ? "studio" : "local"));
+    studioRequest.mockResolvedValueOnce({
+      type: "project_clone",
+      clone: clone({ host: "host_studio" }),
+    });
+    await startClone({ url: "acme/api", parent: null, folder: null }, "studio");
     // The Mac is in front: only its frames pass the front-only filter, so
     // the Studio's must come through the clone channel's every-computer rule.
     setFrameFront((source) => source !== studioClient);
-    emitProjectCloneFrame(studioClient, { clone: clone({ host: "host_studio" }) });
+    toasts.progressToast.mockClear();
+    emitProjectCloneFrame(studioClient, {
+      clone: clone({ host: "host_studio", stage: "receiving" }),
+    });
     expect(toasts.progressToast).toHaveBeenCalled();
     emitProjectCloneFrame(studioClient, {
       clone: clone({ host: "host_studio", state: "done", percent: 100, project: studioProject }),
@@ -305,9 +312,11 @@ describe("a clone's computer (ADR-134)", () => {
   });
 
   it("cancels a clone on its own computer", async () => {
-    const studioClient = {};
-    setFrameMachine(() => "studio");
-    emitProjectCloneFrame(studioClient, { clone: clone({ host: "host_studio" }) });
+    studioRequest.mockResolvedValueOnce({
+      type: "project_clone",
+      clone: clone({ host: "host_studio" }),
+    });
+    await startClone({ url: "acme/api", parent: null, folder: null }, "studio");
     studioRequest.mockResolvedValueOnce({
       type: "project_clone",
       clone: clone({ host: "host_studio", state: "cancelled" }),
@@ -321,6 +330,41 @@ describe("a clone's computer (ADR-134)", () => {
     expect(request).not.toHaveBeenCalled();
   });
 
+  it("never shows a clone in a dialog opened after the one it was started from (ADR-134)", async () => {
+    // A clone from the thread chooser on the Mac; the dialog closes (sent to
+    // the background) and a new one opens: it starts empty, and the clone's
+    // end is a toast that still offers the thread.
+    beginAddThenThread();
+    appState.ui.addProjectOpen = true;
+    cloneDialogShown(true);
+    request.mockResolvedValueOnce({ type: "project_clone", clone: clone() });
+    await startClone({ url: "acme/api", parent: null, folder: null });
+    expect(getCloneState().watching).toBe("cln_1");
+    clearPendingAdd();
+    cloneDialogShown(false);
+    cloneDialogShown(true);
+    expect(getCloneState().watching).toBeNull();
+    applyClone(clone({ state: "done", percent: 100, project }), "local");
+    expect(pendingAdd()).toBeNull();
+    const [input] = toasts.pushToast.mock.calls.at(-1) ?? [];
+    expect(input.title).toBe("Added api.");
+    expect(input.action.label).toBe("Start a thread");
+  });
+
+  it("shows a clone whose reply comes after its dialog closed in no dialog (ADR-134)", async () => {
+    appState.ui.addProjectOpen = true;
+    cloneDialogShown(true);
+    const reply = later<unknown>();
+    request.mockReturnValueOnce(reply.promise);
+    const started = startClone({ url: "acme/api", parent: null, folder: null });
+    cloneDialogShown(false);
+    cloneDialogShown(true);
+    reply.resolve({ type: "project_clone", clone: clone() });
+    await started;
+    expect(getCloneState().watching).toBeNull();
+    expect(toasts.progressToast).toHaveBeenCalled();
+  });
+
   it("drops a frame from a computer that is no longer connected", () => {
     setFrameMachine(() => null);
     emitProjectCloneFrame({}, { clone: clone({ state: "done", project }) });
@@ -331,6 +375,8 @@ describe("a clone's computer (ADR-134)", () => {
 
 describe("background clones", () => {
   it("starts a clone into the managed folder and watches it", async () => {
+    appState.ui.addProjectOpen = true;
+    cloneDialogShown(true);
     request.mockResolvedValueOnce({ type: "project_clone", clone: clone() });
     const result = await startClone({ url: " acme/api ", parent: null, folder: "  " });
     expect(request).toHaveBeenCalledWith({
@@ -358,7 +404,11 @@ describe("background clones", () => {
   });
 
   it("shows a running clone in a toast with Cancel while the dialog is closed", async () => {
-    applyClone(clone({ stage: "receiving", stage_percent: 5, percent: 4 }));
+    request.mockResolvedValueOnce({
+      type: "project_clone",
+      clone: clone({ stage: "receiving", stage_percent: 5, percent: 4 }),
+    });
+    await startClone({ url: "acme/api", parent: null, folder: null });
     expect(toasts.progressToast).toHaveBeenCalledTimes(1);
     const [, input] = toasts.progressToast.mock.calls[0] ?? [];
     expect(input.title).toBe("Cloning api");
@@ -379,20 +429,25 @@ describe("background clones", () => {
     expect(toasts.pushToast).not.toHaveBeenCalled();
   });
 
-  it("keeps the toast away while the dialog shows the clone", () => {
+  it("keeps the toast away while the dialog shows the clone", async () => {
     appState.ui.addProjectOpen = true;
-    resetCloneStoreForTests({ watching: "cln_1" });
-    applyClone(clone({ stage: "receiving", stage_percent: 5 }));
+    cloneDialogShown(true);
+    request.mockResolvedValueOnce({ type: "project_clone", clone: clone() });
+    await startClone({ url: "acme/api", parent: null, folder: null });
+    applyClone(clone({ stage: "receiving", stage_percent: 5 }), "local");
     expect(toasts.progressToast).not.toHaveBeenCalled();
     // Closing the dialog hands the clone to a toast.
     appState.ui.addProjectOpen = false;
     cloneDialogShown(false);
+    expect(getCloneState().watching).toBeNull();
     expect(toasts.progressToast).toHaveBeenCalledTimes(1);
   });
 
-  it("registers the project and says where it went once", () => {
-    applyClone(clone({ state: "done", percent: 100, project }));
-    applyClone(clone({ state: "done", percent: 100, project }));
+  it("registers the project and says where it went once", async () => {
+    request.mockResolvedValueOnce({ type: "project_clone", clone: clone() });
+    await startClone({ url: "acme/api", parent: null, folder: null });
+    applyClone(clone({ state: "done", percent: 100, project }), "local");
+    applyClone(clone({ state: "done", percent: 100, project }), "local");
     expect(projects.rememberProject).toHaveBeenCalledWith(project, "local");
     expect(toasts.pushToast).toHaveBeenCalledTimes(1);
     expect(toasts.pushToast).toHaveBeenCalledWith(
@@ -409,11 +464,13 @@ describe("background clones", () => {
     // the background: the draft must not open by itself minutes later.
     beginAddThenThread();
     appState.ui.addProjectOpen = true;
+    cloneDialogShown(true);
     request.mockResolvedValueOnce({ type: "project_clone", clone: clone() });
     await startClone({ url: "acme/api", parent: null, folder: null });
     appState.ui.addProjectOpen = false;
+    cloneDialogShown(false);
     clearPendingAdd();
-    applyClone(clone({ state: "done", percent: 100, project }));
+    applyClone(clone({ state: "done", percent: 100, project }), "local");
     const [input] = toasts.pushToast.mock.calls.at(-1) ?? [];
     expect(input.action.label).toBe("Start a thread");
     expect(openNewThread).not.toHaveBeenCalled();
@@ -429,9 +486,10 @@ describe("background clones", () => {
     // The chooser continues into the draft itself; the toast only says where it went.
     beginAddThenThread();
     appState.ui.addProjectOpen = true;
+    cloneDialogShown(true);
     request.mockResolvedValueOnce({ type: "project_clone", clone: clone() });
     await startClone({ url: "acme/api", parent: null, folder: null });
-    applyClone(clone({ state: "done", percent: 100, project }));
+    applyClone(clone({ state: "done", percent: 100, project }), "local");
     expect(toasts.pushToast.mock.calls.at(-1)?.[0].action).toBeUndefined();
   });
 
@@ -440,6 +498,7 @@ describe("background clones", () => {
     // in a way that names it; the finished clone does.
     beginAddThenThread();
     appState.ui.addProjectOpen = true;
+    cloneDialogShown(true);
     request.mockResolvedValueOnce({
       type: "project_clone",
       clone: clone({ state: "done", percent: 100, project, reused: true }),
@@ -451,12 +510,16 @@ describe("background clones", () => {
   it("offers nothing extra for an ordinary clone", async () => {
     request.mockResolvedValueOnce({ type: "project_clone", clone: clone() });
     await startClone({ url: "acme/api", parent: null, folder: null });
-    applyClone(clone({ state: "done", percent: 100, project }));
+    applyClone(clone({ state: "done", percent: 100, project }), "local");
     expect(toasts.pushToast.mock.calls.at(-1)?.[0].action).toBeUndefined();
   });
 
-  it("says when the folder already held the repository", () => {
-    applyClone(clone({ state: "done", reused: true, project }));
+  it("says when the folder already held the repository", async () => {
+    request.mockResolvedValueOnce({
+      type: "project_clone",
+      clone: clone({ state: "done", reused: true, project }),
+    });
+    await startClone({ url: "acme/api", parent: null, folder: null });
     expect(toasts.pushToast).toHaveBeenCalledWith(
       expect.objectContaining({
         description: "~/rein/api already held this repository, so it was added as it is.",
@@ -464,23 +527,27 @@ describe("background clones", () => {
     );
   });
 
-  it("raises a failure as a toast only when the dialog is not showing it", () => {
+  it("raises a failure as a toast only when the dialog is not showing it", async () => {
     const error = { code: "invalid_request" as const, message: "repository not found", hint: null };
-    applyClone(clone({ state: "failed", error }));
+    request.mockResolvedValueOnce({ type: "project_clone", clone: clone() });
+    await startClone({ url: "acme/api", parent: null, folder: null });
+    applyClone(clone({ state: "failed", error }), "local");
     expect(toasts.pushToast).toHaveBeenCalledWith(
       expect.objectContaining({ title: "Could not clone api", variant: "error" }),
     );
 
     vi.clearAllMocks();
-    resetCloneStoreForTests({ watching: "cln_2" });
     appState.ui.addProjectOpen = true;
-    applyClone(clone({ clone_id: "cln_2", state: "failed", error }));
+    cloneDialogShown(true);
+    request.mockResolvedValueOnce({ type: "project_clone", clone: clone({ clone_id: "cln_2" }) });
+    await startClone({ url: "acme/api", parent: null, folder: null });
+    applyClone(clone({ clone_id: "cln_2", state: "failed", error }), "local");
     expect(toasts.pushToast).not.toHaveBeenCalled();
   });
 
   it("never steps back from an ending to a late progress frame", () => {
-    applyClone(clone({ state: "cancelled" }));
-    applyClone(clone({ stage: "receiving", stage_percent: 50 }));
+    applyClone(clone({ state: "cancelled" }), "local");
+    applyClone(clone({ stage: "receiving", stage_percent: 50 }), "local");
     expect(getCloneState().clones.cln_1?.state).toBe("cancelled");
   });
 
@@ -496,6 +563,8 @@ describe("background clones", () => {
   });
 
   it("reports a cancel that the daemon refused", async () => {
+    request.mockResolvedValueOnce({ type: "project_clone", clone: clone({ clone_id: "cln_9" }) });
+    await startClone({ url: "acme/api", parent: null, folder: null });
     request.mockRejectedValueOnce(
       new ReinRequestError({ code: "not_found", message: "no clone cln_9", hint: null }),
     );

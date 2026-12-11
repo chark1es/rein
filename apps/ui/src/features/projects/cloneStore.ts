@@ -12,6 +12,11 @@
  * when the request is sent: its reply, its progress frames (delivered from
  * every connected computer, frames.ts), the finished project, the list it
  * joins and its toast all name that computer, never whichever is in front.
+ * Its end is handled here, once, whatever is mounted: the project joins its
+ * computer's list, and a clone this view started gets its toast, with
+ * "Start a thread" when it was started for one. The Add project dialog
+ * shows only the clone it started itself while it stays open; closing it
+ * detaches the clone, and no later dialog takes it up again.
  */
 import { useSyncExternalStore } from "react";
 
@@ -56,56 +61,23 @@ const INITIAL: CloneState = {
 
 let state: CloneState = INITIAL;
 const listeners = new Set<() => void>();
-/** Clones whose ending this view already announced. */
-const announced = new Set<string>();
-/**
- * Clones started from "Add project…" in the new-thread flow. One that ends
- * while the dialog still shows it continues into the draft (the chooser
- * watches the projects list); one sent to the background offers "Start a
- * thread" in its completion toast instead of opening a draft unasked.
- */
-const forNewThread = new Set<string>();
-/** The computer each clone runs on, from its request or its first frame. */
-const cloneMachines = new Map<string, MachineKey>();
 
 /**
- * Clone starts whose reply has not come yet, each with what was meant when
- * it was submitted: its computer and whether it continues into a new
- * thread. A daemon can end a clone (a reused checkout) and send that frame
- * before the start's reply names its id; such an ending is held until the
- * replies on that computer say whose it is (ADR-134).
+ * Clones this view started (or found running after a reconnect) and has not
+ * announced the end of yet, with what was meant when they were submitted:
+ * their computer, and whether the clone continues into a new thread. Only
+ * these get toasts. Ending frames for any other clone only add its project
+ * to its computer's list; one that ends before its start's reply names it is
+ * announced when the reply does.
  */
-type StartInFlight = {
-  machine: MachineKey;
-  forNewThread: boolean;
-  /** Clones this view already knew when the start was sent: never this one. */
-  known: ReadonlySet<string>;
-};
-const startsInFlight = new Set<StartInFlight>();
-/** Endings held for a start's reply, with the computer they came from. */
-const heldEndings = new Map<string, MachineKey>();
-
-/** Whether a start still waiting on `machine` could be the one `cloneId` answers. */
-function awaitsReply(cloneId: string, machine: MachineKey): boolean {
-  for (const start of startsInFlight) {
-    if (start.machine === machine && !start.known.has(cloneId)) return true;
-  }
-  return false;
-}
+const mine = new Map<string, { machine: MachineKey; forNewThread: boolean }>();
 
 /**
- * A start on `machine` was answered (or refused): its own held ending, if
- * any, is settled with the intent captured at submit; any other held ending
- * no start still waiting could claim is settled as someone else's.
+ * The open Add project dialog, one number per opening (ADR-134). A start
+ * whose reply comes after the dialog it was sent from closed is not shown in
+ * any dialog.
  */
-function releaseEndings(machine: MachineKey): void {
-  for (const [cloneId, from] of [...heldEndings]) {
-    if (from !== machine || awaitsReply(cloneId, machine)) continue;
-    heldEndings.delete(cloneId);
-    const clone = state.clones[cloneId];
-    if (clone) settleClone(clone, machine);
-  }
-}
+let dialog: { open: boolean; session: number } = { open: false, session: 0 };
 
 function set(patch: Partial<CloneState>): void {
   state = { ...state, ...patch };
@@ -130,11 +102,8 @@ export function getCloneState(): CloneState {
 /** Resets the module-level store for a unit test. */
 export function resetCloneStoreForTests(patch: Partial<CloneState> = {}): void {
   state = { ...INITIAL, ...patch };
-  announced.clear();
-  forNewThread.clear();
-  cloneMachines.clear();
-  startsInFlight.clear();
-  heldEndings.clear();
+  mine.clear();
+  dialog = { open: false, session: 0 };
   for (const listener of listeners) listener();
 }
 
@@ -232,12 +201,8 @@ export async function startClone(
   if (!on) return { error: i18n.t("sidebar:projects.noHost") };
   const { ref, host } = on;
   // What this start is for is decided now, not when its reply comes.
-  const start: StartInFlight = {
-    machine: ref.machine,
-    forNewThread: pendingAdd() !== null,
-    known: new Set(Object.keys(state.clones)),
-  };
-  startsInFlight.add(start);
+  const intent = { machine: ref.machine, forNewThread: pendingAdd() !== null };
+  const from = dialog.session;
   try {
     const response = await send(ref, {
       type: "start_project_clone",
@@ -252,25 +217,23 @@ export async function startClone(
       throw new Error(`Unexpected answer \`${response.type}\`.`);
     }
     const id = response.clone.clone_id;
-    startsInFlight.delete(start);
-    cloneMachines.set(id, ref.machine);
-    // The dialog shows the clone only while it is still on the computer the
-    // clone runs on; one that moved on hears of it in a toast instead.
-    if (frontMachine() === ref.machine) set({ watching: id });
-    if (start.forNewThread) forNewThread.add(id);
+    mine.set(id, intent);
+    // Only the dialog it was started from shows it, while that stays open on
+    // the clone's computer.
+    if (dialog.open && dialog.session === from && frontMachine() === ref.machine) {
+      set({ watching: id });
+    }
     applyClone(response.clone, ref.machine);
-    releaseEndings(ref.machine);
     return { clone: response.clone };
   } catch (error) {
-    startsInFlight.delete(start);
-    releaseEndings(ref.machine);
     return { error: cloneErrorText(toProtoError(error)) };
   }
 }
 
 /** Stops a clone; the daemon removes its partial folder. */
 export async function cancelClone(cloneId: string): Promise<void> {
-  const on = target(cloneMachines.get(cloneId));
+  const own = mine.get(cloneId);
+  const on = own ? target(own.machine) : null;
   if (!on) return;
   const { ref, host } = on;
   try {
@@ -294,9 +257,10 @@ export async function loadClones(machine?: MachineKey | null): Promise<void> {
     const response = await send(ref, { type: "list_project_clones", host });
     if (response.type !== "project_clones") return;
     for (const clone of response.clones) {
-      // Ended before this view connected: nothing to announce.
-      if (clone.state !== "running" && !state.clones[clone.clone_id]) {
-        announced.add(clone.clone_id);
+      // One still running is followed here (ended before this view
+      // connected: nothing to announce).
+      if (clone.state === "running" && !mine.has(clone.clone_id)) {
+        mine.set(clone.clone_id, { machine: ref.machine, forNewThread: false });
       }
       applyClone(clone, ref.machine);
     }
@@ -306,13 +270,16 @@ export async function loadClones(machine?: MachineKey | null): Promise<void> {
 }
 
 /**
- * The Add project dialog opened or closed. Open, it shows the clone it
- * started, so that clone's toast steps aside; closed, every running clone
- * shows its progress in a toast.
+ * The Add project dialog opened or closed (ADR-134). Each opening starts
+ * with no clone shown; closing detaches the one it showed, and every running
+ * clone of this view shows its progress in a toast.
  */
 export function cloneDialogShown(open: boolean): void {
-  if (open && state.watching) dismissToast(toastId(state.watching));
-  if (!open) for (const clone of Object.values(state.clones)) syncToast(clone);
+  if (open === dialog.open) return;
+  dialog = { open, session: dialog.session + 1 };
+  if (open) return;
+  if (state.watching !== null) set({ watching: null });
+  for (const clone of Object.values(state.clones)) syncToast(clone);
 }
 
 /** Forgets an ended clone the dialog was showing (Try again, Close). */
@@ -331,7 +298,9 @@ function dialogShows(cloneId: string): boolean {
 
 /** Shows a running clone's progress in a toast while the dialog is elsewhere. */
 function syncToast(clone: ProjectClone): void {
-  if (clone.state !== "running" || dialogShows(clone.clone_id)) return;
+  if (clone.state !== "running" || !mine.has(clone.clone_id) || dialogShows(clone.clone_id)) {
+    return;
+  }
   progressToast(toastId(clone.clone_id), {
     title: i18n.t("dialogs:addProject.clone.toastTitle", { name: cloneName(clone) }),
     description: cloneProgressText(clone, true),
@@ -343,65 +312,41 @@ function syncToast(clone: ProjectClone): void {
 }
 
 /**
- * Folds one snapshot in: progress, the finished project, and what to say.
- * `from` is the computer it came from (a reply's or a frame's); absent, the
- * one the clone was started on.
+ * Folds one snapshot from computer `from` in: progress, the finished
+ * project, and what to say.
  */
-export function applyClone(clone: ProjectClone, from?: MachineKey): void {
-  const machine = from ?? cloneMachines.get(clone.clone_id) ?? frontMachine();
-  cloneMachines.set(clone.clone_id, machine);
+export function applyClone(clone: ProjectClone, from: MachineKey): void {
   const previous = state.clones[clone.clone_id];
   // Frames can cross a request's answer; never step back from an ending.
-  if (previous && previous.state !== "running" && clone.state === "running") return;
-  set({ clones: { ...state.clones, [clone.clone_id]: clone } });
-  // An ending that may answer a start still waiting for its reply: the
-  // project joins the list now; what to say waits for the reply.
-  if (
-    clone.state !== "running" &&
-    (heldEndings.has(clone.clone_id) || awaitsReply(clone.clone_id, machine))
-  ) {
-    heldEndings.set(clone.clone_id, machine);
-    if (clone.project) rememberProject(clone.project, machine);
+  const current = previous && previous.state !== "running" ? previous : clone;
+  if (current !== previous) set({ clones: { ...state.clones, [clone.clone_id]: current } });
+  // The project joins its computer's list whoever started the clone.
+  if (current.project) rememberProject(current.project, from);
+  const own = mine.get(current.clone_id);
+  if (!own) return;
+  if (current.state === "running") {
+    syncToast(current);
     return;
   }
-  settleClone(clone, machine);
-}
-
-/** What one snapshot means once this view knows whose clone it is. */
-function settleClone(clone: ProjectClone, machine: MachineKey): void {
-  // A clone for a new thread that ends while the dialog shows it continues
-  // into the draft, even when it only reopened the project listed last.
-  if (
-    clone.state === "done" &&
-    clone.project &&
-    forNewThread.has(clone.clone_id) &&
-    dialogShows(clone.clone_id)
-  ) {
-    markAdded(clone.project, machine);
-  }
-  if (clone.project) rememberProject(clone.project, machine);
-  if (clone.state === "running") {
-    syncToast(clone);
-    return;
-  }
-  if (announced.has(clone.clone_id)) return;
-  announced.add(clone.clone_id);
-  const id = toastId(clone.clone_id);
-  const shown = dialogShows(clone.clone_id);
-  const startsThread = forNewThread.delete(clone.clone_id);
-  if (clone.state === "done" && clone.project) {
-    const home = getProjectsState().byMachine[machine]?.home ?? null;
-    const project = clone.project;
+  mine.delete(current.clone_id);
+  const id = toastId(current.clone_id);
+  dismissToast(id);
+  const shown = dialogShows(current.clone_id);
+  if (current.state === "done" && current.project) {
+    const project = current.project;
+    // A clone for a new thread that ends while the dialog shows it continues
+    // into the draft, even when it only reopened the project listed last.
+    if (own.forNewThread && shown) markAdded(project, own.machine);
+    const home = getProjectsState().byMachine[own.machine]?.home ?? null;
     // The dialog closes itself on success; the toast says where it went. A
     // clone meant for a new thread that finished in the background offers
-    // to start it rather than opening the draft under whatever is on screen.
-    const offer = startsThread && !shown;
-    // The draft opens on the computer the clone ran on, whatever is in
-    // front by the click.
+    // to start it rather than opening the draft under whatever is on screen;
+    // the draft opens on the computer the clone ran on.
+    const offer = own.forNewThread && !shown;
     pushToast({
       title: i18n.t("dialogs:addProject.added", { name: project.name }),
       description: i18n.t(
-        clone.reused ? "dialogs:addProject.clone.reusedBody" : "dialogs:addProject.addedBody",
+        current.reused ? "dialogs:addProject.clone.reusedBody" : "dialogs:addProject.addedBody",
         { path: shortPath(project.path, home) },
       ),
       variant: "success",
@@ -410,21 +355,23 @@ function settleClone(clone: ProjectClone, machine: MachineKey): void {
             action: {
               label: i18n.t("dialogs:addProject.clone.startThread"),
               onClick: () =>
-                openNewThread({ host: project.host, workspace: project.path, machine }),
+                openNewThread({
+                  host: project.host,
+                  workspace: project.path,
+                  machine: own.machine,
+                }),
             },
           }
         : {}),
     });
-    dismissToast(id);
     return;
   }
-  dismissToast(id);
   // The dialog shows a failure in place; a hidden one gets a toast.
-  if (clone.state === "failed" && !shown) {
+  if (current.state === "failed" && !shown) {
     pushToast({
-      title: i18n.t("dialogs:addProject.clone.failed", { name: cloneName(clone) }),
-      description: clone.error
-        ? cloneErrorText(clone.error)
+      title: i18n.t("dialogs:addProject.clone.failed", { name: cloneName(current) }),
+      description: current.error
+        ? cloneErrorText(current.error)
         : i18n.t("dialogs:addProject.clone.failedBody"),
       variant: "error",
     });

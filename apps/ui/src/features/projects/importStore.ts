@@ -3,13 +3,19 @@
  *
  * The daemon scans real transcripts; this store only shows what it found and
  * relays the person's selection. Progress arrives as transient frames, so a
- * run keeps going if the dialog is closed and a reopening view asks the daemon
- * for the current state.
+ * run keeps going if the dialog is closed.
+ *
+ * A run's end is handled here, once, for every connected computer (ADR-134):
+ * it refreshes that computer's projects, and a run started here that no
+ * dialog shows any more ends in a toast. The dialog shows only the run it
+ * started itself, on its own computer: closing it, or a scan of another
+ * computer, detaches the run, and no later dialog takes it up again.
  */
 import { useSyncExternalStore } from "react";
 
 import type { ClientRequest, ImportProgress, ImportScan, ProtoError, ResponseBody } from "@/gen";
 import { clientProto, errorWords, toProtoError } from "@/lib/client/errors";
+import { frameMachine, onImportFrame } from "@/lib/client/frames";
 import { i18n } from "@/lib/i18n";
 import { joinSentences } from "@/lib/i18n/sentences";
 import {
@@ -32,7 +38,7 @@ export type ImportState = {
   selected: string[];
   /** Whether every found project is listed, not only the recommended ones. */
   reviewAll: boolean;
-  /** The current or most recent run. */
+  /** The run this dialog started, while it shows it. */
   progress: ImportProgress | null;
   /** A start that the daemon refused. */
   starting: boolean;
@@ -64,6 +70,21 @@ const listeners = new Set<() => void>();
  * `useFolderBrowser`.
  */
 let scanRequest = 0;
+
+/**
+ * The dialog showing the import, on one computer (ADR-134). It changes when
+ * the dialog closes or scans another computer; a run started under an
+ * earlier one is no longer shown, and ends in a toast.
+ */
+let session = 0;
+
+/** Runs this view started that have not ended yet, by import id; only these end in a toast. */
+const mine = new Set<string>();
+/**
+ * The last run each computer said had ended: the daemon can send a run's
+ * end before the reply to its start, which then still says "starting".
+ */
+const lastEnd = new Map<MachineKey, ImportProgress>();
 
 /**
  * Captures computer `key` (the one in front when absent) for an import
@@ -111,8 +132,10 @@ export function resetImportStoreForTests(patch: Partial<ImportState> = {}): void
     starting: false,
     ...patch,
   };
-  wasRunning = false;
+  mine.clear();
+  lastEnd.clear();
   scanRequest = 0;
+  session = 0;
   for (const listener of listeners) listener();
 }
 
@@ -139,7 +162,7 @@ export async function loadImportScan(machine?: MachineKey | null): Promise<void>
   const target = importTarget(machine);
   const key = target?.ref.machine ?? machine ?? frontMachine();
   if (key !== state.machine) {
-    wasRunning = false;
+    session += 1;
     set({ machine: key, scan: null, selected: [], progress: null, starting: false, error: null });
   }
   if (!target) {
@@ -173,8 +196,6 @@ export async function loadImportScan(machine?: MachineKey | null): Promise<void>
             .map((project) => project.key)
         : recommended,
     });
-    // A reopened dialog may land mid-run; the daemon keeps the current state.
-    void refreshStatus(ref, host, request);
   } catch (error) {
     if (!current()) return;
     const proto = toProtoError(error);
@@ -185,19 +206,13 @@ export async function loadImportScan(machine?: MachineKey | null): Promise<void>
   }
 }
 
-async function refreshStatus(ref: MachineRef, host: string, request: number): Promise<void> {
-  try {
-    const response = (await ref.client.request({
-      type: "session_import_status",
-      host,
-    } as ClientRequest)) as ResponseBody;
-    if (request !== scanRequest || state.machine !== ref.machine) return;
-    if (response.type === "session_import_status" && response.progress) {
-      set({ progress: response.progress });
-    }
-  } catch {
-    // Progress is informational; a failed read leaves the last frame in place.
-  }
+/**
+ * The dialog closed: the run it shows goes on without it and ends in a
+ * toast (ADR-134). The scan stays, as a cache for the next look.
+ */
+export function detachImport(): void {
+  session += 1;
+  if (state.progress !== null || state.starting) set({ progress: null, starting: false });
 }
 
 export function setReviewAll(reviewAll: boolean): void {
@@ -230,14 +245,13 @@ function importableByKey(key: string): number {
 }
 
 /**
- * Starts importing the checked projects on computer `machine` (the one whose
- * scan is shown when absent). A selection made on another computer is not
- * this one's and imports nothing.
+ * Starts importing the checked projects on the computer whose scan is shown
+ * (the selection is that computer's). The dialog shows the run while it is
+ * the same dialog on the same computer; otherwise its end is a toast.
  */
-export async function startImport(machine?: MachineKey | null): Promise<void> {
-  const key = machine ?? state.machine;
-  const target = key === state.machine ? importTarget(key) : null;
-  if (!target && key === state.machine) {
+export async function startImport(): Promise<void> {
+  const target = state.machine === null ? null : importTarget(state.machine);
+  if (!target) {
     pushToast({
       title: i18n.t("shell:projectImport.startFailed"),
       description: i18n.t("shell:errors.noHost.message"),
@@ -245,7 +259,7 @@ export async function startImport(machine?: MachineKey | null): Promise<void> {
     });
     return;
   }
-  if (!target || state.selected.length === 0) {
+  if (state.selected.length === 0) {
     pushToast({
       title: i18n.t("shell:projectImport.chooseFirst"),
       description: i18n.t("shell:projectImport.checkOne"),
@@ -254,6 +268,7 @@ export async function startImport(machine?: MachineKey | null): Promise<void> {
     return;
   }
   const { ref, host } = target;
+  const own = session;
   set({ starting: true });
   try {
     const response = (await ref.client.request({
@@ -261,42 +276,57 @@ export async function startImport(machine?: MachineKey | null): Promise<void> {
       host,
       projects: state.selected,
     } as ClientRequest)) as ResponseBody;
-    // The dialog moved to another computer meanwhile: this run is the old
-    // one's, and its progress is not shown under the new one's name.
-    if (state.machine !== ref.machine) return;
     if (response.type !== "session_import_status" || !response.progress) {
       // i18n-ignore-next-line: a reply of the wrong type is a bug, not a state
       throw new Error(`Unexpected answer \`${response.type}\`.`);
     }
-    set({ progress: response.progress, starting: false });
+    const ended = lastEnd.get(ref.machine);
+    const progress = ended?.import_id === response.progress.import_id ? ended : response.progress;
+    if (own === session) set({ progress, starting: false });
+    mine.add(progress.import_id);
+    if (!progress.running) applyImportEvent(progress, ref.machine);
   } catch (error) {
-    if (state.machine !== ref.machine) return;
-    const proto = toProtoError(error);
-    set({ starting: false });
+    if (own === session) set({ starting: false });
     pushToast({
       title: i18n.t("shell:projectImport.startFailed"),
-      description: importErrorText(proto),
+      description: importErrorText(toProtoError(error)),
       variant: "error",
     });
   }
 }
 
-let wasRunning = false;
-
 /**
- * Applies one transient progress frame from computer `from` (the shown
- * scan's when absent); another computer's run is not the one shown.
+ * Applies one progress snapshot from computer `from`. The dialog follows it
+ * only when it is the run it started; any run's end refreshes `from`'s
+ * projects, and one started here that the dialog no longer shows says how
+ * it went in a toast.
  */
-export function applyImportEvent(progress: ImportProgress, from?: MachineKey | null): void {
-  if (from !== undefined && from !== state.machine) return;
-  const finished = wasRunning && !progress.running;
-  wasRunning = progress.running;
-  set({ progress });
-  if (finished) {
-    // The imported threads arrived as ordinary journal events; refresh what
-    // the dialog shows and register the newly added projects. A list asked
-    // before the import ended would miss them: this one supersedes it.
-    void loadProjects(state.machine ?? undefined, { force: true });
-    void loadImportScan(state.machine);
-  }
+export function applyImportEvent(progress: ImportProgress, from: MachineKey): void {
+  const shown = state.machine === from && state.progress?.import_id === progress.import_id;
+  if (shown) set({ progress });
+  if (progress.running) return;
+  lastEnd.set(from, progress);
+  // The imported threads arrived as ordinary journal events; register the
+  // newly added projects. A list asked before the import ended would miss
+  // them: this one supersedes it.
+  void loadProjects(from, { force: true });
+  if (shown) void loadImportScan(from);
+  if (!mine.delete(progress.import_id) || shown) return;
+  pushToast({
+    title:
+      progress.imported > 0
+        ? i18n.t("dialogs:import.imported", { count: progress.imported })
+        : i18n.t("dialogs:import.nothingNew"),
+    ...(progress.failed > 0
+      ? { description: i18n.t("dialogs:import.failed", { count: progress.failed }) }
+      : {}),
+    variant: progress.failed > 0 ? "error" : "success",
+  });
 }
+
+// Frames come from every connected computer, each naming its own; one from
+// a computer no longer connected is dropped.
+onImportFrame((event, source) => {
+  const machine = frameMachine(source, frontMachine());
+  if (machine !== null) applyImportEvent(event.progress, machine);
+});
