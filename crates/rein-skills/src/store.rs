@@ -931,6 +931,15 @@ impl Registry {
         Ok(row.and_then(|row| row.try_get::<String, _>("value").ok()))
     }
 
+    /// Forgets one state key.
+    pub async fn remove_state(&self, key: &str) -> Result<(), SkillError> {
+        sqlx::query("DELETE FROM skill_state WHERE key = ?")
+            .bind(key)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
     /// Writes a state value.
     pub async fn set_state(&self, key: &str, value: &str) -> Result<(), SkillError> {
         sqlx::query(

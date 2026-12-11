@@ -115,6 +115,9 @@ pub struct SkillsService {
     /// Wakes the background sync at once: another machine changed
     /// something (a relay notice, ADR-135).
     pull_wake: Notify,
+    /// The account's "Sync skills and MCP servers" switch as the daemon
+    /// last learned it (ADR-135); `None` until it asked or was told.
+    library_sync: Mutex<Option<bool>>,
     /// `npx` for skills.sh packages; `None` falls back to git.
     npx: Mutex<Option<PathBuf>>,
     /// Content keys by version, for twin detection.
@@ -254,6 +257,7 @@ impl SkillsService {
             sync_gate: tokio::sync::Mutex::new(()),
             sync_wake: Notify::new(),
             pull_wake: Notify::new(),
+            library_sync: Mutex::new(None),
             npx: Mutex::new(None),
             content_keys: Mutex::new(HashMap::new()),
             timing: SyncTiming::default(),
@@ -1200,6 +1204,14 @@ impl SkillsService {
     async fn sync_cycle(&self, api: &dyn SkillSyncApi) -> Result<SkillSyncStatus, SkillError> {
         let machine_id = self.machine_id.clone();
 
+        // 0. The account's sync switch (ADR-135). Unless the daemon knows it
+        //    is on, it asks connect before reading a single bundle; off,
+        //    nothing is built or sent. Connect refusing is only a backstop.
+        let known_on = self.library_sync_cached() == Some(true);
+        if !known_on && !self.check_library_sync(api).await? {
+            return self.off_now().await;
+        }
+
         // 1. Under the folder lock: one consistent snapshot of the registry.
         //    Exactly these entries are pushed.
         let prepared = {
@@ -1216,7 +1228,12 @@ impl SkillsService {
         };
 
         // 2. Without any lock, only the network: the switch and the dialogs
-        //    keep working while a slow relay answers.
+        //    keep working while a slow relay answers. A push carries
+        //    bundles, so the switch is confirmed right before it even when
+        //    the daemon last knew it on (a notice it missed while offline).
+        if prepared.push && known_on && !self.check_library_sync(api).await? {
+            return self.off_now().await;
+        }
         let exchanged = sync::exchange(api, &prepared).await;
 
         // 3. Under the folder lock again: every registry write (rejected
@@ -1255,20 +1272,19 @@ impl SkillsService {
                         ),
                     }
                 }
-                let pulled: Vec<String> = report
-                    .applied
-                    .iter()
-                    .chain(&report.switched)
-                    .cloned()
-                    .collect();
-                self.record_pushed(&prepared, &pulled).await?;
-                if !pulled.is_empty() {
+                self.record_pushed(&prepared, &report.applied, &report.switched)
+                    .await?;
+                self.cache_library_sync(true);
+                if !report.applied.is_empty() || !report.switched.is_empty() {
                     // Not `emit_changed`: what sync applied needs no push.
                     let _ = self.notify.send(SkillNotice::Changed);
                 }
                 report.status
             }
+            // Connect refused: the switch went off after the daemon last
+            // looked. From now on nothing is built or sent until it is on.
             Err(SkillError::SyncOff) => {
+                self.cache_library_sync(false);
                 let conflicts = self.registry.conflicts().await?.len() as u32;
                 off_status(&self.sync_status(), conflicts)
             }
@@ -1283,28 +1299,71 @@ impl SkillsService {
     /// Records what is on the relay after a successful sync. Called under
     /// the folder lock, right after the pulled entries were applied.
     ///
-    /// The snapshot's fingerprint is what was pushed. When nothing but the
-    /// pulled entries changed since the snapshot (no edit landed here while
-    /// the network call was out), the registry as it is now is fully on the
-    /// relay, so its fingerprint is recorded and the pulled entries are not
-    /// pushed back. Otherwise the snapshot's is recorded, and the next sync
-    /// pushes the local change.
+    /// Content and the on/off choice are tracked apart
+    /// ([`sync::pushed_fingerprint`]): what was pulled is not pushed back,
+    /// and a change made here while the network call was out (an edit
+    /// during an on/off pull, a switch during a content pull) is pushed by
+    /// the next sync.
     async fn record_pushed(
         &self,
         prepared: &sync::Prepared,
-        pulled: &[String],
+        applied: &[String],
+        switched: &[String],
     ) -> Result<(), SkillError> {
         let now = self.registry.sync_stamps().await?;
-        let changed_here = now
-            .iter()
-            .any(|(id, stamp)| !pulled.contains(id) && prepared.stamps.get(id) != Some(stamp))
-            || prepared.stamps.keys().any(|id| !now.contains_key(id));
-        let fingerprint = if changed_here {
-            prepared.fingerprint.clone()
-        } else {
-            sync::fingerprint_of(&now)
-        };
+        let fingerprint = sync::pushed_fingerprint(prepared, &now, applied, switched);
         self.registry.set_state(SYNC_PUSHED_KEY, &fingerprint).await
+    }
+
+    /// What the daemon last learned of the account's sync switch: `None`
+    /// until it asked or was told (ADR-135).
+    pub fn library_sync_cached(&self) -> Option<bool> {
+        *self
+            .library_sync
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn cache_library_sync(&self, on: bool) {
+        *self
+            .library_sync
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(on);
+    }
+
+    /// Asks connect for the account's sync switch and remembers it.
+    async fn check_library_sync(&self, api: &dyn SkillSyncApi) -> Result<bool, SkillError> {
+        let on = api.library_sync().await?;
+        self.cache_library_sync(on);
+        Ok(on)
+    }
+
+    /// The status while the account's sync switch is off.
+    async fn off_now(&self) -> Result<SkillSyncStatus, SkillError> {
+        let conflicts = self.registry.conflicts().await?.len() as u32;
+        Ok(off_status(&self.sync_status(), conflicts))
+    }
+
+    /// The account's sync switch moved (rein-connect's notice, ADR-135).
+    /// On: pull at once. Off: nothing is built or sent from now on, and the
+    /// status says so straight away.
+    pub fn library_sync_changed(&self, on: bool) {
+        self.cache_library_sync(on);
+        if on {
+            self.pull_wake.notify_one();
+            return;
+        }
+        let current = self.sync_status();
+        if matches!(
+            current.state,
+            SkillSyncState::Syncing | SkillSyncState::SignedOut
+        ) {
+            // A running sync reports its own outcome.
+            return;
+        }
+        let next = off_status(&current, current.conflicts);
+        self.set_status(next.clone());
+        self.emit_sync(next);
     }
 
     /// Places a skill as another machine's on/off choice says: every

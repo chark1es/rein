@@ -510,6 +510,14 @@ impl SkillsService {
             let Some(next) = &bundle else { continue };
             match install::rewrite_copy(&entry.path, next, Some(&previous.manifest)) {
                 Ok(()) => {
+                    // Recorded only when the folder now really is that
+                    // version: a record ahead of the folder would let the
+                    // next update write over whatever it holds.
+                    let now = model::read_bundle(&entry.path).map(|bundle| bundle.version());
+                    if now.as_ref().ok() != Some(&record.version) {
+                        tracing::warn!(skill = %record.name, path = %entry.path.display(), "a skill folder did not take the synced version");
+                        continue;
+                    }
                     tracing::info!(skill = %record.name, path = %entry.path.display(), "brought a skill folder up to the synced version");
                     self.registry
                         .set_folder_seen(&self.machine_id, &key, &record.id, &record.version)
@@ -2595,6 +2603,32 @@ printf '[\n {"name": "%s", "status": "installed", "path": "%s"}\n]\n' "$name" "$
     struct MemoryRelay {
         rows: std::sync::Mutex<BTreeMap<String, (rein_protocol::SkillSyncEntry, i64)>>,
         seq: std::sync::atomic::AtomicI64,
+        /// The account's sync switch is off; push and pull are refused.
+        off: std::sync::atomic::AtomicBool,
+        pushes: std::sync::atomic::AtomicUsize,
+        pulls: std::sync::atomic::AtomicUsize,
+        /// How often a daemon asked for the switch.
+        checks: std::sync::atomic::AtomicUsize,
+        /// Hold the next pull until `release`; `entered` says it is out.
+        pause_pull: std::sync::atomic::AtomicBool,
+        entered: tokio::sync::Notify,
+        release: tokio::sync::Notify,
+    }
+
+    impl MemoryRelay {
+        fn count(counter: &std::sync::atomic::AtomicUsize) -> usize {
+            counter.load(std::sync::atomic::Ordering::SeqCst)
+        }
+        fn set_off(&self, off: bool) {
+            self.off.store(off, std::sync::atomic::Ordering::SeqCst);
+        }
+        fn refuse_if_off(&self) -> Result<(), SkillError> {
+            if self.off.load(std::sync::atomic::Ordering::SeqCst) {
+                Err(SkillError::SyncOff)
+            } else {
+                Ok(())
+            }
+        }
     }
 
     #[async_trait::async_trait]
@@ -2603,6 +2637,9 @@ printf '[\n {"name": "%s", "status": "installed", "path": "%s"}\n]\n' "$name" "$
             &self,
             request: rein_protocol::SkillSyncPush,
         ) -> Result<rein_protocol::SkillSyncPushResponse, SkillError> {
+            self.pushes
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.refuse_if_off()?;
             let mut rows = self.rows.lock().unwrap();
             let mut accepted = Vec::new();
             for entry in request.entries {
@@ -2650,6 +2687,16 @@ printf '[\n {"name": "%s", "status": "installed", "path": "%s"}\n]\n' "$name" "$
             &self,
             request: rein_protocol::SkillSyncPull,
         ) -> Result<rein_protocol::SkillSyncPullResponse, SkillError> {
+            self.pulls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if self
+                .pause_pull
+                .swap(false, std::sync::atomic::Ordering::SeqCst)
+            {
+                self.entered.notify_one();
+                self.release.notified().await;
+            }
+            self.refuse_if_off()?;
             let since = request
                 .since
                 .and_then(|since| since.parse::<i64>().ok())
@@ -2669,6 +2716,12 @@ printf '[\n {"name": "%s", "status": "installed", "path": "%s"}\n]\n' "$name" "$
                 ),
                 server_time: Utc::now(),
             })
+        }
+
+        async fn library_sync(&self) -> Result<bool, SkillError> {
+            self.checks
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(!self.off.load(std::sync::atomic::Ordering::SeqCst))
         }
     }
 
@@ -2901,5 +2954,237 @@ printf '[\n {"name": "%s", "status": "installed", "path": "%s"}\n]\n' "$name" "$
         tokio::time::sleep(std::time::Duration::from_millis(300)).await;
         assert_eq!(pulls(), 3, "the burst is one more pull");
         task.abort();
+    }
+
+    // ------------------------------------------------------------------
+    // ADR-135 round 1: the switch keeps everything here, content and on/off
+    // are sent on their own, an upgrade reads the choices it skipped, and
+    // the executable bit counts.
+    // ------------------------------------------------------------------
+
+    // Off means nothing leaves the machine: no push (no bundle is even
+    // read), no pull, and the status says sync is off.
+    #[tokio::test]
+    async fn with_sync_off_nothing_is_built_or_sent() {
+        let relay = Arc::new(MemoryRelay::default());
+        relay.set_off(true);
+        let (_data, _home, service) =
+            synced_service(Arc::clone(&relay) as Arc<dyn crate::SkillSyncApi>).await;
+        add_folder(&service, "lint", "v1").await;
+        let status = service.sync_now().await.unwrap();
+        assert_eq!(status.state, SkillSyncState::Off);
+        assert_eq!(MemoryRelay::count(&relay.pushes), 0, "nothing pushed");
+        assert_eq!(MemoryRelay::count(&relay.pulls), 0, "nothing pulled");
+        assert_eq!(service.library_sync_cached(), Some(false));
+        // Every later sync too, until the switch is on again.
+        service.sync_now().await.unwrap();
+        assert_eq!(MemoryRelay::count(&relay.pushes), 0);
+        relay.set_off(false);
+        service.library_sync_changed(true);
+        assert_eq!(service.sync_now().await.unwrap().state, SkillSyncState::Synced);
+        assert_eq!(MemoryRelay::count(&relay.pushes), 1);
+    }
+
+    // The daemon knew the switch on, then missed the notice that turned it
+    // off (offline): it confirms the switch before sending any bundle.
+    #[tokio::test]
+    async fn a_switch_turned_off_unseen_stops_the_next_push() {
+        let relay = Arc::new(MemoryRelay::default());
+        let (_data, _home, service) =
+            synced_service(Arc::clone(&relay) as Arc<dyn crate::SkillSyncApi>).await;
+        add_folder(&service, "lint", "v1").await;
+        service.sync_now().await.unwrap();
+        assert_eq!(service.library_sync_cached(), Some(true));
+        let pushes = MemoryRelay::count(&relay.pushes);
+        // Only pulls: no need to ask again.
+        let checks = MemoryRelay::count(&relay.checks);
+        service.sync_now().await.unwrap();
+        assert_eq!(MemoryRelay::count(&relay.checks), checks);
+
+        relay.set_off(true);
+        add_folder(&service, "fmt", "v1").await;
+        let status = service.sync_now().await.unwrap();
+        assert_eq!(status.state, SkillSyncState::Off);
+        assert_eq!(MemoryRelay::count(&relay.pushes), pushes, "no bundle sent");
+    }
+
+    // The notice that turns sync off says so at once and stops the next
+    // sync from sending anything.
+    #[tokio::test]
+    async fn the_off_notice_stops_sync_at_once() {
+        let relay = Arc::new(MemoryRelay::default());
+        let (_data, _home, service) =
+            synced_service(Arc::clone(&relay) as Arc<dyn crate::SkillSyncApi>).await;
+        service.sync_now().await.unwrap();
+        let pushes = MemoryRelay::count(&relay.pushes);
+        relay.set_off(true);
+        service.library_sync_changed(false);
+        assert_eq!(service.sync_status().state, SkillSyncState::Off);
+        add_folder(&service, "lint", "v1").await;
+        service.sync_now().await.unwrap();
+        assert_eq!(MemoryRelay::count(&relay.pushes), pushes);
+    }
+
+    /// Two machines on one relay, with `lint` on both.
+    async fn two_machines() -> (
+        Arc<MemoryRelay>,
+        [(tempfile::TempDir, tempfile::TempDir, Arc<SkillsService>); 2],
+        SkillRecord,
+    ) {
+        let relay = Arc::new(MemoryRelay::default());
+        let a = synced_service(Arc::clone(&relay) as Arc<dyn crate::SkillSyncApi>).await;
+        let b = synced_service(Arc::clone(&relay) as Arc<dyn crate::SkillSyncApi>).await;
+        let record = add_folder(&a.2, "lint", "v1").await;
+        a.2.sync_now().await.unwrap();
+        b.2.sync_now().await.unwrap();
+        (relay, [a, b], record)
+    }
+
+    /// Runs one sync on `service` whose pull is held while `during` runs.
+    async fn sync_with_paused_pull<F: std::future::Future<Output = ()>>(
+        relay: &MemoryRelay,
+        service: &Arc<SkillsService>,
+        during: F,
+    ) {
+        relay
+            .pause_pull
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let syncing = tokio::spawn({
+            let service = Arc::clone(service);
+            async move { service.sync_now().await }
+        });
+        relay.entered.notified().await;
+        during.await;
+        relay.release.notify_one();
+        let status = syncing.await.unwrap().unwrap();
+        assert_eq!(status.state, SkillSyncState::Synced, "{status:?}");
+    }
+
+    // Content arrives while the person switches the skill off here: the
+    // switch is not marked as sent with the pulled content, so the next
+    // sync takes it to the other machine.
+    #[tokio::test]
+    async fn a_switch_during_a_content_pull_is_still_pushed() {
+        let (relay, [(_da, _ha, a), (_db, _hb, b)], record) = two_machines().await;
+        let v2 = bundle_with("lint", "v2 from A");
+        let current = a.registry.get(&record.id).await.unwrap();
+        a.registry
+            .update(&record.id, current.revision, &v2, &current.source, Utc::now())
+            .await
+            .unwrap();
+        a.sync_now().await.unwrap();
+
+        sync_with_paused_pull(&relay, &b, async {
+            b.set_on(&record.id, false).await.unwrap();
+        })
+        .await;
+        assert_eq!(b.registry.get(&record.id).await.unwrap().version, v2.version());
+
+        b.sync_now().await.unwrap();
+        a.sync_now().await.unwrap();
+        assert!(
+            rows_of(&a, &record.id).await.values().all(|on| !*on),
+            "A follows B's switch: {:?}",
+            rows_of(&a, &record.id).await
+        );
+    }
+
+    // An on/off choice arrives while the person edits the skill here: the
+    // edit is not marked as sent with the pulled choice (and is no
+    // conflict), so the next sync takes it to the other machine.
+    #[tokio::test]
+    async fn an_edit_during_an_on_off_pull_is_still_pushed() {
+        let (relay, [(_da, _ha, a), (_db, _hb, b)], record) = two_machines().await;
+        b.set_on(&record.id, false).await.unwrap();
+        b.sync_now().await.unwrap();
+
+        let v2 = bundle_with("lint", "v2 from A");
+        sync_with_paused_pull(&relay, &a, async {
+            let current = a.registry.get(&record.id).await.unwrap();
+            a.registry
+                .update(&record.id, current.revision, &v2, &current.source, Utc::now())
+                .await
+                .unwrap();
+        })
+        .await;
+        assert!(rows_of(&a, &record.id).await.values().all(|on| !*on));
+        assert!(a.registry.conflicts().await.unwrap().is_empty());
+
+        a.sync_now().await.unwrap();
+        b.sync_now().await.unwrap();
+        assert_eq!(b.registry.get(&record.id).await.unwrap().version, v2.version());
+    }
+
+    // A daemon from before on/off sync pulled past A's switch without
+    // reading it. After the upgrade, its first sync reads every choice once
+    // more, and only that once.
+    #[tokio::test]
+    async fn an_upgraded_daemon_reads_the_choices_it_pulled_past() {
+        let (relay, [(_da, _ha, a), (_db, _hb, b)], record) = two_machines().await;
+        a.set_on(&record.id, false).await.unwrap();
+        a.sync_now().await.unwrap();
+        // The old daemon: at the relay's cursor, never read the choice.
+        let seq = relay.seq.load(std::sync::atomic::Ordering::SeqCst);
+        b.registry.set_state("sync_etag", &seq.to_string()).await.unwrap();
+        b.registry
+            .remove_state(crate::sync::ENABLEMENT_READ_KEY)
+            .await
+            .unwrap();
+
+        b.sync_now().await.unwrap();
+        assert!(
+            rows_of(&b, &record.id).await.values().all(|on| !*on),
+            "{:?}",
+            rows_of(&b, &record.id).await
+        );
+        let pulls = MemoryRelay::count(&relay.pulls);
+        b.sync_now().await.unwrap();
+        assert_eq!(MemoryRelay::count(&relay.pulls), pulls + 1, "replayed once");
+    }
+
+    // A synced update that only makes a script executable reaches a
+    // folder nobody changed, and the folder is recorded at the new version
+    // only once it really is.
+    #[tokio::test]
+    async fn a_mode_only_update_reaches_an_unchanged_folder() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let api = Arc::new(CountingApi::default());
+        let home = home_with(Arc::clone(&api) as Arc<dyn crate::SkillSyncApi>).await;
+        home.npx_install("unslop", "v1");
+        std::fs::write(home.shared("unslop").join("run.sh"), "echo hi\n").unwrap();
+        home.rescan().await;
+        let record = home.skill("unslop").await;
+
+        let source = tempfile::tempdir().unwrap();
+        let dir = source.path().join("unslop");
+        write_skill(&dir, "unslop", "v1");
+        std::fs::write(dir.join("run.sh"), "echo hi\n").unwrap();
+        std::fs::set_permissions(dir.join("run.sh"), std::fs::Permissions::from_mode(0o755))
+            .unwrap();
+        let executable = model::read_bundle(&dir).unwrap();
+        assert_ne!(executable.version(), record.version);
+        let mut entry = newer(&record, "unused");
+        entry.version = executable.version();
+        entry.manifest = executable.manifest.clone();
+        entry.files = executable.wire_files();
+        api.to_pull.lock().unwrap().push(entry);
+        home.service.sync_now().await.unwrap();
+
+        let mode = std::fs::metadata(home.shared("unslop").join("run.sh"))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_ne!(mode & 0o111, 0, "the script is executable now");
+        let seen = home
+            .service
+            .registry
+            .folders_seen(&home.service.machine_id)
+            .await
+            .unwrap();
+        let key = path_key(&home.shared("unslop"));
+        assert_eq!(
+            seen.get(&key).map(|(_, version)| version.as_str()),
+            Some(executable.version().as_str())
+        );
     }
 }

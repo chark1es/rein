@@ -37,6 +37,12 @@ use crate::store::{Registry, SkillRecord, SyncStamp};
 /// the last push, so a sync that only pulls can still say so.
 const BLOCKED_KEY: &str = "sync_blocked";
 
+/// The `skill_state` key set once this registry has read every on/off
+/// choice on the relay (ADR-135). A daemon from before on/off sync pulled
+/// past the choices without reading them; its cursor would skip them
+/// forever, so the first sync after the upgrade reads them all once more.
+pub const ENABLEMENT_READ_KEY: &str = "sync_enablement_read";
+
 /// The small API the daemon implements on top of its connect client.
 #[async_trait]
 pub trait SkillSyncApi: Send + Sync {
@@ -53,6 +59,15 @@ pub trait SkillSyncApi: Send + Sync {
     /// the daemon keeps serving, and the screen must follow them.
     fn signed_in(&self) -> bool {
         true
+    }
+
+    /// The account's "Sync skills and MCP servers" switch as rein-connect
+    /// has it right now (ADR-135). Asked before anything is built or sent
+    /// while the daemon does not know the switch is on, and before every
+    /// push, so nothing leaves the machine while it is off. A connect that
+    /// predates the switch always syncs.
+    async fn library_sync(&self) -> Result<bool, SkillError> {
+        Ok(true)
     }
 }
 
@@ -167,6 +182,9 @@ pub struct Prepared {
     pub cursor: Option<String>,
     /// Skills the secret scanner keeps on this machine.
     pub blocked: Vec<BlockedSkill>,
+    /// Read every on/off choice on the relay once more, from the start
+    /// (see [`ENABLEMENT_READ_KEY`]).
+    pub replay_enablement: bool,
 }
 
 /// A digest of what a push of these rows carries: id, local revision,
@@ -224,6 +242,9 @@ pub async fn prepare(
         .filter(|(_, stamp)| !stamp.deleted)
         .map(|(id, stamp)| (id.clone(), stamp.revision))
         .collect();
+    // A first pull reads everything anyway.
+    let replay_enablement =
+        cursor.is_some() && registry.state(ENABLEMENT_READ_KEY).await?.is_none();
     Ok(Prepared {
         entries,
         push,
@@ -232,7 +253,52 @@ pub async fn prepare(
         revisions,
         cursor,
         blocked,
+        replay_enablement,
     })
+}
+
+/// What the relay holds of this registry after a sync, as the fingerprint
+/// the next sync compares with (ADR-135).
+///
+/// Content (revision, version, tombstone) and the on/off choice are
+/// tracked on their own. For each row the snapshot's part is what was
+/// pushed, unless the pull replaced that part, in which case the part as
+/// it is now came from the relay. A part that changed here while the
+/// network call was out is neither, so the fingerprint differs from the
+/// registry's and the next sync pushes it: a switch made during a content
+/// pull, or an edit made during an on/off pull, is never marked as sent.
+pub fn pushed_fingerprint(
+    prepared: &Prepared,
+    now: &BTreeMap<String, SyncStamp>,
+    applied: &[String],
+    switched: &[String],
+) -> String {
+    let ids: std::collections::BTreeSet<&String> =
+        prepared.stamps.keys().chain(now.keys()).collect();
+    let mut known = BTreeMap::new();
+    for id in ids {
+        let before = prepared.stamps.get(id);
+        let after = now.get(id);
+        let content = if applied.contains(id) {
+            after
+        } else {
+            before
+        };
+        let Some(content) = content else { continue };
+        let enabled_at = if switched.contains(id) {
+            after.and_then(|stamp| stamp.enabled_at.clone())
+        } else {
+            before.and_then(|stamp| stamp.enabled_at.clone())
+        };
+        known.insert(
+            id.clone(),
+            SyncStamp {
+                enabled_at,
+                ..content.clone()
+            },
+        );
+    }
+    fingerprint_of(&known)
 }
 
 /// What the relay answered.
@@ -244,6 +310,9 @@ pub struct Exchanged {
     pub pull: SkillSyncPullResponse,
     /// Whether the entries were pushed.
     pub pushed: bool,
+    /// Every entry on the relay, read for its on/off choice only, when the
+    /// snapshot asked for a replay.
+    pub replay: Option<SkillSyncPullResponse>,
 }
 
 /// Step 2, without any lock: only network I/O. Pushes the snapshot when it
@@ -271,10 +340,16 @@ pub async fn exchange(
             since: prepared.cursor.clone(),
         })
         .await?;
+    let replay = if prepared.replay_enablement {
+        Some(api.pull(SkillSyncPull { since: None }).await?)
+    } else {
+        None
+    };
     Ok(Exchanged {
         push: answer,
         pull,
         pushed: prepared.push,
+        replay,
     })
 }
 
@@ -289,7 +364,9 @@ pub async fn finish(
     prepared: &Prepared,
     exchanged: Exchanged,
 ) -> Result<SyncReport, SkillError> {
-    let Exchanged { push, pull, .. } = exchanged;
+    let Exchanged {
+        push, pull, replay, ..
+    } = exchanged;
     let accepted = push.accepted.len() as u32;
     let rejected = push.rejected.len() as u32;
 
@@ -331,7 +408,15 @@ pub async fn finish(
     let mut applied = Vec::new();
     let mut switched = Vec::new();
     for entry in &pull.entries {
-        if apply_entry_since(registry, entry, machine_id, Some(&prepared.revisions)).await? {
+        // An entry whose content is what this registry held at the
+        // snapshot brings only an on/off choice: an edit made here since
+        // is not "another version arriving", so it is no conflict.
+        let same_content = prepared.stamps.get(&entry.skill_id).is_some_and(|stamp| {
+            stamp.version == entry.version && stamp.deleted == entry.deleted
+        });
+        if !same_content
+            && apply_entry_since(registry, entry, machine_id, Some(&prepared.revisions)).await?
+        {
             applied.push(entry.skill_id.clone());
         }
         if let Some(enablement) = &entry.enabled
@@ -340,6 +425,22 @@ pub async fn finish(
         {
             switched.push(entry.skill_id.clone());
         }
+    }
+    // Only the on/off choices of the replay: its content was read before.
+    if let Some(replay) = &replay {
+        for entry in &replay.entries {
+            if let Some(enablement) = &entry.enabled
+                && !entry.deleted
+                && !switched.contains(&entry.skill_id)
+                && apply_enablement(registry, &entry.skill_id, enablement).await?
+            {
+                switched.push(entry.skill_id.clone());
+            }
+        }
+    }
+    // A full pull (the first, or the replay) read every choice there is.
+    if replay.is_some() || prepared.cursor.is_none() {
+        registry.set_state(ENABLEMENT_READ_KEY, "1").await?;
     }
 
     let conflicts = registry.conflicts().await?.len() as u32;
