@@ -365,18 +365,22 @@ pub fn install_drag_monitor<R: Runtime>(window: &WebviewWindow<R>) -> Result<(),
 /// newest press the page has told of (`window_press`), not released, young,
 /// and the primary button still down (`title_bar::PagePresses`). tao's
 /// `drag_window` is not used: it posts the address of a local as the
-/// position and never checks the press (ADR-137). On Linux it is
-/// `start_dragging`, which drags from the press being handled.
+/// position and never checks the press (ADR-137). A finger (`touch`) is
+/// not handed to the caption move, which follows the mouse and never a
+/// finger: the window remembers where it is and follows the page's offsets
+/// for that touch (`window_touch_move`). On Linux it is `start_dragging`,
+/// which drags from the press being handled.
 #[tauri::command]
 pub fn window_start_drag<R: Runtime>(
     window: WebviewWindow<R>,
     pressed_at: Option<f64>,
     page: Option<u32>,
     seq: Option<u64>,
+    touch: Option<bool>,
 ) -> Result<(), String> {
     #[cfg(target_os = "macos")]
     {
-        let _ = (page, seq);
+        let _ = (page, seq, touch);
         if let Some(pressed_at) = pressed_at.filter(|_| window.label() == "main") {
             macos::request_drag(pressed_at);
         }
@@ -388,16 +392,44 @@ pub fn window_start_drag<R: Runtime>(
             return Ok(());
         };
         let hwnd = window.hwnd().map_err(|error| error.to_string())?;
-        windows::request_drag(
-            hwnd.0,
-            crate::title_bar::PagePress { page, seq },
-            pressed_at,
-        )
+        let press = crate::title_bar::PagePress { page, seq };
+        if touch == Some(true) {
+            return windows::start_touch_drag(hwnd.0, press, pressed_at);
+        }
+        windows::request_drag(hwnd.0, press, pressed_at)
     }
     #[cfg(not(any(target_os = "macos", windows)))]
     {
-        let _ = (pressed_at, page, seq);
+        let _ = (pressed_at, page, seq, touch);
         window.start_dragging().map_err(|error| error.to_string())
+    }
+}
+
+/// Windows: the page's finger `seq` is `x`, `y` physical pixels from where
+/// it went down, so the main window moves that far from where it was then,
+/// if that touch is still the one moving it, the newest press and not
+/// lifted (`window_start_drag` with `touch`, `title_bar::PagePresses`). The
+/// window moves from its own message loop. Does nothing elsewhere.
+#[tauri::command]
+pub fn window_touch_move<R: Runtime>(
+    window: WebviewWindow<R>,
+    page: u32,
+    seq: u64,
+    x: f64,
+    y: f64,
+) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        if window.label() != "main" {
+            return Ok(());
+        }
+        let hwnd = window.hwnd().map_err(|error| error.to_string())?;
+        windows::touch_move(hwnd.0, crate::title_bar::PagePress { page, seq }, x, y)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (window, page, seq, x, y);
+        Ok(())
     }
 }
 
@@ -427,16 +459,17 @@ mod windows {
     use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
     use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-    use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
+    use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
     use windows_sys::Win32::Graphics::Gdi::ClientToScreen;
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, ReleaseCapture};
     use windows_sys::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         EnableMenuItem, GWL_STYLE, GetCursorPos, GetSystemMenu, GetSystemMetrics, GetWindowLongW,
-        HTCAPTION, IsZoomed, MF_BYCOMMAND, MF_ENABLED, MF_GRAYED, PostMessageW,
+        GetWindowRect, HTCAPTION, IsZoomed, MF_BYCOMMAND, MF_ENABLED, MF_GRAYED, PostMessageW,
         RegisterWindowMessageW, SC_CLOSE, SC_MAXIMIZE, SC_MINIMIZE, SC_MOVE, SC_RESTORE, SC_SIZE,
-        SM_SWAPBUTTON, SendMessageW, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu,
-        WM_NCLBUTTONDOWN, WM_SYSCOMMAND, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_SIZEBOX,
+        SM_SWAPBUTTON, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SendMessageW, SetWindowPos,
+        TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu, WM_NCLBUTTONDOWN, WM_SYSCOMMAND,
+        WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_SIZEBOX,
     };
 
     use crate::title_bar::{
@@ -451,6 +484,7 @@ mod windows {
     struct Messages {
         drag: u32,
         menu: u32,
+        touch: u32,
     }
 
     static MESSAGES: OnceLock<Messages> = OnceLock::new();
@@ -467,8 +501,9 @@ mod windows {
         let messages = MESSAGES.get_or_init(|| Messages {
             drag: register("rein.window.drag"),
             menu: register("rein.window.systemMenu"),
+            touch: register("rein.window.touchMove"),
         });
-        if messages.drag == 0 || messages.menu == 0 {
+        if messages.drag == 0 || messages.menu == 0 || messages.touch == 0 {
             return Err("could not register the window's messages".to_owned());
         }
         Ok(messages)
@@ -575,6 +610,66 @@ mod windows {
         }
     }
 
+    /// The page's request to move the window with the touch `press`, which
+    /// went down at `pressed_at`: the window remembers where it is now and
+    /// follows that touch's offsets (`touch_move`). The system's caption
+    /// move is not used: it runs on the mouse's button and position, and a
+    /// finger on the webview moves neither in a way it follows (tao #525,
+    /// Tauri #4746). A maximized window stays put: a finger does not drag it
+    /// out of maximize (a double tap restores it).
+    pub fn start_touch_drag(hwnd: HWND, press: PagePress, pressed_at: f64) -> Result<(), String> {
+        let mut rect = RECT {
+            left: 0,
+            top: 0,
+            right: 0,
+            bottom: 0,
+        };
+        // SAFETY: `rect` is a live RECT; `hwnd` is the live main window.
+        let (placed, maximized) =
+            unsafe { (GetWindowRect(hwnd, &mut rect) != 0, IsZoomed(hwnd) != 0) };
+        if !placed || maximized {
+            return Ok(());
+        }
+        presses().touch_start(press, pressed_at, now(), (rect.left, rect.top));
+        Ok(())
+    }
+
+    /// The page's offset for the touch `press`: if it is the one moving the
+    /// window, the window moves from its own loop (`move_with_touch`).
+    pub fn touch_move(hwnd: HWND, press: PagePress, x: f64, y: f64) -> Result<(), String> {
+        if !presses().touch_move(press, x, y) {
+            return Ok(());
+        }
+        let touch = messages()?.touch;
+        // SAFETY: posting to the live main window from its own thread.
+        if unsafe { PostMessageW(hwnd, touch, 0, 0) } == 0 {
+            return Err("could not queue the window move".to_owned());
+        }
+        Ok(())
+    }
+
+    /// Puts the window where the finger's newest offset says, if that touch
+    /// is still the newest press and not lifted. Offsets that came in while
+    /// the message waited are folded into the newest one.
+    fn move_with_touch(hwnd: HWND) {
+        let Some((x, y)) = presses().take_touch_target() else {
+            return;
+        };
+        // SAFETY: moves the live main window from its own thread, keeping
+        // its size, z-order and activation.
+        unsafe {
+            SetWindowPos(
+                hwnd,
+                std::ptr::null_mut(),
+                x,
+                y,
+                0,
+                0,
+                SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+        }
+    }
+
     /// The page's request for the system menu at `client` (physical pixels
     /// in the window, or `None` for the pointer's position now): the spot in
     /// screen coordinates, packed into a posted message, so the menu opens
@@ -669,6 +764,10 @@ mod windows {
             if message == messages.menu {
                 let (x, y) = lparam_point(lparam);
                 show_system_menu(hwnd, x, y);
+                return 0;
+            }
+            if message == messages.touch {
+                move_with_touch(hwnd);
                 return 0;
             }
         }

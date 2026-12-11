@@ -438,6 +438,30 @@ pub struct ShellNow {
     pub mono_ms: f64,
 }
 
+/// How far from where it went down a finger's offset may put the window,
+/// in physical pixels either way: past any desktop.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub const TOUCH_OFFSET_MAX: f64 = 65_535.0;
+
+/// A finger's offset from where it went down, from the page (physical
+/// pixels), rounded to whole pixels; `None` if it is not a number or past
+/// `TOUCH_OFFSET_MAX`.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn touch_offset(x: f64, y: f64) -> Option<(i32, i32)> {
+    let sane = |value: f64| value.is_finite() && value.abs() <= TOUCH_OFFSET_MAX;
+    (sane(x) && sane(y)).then(|| (x.round() as i32, y.round() as i32))
+}
+
+/// A finger moving the window (Windows, ADR-137): the touch, where the
+/// window was when it went down, and where the page's newest offset puts it
+/// (waiting for the window's loop).
+#[derive(Debug, Clone, Copy)]
+struct TouchDrag {
+    press: PagePress,
+    origin: (i32, i32),
+    target: Option<(i32, i32)>,
+}
+
 /// A request to drag that waits for the window's loop.
 #[derive(Debug, Clone, Copy)]
 struct PageRequest {
@@ -474,6 +498,8 @@ pub struct PagePresses {
     started: Option<PagePress>,
     /// The request waiting for the window's loop.
     pending: Option<PageRequest>,
+    /// The finger moving the window, if one is.
+    touch: Option<TouchDrag>,
 }
 
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -483,6 +509,7 @@ impl PagePresses {
             latest: None,
             started: None,
             pending: None,
+            touch: None,
         }
     }
 
@@ -524,6 +551,69 @@ impl PagePresses {
         let ok = self.may_drag(request, now);
         self.pending = ok.then_some(request);
         ok
+    }
+
+    /// The page's request to move the window with the touch `press`, which
+    /// went down at `pressed_at`, taken `now` while the window's top-left
+    /// corner was at `origin`. Like `request` it counts as the press's own
+    /// report and needs the press to be the newest, not released, never
+    /// dragged and young; the button is not checked (a finger is no mouse
+    /// button). True if the window now follows that finger (`touch_move`).
+    pub fn touch_start(
+        &mut self,
+        press: PagePress,
+        pressed_at: f64,
+        now: ShellNow,
+        origin: (i32, i32),
+    ) -> bool {
+        self.report(press, true);
+        let age = now.wall_ms - pressed_at;
+        let ok = self.latest == Some((press, false))
+            && self.started != Some(press)
+            && (-PAGE_CLOCK_SLACK_MS..=PAGE_PRESS_MAX_AGE_MS).contains(&age);
+        if ok {
+            self.started = Some(press);
+            self.pending = None;
+            self.touch = Some(TouchDrag {
+                press,
+                origin,
+                target: None,
+            });
+        }
+        ok
+    }
+
+    /// The touch `press` is `x`, `y` physical pixels from where it went
+    /// down: the window should be that far from where it was. True if that
+    /// touch is the one moving the window, still the newest press and not
+    /// lifted, and the offset makes sense; the spot then waits for
+    /// `take_touch_target`.
+    pub fn touch_move(&mut self, press: PagePress, x: f64, y: f64) -> bool {
+        let latest = self.latest;
+        let (Some(offset), Some(touch)) = (touch_offset(x, y), self.touch.as_mut()) else {
+            return false;
+        };
+        if touch.press != press || latest != Some((press, false)) {
+            return false;
+        }
+        touch.target = Some((
+            touch.origin.0.saturating_add(offset.0),
+            touch.origin.1.saturating_add(offset.1),
+        ));
+        true
+    }
+
+    /// The window's loop, ready to move the window for a finger: where to
+    /// put its top-left corner, once per new spot, while that touch is still
+    /// the newest press and not lifted. A touch that is over ends here.
+    pub fn take_touch_target(&mut self) -> Option<(i32, i32)> {
+        let latest = self.latest;
+        let touch = self.touch.as_mut()?;
+        if latest != Some((touch.press, false)) {
+            self.touch = None;
+            return None;
+        }
+        touch.target.take()
     }
 
     /// The window's loop, ready to drag `now`: true, once, if the waiting
@@ -1126,6 +1216,93 @@ mod tests {
             mono_ms: -1.0,
         };
         assert!(!presses.take(back));
+    }
+
+    /// DeepSeek round 3: a finger moves the window from the page's offsets,
+    /// from where the window was when it went down, while it is the newest
+    /// press and not lifted.
+    #[test]
+    fn a_finger_moves_the_window_by_its_offset_until_it_lifts() {
+        let mut presses = PagePresses::new();
+        let origin = (-1200, 40);
+        assert!(presses.touch_start(page_press(1), PRESSED, shell_at(PRESSED + 3.0), origin));
+        // Nothing to do before the first offset.
+        assert_eq!(presses.take_touch_target(), None);
+        assert!(presses.touch_move(page_press(1), 15.4, -9.6));
+        assert!(presses.touch_move(page_press(1), 30.0, -20.0));
+        // Only the newest spot, once.
+        assert_eq!(presses.take_touch_target(), Some((-1170, 20)));
+        assert_eq!(presses.take_touch_target(), None);
+        // Long after the press went down it still follows: no age limit on moves.
+        assert!(presses.touch_move(page_press(1), 1.0, 2.0));
+        assert_eq!(presses.take_touch_target(), Some((-1199, 42)));
+        // Another press's offsets never move it.
+        assert!(!presses.touch_move(page_press(2), 5.0, 5.0));
+        // Lifted: no more moves, and a spot still waiting is dropped.
+        assert!(presses.touch_move(page_press(1), 9.0, 9.0));
+        presses.report(page_press(1), false);
+        assert_eq!(presses.take_touch_target(), None);
+        assert!(!presses.touch_move(page_press(1), 10.0, 10.0));
+        // A touch only starts once.
+        assert!(!presses.touch_start(page_press(1), PRESSED, shell_at(PRESSED + 4.0), origin));
+    }
+
+    #[test]
+    fn a_newer_press_ends_a_finger_drag() {
+        let mut presses = PagePresses::new();
+        assert!(presses.touch_start(page_press(1), PRESSED, shell_at(PRESSED + 3.0), (0, 0)));
+        assert!(presses.touch_move(page_press(1), 4.0, 0.0));
+        presses.report(page_press(2), true);
+        assert_eq!(presses.take_touch_target(), None);
+        assert!(!presses.touch_move(page_press(1), 8.0, 0.0));
+        // A mouse request for the newer press waits as before.
+        assert!(presses.request(page_press(2), PRESSED + 50.0, shell_at(PRESSED + 60.0)));
+        assert!(presses.take(shell_at(PRESSED + 61.0)));
+    }
+
+    #[test]
+    fn a_finger_drag_needs_a_young_newest_held_press() {
+        let mut presses = PagePresses::new();
+        presses.report(page_press(1), false);
+        assert!(!presses.touch_start(page_press(1), PRESSED, shell_at(PRESSED + 3.0), (0, 0)));
+        assert!(!presses.touch_move(page_press(1), 4.0, 0.0));
+
+        let mut presses = PagePresses::new();
+        presses.report(page_press(2), true);
+        assert!(!presses.touch_start(page_press(1), PRESSED, shell_at(PRESSED + 3.0), (0, 0)));
+
+        let mut presses = PagePresses::new();
+        let old = PRESSED + PAGE_PRESS_MAX_AGE_MS + 1.0;
+        assert!(!presses.touch_start(page_press(1), PRESSED, shell_at(old), (0, 0)));
+
+        // A touch's start drops a mouse request still waiting for the loop.
+        let mut presses = PagePresses::new();
+        assert!(presses.request(page_press(1), PRESSED, shell_at(PRESSED + 1.0)));
+        presses.report(page_press(2), true);
+        assert!(presses.touch_start(page_press(2), PRESSED, shell_at(PRESSED + 2.0), (0, 0)));
+        assert!(!presses.take(shell_at(PRESSED + 3.0)));
+    }
+
+    #[test]
+    fn a_finger_offset_is_whole_pixels_within_reach() {
+        assert_eq!(touch_offset(15.4, -9.6), Some((15, -10)));
+        assert_eq!(
+            touch_offset(-TOUCH_OFFSET_MAX, TOUCH_OFFSET_MAX),
+            Some((-65_535, 65_535))
+        );
+        assert_eq!(touch_offset(TOUCH_OFFSET_MAX + 1.0, 0.0), None);
+        assert_eq!(touch_offset(f64::NAN, 0.0), None);
+        assert_eq!(touch_offset(0.0, f64::NEG_INFINITY), None);
+        // Saturates rather than wraps at the edge of i32.
+        let mut presses = PagePresses::new();
+        assert!(presses.touch_start(
+            page_press(1),
+            PRESSED,
+            shell_at(PRESSED),
+            (i32::MAX, i32::MIN)
+        ));
+        assert!(presses.touch_move(page_press(1), 10.0, -10.0));
+        assert_eq!(presses.take_touch_target(), Some((i32::MAX, i32::MIN)));
     }
 
     /// The lights' room is the view's: the page keeps the same width free

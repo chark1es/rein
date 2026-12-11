@@ -10,7 +10,10 @@
  *   the caption (the shell's `window_start_drag` sends the window
  *   `WM_NCLBUTTONDOWN` on `HTCAPTION`), for the press the page numbered and
  *   only while that press is the newest and still held (`dragPress`), so
- *   Aero snap, shake and dragging out of maximize all work; a right-click
+ *   Aero snap, shake and dragging out of maximize all work. That move
+ *   follows the mouse and a pen, not a finger, so a finger drag is the
+ *   page's: it sends the shell the finger's offset and the shell moves the
+ *   window (`followTouch`). A right-click
  *   there opens the window's system menu
  *   (`systemMenu`), and hovering maximize opens the snap-layout menu
  *   (`snapLayouts`). No CSS `app-region` is used anywhere: WebView2 reads it
@@ -109,6 +112,17 @@ export type WindowBridge = {
    * of, not released and still held (ADR-137).
    */
   dragPress(press: NumberedPress): Promise<void>;
+  /**
+   * Windows, a finger: the shell moves the window with the touch the page
+   * numbered `press` (the system's caption move follows no finger, ADR-137),
+   * for as long as it is the newest press and not lifted.
+   */
+  touchDrag(press: NumberedPress): Promise<void>;
+  /**
+   * Windows, a finger: the touch `press` is now `x`, `y` physical pixels from
+   * where it went down, so the shell puts the window that far from where it was.
+   */
+  touchMove(press: PressNumber, x: number, y: number): Promise<void>;
   /** Windows: tells the shell the page's press `press` went down (`down`) or was released. */
   reportPress(press: PressNumber, down: boolean): Promise<void>;
   /**
@@ -151,6 +165,12 @@ export function windowBridge(): WindowBridge | null {
     // press (ADR-137), so Windows drags through the shell's own command.
     dragPress: async ({ page, seq, pressedAt }) => {
       await shell.invoke("window_start_drag", { pressedAt, page, seq });
+    },
+    touchDrag: async ({ page, seq, pressedAt }) => {
+      await shell.invoke("window_start_drag", { pressedAt, page, seq, touch: true });
+    },
+    touchMove: async ({ page, seq }, x, y) => {
+      await shell.invoke("window_touch_move", { page, seq, x, y });
     },
     reportPress: async ({ page, seq }, down) => {
       await shell.invoke("window_press", { page, seq, down });
@@ -311,8 +331,17 @@ type PressLog = {
    * whose pointer-down never fires).
    */
   claim(event: MouseEvent): PressNumber | null;
-  /** The page asked to drag from the press of `event`: report for `PRESS_REPORT_MS` from it. */
-  requested(event: MouseEvent): void;
+  /**
+   * The number of the touch whose pointer-down `event` is, while it is the
+   * newest primary press and down; `null` otherwise.
+   */
+  touch(event: PointerEvent): PressNumber | null;
+  /**
+   * The page asked to drag from the press of `event`: report for
+   * `PRESS_REPORT_MS` from it, and with `untilRelease` tell of that press's
+   * release whenever it comes (a finger may drag for longer).
+   */
+  requested(event: Event, untilRelease?: boolean): void;
   stop(): void;
 };
 
@@ -341,6 +370,10 @@ function numberPresses(bridge: WindowBridge, doc: Document): PressLog {
   /** The pointer whose press `seq` is, and whether that press is still down. */
   let pointer: number | null = null;
   let held = false;
+  /** The newest primary pointer-down. */
+  let lastDown: PointerEvent | null = null;
+  /** The held press's release goes to the shell whenever it comes. */
+  let releaseOwed = false;
   /**
    * The newest primary pointer-down, waiting for its compatibility
    * mousedown, which Chromium dispatches right after it from the same input
@@ -360,6 +393,11 @@ function numberPresses(bridge: WindowBridge, doc: Document): PressLog {
     pairing = null;
     if (!held) return;
     held = false;
+    if (releaseOwed) {
+      releaseOwed = false;
+      void bridge.reportPress({ page, seq }, false).catch(() => undefined);
+      return;
+    }
     report(event, false);
   };
   const onDown = (event: PointerEvent) => {
@@ -369,6 +407,8 @@ function numberPresses(bridge: WindowBridge, doc: Document): PressLog {
     seq += 1;
     pointer = event.pointerId;
     held = true;
+    lastDown = event;
+    releaseOwed = false;
     // A touch's mousedown, if any, comes only after it lifts.
     if (event.pointerType !== "touch") pairing = { seq, x: event.clientX, y: event.clientY };
     report(event, true);
@@ -411,8 +451,12 @@ function numberPresses(bridge: WindowBridge, doc: Document): PressLog {
       paired = null;
       return press;
     },
-    requested(event) {
+    touch(event) {
+      return event === lastDown && held && event.pointerType === "touch" ? { page, seq } : null;
+    },
+    requested(event, untilRelease = false) {
       reportUntil = Math.max(reportUntil, event.timeStamp + PRESS_REPORT_MS);
+      if (untilRelease) releaseOwed = held;
     },
     stop() {
       doc.removeEventListener("pointerdown", onDown, true);
@@ -422,6 +466,118 @@ function numberPresses(bridge: WindowBridge, doc: Document): PressLog {
       doc.removeEventListener("mousedown", onMouseDown, true);
     },
   };
+}
+
+/** How far, in CSS pixels, a finger moves before the window follows it, so a tap never nudges it. */
+export const TOUCH_SLOP_PX = 4;
+
+/**
+ * Windows: a finger on an empty part of a drag region moves the window
+ * (ADR-137). Chromium sends no mousedown while a finger drags (a tap's comes
+ * only after it lifts), and the system's caption move follows the mouse, not
+ * a finger, so the page drives this one: the primary touch's pointer-down
+ * (numbered by `presses`) asks once (`touchDrag`), then each move past
+ * `TOUCH_SLOP_PX` sends how far the finger is from where it went down, in
+ * physical pixels (`screenX`/`screenY` times `devicePixelRatio`), one call
+ * at a time with only the newest offset waiting. The shell moves the window
+ * by that from where it was when the finger went down, only while that
+ * touch is the newest press and not lifted. Drag regions take no browser
+ * panning (`touch-action: none`, `addTouchDragStyle`), or the browser would
+ * cancel the touch to scroll. Returns the uninstaller.
+ */
+function followTouch(bridge: WindowBridge, doc: Document, presses: PressLog): () => void {
+  const view = doc.defaultView;
+  type Touch = {
+    press: PressNumber;
+    pointerId: number;
+    x: number;
+    y: number;
+    scale: number;
+    moving: boolean;
+  };
+  let touch: Touch | null = null;
+  let sending = false;
+  let next: { x: number; y: number } | null = null;
+  const send = () => {
+    const current = touch;
+    if (sending || !next || !current) return;
+    const { x, y } = next;
+    next = null;
+    sending = true;
+    void bridge
+      .touchMove(current.press, x, y)
+      .catch(() => undefined)
+      .finally(() => {
+        sending = false;
+        send();
+      });
+  };
+  const onDown = (event: PointerEvent) => {
+    if (event.pointerType !== "touch" || event.button !== 0 || event.defaultPrevented) return;
+    if (!inDragRegion(event.target)) return;
+    const press = presses.touch(event);
+    const at = pressedAt(event, view);
+    if (!press || at === null) return;
+    presses.requested(event, true);
+    touch = {
+      press,
+      pointerId: event.pointerId,
+      x: event.screenX,
+      y: event.screenY,
+      scale: view?.devicePixelRatio || 1,
+      moving: false,
+    };
+    next = null;
+    // The moves wait for the request, so the shell always hears it first.
+    sending = true;
+    void bridge
+      .touchDrag({ ...press, pressedAt: at })
+      .catch(() => undefined)
+      .finally(() => {
+        sending = false;
+        send();
+      });
+  };
+  const onMove = (event: PointerEvent) => {
+    const current = touch;
+    if (!current || event.pointerId !== current.pointerId) return;
+    const dx = event.screenX - current.x;
+    const dy = event.screenY - current.y;
+    if (!current.moving && Math.hypot(dx, dy) < TOUCH_SLOP_PX) return;
+    current.moving = true;
+    next = { x: dx * current.scale, y: dy * current.scale };
+    send();
+  };
+  const onEnd = (event: PointerEvent) => {
+    if (touch?.pointerId !== event.pointerId) return;
+    touch = null;
+    next = null;
+  };
+  // Bubbling, so a control that cancels its own pointer-down keeps it.
+  doc.addEventListener("pointerdown", onDown);
+  doc.addEventListener("pointermove", onMove, true);
+  doc.addEventListener("pointerup", onEnd, true);
+  doc.addEventListener("pointercancel", onEnd, true);
+  return () => {
+    doc.removeEventListener("pointerdown", onDown);
+    doc.removeEventListener("pointermove", onMove, true);
+    doc.removeEventListener("pointerup", onEnd, true);
+    doc.removeEventListener("pointercancel", onEnd, true);
+  };
+}
+
+/**
+ * Windows: drag regions take no browser panning or zooming from a finger
+ * (`touch-action: none`), so a finger drag on one stays the page's to
+ * follow (`followTouch`) instead of being cancelled for a scroll. Built from
+ * `DRAG_REGIONS`, the one list. Returns the remover.
+ */
+export function addTouchDragStyle(doc: Document = document): () => void {
+  const style = doc.createElement("style");
+  style.dataset.touchDrag = "";
+  style.textContent = `:is(${DRAG_REGIONS}) { touch-action: none; }`;
+  doc.head.append(style);
+  return () => style.remove();
 }
 
 /**
@@ -436,7 +592,9 @@ function numberPresses(bridge: WindowBridge, doc: Document): PressLog {
  * Windows: the system's caption move from the press the page names by its
  * number (`dragPress`, `numberPresses`), only if it is still the newest
  * press and still held when the window gets to it, so a quick click
- * released before then moves nothing, even while a newer press is held.
+ * released before then moves nothing, even while a newer press is held. A
+ * finger asks from its pointer-down instead, and the page moves the window
+ * with it (`followTouch`).
  *
  * On macOS the press is decided in the capture phase, as it is dispatched,
  * from the layout it landed on, and the page asks once, naming the press by
@@ -454,6 +612,7 @@ export function installWindowDrag(
   const macos = platform === "macos";
   const view = doc.defaultView;
   const presses = platform === "windows" ? numberPresses(bridge, doc) : null;
+  const stopTouch = presses ? followTouch(bridge, doc, presses) : null;
   let secondPress: { x: number; y: number } | null = null;
   const onMouseDown = (event: MouseEvent) => {
     if (event.button !== 0 || event.defaultPrevented) return;
@@ -504,6 +663,7 @@ export function installWindowDrag(
   return () => {
     doc.removeEventListener("mousedown", onMouseDown, macos);
     doc.removeEventListener("mouseup", onMouseUp);
+    stopTouch?.();
     presses?.stop();
   };
 }
@@ -626,7 +786,10 @@ export function bootWindowChrome(): void {
   const bridge = windowBridge();
   if (!bridge) return;
   installWindowDrag(bridge, platform);
-  if (platform === "windows") installSystemMenu(bridge);
+  if (platform === "windows") {
+    installSystemMenu(bridge);
+    addTouchDragStyle();
+  }
   if (platform === "macos") {
     addLightsRoom();
     trackFullscreen(bridge);

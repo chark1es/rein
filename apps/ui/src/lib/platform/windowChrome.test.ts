@@ -5,6 +5,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 import {
   addLightsRoom,
+  addTouchDragStyle,
   bootWindowChrome,
   chromeKind,
   createSnapHover,
@@ -14,6 +15,7 @@ import {
   type NumberedPress,
   PRESS_REPORT_MS,
   type PressNumber,
+  TOUCH_SLOP_PX,
   trackFullscreen,
   type WindowBridge,
   windowBridge,
@@ -59,6 +61,7 @@ afterEach(() => {
   delete document.documentElement.dataset.chrome;
   delete document.documentElement.dataset.fullscreen;
   delete document.documentElement.dataset.drag;
+  for (const style of document.querySelectorAll("style[data-touch-drag]")) style.remove();
   vi.useRealTimers();
   document.body.innerHTML = "";
 });
@@ -118,6 +121,8 @@ describe("windowBridge", () => {
     await bridge.close();
     await bridge.dragPress({ page: 7, seq: 3, pressedAt: 1_000_000.5 });
     await bridge.reportPress({ page: 7, seq: 4 }, true);
+    await bridge.touchDrag({ page: 7, seq: 5, pressedAt: 1_000_000.5 });
+    await bridge.touchMove({ page: 7, seq: 5 }, 15, -9);
     await bridge.startDrag(1_000_000.5);
     await bridge.snapLayouts();
     await bridge.systemMenu(61, 30);
@@ -133,6 +138,9 @@ describe("windowBridge", () => {
       // Windows drags through the shell's own command, naming its press (ADR-137).
       ["window_start_drag", { pressedAt: 1_000_000.5, page: 7, seq: 3 }],
       ["window_press", { page: 7, seq: 4, down: true }],
+      // A finger is followed by the shell, offset by offset.
+      ["window_start_drag", { pressedAt: 1_000_000.5, page: 7, seq: 5, touch: true }],
+      ["window_touch_move", { page: 7, seq: 5, x: 15, y: -9 }],
       ["window_start_drag", { pressedAt: 1_000_000.5 }],
       ["window_snap_layouts", undefined],
       ["window_system_menu", { x: 61, y: 30 }],
@@ -202,6 +210,8 @@ function fakeBridge() {
     isFullscreen: vi.fn(async () => false),
     startDragging: vi.fn(async () => undefined),
     dragPress: vi.fn(async (_press: NumberedPress) => undefined),
+    touchDrag: vi.fn(async (_press: NumberedPress) => undefined),
+    touchMove: vi.fn(async (_press: PressNumber, _x: number, _y: number) => undefined),
     reportPress: vi.fn(async (_press: PressNumber, _down: boolean) => undefined),
     startDrag: vi.fn(async () => undefined),
     snapLayouts: vi.fn(async () => undefined),
@@ -500,7 +510,9 @@ describe("installWindowDrag", () => {
     return down;
   };
   const winUp = (target: HTMLElement, at: number, type = "pointerup") =>
-    target.dispatchEvent(stamped(new PointerEvent(type, { ...MOUSE, bubbles: true, button: 0 }), at));
+    target.dispatchEvent(
+      stamped(new PointerEvent(type, { ...MOUSE, bubbles: true, button: 0 }), at),
+    );
 
   it("names the press it asks to drag from, and reports presses only after one (Windows)", () => {
     freezeClocks();
@@ -666,6 +678,205 @@ describe("installWindowDrag", () => {
     winDown(el("title"), 49_999);
     expect(bridge.dragPress.mock.calls.map(([press]) => press.seq)).toEqual([4]);
     stop();
+  });
+
+  /** A finger's pointer event: the first finger is primary, pointer 2. */
+  const finger = (
+    target: HTMLElement,
+    type: string,
+    at: number,
+    init: PointerEventInit = {},
+  ): PointerEvent => {
+    const event = stamped(
+      new PointerEvent(type, {
+        bubbles: true,
+        cancelable: true,
+        pointerId: 2,
+        pointerType: "touch",
+        isPrimary: true,
+        button: type === "pointermove" ? -1 : 0,
+        buttons: type === "pointerup" || type === "pointercancel" ? 0 : 1,
+        ...init,
+      }),
+      at,
+    );
+    target.dispatchEvent(event);
+    return event;
+  };
+  const settle = () => new Promise((resolve) => setTimeout(resolve, 0));
+
+  /*
+   * DeepSeek round 3: Chromium sends no mousedown while a finger drags, and
+   * the system's caption move follows no finger, so the touch's pointer-down
+   * asks once and the page sends the shell the finger's offset.
+   */
+  it("drags the window with a finger from pointer events alone (Windows)", async () => {
+    freezeClocks();
+    vi.stubGlobal("devicePixelRatio", 1.5);
+    const el = renderShell();
+    const bridge = fakeBridge();
+    const stop = installWindowDrag(bridge, "windows");
+    finger(el("title"), "pointerdown", 49_996, { screenX: 100, screenY: 50 });
+    expect(bridge.touchDrag).toHaveBeenCalledTimes(1);
+    const [named] = bridge.touchDrag.mock.calls[0] ?? [];
+    expect(named).toEqual({ page: expect.any(Number), seq: 1, pressedAt: 999_996 });
+    const press = { page: named?.page, seq: 1 };
+    // Within the slop: the window stays put, so a tap never nudges it.
+    finger(el("title"), "pointermove", 49_997, { screenX: 102, screenY: 51 });
+    await settle();
+    expect(bridge.touchMove).not.toHaveBeenCalled();
+    // Past it: the offset from where the finger went down, in physical pixels.
+    finger(el("title"), "pointermove", 49_998, { screenX: 110, screenY: 44 });
+    await settle();
+    expect(bridge.touchMove.mock.calls).toEqual([[press, 15, -9]]);
+    // Back inside the slop still moves: the window follows the finger home.
+    finger(el("title"), "pointermove", 49_999, { screenX: 101, screenY: 50 });
+    await settle();
+    expect(bridge.touchMove.mock.calls.at(-1)).toEqual([press, 1.5, 0]);
+    // The lift ends it, told to the shell; later moves send nothing.
+    finger(el("title"), "pointerup", 50_000, { screenX: 101, screenY: 50 });
+    finger(el("title"), "pointermove", 50_001, { screenX: 140, screenY: 50 });
+    await settle();
+    expect(bridge.touchMove).toHaveBeenCalledTimes(2);
+    expect(bridge.reportPress.mock.calls).toEqual([[press, false]]);
+    // One request, none of them the mouse's.
+    expect(bridge.touchDrag).toHaveBeenCalledTimes(1);
+    expect(bridge.dragPress).not.toHaveBeenCalled();
+    expect(bridge.startDragging).not.toHaveBeenCalled();
+    stop();
+  });
+
+  it("sends one offset at a time, after the request, with only the newest waiting (Windows)", async () => {
+    freezeClocks();
+    const el = renderShell();
+    const bridge = fakeBridge();
+    const resolvers: (() => void)[] = [];
+    const later = async () => {
+      await new Promise<void>((resolve) => resolvers.push(resolve));
+      return undefined;
+    };
+    bridge.touchDrag.mockImplementation(later);
+    bridge.touchMove.mockImplementation(later);
+    const stop = installWindowDrag(bridge, "windows");
+    finger(el("title"), "pointerdown", 49_990, { screenX: 0, screenY: 0 });
+    finger(el("title"), "pointermove", 49_991, { screenX: 10, screenY: 0 });
+    finger(el("title"), "pointermove", 49_992, { screenX: 20, screenY: 0 });
+    await settle();
+    // The request is still on its way: no move yet.
+    expect(bridge.touchMove).not.toHaveBeenCalled();
+    resolvers.shift()?.();
+    await settle();
+    expect(bridge.touchMove.mock.calls.map(([, x]) => x)).toEqual([20]);
+    finger(el("title"), "pointermove", 49_993, { screenX: 30, screenY: 0 });
+    finger(el("title"), "pointermove", 49_994, { screenX: 40, screenY: 0 });
+    await settle();
+    expect(bridge.touchMove).toHaveBeenCalledTimes(1);
+    resolvers.shift()?.();
+    await settle();
+    expect(bridge.touchMove.mock.calls.map(([, x]) => x)).toEqual([20, 40]);
+    resolvers.shift()?.();
+    stop();
+  });
+
+  it("tells of a finger's lift however long it was held (Windows)", () => {
+    freezeClocks();
+    const el = renderShell();
+    const bridge = fakeBridge();
+    const stop = installWindowDrag(bridge, "windows");
+    finger(el("title"), "pointerdown", 49_000);
+    const page = bridge.touchDrag.mock.calls[0]?.[0].page;
+    // Lifted (cancelled, here) long after the reporting window.
+    finger(el("title"), "pointercancel", 49_000 + 3 * PRESS_REPORT_MS);
+    expect(bridge.reportPress.mock.calls).toEqual([[{ page, seq: 1 }, false]]);
+    stop();
+  });
+
+  it("never follows a finger on a control, a second finger or a cancelled pointer-down (Windows)", async () => {
+    freezeClocks();
+    const el = renderShell();
+    const bridge = fakeBridge();
+    const stop = installWindowDrag(bridge, "windows");
+    for (const id of ["action", "glyph", "field", "tab", "notice-ok", "popup-text", "stream"]) {
+      finger(el(id), "pointerdown", 49_990);
+      finger(el(id), "pointerup", 49_991);
+    }
+    // A second finger on the header while the first is down elsewhere.
+    finger(el("stream"), "pointerdown", 49_992);
+    finger(el("title"), "pointerdown", 49_993, { pointerId: 3, isPrimary: false });
+    finger(el("stream"), "pointerup", 49_994);
+    // The header itself cancels this one.
+    const cancel = (event: Event) => event.preventDefault();
+    el("head").addEventListener("pointerdown", cancel);
+    finger(el("title"), "pointerdown", 49_995);
+    finger(el("title"), "pointerup", 49_996);
+    el("head").removeEventListener("pointerdown", cancel);
+    // A press too old to name.
+    finger(el("title"), "pointerdown", 48_000);
+    finger(el("title"), "pointermove", 48_001, { screenX: 50 });
+    finger(el("title"), "pointerup", 48_002);
+    await settle();
+    expect(bridge.touchDrag).not.toHaveBeenCalled();
+    expect(bridge.touchMove).not.toHaveBeenCalled();
+    expect(bridge.dragPress).not.toHaveBeenCalled();
+    stop();
+  });
+
+  it("leaves a tap's late mousedown alone, and toggles maximize on a double tap (Windows)", () => {
+    freezeClocks();
+    const el = renderShell();
+    const bridge = fakeBridge();
+    const stop = installWindowDrag(bridge, "windows");
+    // Chromium's tap: pointerdown, pointerup, then the mouse events.
+    for (const detail of [1, 2]) {
+      finger(el("title"), "pointerdown", 49_990 + detail);
+      finger(el("title"), "pointerup", 49_990 + detail);
+      el("title").dispatchEvent(
+        stamped(
+          new MouseEvent("mousedown", { bubbles: true, cancelable: true, button: 0, detail }),
+          49_990 + detail,
+        ),
+      );
+    }
+    expect(bridge.touchDrag).toHaveBeenCalledTimes(2);
+    expect(bridge.dragPress).not.toHaveBeenCalled();
+    expect(bridge.toggleMaximize).toHaveBeenCalledTimes(1);
+    stop();
+  });
+
+  it("drags with a pen through its mousedown, once per press (Windows)", () => {
+    freezeClocks();
+    const el = renderShell();
+    const bridge = fakeBridge();
+    const stop = installWindowDrag(bridge, "windows");
+    const pen = { bubbles: true, cancelable: true, button: 0, detail: 1 };
+    el("title").dispatchEvent(
+      stamped(
+        new PointerEvent("pointerdown", {
+          ...pen,
+          pointerId: 4,
+          pointerType: "pen",
+          isPrimary: true,
+        }),
+        49_996,
+      ),
+    );
+    el("title").dispatchEvent(stamped(new MouseEvent("mousedown", pen), 49_996));
+    expect(bridge.dragPress.mock.calls.map(([press]) => press.seq)).toEqual([1]);
+    expect(bridge.touchDrag).not.toHaveBeenCalled();
+    stop();
+  });
+
+  it("keeps a finger on a drag region from panning the page (Windows)", () => {
+    const el = renderShell();
+    const remove = addTouchDragStyle();
+    const style = document.querySelector("style[data-touch-drag]");
+    expect(style?.textContent).toMatch(/touch-action: none/);
+    expect(getComputedStyle(el("head")).touchAction).toBe("none");
+    expect(getComputedStyle(el("strip")).touchAction).toBe("none");
+    expect(getComputedStyle(el("pane")).touchAction).not.toBe("none");
+    remove();
+    expect(document.querySelector("style[data-touch-drag]")).toBeNull();
+    expect(TOUCH_SLOP_PX).toBeGreaterThan(0);
   });
 
   // DeepSeek round 3: only the primary pointer is numbered and reported.
@@ -953,6 +1164,8 @@ describe("bootWindowChrome", () => {
     expect(document.documentElement.dataset.chrome).toBe("controls");
     expect(document.documentElement.dataset.drag).toBeUndefined();
     expect(document.querySelector(".q-lights-room")).toBeNull();
+    // A finger on a drag region is the page's to follow, not the browser's to pan.
+    expect(document.querySelector("style[data-touch-drag]")).not.toBeNull();
     const types = listen.mock.calls.map(([type]) => type);
     expect(types).toContain("mousedown");
     expect(types).toContain("contextmenu");
@@ -1021,6 +1234,7 @@ describe("bootWindowChrome", () => {
     expect(listen).toHaveBeenCalledWith("mousedown", expect.any(Function));
     // The system menu is Windows' own.
     expect(listen.mock.calls.map(([type]) => type)).not.toContain("contextmenu");
+    expect(document.querySelector("style[data-touch-drag]")).toBeNull();
     const el = renderShell();
     fire(el("title"), "mousedown", { detail: 1 });
     await settleCalls();
