@@ -40,7 +40,7 @@ vi.mock("./store", () => ({
     home && path.startsWith(`${home}/`) ? `~${path.slice(home.length)}` : path,
 }));
 
-import { emitProjectCloneFrame, setFrameMachine } from "@/lib/client/frames";
+import { emitProjectCloneFrame, setFrameFront, setFrameMachine } from "@/lib/client/frames";
 import { beginAddThenThread, clearPendingAdd, pendingAdd } from "../newThread/continueAfterAdd";
 import {
   applyClone,
@@ -90,6 +90,7 @@ beforeEach(() => {
   vi.clearAllMocks();
   front.key = "local";
   setFrameMachine(null);
+  setFrameFront(null);
   appState.ui.addProjectOpen = false;
   resetCloneStoreForTests();
   clearPendingAdd();
@@ -208,6 +209,7 @@ describe("a clone's computer (ADR-134)", () => {
     studioRequest.mockReturnValueOnce(reply.promise);
     const started = startClone({ url: "acme/api", parent: null, folder: null }, "studio");
     front.key = "local";
+    setFrameFront((source) => source !== studioClient);
     const ended = clone({
       host: "host_studio",
       state: "done",
@@ -288,6 +290,9 @@ describe("a clone's computer (ADR-134)", () => {
   it("hears a clone end on a computer in the background, and updates that computer", () => {
     const studioClient = {};
     setFrameMachine((source) => (source === studioClient ? "studio" : "local"));
+    // The Mac is in front: only its frames pass the front-only filter, so
+    // the Studio's must come through the clone channel's every-computer rule.
+    setFrameFront((source) => source !== studioClient);
     emitProjectCloneFrame(studioClient, { clone: clone({ host: "host_studio" }) });
     expect(toasts.progressToast).toHaveBeenCalled();
     emitProjectCloneFrame(studioClient, {
