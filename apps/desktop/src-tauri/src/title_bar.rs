@@ -333,9 +333,129 @@ pub fn system_menu_items(window: MenuWindow) -> [(SystemCommand, bool); 6] {
     ]
 }
 
+/// The virtual-key code `GetAsyncKeyState` reads for the physical left
+/// mouse button (`VK_LBUTTON`).
+#[cfg_attr(not(windows), allow(dead_code))]
+pub const VK_LBUTTON: i32 = 0x01;
+/// The physical right mouse button's virtual-key code (`VK_RBUTTON`).
+#[cfg_attr(not(windows), allow(dead_code))]
+pub const VK_RBUTTON: i32 = 0x02;
+
+/// The key `GetAsyncKeyState` must read for the primary button.
+/// `GetAsyncKeyState` reads the physical buttons, so with the buttons
+/// swapped (`GetSystemMetrics(SM_SWAPBUTTON)`, a left-handed mouse) the
+/// primary one is the physical right button.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn primary_button_key(swapped: bool) -> i32 {
+    if swapped { VK_RBUTTON } else { VK_LBUTTON }
+}
+
+/// Whether the primary button is down right now, from `GetSystemMetrics
+/// (SM_SWAPBUTTON)` (`swapped`) and `GetAsyncKeyState` (`key_state`): a key
+/// is down when the state's most significant bit is set. The low bit
+/// ("pressed since the last call") is shared with every other caller and
+/// says nothing about now, so it is ignored.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn windows_primary_held(swapped: bool, key_state: impl FnOnce(i32) -> i16) -> bool {
+    key_state(primary_button_key(swapped)) < 0
+}
+
+/// A point in screen coordinates packed into an `LPARAM` as Win32's
+/// `MAKELPARAM` does for mouse messages (`WM_NCLBUTTONDOWN`): x in the low
+/// word, y in the high word, each a signed 16-bit value, so a point on a
+/// monitor left of or above the primary one (negative x or y) survives
+/// `GET_X_LPARAM` / `GET_Y_LPARAM`. A coordinate past what 16 bits hold is
+/// clamped, never wrapped onto the other side of the desktop.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn point_lparam(x: i32, y: i32) -> isize {
+    let word = |value: i32| u32::from(value.clamp(i16::MIN.into(), i16::MAX.into()) as i16 as u16);
+    // `(LPARAM)(DWORD)MAKELONG(x, y)`: the DWORD is zero-extended.
+    ((word(y) << 16) | word(x)) as isize
+}
+
+/// The point `point_lparam` packed, read back as `GET_X_LPARAM` and
+/// `GET_Y_LPARAM` read it.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn lparam_point(lparam: isize) -> (i32, i32) {
+    let bits = lparam as usize;
+    let signed = |word: usize| i32::from((word & 0xFFFF) as u16 as i16);
+    (signed(bits), signed(bits >> 16))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// GPT round 1 (ADR-137): tao 0.37.2's `drag_window` posts
+    /// `WM_NCLBUTTONDOWN` with the address of a local `POINTS` as its
+    /// `LPARAM`. The shell packs the screen point itself, signed, so a press
+    /// on a monitor left of or above the primary one keeps its place.
+    #[test]
+    fn a_screen_point_packs_into_an_lparam_as_makelparam_does() {
+        assert_eq!(point_lparam(0, 0), 0);
+        assert_eq!(point_lparam(0x12, 0x34), 0x0034_0012);
+        assert_eq!(point_lparam(1919, 1079), (1079 << 16) | 1919);
+        // A second monitor left of the primary one: x is negative.
+        assert_eq!(point_lparam(-1, 5), 0x0005_FFFF);
+        assert_eq!(point_lparam(-1280, 40), (40 << 16) | 0xFB00);
+        // Above it: y is negative, and the DWORD is zero-extended.
+        assert_eq!(point_lparam(5, -1), 0xFFFF_0005_u32 as isize);
+        for point in [
+            (0, 0),
+            (-1, -1),
+            (-1920, 300),
+            (2560, -1440),
+            (-3840, -2160),
+            (32_767, -32_768),
+        ] {
+            assert_eq!(lparam_point(point_lparam(point.0, point.1)), point);
+        }
+        // Past 16 bits: clamped to the nearest edge, never wrapped.
+        assert_eq!(
+            lparam_point(point_lparam(40_000, -40_000)),
+            (32_767, -32_768)
+        );
+        assert_eq!(
+            lparam_point(point_lparam(i32::MIN, i32::MAX)),
+            (-32_768, 32_767)
+        );
+    }
+
+    /// The `GetAsyncKeyState` the shell reads before a drag: a request for a
+    /// press already released (a quick click) does nothing.
+    #[test]
+    fn a_drag_needs_the_primary_button_down_now_with_swapped_buttons_honoured() {
+        let down = i16::MIN; // 0x8000: down now
+        let down_and_pressed = i16::MIN | 1;
+        let pressed_since = 1; // released again: only the low bit
+        let up = 0;
+        // The key the shell reads.
+        assert_eq!(primary_button_key(false), VK_LBUTTON);
+        assert_eq!(primary_button_key(true), VK_RBUTTON);
+        // Normal buttons: the left one decides.
+        let left = |state: i16| {
+            move |key: i32| {
+                assert_eq!(key, VK_LBUTTON);
+                state
+            }
+        };
+        assert!(windows_primary_held(false, left(down)));
+        assert!(windows_primary_held(false, left(down_and_pressed)));
+        assert!(!windows_primary_held(false, left(pressed_since)));
+        assert!(!windows_primary_held(false, left(up)));
+        // Swapped buttons (a left-handed mouse): the physical right one is
+        // primary, and a held physical left button is the secondary.
+        let buttons = |left: i16, right: i16| {
+            move |key: i32| match key {
+                VK_LBUTTON => left,
+                VK_RBUTTON => right,
+                other => panic!("read key {other}"),
+            }
+        };
+        assert!(windows_primary_held(true, buttons(up, down)));
+        assert!(!windows_primary_held(true, buttons(down, up)));
+        assert!(!windows_primary_held(true, buttons(up, pressed_since)));
+    }
 
     #[test]
     fn system_menu_matches_a_native_title_bar() {

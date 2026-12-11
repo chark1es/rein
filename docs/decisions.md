@@ -9062,13 +9062,24 @@ depend on it.
 
 - **Windows drags through the shell, like Linux.** `bootWindowChrome` installs the same
   `installWindowDrag(bridge, "maximize")` listener on Windows: a primary press on an empty part
-  of a drag region calls the window plugin's `start_dragging`, and the second press of a
-  double-click calls `toggle_maximize`. On Windows `start_dragging` is tao's `drag_window`: it
-  releases the mouse capture and posts `WM_NCLBUTTONDOWN` with `HTCAPTION` to the window, so the
-  system's own caption move runs: Aero snap to the edges and corners, shake, and dragging a
-  maximized window out of maximize all behave as on a native title bar. Unlike macOS (ADR-133),
-  it does not need the press to be AppKit's current event; it reads the cursor position and works
-  while the button is held.
+  of a drag region asks the shell once to drag, and the second press of a double-click calls
+  `toggle_maximize`. On Windows that request is the shell's own `window_start_drag`, not the
+  window plugin's `start_dragging`: tao 0.37.2's Windows `drag_window` (`window.rs:493`) posts
+  `WM_NCLBUTTONDOWN` with the *address* of a local `POINTS` as its `LPARAM` (Win32 expects the
+  packed screen position) and never checks that the press is still held, so a late request could
+  start a move after the button was up. The shell's command reads the primary button with
+  `GetAsyncKeyState` (`VK_RBUTTON` when `SM_SWAPBUTTON` swaps the buttons) and does nothing if it
+  is up; otherwise it posts the main window a private message and returns. The window's subclass
+  (`SetWindowSubclass`, installed in setup) handles that message from its own message loop, after
+  WebView2's IPC callback has returned: it checks the button again, reads the pointer in screen
+  coordinates, releases the capture and sends `WM_NCLBUTTONDOWN` with `HTCAPTION` and the
+  position packed as `MAKELPARAM` does, signed 16-bit (`title_bar::point_lparam`, unit-tested
+  with negative coordinates for a monitor left of or above the primary one). So the system's own
+  caption move runs: Aero snap to the edges and corners, shake, and dragging a maximized window
+  out of maximize all behave as on a native title bar, and its modal loop never starts inside an
+  IPC callback. tao's own `dragging` flag stays false; tao uses it only to post its window a
+  `WM_LBUTTONUP` when the move ends, for a press that window counted, and this press went down on
+  the webview, so tao counted none and nothing is left pending.
 - **No `app-region` anywhere.** quiet.css drops every `app-region` rule and `data-drag="native"`
   is gone, so WebView2 has no non-client region to take a press from the page, whatever its
   version. A unit test fails if any stylesheet in `src/styles` sets `app-region`.
@@ -9091,9 +9102,11 @@ depend on it.
 
 ### Consequences
 
-- Windows dragging now waits for the page's `mousedown` and one IPC hop, as on Linux. If the
-  page's main thread is busy, the press does nothing until it is free; if the button is released
-  before the request lands, the window does not move (press again).
+- Windows dragging now waits for the page's `mousedown`, one IPC hop and one posted message. If
+  the page's main thread is busy, the press does nothing until it is free. A quick click whose
+  button is up by the time the shell checks it (when the request arrives, and again when the
+  posted message runs) moves nothing at all: no move loop starts, so the window never follows
+  the pointer after the click. Press and hold to drag.
 - Touch and pen dragging on the title bar depend on WebView2's compatibility mouse events;
   WebView2's native caption handled them before. A device test covers it.
 - A modal dialog's backdrop still covers the headers, so the window does not drag while one is

@@ -365,8 +365,11 @@ pub fn build_macos_main_window<R: Runtime>(
     Ok((window, note))
 }
 
-/// Starts watching the main window's presses for `window_start_drag`. Runs
-/// once in setup, on the main thread. Does nothing outside macOS.
+/// Readies the main window for `window_start_drag`. Runs once in setup, on
+/// the main thread. macOS starts watching the window's presses; Windows
+/// subclasses the window so a drag runs from its own message loop, after
+/// the page's request has returned (`windows::install`). Does nothing on
+/// Linux.
 pub fn install_drag_monitor<R: Runtime>(window: &WebviewWindow<R>) -> Result<(), String> {
     #[cfg(target_os = "macos")]
     {
@@ -375,7 +378,12 @@ pub fn install_drag_monitor<R: Runtime>(window: &WebviewWindow<R>) -> Result<(),
         // the main thread, which owns it.
         macos::install_monitor(unsafe { &*ns_window.cast::<objc2_app_kit::NSWindow>() })
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(windows)]
+    {
+        let hwnd = window.hwnd().map_err(|error| error.to_string())?;
+        windows::install(hwnd.0)
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
     {
         let _ = window;
         Ok(())
@@ -384,7 +392,8 @@ pub fn install_drag_monitor<R: Runtime>(window: &WebviewWindow<R>) -> Result<(),
 
 /// Moves the window from a press on an empty part of one of the view's drag
 /// regions; `pressed_at` is when the page's own mousedown for that press
-/// went down, in milliseconds on `Date.now()`'s clock (macOS only).
+/// went down, in milliseconds on `Date.now()`'s clock (macOS only; the page
+/// leaves it out on Windows).
 ///
 /// On macOS the view's request arrives over IPC after AppKit has finished
 /// with the mouse-down, so `NSApp.currentEvent` is nil or an unrelated
@@ -393,24 +402,179 @@ pub fn install_drag_monitor<R: Runtime>(window: &WebviewWindow<R>) -> Result<(),
 /// (`install_drag_monitor`, `title_bar::Presses`) and drags with it, but
 /// only if it is the press the page named: it went down at `pressed_at`
 /// (the press before it did not), and it is still held. Any other request (a
-/// click already released, a newer press) does nothing. Elsewhere it is
-/// `start_dragging`, which drags from the press being handled.
+/// click already released, a newer press) does nothing.
+///
+/// On Windows the shell hands the press to the system's own caption move
+/// (`windows::request_drag`): only while the primary button is still down,
+/// from the window's message loop after this call has returned, with the
+/// pointer's screen position packed as Win32 expects. tao's `drag_window`
+/// is not used: it posts the address of a local as the position and never
+/// checks the button (ADR-137). On Linux it is `start_dragging`, which
+/// drags from the press being handled.
 #[tauri::command]
 pub fn window_start_drag<R: Runtime>(
     window: WebviewWindow<R>,
-    pressed_at: f64,
+    pressed_at: Option<f64>,
 ) -> Result<(), String> {
     #[cfg(target_os = "macos")]
     {
-        if window.label() == "main" {
+        if let Some(pressed_at) = pressed_at.filter(|_| window.label() == "main") {
             macos::request_drag(pressed_at);
         }
         Ok(())
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(windows)]
+    {
+        let _ = pressed_at;
+        let hwnd = window.hwnd().map_err(|error| error.to_string())?;
+        windows::request_drag(hwnd.0)
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
     {
         let _ = pressed_at;
         window.start_dragging().map_err(|error| error.to_string())
+    }
+}
+
+/// The Windows main window's own drag and system menu, run from its message
+/// loop rather than inside a page request.
+///
+/// Every command reaches the shell inside WebView2's IPC callback, on the
+/// UI thread. A caption move (`WM_NCLBUTTONDOWN` on `HTCAPTION`) and the
+/// system menu (`TrackPopupMenu`) each run a modal message loop, which must
+/// not start inside that callback. So a command only checks its request and
+/// posts the window a private message; the window's subclass handles it once
+/// the callback has returned and the loop dispatches it.
+#[cfg(windows)]
+mod windows {
+    use std::sync::OnceLock;
+
+    use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, ReleaseCapture};
+    use windows_sys::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetCursorPos, GetSystemMetrics, HTCAPTION, PostMessageW, RegisterWindowMessageW,
+        SM_SWAPBUTTON, SendMessageW, WM_NCLBUTTONDOWN,
+    };
+
+    use crate::title_bar::{point_lparam, windows_primary_held};
+
+    /// This subclass's id on the window ("rein").
+    const SUBCLASS_ID: usize = 0x7265_696E;
+
+    /// The private messages the commands post to the window.
+    struct Messages {
+        drag: u32,
+    }
+
+    static MESSAGES: OnceLock<Messages> = OnceLock::new();
+
+    /// A message id no other code in the process uses: registered by name,
+    /// as tao registers its own.
+    fn register(name: &str) -> u32 {
+        let wide: Vec<u16> = name.encode_utf16().chain(Some(0)).collect();
+        // SAFETY: `wide` is a live, NUL-terminated UTF-16 string.
+        unsafe { RegisterWindowMessageW(wide.as_ptr()) }
+    }
+
+    fn messages() -> Result<&'static Messages, String> {
+        let messages = MESSAGES.get_or_init(|| Messages {
+            drag: register("rein.window.drag"),
+        });
+        if messages.drag == 0 {
+            return Err("could not register the window's messages".to_owned());
+        }
+        Ok(messages)
+    }
+
+    /// Subclasses the main window. Runs once in setup, on the main thread,
+    /// which owns the window.
+    pub fn install(hwnd: HWND) -> Result<(), String> {
+        messages()?;
+        // SAFETY: `hwnd` is the live main window, on the thread that owns
+        // it; `subclass` matches SUBCLASSPROC and lives for the program.
+        let ok = unsafe { SetWindowSubclass(hwnd, Some(subclass), SUBCLASS_ID, 0) };
+        if ok == 0 {
+            return Err("could not subclass the main window".to_owned());
+        }
+        Ok(())
+    }
+
+    /// Whether the primary mouse button is down right now, swapped buttons
+    /// honoured (`title_bar::windows_primary_held`).
+    fn primary_held() -> bool {
+        // SAFETY: plain reads of the system's metrics and key state.
+        let swapped = unsafe { GetSystemMetrics(SM_SWAPBUTTON) } != 0;
+        windows_primary_held(swapped, |key| unsafe { GetAsyncKeyState(key) })
+    }
+
+    /// The page's request to drag from its press: nothing if the press is
+    /// already released (a quick click); otherwise the window drags once
+    /// its loop handles the posted message, if the press is still held.
+    pub fn request_drag(hwnd: HWND) -> Result<(), String> {
+        if !primary_held() {
+            return Ok(());
+        }
+        let drag = messages()?.drag;
+        // SAFETY: posting to the live main window from its own thread.
+        if unsafe { PostMessageW(hwnd, drag, 0, 0) } == 0 {
+            return Err("could not queue the window drag".to_owned());
+        }
+        Ok(())
+    }
+
+    /// Hands the held press to the system's caption move, as a press on a
+    /// native title bar does: the pointer's screen position, packed signed
+    /// as `MAKELPARAM` does, and the press's capture released first so the
+    /// move loop gets the mouse. Snap, shake and dragging out of maximize
+    /// are that loop's own.
+    ///
+    /// tao keeps a `dragging` flag for its own `drag_window`, only to post
+    /// the window a `WM_LBUTTONUP` when the move ends (the loop swallows the
+    /// real one). This press went down on the webview, never on tao's
+    /// window, so tao counted no press to end and nothing is missing.
+    fn drag(hwnd: HWND) {
+        // The press may have ended while the message waited.
+        if !primary_held() {
+            return;
+        }
+        let mut at = POINT { x: 0, y: 0 };
+        // SAFETY: `at` is a live POINT; the rest acts on the live main
+        // window from its own thread, inside its window procedure, where a
+        // modal loop may run.
+        unsafe {
+            if GetCursorPos(&mut at) == 0 {
+                return;
+            }
+            ReleaseCapture();
+            SendMessageW(
+                hwnd,
+                WM_NCLBUTTONDOWN,
+                HTCAPTION as WPARAM,
+                point_lparam(at.x, at.y),
+            );
+        }
+    }
+
+    /// The main window's subclass: the commands' private messages, then
+    /// everything else on to tao.
+    unsafe extern "system" fn subclass(
+        hwnd: HWND,
+        message: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+        _id: usize,
+        _data: usize,
+    ) -> LRESULT {
+        if MESSAGES
+            .get()
+            .is_some_and(|messages| message == messages.drag)
+        {
+            drag(hwnd);
+            return 0;
+        }
+        // SAFETY: the arguments are the message this subclass was handed.
+        unsafe { DefSubclassProc(hwnd, message, wparam, lparam) }
     }
 }
 

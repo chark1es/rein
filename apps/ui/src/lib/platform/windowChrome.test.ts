@@ -126,7 +126,8 @@ describe("windowBridge", () => {
       ["plugin:window|minimize", undefined],
       ["plugin:window|toggle_maximize", undefined],
       ["plugin:window|close", undefined],
-      ["plugin:window|start_dragging", undefined],
+      // Windows drags through the shell's own command (ADR-137).
+      ["window_start_drag", undefined],
       ["window_start_drag", { pressedAt: 1_000_000.5 }],
       ["window_snap_layouts", undefined],
       ["window_system_menu", undefined],
@@ -142,6 +143,14 @@ describe("windowBridge", () => {
       "plugin:event|unlisten",
       { event: "tauri://resize", eventId: 99 },
     ]);
+  });
+
+  it("drags with the window plugin's start_dragging on Linux", async () => {
+    const { calls } = stubShell(LINUX_UA, "Linux x86_64");
+    const bridge = windowBridge();
+    if (!bridge) throw new Error("no bridge");
+    await bridge.startDragging();
+    expect(calls).toEqual([["plugin:window|start_dragging", undefined]]);
   });
 });
 
@@ -636,31 +645,31 @@ describe("bootWindowChrome", () => {
     // A press on an empty part of the header drags, once.
     expect(fire(el("title"), "mousedown", { detail: 1 }).defaultPrevented).toBe(true);
     await settleCalls();
-    expect(commands()).toEqual(["plugin:window|start_dragging"]);
+    expect(commands()).toEqual(["window_start_drag"]);
     // A button, a field and the pane keep their presses.
     for (const id of ["action", "glyph", "field", "tab", "popup-text", "stream"]) {
       expect(fire(el(id), "mousedown", { detail: 1 }).defaultPrevented, id).toBe(false);
     }
     await settleCalls();
-    expect(commands()).toEqual(["plugin:window|start_dragging"]);
+    expect(commands()).toEqual(["window_start_drag"]);
     // The second press of a double-click toggles maximize.
     fire(el("head"), "mousedown", { detail: 2 });
     await settleCalls();
-    expect(commands()).toEqual(["plugin:window|start_dragging", "plugin:window|toggle_maximize"]);
+    expect(commands()).toEqual(["window_start_drag", "plugin:window|toggle_maximize"]);
     // A right-click on the header opens the system menu, on a button the button's own.
     expect(fire(el("title"), "contextmenu", { button: 2 }).defaultPrevented).toBe(true);
     expect(fire(el("action"), "contextmenu", { button: 2 }).defaultPrevented).toBe(false);
     await settleCalls();
     expect(commands()).toEqual([
-      "plugin:window|start_dragging",
+      "window_start_drag",
       "plugin:window|toggle_maximize",
       "window_system_menu",
     ]);
     unlistenAll(listen);
   });
 
-  it("drags through the shell on Linux", () => {
-    stubShell(LINUX_UA, "Linux x86_64");
+  it("drags through the shell on Linux", async () => {
+    const { calls } = stubShell(LINUX_UA, "Linux x86_64");
     const listen = vi.spyOn(document, "addEventListener");
     bootWindowChrome();
     expect(document.documentElement.dataset.chrome).toBe("controls");
@@ -669,6 +678,10 @@ describe("bootWindowChrome", () => {
     expect(listen).toHaveBeenCalledWith("mousedown", expect.any(Function));
     // The system menu is Windows' own.
     expect(listen.mock.calls.map(([type]) => type)).not.toContain("contextmenu");
+    const el = renderShell();
+    fire(el("title"), "mousedown", { detail: 1 });
+    await settleCalls();
+    expect(calls.map(([command]) => command)).toEqual(["plugin:window|start_dragging"]);
     unlistenAll(listen);
   });
 

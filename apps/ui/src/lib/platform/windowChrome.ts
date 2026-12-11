@@ -5,11 +5,11 @@
  *   window has no native frame. The app's top rows reach the window's edge
  *   and `WindowControls` draws minimize, maximize and close at the top
  *   right. A press on a drag region asks the shell to move the window
- *   (`start_dragging`) and a double-click toggles maximize (ADR-137). On
- *   Windows that drag is the system's own move from the caption (tao
- *   releases the press and sends the window `WM_NCLBUTTONDOWN` on
- *   `HTCAPTION`), so Aero snap, shake and dragging out of maximize all
- *   work; a right-click there opens the window's system menu
+ *   (`startDragging`) and a double-click toggles maximize (ADR-137). On
+ *   Windows that drag is the system's own move from the caption (the shell's
+ *   `window_start_drag`, while the press is still held, sends the window
+ *   `WM_NCLBUTTONDOWN` on `HTCAPTION`), so Aero snap, shake and dragging out
+ *   of maximize all work; a right-click there opens the window's system menu
  *   (`systemMenu`), and hovering maximize opens the snap-layout menu
  *   (`snapLayouts`). No CSS `app-region` is used anywhere: WebView2 reads it
  *   by its own rules (it inherits, and its initial value is `no-drag`),
@@ -90,7 +90,11 @@ export type WindowBridge = {
   close(): Promise<void>;
   isMaximized(): Promise<boolean>;
   isFullscreen(): Promise<boolean>;
-  /** Windows and Linux: the window plugin's drag, from the press being handled. */
+  /**
+   * Windows and Linux: drag from the press being handled. Windows: the
+   * shell's `window_start_drag`, which hands a still-held press to the
+   * system's caption move; Linux: the window plugin's `start_dragging`.
+   */
   startDragging(): Promise<void>;
   /**
    * macOS: the shell drags from the press that went down at `pressedAt`
@@ -118,13 +122,20 @@ export function windowBridge(): WindowBridge | null {
   const run = async (command: string) => {
     await shell.invoke(`plugin:window|${command}`);
   };
+  const windows = windowPlatform() === "windows";
   return {
     minimize: () => run("minimize"),
     toggleMaximize: () => run("toggle_maximize"),
     close: () => run("close"),
     isMaximized: () => shell.invoke<boolean>("plugin:window|is_maximized"),
     isFullscreen: () => shell.invoke<boolean>("plugin:window|is_fullscreen"),
-    startDragging: () => run("start_dragging"),
+    // tao's Windows drag posts a bad pointer position and never checks the
+    // button (ADR-137), so Windows drags through the shell's own command.
+    startDragging: windows
+      ? async () => {
+          await shell.invoke("window_start_drag");
+        }
+      : () => run("start_dragging"),
     startDrag: async (pressedAt) => {
       await shell.invoke("window_start_drag", { pressedAt });
     },
@@ -274,10 +285,10 @@ function pressedAt(event: Event, view: Window | null): number | null {
  * double-click does what the platform's title bar does. Returns the
  * uninstaller.
  *
- * On Windows and Linux the press asks the window plugin to drag
- * (`start_dragging`) as it bubbles; the shell drags from the press still
- * held (Windows: the system's caption move; Linux: GTK's move drag from the
- * pointer).
+ * On Windows and Linux the press asks the shell to drag (`startDragging`)
+ * once, as it bubbles (Windows: the system's caption move, only while the
+ * press is still held, so a quick click released before the request
+ * arrives moves nothing; Linux: GTK's move drag from the pointer).
  *
  * On macOS the press is decided in the capture phase, as it is dispatched,
  * from the layout it landed on, and the page asks once, naming the press by
