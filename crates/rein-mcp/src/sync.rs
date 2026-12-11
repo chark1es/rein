@@ -14,21 +14,23 @@
 //! - Notices from rein-connect only make it faster.
 //!
 //! What is new for MCP is the secret values. They are sealed by a machine
-//! that holds them to each of the account's other approved machines
+//! that holds them to each of the account's machines the person confirmed
 //! ([`crate::seal`]), so rein-connect forwards ciphertext it cannot open, and
 //! a machine runs another machine's definition only once it opened a packet
-//! for exactly that definition's revision and version. The rules:
+//! for exactly that definition's revision, version and edit. The rules:
 //!
 //! 1. A packet is bound in its seal to the account, the server, the
-//!    definition revision and version, its sender and its recipient.
+//!    definition revision, version and edit, its sender and its recipient.
 //! 2. A machine never applies a revision older than, or equal to, the one it
 //!    holds: an old definition or packet cannot roll a server back.
 //! 3. Only a machine that holds a server's current revision, unchanged,
 //!    seals it for another machine (a new one, or one that missed it).
-//! 4. A packet is opened only when its sender is one of the account's
-//!    daemons whose key this machine has seen before or now pins; a key that
-//!    changed for a known machine is refused, both ways.
-//! 5. Values go only to the secret store, never to `mcp.db`, a log or the
+//! 4. A machine seals only to machines the person confirmed on it (comparing
+//!    a key fingerprint) or that such a machine vouched for, and opens
+//!    packets, removals and statements only from machines it hears from
+//!    (`derive_trust`); never because rein-connect lists a key.
+//! 5. A removal deletes nothing until a machine it hears from sealed it.
+//! 6. Values go only to the secret store, never to `mcp.db`, a log or the
 //!    UI. A synced server whose packet has not arrived shows as waiting and
 //!    does not run.
 
@@ -986,7 +988,7 @@ impl McpSync {
         Ok(peers)
     }
 
-    /// Answers "Send MCP secrets to <machine>?" (ADR-136). The fingerprint
+    /// Answers "Send MCP secrets to …?" (ADR-136). The fingerprint
     /// is the one the person compared; when the machine's key no longer has
     /// it, nothing is recorded.
     async fn confirm_machine(

@@ -2,17 +2,24 @@
 //!
 //! Beside the registry (what this machine runs) sync keeps, per server:
 //!
-//! - `mcp_sync_meta`: the revision and version this machine holds as
+//! - `mcp_sync_meta`: the revision, version and edit this machine holds as
 //!   synced, the machine that wrote it, whether the person changed it here
-//!   since (`changed`, a counter every local change bumps), and whether it
-//!   is held back by a name conflict (`held`). A removed server keeps its
-//!   row as a tombstone.
-//! - `mcp_sync_pending`: another machine's definition this machine has not
-//!   applied yet, because its secrets have not arrived, a local change is
-//!   still out, or its name is still taken here.
-//! - `mcp_sync_conflicts`: what waits for the person.
-//! - `mcp_sync_state`: the Connect session all of it belongs to, the pull
-//!   cursor and the machine keys pinned so far.
+//!   since (`changed`, a counter every local change bumps, and the edit id
+//!   that change goes out as), whether it is held back by a name conflict
+//!   (`held`), whether it came from another machine (`downloaded`) and
+//!   whether it gives way to a synced server (`yield_to`). A removed server
+//!   keeps its row as a tombstone.
+//! - `mcp_sync_pending`: another machine's definition or removal this
+//!   machine has not applied yet, because its packet has not arrived, a
+//!   local change is still out, or its name is still taken here.
+//! - `mcp_sync_conflicts`: what waits for the person, per account.
+//! - `mcp_sync_trust` and `mcp_sync_heard`: the machines the person
+//!   confirmed or declined here, and the confirmation statements this
+//!   machine opened, per account; whom it trusts is derived from both.
+//! - `mcp_sync_said`: the statements already sent in this session.
+//! - `mcp_sync_replace`: replaces in progress, finished or undone at start.
+//! - `mcp_sync_state`: the Connect session and account all of it belongs
+//!   to, and the pull cursor.
 //!
 //! No secret value is ever written here: a conflict that keeps this
 //! machine's values stores them in the secret store under its own ids.

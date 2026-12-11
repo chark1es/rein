@@ -690,7 +690,7 @@ pub enum McpRequest {
         /// What to keep.
         resolution: crate::mcp_sync::McpSyncResolution,
     },
-    /// Answer "Send MCP secrets to <machine>?" (ADR-136): the person
+    /// Answer "Send MCP secrets to …?" (ADR-136): the person
     /// compared the machine's key fingerprint on both screens. Sending
     /// trusts that machine's key on this computer; declining keeps it from
     /// being asked again until its key changes.

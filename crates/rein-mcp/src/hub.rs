@@ -132,7 +132,7 @@ pub trait SyncHook: Send + Sync {
     async fn annotate(&self, views: &mut Vec<McpServerView>);
     /// Where sync stands, with its conflicts.
     async fn status(&self) -> rein_protocol::McpSyncStatus;
-    /// Answers "Send MCP secrets to <machine>?": trusts (or declines) the
+    /// Answers "Send MCP secrets to …?": trusts (or declines) the
     /// machine's key, when it still has the fingerprint the person saw.
     async fn confirm(&self, device_id: &str, fingerprint: &str, send: bool)
     -> Result<(), HubError>;

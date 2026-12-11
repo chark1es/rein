@@ -10,13 +10,16 @@ All notable changes to rein are recorded here. The format follows
 - **MCP servers sync between your computers, secrets included.** With Settings → Account → **Sync
   skills and MCP servers** on, a server you add, change, switch on or off, or remove on one
   computer shows up on your others within seconds. Its tokens and other secret values are
-  encrypted on your computer for each of your other approved computers, so rein-connect passes
-  them along without being able to read them. A computer that has the definition but not yet the
-  values lists the server as **Waiting for secrets** and does not run it; a new computer gets them
-  as soon as one of your computers that has them is online. The MCP page says where a change came
-  from, and when two computers changed the same server, or both already had one with the same
-  name, nothing is lost: both versions are kept until you choose. Revoking a computer deletes what
-  was encrypted for it. Needs the rein-connect update.
+  encrypted on your computer for each of your other computers you confirmed, so rein-connect
+  passes them along without being able to read them. A new computer gets no secret until you
+  confirm it: the MCP page on a computer that has them asks **Send MCP secrets to …?** and shows
+  the new computer's key fingerprint, which the new computer shows too. Until then, and until the
+  values arrive, it lists the server as **Waiting for secrets** and does not run it. The MCP page
+  says where a change came from, and when two computers changed the same server (even only its
+  token), or both already had one with the same name but different settings or tokens, nothing is
+  lost: both versions are kept until you choose. Signing in to another account removes the
+  servers that came from the previous one instead of sending them on. Revoking a computer deletes
+  what was encrypted for or by it. Needs the rein-connect update.
 
 - **Skills reach your other computers within seconds.** rein-connect now tells your other
   computers the moment one of them pushes a skill change, and they fetch it at once instead of
