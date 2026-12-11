@@ -9477,8 +9477,9 @@ depend on it.
   reported released or followed by a newer press, by the time the shell checks it (when the
   request arrives, and again when the posted message runs) moves nothing at all: no move loop
   starts, so the window never follows the pointer after the click. Press and hold to drag.
-- After a drag request the page sends the shell one small IPC per primary press and release for
-  a second, and none otherwise.
+- After a mouse or pen drag request the page sends the shell one small IPC per primary press and
+  release for a second, plus the one press that comes after a finger whatever its age, and none
+  otherwise.
 - A finger drag is the app's own: it moves the window at the page's event rate, with no snap or
   shake, and never out of maximize. A pen relies on the left button reading as held. Both need a
   touch-screen test.

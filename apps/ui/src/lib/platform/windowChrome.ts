@@ -325,11 +325,13 @@ function pressedAt(event: Event, view: Window | null): number | null {
 
 /**
  * Windows: how long, in ms by the events' own time stamps, the page keeps
- * telling the shell of every primary press and release after a press it
- * asked to drag from. The shell drags from no press older than half this
- * (`PAGE_PRESS_MAX_AGE_MS` in the shell's `title_bar.rs`), so it hears of
- * every press that comes after one it may still drag; outside it, presses
- * cost no IPC.
+ * telling the shell of every primary press and release after a mouse or pen
+ * press it asked to drag from (`requested`). The shell drags from no press
+ * older than half this (`PAGE_PRESS_MAX_AGE_MS` in the shell's
+ * `title_bar.rs`), so it hears of every press that comes after one it may
+ * still drag. A finger's drag arms no window: instead the one primary press
+ * after a finger always goes, whatever its age. Otherwise presses cost no
+ * IPC.
  */
 export const PRESS_REPORT_MS = 1000;
 
@@ -413,14 +415,15 @@ function numberPresses(bridge: WindowBridge, doc: Document): PressLog {
     if (onEnd) onEnd(lift);
     else report(event, false);
   };
-  const onDown = (event: PointerEvent) => {
-    if (!event.isPrimary) return;
-    pairing = null;
-    if (event.button !== 0) return;
-    // A newer primary press, a mouse's, a pen's or another touch's, ends a
-    // finger's drag, lifted or not: the shell hears of this press however
-    // late it comes, and from then on ignores everything of that finger's
-    // (`current` turns false, so the page sends nothing more of it either).
+  /**
+   * A newer primary press, a mouse's, a pen's or another touch's, ends a
+   * finger's drag, lifted or not: the shell hears of this press however
+   * late it comes, and from then on ignores everything of that finger's
+   * (`current` turns false, so the page sends nothing more of it either).
+   * `pairable` is false for a chorded press, whose mousedown has no
+   * pointer-down of its own and so never asks to drag.
+   */
+  const press = (event: PointerEvent, pairable: boolean) => {
     const afterFinger = followed;
     followed = false;
     follower = null;
@@ -428,9 +431,15 @@ function numberPresses(bridge: WindowBridge, doc: Document): PressLog {
     pointer = event.pointerId;
     held = true;
     lastDown = event;
-    // A touch's mousedown, if any, comes only after it lifts.
-    if (event.pointerType !== "touch") pairing = { seq, x: event.clientX, y: event.clientY };
+    if (pairable) pairing = { seq, x: event.clientX, y: event.clientY };
     report(event, true, afterFinger);
+  };
+  const onDown = (event: PointerEvent) => {
+    if (!event.isPrimary) return;
+    pairing = null;
+    if (event.button !== 0) return;
+    // A touch's mousedown, if any, comes only after it lifts.
+    press(event, event.pointerType !== "touch");
   };
   const onUp = (event: PointerEvent) => {
     // Up or cancel ends the pointer's press whatever its button reads (a
@@ -440,10 +449,20 @@ function numberPresses(bridge: WindowBridge, doc: Document): PressLog {
   };
   const onMove = (event: PointerEvent) => {
     // A button pressed or let go while another stays down: a chorded
-    // pointermove. The primary one let go is the press's real release.
-    if (event.pointerId !== pointer || event.button < 0) return;
+    // pointermove (Chromium sends no pointer-down or pointer-up for it).
+    if (event.button < 0) return;
+    if (event.button === 0 && event.buttons & 1) {
+      // The primary button pressed while another is held: still a newer
+      // primary press (it ends a finger's drag, as a pointer-down would),
+      // unless it is the press already held.
+      pairing = null;
+      if (event.isPrimary && !(held && event.pointerId === pointer)) press(event, false);
+      return;
+    }
+    if (event.pointerId !== pointer) return;
     pairing = null;
-    if (event.button === 0 && !(event.buttons & 1)) release(event, event);
+    // The primary one let go is the press's real release.
+    if (event.button === 0) release(event, event);
   };
   /** Pairs every mousedown, in the capture phase, before the page can stop it. */
   const onMouseDown = (event: MouseEvent) => {

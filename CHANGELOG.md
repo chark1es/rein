@@ -67,7 +67,7 @@ All notable changes to rein are recorded here. The format follows
   because Windows' own window move follows only the mouse and a pen. The window ends where the
   finger lifts (or where it last moved, if Windows cancels the touch), keeps up when it crosses
   onto a monitor with another scale, and stops following the finger as soon as you press
-  anything else with the mouse, a pen or another tap, however long the finger was held. A finger drag does not snap
+  anything new: the mouse (even with another button held), a pen, or a finger after this one lifts, however long the finger was held. A finger drag does not snap
   to the edges or drag a maximized window out of maximize (a double tap restores it), and it is
   untested on a touch screen so far. A right-click on the top row opens the window's menu
   (Restore, Move, Size, Minimize, Maximize, Close) where you clicked; a keyboard context menu

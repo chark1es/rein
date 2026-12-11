@@ -682,9 +682,10 @@ describe("installWindowDrag", () => {
       ),
     );
     expect(bridge.dragPress).not.toHaveBeenCalled();
-    // A real press on the header still drags, as press 4.
+    // A real press on the header still drags, as press 6 (each chorded left
+    // press above counts as a press of its own, it just never drags).
     winDown(el("title"), 49_999);
-    expect(bridge.dragPress.mock.calls.map(([press]) => press.seq)).toEqual([4]);
+    expect(bridge.dragPress.mock.calls.map(([press]) => press.seq)).toEqual([6]);
     stop();
   });
 
@@ -991,6 +992,54 @@ describe("installWindowDrag", () => {
     winUp(el("action"), 50_600);
     winDown(el("action"), 50_700);
     expect(bridge.reportPress).toHaveBeenCalledTimes(1);
+    stop();
+  });
+
+  /*
+   * GPT round 6: a finger drags, the right mouse button is held, then the
+   * left one is pressed on a header control. Chromium sends that left press
+   * as a chorded pointermove, with no pointer-down: it still ends the
+   * finger's drag, and its mousedown asks for no caption drag.
+   */
+  it("ends a finger's drag on a chorded left press, and asks no caption drag (Windows)", async () => {
+    freezeClocks();
+    const el = renderShell();
+    const bridge = fakeBridge();
+    const shell = touchShell(bridge);
+    const stop = installWindowDrag(bridge, "windows");
+    finger(el("title"), "pointerdown", 49_000, { screenX: 0, screenY: 0 });
+    finger(el("title"), "pointermove", 49_001, { screenX: 30, screenY: 0 });
+    await shell.flush();
+    expect(shell.window).toEqual({ x: 30, y: 0 });
+    // Right button down (not a primary press), then left joins it.
+    el("action").dispatchEvent(
+      stamped(
+        new PointerEvent("pointerdown", { ...MOUSE, bubbles: true, button: 2, buttons: 2 }),
+        50_500,
+      ),
+    );
+    el("action").dispatchEvent(
+      stamped(
+        new PointerEvent("pointermove", { ...MOUSE, bubbles: true, button: 0, buttons: 3 }),
+        50_501,
+      ),
+    );
+    el("action").dispatchEvent(
+      stamped(
+        new MouseEvent("mousedown", { bubbles: true, cancelable: true, button: 0, detail: 1 }),
+        50_501,
+      ),
+    );
+    const page = bridge.touchDrag.mock.calls[0]?.[0].page;
+    expect(bridge.reportPress.mock.calls).toEqual([[{ page, seq: 2 }, true]]);
+    expect(bridge.dragPress).not.toHaveBeenCalled();
+    // The finger still on the glass can no longer move the window.
+    finger(el("title"), "pointermove", 50_502, { screenX: 80, screenY: 0 });
+    finger(el("title"), "pointerup", 50_503, { screenX: 80, screenY: 0 });
+    await shell.flush();
+    expect(shell.window).toEqual({ x: 30, y: 0 });
+    expect(bridge.touchMove).toHaveBeenCalledTimes(1);
+    expect(bridge.touchEnd).not.toHaveBeenCalled();
     stop();
   });
 
