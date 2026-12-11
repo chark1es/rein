@@ -306,10 +306,53 @@ impl McpSyncApi for Api {
     }
 }
 
+/// The machine's secret store, which a test can make refuse writes (a
+/// keychain that fails).
+#[derive(Default)]
+struct Secrets {
+    inner: MemorySecretStore,
+    refuse_writes: std::sync::atomic::AtomicBool,
+}
+
+impl Secrets {
+    fn values(&self) -> Vec<String> {
+        self.inner.values()
+    }
+
+    fn refuse_writes(&self, refuse: bool) {
+        self.refuse_writes
+            .store(refuse, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+impl SecretStore for Secrets {
+    fn put(&self, id: &str, value: &str) -> Result<(), rein_mcp::secrets::SecretError> {
+        if self.refuse_writes.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(rein_mcp::secrets::SecretError::Backend(
+                "the keychain refused the write".into(),
+            ));
+        }
+        self.inner.put(id, value)
+    }
+
+    fn get(&self, id: &str) -> Result<Option<String>, rein_mcp::secrets::SecretError> {
+        self.inner.get(id)
+    }
+
+    fn delete(&self, id: &str) -> Result<(), rein_mcp::secrets::SecretError> {
+        self.inner.delete(id)
+    }
+
+    fn backend(&self) -> &'static str {
+        "memory"
+    }
+}
+
 struct Machine {
     _dir: tempfile::TempDir,
+    registry: Arc<SqliteRegistry>,
     hub: Arc<McpHub>,
-    secrets: Arc<MemorySecretStore>,
+    secrets: Arc<Secrets>,
     sync: Arc<McpSync>,
     api: Arc<Api>,
 }
@@ -344,7 +387,7 @@ async fn machine_with(
             .await
             .unwrap(),
     );
-    let secrets = Arc::new(MemorySecretStore::new());
+    let secrets = Arc::new(Secrets::default());
     let hub = Arc::new(
         McpHub::open(
             HostId::new(format!("host_{device}")),
@@ -376,6 +419,7 @@ async fn machine_with(
     .unwrap();
     Machine {
         _dir: dir,
+        registry,
         hub,
         secrets,
         sync,
@@ -601,13 +645,14 @@ async fn the_same_server_on_two_machines_joins_and_a_different_one_waits_for_the
     let relay = relay();
     let a = machine(&relay, "dev-a").await;
     let b = machine(&relay, "dev-b").await;
-    // Both had these before sync: the same github, two different linears.
+    // Both had these before sync: the same github (same token too), two
+    // different linears.
     a.hub
-        .upsert(server("github", "npx", Some(token("a"))))
+        .upsert(server("github", "npx", Some(token("same"))))
         .await
         .unwrap();
     b.hub
-        .upsert(server("github", "npx", Some(token("b"))))
+        .upsert(server("github", "npx", Some(token("same"))))
         .await
         .unwrap();
     a.hub.upsert(server("linear", "npx", None)).await.unwrap();
@@ -615,11 +660,11 @@ async fn the_same_server_on_two_machines_joins_and_a_different_one_waits_for_the
 
     a.sync.sync_now().await;
     let status = b.sync.sync_now().await;
-    // github joined: one id everywhere, B keeps its own value.
+    // github joined: one id everywhere, the value as it was.
     let a_id = a.hub.registry().get("github").await.unwrap().unwrap().id;
     let b_record = b.hub.registry().get("github").await.unwrap().unwrap();
     assert_eq!(b_record.id, a_id);
-    assert_eq!(value_of(&b, "github").await, Some(token("b")));
+    assert_eq!(value_of(&b, "github").await, Some(token("same")));
     // linear differs: B keeps running its own and asks.
     assert_eq!(status.conflicts.len(), 1, "{status:?}");
     let conflict = &status.conflicts[0];
@@ -725,13 +770,13 @@ async fn servers_from_before_sync_go_out_once_and_settle() {
     let a = machine_with(
         &relay,
         "dev-a",
-        vec![server("github", "npx", Some(token("a")))],
+        vec![server("github", "npx", Some(token("same")))],
     )
     .await;
     let b = machine_with(
         &relay,
         "dev-b",
-        vec![server("github", "npx", Some(token("b")))],
+        vec![server("github", "npx", Some(token("same")))],
     )
     .await;
     a.sync.sync_now().await;
@@ -1025,4 +1070,157 @@ async fn another_account_never_gets_the_first_accounts_servers_or_values() {
     b.sync.sync_now().await;
     a.sync.sync_now().await;
     assert_eq!(value_of(&a, "github").await, Some(token("first")));
+}
+
+/// Rule 4 (ADR-136): two machines that had a server of the same name with
+/// the same definition but different tokens are not the same server. Both
+/// are kept for the person: each machine keeps running its own, and
+/// nothing is joined or overwritten.
+#[tokio::test]
+async fn same_named_servers_with_different_values_are_both_kept_for_the_person() {
+    let relay = relay();
+    let a = machine_with(
+        &relay,
+        "dev-a",
+        vec![server("github", "npx", Some(token("a")))],
+    )
+    .await;
+    let b = machine_with(
+        &relay,
+        "dev-b",
+        vec![server("github", "npx", Some(token("b")))],
+    )
+    .await;
+    a.sync.sync_now().await;
+    let status = b.sync.sync_now().await;
+    assert_eq!(status.conflicts.len(), 1, "{status:?}");
+    assert_eq!(status.conflicts[0].kind, McpSyncConflictKind::SameName);
+    for _ in 0..2 {
+        a.sync.sync_now().await;
+        b.sync.sync_now().await;
+    }
+    assert_eq!(value_of(&a, "github").await, Some(token("a")));
+    assert_eq!(value_of(&b, "github").await, Some(token("b")));
+    assert_ne!(
+        a.hub.registry().get("github").await.unwrap().unwrap().id,
+        b.hub.registry().get("github").await.unwrap().unwrap().id,
+        "not joined"
+    );
+}
+
+/// Rule 4 (ADR-136): "Keep this computer's" puts this machine's server in
+/// the synced one's place with its share grants, and a write that fails on
+/// the way loses nothing: the original server and its value are still
+/// there, still running.
+#[tokio::test]
+async fn keeping_this_computers_server_moves_its_shares_and_a_failed_write_loses_nothing() {
+    let relay = relay();
+    let a = machine_with(
+        &relay,
+        "dev-a",
+        vec![server("linear", "npx", Some(token("a")))],
+    )
+    .await;
+    let b = machine_with(
+        &relay,
+        "dev-b",
+        vec![server("linear", "npx", Some(token("b")))],
+    )
+    .await;
+    let local = b.hub.registry().get("linear").await.unwrap().unwrap();
+    b.hub
+        .registry()
+        .put_share(&rein_mcp::registry::ShareRecord {
+            server_id: local.id.clone(),
+            machine: HostId::new("host_phone"),
+            policy: rein_protocol::McpSharePolicy::default(),
+            created_at: Utc::now(),
+        })
+        .await
+        .unwrap();
+    a.sync.sync_now().await;
+    let status = b.sync.sync_now().await;
+    let conflict = status.conflicts[0].clone();
+    let resolve = || {
+        b.hub
+            .handle_request(rein_protocol::McpRequest::ResolveSync {
+                conflict_id: conflict.id.clone(),
+                resolution: McpSyncResolution::KeepMine,
+            })
+    };
+
+    // The keychain refuses the write: nothing is lost.
+    b.secrets.refuse_writes(true);
+    assert!(resolve().await.is_err());
+    b.secrets.refuse_writes(false);
+    let still = b.hub.registry().get("linear").await.unwrap().unwrap();
+    assert_eq!(still.id, local.id);
+    assert_eq!(value_of(&b, "linear").await, Some(token("b")));
+    assert_eq!(b.hub.registry().list_shares().await.unwrap().len(), 1);
+
+    // It goes through: the synced id, this computer's value, its share.
+    resolve().await.unwrap();
+    let a_id = a.hub.registry().get("linear").await.unwrap().unwrap().id;
+    let kept = b.hub.registry().get("linear").await.unwrap().unwrap();
+    assert_eq!(kept.id, a_id);
+    assert_eq!(value_of(&b, "linear").await, Some(token("b")));
+    let shares = b.hub.registry().list_shares().await.unwrap();
+    assert_eq!(shares.len(), 1);
+    assert_eq!(shares[0].server_id, a_id, "the share moved with it");
+    b.sync.sync_now().await;
+    a.sync.sync_now().await;
+    assert_eq!(value_of(&a, "linear").await, Some(token("b")));
+}
+
+/// Rule 4 (ADR-136): a replace a crash interrupted is finished or undone
+/// when sync starts again, so one of the two servers is always whole and
+/// no orphaned value stays behind.
+#[tokio::test]
+async fn an_interrupted_replace_is_finished_or_undone_on_the_next_start() {
+    let relay = relay();
+    let b = machine(&relay, "dev-b").await;
+    b.hub
+        .upsert(server("linear", "npx", Some(token("old"))))
+        .await
+        .unwrap();
+    let old = b.hub.registry().get("linear").await.unwrap().unwrap();
+    let new = rein_mcp::sync::record_from(
+        "srv_synced",
+        &rein_mcp::sync::definition_of(&old),
+        old.created_at,
+        Utc::now(),
+    );
+    let new_secret = new.transport.secrets()[0].secret_id.clone();
+    let store = rein_mcp::sync_store::SyncStore::open(b.registry.pool())
+        .await
+        .unwrap();
+    let reopen = || {
+        McpSync::open(
+            Arc::clone(&b.hub),
+            &b.registry,
+            Some(Arc::clone(&b.api) as Arc<dyn McpSyncApi>),
+            key(),
+        )
+    };
+
+    // Crashed after writing the new value, before the registry step: the
+    // original stays, the value written ahead goes.
+    store.put_replace(&old, &new).await.unwrap();
+    b.secrets.put(&new_secret, &token("new")).unwrap();
+    let _sync = reopen().await.unwrap();
+    assert_eq!(b.hub.registry().get("linear").await.unwrap().unwrap().id, old.id);
+    assert_eq!(value_of(&b, "linear").await, Some(token("old")));
+    assert_eq!(b.secrets.get(&new_secret).unwrap(), None);
+    assert!(store.replaces().await.unwrap().is_empty());
+
+    // Crashed after the registry step, before the old value was deleted:
+    // the new one stays, the old value goes.
+    store.put_replace(&old, &new).await.unwrap();
+    b.secrets.put(&new_secret, &token("new")).unwrap();
+    b.hub.registry().replace(&old.id, &new).await.unwrap();
+    let _sync = reopen().await.unwrap();
+    assert_eq!(b.hub.registry().get("linear").await.unwrap().unwrap().id, "srv_synced");
+    assert_eq!(value_of(&b, "linear").await, Some(token("new")));
+    assert!(!b.secrets.values().contains(&token("old")));
+    assert!(store.replaces().await.unwrap().is_empty());
 }

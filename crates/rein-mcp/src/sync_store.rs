@@ -49,6 +49,10 @@ pub struct Meta {
     pub held: bool,
     /// The connect device that wrote the revision held.
     pub from_device: Option<String>,
+    /// The person chose the synced server with this id over this one (a
+    /// name conflict settled with "Use the synced one"): this one keeps
+    /// running until that one can, then gives way to it.
+    pub yield_to: Option<String>,
     /// The definition or values here came from another machine of the
     /// account the rows belong to (ADR-136 rule 1). It stays set through
     /// later edits here: a token that arrived from the account is the
@@ -101,13 +105,14 @@ const OWNER: &str = "owner";
 const SCHEMA: &str = "schema";
 /// The shape of the tables below. State from another shape (a build of
 /// this feature before it was released) is dropped, never adopted.
-const SCHEMA_VERSION: &str = "3";
+const SCHEMA_VERSION: &str = "4";
 const ACCOUNT: &str = "account";
-const TABLES: [&str; 4] = [
+const TABLES: [&str; 5] = [
     "mcp_sync_meta",
     "mcp_sync_pending",
     "mcp_sync_conflicts",
     "mcp_sync_state",
+    "mcp_sync_replace",
 ];
 const CURSOR: &str = "cursor";
 const PINS: &str = "pins";
@@ -140,7 +145,8 @@ impl SyncStore {
                 local_edit TEXT,\
                 held INTEGER NOT NULL DEFAULT 0,\
                 from_device TEXT,\
-                downloaded INTEGER NOT NULL DEFAULT 0\
+                downloaded INTEGER NOT NULL DEFAULT 0,\
+                yield_to TEXT\
             )",
             "CREATE TABLE IF NOT EXISTS mcp_sync_pending (\
                 server_id TEXT PRIMARY KEY NOT NULL,\
@@ -158,6 +164,11 @@ impl SyncStore {
             "CREATE TABLE IF NOT EXISTS mcp_sync_state (\
                 key TEXT PRIMARY KEY NOT NULL,\
                 value TEXT NOT NULL\
+            )",
+            "CREATE TABLE IF NOT EXISTS mcp_sync_replace (\
+                old_id TEXT PRIMARY KEY NOT NULL,\
+                old TEXT NOT NULL,\
+                new TEXT NOT NULL\
             )",
         ] {
             sqlx::query(statement).execute(&pool).await?;
@@ -326,6 +337,7 @@ impl SyncStore {
             held: row.try_get::<i64, _>("held")? != 0,
             from_device: row.try_get("from_device")?,
             downloaded: row.try_get::<i64, _>("downloaded")? != 0,
+            yield_to: row.try_get("yield_to")?,
         })
     }
 
@@ -353,13 +365,14 @@ impl SyncStore {
         sqlx::query(
             "INSERT INTO mcp_sync_meta \
                 (server_id, revision, version, edit_id, deleted, changed, local_edit, held, \
-                 from_device, downloaded) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
+                 from_device, downloaded, yield_to) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
              ON CONFLICT(server_id) DO UPDATE SET revision = excluded.revision, \
                 version = excluded.version, edit_id = excluded.edit_id, \
                 deleted = excluded.deleted, changed = excluded.changed, \
                 local_edit = excluded.local_edit, held = excluded.held, \
-                from_device = excluded.from_device, downloaded = excluded.downloaded",
+                from_device = excluded.from_device, downloaded = excluded.downloaded, \
+                yield_to = excluded.yield_to",
         )
         .bind(&meta.server_id)
         .bind(meta.revision)
@@ -371,6 +384,7 @@ impl SyncStore {
         .bind(i64::from(meta.held))
         .bind(&meta.from_device)
         .bind(i64::from(meta.downloaded))
+        .bind(&meta.yield_to)
         .execute(&self.pool)
         .await?;
         Ok(())
@@ -407,6 +421,7 @@ impl SyncStore {
                     held: false,
                     from_device: None,
                     downloaded: false,
+                    yield_to: None,
                 })
                 .await
             }
@@ -508,6 +523,48 @@ impl SyncStore {
         .bind(conflict.created_at)
         .execute(&self.pool)
         .await?;
+        Ok(())
+    }
+
+    /// Journals a replace before it starts ([`crate::hub::McpHub::replace_synced`]).
+    pub async fn put_replace(
+        &self,
+        old: &ServerRecord,
+        new: &ServerRecord,
+    ) -> Result<(), RegistryError> {
+        sqlx::query(
+            "INSERT INTO mcp_sync_replace (old_id, old, new) VALUES (?, ?, ?) \
+             ON CONFLICT(old_id) DO UPDATE SET old = excluded.old, new = excluded.new",
+        )
+        .bind(&old.id)
+        .bind(serde_json::to_string(old)?)
+        .bind(serde_json::to_string(new)?)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Replaces journalled and not known to have finished: (old, new).
+    pub async fn replaces(&self) -> Result<Vec<(ServerRecord, ServerRecord)>, RegistryError> {
+        let rows = sqlx::query("SELECT old, new FROM mcp_sync_replace")
+            .fetch_all(&self.pool)
+            .await?;
+        rows.iter()
+            .map(|row| {
+                Ok((
+                    serde_json::from_str(&row.try_get::<String, _>("old")?)?,
+                    serde_json::from_str(&row.try_get::<String, _>("new")?)?,
+                ))
+            })
+            .collect()
+    }
+
+    /// A journalled replace finished (or was undone).
+    pub async fn remove_replace(&self, old_id: &str) -> Result<(), RegistryError> {
+        sqlx::query("DELETE FROM mcp_sync_replace WHERE old_id = ?")
+            .bind(old_id)
+            .execute(&self.pool)
+            .await?;
         Ok(())
     }
 

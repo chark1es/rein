@@ -163,6 +163,12 @@ pub trait RegistryStore: Send + Sync {
     /// Deletes one server by id.
     async fn remove(&self, id: &str) -> Result<(), RegistryError>;
 
+    /// Puts `record` in place of the server `old_id` in one step: the old
+    /// row goes, the new one is written (it may take the old one's name),
+    /// and the old server's share grants move to it. Either all of it
+    /// happens or none (ADR-136 rule 4).
+    async fn replace(&self, old_id: &str, record: &ServerRecord) -> Result<(), RegistryError>;
+
     /// Every share grant.
     async fn list_shares(&self) -> Result<Vec<ShareRecord>, RegistryError>;
 
@@ -247,6 +253,33 @@ impl RegistryStore for MemoryRegistry {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .retain(|_, record| record.id != id);
+        Ok(())
+    }
+
+    async fn replace(&self, old_id: &str, record: &ServerRecord) -> Result<(), RegistryError> {
+        let mut servers = self
+            .servers
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if servers
+            .values()
+            .any(|other| other.name == record.name && other.id != record.id && other.id != old_id)
+        {
+            return Err(RegistryError::Conflict(record.name.clone()));
+        }
+        servers.remove(old_id);
+        servers.insert(record.id.clone(), record.clone());
+        drop(servers);
+        for share in self
+            .shares
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .iter_mut()
+        {
+            if share.server_id == old_id {
+                share.server_id = record.id.clone();
+            }
+        }
         Ok(())
     }
 
@@ -436,6 +469,58 @@ impl RegistryStore for SqliteRegistry {
         Ok(())
     }
 
+    async fn replace(&self, old_id: &str, record: &ServerRecord) -> Result<(), RegistryError> {
+        let mut tx = self.pool.begin().await?;
+        let conflict = sqlx::query("SELECT id FROM mcp_servers WHERE name = ? AND id != ? AND id != ?")
+            .bind(&record.name)
+            .bind(&record.id)
+            .bind(old_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+        if conflict.is_some() {
+            return Err(RegistryError::Conflict(record.name.clone()));
+        }
+        if old_id != record.id {
+            sqlx::query("DELETE FROM mcp_servers WHERE id = ?")
+                .bind(old_id)
+                .execute(&mut *tx)
+                .await?;
+        }
+        sqlx::query(
+            "INSERT INTO mcp_servers (id, name, transport, tags, enabled, imported_from, created_at, updated_at)\
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?)\
+             ON CONFLICT(id) DO UPDATE SET name = excluded.name, transport = excluded.transport,\
+             tags = excluded.tags, enabled = excluded.enabled, imported_from = excluded.imported_from,\
+             updated_at = excluded.updated_at",
+        )
+        .bind(&record.id)
+        .bind(&record.name)
+        .bind(serde_json::to_string(&record.transport)?)
+        .bind(serde_json::to_string(&record.tags)?)
+        .bind(serde_json::to_string(&record.enabled)?)
+        .bind(&record.imported_from)
+        .bind(record.created_at)
+        .bind(record.updated_at)
+        .execute(&mut *tx)
+        .await?;
+        if old_id != record.id {
+            // A grant the new id already has wins; the rest move.
+            sqlx::query(
+                "UPDATE OR IGNORE mcp_shares SET server_id = ? WHERE server_id = ?",
+            )
+            .bind(&record.id)
+            .bind(old_id)
+            .execute(&mut *tx)
+            .await?;
+            sqlx::query("DELETE FROM mcp_shares WHERE server_id = ?")
+                .bind(old_id)
+                .execute(&mut *tx)
+                .await?;
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
     async fn list_shares(&self) -> Result<Vec<ShareRecord>, RegistryError> {
         let rows = sqlx::query("SELECT * FROM mcp_shares ORDER BY created_at ASC")
             .fetch_all(&self.pool)
@@ -550,6 +635,41 @@ mod tests {
         assert_eq!(registry.list_shares().await.unwrap().len(), 1);
         registry.remove_share(&server.id, &machine).await.unwrap();
         assert!(registry.list_shares().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn replace_swaps_rows_and_moves_shares_in_one_step() {
+        let registry = SqliteRegistry::open_memory().await.unwrap();
+        let old = record("linear");
+        registry.put(&old).await.unwrap();
+        registry
+            .put_share(&ShareRecord {
+                server_id: old.id.clone(),
+                machine: HostId::new("host_b"),
+                policy: McpSharePolicy::default(),
+                created_at: Utc::now(),
+            })
+            .await
+            .unwrap();
+        let other = record("github");
+        registry.put(&other).await.unwrap();
+
+        // A name another server has: nothing changes.
+        let mut clash = record("github");
+        clash.id = "srv_new".into();
+        assert!(registry.replace(&old.id, &clash).await.is_err());
+        assert_eq!(registry.get("linear").await.unwrap().unwrap().id, old.id);
+        assert_eq!(registry.list_shares().await.unwrap()[0].server_id, old.id);
+
+        // The same name under a new id: the row and its share move.
+        let mut new = record("linear");
+        new.id = "srv_new".into();
+        registry.replace(&old.id, &new).await.unwrap();
+        assert_eq!(registry.get("linear").await.unwrap().unwrap().id, "srv_new");
+        assert_eq!(registry.list().await.unwrap().len(), 2);
+        let shares = registry.list_shares().await.unwrap();
+        assert_eq!(shares.len(), 1);
+        assert_eq!(shares[0].server_id, "srv_new");
     }
 
     #[test]

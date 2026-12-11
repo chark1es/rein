@@ -490,6 +490,52 @@ impl McpHub {
         Ok(())
     }
 
+    /// Puts `record` in place of `old` for sync, without a moment where
+    /// neither runs or a value is lost (ADR-136 rule 4): the new record's
+    /// values are written first, then one registry step swaps the rows and
+    /// moves the old server's share grants, and only then are the old
+    /// server's values the new one does not name deleted. The caller holds
+    /// [`Self::edit_lock`] and journals the step so a crash in between is
+    /// finished or undone on the next start ([`Self::forget_values`]).
+    pub async fn replace_synced(
+        &self,
+        old: &ServerRecord,
+        record: &ServerRecord,
+        values: &BTreeMap<String, String>,
+    ) -> Result<(), HubError> {
+        for secret in record.transport.secrets() {
+            let key = format!("{}/{}", secret_kind(&record.transport), secret.name);
+            match values.get(&key) {
+                Some(value) => self.secrets.put(&secret.secret_id, value)?,
+                None => {
+                    return Err(HubError::Invalid(format!(
+                        "the secret for \"{}\" is missing",
+                        secret.name
+                    )));
+                }
+            }
+        }
+        self.registry.replace(&old.id, record).await?;
+        self.delete_unreferenced_secrets(old, &record.transport)?;
+        if old.name != record.name {
+            self.upstreams.remove(&old.name).await;
+        }
+        if let Some(config) = self.resolve_config(record).await? {
+            self.upstreams.upsert(record.name.clone(), config).await;
+        }
+        Ok(())
+    }
+
+    /// Deletes the values `record` names that `keep` does not: what is left
+    /// of the losing side when a journalled replace is finished or undone.
+    pub fn forget_values(
+        &self,
+        record: &ServerRecord,
+        keep: &StoredTransport,
+    ) -> Result<(), HubError> {
+        self.delete_unreferenced_secrets(record, keep)
+    }
+
     /// Removes the server with this id the way [`Self::remove`] does, for
     /// sync: no change is reported back. The caller holds
     /// [`Self::edit_lock`]. Returns its name when it existed.

@@ -380,6 +380,7 @@ impl McpSync {
         // (ADR-136 rule 1).
         {
             let _edit = hub.edit_lock().await;
+            sync.recover().await?;
             sync.follow_store(session.as_deref()).await?;
         }
         let hook: Arc<dyn SyncHook> = sync.clone();
@@ -1071,6 +1072,7 @@ impl McpSync {
                         held: false,
                         from_device: Some(prepared.account.device_id.clone()),
                         downloaded: meta.downloaded,
+                        yield_to: None,
                     })
                     .await?;
                 continue;
@@ -1142,9 +1144,11 @@ impl McpSync {
         Ok(())
     }
 
-    /// Another synced server has this one's name. The same server (same
-    /// definition, never synced here): this machine joins it, keeping its
-    /// own values. Otherwise both stay and the person decides.
+    /// Another synced server has this one's name. Both are kept: this
+    /// machine's keeps running here, held back from sync, and the person
+    /// decides (ADR-136 rule 4). Two that are the same server, definition
+    /// and values alike, join by themselves once the other machine's values
+    /// open here ([`Self::settle`]); one whose values differ never does.
     async fn name_taken(
         &self,
         entry: &McpSyncEntry,
@@ -1152,8 +1156,9 @@ impl McpSync {
         meta: &Meta,
     ) -> Result<(), SyncError> {
         let other = ack.stored_server_id.clone().unwrap_or_default();
-        let registry = self.hub.registry();
-        let Some(record) = registry
+        let Some(record) = self
+            .hub
+            .registry()
             .list()
             .await?
             .into_iter()
@@ -1161,51 +1166,6 @@ impl McpSync {
         else {
             return Ok(());
         };
-        if !other.is_empty()
-            && ack.stored_version.as_deref() == Some(entry.version.as_str())
-            && meta.revision == 0
-            && let Some(values) = self.hub.secret_values(&record)?
-        {
-            // Join: the same server under the synced id.
-            let shares: Vec<_> = registry
-                .list_shares()
-                .await?
-                .into_iter()
-                .filter(|share| share.server_id == record.id)
-                .collect();
-            self.hub.remove_synced(&record.id).await?;
-            let joined = rekeyed(&record, &other, None);
-            self.hub.put_synced(&joined, &values).await?;
-            for mut share in shares {
-                share.server_id = other.clone();
-                registry.put_share(&share).await?;
-            }
-            self.store.remove_meta(&record.id).await?;
-            self.store
-                .put_meta(&Meta {
-                    server_id: other.clone(),
-                    revision: ack.stored_revision.unwrap_or(1),
-                    version: entry.version.clone(),
-                    edit_id: String::new(),
-                    deleted: false,
-                    changed: 0,
-                    local_edit: None,
-                    held: false,
-                    from_device: None,
-                    downloaded: false,
-                })
-                .await?;
-            if self
-                .store
-                .pending()
-                .await?
-                .get(&other)
-                .is_some_and(|pending| Some(pending.revision) <= ack.stored_revision)
-            {
-                self.store.remove_pending(&other).await?;
-            }
-            return Ok(());
-        }
         self.store
             .put_meta(&Meta {
                 held: true,
@@ -1222,6 +1182,38 @@ impl McpSync {
                 created_at: Utc::now(),
             })
             .await?;
+        Ok(())
+    }
+
+    /// Puts `new` in place of `old` (values included) so that a crash at
+    /// any point leaves one of them whole: the step is journalled first and
+    /// finished or undone on the next start ([`Self::recover`]).
+    async fn replace_server(
+        &self,
+        old: &ServerRecord,
+        new: &ServerRecord,
+        values: &BTreeMap<String, String>,
+    ) -> Result<(), HubError> {
+        self.store.put_replace(old, new).await?;
+        self.hub.replace_synced(old, new, values).await?;
+        self.store.remove_replace(&old.id).await?;
+        Ok(())
+    }
+
+    /// Finishes or undoes replaces a crash interrupted: when the new row is
+    /// in the registry the old server's leftover values go; otherwise the
+    /// new one's values written ahead go and the old server stays as it
+    /// was. The caller holds the edit lock.
+    async fn recover(&self) -> Result<(), SyncError> {
+        let records = self.hub.registry().list().await?;
+        for (old, new) in self.store.replaces().await? {
+            if records.iter().any(|record| record.id == new.id) {
+                self.hub.forget_values(&old, &new.transport)?;
+            } else {
+                self.hub.forget_values(&new, &old.transport)?;
+            }
+            self.store.remove_replace(&old.id).await?;
+        }
         Ok(())
     }
 
@@ -1383,6 +1375,7 @@ impl McpSync {
                             held: false,
                             from_device: entry.updated_by.clone(),
                             downloaded: false,
+                            yield_to: None,
                         })
                         .await?;
                     self.store.remove_pending(&server_id).await?;
@@ -1395,12 +1388,9 @@ impl McpSync {
                 if names::validate_server_name(&definition.name).is_err() {
                     continue;
                 }
-                if records
+                let taken = records
                     .iter()
-                    .any(|record| record.name == definition.name && record.id != server_id)
-                {
-                    continue;
-                }
+                    .find(|record| record.name == definition.name && record.id != server_id);
                 let Some(packet) = opened.get(&server_id) else {
                     continue;
                 };
@@ -1416,14 +1406,43 @@ impl McpSync {
                 if version_of(&server_id, Some(definition)) != entry.version {
                     continue;
                 }
-                let created_at = records
-                    .iter()
-                    .find(|record| record.id == server_id)
-                    .map_or(entry.updated_at, |record| record.created_at);
-                let record = record_from(&server_id, definition, created_at, entry.updated_at);
-                if let Err(error) = self.hub.put_synced(&record, values).await {
-                    tracing::warn!(server = %definition.name, %error, "could not apply a synced MCP server");
-                    continue;
+                let mut downloaded = true;
+                if let Some(local) = taken {
+                    // The name is this machine's own server's: it gives way
+                    // only when it is the same server (definition and values)
+                    // or the person chose the synced one.
+                    let Some(local_meta) = self.store.meta(&local.id).await? else {
+                        continue;
+                    };
+                    let same = local_meta.revision == 0
+                        && version_of(&local.id, Some(&definition_of(local))) == entry.version
+                        && self.hub.secret_values(local)?.as_ref() == Some(values);
+                    let chosen = local_meta.yield_to.as_deref() == Some(server_id.as_str());
+                    if !same && !chosen {
+                        continue;
+                    }
+                    let record = record_from(&server_id, definition, local.created_at, entry.updated_at);
+                    if let Err(error) = self.replace_server(local, &record, values).await {
+                        tracing::warn!(server = %definition.name, %error, "could not apply a synced MCP server");
+                        continue;
+                    }
+                    self.store.remove_meta(&local.id).await?;
+                    self.store
+                        .remove_conflict(&format!("name_{}", local.id))
+                        .await?;
+                    // Joined with identical values: they are still this
+                    // machine's own.
+                    downloaded = !same;
+                } else {
+                    let created_at = records
+                        .iter()
+                        .find(|record| record.id == server_id)
+                        .map_or(entry.updated_at, |record| record.created_at);
+                    let record = record_from(&server_id, definition, created_at, entry.updated_at);
+                    if let Err(error) = self.hub.put_synced(&record, values).await {
+                        tracing::warn!(server = %definition.name, %error, "could not apply a synced MCP server");
+                        continue;
+                    }
                 }
                 self.store
                     .put_meta(&Meta {
@@ -1438,7 +1457,8 @@ impl McpSync {
                         from_device: entry.updated_by.clone(),
                         // Another machine's definition and values: the
                         // account's, not this machine's (rule 1).
-                        downloaded: true,
+                        downloaded,
+                        yield_to: None,
                     })
                     .await?;
                 self.store.remove_pending(&server_id).await?;
@@ -1570,7 +1590,9 @@ impl McpSync {
         };
         match resolution {
             McpSyncResolution::KeepMine => {
-                // This machine's server takes the synced one's place.
+                // This machine's server takes the synced one's place: under
+                // its id, with its share grants moved, written before the
+                // original goes (rule 4).
                 let Some(other) = conflict.other_server_id.clone() else {
                     return Err(HubError::Invalid("the synced server is unknown".into()));
                 };
@@ -1582,9 +1604,13 @@ impl McpSync {
                     .map(|entry| entry.revision)
                     .max(held.as_ref().map(|meta| meta.revision))
                     .unwrap_or(0);
-                self.hub.remove_synced(&local).await?;
                 let replaced = rekeyed(&record, &other, None);
-                self.hub.put_synced(&replaced, &values).await?;
+                self.replace_server(&record, &replaced, &values).await?;
+                let downloaded = self
+                    .store
+                    .meta(&local)
+                    .await?
+                    .is_some_and(|meta| meta.downloaded);
                 self.store.remove_meta(&local).await?;
                 self.store.remove_pending(&other).await?;
                 self.store
@@ -1598,13 +1624,24 @@ impl McpSync {
                         local_edit: Some(new_edit()),
                         held: false,
                         from_device: None,
-                        downloaded: false,
+                        downloaded,
+                        yield_to: None,
                     })
                     .await?;
             }
             McpSyncResolution::UseSynced => {
-                self.hub.remove_synced(&local).await?;
-                self.store.remove_meta(&local).await?;
+                // This machine's server keeps running, held back, until the
+                // synced one's values open here; then it gives way to it in
+                // one step (rule 4).
+                if let Some(meta) = self.store.meta(&local).await? {
+                    self.store
+                        .put_meta(&Meta {
+                            held: true,
+                            yield_to: conflict.other_server_id.clone(),
+                            ..meta
+                        })
+                        .await?;
+                }
             }
             McpSyncResolution::KeepBoth { name } => {
                 let name = names::normalise_server_name(&name);
@@ -1631,6 +1668,7 @@ impl McpSync {
                         held: false,
                         from_device: None,
                         downloaded: false,
+                        yield_to: None,
                     })
                     .await?;
             }
@@ -1690,6 +1728,7 @@ impl McpSync {
                         held: false,
                         from_device: None,
                         downloaded: meta.as_ref().is_some_and(|meta| meta.downloaded),
+                        yield_to: None,
                     })
                     .await?;
             }
