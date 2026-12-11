@@ -54,7 +54,9 @@ let importMachine: MachineKey | null = null;
  * Captures computer `key` (the one in front when absent) for an import
  * request, with its daemon's own host there.
  */
-function importTarget(key: MachineKey | null | undefined): { ref: MachineRef; host: string } | null {
+function importTarget(
+  key: MachineKey | null | undefined,
+): { ref: MachineRef; host: string } | null {
   const ref = machineRef(key);
   if (ref === null) return null;
   importMachine = ref.machine;

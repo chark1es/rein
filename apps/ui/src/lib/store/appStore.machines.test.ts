@@ -951,8 +951,9 @@ describe("every computer at once (ADR-115)", () => {
   it("keeps the hosts menu's choice for new chats over a start that answers after it", async () => {
     const local = clientNamed("local");
     let answer: (value: unknown) => void = () => undefined;
-    const usual = local.request.getMockImplementation();
-    local.request.mockImplementation(async (body: Body) => {
+    const request = local.request as ReturnType<typeof vi.fn<(body: Body) => Promise<unknown>>>;
+    const usual = request.getMockImplementation();
+    request.mockImplementation(async (body: Body) => {
       if (body.type !== "create_thread") return usual?.(body);
       local.requests.push(body);
       return new Promise((resolve) => {
