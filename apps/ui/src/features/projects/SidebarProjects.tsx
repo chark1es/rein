@@ -25,10 +25,10 @@ import {
 } from "@/components/ui/menu";
 import { Tip } from "@/components/ui/tooltip";
 import type { HostSummary } from "@/gen";
-import { monogram } from "@/lib/grouping";
-import { needsAttention, shelfRows } from "@/lib/inbox";
 import { machineName } from "@/hooks/use-inbox-input";
+import { monogram } from "@/lib/grouping";
 import { formatList, formatNumber } from "@/lib/i18n";
+import { needsAttention, shelfRows } from "@/lib/inbox";
 import { openAddProject, pushToast, sliceFor, toggleProject, useApp } from "@/lib/store/appStore";
 import { cn } from "@/lib/utils";
 import {
@@ -41,9 +41,9 @@ import {
   renameGroup,
   restoreMembers,
   type SidebarProject,
-  startNewThreadIn,
   setProjectSort,
   setThreadSort,
+  startNewThreadIn,
   THREAD_SORTS,
   type ThreadSort,
   useProjects,

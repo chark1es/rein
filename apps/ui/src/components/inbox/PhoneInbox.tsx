@@ -22,6 +22,7 @@ import {
 import { PhoneLargeTitle } from "@/components/shell/PhoneNav";
 import { useConnectionProblem, useSavedAt } from "@/components/shell/useConnectionProblem";
 import { LoadingState } from "@/components/ui/skeleton";
+import { useGroupPlace } from "@/features/projects/SidebarProjects";
 import {
   isFolderClosed,
   manyHostsOnOneMachine,
@@ -30,9 +31,8 @@ import {
   useAnyProject,
   useProjectGroups,
 } from "@/features/projects/store";
-import { useGroupPlace } from "@/features/projects/SidebarProjects";
-import type { HostSummary } from "@/gen";
 import { useThreadSettings } from "@/features/threads/settings";
+import type { HostSummary } from "@/gen";
 import { useInboxInput } from "@/hooks/use-inbox-input";
 import { useInboxNow } from "@/hooks/use-now";
 import { problemAction } from "@/lib/client/connectionStatus";
@@ -164,8 +164,7 @@ export function PhoneInbox() {
   // hides another one's threads.
   const loading = useApp(
     (state) =>
-      state.loadingThreads ||
-      Object.values(state.elsewhere).some((slice) => slice.loadingThreads),
+      state.loadingThreads || Object.values(state.elsewhere).some((slice) => slice.loadingThreads),
   );
   const selectedId = useApp((state) => state.ui.selectedThreadId);
   const route = useApp((state) => state.ui.route);

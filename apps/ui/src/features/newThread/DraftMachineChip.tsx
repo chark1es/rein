@@ -1,11 +1,7 @@
 import { type ReactNode, useMemo } from "react";
 import { useTranslation } from "react-i18next";
 import { CompactPicker } from "@/components/thread/CompactPicker";
-import {
-  placesOf,
-  rememberProjectMachine,
-  useProjectGroups,
-} from "@/features/projects/store";
+import { placesOf, rememberProjectMachine, useProjectGroups } from "@/features/projects/store";
 import { machineName, useInboxInput } from "@/hooks/use-inbox-input";
 import { projectKey } from "@/lib/grouping";
 import {

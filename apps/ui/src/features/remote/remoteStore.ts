@@ -84,8 +84,8 @@ import {
   onActiveRemoteChange,
   pathsFor,
   readActiveRemote,
-  remoteDescriptor,
   rememberRemote,
+  remoteDescriptor,
   writeActiveRemote,
 } from "./active";
 import {

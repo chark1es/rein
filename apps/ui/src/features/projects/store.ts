@@ -8,9 +8,6 @@
  */
 import { useMemo, useSyncExternalStore } from "react";
 import { useTranslation } from "react-i18next";
-
-import type { ReinClient } from "@/lib/client/client";
-
 import type {
   ClientRequest,
   DirectoryListing,
@@ -20,6 +17,7 @@ import type {
   ResponseBody,
   ThreadSummary,
 } from "@/gen";
+import type { ReinClient } from "@/lib/client/client";
 import { toProtoError } from "@/lib/client/errors";
 import { type ProjectGroup, projectKey, projectName } from "@/lib/grouping";
 import { i18n } from "@/lib/i18n";
@@ -331,8 +329,7 @@ async function readProjects(key: MachineKey, host: HostId): Promise<void> {
 }
 
 let syncing: (() => void) | null = null;
-let syncedFrom: { focus: MachineKey | null; host: HostId | null; elsewhere: unknown } | null =
-  null;
+let syncedFrom: { focus: MachineKey | null; host: HostId | null; elsewhere: unknown } | null = null;
 
 /**
  * Keeps every connected computer's projects loaded (ADR-134): each list is
@@ -487,7 +484,11 @@ export async function removeGroup(group: SidebarProject): Promise<ProjectMember[
 export function restoreMembers(members: readonly ProjectMember[]): void {
   for (const member of members) {
     if (!member.project) continue;
-    void addProject({ type: "existing", path: member.project.path }, member.project.name, member.machine);
+    void addProject(
+      { type: "existing", path: member.project.path },
+      member.project.name,
+      member.machine,
+    );
   }
 }
 
@@ -728,8 +729,7 @@ export function sidebarProjects(input: {
     const members = membersOf.get(identity) as Map<string, ProjectMember>;
     if (!members.has(legacy)) {
       const at =
-        activity.get(legacy) ??
-        (member.project ? Date.parse(member.project.created_at) || 0 : 0);
+        activity.get(legacy) ?? (member.project ? Date.parse(member.project.created_at) || 0 : 0);
       members.set(legacy, { ...member, lastActivity: at });
       group.legacyKeys.push(legacy);
     }
@@ -770,9 +770,7 @@ export function sidebarProjects(input: {
   }
 
   for (const group of groups.values()) {
-    const members = [
-      ...(membersOf.get(group.key)?.values() ?? []),
-    ].sort(
+    const members = [...(membersOf.get(group.key)?.values() ?? [])].sort(
       (left, right) =>
         right.lastActivity - left.lastActivity ||
         Number(right.machine === front) - Number(left.machine === front),
@@ -894,9 +892,7 @@ export function newThreadMember(
   const members = group.members;
   const live = members.filter((member) => online(member.machine));
   return (
-    (remembered === null
-      ? undefined
-      : live.find((member) => member.machine === remembered)) ??
+    (remembered === null ? undefined : live.find((member) => member.machine === remembered)) ??
     (new Set(live.map((member) => member.machine)).size === 1 ? live[0] : undefined) ??
     live.find((member) => member.machine === front) ??
     live[0] ??

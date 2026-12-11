@@ -64,7 +64,6 @@ import {
   useModels,
 } from "@/features/models/modelStore";
 import { shortPath, useProjects } from "@/features/projects/store";
-import { DraftMachineChip } from "./DraftMachineChip";
 import { useProxy, useProxyCatalog } from "@/features/proxy/proxyStore";
 import { useThreadSettings } from "@/features/threads/settings";
 import { DictationButton } from "@/features/voice/DictationButton";
@@ -129,6 +128,7 @@ import {
   threadModeChoices,
 } from "@/lib/threadControls";
 import { cn } from "@/lib/utils";
+import { DraftMachineChip } from "./DraftMachineChip";
 import {
   CHAT_DRAFT_SLOT,
   readStartFromOrigin,

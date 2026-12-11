@@ -12,12 +12,7 @@ import {
   CommandList,
 } from "@/components/ui/command";
 import { ESC, Kbd, KbdGroup } from "@/components/ui/kbd";
-import {
-  placesOf,
-  shortPath,
-  useProjectGroups,
-  useProjects,
-} from "@/features/projects/store";
+import { placesOf, shortPath, useProjectGroups, useProjects } from "@/features/projects/store";
 import { machineName, useInboxInput } from "@/hooks/use-inbox-input";
 import { hostEnabled } from "@/lib/host-switch";
 import {

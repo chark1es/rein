@@ -742,8 +742,7 @@ function ThreadsSidebar() {
   // one's threads, and none shows "No projects" while one is still loading.
   const anyLoading = useApp(
     (state) =>
-      state.loadingThreads ||
-      Object.values(state.elsewhere).some((slice) => slice.loadingThreads),
+      state.loadingThreads || Object.values(state.elsewhere).some((slice) => slice.loadingThreads),
   );
   const allEmpty = mergedList.length === 0 && !anyProject && !anyLoading;
   const destination: Destination | null =
