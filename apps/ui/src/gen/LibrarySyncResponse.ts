@@ -5,7 +5,8 @@
  * stored, or what `GET /v1/me/library-sync` reads (a daemon asks right
  * before every push). Only a relay that has the switch answers with this
  * body, so the app treats a write as confirmed only when it reads it back
- * here.
+ * here. A skill pull answer names the switch it was served under in the
+ * same shape ([`crate::SkillSyncPullResponse::library_sync`]).
  */
 export type LibrarySyncResponse = { 
 /**
