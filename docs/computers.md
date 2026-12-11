@@ -85,19 +85,24 @@ folder and its host are that computer's, and opening it brings that computer for
 more than one computer is connected: it lists the project's computers (every computer for a
 chat). Choosing another moves the draft there at once, into that computer's folder of the same
 project, and brings what you typed along when nothing is waiting there. A draft only moves this
-way: it never follows another computer to the front. The computer a thread last started on is
-remembered for its project on this device, however you opened the draft. **Start** sends the
+way: it never follows another computer to the front. The computer you last pressed **Start** on
+is remembered for its project on this device, however you opened the draft. **Start** sends the
 thread to the computer the draft is for; if the draft moved to another computer or folder after
 you pressed it, nothing is sent and a message asks you to check where it starts.
 
-A new chat starts on the computer you last chose (in the hosts menu, or by starting a thread
-there) while it is online, else on this computer, else on one of your computers that is online.
-A thread that answers after you chose another computer in the hosts menu does not change it. **Add project** shows which computer
-it adds to and lets you choose another while more than one is connected. When you chose **Add
+A new chat starts on the computer you last chose (in the hosts menu, by opening a draft on it, or
+in a draft's **Computer** choice) while it is online, else on this computer, else on one of your
+computers that is online. Only those choices change it, at the moment you make them; a thread's
+start answering later never does. **Add project** shows which computer it adds to and lets you
+choose another while more than one is connected; while a folder is being added, cloned or
+imported from it, it stays on that computer. Closing the dialog (or **Continue in background**
+for a clone) lets the work finish by itself: a message says when it is done, and the next Add
+project starts empty. When you chose **Add
 project…** in the new-thread chooser, the draft that follows opens on the computer the project
 was added on, whichever computer was in front before; so does **Start a thread** on a finished
-clone's toast. A clone stays with the computer it was started on: its progress, the project it
-adds and its message name that computer, also when it finishes while another one is in front.
+clone's toast. A clone or an import stays with the computer it was started on: its progress, the
+projects it adds and its message name that computer, also when it finishes while another one is
+in front. A computer you remove takes its clones with it.
 
 ## Cost
 

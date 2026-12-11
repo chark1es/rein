@@ -9105,10 +9105,8 @@ was already connected. The `~` home folder was read once and kept across compute
   thread or draft stays open and working with its own computer in front, and the chosen computer
   takes the front once it is left. Placing a new thread on a computer is a choice too and clears
   `chosenMachine`, in the same store update as the swap (or, on the computer already in front,
-  as the draft opens). The newest explicit choice is the computer new chats start on, whatever
-  order replies come in: hosts-menu picks, draft placements and starts with no placed draft share
-  one ordered count, each draft carries its placement's number (`placed`), and a start records
-  its computer only when its draft was placed after the last hosts-menu pick. The start screen's own draft (opened by
+  as the draft opens). Where new chats start is written only by those choices, when they are
+  made (rule 1 below). The start screen's own draft (opened by
   itself under Add project) never holds the screen: the parked thread or draft replaces it when
   the dialog closes. Start sends `create_thread` on the draft's own computer's client and is
   refused, with nothing sent, when the draft on screen is no longer bound to that computer, host
@@ -9121,6 +9119,28 @@ was already connected. The `~` home folder was read once and kept across compute
     the T3 model and the right end state, but it is a rewrite of the thread surface, not a fix to
     this change; until then the open thread keeps its computer in front, and everything that
     chooses a computer (new chats, Add project, the chooser, the hosts menu) uses the chosen one.
+- **Three rules make a late reply unable to act on a later choice of computer.** Rounds of review
+  kept finding one more case of "a slow reply lands after a computer switch" (a start, an import,
+  a clone); each had its own guard. They are now ruled out by design instead:
+  1. **A late Start reply never changes where new chats go.** Only explicit choices do, recorded
+     when they are made: a hosts-menu pick, placing a draft on a computer, the computer picked in a
+     draft. Pressing Start counts only for the start screen's own draft (whose computer nobody
+     chose), and is recorded at the press; a project's remembered computer is also recorded at the
+     press (`onThreadStarted`). No reply writes either, so there is no ordering to get wrong.
+  2. **Import and clone completions are handled once, in their stores, for every connected
+     computer.** Import and clone frames come from every computer (`everyComputer`). An import's
+     end refreshes its own computer's projects, whoever started it; a run started here that no
+     dialog shows ends in a toast. A clone's project joins its own computer's list; a clone this
+     view started (or found running after a reconnect) gets its toast, with "Start a thread" when
+     it was submitted for one. An ending that beats its start's reply is announced when the reply
+     names it (the stored snapshot never steps back from an ending). Nothing depends on which
+     pane or dialog is mounted.
+  3. **The Add project dialog belongs to one computer while its work is in flight.** While an
+     add, clone or import started from it is in flight its computer choice is locked, with a short
+     reason. Closing it (or sending a clone to the background) detaches the work, which rule 2
+     finishes; every opening starts empty and never takes up an earlier dialog's or another
+     computer's clone or import (`cloneDialogShown`, `detachImport`). A computer that leaves takes
+     its clones out of the dialog and the toasts.
 - **Every selection consumer reads merged ids.** `ui.selectedThreadId` can be another computer's
   row (`thread@@machine`). What sends it to the front's daemon reads it through `frontThreadId`
   (the Issues page) or treats it as no thread of the front's (`activeThread`, for the IDE and the
@@ -9139,13 +9159,18 @@ was already connected. The `~` home folder was read once and kept across compute
 - Every machine-specific action captures its computer when it starts (`machineRef`: the key and
   that computer's own client) and carries it to completion: a draft and its Start, a clone's
   request, reply, frames, list update and toast, Add project's browse and add, an import (its
-  scan, selection and progress belong to the dialog's computer and are read again, never mixed,
-  when the dialog moves to another), each list load. Whether a clone continues into a new thread
-  is decided when it is submitted; an ending frame that arrives before the start's reply is held
-  until the replies on that computer say whose clone it is. Nothing in these paths asks `getClient()` (whichever computer is in front by the
+  scan and selection belong to the dialog's computer and are read again, never mixed, when the
+  dialog moves to another), each list load. Whether a clone continues into a new thread is
+  decided when it is submitted. Nothing in these paths asks `getClient()` (whichever computer is in front by the
   time a reply comes); a test fails if one does. A front swap that places a draft, and the
   navigation that opens another computer's thread, are one transition: the hosts menu's waiting
   choice is looked at only after it, never in between.
+- What the three rules removed: the ordered choice count (`machineChoices`, `lastMenuChoice`,
+  each draft's `placed`), the clone ending held for a start's reply (`startsInFlight`,
+  `heldEndings`, `announced`, `cloneMachines`), the import status read when a dialog opens, the
+  dialog adopting a watched clone when it reopens, and the import pane's own frame listener. A
+  reopened dialog no longer shows a run an earlier one started; that run ends in a toast. A clone
+  or import another device started makes no toast here; its project still appears.
 - The project row is keyed by repository, so renaming or removing a grouped project applies to
   each computer it is registered on; Undo adds each back where it was.
 - Dragging folders orders them across computers by group. Dragging threads stays off while more

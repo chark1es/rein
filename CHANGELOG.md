@@ -13,7 +13,10 @@ All notable changes to rein are recorded here. The format follows
   on. A computer with nothing on it no longer shows "No projects yet" while another one has
   projects and threads. New thread in a project starts on the right computer, and the draft has a
   Computer choice that moves it (and what you typed) to another one. The new-thread chooser lists
-  every computer's projects and no longer switches the whole app. See
+  every computer's projects and no longer switches the whole app. New chats start on the computer
+  you last chose, and a thread that finishes starting later never changes that. Add project
+  stays on its computer while it adds, clones or imports; close it and the work finishes by
+  itself with a message, on the computer it was started on. See
   [docs/computers.md](docs/computers.md) (ADR-134).
 - **Switching computers is instant.** Choosing a computer that is already connected brings it
   forward at once, without asking rein-connect again or reading its projects again, and the
