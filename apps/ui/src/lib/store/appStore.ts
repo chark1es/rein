@@ -958,6 +958,13 @@ export type NewThreadTarget = (
   places?: NewThreadPlace[];
   /** The project's key across computers (`SidebarProject.key`), to remember the choice by. */
   project?: string;
+  /**
+   * When the draft was placed, in the order of the person's choices of
+   * computer (ADR-134). `openNewThread` sets it; a start from this draft
+   * records its computer for new chats only when this is newer than the
+   * last hosts-menu choice.
+   */
+  placed?: number;
   /** Text typed in the draft before it moved here, shown when this slot is empty. */
   carry?: string;
   /**
@@ -1003,7 +1010,11 @@ export function openNewThread(preset?: NewThreadTarget): boolean {
     return true;
   }
   const state = getState();
-  let target: NewThreadTarget = preset;
+  // Placing a draft is a choice of computer (ADR-134), newer than any made
+  // before it; the start screen's own draft is not the person's choice.
+  const chosen = preset.auto !== true;
+  const placed = chosen ? ++machineChoices : machineChoices;
+  let target: NewThreadTarget = { ...preset, placed };
   const open = {
     newThreadOpen: true,
     newThreadChooserOpen: false,
@@ -1015,7 +1026,7 @@ export function openNewThread(preset?: NewThreadTarget): boolean {
       pushToast({ variant: "error", title: i18n.t("sidebar:hosts.toasts.machineGone") });
       return false;
     }
-    target = { ...preset, host: place.host, machine: place.machine };
+    target = { ...target, host: place.host, machine: place.machine };
     if (place.machine !== state.focus) {
       // One transition: the computer comes to the front with the draft
       // already bound to it and the hosts menu's choice settled (placing a
@@ -1023,7 +1034,18 @@ export function openNewThread(preset?: NewThreadTarget): boolean {
       // move the front again under the draft (ADR-134).
       if (!moveFrontNow(place.machine, { ui: { ...open, newThreadPreset: target } })) return false;
       writeLastNewThreadMachine(place.machine);
-      noteMachineChoice();
+      return true;
+    }
+    if (chosen) {
+      // On the computer in front: the same choice, in one update, so a
+      // hosts-menu choice made before it no longer waits to take the front
+      // or names where new chats start.
+      writeLastNewThreadMachine(place.machine);
+      setState({
+        ...state,
+        chosenMachine: null,
+        ui: { ...state.ui, ...open, newThreadPreset: target },
+      });
       return true;
     }
   }
@@ -2804,7 +2826,7 @@ export function bringMachineToFront(key: MachineKey): boolean {
   const before = getState();
   if (before.focus !== key && !background.has(key)) return false;
   writeLastNewThreadMachine(key);
-  noteMachineChoice();
+  noteMenuChoice();
   if (before.focus === key) {
     if (before.chosenMachine != null) setState({ ...before, chosenMachine: null });
     return true;
@@ -2930,8 +2952,10 @@ export function returnToParked(): void {
     return;
   }
   if (inUse !== null && getState().focus !== inUse) {
+    // The dialog's computer stays in use, chosen after the draft reopened.
     chooseMachine(inUse);
     writeLastNewThreadMachine(inUse);
+    noteMenuChoice();
   }
 }
 
@@ -2941,32 +2965,19 @@ function forgetParked(): void {
 }
 
 /**
- * Starts the next new thread on `key` (ADR-115): it comes to the front at
- * once, and is remembered as the computer new threads start on.
- */
-export function chooseNewThreadMachine(key: MachineKey): boolean {
-  // Placing a new thread is a choice of computer too: it is the one in use,
-  // settled in the same transition as the move.
-  const state = getState();
-  if (state.focus === key) {
-    if (state.chosenMachine != null) setState({ ...state, chosenMachine: null });
-  } else if (!moveFrontNow(key, { ui: {} })) {
-    return false;
-  }
-  writeLastNewThreadMachine(key);
-  noteMachineChoice();
-  return true;
-}
-
-/**
- * Counts the person's explicit choices of computer (hosts menu, a draft's
- * computer), so a thread start answering later does not override a newer
- * one as the computer new threads start on (ADR-134).
+ * The person's choices of computer for new chats, in order (ADR-134): a
+ * hosts-menu choice, placing a draft, a start that came from no draft. The
+ * newest wins whatever order replies come in: a start records its computer
+ * for new chats only when its draft was placed after the last hosts-menu
+ * choice.
  */
 let machineChoices = 0;
+/** The number of the last hosts-menu choice (or what keeps one in use). */
+let lastMenuChoice = 0;
 
-function noteMachineChoice(): void {
+function noteMenuChoice(): void {
   machineChoices += 1;
+  lastMenuChoice = machineChoices;
 }
 
 /** Test hook: every background computer goes, and the bookkeeping starts over. */
@@ -6412,8 +6423,14 @@ async function runStart(
     return { ok: false, error: route.error };
   }
   const { machine: key, client: app } = route;
-  // A hosts-menu choice made while this runs is newer than this start.
-  const choicesAtStart = machineChoices;
+  // Where this start sits among the choices of computer: its draft's
+  // placement, or the start itself when no choice placed it (no draft, or
+  // the start screen's own). A hosts-menu choice newer than it, before or
+  // while this runs, keeps naming where new chats start (ADR-134).
+  const choice =
+    draftTarget?.placed !== undefined && draftTarget.auto !== true
+      ? draftTarget.placed
+      : ++machineChoices;
   const tempId = `local-thread-${++localCounter}`;
   // Shown until the daemon names the thread; the prompt's own words win.
   const title = input.prompt.split("\n")[0]?.slice(0, 56) || i18n.t("sidebar:untitledThread");
@@ -6530,7 +6547,7 @@ async function runStart(
       // The next new thread starts on this computer too (ADR-115), and so
       // does this project's (ADR-134), however the draft was opened.
       if (key !== null) {
-        if (machineChoices === choicesAtStart) writeLastNewThreadMachine(key);
+        if (choice > lastMenuChoice) writeLastNewThreadMachine(key);
         const started: StartedThread = {
           machine: key,
           host: input.host,
