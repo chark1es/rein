@@ -388,7 +388,11 @@ pub fn window_start_drag<R: Runtime>(
     }
     #[cfg(windows)]
     {
-        let (Some(pressed_at), Some(page), Some(seq)) = (pressed_at, page, seq) else {
+        // The presses are the main window's page's (one shared record), as
+        // on macOS: no other window's request acts on them.
+        let (Some(pressed_at), Some(page), Some(seq), true) =
+            (pressed_at, page, seq, window.label() == "main")
+        else {
             return Ok(());
         };
         let hwnd = window.hwnd().map_err(|error| error.to_string())?;
@@ -436,13 +440,17 @@ pub fn window_touch_move<R: Runtime>(
 /// Windows: the page's report that its primary press `seq` went down
 /// (`down`) or was released, sent for a short while after it asked to drag,
 /// so a late request never drags from a newer press (`window_start_drag`,
-/// `title_bar::PagePresses`). Does nothing elsewhere.
+/// `title_bar::PagePresses`). Only the main window's page is heard: the
+/// shell keeps one record of presses, the main window's. Does nothing
+/// elsewhere.
 #[tauri::command]
-pub fn window_press(page: u32, seq: u64, down: bool) {
+pub fn window_press<R: Runtime>(window: WebviewWindow<R>, page: u32, seq: u64, down: bool) {
     #[cfg(windows)]
-    windows::report_press(crate::title_bar::PagePress { page, seq }, down);
+    if window.label() == "main" {
+        windows::report_press(crate::title_bar::PagePress { page, seq }, down);
+    }
     #[cfg(not(windows))]
-    let _ = (page, seq, down);
+    let _ = (window, page, seq, down);
 }
 
 /// The Windows main window's own drag and system menu, run from its message
