@@ -75,6 +75,19 @@ const listeners = new Set<() => void>();
 const mine = new Map<string, { machine: MachineKey; forNewThread: boolean }>();
 
 /**
+ * Clones of this view whose end was handled (announced, or dropped with
+ * their computer), kept apart from `mine`: a later list or frame that still
+ * shows one running never takes it up or announces it again.
+ */
+const finished = new Set<string>();
+
+/** Whether this view already knows clone `id` has ended. */
+function ended(id: string): boolean {
+  const known = state.clones[id];
+  return finished.has(id) || (known !== undefined && known.state !== "running");
+}
+
+/**
  * The open Add project dialog, one number per opening (ADR-134). A start
  * whose reply comes after the dialog it was sent from closed is not shown in
  * any dialog.
@@ -105,6 +118,7 @@ export function getCloneState(): CloneState {
 export function resetCloneStoreForTests(patch: Partial<CloneState> = {}): void {
   state = { ...INITIAL, ...patch };
   mine.clear();
+  finished.clear();
   dialog = { open: false, session: 0 };
   seen = null;
   for (const listener of listeners) listener();
@@ -220,7 +234,7 @@ export async function startClone(
       throw new Error(`Unexpected answer \`${response.type}\`.`);
     }
     const id = response.clone.clone_id;
-    mine.set(id, intent);
+    if (!finished.has(id)) mine.set(id, intent);
     // Only the dialog it was started from shows it, while that stays open on
     // the clone's computer.
     if (dialog.open && dialog.session === from && frontMachine() === ref.machine) {
@@ -261,8 +275,9 @@ export async function loadClones(machine?: MachineKey | null): Promise<void> {
     if (response.type !== "project_clones") return;
     for (const clone of response.clones) {
       // One still running is followed here (ended before this view
-      // connected: nothing to announce).
-      if (clone.state === "running" && !mine.has(clone.clone_id)) {
+      // connected: nothing to announce). A list read before an end this
+      // view already heard never brings the clone back.
+      if (clone.state === "running" && !mine.has(clone.clone_id) && !ended(clone.clone_id)) {
         mine.set(clone.clone_id, { machine: ref.machine, forNewThread: false });
       }
       applyClone(clone, ref.machine);
@@ -332,6 +347,7 @@ export function applyClone(clone: ProjectClone, from: MachineKey): void {
     return;
   }
   mine.delete(current.clone_id);
+  finished.add(current.clone_id);
   const id = toastId(current.clone_id);
   dismissToast(id);
   const shown = dialogShows(current.clone_id);
@@ -400,6 +416,7 @@ function dropGoneClones(): void {
   const clones = { ...state.clones };
   for (const id of gone) {
     mine.delete(id);
+    finished.add(id);
     delete clones[id];
     dismissToast(toastId(id));
   }

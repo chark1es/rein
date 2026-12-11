@@ -63,6 +63,7 @@ import {
   cancelClone,
   cloneDialogShown,
   cloneProgressText,
+  forgetClone,
   formatBytes,
   getCloneState,
   loadClones,
@@ -588,6 +589,22 @@ describe("background clones", () => {
     applyClone(clone({ state: "cancelled" }), "local");
     applyClone(clone({ stage: "receiving", stage_percent: 50 }), "local");
     expect(getCloneState().clones.cln_1?.state).toBe("cancelled");
+  });
+
+  it("announces a clone's end once when a later list still shows it running", async () => {
+    request.mockResolvedValueOnce({ type: "project_clone", clone: clone() });
+    await startClone({ url: "acme/api", parent: null, folder: null });
+    applyClone(clone({ state: "done", percent: 100, project }), "local");
+    expect(toasts.pushToast).toHaveBeenCalledTimes(1);
+    // A list read before the end answers after it, still saying running; the
+    // dialog had already forgotten the ended clone.
+    forgetClone("cln_1");
+    toasts.progressToast.mockClear();
+    request.mockResolvedValueOnce({ type: "project_clones", clones: [clone()] });
+    await loadClones();
+    expect(toasts.progressToast).not.toHaveBeenCalled();
+    applyClone(clone({ state: "done", percent: 100, project }), "local");
+    expect(toasts.pushToast).toHaveBeenCalledTimes(1);
   });
 
   it("does not announce clones that ended before this view connected", async () => {
