@@ -225,7 +225,10 @@ async fn push_entry(
         && entry.revision <= stored_revision
     {
         tx.rollback().await?;
-        let same = stored_revision == entry.revision && stored_version == entry.version;
+        // The very same definition is already stored (a machine that signed
+        // in again pushes what it has): nothing to store, and the answer
+        // says at which revision. Anything else lost to a newer change.
+        let same = stored_version == entry.version;
         return Ok((
             McpSyncAck {
                 refusal: (!same).then_some(McpSyncRefusal::Stale),

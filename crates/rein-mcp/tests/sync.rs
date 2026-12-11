@@ -55,7 +55,7 @@ impl Relay {
             if let Some(stored) = &stored
                 && entry.revision <= stored.revision
             {
-                let same = stored.revision == entry.revision && stored.version == entry.version;
+                let same = stored.version == entry.version;
                 acks.push(McpSyncAck {
                     server_id: entry.server_id.clone(),
                     revision: entry.revision,
@@ -273,6 +273,15 @@ fn key() -> [u8; 32] {
 }
 
 async fn machine(relay: &Arc<Mutex<Relay>>, device: &str) -> Machine {
+    machine_with(relay, device, Vec::new()).await
+}
+
+/// A machine that already had `before` configured when it got sync.
+async fn machine_with(
+    relay: &Arc<Mutex<Relay>>,
+    device: &str,
+    before: Vec<McpServerInput>,
+) -> Machine {
     let secret = key();
     relay.lock().unwrap().devices.insert(
         device.to_owned(),
@@ -298,6 +307,9 @@ async fn machine(relay: &Arc<Mutex<Relay>>, device: &str) -> Machine {
         .await
         .unwrap(),
     );
+    for input in before {
+        hub.upsert(input).await.unwrap();
+    }
     let api = Arc::new(Api {
         relay: Arc::clone(relay),
         device: device.to_owned(),
@@ -653,4 +665,25 @@ async fn nothing_is_sent_while_the_switch_is_off_and_another_account_starts_over
     a.sync.follow_session().await.unwrap();
     assert_eq!(a.sync.sync_now().await.state, McpSyncState::Synced);
     assert_eq!(relay.lock().unwrap().pushes, 2, "the server went out again");
+}
+
+#[tokio::test]
+async fn servers_from_before_sync_go_out_once_and_settle() {
+    let relay = relay();
+    let a = machine_with(&relay, "dev-a", vec![server("github", "npx", Some(token("a")))]).await;
+    let b = machine_with(&relay, "dev-b", vec![server("github", "npx", Some(token("b")))]).await;
+    a.sync.sync_now().await;
+    let status = b.sync.sync_now().await;
+    assert!(status.conflicts.is_empty(), "{status:?}");
+    let pushes = relay.lock().unwrap().pushes;
+    a.sync.sync_now().await;
+    b.sync.sync_now().await;
+    a.sync.sync_now().await;
+    let after = relay.lock().unwrap().pushes;
+    // At most one more push: A sealing B's packet for the joined server.
+    assert!(after <= pushes + 1, "{pushes} then {after}: something keeps going out");
+    assert_eq!(
+        a.hub.registry().get("github").await.unwrap().unwrap().id,
+        b.hub.registry().get("github").await.unwrap().unwrap().id
+    );
 }

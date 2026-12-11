@@ -770,6 +770,14 @@ impl McpSync {
         devices: BTreeMap<String, SyncDevice>,
     ) -> Result<Prepared, SyncError> {
         let records = self.hub.registry().list().await?;
+        // A server from before sync (or from before this session) has no
+        // sync row yet: it is new to the account, and goes out as such.
+        let known = self.store.metas().await?;
+        for record in &records {
+            if !known.contains_key(&record.id) {
+                self.store.mark_changed(&record.id, false).await?;
+            }
+        }
         let metas = self.store.metas().await?;
         let mut entries = Vec::new();
         let mut packets = Vec::new();
@@ -947,10 +955,13 @@ impl McpSync {
                 meta.changed
             };
             if ack.accepted {
+                // rein-connect already had this very definition (a machine
+                // signing in again): it says at which revision.
+                let revision = ack.stored_revision.unwrap_or(entry.revision);
                 self.store
                     .put_meta(&Meta {
                         server_id: entry.server_id.clone(),
-                        revision: entry.revision,
+                        revision,
                         version: entry.version.clone(),
                         deleted: entry.deleted,
                         changed,
