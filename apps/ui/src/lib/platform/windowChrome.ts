@@ -15,8 +15,16 @@
  * - **macOS** (`data-chrome="inset"`): the native traffic lights stay, inset
  *   over the header row at the top left, and the row there keeps room for
  *   them except in fullscreen (`data-fullscreen`). A press drags through the
- *   shell; a double-click does what the person's System Settings say
- *   (`titleDoubleClick`), on mouseup, as AppKit does.
+ *   shell's own command (`startDrag`, ADR-133): the window plugin's
+ *   `start_dragging` needs AppKit's current event to be the press, and by the
+ *   time an IPC call arrives it no longer is. So the page decides each press
+ *   from its own mousedown, as it is dispatched, and names the press by when
+ *   it went down; the shell keeps the native press and drags it only if it is
+ *   that one and still held. An inactive window's first press never reaches
+ *   the page; the shell drags that one itself only in the lights' room
+ *   (`.q-lights-room`, an empty drag region over it). A double-click does
+ *   what the person's System Settings say (`titleDoubleClick`), on mouseup,
+ *   as AppKit does.
  *
  * The phone, the hosted web app and the browser build have no window to
  * manage: no attribute, no listener. The view never imports
@@ -79,7 +87,13 @@ export type WindowBridge = {
   close(): Promise<void>;
   isMaximized(): Promise<boolean>;
   isFullscreen(): Promise<boolean>;
+  /** Linux: the window plugin's drag, from the press being handled. */
   startDragging(): Promise<void>;
+  /**
+   * macOS: the shell drags from the press that went down at `pressedAt`
+   * (`Date.now()`'s clock), if it is still the one held.
+   */
+  startDrag(pressedAt: number): Promise<void>;
   /** Windows: opens the snap-layout menu (the shell sends Win+Z). */
   snapLayouts(): Promise<void>;
   /** macOS: zoom, minimize or nothing, as System Settings say a title double-click does. */
@@ -106,6 +120,9 @@ export function windowBridge(): WindowBridge | null {
     isMaximized: () => shell.invoke<boolean>("plugin:window|is_maximized"),
     isFullscreen: () => shell.invoke<boolean>("plugin:window|is_fullscreen"),
     startDragging: () => run("start_dragging"),
+    startDrag: async (pressedAt) => {
+      await shell.invoke("window_start_drag", { pressedAt });
+    },
     snapLayouts: async () => {
       await shell.invoke("window_snap_layouts");
     },
@@ -118,18 +135,23 @@ export function windowBridge(): WindowBridge | null {
 }
 
 /**
- * Where a press moves the window: the sidebar's top block, the collapsed
- * rail, and the header at the top of every pane (thread, new-thread draft,
+ * Where a press moves the window: the room kept for the macOS traffic
+ * lights (`.q-lights-room`, `addLightsRoom`), the sidebar's top block, the
+ * collapsed rail, and the header at the top of every pane (thread, new-thread draft,
  * loading and failed threads, the IDE, pages, the right panel, the full
  * preview, and the phone-style top bar some pages keep on desktop), plus the
  * empty strips the Windows and Linux frame adds: above the right panel when
  * it is open beside a thread, and above a pane with no header (Settings,
- * Welcome, the start screen). The one list of drag regions: components carry
+ * Welcome, the start screen). A banner across the top of the main column
+ * (a new-device notice, the demo or connection banner) pushes those headers
+ * down, so its empty parts drag too; its buttons and the connection
+ * details it can open keep their presses. The one list of drag regions: components carry
  * no attribute for it, Tauri's `data-tauri-drag-region` is never used, and
  * quiet.css marks the same selectors `app-region: drag` for Windows (a test
  * holds the two lists equal).
  */
 export const DRAG_REGION_LIST = [
+  ".q-lights-room",
   ".q-side-hd",
   ".q-side-rail",
   ".q-th-head",
@@ -139,6 +161,10 @@ export const DRAG_REGION_LIST = [
   ".q-pane-strip",
   ".q-pv-full-bar",
   ".q-ph-nav",
+  ".q-device-notice-row",
+  // Kept at one class's specificity, so these rules never outrank the
+  // no-drag ones in quiet.css.
+  ".q-banner:where([data-slot='resizable-panel'] > *)",
 ] as const;
 
 export const DRAG_REGIONS = DRAG_REGION_LIST.join(",");
@@ -197,17 +223,42 @@ export function inDragRegion(target: EventTarget | null): boolean {
  */
 export type DoubleClickStyle = "maximize" | "macos";
 
+/** The oldest a press may be, in ms, when the page asks the shell to drag from it. */
+const PRESS_AGE_LIMIT_MS = 1000;
+
+/**
+ * When `event` went down, on `Date.now()`'s clock: now less its age on the
+ * page's own monotonic clock. WebKit stamps a mouse event with the native
+ * press's time (`NSEvent.timestamp`), so this is the time the shell reads
+ * for the same press. `null` if the stamp makes no sense.
+ */
+function pressedAt(event: Event, view: Window | null): number | null {
+  if (!view) return null;
+  const age = view.performance.now() - event.timeStamp;
+  return Number.isFinite(age) && age >= 0 && age <= PRESS_AGE_LIMIT_MS ? Date.now() - age : null;
+}
+
 /**
  * Moves the window from its drag regions where the webview cannot do it
  * natively (Linux and macOS): a primary press drags it, a double-click does
  * what the platform's title bar does. Windows uses `app-region` instead and
  * never installs this. Returns the uninstaller.
+ *
+ * On macOS the press is decided in the capture phase, as it is dispatched,
+ * from the layout it landed on, and the page asks once, naming the press by
+ * when it went down (`pressedAt`). The shell matches that to its own copy of
+ * the press and drags only that press, while it is still held; a late
+ * request never moves the window from a newer press. If the drag does not
+ * take, the shell itself tries once more on its first drag event, so the
+ * page never asks again.
  */
 export function installWindowDrag(
   bridge: WindowBridge,
   doubleClick: DoubleClickStyle,
   doc: Document = document,
 ): () => void {
+  const macos = doubleClick === "macos";
+  const view = doc.defaultView;
   let secondPress: { x: number; y: number } | null = null;
   const onMouseDown = (event: MouseEvent) => {
     if (event.button !== 0 || event.defaultPrevented) return;
@@ -216,14 +267,19 @@ export function installWindowDrag(
     // No text selection or focus change from a press that moves the window.
     event.preventDefault();
     if (event.detail === 2) {
-      if (doubleClick === "macos") {
+      if (macos) {
         secondPress = { x: event.clientX, y: event.clientY };
         return;
       }
       void bridge.toggleMaximize().catch(() => undefined);
       return;
     }
-    void bridge.startDragging().catch(() => undefined);
+    if (!macos) {
+      void bridge.startDragging().catch(() => undefined);
+      return;
+    }
+    const at = pressedAt(event, view);
+    if (at !== null) void bridge.startDrag(at).catch(() => undefined);
   };
   const onMouseUp = (event: MouseEvent) => {
     const press = secondPress;
@@ -233,12 +289,32 @@ export function installWindowDrag(
     if (!inDragRegion(event.target)) return;
     void bridge.titleDoubleClick().catch(() => undefined);
   };
-  doc.addEventListener("mousedown", onMouseDown);
-  if (doubleClick === "macos") doc.addEventListener("mouseup", onMouseUp);
+  if (macos) {
+    doc.addEventListener("mousedown", onMouseDown, true);
+    doc.addEventListener("mouseup", onMouseUp);
+  } else {
+    doc.addEventListener("mousedown", onMouseDown);
+  }
   return () => {
-    doc.removeEventListener("mousedown", onMouseDown);
+    doc.removeEventListener("mousedown", onMouseDown, macos);
     doc.removeEventListener("mouseup", onMouseUp);
   };
+}
+
+/**
+ * macOS: an empty drag region over the room the header row keeps for the
+ * traffic lights (`--chrome-inset-w` by the header's height), above the
+ * app's own rows, so no control can ever sit there. The shell drags an
+ * inactive window's first press there without asking the page (the page
+ * never sees that press), in one go. Top-layer popups (dialogs, menus) still
+ * draw over it and keep their presses. Returns the remover.
+ */
+export function addLightsRoom(doc: Document = document): () => void {
+  const room = doc.createElement("div");
+  room.className = "q-lights-room";
+  room.setAttribute("aria-hidden", "true");
+  doc.body.append(room);
+  return () => room.remove();
 }
 
 /** How long the pointer rests on maximize before the snap-layout menu opens. */
@@ -329,5 +405,8 @@ export function bootWindowChrome(): void {
   const bridge = windowBridge();
   if (!bridge) return;
   installWindowDrag(bridge, platform === "macos" ? "macos" : "maximize");
-  if (platform === "macos") trackFullscreen(bridge);
+  if (platform === "macos") {
+    addLightsRoom();
+    trackFullscreen(bridge);
+  }
 }

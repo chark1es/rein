@@ -39,6 +39,7 @@ mod settings;
 mod shutdown;
 mod stall;
 mod takeover;
+mod title_bar;
 mod tray;
 mod update_machine;
 mod updates;
@@ -208,6 +209,7 @@ pub fn run() {
             updates::app_update_install,
             window_chrome::window_snap_layouts,
             window_chrome::window_title_double_click,
+            window_chrome::window_start_drag,
         ])
         .setup(move |app| {
             let handle = app.handle().clone();
@@ -220,11 +222,24 @@ pub fn run() {
             #[cfg(not(windows))]
             let _ = windows_install;
             carry_over_login_item(&handle);
+            // macOS builds the main window here, with the traffic lights'
+            // inset measured on this Mac (ADR-133); elsewhere config made it.
+            #[cfg(target_os = "macos")]
+            match window_chrome::build_macos_main_window(&handle) {
+                Ok((_, note)) => diagnostics::info(&note),
+                Err(error) => {
+                    return Err(format!("could not create the main window: {error}").into());
+                }
+            }
             // Windows and Linux draw their own title bar (ADR-131); the window
-            // is still hidden here, so the native frame never shows.
+            // is still hidden here, so the native frame never shows. macOS
+            // watches presses so its drag regions can move the window.
             if let Some(window) = handle.get_webview_window("main") {
                 if let Err(error) = window_chrome::apply(&window) {
                     diagnostics::warn(&format!("could not set the window frame: {error}"));
+                }
+                if let Err(error) = window_chrome::install_drag_monitor(&window) {
+                    diagnostics::warn(&format!("could not watch window drags: {error}"));
                 }
             }
             // Reads the install record, so it needs the app's paths.
