@@ -105,8 +105,13 @@ computer loses its connection while the work runs, the dialog says so and lets y
 another computer. Choosing one moves the dialog to that computer's ordinary form; the work goes
 on in a message, like after **Continue in background**, also if you come back to the first
 computer before it ends. When the first computer reconnects, rein asks it how the work went and
-says so once (or forgets work its restarted daemon no longer has). Work the dialog no longer
-shows always ends in a message, whatever else is on screen. When you chose **Add
+says so once (or forgets work its restarted daemon no longer has). This holds also when the
+connection dropped right after you pressed **Clone** or **Import**, before the computer answered:
+the dialog keeps showing the work, and once the computer is back rein takes up the clone of that
+repository or the import it is running; if it runs none, a message says rein couldn't confirm the
+work started. A refusal from the computer still shows at once. Work the dialog no longer
+shows always ends in a message, whatever else is on screen. The dialog is one for the whole app,
+so resizing the window across the phone width keeps it, and its work, as it was. When you chose **Add
 project…** in the new-thread chooser, the draft that follows opens on the computer the project
 was added on, whichever computer was in front before; so does **Start a thread** on a finished
 clone's toast. A clone or an import stays with the computer it was started on: its progress, the

@@ -52,9 +52,11 @@ All notable changes to rein are recorded here. The format follows
   project adds, clones or imports, it shows only that work, on its computer; close it or choose
   Continue in background and the work finishes by itself with a message, on the computer it was
   started on, also when that computer's connection dropped or its daemon restarted meanwhile
-  (the message comes once it is back). While that computer is away, Add project lets you choose
+  (the message comes once it is back), or the connection dropped before the computer answered the
+  start. While that computer is away, Add project lets you choose
   another one; the work goes on there and ends in a message, and the dialog shows the chosen
-  computer's form. See [docs/computers.md](docs/computers.md) (ADR-134).
+  computer's form. Resizing the window across the phone width keeps the dialog and its work as
+  they were. See [docs/computers.md](docs/computers.md) (ADR-134).
 - **Switching computers is instant.** Choosing a computer that is already connected brings it
   forward at once, without asking rein-connect again or reading its projects again, and the
   sidebar selection stays where it was.

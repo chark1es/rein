@@ -9141,7 +9141,17 @@ was already connected. The `~` home folder was read once and kept across compute
      handshake of a computer this view follows work on (and of the one in front, for clones)
      reads its clone list and import status again (`onMachineReady`): work that ended meanwhile
      ends once; work a restarted daemon no longer has is dropped. Nothing depends on which pane
-     or dialog is mounted.
+     or dialog is mounted. This covers a start whose reply never came: each start knows its
+     computer (and, for a clone, its repository's name) before it is sent. A daemon's refusal,
+     or a request that never left (`neverDispatched`), fails at once as before. One whose
+     outcome is unknown (`outcomeUnknown`: the connection dropped or the request timed out after
+     it was written) waits, its view still shown (interrupted while its computer is away), for
+     that computer's next status read or clone list, asked at once and again on each handshake.
+     The first answer settles it once: it takes the import reported as running, or a running
+     clone of its repository, that nothing here follows yet, and goes on exactly as if its reply
+     had named it (shown in the dialog that sent it while that opening lasts, else a notice;
+     a clone for a new thread still offers it). With none, it says it couldn't confirm the work
+     started (an import that ended unheard still has its computer's projects read).
   3. **The Add project dialog belongs to one computer while its work is in flight.** Closing it
      (or sending its work to the background) detaches the work, which rule 2 finishes; every
      opening starts empty and never takes up an earlier dialog's or another computer's clone or
@@ -9149,7 +9159,10 @@ was already connected. The `~` home folder was read once and kept across compute
      belong to the opening that sent it (a number captured at submit); a reply for a closed or
      earlier opening touches no later one and says how it went in a notice. A computer that
      leaves takes its clones out of the dialog and the toasts.
-  4. **While the dialog's own work runs, the dialog shows only that work.** From the moment Add
+  4. **While the dialog's own work runs, the dialog shows only that work.** There is one
+     dialog for the whole app, mounted beside the toaster outside the phone and desktop
+     layouts, so crossing the phone breakpoint never mounts it again: its mode, its busy state
+     and the opening a pending reply answers into live in that one instance. From the moment Add
      folder, Create, Clone or Import is submitted (before any reply) until the work ends or is
      detached, the dialog shows that work's view (the form it was sent from with its busy button,
      the clone's progress, the import's progress); the ways to add (Open folder, New folder,
