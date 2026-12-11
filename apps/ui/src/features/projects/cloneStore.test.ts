@@ -4,7 +4,13 @@ import { ReinRequestError } from "@/lib/client/errors";
 // Starts i18n with the English catalogue, as main.tsx does in the app.
 import "@/lib/i18n";
 
-const appState = { localHostId: "host_box", ui: { addProjectOpen: false } };
+const appState = {
+  localHostId: "host_box",
+  ui: { addProjectOpen: false },
+  focus: "local" as string | null,
+  elsewhere: { studio: {} } as Record<string, unknown>,
+};
+const appListeners = vi.hoisted(() => new Set<() => void>());
 const request = vi.fn();
 /** A second computer's own connection, kept in the background. */
 const studioRequest = vi.fn();
@@ -12,6 +18,16 @@ const front = { key: "local" };
 const openNewThread = vi.hoisted(() => vi.fn());
 
 vi.mock("@/lib/store/appStore", () => ({
+  store: {
+    subscribe: (listener: () => void) => {
+      appListeners.add(listener);
+      return () => appListeners.delete(listener);
+    },
+  },
+  connectedMachines: (state: typeof appState) => [
+    ...(state.focus ? [state.focus] : []),
+    ...Object.keys(state.elsewhere),
+  ],
   getState: () => appState,
   machineRef: (key?: string | null) => {
     const machine = key ?? front.key;
@@ -92,6 +108,8 @@ beforeEach(() => {
   setFrameMachine(null);
   setFrameFront(null);
   appState.ui.addProjectOpen = false;
+  appState.focus = "local";
+  appState.elsewhere = { studio: {} };
   resetCloneStoreForTests();
   clearPendingAdd();
 });
@@ -363,6 +381,27 @@ describe("a clone's computer (ADR-134)", () => {
     await started;
     expect(getCloneState().watching).toBeNull();
     expect(toasts.progressToast).toHaveBeenCalled();
+  });
+
+  it("lets a clone go with its computer, out of the dialog and its toast (ADR-134)", async () => {
+    appState.ui.addProjectOpen = true;
+    cloneDialogShown(true);
+    front.key = "studio";
+    studioRequest.mockResolvedValueOnce({
+      type: "project_clone",
+      clone: clone({ host: "host_studio" }),
+    });
+    await startClone({ url: "acme/api", parent: null, folder: null }, "studio");
+    expect(getCloneState().watching).toBe("cln_1");
+    // The Studio is removed while it clones.
+    appState.elsewhere = {};
+    for (const listener of appListeners) listener();
+    expect(getCloneState().watching).toBeNull();
+    expect(getCloneState().clones).toEqual({});
+    expect(toasts.dismissToast).toHaveBeenCalledWith("clone\u0000cln_1");
+    // A later dialog has nothing of it either.
+    cloneDialogShown(false);
+    expect(toasts.progressToast).not.toHaveBeenCalled();
   });
 
   it("drops a frame from a computer that is no longer connected", () => {

@@ -26,6 +26,8 @@ import { frameMachine, onProjectCloneFrame } from "@/lib/client/frames";
 import { i18n } from "@/lib/i18n";
 import { joinSentences } from "@/lib/i18n/sentences";
 import {
+  store as appStore,
+  connectedMachines,
   frontMachine,
   getState,
   type MachineRef,
@@ -104,6 +106,7 @@ export function resetCloneStoreForTests(patch: Partial<CloneState> = {}): void {
   state = { ...INITIAL, ...patch };
   mine.clear();
   dialog = { open: false, session: 0 };
+  seen = null;
   for (const listener of listeners) listener();
 }
 
@@ -376,6 +379,37 @@ export function applyClone(clone: ProjectClone, from: MachineKey): void {
       variant: "error",
     });
   }
+}
+
+/** The computers last looked at by `dropGoneClones`. */
+let seen: { focus: unknown; elsewhere: unknown } | null = null;
+
+/**
+ * A computer that is no longer connected takes its clones with it: the
+ * dialog stops showing one and its toast goes, rather than waiting for an
+ * end that will never be heard (ADR-134).
+ */
+function dropGoneClones(): void {
+  if (mine.size === 0) return;
+  const app = getState();
+  if (seen?.focus === app.focus && seen.elsewhere === app.elsewhere) return;
+  seen = { focus: app.focus, elsewhere: app.elsewhere };
+  const connected = new Set(connectedMachines(app));
+  const gone = [...mine].filter(([, own]) => !connected.has(own.machine)).map(([id]) => id);
+  if (gone.length === 0) return;
+  const clones = { ...state.clones };
+  for (const id of gone) {
+    mine.delete(id);
+    delete clones[id];
+    dismissToast(toastId(id));
+  }
+  set({ clones, watching: gone.includes(state.watching ?? "") ? null : state.watching });
+}
+
+try {
+  appStore.subscribe(dropGoneClones);
+} catch {
+  // A test that replaces the app store has no computers to follow.
 }
 
 // Frames come from every connected computer, each naming its own; one from
