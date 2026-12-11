@@ -1034,7 +1034,11 @@ async fn choices_for_different_harnesses_from_two_machines_merge() {
         .unwrap();
     let on_c = registry_c.enablement(&record.id).await.unwrap().unwrap();
     assert_eq!(on_c.on_for("codex"), Some(false), "A's change survives");
-    assert_eq!(on_c.on_for("claude-code"), Some(false), "B's change survives");
+    assert_eq!(
+        on_c.on_for("claude-code"),
+        Some(false),
+        "B's change survives"
+    );
     rein_skills::sync::sync_now(&registry_a, &apis[0], &machine_a, None, false)
         .await
         .unwrap();

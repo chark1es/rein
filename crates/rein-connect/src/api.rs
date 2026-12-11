@@ -2579,8 +2579,7 @@ struct SkillPayload {
 /// request authenticated with, before any body is read.
 fn require_library_sync(authed: &Authed, revision: Option<i64>) -> Result<()> {
     let user = &authed.user;
-    if user.library_sync && revision.is_none_or(|revision| revision == user.library_sync_revision)
-    {
+    if user.library_sync && revision.is_none_or(|revision| revision == user.library_sync_revision) {
         Ok(())
     } else {
         Err(crate::store::library_sync_refused())

@@ -3564,12 +3564,13 @@ printf '[\n {"name": "%s", "status": "installed", "path": "%s"}\n]\n' "$name" "$
             .store(true, std::sync::atomic::Ordering::SeqCst);
         let status = service.sync_now().await.unwrap();
         assert_eq!(status.state, SkillSyncState::Off);
-        let rows = relay.rows.lock().unwrap();
-        assert!(
-            rows.values().all(|(entry, _)| entry.name != "fmt"),
-            "the refused push stored nothing"
-        );
-        drop(rows);
+        let stored_fmt = relay
+            .rows
+            .lock()
+            .unwrap()
+            .values()
+            .any(|(entry, _)| entry.name == "fmt");
+        assert!(!stored_fmt, "the refused push stored nothing");
         assert_eq!(service.library_sync_cached(), Some(false));
     }
 
@@ -3661,9 +3662,11 @@ printf '[\n {"name": "%s", "status": "installed", "path": "%s"}\n]\n' "$name" "$
             );
         }
         // The relay holds both choices, each with its own time.
-        let rows = relay.rows.lock().unwrap();
-        let choice = rows[&record.id].0.enabled.clone().unwrap();
-        drop(rows);
+        let choice = relay.rows.lock().unwrap()[&record.id]
+            .0
+            .enabled
+            .clone()
+            .unwrap();
         assert_eq!(choice.on_for("codex"), Some(false));
         assert_eq!(choice.on_for("claude-code"), Some(false));
         // And it settles: nothing more goes back and forth.
@@ -3685,22 +3688,26 @@ printf '[\n {"name": "%s", "status": "installed", "path": "%s"}\n]\n' "$name" "$
             .unwrap();
         a.sync_now().await.unwrap();
         // Edited by hand on B; no scan has run since.
-        write_skill(&home_b.path().join(".agents/skills/lint"), "lint", "edited on B");
+        write_skill(
+            &home_b.path().join(".agents/skills/lint"),
+            "lint",
+            "edited on B",
+        );
         // Drop any wake from before this sync.
-        let _ = tokio::time::timeout(
-            std::time::Duration::from_millis(10),
-            b.sync_wake.notified(),
-        )
-        .await;
+        let _ = tokio::time::timeout(std::time::Duration::from_millis(10), b.sync_wake.notified())
+            .await;
         b.sync_now().await.unwrap();
         assert_ne!(
             b.registry.get(&record.id).await.unwrap().version,
             record.version,
             "placing the pull picked up the edit"
         );
-        tokio::time::timeout(std::time::Duration::from_millis(100), b.sync_wake.notified())
-            .await
-            .expect("no sync was woken for the edit");
+        tokio::time::timeout(
+            std::time::Duration::from_millis(100),
+            b.sync_wake.notified(),
+        )
+        .await
+        .expect("no sync was woken for the edit");
         assert!(b.unsent().await.unwrap());
         let pushes = MemoryRelay::count(&relay.pushes);
         b.sync_now().await.unwrap();
