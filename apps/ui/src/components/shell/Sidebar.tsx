@@ -915,7 +915,7 @@ function ThreadsSidebar() {
                       hosts={rowHosts}
                       selectedId={selectedId}
                       revealId={revealId}
-                      closed={false}
+                      closed={isFolderClosed(layout.closedProjects, group)}
                       now={now}
                     />
                   ))}

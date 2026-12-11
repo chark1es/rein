@@ -1,8 +1,11 @@
 //! Which repository a project folder is a checkout of (ADR-134).
 //!
 //! Clients group the same repository on several computers into one sidebar
-//! project, so each listed project names its repository as `host/path` in
-//! lower case, read from the folder's git config. Only files are read (no
+//! project, so each listed project names its repository as `host/path`,
+//! read from the folder's git config. The host is always lower case; the
+//! path keeps its case unless the forge is known to treat it as
+//! case-insensitive (GitHub, GitLab.com, Bitbucket, Codeberg), because a
+//! self-hosted server may hold `Team/API` and `team/api` as two repositories. Only files are read (no
 //! `git` process), so listing stays cheap however many projects there are.
 
 use std::path::{Path, PathBuf};
@@ -20,19 +23,33 @@ pub fn described(mut project: Project) -> Project {
 }
 
 /// The repository key of a checkout: its `origin` remote, else its only
-/// remote, normalised to `host/owner/repo` in lower case. A port the URL
+/// remote, normalised to `host/owner/repo` (the path in lower case only on a
+/// forge that ignores its case, [`CASE_INSENSITIVE_FORGES`]). A port the URL
 /// names that is not its scheme's usual one stays (`host:8443/owner/repo`):
 /// two servers on one name are two forges, and their repositories differ.
 pub fn repo_key(folder: &Path) -> Option<String> {
     let config = std::fs::read_to_string(common_git_dir(folder)?.join("config")).ok()?;
     let url = remote_url(&config)?;
     let parsed = rein_forge::remote::parse_remote(&url)?;
-    let host = match explicit_port(&url) {
-        Some(port) => format!("{}:{port}", parsed.host),
-        None => parsed.host,
+    let host = parsed.host.to_ascii_lowercase();
+    let path = if CASE_INSENSITIVE_FORGES.contains(&host.as_str()) {
+        parsed.path.to_lowercase()
+    } else {
+        parsed.path
     };
-    Some(format!("{host}/{}", parsed.path).to_lowercase())
+    let host = match explicit_port(&url) {
+        Some(port) => format!("{host}:{port}"),
+        None => host,
+    };
+    Some(format!("{host}/{path}"))
 }
+
+/// Hosted forges whose owner and repository names ignore case, so
+/// `github.com/Acme/API` and `github.com/acme/api` are one repository. Any
+/// other server (a self-hosted Gitea, cgit, a plain ssh host) keeps the
+/// path's case: it may serve two repositories that differ only in case.
+const CASE_INSENSITIVE_FORGES: &[&str] =
+    &["github.com", "gitlab.com", "bitbucket.org", "codeberg.org"];
 
 /// The port a remote URL with a scheme names, unless it is that scheme's
 /// usual one (https 443, http 80, ssh 22, git 9418). The scp-like form
@@ -124,6 +141,40 @@ mod tests {
                 Some("github.com/acme/api"),
                 "{url}"
             );
+        }
+    }
+
+    #[test]
+    fn a_path_keeps_its_case_unless_the_forge_ignores_it() {
+        let key = |url: &str| {
+            let dir = checkout(&format!("[remote \"origin\"]\n\turl = {url}\n"));
+            repo_key(dir.path())
+        };
+        // A self-hosted server may hold both: two repositories.
+        assert_eq!(
+            key("https://git.example.com/Team/API.git").as_deref(),
+            Some("git.example.com/Team/API")
+        );
+        assert_eq!(
+            key("git@git.example.com:team/api.git").as_deref(),
+            Some("git.example.com/team/api")
+        );
+        // The host is a name in DNS, whatever its case.
+        assert_eq!(
+            key("https://Git.Example.com/Team/API").as_deref(),
+            Some("git.example.com/Team/API")
+        );
+        // The hosted forges ignore case: one repository however it is typed.
+        for (url, expected) in [
+            ("https://GitHub.com/Acme/API", "github.com/acme/api"),
+            ("git@gitlab.com:Group/Tool.git", "gitlab.com/group/tool"),
+            (
+                "https://bitbucket.org/Team/Repo.git",
+                "bitbucket.org/team/repo",
+            ),
+            ("https://codeberg.org/Me/Thing", "codeberg.org/me/thing"),
+        ] {
+            assert_eq!(key(url).as_deref(), Some(expected), "{url}");
         }
     }
 

@@ -45,6 +45,20 @@ All notable changes to rein are recorded here. The format follows
 - A project you cloned or added shows in its repository's folder at once, and a new thread you
   start in a project from anywhere (the chooser, the start screen) makes that computer the
   project's next default.
+- Start always sends the new thread to the computer its draft is on. Moving a draft to another
+  computer while the hosts menu had chosen a third one no longer leaves the draft showing one
+  computer's folder in front of another; if a draft moved under Start, nothing is sent and a
+  message says so.
+- A clone keeps to the computer it was started on: its reply, its progress, the project it adds
+  and its "Added" message name that computer even when another came to the front meanwhile, and a
+  clone that finishes on a computer in the background now updates that computer's projects.
+- The computer you chose in the hosts menu stays the one new chats start on, even when a thread
+  you started just before answers later.
+- Two self-hosted repositories whose names differ only in case stay two projects; on GitHub,
+  GitLab, Bitbucket and Codeberg the case of a repository's name still does not matter.
+- Closing Add project brings back the thread it closed, even when the start screen had opened a
+  draft underneath.
+- A project with no threads yet can be collapsed in the sidebar and on the phone like any other.
 
 ## 2.5.0 — 2026-12-10
 

@@ -8872,9 +8872,11 @@ was already connected. The `~` home folder was read once and kept across compute
   every screen that reads them follows at once. The home folder is per computer and host.
 - **Grouped by repository, like T3 Code.** Each listed project now says which repository it is a
   checkout of: the daemon reads the folder's git config (`origin`, else its only remote; a linked
-  worktree reads its main repository's) and sends `repo` as `host/owner/repo` in lower case, with
+  worktree reads its main repository's) and sends `repo` as `host/owner/repo`, with
   `host:port` when the URL names a port other than its scheme's usual one (two servers on one
-  name are two forges). No
+  name are two forges). The host is always lower case; the path is lower-cased only on the
+  hosted forges known to ignore its case (github.com, gitlab.com, bitbucket.org, codeberg.org),
+  since a self-hosted server may serve `Team/API` and `team/api` as two repositories. No
   `git` process runs; an older daemon sends none. Every project the daemon returns carries it (an
   add, a rename, a finished clone and a clone that reopened a folder), so a new checkout joins its
   group without a list. The sidebar groups folders by `repo:<repo>`, and
@@ -8923,7 +8925,13 @@ was already connected. The `~` home folder was read once and kept across compute
   again, on its own computer, when the dialog closes, keeping the chosen computer in use). The open
   thread or draft stays open and working with its own computer in front, and the chosen computer
   takes the front once it is left. Placing a new thread on a computer is a choice too and clears
-  `chosenMachine`.
+  `chosenMachine`, in the same store update as the swap. The latest explicit choice (hosts menu
+  or a draft's computer) is the computer new chats start on: a thread start that answers after a
+  newer choice does not record its own computer over it. The start screen's own draft (opened by
+  itself under Add project) never holds the screen: the parked thread or draft replaces it when
+  the dialog closes. Start sends `create_thread` on the draft's own computer's client and is
+  refused, with nothing sent, when the draft on screen is no longer bound to that computer, host
+  and folder.
   - Why not read the open thread from its own computer's slice: the thread view is not one
     component reading `threads`/`logs`. The composer, harness and model pickers, attachments,
     subagents, the right panel's changes, the IDE, git actions, the forge badges and about twenty
@@ -8943,8 +8951,17 @@ was already connected. The `~` home folder was read once and kept across compute
 
 ### Consequences
 
-- A background computer costs one `list_projects` (and one home-folder read) per connect, and
-  nothing on a switch or a warm reconnect. No polling was added.
+- A background computer costs one `list_projects` per connection (each handshake, a warm
+  reconnect included), plus one home-folder read while its home is unknown, and a list asked
+  again only when an add, clone or import races it or a list failed. Bringing a computer to the
+  front reads nothing. No polling was added.
+- Every machine-specific action captures its computer when it starts (`machineRef`: the key and
+  that computer's own client) and carries it to completion: a draft and its Start, a clone's
+  request, reply, frames, list update and toast, Add project's browse and add, an import, each
+  list load. Nothing in these paths asks `getClient()` (whichever computer is in front by the
+  time a reply comes); a test fails if one does. A front swap that places a draft, and the
+  navigation that opens another computer's thread, are one transition: the hosts menu's waiting
+  choice is looked at only after it, never in between.
 - The project row is keyed by repository, so renaming or removing a grouped project applies to
   each computer it is registered on; Undo adds each back where it was.
 - Dragging folders orders them across computers by group. Dragging threads stays off while more

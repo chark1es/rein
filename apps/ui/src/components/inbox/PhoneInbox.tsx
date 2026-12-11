@@ -279,7 +279,7 @@ export function PhoneInbox() {
                       key={group.key}
                       group={group}
                       hosts={hosts}
-                      closed={false}
+                      closed={isFolderClosed(closedProjects, group)}
                       revealId={revealId}
                       selectedId={selectedId}
                       now={now}

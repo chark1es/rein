@@ -41,7 +41,9 @@ so a project you added is never missing. "No projects yet" shows only when no co
 project, and only after every one of them has answered with its threads and its projects. Each
 computer's projects are read once each time it connects. A repository on a server with a port
 other than the usual one (`git.example.com:8443`) is a different repository from the same path
-on another port. On Windows the home folder matches with either slash and in any case.
+on another port. The case of a repository's name counts on a self-hosted server
+(`Team/API` and `team/api` are two projects) but not on GitHub, GitLab, Bitbucket or Codeberg,
+which ignore it. On Windows the home folder matches with either slash and in any case.
 
 Dragging folders to reorder them works across computers. Dragging threads to reorder them is off
 while threads from more than one computer are listed. The row menu's **Move up** / **Move down**
@@ -84,14 +86,18 @@ more than one computer is connected: it lists the project's computers (every com
 chat). Choosing another moves the draft there at once, into that computer's folder of the same
 project, and brings what you typed along when nothing is waiting there. A draft only moves this
 way: it never follows another computer to the front. The computer a thread last started on is
-remembered for its project on this device, however you opened the draft.
+remembered for its project on this device, however you opened the draft. **Start** sends the
+thread to the computer the draft is for; if the draft moved to another computer or folder after
+you pressed it, nothing is sent and a message asks you to check where it starts.
 
-A new chat starts on the computer your last new thread started on while it is online, else on
-this computer, else on one of your computers that is online. **Add project** shows which computer
+A new chat starts on the computer you last chose (in the hosts menu, or by starting a thread
+there) while it is online, else on this computer, else on one of your computers that is online.
+A thread that answers after you chose another computer in the hosts menu does not change it. **Add project** shows which computer
 it adds to and lets you choose another while more than one is connected. When you chose **Add
 project…** in the new-thread chooser, the draft that follows opens on the computer the project
 was added on, whichever computer was in front before; so does **Start a thread** on a finished
-clone's toast.
+clone's toast. A clone stays with the computer it was started on: its progress, the project it
+adds and its message name that computer, also when it finishes while another one is in front.
 
 ## Cost
 

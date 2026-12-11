@@ -9,13 +9,19 @@ const daemon = vi.hoisted(() => ({ projects: [] as unknown[] }));
 
 vi.mock("@/lib/store/appStore", async (importOriginal) => {
   const actual = await importOriginal<typeof import("@/lib/store/appStore")>();
+  const client = {
+    request: async (request: { type: string }) =>
+      request.type === "list_projects"
+        ? { type: "projects", projects: daemon.projects }
+        : { type: "directories", listing: { home: null } },
+  };
   return {
     ...actual,
-    getClient: () => ({
-      request: async (request: { type: string }) =>
-        request.type === "list_projects"
-          ? { type: "projects", projects: daemon.projects }
-          : { type: "directories", listing: { home: null } },
+    getClient: () => client,
+    // Every project request names its computer (ADR-134).
+    machineRef: (key?: string | null) => ({
+      machine: key ?? actual.getState().focus ?? "local",
+      client,
     }),
   };
 });
@@ -378,7 +384,15 @@ describe("the desktop sidebar's sections", () => {
     for (const view of ["side", "phone"] as const) {
       render(view === "side" ? <Sidebar /> : <PhoneInbox />);
       expect(screen.queryByText("No projects yet")).toBeNull();
-      expect(screen.getByRole("region", { name: /^far/ })).toBeTruthy();
+      const region = screen.getByRole("region", { name: /^far/ });
+      expect(region).toBeTruthy();
+      // Its toggle uses the stored collapse state, like every other folder.
+      const toggle = within(region).getAllByRole("button", { expanded: true })[0];
+      if (!toggle) throw new Error("no folder toggle");
+      fireEvent.click(toggle);
+      expect(toggle.getAttribute("aria-expanded")).toBe("false");
+      fireEvent.click(toggle);
+      expect(toggle.getAttribute("aria-expanded")).toBe("true");
       cleanup();
     }
     resetProjectsForTests();
