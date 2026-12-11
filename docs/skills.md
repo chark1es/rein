@@ -277,10 +277,14 @@ are online.
 the whole account (ADR-135). It is on by default. It is stored on rein-connect
 (`users.library_sync`), so every computer, the phone and the web app read the
 same value (`GET /v1/me` → `library_sync`, `PUT /v1/account/settings`). While
-it is off, rein-connect refuses skill pushes and pulls (`library_sync_off`),
-tells no computer anything, and each Skills page says sync is off with a link
-to the switch. What each computer already has stays as it is. Turning it on
-syncs every computer at once. MCP server sync uses the same switch.
+it is off, nothing leaves a computer: each daemon knows the switch (it asks
+`/v1/me` before it reads a skill to send, and again before every push, and the
+notice that the switch moved carries its new value), so it builds and sends
+nothing. rein-connect also refuses skill pushes and pulls (`library_sync_off`)
+as a backstop, tells no computer anything, and each Skills page says sync is
+off with a link to the switch. What each computer already has stays as it is.
+Turning it on syncs every computer at once. MCP server sync uses the same
+switch.
 
 ### How a change travels
 
@@ -403,9 +407,14 @@ pulled takes them. A change made while a sync is out is pushed by the next one.
 A sync runs in three steps: under the folder lock it takes one snapshot of the
 registry (exactly what it pushes); without any lock it pushes and pulls; under
 the lock again it records rejected pushes, applies what it pulled (content and
-on/off) and places it. What it records as pushed is the snapshot's fingerprint
-(or, when only pulled entries changed meanwhile, the state now fully on the
-relay). A registry update is a compare-and-set on the revision its caller read,
+on/off) and places it. What it records as pushed is what the relay now holds,
+with content and on/off tracked apart: for each skill, the part the pull
+replaced as it is now, every other part as the snapshot had it. So a switch
+made during a content pull, or an edit made during an on/off pull, still goes
+out with the next sync, and an entry that brings only an on/off choice is no
+content conflict. The first sync after upgrading from a daemon that did not
+know on/off reads every entry on the relay once more, for its on/off choice
+only, since the older daemon pulled past them. A registry update is a compare-and-set on the revision its caller read,
 and a pulled version for a skill that changed here during the sync is kept as a
 conflict, so neither side is lost. `SkillsSyncNow` stays in the protocol for
 older clients.

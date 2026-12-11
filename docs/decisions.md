@@ -8869,7 +8869,14 @@ updated." It did not, quickly or completely:
   app read one value (`ConnectMeResponse.library_sync`, `PUT /v1/account/settings`). Off: connect
   refuses skill pushes and pulls with `library_sync_off`, announces nothing, and each daemon
   shows `SkillSyncState::Off`; what every machine already has stays. MCP sync (ADR-136) uses the
-  same switch.
+  same switch. Off means nothing leaves the machine, so the daemon does not lean on connect's
+  refusal: it keeps what it last learned of the switch (from `GET /v1/me`, a refusal, or the
+  switch notice, which carries the new value as `library_sync`), and unless it knows the switch
+  is on it asks `/v1/me` before reading a single bundle. Before every push, which carries
+  bundles, it asks again even when it last knew the switch on, in case it missed the notice
+  while offline. Off, it builds and sends nothing; connect's refusal stays as the backstop. The
+  app writes the switch one flip at a time, in order, and sends the approval setting with it, so
+  a relay from before the switch (which requires that field) still takes the request.
 - **Connect announces changes.** When a push writes a version or an on/off choice, connect sends
   `RelayServerEvent::SyncChanged { kind, seq }` over the relay socket each daemon already holds,
   to the same account's other daemons only: never the pusher, never an app, never a machine whose
@@ -8892,7 +8899,12 @@ updated." It did not, quickly or completely:
   daemon) leaves it as it is. A machine applies a newer choice to the harnesses it has; one it
   does not have is remembered there and placed if it is detected later; a harness the choice does
   not name keeps that machine's default. Times are kept to the microsecond, as Postgres keeps
-  them, so every machine holds the same value.
+  them, so every machine holds the same value. What a daemon records as sent tracks content and
+  the choice apart (`sync::pushed_fingerprint`): a pull that brings one of them never marks the
+  other as sent, so a switch made during a content pull, or an edit made during a choice pull,
+  goes out with the next sync; an entry that brings only a choice is never a content conflict.
+  A daemon from before on/off sync pulled past choices without reading them, so the first sync
+  after the upgrade reads every entry once more for its choice only (`sync_enablement_read`).
 - **A secret holds back one skill.** The scanner's finding keeps that skill off the push; every
   other skill pushes and everything pulls. The status stays `Blocked`, now with `last_sync` set,
   the skill's name in `message` and the file and line in `hint`, and a sync that only pulls still
@@ -8900,8 +8912,9 @@ updated." It did not, quickly or completely:
 - **Someone else's folder gets the synced version when nobody changed it.** rein records the
   version it last saw in each folder it did not place while that folder agreed with the registry
   (`skill_folder_seen`). When the registry moves on (a pull, or an update in rein) and the folder
-  still holds exactly that version, its files and nothing else, rein rewrites it in place the way
-  it rewrites its own copies. A folder that changed here (a hand edit becomes the new version, as
+  still holds exactly that version, its files and nothing else (executable bits included, where
+  the system has them), rein rewrites it in place the way it rewrites its own copies, and records
+  the folder at the new version only after reading it back as that version. A folder that changed here (a hand edit becomes the new version, as
   before), holds anything more (a `.git`), is a link, or was never seen agreeing is left alone.
   rein still never removes or moves someone else's folder except to hide a skill that is off.
 

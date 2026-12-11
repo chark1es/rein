@@ -16,8 +16,9 @@ All notable changes to rein are recorded here. The format follows
   skill you turned off is not installed on a computer that gets it for the first time. The latest
   choice wins. A harness a computer does not have is remembered there.
 - **One switch for it all.** Settings → Account → **Sync skills and MCP servers** turns sync on
-  or off for your whole account (on by default). While it is off nothing is sent or fetched, and
-  each computer keeps the skills it has.
+  or off for your whole account (on by default). While it is off nothing is sent or fetched (each
+  computer checks the switch before it reads a skill to send), and each computer keeps the skills
+  it has.
 
 ### Changed
 
