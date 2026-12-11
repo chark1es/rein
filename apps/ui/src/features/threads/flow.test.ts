@@ -159,7 +159,11 @@ describe("planForward", () => {
     planForward("a3", { wrap: false })();
     expect(routeId()).toBe("inbox");
     expect(getState().ui.newThreadOpen).toBe(true);
-    expect(getState().ui.newThreadPreset).toEqual({ host: "host_a", workspace: "/work/api" });
+    expect(getState().ui.newThreadPreset).toEqual({
+      host: "host_a",
+      workspace: "/work/api",
+      placed: expect.any(Number),
+    });
   });
 
   it("skips a candidate another device settled after the plan was made", () => {
@@ -222,7 +226,11 @@ describe("planForward", () => {
         planForward("a3", { wrap: false })();
         // Nothing open after it: a new draft in the same project.
         expect(routeId()).toBe("inbox");
-        expect(getState().ui.newThreadPreset).toEqual({ host: "host_a", workspace: "/work/api" });
+        expect(getState().ui.newThreadPreset).toEqual({
+          host: "host_a",
+          workspace: "/work/api",
+          placed: expect.any(Number),
+        });
       } finally {
         if (getState().ui.layout.closedProjects[key]) toggleProject(key);
       }
