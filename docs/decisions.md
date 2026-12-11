@@ -9062,9 +9062,10 @@ depend on it.
 ### Decision
 
 - **Windows drags through the shell, like Linux.** `bootWindowChrome` installs the same
-  `installWindowDrag(bridge, "maximize")` listener on Windows: a primary press on an empty part
-  of a drag region asks the shell once to drag, and the second press of a double-click calls
-  `toggle_maximize`. On Windows that request is the shell's own `window_start_drag`, not the
+  `installWindowDrag` listener on Windows as on Linux: a primary press on an empty part of a drag
+  region asks the shell once to drag, and the second press of a double-click calls
+  `toggle_maximize` (any other press drags, a triple-click's third one included, as on a native
+  title bar). On Windows that request is the shell's own `window_start_drag`, not the
   window plugin's `start_dragging`: tao 0.37.2's Windows `drag_window` (`window.rs:493`) posts
   `WM_NCLBUTTONDOWN` with the *address* of a local `POINTS` as its `LPARAM` (Win32 expects the
   packed screen position) and never checks that the press is still held, so a late request could
@@ -9081,6 +9082,52 @@ depend on it.
   IPC callback. tao's own `dragging` flag stays false; tao uses it only to post its window a
   `WM_LBUTTONUP` when the move ends, for a press that window counted, and this press went down on
   the webview, so tao counted none and nothing is left pending.
+- **The request names its press (review round 2).** The button check says only that *some*
+  primary press is held, not which. If the UI thread is busy, a quick click on a header can be
+  released and a button pressed before the posted message runs, and the click's request would
+  start a caption move during the button's press. What identifies a press on Windows was
+  weighed:
+  - *A native record matched by time, as macOS does (ADR-133).* The presses go to WebView2's
+    input window, whose messages another process handles (windowed hosting) or which does not
+    exist (visual hosting), so the main window's thread never sees them. `WM_PARENTNOTIFY` would
+    reach it only if no window in that chain, which the runtime owns and may change, sets
+    `WS_EX_NOPARENTNOTIFY`; it reports only presses, never releases, and it arrives on the same
+    thread whose stall is the problem. A low-level mouse hook runs on its thread's message loop:
+    on the UI thread Windows skips it once it overruns `LowLevelHooksTimeout`, exactly during a
+    stall, and may remove it; on a thread of its own it puts every mouse event on the desktop
+    through rein. Raw input (`WM_INPUT` on a thread of its own) avoids that cost, but either way
+    the native press has to be matched to the page's by time across two processes and two
+    timestamp sources (the hook's or raw input's, and Chromium's input time in the browser
+    process), with tolerances only a device could calibrate, and touch and pen presses may never
+    reach it as mouse input. None of it can be tested off a Windows machine.
+  - *Chosen: the page numbers its presses.* A capture-phase listener counts every primary
+    `pointerdown` (pointer events, so a press whose `pointerdown` a handler cancelled, which
+    suppresses its compatibility mouse events, still counts). The request
+    (`window_start_drag(pressedAt, page, seq)`) names its press: `page` is a random id drawn
+    when the page loads, so a reloaded page's numbers never mix with the old one's, and `seq` is
+    the count. For `PRESS_REPORT_MS` (1 s) after it, by the events' own time stamps, every
+    primary press and release or cancel goes to the shell (`window_press`); outside that window
+    presses cost no IPC. A mousedown with no `pointerdown` of its own (the primary button pressed
+    while another is held) is not numbered and never asks. The shell
+    (`title_bar::PagePresses`, unit-tested) keeps the newest press it has heard of and whether
+    it was released; reports may arrive in any order (each is its own IPC request), so a higher
+    `seq`, and for one press its release, always wins, and the request counts as its press's
+    own report. The window drags, once, only if the named press is still the newest, not
+    released, under `PAGE_PRESS_MAX_AGE_MS` (500 ms) old by the wall clock, the window's loop got
+    to it within `PAGE_DISPATCH_MAX_MS` (100 ms, monotonic) of the request, and the primary
+    button is down, checked both when the request arrives and when the loop runs it.
+  - *Why the dispatch bound.* Reports the page sends while the UI thread is stalled between the
+    request and the posted message queue behind that message, so the numbers cannot cover that
+    stall; refusing a drag the loop reached late does. Nobody releases a press, moves to a
+    control and presses it within 100 ms.
+  - *What is left.* The page tells the shell of a release or a newer press only once its own
+    main thread dispatches them. If the page's main thread (or the IPC between the processes)
+    stalls right after the request leaves, for longer than it takes the person to release, move
+    to a control and press it, and all within 500 ms of the first press, the request arrives
+    with the shell still taking the old press as the newest and held, and the window moves from
+    the control's press. That needs a stall of a few hundred ms in the page at that moment; a
+    native press record (raw input on its own thread) would close it, and is the next step if a
+    device test shows it matters.
 - **No `app-region` anywhere.** quiet.css drops every `app-region` rule and `data-drag="native"`
   is gone, so WebView2 has no non-client region to take a press from the page, whatever its
   version. A unit test fails if any stylesheet anywhere under `apps/ui/src` sets `app-region`.
@@ -9090,8 +9137,9 @@ depend on it.
   `no-drag` for Windows (UI SDK popups, rein's scrims and floating panels, the window buttons) is
   now `OVERLAY_LIST`, and `inDragRegion` treats it like `NO_DRAG_LIST`, so a popup opened inside a
   header never drags the window from its empty parts, on Windows, Linux or macOS.
-- **The system menu on a right-click.** A right-click on an empty part of a drag region on
-  Windows calls the shell's `window_system_menu` with where it landed (CSS pixels times
+- **The system menu on a right-click.** A right-click (`button === 2`; a context menu asked for
+  from the keyboard, Shift+F10 or the menu key, has no spot and stays the page's) on an empty
+  part of a drag region on Windows calls the shell's `window_system_menu` with where it landed (CSS pixels times
   `devicePixelRatio`: physical pixels from the view's corner, zoom included) instead of opening
   the webview's menu. The command only turns that spot into screen coordinates (`ClientToScreen`;
   a spot that makes no sense, `title_bar::client_point`, falls back to the pointer's position)
@@ -9109,10 +9157,14 @@ depend on it.
 ### Consequences
 
 - Windows dragging now waits for the page's `mousedown`, one IPC hop and one posted message. If
-  the page's main thread is busy, the press does nothing until it is free. A quick click whose
-  button is up by the time the shell checks it (when the request arrives, and again when the
-  posted message runs) moves nothing at all: no move loop starts, so the window never follows
-  the pointer after the click. Press and hold to drag.
+  the page's main thread is busy, the press does nothing until it is free, and a press that is
+  more than 500 ms old by then, or that the window's loop gets to more than 100 ms after the
+  request, does not drag: press again. A quick click whose button is up, or that the page has
+  reported released or followed by a newer press, by the time the shell checks it (when the
+  request arrives, and again when the posted message runs) moves nothing at all: no move loop
+  starts, so the window never follows the pointer after the click. Press and hold to drag.
+- After a drag request the page sends the shell one small IPC per primary press and release for
+  a second, and none otherwise.
 - Touch and pen dragging on the title bar depend on WebView2's compatibility mouse events;
   WebView2's native caption handled them before. A device test covers it.
 - A modal dialog's backdrop still covers the headers, so the window does not drag while one is
@@ -9122,9 +9174,10 @@ depend on it.
   window for the screens that change shape there, sampling each top row every 4 px across and
   down its whole height. The desktop crate is linted for macOS and Windows from Linux, and the
   pure parts of the Windows handoff (the packed position, the button check, the right-click's
-  position) are unit-tested; the system menu and the drag itself need a Windows device test:
-  a quick click on the top row (nothing moves, and the window does not follow the pointer
-  afterwards), dragging a maximized window out of maximize on a second monitor left of the
+  position, the press numbering) are unit-tested; the system menu and the drag itself need a
+  Windows device test: a quick click on the top row (nothing moves, and the window does not
+  follow the pointer afterwards), a quick click on the top row then at once a press held on a
+  header button (the button gets its press, the window stays put), dragging a maximized window out of maximize on a second monitor left of the
   primary one (the window comes out under the pointer), and a right-click menu on the top row
   while a thread streams (it opens where clicked, and the stream keeps rendering after it
   closes).
