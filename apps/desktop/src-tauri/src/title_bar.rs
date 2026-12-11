@@ -61,6 +61,15 @@ pub fn primary_held(pressed_buttons: usize) -> bool {
     pressed_buttons & 1 != 0
 }
 
+/// Whether a macOS press on the view may drag the window, from AppKit's
+/// `clickCount` for it and whether the window is fullscreen: any press but
+/// a double-click's second (a triple-click's third drags like a first, as
+/// on a native title bar, and the page asks for it), and none in
+/// fullscreen, where the window does not move.
+pub fn click_count_may_drag(click_count: isize, fullscreen: bool) -> bool {
+    click_count != 2 && !fullscreen
+}
+
 /// How wide the room the view keeps for the traffic lights is, in points
 /// (`--chrome-inset-w` in quiet.css; a test holds the two equal). With the
 /// header row's height it is the lights' room: the page covers it with an
@@ -1216,6 +1225,23 @@ mod tests {
             mono_ms: -1.0,
         };
         assert!(!presses.take(back));
+    }
+
+    /// DeepSeek round 3: the macOS rule for which press may drag, as AppKit
+    /// counts clicks. Only a double-click's second press is the title bar's
+    /// double-click; fullscreen never drags.
+    #[test]
+    fn a_macos_press_drags_unless_it_is_a_double_clicks_second_or_fullscreen() {
+        assert!(click_count_may_drag(1, false));
+        assert!(!click_count_may_drag(2, false));
+        assert!(click_count_may_drag(3, false));
+        assert!(click_count_may_drag(4, false));
+        for count in 1..=3 {
+            assert!(
+                !click_count_may_drag(count, true),
+                "click {count} in fullscreen"
+            );
+        }
     }
 
     /// DeepSeek round 3: a finger moves the window from the page's offsets,

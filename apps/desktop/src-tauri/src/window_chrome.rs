@@ -793,8 +793,8 @@ mod macos {
     use objc2_foundation::{NSPoint, NSRect, NSSize};
 
     use crate::title_bar::{
-        ButtonMetrics, Clocks, PressId, PressTime, Presses, drags_natively, press_time,
-        primary_held,
+        ButtonMetrics, Clocks, PressId, PressTime, Presses, click_count_may_drag, drags_natively,
+        press_time, primary_held,
     };
 
     thread_local! {
@@ -944,7 +944,7 @@ mod macos {
     fn press_down(window: &NSWindow, press: &NSEvent) {
         let fullscreen = window.styleMask().contains(NSWindowStyleMask::FullScreen);
         let point = in_view(window, press).filter(|_| on_view(window, press));
-        let drags = point.is_some() && press.clickCount() != 2 && !fullscreen;
+        let drags = point.is_some() && click_count_may_drag(press.clickCount(), fullscreen);
         let id =
             PRESSES.with_borrow_mut(|presses| presses.down(press.retain(), dated(press), drags));
         let native = point.is_some_and(|(x, y)| drags_natively(window.isKeyWindow(), x, y));
