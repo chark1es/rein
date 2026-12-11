@@ -62,6 +62,28 @@ All notable changes to rein are recorded here. The format follows
 
 ### Fixed
 
+- **The Windows window drags by its title bar again.** In rein 2.5.0 the window could not be moved
+  by its top row on Windows. The app relied on WebView2 to treat the top row as a title bar, and
+  the installed WebView2 reads those page rules differently from what rein assumed, so most of
+  the row ("rein" and the sidebar's top row among it) did nothing. A press on the top row now asks
+  Windows itself to move the window, as Linux already did, so snapping to the edges and corners,
+  shaking, double-click to maximize and dragging out of maximize work as on a native title bar,
+  on a monitor left of or above the main one too. The move starts only from the press that asked
+  for it, while it is still held, so a quick click on the top row never leaves the window
+  following the pointer, and does not move the window from a button you press right after it.
+  One case is left: if the app stalls for a moment just as you click, and within half a second
+  you let go and press a button right beside the top row, the window can still move from that
+  button's press (ADR-137 says when). The third press of a triple-click drags like the first (on macOS and
+  Linux too). A finger on the top row moves the window too: the app follows the finger itself,
+  because Windows' own window move follows only the mouse and a pen. The window ends where the
+  finger lifts (or where it last moved, if Windows cancels the touch), keeps up when it crosses
+  onto a monitor with another scale, and stops following the finger as soon as you press
+  anything new: the mouse (even with another button held), a pen, or a finger after this one lifts, however long the finger was held. A finger drag does not snap
+  to the edges or drag a maximized window out of maximize (a double tap restores it), and it is
+  untested on a touch screen so far. A right-click on the top row opens the window's menu
+  (Restore, Move, Size, Minimize, Maximize, Close) where you clicked; a keyboard context menu
+  (Shift+F10) stays the app's own. A menu or tooltip opened over the top row keeps its clicks on
+  every platform (ADR-137).
 - **The macOS window drags again.** rein 2.5.0 could not be moved by its header on macOS: the
   request reached the app after the click had been handled, and the window system ignored it.
   The app now remembers each click itself, the page decides from what was under the click as it
