@@ -8008,6 +8008,22 @@ html.q-scanning #root {
 [data-chrome="inset"]:not([data-fullscreen]) {
   --chrome-inset-w: 90px;
 }
+/* The lights' room itself (`addLightsRoom`, ADR-133): an empty drag region
+   over it, above the app's own rows, so no control can ever sit under the
+   lights and the shell can drag an inactive window from there in one press
+   (the page never sees that press). Top-layer popups still draw over it. */
+.q-lights-room {
+  display: none;
+}
+[data-chrome="inset"]:not([data-fullscreen]) .q-lights-room {
+  display: block;
+  position: fixed;
+  top: 0;
+  left: 0;
+  z-index: 50;
+  width: var(--chrome-inset-w);
+  height: var(--header-height);
+}
 /* The sidebar's top row ("rein" and its buttons) starts after the lights. */
 [data-chrome="inset"]:not([data-fullscreen]) .q-side-top {
   padding-left: calc(var(--chrome-inset-w) - 8px);
@@ -8193,6 +8209,7 @@ html.q-scanning #root {
 /* drag-regions */
 [data-drag="native"]
   :is(
+    .q-lights-room,
     .q-side-hd,
     .q-side-rail,
     .q-th-head,
@@ -8210,6 +8227,7 @@ html.q-scanning #root {
 }
 [data-drag="native"]
   :is(
+    .q-lights-room,
     .q-side-hd,
     .q-side-rail,
     .q-th-head,

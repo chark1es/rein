@@ -60,47 +60,24 @@ pub fn primary_held(pressed_buttons: usize) -> bool {
     pressed_buttons & 1 != 0
 }
 
-/// A point in the view, in points from its top-left corner.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct Point {
-    pub x: f64,
-    pub y: f64,
+/// How wide the room the view keeps for the traffic lights is, in points
+/// (`--chrome-inset-w` in quiet.css; a test holds the two equal). With the
+/// header row's height it is the lights' room: the page covers it with an
+/// empty drag region (`.q-lights-room`), so no control is ever there.
+pub const LIGHTS_ROOM_WIDTH: f64 = 90.0;
+
+/// Whether a point in the view (points from its top-left corner) is in the
+/// traffic lights' room.
+pub fn in_lights_room(x: f64, y: f64) -> bool {
+    (0.0..LIGHTS_ROOM_WIDTH).contains(&x) && (0.0..HEADER_HEIGHT).contains(&y)
 }
 
-/// The view's size, in points.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct Size {
-    pub width: f64,
-    pub height: f64,
-}
-
-/// One native left mouse-down on the main window, as the shell numbered it.
-/// Ids only ever grow, so two presses never share one, even at the same spot.
-pub type PressId = u64;
-
-/// What the shell tells the view about a left mouse-down on it, beyond where
-/// it went down.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Ask {
-    /// Whether the press may move the window at all: a single click (a
-    /// double-click's second press is the view's, for `titleDoubleClick`)
-    /// outside fullscreen, where there is no window to move.
-    pub drag: bool,
-    /// Whether the page will see this press as its own `mousedown`: the
-    /// window was key when it went down. An inactive window's first press
-    /// only activates it (WKWebView declines the first mouse).
-    pub page: bool,
-}
-
-/// What to tell the view about a left mouse-down, or `None` for a press the
-/// view never sees (a traffic light). Every press on the view is told, even
-/// one that may not drag, so the view can pair each of its own mousedowns
-/// with the shell's press.
-pub fn ask_the_view(click_count: isize, on_view: bool, fullscreen: bool, key: bool) -> Option<Ask> {
-    on_view.then_some(Ask {
-        drag: click_count == 1 && !fullscreen,
-        page: key,
-    })
+/// Whether the shell drags a press itself, without the page: an inactive
+/// window's single press in the lights' room. WKWebView never hands an
+/// inactive window's first press to the page, so the page cannot ask; the
+/// room holds no control, so a press there means the window.
+pub fn drags_natively(key: bool, x: f64, y: f64) -> bool {
+    !key && in_lights_room(x, y)
 }
 
 /// The longest a press may be older than "now" for its wall-clock time to be
@@ -111,52 +88,67 @@ pub const PRESS_AGE_LIMIT: f64 = 5.0;
 /// the page's `Date.now()` reads), from the wall clock now (`now_ms`), the
 /// time since the system started now (`uptime`, seconds) and the event's own
 /// timestamp (`event`, seconds since the system started). `None` when the two
-/// uptimes disagree (the view then refuses an inactive window's press rather
-/// than guess when it happened).
+/// uptimes disagree.
+///
+/// The page names its press the same way: `Date.now()` less the event's age
+/// on its own monotonic clock (`performance.now() - event.timeStamp`, which
+/// WebKit stamps from this same `NSEvent.timestamp`). Each side reads the wall
+/// clock when it sees the press, a few milliseconds apart, so the two agree
+/// to within rounding.
 pub fn press_wall_ms(now_ms: f64, uptime: f64, event: f64) -> Option<f64> {
     let age = uptime - event;
     let sane = now_ms.is_finite() && age.is_finite() && (0.0..=PRESS_AGE_LIMIT).contains(&age);
     sane.then_some(now_ms - age * 1000.0)
 }
 
-/// Everything the shell asks the view about one press.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct PressProbe {
-    pub id: PressId,
-    /// Where it went down in the view, and the view's size, in points.
-    pub at: Point,
-    pub view: Size,
-    /// AppKit's click count for it (the page's `detail`).
-    pub clicks: isize,
-    pub ask: Ask,
-    /// `press_wall_ms`.
-    pub wall_ms: Option<f64>,
-}
+/// How far apart, in milliseconds, the page's and the shell's time for one
+/// press may be. Each side rounds to a millisecond; two separate presses
+/// (a mouse-down, its mouse-up, another mouse-down) are far further apart.
+pub const SAME_PRESS_MS: f64 = 16.0;
+
+/// One native left mouse-down on the main window, as the shell numbered it.
+/// Ids only ever grow, so two presses never share one.
+pub type PressId = u64;
 
 struct Press<E> {
     id: PressId,
     event: E,
-    /// The view said yes to this press (`approve`).
-    approved: bool,
+    /// When it went down (`press_wall_ms`), if it could be dated.
+    at: Option<f64>,
+    /// Whether it may move the window at all: a single click on the view
+    /// outside fullscreen.
+    drags: bool,
+    /// A drag from it has been started (`claim` or `start`).
+    started: bool,
     /// The shell has already tried once more on a drag event (`dragged`).
     retried: bool,
+}
+
+/// When the press before the current one went down.
+#[derive(Clone, Copy)]
+enum Before {
+    Nothing,
+    At(f64),
+    Undated,
 }
 
 /// The main window's current left press, from its mouse-down to its
 /// mouse-up, as the shell's event monitor saw it. `E` is the native event.
 ///
-/// At each mouse-down the shell numbers the press and asks the view about it.
-/// The view decides from its own `mousedown` for that press (the layout when
-/// it was dispatched), or, for an inactive window's first press that the page
-/// never sees, from the layout when the question arrives if nothing changed
-/// since the press. Its yes comes back over IPC naming the press by its id,
-/// some time later; by then the press may be released, or another press may
-/// have replaced it (a quick click on a header, then a held press on a
-/// banner's button one pixel away, or on the same pixel). Only the press with
-/// that id, still current, is dragged from (`approve`); any other answer
-/// drags nothing.
+/// A focused window's page asks to drag from its own `mousedown`, which it
+/// decided as the press was dispatched, and names that press by when it
+/// went down (`claim`). The request arrives over IPC some time later; by
+/// then the press may be released, or a newer press may have replaced it (a
+/// quick click on a header, then a held press on a banner's button). It
+/// drags only the current press, still held, and only if that press went
+/// down at the named time and the press before it did not, so a request can
+/// never move the window from any other press.
 pub struct Presses<E> {
     current: Option<Press<E>>,
+    /// When the press before the current one went down.
+    before: Before,
+    /// When the latest press went down (the next one's `before`).
+    latest: Before,
     last: PressId,
 }
 
@@ -164,18 +156,25 @@ impl<E> Presses<E> {
     pub const fn new() -> Self {
         Self {
             current: None,
+            before: Before::Nothing,
+            latest: Before::Nothing,
             last: 0,
         }
     }
 
-    /// A left mouse-down on the main window: it becomes the current press,
-    /// under a new id.
-    pub fn down(&mut self, event: E) -> PressId {
+    /// A left mouse-down on the main window, which went down at `at` (if it
+    /// could be dated) and may move the window if `drags`: it becomes the
+    /// current press, under a new id.
+    pub fn down(&mut self, event: E, at: Option<f64>, drags: bool) -> PressId {
         self.last += 1;
+        self.before = self.latest;
+        self.latest = at.map_or(Before::Undated, Before::At);
         self.current = Some(Press {
             id: self.last,
             event,
-            approved: false,
+            at,
+            drags,
+            started: false,
             retried: false,
         });
         self.last
@@ -186,24 +185,51 @@ impl<E> Presses<E> {
         self.current = None;
     }
 
-    /// The view's yes for press `id`: the current press, if it is that one,
-    /// now approved for `dragged`.
-    pub fn approve(&mut self, id: PressId) -> Option<&E> {
-        let press = self.current.as_mut().filter(|press| press.id == id)?;
-        press.approved = true;
-        Some(&press.event)
+    /// The page's request to drag from its press that went down at `at`: the
+    /// current press's id, once, if it is that press, unmistakably.
+    pub fn claim(&mut self, at: f64) -> Option<PressId> {
+        let same = |time: f64| (time - at).abs() <= SAME_PRESS_MS;
+        let ambiguous = match self.before {
+            Before::Nothing => false,
+            Before::At(time) => same(time),
+            Before::Undated => true,
+        };
+        let press = self.current.as_mut().filter(|press| {
+            press.drags && !press.started && !ambiguous && press.at.is_some_and(same)
+        })?;
+        press.started = true;
+        Some(press.id)
+    }
+
+    /// The shell's own drag from press `id` (`drags_natively`): true, once,
+    /// if it is the current press and may move the window.
+    pub fn start(&mut self, id: PressId) -> bool {
+        let Some(press) = self.current.as_mut() else {
+            return false;
+        };
+        let ok = press.id == id && press.drags && !press.started;
+        press.started |= ok;
+        ok
+    }
+
+    /// The native event to drag with for press `id`, if it is still the
+    /// current press and a drag from it was started.
+    pub fn held(&self, id: PressId) -> Option<&E> {
+        self.current
+            .as_ref()
+            .filter(|press| press.id == id && press.started)
+            .map(|press| &press.event)
     }
 
     /// A drag event (the button held and moving) on the main window: the
-    /// current press's id, once, if the view approved it. A drag that took
-    /// moves the window without the app seeing these events, so one arriving
-    /// means it did not take (an inactive window's first press, say, whose
-    /// page never sees a move); the shell tries that press once more.
+    /// current press's id, once, if a drag from it was started. A drag that
+    /// took moves the window without the app seeing these events, so one
+    /// arriving means it did not take; the shell tries that press once more.
     pub fn dragged(&mut self) -> Option<PressId> {
         let press = self
             .current
             .as_mut()
-            .filter(|press| press.approved && !press.retried)?;
+            .filter(|press| press.started && !press.retried)?;
         press.retried = true;
         Some(press.id)
     }
@@ -287,91 +313,114 @@ mod tests {
         assert!(!primary_held(4));
     }
 
-    #[test]
-    fn every_press_gets_a_new_id() {
-        let mut presses = Presses::new();
-        let first = presses.down("first");
-        presses.up();
-        let second = presses.down("second");
-        let third = presses.down("third, with no mouse-up seen in between");
-        assert!(first < second && second < third);
-        assert_eq!(
-            presses.approve(third),
-            Some(&"third, with no mouse-up seen in between")
-        );
-        assert_eq!(presses.approve(second), None);
-        presses.up();
-        assert_eq!(presses.approve(third), None);
+    /// A press that may drag, at `at` ms.
+    fn down(presses: &mut Presses<&'static str>, event: &'static str, at: f64) -> PressId {
+        presses.down(event, Some(at), true)
     }
 
-    /// The view's layout in these tests: which spots are an empty part of a
-    /// drag region. The view answers a press there with its id.
-    fn answer(press: PressId, drags: bool) -> Option<PressId> {
-        drags.then_some(press)
+    #[test]
+    fn a_page_request_drags_its_own_press_once() {
+        let mut presses = Presses::new();
+        let press = down(&mut presses, "press", 1_000.0);
+        // Each side rounds its clock: a few ms either way is the same press.
+        assert_eq!(presses.claim(1_003.0), Some(press));
+        assert_eq!(presses.held(press), Some(&"press"));
+        assert_eq!(presses.claim(1_000.0), None, "once");
+        let next = down(&mut presses, "next", 2_000.0);
+        assert_eq!(presses.claim(1_997.0), Some(next));
+        assert!(press < next);
+        assert_eq!(presses.held(press), None);
     }
 
-    /// GPT round 2: a quick click on the header at x = 300, then a held press
-    /// on a banner's button at x = 301 before the click's answer reached the
-    /// main thread. The click's late answer (and its retry) must not drag
-    /// from the button, however close the two presses are.
+    /// GPT rounds 1-2: a quick click on the header, then a held press on a
+    /// banner's button (one pixel away, or on the same pixel) before the
+    /// click's request reached the main thread. The click's late request
+    /// names the click, so it never drags the held press, wherever it is.
     #[test]
-    fn a_late_answer_never_drags_from_a_newer_press_one_pixel_away() {
-        let header = |x: f64| x < 301.0;
+    fn a_late_request_never_drags_a_newer_press() {
         let mut presses = Presses::new();
-        let click = presses.down("click on the header at 300");
-        let late = answer(click, header(300.0));
+        down(&mut presses, "click on the header", 1_000.0);
         presses.up();
-        let held = presses.down("held on a button at 301");
-        assert_eq!(answer(held, header(301.0)), None);
-        let late = late.expect("the header drags");
-        assert_eq!(presses.approve(late), None);
-        assert_eq!(presses.approve(late), None, "nor its retry");
-        // Only an answer naming the held press could drag it, and the view
-        // gave none for a button.
-        assert_eq!(presses.approve(held), Some(&"held on a button at 301"));
-    }
-
-    /// The same, with both presses on the same pixel: a banner appeared
-    /// between them, so the spot that was the header is now its button.
-    #[test]
-    fn a_late_answer_never_drags_from_a_newer_press_on_the_same_spot() {
-        let mut presses = Presses::new();
-        let click = presses.down("click on the header");
-        let late = answer(click, true).expect("the header drags");
-        presses.up();
-        let held = presses.down("held on the banner's button, same spot");
-        assert_eq!(answer(held, false), None);
-        assert_eq!(presses.approve(late), None);
+        let held = down(&mut presses, "held on a button", 1_090.0);
+        assert_eq!(presses.claim(1_000.0), None);
+        assert_eq!(presses.held(held), None);
         // Without the mouse-up (the monitor missed it), still no match.
         let mut presses = Presses::new();
-        let click = presses.down("click");
-        let held = presses.down("held");
-        assert_ne!(click, held);
-        assert_eq!(presses.approve(click), None);
+        down(&mut presses, "click", 1_000.0);
+        down(&mut presses, "held", 1_090.0);
+        assert_eq!(presses.claim(1_000.0), None);
+    }
+
+    /// Two presses too close together to tell apart: neither drags.
+    #[test]
+    fn presses_too_close_to_tell_apart_never_drag() {
+        let mut presses = Presses::new();
+        down(&mut presses, "first", 1_000.0);
+        down(&mut presses, "second", 1_010.0);
+        assert_eq!(presses.claim(1_010.0), None);
+        assert_eq!(presses.claim(1_000.0), None);
+        // Once the next press is clear of the one before, it drags again.
+        let third = down(&mut presses, "third", 1_200.0);
+        assert_eq!(presses.claim(1_200.0), Some(third));
+    }
+
+    #[test]
+    fn an_undated_press_never_drags_nor_the_one_after_it() {
+        let mut presses = Presses::new();
+        presses.down("undated", None, true);
+        assert_eq!(presses.claim(1_000.0), None);
+        // The next press cannot be told apart from the undated one.
+        down(&mut presses, "next", 1_000.0);
+        assert_eq!(presses.claim(1_000.0), None);
+        let after = down(&mut presses, "after", 2_000.0);
+        assert_eq!(presses.claim(2_000.0), Some(after));
     }
 
     #[test]
     fn a_released_press_is_never_dragged() {
         let mut presses = Presses::new();
-        let click = presses.down("click");
+        let click = down(&mut presses, "click", 1_000.0);
         presses.up();
-        assert_eq!(presses.approve(click), None);
+        assert_eq!(presses.claim(1_000.0), None);
+        assert!(!presses.start(click));
+        assert_eq!(presses.held(click), None);
     }
 
+    /// A double-click's second press is the view's (`titleDoubleClick`), and
+    /// fullscreen has no window to move.
     #[test]
-    fn the_view_is_told_about_every_press_on_it_and_only_single_ones_drag() {
-        let ask = |drag, page| Some(Ask { drag, page });
-        assert_eq!(ask_the_view(1, true, false, true), ask(true, true));
-        // An inactive window: the page will not see the press itself.
-        assert_eq!(ask_the_view(1, true, false, false), ask(true, false));
-        // A double-click's second press is the view's (titleDoubleClick),
-        // and fullscreen has no window to move, but the view still pairs
-        // its mousedown with them.
-        assert_eq!(ask_the_view(2, true, false, true), ask(false, true));
-        assert_eq!(ask_the_view(3, true, false, true), ask(false, true));
-        assert_eq!(ask_the_view(1, true, true, true), ask(false, true));
-        // A traffic light never reaches the view.
-        assert_eq!(ask_the_view(1, false, false, true), None);
+    fn a_press_that_may_not_drag_never_does() {
+        let mut presses = Presses::new();
+        let press = presses.down("second click", Some(1_000.0), false);
+        assert_eq!(presses.claim(1_000.0), None);
+        assert!(!presses.start(press));
+        assert_eq!(presses.dragged(), None);
+    }
+
+    /// DeepSeek round 1, GPT round 4: an inactive window's first press never
+    /// reaches the page, so only the lights' room, which holds no control,
+    /// drags it, and in one press.
+    #[test]
+    fn only_the_lights_room_drags_an_inactive_window_by_itself() {
+        assert!(drags_natively(false, 0.0, 0.0));
+        assert!(drags_natively(false, 89.9, 59.9));
+        // Past the room: the sidebar's "rein" row, a header, a banner.
+        assert!(!drags_natively(false, 90.0, 30.0));
+        assert!(!drags_natively(false, 40.0, 60.0));
+        assert!(!drags_natively(false, 400.0, 30.0));
+        // A focused window's page decides every press itself.
+        assert!(!drags_natively(true, 40.0, 30.0));
+        let mut presses = Presses::new();
+        let press = down(&mut presses, "press", 1_000.0);
+        assert!(presses.start(press));
+        assert!(!presses.start(press), "once");
+        // The page's own request for it (WebKit gave it the first mouse after
+        // all) starts nothing more.
+        assert_eq!(presses.claim(1_000.0), None);
+        assert_eq!(presses.held(press), Some(&"press"));
+        let next = down(&mut presses, "next", 2_000.0);
+        assert!(!presses.start(press), "an older press's drag");
+        assert!(presses.start(next));
     }
 
     #[test]
@@ -386,28 +435,45 @@ mod tests {
         assert_eq!(press_wall_ms(1_000_000.0, f64::INFINITY, 500.0), None);
     }
 
-    /// DeepSeek round 3: the shell tries an approved press once more on the
-    /// first drag event, which covers an inactive window's first press whose
-    /// page never sees a move.
+    /// DeepSeek round 3: the shell tries a started press once more on the
+    /// first drag event, which covers a drag that did not take, whoever
+    /// started it.
     #[test]
-    fn an_approved_press_is_retried_once_on_a_drag_event() {
+    fn a_started_press_is_retried_once_on_a_drag_event() {
         let mut presses = Presses::new();
-        let press = presses.down("press");
-        // Not approved yet: a drag event does nothing.
+        let press = down(&mut presses, "press", 1_000.0);
+        // Not started yet: a drag event does nothing.
         assert_eq!(presses.dragged(), None);
-        assert_eq!(presses.approve(press), Some(&"press"));
+        assert_eq!(presses.claim(1_000.0), Some(press));
         assert_eq!(presses.dragged(), Some(press));
         assert_eq!(presses.dragged(), None, "once per press");
-        // Approving again (the page's own retry) does not re-arm it.
-        assert_eq!(presses.approve(press), Some(&"press"));
+        // A newer press starts over.
+        let next = down(&mut presses, "next", 2_000.0);
         assert_eq!(presses.dragged(), None);
-        // A newer press starts over; an answer for the old one approves nothing.
-        let next = presses.down("next");
-        assert_eq!(presses.approve(press), None);
-        assert_eq!(presses.dragged(), None);
-        assert_eq!(presses.approve(next), Some(&"next"));
+        assert!(presses.start(next));
+        assert_eq!(presses.dragged(), Some(next));
         presses.up();
         assert_eq!(presses.dragged(), None, "released");
+    }
+
+    /// The lights' room is the view's: the page keeps the same width free
+    /// for them and covers it with its empty drag region.
+    #[test]
+    fn the_lights_room_is_the_views() {
+        let css = include_str!("../../../ui/src/styles/quiet.css");
+        let widths: Vec<f64> = css
+            .lines()
+            .filter_map(|line| line.trim().strip_prefix("--chrome-inset-w:"))
+            .map(|value| {
+                value
+                    .trim()
+                    .trim_end_matches(';')
+                    .trim_end_matches("px")
+                    .parse()
+                    .expect("--chrome-inset-w in px")
+            })
+            .collect();
+        assert_eq!(widths, [LIGHTS_ROOM_WIDTH]);
     }
 
     /// The shell centres the lights on the view's header row, so the two

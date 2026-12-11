@@ -53,10 +53,11 @@ windows-sys = { version = "0.61.2", features = [
 ] }
 
 # The title bar (ADR-131, ADR-133): the double-click setting, the window drag
-# from a remembered mouse-down, and the traffic lights' measured inset. All
-# already in the tree through tao.
+# from a remembered mouse-down (run on the main queue), and the traffic
+# lights' measured inset. All already in the tree through tao.
 [target.'cfg(target_os = "macos")'.dependencies]
 block2 = "0.6.2"
+dispatch2 = { version = "0.3.1", default-features = false, features = ["std"] }
 objc2 = "0.6.5"
 objc2-app-kit = { version = "0.3.2", default-features = false, features = [
     "std",
