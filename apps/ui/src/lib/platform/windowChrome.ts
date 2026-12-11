@@ -271,6 +271,18 @@ function pressedAt(event: Event, now: number, view: Window | null): number {
   return age >= 0 && age <= PRESS_KEEP_MS ? now - age : now;
 }
 
+/**
+ * Whether a change may move what is under a press: an element entering or
+ * leaving the page, or one shown or hidden. Text changing inside an element
+ * (a streaming reply's words) is not watched at all.
+ */
+function movesLayout(record: MutationRecord): boolean {
+  if (record.type === "attributes") return true;
+  for (const node of record.addedNodes) if (node.nodeType === Node.ELEMENT_NODE) return true;
+  for (const node of record.removedNodes) if (node.nodeType === Node.ELEMENT_NODE) return true;
+  return false;
+}
+
 function isProbe(value: unknown): value is DragProbe {
   if (typeof value !== "object" || value === null) return false;
   const probe = value as Record<string, unknown>;
@@ -466,14 +478,7 @@ export function installWindowDrag(
   const changes =
     macos && typeof MutationObserver !== "undefined"
       ? new MutationObserver((records) => {
-          const moved = records.some(
-            (record) =>
-              record.type === "attributes" ||
-              [...record.addedNodes, ...record.removedNodes].some(
-                (node) => node.nodeType === Node.ELEMENT_NODE,
-              ),
-          );
-          if (moved) changedAt = Date.now();
+          if (records.some(movesLayout)) changedAt = Date.now();
         })
       : null;
   doc.addEventListener("mousedown", onMouseDown);
