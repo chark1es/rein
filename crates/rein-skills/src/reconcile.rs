@@ -3940,7 +3940,9 @@ printf '[\n {"name": "%s", "status": "installed", "path": "%s"}\n]\n' "$name" "$
             service.sync_now().await.unwrap().state,
             SkillSyncState::Synced
         );
-        let revision = (0..3).map(|_| a.set_off(false)).last().flatten();
+        a.set_off(false);
+        a.set_off(false);
+        let revision = a.set_off(false);
         service.library_sync_changed("user-a", true, revision);
         assert_eq!(service.library_sync_view().revision, Some(3));
         for key in ["sync_etag", "sync_last", crate::SYNC_PUSHED_KEY] {
