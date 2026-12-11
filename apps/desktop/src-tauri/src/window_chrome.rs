@@ -264,8 +264,7 @@ pub fn install_drag_monitor<R: Runtime>(window: &WebviewWindow<R>) -> Result<(),
         let ns_window = window.ns_window().map_err(|error| error.to_string())?;
         // SAFETY: Tauri hands out the window's live NSWindow; setup runs on
         // the main thread, which owns it.
-        let number = unsafe { &*ns_window.cast::<objc2_app_kit::NSWindow>() }.windowNumber();
-        macos::install_monitor(number)
+        macos::install_monitor(unsafe { &*ns_window.cast::<objc2_app_kit::NSWindow>() })
     }
     #[cfg(not(target_os = "macos"))]
     {
@@ -290,9 +289,13 @@ pub fn window_start_drag<R: Runtime>(window: WebviewWindow<R>) -> Result<(), Str
         let target = window.clone();
         window
             .run_on_main_thread(move || {
+                let Some(mtm) = objc2::MainThreadMarker::new() else {
+                    return;
+                };
                 if let Ok(ns_window) = target.ns_window() {
                     // SAFETY: as above; this closure runs on the main thread.
-                    macos::start_drag(unsafe { &*ns_window.cast::<objc2_app_kit::NSWindow>() });
+                    let ns_window = unsafe { &*ns_window.cast::<objc2_app_kit::NSWindow>() };
+                    macos::start_drag(ns_window, mtm);
                 }
             })
             .map_err(|error| error.to_string())
@@ -309,7 +312,7 @@ mod macos {
     use std::ptr::NonNull;
 
     use block2::RcBlock;
-    use objc2::rc::Retained;
+    use objc2::rc::{Retained, Weak};
     use objc2::runtime::AnyObject;
     use objc2::{MainThreadMarker, MainThreadOnly, Message};
     use objc2_app_kit::{
@@ -325,6 +328,21 @@ mod macos {
         static PRESS: RefCell<Option<Retained<NSEvent>>> = const { RefCell::new(None) };
         /// The local event monitor, kept for the app's lifetime.
         static MONITOR: RefCell<Option<Retained<AnyObject>>> = const { RefCell::new(None) };
+        /// The main window, compared by identity: a window number may not
+        /// exist yet before the window is first shown.
+        static MAIN: RefCell<Option<Weak<NSWindow>>> = const { RefCell::new(None) };
+    }
+
+    /// Whether `event` happened in the main window.
+    fn in_main_window(event: &NSEvent, mtm: MainThreadMarker) -> bool {
+        let Some(window) = event.window(mtm) else {
+            return false;
+        };
+        MAIN.with_borrow(|main| {
+            main.as_ref()
+                .and_then(Weak::load)
+                .is_some_and(|main| std::ptr::eq(&*main, &*window))
+        })
     }
 
     /// The close button's metrics in a window styled like the main one (an
@@ -374,8 +392,9 @@ mod macos {
         metrics
     }
 
-    pub fn install_monitor(main_window: isize) -> Result<(), String> {
+    pub fn install_monitor(main_window: &NSWindow) -> Result<(), String> {
         let mtm = MainThreadMarker::new().ok_or("not on the main thread")?;
+        MAIN.set(Some(Weak::new(main_window)));
         if MONITOR.with_borrow(Option::is_some) {
             return Ok(());
         }
@@ -383,7 +402,7 @@ mod macos {
             // SAFETY: AppKit hands the monitor a live event.
             let press = unsafe { event.as_ref() };
             let kind = press.r#type();
-            if kind == NSEventType::LeftMouseDown && press.windowNumber() == main_window {
+            if kind == NSEventType::LeftMouseDown && in_main_window(press, mtm) {
                 PRESS.set(Some(press.retain()));
                 first_press(press, mtm);
             } else if kind == NSEventType::LeftMouseUp {
@@ -428,7 +447,7 @@ mod macos {
     }
 
     /// Drags `window` with the remembered mouse-down, if it is still held.
-    pub fn start_drag(window: &NSWindow) {
+    pub fn start_drag(window: &NSWindow, mtm: MainThreadMarker) {
         // Cloned out first: the drag can run AppKit's loop, whose mouse-up
         // clears `PRESS` through the monitor.
         let Some(press) = PRESS.with_borrow(Clone::clone) else {
@@ -437,7 +456,10 @@ mod macos {
         if !primary_held(NSEvent::pressedMouseButtons()) {
             return;
         }
-        if press.windowNumber() != window.windowNumber() {
+        let same_window = press
+            .window(mtm)
+            .is_some_and(|pressed| std::ptr::eq(&*pressed, window));
+        if !same_window {
             return;
         }
         window.performWindowDragWithEvent(&press);
