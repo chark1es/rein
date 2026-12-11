@@ -34,7 +34,7 @@ verification builds in §8.
 | Daemon Windows | `reind-v<version>-x86_64-pc-windows-msvc.zip` |
 | Daemon, h4rn 1.x names | `h4rnd-v<version>-<target>.{tar.gz,zip}` for each target above: the same binary, named `h4rnd`, so `h4rnd update` on h4rn 1.x finds it (ADR-066) |
 | Android | `app-release.aab` (Play) and `app-release.apk` (GitHub release) |
-| iOS | `rein-<run>.ipa` when Apple signing secrets are present; the simulator compile always runs |
+| iOS | `rein-<run>.ipa` when Apple signing secrets are present; unsigned runs compile the simulator target instead |
 | Relay image | `ghcr.io/<owner>/rein-connect:<version>`, `:latest` and `:sha-<commit>` for `linux/amd64` and `linux/arm64` |
 | Manifests | `packaging-manifests.tar.gz` with winget, Homebrew cask and AUR files |
 | Checksums | `SHA256SUMS` covering every other asset, plus `SHA256SUMS.sig` when the updater key is set |
@@ -527,8 +527,8 @@ without the Admin role. "Collect the IPA" fails if any bundle in the IPA lacks
 replaced, create new App Store profiles for both App IDs (in Certificates,
 Identifiers & Profiles or through the API) and replace the two secrets. The App
 IDs `dev.spwnd.rein` and `dev.spwnd.rein.notifications` and the App Store
-Connect app record must exist first. The job always builds the
-simulator target, which compiles `apps/mobile/native/ios` (the Swift Keychain
+Connect app record must exist first. Unsigned runs build the simulator target
+instead of the signed archive; both compile `apps/mobile/native/ios` (the Swift Keychain
 plugin) through `apps/mobile/src-tauri/build.rs`. After `tauri ios init` it runs
 `scripts/mobile-ios-notifications.sh`, which adds the Notification Service
 Extension (`dev.spwnd.rein.notifications`) that words alerts in the phone's

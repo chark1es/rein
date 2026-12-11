@@ -1318,12 +1318,6 @@ mod tests {
     }
 
     #[test]
-    fn conflict_resolution_is_reachable() {
-        // A compile-time check that the protocol enum stays wired here.
-        let _ = rein_protocol::McpConflictResolution::KeepMine;
-    }
-
-    #[test]
     fn a_failed_revocation_is_an_internal_failure_not_not_found() {
         let storage = revoke_error(OAuthError::Storage("disk is full".into()));
         assert_eq!(storage.code, rein_protocol::ProtoErrorCode::Internal);

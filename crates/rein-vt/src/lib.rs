@@ -487,11 +487,6 @@ mod tests {
     }
 
     #[test]
-    fn crate_is_wired() {
-        assert_eq!(CRATE_NAME, "rein-vt");
-    }
-
-    #[test]
     fn snapshot_contains_visible_text_and_cursor() {
         let mut model = AlacrittyVt::new(40, 10);
         feed(&mut model, "hello\r\nworld");

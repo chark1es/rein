@@ -24,6 +24,12 @@ use tokio::sync::broadcast;
 const TURN_TIMEOUT: Duration = Duration::from_secs(60);
 
 fn fixture_binary() -> Option<PathBuf> {
+    if let Some(path) = std::env::var_os("REIN_AGY_FIXTURE") {
+        let path = PathBuf::from(path);
+        if path.is_file() {
+            return Some(path);
+        }
+    }
     static BINARY: OnceLock<Option<PathBuf>> = OnceLock::new();
     BINARY.get_or_init(build_fixture).clone()
 }

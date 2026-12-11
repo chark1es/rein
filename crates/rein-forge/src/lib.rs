@@ -476,11 +476,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn crate_is_wired() {
-        assert_eq!(CRATE_NAME, "rein-forge");
-    }
-
-    #[test]
     fn capability_matrix_is_complete() {
         let entries = capability_entries();
         assert_eq!(entries.len(), 6);

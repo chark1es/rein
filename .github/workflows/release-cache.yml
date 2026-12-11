@@ -66,6 +66,8 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1
+  # Desktop shell warm builds only need apps/ui/dist for tauri-build, not `tsc`.
+  REIN_SKIP_TYPECHECK: "1"
 
 jobs:
   # Same runners, targets and build command as release.yml's `daemon` and
@@ -99,20 +101,27 @@ jobs:
         with:
           target: ${{ contains(matrix.target, 'apple') && matrix.target || '' }}
           cache: false
-      - uses: Swatinem/rust-cache@v2
+      - id: rust-cache
+        uses: Swatinem/rust-cache@v2
         with:
           shared-key: release-${{ matrix.target }}
           save-if: ${{ github.ref == 'refs/heads/main' }}
+      # On an exact cache hit (unchanged lockfile) rust-cache skips saving and
+      # restoring already refreshed GitHub's 7-day LRU timer, so skip spending
+      # 6-12 minutes recompiling workspace crates that rust-cache discards.
+      # Pull requests to this workflow still build to verify the warm recipe.
       - name: Install cross toolchain
-        if: matrix.cross || matrix.musl
+        if: (github.event_name == 'pull_request' || steps.rust-cache.outputs.cache-hit != 'true') && (matrix.cross || matrix.musl)
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends gcc-aarch64-linux-gnu libc6-dev-arm64-cross musl-tools
       - name: Add Rust target
+        if: github.event_name == 'pull_request' || steps.rust-cache.outputs.cache-hit != 'true'
         run: rustup target add ${{ matrix.target }}
       # The release step's compiler variables, set the same way (empty when
       # unused) so the C dependencies' build scripts see the same values.
       - name: Build the daemon
+        if: github.event_name == 'pull_request' || steps.rust-cache.outputs.cache-hit != 'true'
         shell: bash
         env:
           CC_aarch64_unknown_linux_gnu: ${{ matrix.cross && 'aarch64-linux-gnu-gcc' || '' }}
@@ -148,25 +157,30 @@ jobs:
         with:
           target: ${{ matrix.target }}
           cache: false
-      - uses: Swatinem/rust-cache@v2
+      - id: rust-cache
+        uses: Swatinem/rust-cache@v2
         with:
           shared-key: desktop-${{ matrix.target }}
           workspaces: apps/desktop/src-tauri
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - uses: oven-sh/setup-bun@v2
+        if: github.event_name == 'pull_request' || steps.rust-cache.outputs.cache-hit != 'true'
         with:
           bun-version: 1.4.4
       - uses: actions/setup-python@v5
+        if: github.event_name == 'pull_request' || steps.rust-cache.outputs.cache-hit != 'true'
         with:
           python-version: "3.12"
-      - run: bun install --frozen-lockfile
+      - if: github.event_name == 'pull_request' || steps.rust-cache.outputs.cache-hit != 'true'
+        run: bun install --frozen-lockfile
       - name: Install Linux bundle dependencies
-        if: runner.os == 'Linux'
+        if: (github.event_name == 'pull_request' || steps.rust-cache.outputs.cache-hit != 'true') && runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf
       - name: Stage a placeholder sidecar
+        if: github.event_name == 'pull_request' || steps.rust-cache.outputs.cache-hit != 'true'
         shell: bash
         env:
           TARGET: ${{ matrix.target }}
@@ -178,11 +192,13 @@ jobs:
       # The release config without secrets; the release's own differs only in
       # values the rein shell crate (never cached) embeds.
       - name: Generate the release Tauri config
+        if: github.event_name == 'pull_request' || steps.rust-cache.outputs.cache-hit != 'true'
         shell: bash
         run: bash packaging/scripts/generate-tauri-config.sh
       # `tauri build` as tauri-action runs it, minus the bundling: the CLI
       # passes the same cargo profile, target and features.
       - name: Build the desktop shell
+        if: github.event_name == 'pull_request' || steps.rust-cache.outputs.cache-hit != 'true'
         shell: bash
         run: |
           bun run --cwd apps/desktop tauri build \

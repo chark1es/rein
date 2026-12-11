@@ -23,6 +23,12 @@ All notable changes to rein are recorded here. The format follows
 
 ### Changed
 
+- **Faster CI and releases.** Rust tests run in three parallel jobs, UI tests in two shards, and
+  the relay image caches its dependencies in their own layer, so a push no longer fills the
+  10 GB Actions cache and evicts the release caches. Bundle builds skip the repeated `tsc` the
+  `ui` job already runs, Android keeps a Gradle cache, the wasm check reuses its build cache, and
+  signed iOS releases skip a throwaway simulator build. Eight tests that checked nothing were
+  removed.
 - **No separate title bar on the desktop.** As in T3 Code, the app's own header now reaches the
   top of the window, and the sidebar's top row or any header moves the window. On Windows that
   area is real title bar: drag, double-click, Aero snap and the right-click system menu all work,

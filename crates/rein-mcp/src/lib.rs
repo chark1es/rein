@@ -83,11 +83,6 @@ pub const DEFAULT_TOKEN_TTL: std::time::Duration = std::time::Duration::from_sec
 #[cfg(test)]
 mod tests {
     #[test]
-    fn crate_is_wired() {
-        assert_eq!(super::CRATE_NAME, "rein-mcp");
-    }
-
-    #[test]
     fn negotiation_prefers_the_client_revision_when_supported() {
         assert_eq!(
             super::negotiate_protocol_version(Some("2025-03-26")),

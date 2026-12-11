@@ -11,10 +11,47 @@ FROM rust:bookworm AS builder
 
 WORKDIR /src
 
-# Only the workspace inputs are copied. `Cargo.lock` is required so the image
-# is reproducible; `.dockerignore` keeps `target/` and the UI out of context.
+# Copy workspace manifests first so the third-party dependency layer stays
+# cached across source-only edits to crates/. `.dockerignore` keeps `target/`
+# and the UI out of context.
 COPY Cargo.toml Cargo.lock rust-toolchain.toml rustfmt.toml ./
-COPY crates ./crates
+COPY crates/rein-connect/Cargo.toml crates/rein-connect/Cargo.toml
+COPY crates/rein-core/Cargo.toml crates/rein-core/Cargo.toml
+COPY crates/rein-daemon/Cargo.toml crates/rein-daemon/Cargo.toml
+COPY crates/rein-forge/Cargo.toml crates/rein-forge/Cargo.toml
+COPY crates/rein-harness/Cargo.toml crates/rein-harness/Cargo.toml
+COPY crates/rein-mcp/Cargo.toml crates/rein-mcp/Cargo.toml
+COPY crates/rein-memory/Cargo.toml crates/rein-memory/Cargo.toml
+COPY crates/rein-meter/Cargo.toml crates/rein-meter/Cargo.toml
+COPY crates/rein-protocol/Cargo.toml crates/rein-protocol/Cargo.toml
+COPY crates/rein-proxy/Cargo.toml crates/rein-proxy/Cargo.toml
+COPY crates/rein-skills/Cargo.toml crates/rein-skills/Cargo.toml
+COPY crates/rein-test-fixtures/Cargo.toml crates/rein-test-fixtures/Cargo.toml
+COPY crates/rein-transport/Cargo.toml crates/rein-transport/Cargo.toml
+COPY crates/rein-transport-wasm/Cargo.toml crates/rein-transport-wasm/Cargo.toml
+COPY crates/rein-vt/Cargo.toml crates/rein-vt/Cargo.toml
+
+# Pre-build rein-connect's third-party dependencies against empty stubs.
+# Removing the stub workspace artifacts afterwards guarantees Cargo compiles
+# the real sources once copied in below.
+RUN for dir in crates/*; do \
+      mkdir -p "$dir/src" && : > "$dir/src/lib.rs"; \
+    done \
+    && printf 'fn main() {}\n' > crates/rein-connect/src/main.rs \
+    && printf 'fn main() {}\n' > crates/rein-daemon/src/main.rs \
+    && mkdir -p crates/rein-mcp/src/bin crates/rein-test-fixtures/src/bin \
+    && printf 'fn main() {}\n' > crates/rein-mcp/src/bin/mcp_fixture.rs \
+    && printf 'fn main() {}\n' > crates/rein-test-fixtures/src/bin/agy_fixture.rs \
+    && cargo build --release --locked -p rein-connect \
+    && rm -rf target/release/rein-connect target/release/rein-connect.d \
+              target/release/deps/rein_connect* target/release/deps/librein_* \
+              target/release/.fingerprint/rein-* \
+              crates/rein-protocol/src crates/rein-skills/src crates/rein-connect/src
+
+# Copy only the workspace crates rein-connect compiles (protocol, skills, connect).
+COPY crates/rein-protocol ./crates/rein-protocol
+COPY crates/rein-skills ./crates/rein-skills
+COPY crates/rein-connect ./crates/rein-connect
 
 RUN cargo build --release --locked -p rein-connect
 

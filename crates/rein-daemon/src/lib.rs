@@ -765,11 +765,6 @@ mod tests {
     }
 
     #[test]
-    fn version_is_not_empty() {
-        assert!(!super::version().is_empty());
-    }
-
-    #[test]
     fn a_direct_pairing_honours_requested_scopes() {
         // Previously `--scope` was dropped and a direct pairing was always full.
         assert_eq!(

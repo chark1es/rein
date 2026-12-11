@@ -85,8 +85,18 @@ jobs:
               - *rust
               - 'apps/ui/src/gen/**'
               - 'scripts/check-bindings.sh'
+            # rein-transport-wasm depends only on rein-transport and
+            # rein-protocol; edits to other crates cannot change the wasm output.
             wasm:
-              - *rust
+              - *ci
+              - 'crates/rein-transport-wasm/**'
+              - 'crates/rein-transport/**'
+              - 'crates/rein-protocol/**'
+              - 'crates/*/Cargo.toml'
+              - 'Cargo.toml'
+              - 'Cargo.lock'
+              - 'rust-toolchain.toml'
+              - '.cargo/**'
               - 'apps/ui/src/gen/transport-wasm/**'
               - 'scripts/wasm.sh'
             # apps/ui is one bun workspace member; any manifest or the lockfile
@@ -141,9 +151,14 @@ jobs:
               - 'scripts/**'
               - 'deploy/*.yml'
             # Everything deploy/Dockerfile copies, plus the Dockerfile itself.
+            # rein-connect depends only on rein-protocol and rein-skills, so
+            # source edits in sibling crates cannot affect the relay image.
             docker:
               - *ci
-              - 'crates/**'
+              - 'crates/rein-connect/**'
+              - 'crates/rein-protocol/**'
+              - 'crates/rein-skills/**'
+              - 'crates/*/Cargo.toml'
               - 'Cargo.toml'
               - 'Cargo.lock'
               - 'rust-toolchain.toml'
@@ -207,34 +222,37 @@ jobs:
       - run: cargo clippy --workspace --all-targets -- -D warnings
 
   # nextest runs every test binary's tests in one parallel pool instead of one
-  # binary after another. It runs the same unit and integration tests as
-  # `cargo test --workspace` (and skips the same `#[ignore]`d ones), but not
-  # doctests, so those run with `cargo test --doc` after it. Its `ci` profile
-  # (.config/nextest.toml) kills a test that hangs. The suite also regenerates
-  # the TypeScript bindings, so this job checks them too; the `bindings` gate
-  # covers every Rust change plus hand edits under apps/ui/src/gen.
-  rust-test:
-    name: Rust test and bindings
+  # binary after another. Split into three parallel jobs so the ~215k-LOC
+  # `rein-daemon` crate does not sit on the critical path behind every other
+  # crate and behind its own 28 integration test binaries:
+  #   1. `rust-test-crates`             all non-daemon workspace crates, doctests
+  #                                     and generated TypeScript bindings
+  #   2. `rust-test-daemon-unit`        rein-daemon lib/bin unit tests and doctests
+  #                                     (saves `shared-key: debug` on main: its
+  #                                     deps + dev-deps cover the whole workspace)
+  #   3. `rust-test-daemon-integration` rein-daemon integration tests, with
+  #                                     `agy-fixture` prebuilt once instead of
+  #                                     rebuilt per nextest process
+  rust-test-crates:
+    name: Rust crates and bindings
     needs: changes
     if: ${{ !cancelled() && needs.changes.outputs.bindings != 'false' }}
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
       - uses: actions-rust-lang/setup-rust-toolchain@v1
         with:
           cache: false
-      # Saved from main under `debug`; connect-postgres builds a subset of the
-      # same debug test build and restores this entry.
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: debug
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          save-if: false
       - uses: taiki-e/install-action@cfdb7ed4ccc7c7dce37759eae89dc5674b469b39 # v2.90.3
         with:
           tool: cargo-nextest@0.9.151
-      - run: cargo nextest run --workspace --locked --profile ci
-      - run: cargo test --workspace --locked --doc
+      - run: cargo nextest run --workspace --exclude rein-daemon --locked --profile ci
+      - run: cargo test --workspace --exclude rein-daemon --locked --doc
       # rein-protocol's `bindings` test, which nextest just ran, regenerates
       # apps/ui/src/gen. Any change it left behind means the committed
       # bindings are stale (what scripts/check-bindings.sh checks locally).
@@ -246,6 +264,60 @@ jobs:
             echo "::error::Generated TypeScript bindings are out of date. Run 'cargo test -p rein-protocol' and commit the result."
             exit 1
           fi
+
+  rust-test-daemon-unit:
+    name: Rust daemon unit tests
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.rust != 'false' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions-rust-lang/setup-rust-toolchain@v1
+        with:
+          cache: false
+      # Saved from main under `debug`; rust-test-crates,
+      # rust-test-daemon-integration and connect-postgres restore this entry.
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: debug
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - uses: taiki-e/install-action@cfdb7ed4ccc7c7dce37759eae89dc5674b469b39 # v2.90.3
+        with:
+          tool: cargo-nextest@0.9.151
+      - run: cargo nextest run -p rein-daemon --lib --bins --locked --profile ci
+      - run: cargo test -p rein-daemon --locked --doc
+
+  rust-test-daemon-integration:
+    name: Rust daemon integration tests
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.rust != 'false' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions-rust-lang/setup-rust-toolchain@v1
+        with:
+          cache: false
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: debug
+          save-if: false
+      - uses: taiki-e/install-action@cfdb7ed4ccc7c7dce37759eae89dc5674b469b39 # v2.90.3
+        with:
+          tool: cargo-nextest@0.9.151
+      # nextest runs each test in its own process, so without a prebuilt path
+      # all 27 ACP fixture tests each invoke `cargo build` and contend on its
+      # lock. Build the fixture once here and pass it via REIN_AGY_FIXTURE.
+      - name: Build ACP test fixture once
+        run: |
+          cargo build --locked -p rein-test-fixtures --bin agy-fixture
+          bin="${GITHUB_WORKSPACE}/target/debug/agy-fixture"
+          [[ -x "${bin}" ]] || { echo "missing agy-fixture at ${bin}" >&2; exit 1; }
+          echo "REIN_AGY_FIXTURE=${bin}" >> "${GITHUB_ENV}"
+      # `--test '*'` selects only the integration test binaries; `--tests`
+      # would also rebuild and rerun the lib/bin unit tests the job above runs.
+      - run: cargo nextest run -p rein-daemon --test '*' --locked --profile ci
 
   # The close path's Windows fallback (a cloned console handle) and the `.cmd`
   # shim spawns only run on Windows, so their unit tests get their own job
@@ -268,10 +340,16 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - run: cargo test -p rein-daemon --lib terminal::session
-      # Harness CLIs installed as `.cmd` shims (npm, Antigravity) must start
-      # with their arguments intact from a folder with a space in its name.
-      - run: cargo test -p rein-harness --lib windows_cmd_shim
+      - uses: taiki-e/install-action@cfdb7ed4ccc7c7dce37759eae89dc5674b469b39 # v2.90.3
+        with:
+          tool: cargo-nextest@0.9.151
+      # Run both Windows-only unit test groups in a single Cargo invocation so
+      # rein-harness compiles alongside rein-daemon with unified features instead
+      # of sequentially after it.
+      - run: >-
+          cargo nextest run --locked --profile ci
+          -p rein-daemon -p rein-harness --lib
+          -E '(package(rein-daemon) & test(terminal::session)) | (package(rein-harness) & test(windows_cmd_shim))'
 
   wasm:
     name: Browser transport wasm is current
@@ -288,12 +366,15 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
+      # Built from source on purpose: the prebuilt release binary of the same
+      # version emits different bytes, so the committed wasm would never match.
+      # rust-cache keeps ~/.cargo/bin, so a warm run skips the build.
       - name: Install the pinned wasm-bindgen CLI
         run: cargo install wasm-bindgen-cli --version "$(scripts/wasm.sh version)" --locked
       - run: scripts/wasm.sh check
 
   ui:
-    name: UI (typecheck, lint, test, build)
+    name: UI (typecheck, lint, build)
     needs: changes
     if: ${{ !cancelled() && needs.changes.outputs.ui != 'false' }}
     runs-on: ubuntu-latest
@@ -306,8 +387,10 @@ jobs:
       - run: bun install --frozen-lockfile
       - run: bun run --cwd apps/ui typecheck
       - run: bun run --cwd apps/ui lint
-      - run: bun run --cwd apps/ui test
+      # `typecheck` just ran `tsc --noEmit`; skip repeating it inside `build`.
       - run: bun run --cwd apps/ui build
+        env:
+          REIN_SKIP_TYPECHECK: "1"
       # Startup bundle budget (ADR-114): fails when what index.html loads grows past it.
       - run: bun run --cwd apps/ui bundle:check
       # The website embeds the UI's mock build as its live demo.
@@ -315,6 +398,24 @@ jobs:
       - run: bun run --cwd apps/site build
       # The image the compose files run the website from.
       - run: docker build -f deploy/site.Dockerfile -t rein/site:ci .
+
+  ui-test:
+    name: UI tests (${{ matrix.shard }}/2)
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.ui != 'false' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.4
+      - run: bun install --frozen-lockfile
+      - run: bun run --cwd apps/ui test -- --shard=${{ matrix.shard }}/2
 
   connect-postgres:
     name: Connect Postgres integration tests
@@ -348,16 +449,16 @@ jobs:
         with:
           shared-key: debug
           save-if: false
-      # The `#[ignore]`d suites that need only Postgres. The OrbitID-backed
-      # suites (`orbitid`, and the daemon `remote` test) cannot run here; see
-      # docs/release.md.
-      - run: cargo test -p rein-connect --test postgres --test skills -- --ignored --test-threads=1
-      # The daemon relay paths against an in-process rein-connect on this
-      # Postgres, with sessions minted through the relay's own store instead of
-      # an OIDC device grant. Covers relay-only MCP sharing with revocation and
-      # relay pairing that waits for the host's SAS confirmation. The full
-      # OrbitID e2e remains `scripts/test-remote.sh`.
-      - run: cargo test -p rein-daemon --test relay_ci -- --ignored --test-threads=1
+      # The `#[ignore]`d suites that need only Postgres: rein-connect's
+      # `postgres` and `skills` suites plus rein-daemon's `relay_ci` suite
+      # (in-process rein-connect with sessions minted through its own store;
+      # full OrbitID e2e remains `scripts/test-remote.sh`). Running them in one
+      # Cargo invocation unifies features once instead of recompiling
+      # rein-protocol, rein-skills and rein-connect twice.
+      - run: >-
+          cargo test --locked -p rein-connect -p rein-daemon
+          --test postgres --test skills --test relay_ci
+          -- --ignored --test-threads=1
 
   tauri-desktop:
     name: Tauri desktop crate tests
@@ -396,9 +497,12 @@ jobs:
           bun-version: 1.4.4
       - run: bun install --frozen-lockfile
       # Also publish and verify the real interface the phone embeds, so the
-      # inline-script check and the 50 MB cap see the actual build.
+      # inline-script check and the 50 MB cap see the actual build. TypeScript
+      # is checked in the `ui` job whenever apps/ui/** changes.
       - name: Build the interface
         run: bun run --cwd apps/ui build
+        env:
+          REIN_SKIP_TYPECHECK: "1"
       - run: bash packaging/scripts/test-ota-publish.sh
         env:
           REIN_OTA_REAL_DIST: apps/ui/dist
@@ -430,6 +534,19 @@ jobs:
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version: 1.4.4
+      # Cache the Gradle wrapper distribution and downloaded Maven modules from
+      # main; PRs and release.yml restore this entry read-only so they do not
+      # churn the 10 GB cache budget.
+      - name: Restore Gradle cache
+        id: gradle-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.gradle/wrapper/dists
+            ~/.gradle/caches/modules-2
+          key: gradle-android-${{ runner.os }}-${{ hashFiles('apps/mobile/native/android/**', 'apps/mobile/src-tauri/Cargo.lock') }}
+          restore-keys: |
+            gradle-android-${{ runner.os }}-
       - name: Install Android SDK packages
         run: |
           yes | sdkmanager --licenses >/dev/null
@@ -444,12 +561,29 @@ jobs:
       - name: Resolve Maven Central through Google's mirror
         run: scripts/gradle-maven-mirror.sh
       - run: scripts/mobile-android.sh build
+        env:
+          REIN_SKIP_TYPECHECK: "1"
       # The app's JVM unit tests: the alert wording, and PushResourcesTest,
       # which fails when a language misses an alert string, a plural quantity
       # or a %d. They run in the project the build just generated, on the
       # same Gradle home, daemon and compiled flavor, so the only new
       # download is JUnit and no Rust is rebuilt. A failing test fails the job.
       - run: scripts/mobile-android.sh test
+      - name: Stop Gradle daemon before caching
+        if: github.ref == 'refs/heads/main' && steps.gradle-cache.outputs.cache-hit != 'true'
+        run: |
+          if [[ -x apps/mobile/src-tauri/gen/android/gradlew ]]; then
+            (cd apps/mobile/src-tauri/gen/android && ./gradlew --stop) || true
+          fi
+          rm -f ~/.gradle/caches/modules-2/modules-2.lock
+      - name: Save Gradle cache
+        if: github.ref == 'refs/heads/main' && steps.gradle-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.gradle/wrapper/dists
+            ~/.gradle/caches/modules-2
+          key: gradle-android-${{ runner.os }}-${{ hashFiles('apps/mobile/native/android/**', 'apps/mobile/src-tauri/Cargo.lock') }}
       - name: Upload the unit test report
         if: failure()
         uses: actions/upload-artifact@v4
@@ -477,14 +611,44 @@ jobs:
         with:
           bun-version: 1.4.4
       - run: bun install --frozen-lockfile
-      # The alert words and their rules are plain Foundation, so they run as a
-      # host Swift package; the plural tests need Darwin's .stringsdict support.
-      - run: swift test --package-path apps/mobile/native/ios-notifications
-      # The widget's snapshot model is plain Foundation too (ADR-118).
-      - run: swift test --package-path apps/mobile/native/ios-widgets
-      # Simulator builds need no Apple credentials and are therefore the part
-      # CI can verify. TestFlight signing requirements are in docs/mobile.md.
-      - run: bun run --cwd apps/mobile tauri ios init --ci
+      # The two Foundation Swift packages (alert wording with Darwin's
+      # .stringsdict plurals, and the widget snapshot model, ADR-118) and
+      # `tauri ios init` operate on disjoint trees; run them in parallel so
+      # they do not add ~140s serially before the simulator build.
+      - name: Run Swift package tests and initialise the iOS project
+        run: |
+          log_dir="$(mktemp -d)"
+          trap 'rm -rf "${log_dir}"' EXIT
+
+          swift test --package-path apps/mobile/native/ios-notifications \
+            >"${log_dir}/notifications.log" 2>&1 &
+          pid_notif=$!
+
+          swift test --package-path apps/mobile/native/ios-widgets \
+            >"${log_dir}/widgets.log" 2>&1 &
+          pid_widgets=$!
+
+          bun run --cwd apps/mobile tauri ios init --ci \
+            >"${log_dir}/init.log" 2>&1 &
+          pid_init=$!
+
+          status=0
+          wait "${pid_notif}" || status=1
+          echo "::group::swift test (ios-notifications)"
+          cat "${log_dir}/notifications.log"
+          echo "::endgroup::"
+
+          wait "${pid_widgets}" || status=1
+          echo "::group::swift test (ios-widgets)"
+          cat "${log_dir}/widgets.log"
+          echo "::endgroup::"
+
+          wait "${pid_init}" || status=1
+          echo "::group::tauri ios init"
+          cat "${log_dir}/init.log"
+          echo "::endgroup::"
+
+          exit "${status}"
       # Adds the Notification Service Extension target to the generated
       # project, so the simulator build compiles it too (ADR-055), and the
       # widget extension (ADR-118), which a release adds only once its App ID
@@ -495,6 +659,8 @@ jobs:
       # Replaces the template's scaffold app icon with rein's.
       - run: scripts/mobile-ios-icons.sh
       - run: bun run --cwd apps/mobile tauri ios build --debug --ci --target aarch64-sim
+        env:
+          REIN_SKIP_TYPECHECK: "1"
 
   packaging:
     name: Packaging config (Helm, actionlint, scripts)
@@ -602,10 +768,13 @@ jobs:
       - changes
       - rust-fmt
       - rust-clippy
-      - rust-test
+      - rust-test-crates
+      - rust-test-daemon-unit
+      - rust-test-daemon-integration
       - rust-windows-terminal
       - wasm
       - ui
+      - ui-test
       - connect-postgres
       - tauri-desktop
       - mobile-android
@@ -628,11 +797,14 @@ jobs:
             | {
                 "rust-fmt": "rust",
                 "rust-clippy": "rust",
-                "rust-test": "bindings",
+                "rust-test-crates": "bindings",
+                "rust-test-daemon-unit": "rust",
+                "rust-test-daemon-integration": "rust",
                 "rust-windows-terminal": "rust",
                 "connect-postgres": "rust",
                 "wasm": "wasm",
                 "ui": "ui",
+                "ui-test": "ui",
                 "tauri-desktop": "desktop",
                 "mobile-android": "android",
                 "mobile-ios": "ios",
