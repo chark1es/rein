@@ -20,13 +20,15 @@ All notable changes to rein are recorded here. The format follows
   reinstall it, it follows the choices made while it was gone.
 - **One switch for it all.** Settings → Account → **Sync skills and MCP servers** turns sync on
   or off for your whole account (on by default). While it is off nothing is sent or fetched, and
-  rein-connect decides it, not a notice that might not arrive: each computer asks right before
-  every upload, the upload carries the answer, and rein-connect refuses one that was answered
-  before the switch went off and stores nothing more. A download that was on its way when the
-  switch went off is not applied, and the status says sync is off. Each computer keeps the
-  skills it has. The switch saves on its own and never touches "Require approval for new
+  rein-connect decides it, not a notice that might not arrive: each sync asks once, the upload
+  carries the answer, and rein-connect refuses one that was answered before the switch went off
+  and stores nothing more from it, not even a conflict. Every download says which answer it
+  belongs to and is used only if that is the one the computer got, so nothing rein-connect read
+  after the switch went off is ever applied, and the status says sync is off. Each computer keeps
+  the skills it has. The switch saves on its own and never touches "Require approval for new
   devices"; a change still waiting when you sign out or into another account is dropped, never
-  sent to that account. Until rein-connect is updated, Settings says the switch needs that
+  sent to that account. Signing in to another account syncs that account from its beginning,
+  whatever the last one's switch said. Until rein-connect is updated, Settings says the switch needs that
   update instead of offering one that would not stick.
 
 ### Changed
