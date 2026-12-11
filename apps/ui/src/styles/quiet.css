@@ -8086,31 +8086,18 @@ html.q-scanning #root {
   > .q-device-notice-row:first-child {
   min-height: var(--header-height);
 }
-/* With the sidebar closed, that banner starts at (or just after the rail
-   at) the window's left edge, under the macOS traffic lights: it starts
-   after them, as the header row does. */
+/* With the sidebar closed, that banner starts at the window's left edge
+   (the collapsed rail sits below the banners), under the macOS traffic
+   lights: it starts after them. */
 [data-chrome="inset"]:not([data-fullscreen])
-  .q-app:has(.q-side-rail)
-  [data-slot="resizable-panel"]
-  > .q-device-notice:first-child
-  > .q-device-notice-row:first-child {
-  padding-left: max(16px, calc(var(--chrome-inset-w) - 49px));
-}
-[data-chrome="inset"]:not([data-fullscreen])
-  .q-app:has(.q-side-rail)
-  [data-slot="resizable-panel"]
-  > .q-banner:first-child {
-  margin-left: max(12px, calc(var(--chrome-inset-w) - 49px));
-}
-[data-chrome="inset"]:not([data-fullscreen])
-  .q-app:not(:has(.q-side, .q-side-rail))
+  .q-app:not(:has(.q-side))
   [data-slot="resizable-panel"]
   > .q-device-notice:first-child
   > .q-device-notice-row:first-child {
   padding-left: var(--chrome-inset-w);
 }
 [data-chrome="inset"]:not([data-fullscreen])
-  .q-app:not(:has(.q-side, .q-side-rail))
+  .q-app:not(:has(.q-side))
   [data-slot="resizable-panel"]
   > .q-banner:first-child {
   margin-left: var(--chrome-inset-w);
