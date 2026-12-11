@@ -29,8 +29,9 @@ All notable changes to rein are recorded here. The format follows
   devices"; a change still waiting when you sign out or into another account is dropped, never
   sent to that account. Each sync runs as the rein-connect session it started with: if you sign
   out or into another account while it runs, it stops, and nothing it was sending goes to the new
-  account, not even on a retry. Signing out or into another account starts skill sync over: the
-  new account syncs from its beginning, whatever the last one's switch said. Until rein-connect is
+  account, not even on a retry. Signing out, into another account, or in again starts skill sync
+  over: the new sign-in syncs from its beginning, whatever the last one's switch said. Turning
+  sync off and on again in the middle of a sync no longer sends its skills a second time. Until rein-connect is
   updated, Settings says the switch needs that update instead of offering one that would not
   stick.
 - **One full re-sync after this update.** The first time each computer runs this version, it
