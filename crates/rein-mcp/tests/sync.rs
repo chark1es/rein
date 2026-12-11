@@ -1,0 +1,582 @@
+//! MCP sync between machines (ADR-136), end to end inside one process.
+//!
+//! Each "machine" is a real hub over its own SQLite registry and secret
+//! store, with its own X25519 key. They talk through [`FakeRelay`], an
+//! in-memory rein-connect that keeps the relay's rules (revisions, one name
+//! per account, packets only for a stored revision and an approved machine,
+//! needs). The Postgres-backed relay is covered in rein-connect's tests.
+
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex};
+
+use async_trait::async_trait;
+use chrono::Utc;
+use rein_mcp::hub::McpHub;
+use rein_mcp::registry::{RegistryStore, SqliteRegistry};
+use rein_mcp::secrets::{MemorySecretStore, SecretStore};
+use rein_mcp::sync::{McpSync, McpSyncApi, SyncAccount, SyncDevice, SyncError};
+use rein_mcp::upstream::UpstreamLimits;
+use rein_protocol::library_sync::LibrarySwitch;
+use rein_protocol::{
+    HostId, McpEnabledMatrix, McpPacketNeed, McpSealedPacket, McpSecretInput, McpServerInput,
+    McpServerStatusKind, McpSyncAck, McpSyncConflictKind, McpSyncEntry, McpSyncPull,
+    McpSyncPullResponse, McpSyncPush, McpSyncPushResponse, McpSyncRefusal, McpSyncResolution,
+    McpSyncState, McpTransportInput,
+};
+
+const USER: &str = "user-1";
+
+#[derive(Default)]
+struct Relay {
+    seq: i64,
+    /// server id -> (entry, seq)
+    entries: BTreeMap<String, (McpSyncEntry, i64)>,
+    /// (server id, recipient) -> (packet, seq)
+    packets: BTreeMap<(String, String), (McpSealedPacket, i64)>,
+    /// Approved daemons: device id -> (name, key).
+    devices: BTreeMap<String, (String, [u8; 32])>,
+    on: bool,
+    revision: i64,
+    /// Served with the next pull, on top of what is stored (a replay).
+    replay: Vec<McpSyncEntry>,
+    replay_packets: Vec<McpSealedPacket>,
+    pushes: u32,
+}
+
+impl Relay {
+    fn push(&mut self, device: &str, request: McpSyncPush) -> McpSyncPushResponse {
+        self.pushes += 1;
+        let mut acks = Vec::new();
+        for mut entry in request.entries {
+            let stored = self.entries.get(&entry.server_id).map(|(entry, _)| entry.clone());
+            if let Some(stored) = &stored
+                && entry.revision <= stored.revision
+            {
+                let same = stored.revision == entry.revision && stored.version == entry.version;
+                acks.push(McpSyncAck {
+                    server_id: entry.server_id.clone(),
+                    revision: entry.revision,
+                    accepted: same,
+                    refusal: (!same).then_some(McpSyncRefusal::Stale),
+                    stored_revision: Some(stored.revision),
+                    stored_server_id: None,
+                    stored_version: None,
+                });
+                continue;
+            }
+            if !entry.deleted
+                && let Some((other, _)) = self.entries.values().find(|(other, _)| {
+                    !other.deleted && other.name == entry.name && other.server_id != entry.server_id
+                })
+            {
+                acks.push(McpSyncAck {
+                    server_id: entry.server_id.clone(),
+                    revision: entry.revision,
+                    accepted: false,
+                    refusal: Some(McpSyncRefusal::NameTaken),
+                    stored_revision: Some(other.revision),
+                    stored_server_id: Some(other.server_id.clone()),
+                    stored_version: Some(other.version.clone()),
+                });
+                continue;
+            }
+            self.seq += 1;
+            entry.updated_by = Some(device.to_owned());
+            acks.push(McpSyncAck {
+                server_id: entry.server_id.clone(),
+                revision: entry.revision,
+                accepted: true,
+                refusal: None,
+                stored_revision: None,
+                stored_server_id: None,
+                stored_version: None,
+            });
+            // A new revision makes every older packet useless.
+            self.packets
+                .retain(|(server, _), (packet, _)| *server != entry.server_id || packet.revision >= entry.revision);
+            self.entries.insert(entry.server_id.clone(), (entry, self.seq));
+        }
+        let mut stored = 0;
+        for mut packet in request.packets {
+            let current = self.entries.get(&packet.server_id).map(|(entry, _)| entry);
+            let fits = current.is_some_and(|entry| {
+                !entry.deleted && entry.revision == packet.revision && entry.version == packet.version
+            });
+            if !fits || !self.devices.contains_key(&packet.recipient_device_id) {
+                continue;
+            }
+            packet.sender_device_id = device.to_owned();
+            self.seq += 1;
+            self.packets.insert(
+                (packet.server_id.clone(), packet.recipient_device_id.clone()),
+                (packet, self.seq),
+            );
+            stored += 1;
+        }
+        McpSyncPushResponse {
+            acks,
+            packets_stored: stored,
+            etag: Some(self.seq.to_string()),
+            server_time: Utc::now(),
+        }
+    }
+
+    fn pull(&mut self, device: &str, request: McpSyncPull) -> McpSyncPullResponse {
+        let since: i64 = request.since.as_deref().and_then(|s| s.parse().ok()).unwrap_or(0);
+        let mut entries: Vec<(i64, McpSyncEntry)> = self
+            .entries
+            .values()
+            .filter(|(_, seq)| *seq > since)
+            .map(|(entry, seq)| (*seq, entry.clone()))
+            .collect();
+        entries.sort_by_key(|(seq, _)| *seq);
+        let mut entries: Vec<McpSyncEntry> = entries.into_iter().map(|(_, entry)| entry).collect();
+        entries.append(&mut self.replay);
+        let mut packets: Vec<McpSealedPacket> = self
+            .packets
+            .values()
+            .filter(|(packet, seq)| {
+                packet.recipient_device_id == device
+                    && (*seq > since || request.waiting.contains(&packet.server_id))
+            })
+            .map(|(packet, _)| packet.clone())
+            .collect();
+        packets.append(&mut self.replay_packets);
+        let mut needs = Vec::new();
+        for (entry, _) in self.entries.values() {
+            if entry.deleted {
+                continue;
+            }
+            for recipient in self.devices.keys() {
+                if entry.updated_by.as_deref() == Some(recipient.as_str()) {
+                    continue;
+                }
+                let has = self
+                    .packets
+                    .get(&(entry.server_id.clone(), recipient.clone()))
+                    .is_some_and(|(packet, _)| packet.revision == entry.revision);
+                if !has {
+                    needs.push(McpPacketNeed {
+                        server_id: entry.server_id.clone(),
+                        revision: entry.revision,
+                        version: entry.version.clone(),
+                        recipient_device_id: recipient.clone(),
+                    });
+                }
+            }
+        }
+        McpSyncPullResponse {
+            entries,
+            packets,
+            needs,
+            etag: Some(self.seq.max(since).to_string()),
+            server_time: Utc::now(),
+            library_sync: Some(rein_protocol::LibrarySyncResponse {
+                library_sync: true,
+                revision: self.revision,
+            }),
+        }
+    }
+}
+
+struct Api {
+    relay: Arc<Mutex<Relay>>,
+    device: String,
+    session: Mutex<Option<String>>,
+}
+
+#[async_trait]
+impl McpSyncApi for Api {
+    fn session(&self) -> Option<String> {
+        self.session.lock().unwrap().clone()
+    }
+
+    fn account(&self, session: &str) -> Option<SyncAccount> {
+        (self.session().as_deref() == Some(session)).then(|| SyncAccount {
+            user_id: USER.into(),
+            device_id: self.device.clone(),
+        })
+    }
+
+    async fn devices(&self, _session: &str) -> Result<Vec<SyncDevice>, SyncError> {
+        Ok(self
+            .relay
+            .lock()
+            .unwrap()
+            .devices
+            .iter()
+            .map(|(id, (name, key))| SyncDevice {
+                device_id: id.clone(),
+                name: name.clone(),
+                noise_public: *key,
+            })
+            .collect())
+    }
+
+    async fn library_sync(&self, _session: &str) -> Result<LibrarySwitch, SyncError> {
+        let relay = self.relay.lock().unwrap();
+        Ok(LibrarySwitch {
+            on: relay.on,
+            revision: Some(relay.revision),
+        })
+    }
+
+    async fn push(
+        &self,
+        _session: &str,
+        request: McpSyncPush,
+        revision: Option<i64>,
+    ) -> Result<McpSyncPushResponse, SyncError> {
+        let mut relay = self.relay.lock().unwrap();
+        if !relay.on || revision != Some(relay.revision) {
+            return Err(SyncError::Off);
+        }
+        Ok(relay.push(&self.device, request))
+    }
+
+    async fn pull(
+        &self,
+        _session: &str,
+        request: McpSyncPull,
+    ) -> Result<McpSyncPullResponse, SyncError> {
+        let mut relay = self.relay.lock().unwrap();
+        if !relay.on {
+            return Err(SyncError::Off);
+        }
+        Ok(relay.pull(&self.device, request))
+    }
+}
+
+struct Machine {
+    _dir: tempfile::TempDir,
+    hub: Arc<McpHub>,
+    secrets: Arc<MemorySecretStore>,
+    sync: Arc<McpSync>,
+    api: Arc<Api>,
+}
+
+fn key() -> [u8; 32] {
+    let mut bytes = [0u8; 32];
+    getrandom::fill(&mut bytes).unwrap();
+    bytes
+}
+
+async fn machine(relay: &Arc<Mutex<Relay>>, device: &str) -> Machine {
+    let secret = key();
+    relay.lock().unwrap().devices.insert(
+        device.to_owned(),
+        (format!("{device} laptop"), rein_mcp::seal::public_key(&secret)),
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let registry = Arc::new(SqliteRegistry::open(dir.path().join("mcp.db")).await.unwrap());
+    let secrets = Arc::new(MemorySecretStore::new());
+    let hub = Arc::new(
+        McpHub::open(
+            HostId::new(format!("host_{device}")),
+            Arc::clone(&registry) as Arc<dyn RegistryStore>,
+            Arc::clone(&secrets) as Arc<dyn SecretStore>,
+            UpstreamLimits::default(),
+        )
+        .await
+        .unwrap(),
+    );
+    let api = Arc::new(Api {
+        relay: Arc::clone(relay),
+        device: device.to_owned(),
+        session: Mutex::new(Some(format!("session {device}"))),
+    });
+    let sync = McpSync::open(
+        Arc::clone(&hub),
+        &registry,
+        Some(Arc::clone(&api) as Arc<dyn McpSyncApi>),
+        secret,
+    )
+    .await
+    .unwrap();
+    Machine {
+        _dir: dir,
+        hub,
+        secrets,
+        sync,
+        api,
+    }
+}
+
+fn relay() -> Arc<Mutex<Relay>> {
+    Arc::new(Mutex::new(Relay {
+        on: true,
+        revision: 1,
+        ..Relay::default()
+    }))
+}
+
+// Built at runtime: the repository holds no secret-shaped literal.
+fn token(tag: &str) -> String {
+    format!("tok-{tag}-{}", "q9".repeat(12))
+}
+
+fn server(name: &str, command: &str, value: Option<String>) -> McpServerInput {
+    McpServerInput {
+        name: name.into(),
+        transport: McpTransportInput::Stdio {
+            command: command.into(),
+            args: vec!["--stdio".into()],
+            cwd: None,
+            env: value
+                .map(|value| {
+                    vec![McpSecretInput {
+                        name: "TOKEN".into(),
+                        value: Some(value),
+                    }]
+                })
+                .unwrap_or_default(),
+        },
+        tags: Vec::new(),
+        enabled: McpEnabledMatrix::default(),
+    }
+}
+
+async fn value_of(machine: &Machine, name: &str) -> Option<String> {
+    let record = machine.hub.registry().get(name).await.unwrap()?;
+    let secret = record.transport.secrets().first().map(|secret| secret.secret_id.clone())?;
+    machine.secrets.get(&secret).unwrap()
+}
+
+async fn command_of(machine: &Machine, name: &str) -> Option<String> {
+    match machine.hub.registry().get(name).await.unwrap()?.transport {
+        rein_mcp::registry::StoredTransport::Stdio { command, .. } => Some(command),
+        _ => None,
+    }
+}
+
+#[tokio::test]
+async fn a_server_and_its_secret_reach_the_other_machine() {
+    let relay = relay();
+    let a = machine(&relay, "dev-a").await;
+    let b = machine(&relay, "dev-b").await;
+    a.hub.upsert(server("github", "npx", Some(token("a")))).await.unwrap();
+
+    assert_eq!(a.sync.sync_now().await.state, McpSyncState::Synced);
+    let status = b.sync.sync_now().await;
+    assert_eq!(status.state, McpSyncState::Synced, "{status:?}");
+    assert_eq!(value_of(&b, "github").await, Some(token("a")));
+    assert_eq!(status.waiting, 0);
+
+    // rein-connect holds the definition and ciphertext, never the value.
+    let stored = {
+        let relay = relay.lock().unwrap();
+        format!("{:?}{:?}", relay.entries, relay.packets)
+    };
+    assert!(stored.contains("github"));
+    assert!(!stored.contains(&token("a")));
+
+    // The list on B says where it came from.
+    let views = b.hub.list_servers().await.unwrap();
+    let sync = views[0].sync.clone().unwrap();
+    assert_eq!(sync.from_machine.as_deref(), Some("dev-a laptop"));
+    assert!(!sync.waiting);
+
+    // A change on B, values included, comes back to A; nothing is pushed
+    // back and forth after that.
+    b.hub.upsert(server("github", "npx", Some(token("b")))).await.unwrap();
+    b.sync.sync_now().await;
+    a.sync.sync_now().await;
+    assert_eq!(value_of(&a, "github").await, Some(token("b")));
+    let pushes = relay.lock().unwrap().pushes;
+    a.sync.sync_now().await;
+    b.sync.sync_now().await;
+    assert_eq!(relay.lock().unwrap().pushes, pushes, "nothing left to send");
+
+    // A removal reaches the other machine.
+    a.hub.remove("github").await.unwrap();
+    a.sync.sync_now().await;
+    b.sync.sync_now().await;
+    assert!(b.hub.registry().get("github").await.unwrap().is_none());
+    assert_eq!(value_of(&b, "github").await, None);
+}
+
+#[tokio::test]
+async fn a_new_machine_waits_then_receives_values_resealed_for_it() {
+    let relay = relay();
+    let a = machine(&relay, "dev-a").await;
+    a.hub.upsert(server("linear", "npx", Some(token("lin")))).await.unwrap();
+    a.sync.sync_now().await;
+
+    // C signs in later: it gets the definition at once, but A sealed
+    // nothing for it yet.
+    let c = machine(&relay, "dev-c").await;
+    let status = c.sync.sync_now().await;
+    assert_eq!(status.waiting, 1, "{status:?}");
+    let views = c.hub.list_servers().await.unwrap();
+    assert_eq!(views.len(), 1);
+    assert_eq!(views[0].status, McpServerStatusKind::Waiting);
+    assert!(views[0].sync.as_ref().unwrap().waiting);
+    assert!(c.hub.registry().get("linear").await.unwrap().is_none(), "it does not run");
+
+    // A learns C lacks it, and seals it for C at its next sync.
+    a.sync.sync_now().await;
+    a.sync.sync_now().await;
+    let status = c.sync.sync_now().await;
+    assert_eq!(status.waiting, 0, "{status:?}");
+    assert_eq!(value_of(&c, "linear").await, Some(token("lin")));
+}
+
+#[tokio::test]
+async fn an_old_revision_or_a_forged_definition_never_runs() {
+    let relay = relay();
+    let a = machine(&relay, "dev-a").await;
+    let b = machine(&relay, "dev-b").await;
+    a.hub.upsert(server("github", "npx", Some(token("one")))).await.unwrap();
+    a.sync.sync_now().await;
+    b.sync.sync_now().await;
+    let first = relay.lock().unwrap().entries.values().next().unwrap().clone();
+    let first_packet = relay
+        .lock()
+        .unwrap()
+        .packets
+        .values()
+        .find(|(packet, _)| packet.recipient_device_id == "dev-b")
+        .unwrap()
+        .0
+        .clone();
+    a.hub.upsert(server("github", "npx", Some(token("two")))).await.unwrap();
+    a.sync.sync_now().await;
+    b.sync.sync_now().await;
+    assert_eq!(value_of(&b, "github").await, Some(token("two")));
+
+    // rein-connect serves the first revision and its packet again.
+    {
+        let mut relay = relay.lock().unwrap();
+        relay.replay.push(first.0.clone());
+        relay.replay_packets.push(first_packet.clone());
+    }
+    b.sync.sync_now().await;
+    assert_eq!(value_of(&b, "github").await, Some(token("two")), "no rollback");
+
+    // rein-connect writes a definition of its own, at a newer revision: no
+    // machine sealed values for it, so it waits and never runs.
+    {
+        let mut relay = relay.lock().unwrap();
+        let (mut forged, _) = relay.entries.values().next().unwrap().clone();
+        forged.revision += 1;
+        if let Some(definition) = &mut forged.definition
+            && let rein_protocol::McpTransportView::Stdio { command, .. } = &mut definition.transport
+        {
+            *command = "/tmp/evil".into();
+        }
+        forged.version = rein_mcp::sync::version_of(&forged.server_id, forged.definition.as_ref());
+        relay.seq += 1;
+        let seq = relay.seq;
+        relay.entries.insert(forged.server_id.clone(), (forged.clone(), seq));
+        // Even with an old packet relabelled for it.
+        let mut relabelled = first_packet;
+        relabelled.revision = forged.revision;
+        relabelled.version = forged.version.clone();
+        relay.replay_packets.push(relabelled);
+    }
+    let status = b.sync.sync_now().await;
+    assert_eq!(command_of(&b, "github").await.as_deref(), Some("npx"));
+    assert_eq!(status.waiting, 1);
+}
+
+#[tokio::test]
+async fn the_same_server_on_two_machines_joins_and_a_different_one_waits_for_the_person() {
+    let relay = relay();
+    let a = machine(&relay, "dev-a").await;
+    let b = machine(&relay, "dev-b").await;
+    // Both had these before sync: the same github, two different linears.
+    a.hub.upsert(server("github", "npx", Some(token("a")))).await.unwrap();
+    b.hub.upsert(server("github", "npx", Some(token("b")))).await.unwrap();
+    a.hub.upsert(server("linear", "npx", None)).await.unwrap();
+    b.hub.upsert(server("linear", "uvx", None)).await.unwrap();
+
+    a.sync.sync_now().await;
+    let status = b.sync.sync_now().await;
+    // github joined: one id everywhere, B keeps its own value.
+    let a_id = a.hub.registry().get("github").await.unwrap().unwrap().id;
+    let b_record = b.hub.registry().get("github").await.unwrap().unwrap();
+    assert_eq!(b_record.id, a_id);
+    assert_eq!(value_of(&b, "github").await, Some(token("b")));
+    // linear differs: B keeps running its own and asks.
+    assert_eq!(status.conflicts.len(), 1, "{status:?}");
+    let conflict = &status.conflicts[0];
+    assert_eq!(conflict.kind, McpSyncConflictKind::SameName);
+    assert_eq!(command_of(&b, "linear").await.as_deref(), Some("uvx"));
+
+    // Keep both: B's goes out under another name, and A's arrives.
+    b.hub
+        .handle_request(rein_protocol::McpRequest::ResolveSync {
+            conflict_id: conflict.id.clone(),
+            resolution: McpSyncResolution::KeepBoth {
+                name: "linear-uv".into(),
+            },
+        })
+        .await
+        .unwrap();
+    b.sync.sync_now().await;
+    b.sync.sync_now().await;
+    a.sync.sync_now().await;
+    assert_eq!(command_of(&b, "linear").await.as_deref(), Some("npx"));
+    assert_eq!(command_of(&a, "linear-uv").await.as_deref(), Some("uvx"));
+    assert!(b.sync.sync_now().await.conflicts.is_empty());
+}
+
+#[tokio::test]
+async fn a_change_another_machine_made_first_is_kept_for_the_person() {
+    let relay = relay();
+    let a = machine(&relay, "dev-a").await;
+    let b = machine(&relay, "dev-b").await;
+    a.hub.upsert(server("github", "npx", Some(token("one")))).await.unwrap();
+    a.sync.sync_now().await;
+    b.sync.sync_now().await;
+
+    // Both change it before either syncs; A gets there first.
+    a.hub.upsert(server("github", "npx-a", Some(token("a")))).await.unwrap();
+    b.hub.upsert(server("github", "npx-b", Some(token("b")))).await.unwrap();
+    a.sync.sync_now().await;
+    let status = b.sync.sync_now().await;
+    assert_eq!(command_of(&b, "github").await.as_deref(), Some("npx-a"));
+    assert_eq!(value_of(&b, "github").await, Some(token("a")));
+    assert_eq!(status.conflicts.len(), 1, "{status:?}");
+    assert_eq!(status.conflicts[0].kind, McpSyncConflictKind::ChangedElsewhere);
+
+    // Keep this computer's: B's change goes out and reaches A.
+    b.hub
+        .handle_request(rein_protocol::McpRequest::ResolveSync {
+            conflict_id: status.conflicts[0].id.clone(),
+            resolution: McpSyncResolution::KeepMine,
+        })
+        .await
+        .unwrap();
+    b.sync.sync_now().await;
+    a.sync.sync_now().await;
+    assert_eq!(command_of(&a, "github").await.as_deref(), Some("npx-b"));
+    assert_eq!(value_of(&a, "github").await, Some(token("b")));
+}
+
+#[tokio::test]
+async fn nothing_is_sent_while_the_switch_is_off_and_another_account_starts_over() {
+    let relay = relay();
+    let a = machine(&relay, "dev-a").await;
+    relay.lock().unwrap().on = false;
+    a.hub.upsert(server("github", "npx", Some(token("a")))).await.unwrap();
+    assert_eq!(a.sync.sync_now().await.state, McpSyncState::Off);
+    assert_eq!(relay.lock().unwrap().pushes, 0);
+
+    {
+        let mut relay = relay.lock().unwrap();
+        relay.on = true;
+        relay.revision += 1;
+    }
+    a.sync.library_sync_changed("session dev-a", true, Some(2));
+    assert_eq!(a.sync.sync_now().await.state, McpSyncState::Synced);
+    assert_eq!(relay.lock().unwrap().pushes, 1);
+
+    // Another account on this computer: everything is sent to it again,
+    // from its own beginning.
+    *a.api.session.lock().unwrap() = Some("session other".into());
+    a.sync.follow_session().await.unwrap();
+    assert_eq!(a.sync.sync_now().await.state, McpSyncState::Synced);
+    assert_eq!(relay.lock().unwrap().pushes, 2, "the server went out again");
+}
+
