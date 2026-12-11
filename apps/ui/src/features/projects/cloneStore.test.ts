@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { ProjectClone } from "@/gen";
-import { ReinRequestError } from "@/lib/client/errors";
+import { clientProto, ReinRequestError } from "@/lib/client/errors";
 // Starts i18n with the English catalogue, as main.tsx does in the app.
 import "@/lib/i18n";
 
@@ -756,5 +756,84 @@ describe("the managed folder", () => {
       host: "host_box",
       managed_root: null,
     });
+  });
+});
+
+describe("a clone start whose reply never came (ADR-134 rule 2)", () => {
+  // The connection closed after the start was written; the daemon took it.
+  const dropped = () => new ReinRequestError(clientProto("internal", "closed"));
+  // While the Studio is away, its list can't be read.
+  const away = () => new ReinRequestError(clientProto("internal", "notConnected"));
+  const studioProject = { ...project, host: "host_studio", path: "/Users/me/rein/api" };
+  const onStudio = (patch: Partial<ProjectClone> = {}) =>
+    clone({ host: "host_studio", path: "/Users/me/rein/api", ...patch });
+
+  it("takes the clone its computer lists on reconnecting, for the start's own thread, and ends it in one notice", async () => {
+    beginAddThenThread();
+    studioRequest.mockRejectedValueOnce(dropped()).mockRejectedValueOnce(away());
+    let result: Awaited<ReturnType<typeof startClone>> | null = null;
+    const started = startClone({ url: "acme/api", parent: null, folder: null }, "studio").then(
+      (value) => {
+        result = value;
+      },
+    );
+    await vi.waitFor(() => expect(studioRequest).toHaveBeenCalledTimes(2));
+    // Nothing is said yet: the clone may be running there.
+    expect(result).toBeNull();
+    // The Studio comes back; another device's clone of another repository
+    // runs there too, and stays that device's.
+    studioRequest.mockResolvedValueOnce({
+      type: "project_clones",
+      clones: [
+        onStudio({
+          clone_id: "cln_other",
+          url: "https://github.com/acme/web",
+          path: "/Users/me/rein/web",
+        }),
+        onStudio(),
+      ],
+    });
+    handshake("studio");
+    await started;
+    expect(result).toEqual({ clone: onStudio() });
+    applyClone(onStudio({ state: "done", percent: 100, project: studioProject }), "studio");
+    applyClone(onStudio({ state: "done", percent: 100, project: studioProject }), "studio");
+    expect(toasts.pushToast).toHaveBeenCalledTimes(1);
+    expect(toasts.pushToast).toHaveBeenCalledWith(
+      expect.objectContaining({
+        title: "Added api.",
+        variant: "success",
+        // Submitted for a new thread: the notice offers to start it.
+        action: expect.objectContaining({ label: "Start a thread" }),
+      }),
+    );
+    // Taken once: the next handshake follows nothing of this start.
+    studioRequest.mockResolvedValueOnce({ type: "project_clones", clones: [] });
+    handshake("studio");
+    await vi.waitFor(() => expect(studioRequest).toHaveBeenCalledTimes(4));
+    expect(toasts.pushToast).toHaveBeenCalledTimes(1);
+  });
+
+  it("says it could not confirm the clone when its computer lists none of that repository", async () => {
+    studioRequest.mockRejectedValueOnce(dropped()).mockResolvedValueOnce({
+      type: "project_clones",
+      clones: [onStudio({ clone_id: "cln_other", url: "https://github.com/acme/web" })],
+    });
+    const result = await startClone({ url: "acme/api", parent: null, folder: null }, "studio");
+    expect("error" in result && result.error).toContain("Couldn't confirm that the clone started.");
+    expect(toasts.pushToast).not.toHaveBeenCalled();
+  });
+
+  it("still words a refusal at once, and asks for no list", async () => {
+    studioRequest.mockRejectedValueOnce(
+      new ReinRequestError({
+        code: "invalid_request",
+        message: "Not a repository URL",
+        hint: null,
+      }),
+    );
+    const result = await startClone({ url: "x", parent: null, folder: null }, "studio");
+    expect("error" in result && result.error).toContain("Not a repository URL");
+    expect(studioRequest).toHaveBeenCalledTimes(1);
   });
 });

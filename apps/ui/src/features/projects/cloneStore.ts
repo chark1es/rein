@@ -20,11 +20,15 @@
  * no later dialog takes it up again. Frames sent
  * while a computer was away are lost, so each (re)connect of a computer
  * this view follows clones on reads its list again: a clone that ended
- * meanwhile ends here once, and one it no longer has is dropped.
+ * meanwhile ends here once, and one it no longer has is dropped. A start
+ * whose reply never came (the connection dropped after it was sent) is
+ * settled by that computer's next list: it takes the running clone of its
+ * repository there, once.
  */
 import { useSyncExternalStore } from "react";
 
 import type { ClientRequest, ProjectClone, ProjectSettings, ProtoError, ResponseBody } from "@/gen";
+import { neverDispatched, outcomeUnknown } from "@/lib/client/client";
 import { errorWords, toProtoError } from "@/lib/client/errors";
 import { frameMachine, onProjectCloneFrame } from "@/lib/client/frames";
 import { i18n } from "@/lib/i18n";
@@ -89,6 +93,32 @@ const mine = new Map<string, { machine: MachineKey; forNewThread: boolean }>();
  */
 const finished = new Set<string>();
 
+/**
+ * Starts sent whose reply never came: the connection dropped, or the request
+ * timed out, after it was written, so the daemon may have taken it (ADR-134
+ * rule 2). By computer; each knows its repository's name before it is sent.
+ * That computer's next list settles each once: with a running clone of that
+ * repository no one here follows yet, which the start then follows as if its
+ * reply had named it, or with null.
+ */
+const unanswered = new Map<
+  MachineKey,
+  Array<{ repo: string; settle: (clone: ProjectClone | null) => void }>
+>();
+
+/** The repository's name in a clone URL or `owner/repo`, for matching a start to its clone. */
+function repoName(url: string): string {
+  return (
+    url
+      .trim()
+      .replace(/\/+$/, "")
+      .split(/[/:]/)
+      .pop()
+      ?.replace(/\.git$/i, "")
+      .toLowerCase() ?? ""
+  );
+}
+
 /** Whether this view already knows clone `id` has ended. */
 function ended(id: string): boolean {
   const known = state.clones[id];
@@ -127,6 +157,7 @@ export function resetCloneStoreForTests(patch: Partial<CloneState> = {}): void {
   state = { ...INITIAL, ...patch };
   mine.clear();
   finished.clear();
+  unanswered.clear();
   dialog = { open: false, session: 0 };
   seen = null;
   for (const listener of listeners) listener();
@@ -228,6 +259,7 @@ export async function startClone(
   // What this start is for is decided now, not when its reply comes.
   const intent = { machine: ref.machine, forNewThread: pendingAdd() !== null };
   const from = dialog.session;
+  let clone: ProjectClone;
   try {
     const response = await send(ref, {
       type: "start_project_clone",
@@ -241,18 +273,38 @@ export async function startClone(
       // i18n-ignore-next-line: a reply of the wrong type is a daemon bug, not a state to word
       throw new Error(`Unexpected answer \`${response.type}\`.`);
     }
-    const id = response.clone.clone_id;
-    if (!finished.has(id)) mine.set(id, intent);
-    // Only the dialog it was started from shows it, while that stays open on
-    // the clone's computer.
-    if (dialog.open && dialog.session === from && frontMachine() === ref.machine) {
-      set({ watching: id });
-    }
-    applyClone(response.clone, ref.machine);
-    return { clone: response.clone };
+    clone = response.clone;
   } catch (error) {
-    return { error: cloneErrorText(toProtoError(error)) };
+    const proto = toProtoError(error);
+    // A daemon's refusal, or a request that never left: it did not start.
+    if (!outcomeUnknown(error) || neverDispatched(error)) return { error: cloneErrorText(proto) };
+    // Sent, but no reply: the daemon may be cloning. The dialog keeps
+    // showing the start (interrupted while its computer is away) until that
+    // computer's list says.
+    const repo = repoName(input.url);
+    const taken = await new Promise<ProjectClone | null>((settle) => {
+      unanswered.set(ref.machine, [...(unanswered.get(ref.machine) ?? []), { repo, settle }]);
+      void loadClones(ref.machine);
+    });
+    if (taken === null) {
+      return {
+        error: joinSentences([
+          i18n.t("dialogs:addProject.clone.unconfirmed"),
+          cloneErrorText(proto),
+        ]),
+      };
+    }
+    clone = taken;
   }
+  const id = clone.clone_id;
+  if (!finished.has(id)) mine.set(id, intent);
+  // Only the dialog it was started from shows it, while that stays open on
+  // the clone's computer.
+  if (dialog.open && dialog.session === from && frontMachine() === ref.machine) {
+    set({ watching: id });
+  }
+  applyClone(clone, ref.machine);
+  return { clone };
 }
 
 /** Stops a clone; the daemon removes its partial folder. */
@@ -276,7 +328,9 @@ export async function cancelClone(cloneId: string): Promise<void> {
 /**
  * Reads the clones computer `machine`'s daemon has, after a (re)connect. One
  * this view followed there that the list no longer has ended unheard (its
- * daemon restarted): it is dropped.
+ * daemon restarted): it is dropped. A start there that never had its reply
+ * takes a running clone of its repository that no one here follows, once;
+ * with none, it did not start (or ended unheard; its project is listed).
  */
 export async function loadClones(machine?: MachineKey | null): Promise<void> {
   const on = target(machine);
@@ -285,12 +339,36 @@ export async function loadClones(machine?: MachineKey | null): Promise<void> {
   // Only clones followed when the list was asked: a start answered since
   // may not be in it yet.
   const asked = [...mine].filter(([, own]) => own.machine === ref.machine).map(([id]) => id);
+  const waiting = unanswered.get(ref.machine) ?? [];
   try {
     const response = await send(ref, { type: "list_project_clones", host });
     if (response.type !== "project_clones") return;
     const listed = new Set(response.clones.map((clone) => clone.clone_id));
     dropClones(asked.filter((id) => !listed.has(id) && mine.has(id)));
+    // Each start waiting there is settled once, by the first list that
+    // answers; the clone it takes is its own to follow, not this list's.
+    const taken = new Map<string, ProjectClone>();
+    const still = unanswered.get(ref.machine) ?? [];
+    const settled = waiting.filter((start) => still.includes(start));
+    const left = still.filter((start) => !settled.includes(start));
+    if (left.length > 0) unanswered.set(ref.machine, left);
+    else unanswered.delete(ref.machine);
+    const claims: Array<[(clone: ProjectClone | null) => void, ProjectClone | null]> = [];
+    for (const start of settled) {
+      const clone =
+        response.clones.find(
+          (entry) =>
+            entry.state === "running" &&
+            !mine.has(entry.clone_id) &&
+            !ended(entry.clone_id) &&
+            !taken.has(entry.clone_id) &&
+            repoName(entry.url) === start.repo,
+        ) ?? null;
+      if (clone) taken.set(clone.clone_id, clone);
+      claims.push([start.settle, clone]);
+    }
     for (const clone of response.clones) {
+      if (taken.has(clone.clone_id)) continue;
       // One still running is followed here (ended before this view
       // connected: nothing to announce). A list read before an end this
       // view already heard never brings the clone back.
@@ -299,6 +377,7 @@ export async function loadClones(machine?: MachineKey | null): Promise<void> {
       }
       applyClone(clone, ref.machine);
     }
+    for (const [settle, clone] of claims) settle(clone);
   } catch {
     // Progress is informational; the next frame or reconnect fills it in.
   }
@@ -469,7 +548,7 @@ try {
   // Each handshake of the computer in front, or of one this view follows
   // clones on, reads its list again, whatever dialog is open (ADR-134).
   onMachineReady((key) => {
-    const follows = [...mine.values()].some((own) => own.machine === key);
+    const follows = unanswered.has(key) || [...mine.values()].some((own) => own.machine === key);
     if (follows || key === frontMachine()) void loadClones(key);
   });
 } catch {
