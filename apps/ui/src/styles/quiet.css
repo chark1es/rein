@@ -8124,6 +8124,13 @@ html.q-scanning #root {
   background: var(--fill);
   pointer-events: none;
 }
+/* An error banner keeps its danger tint (and its taller padding) there. */
+[data-chrome] [data-slot="resizable-panel"] > .q-banner.err:first-child {
+  padding-block: calc(var(--q-top-banner-y) + 4px);
+}
+[data-chrome] [data-slot="resizable-panel"] > .q-banner.err:first-child::before {
+  background: var(--danger-soft);
+}
 [data-chrome="controls"] [data-slot="resizable-panel"] > .q-banner:first-child {
   --q-top-banner-r: var(--chrome-controls-w);
 }

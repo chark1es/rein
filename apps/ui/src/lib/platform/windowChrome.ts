@@ -250,8 +250,26 @@ const SAME_SPOT_PX = 2;
 /** Clock rounding between the shell's press time and the page's `Date.now()`. */
 const CLOCK_SLOP_MS = 5;
 
-/** A primary mousedown the page saw, and what it decided right then. */
-type SeenPress = { x: number; y: number; clicks: number; drag: boolean; time: number };
+/**
+ * A primary mousedown the page saw, and what it decided right then. `at` is
+ * when the press went down on `Date.now()`'s clock (WebKit stamps the event
+ * with the native press's time; read as the dispatch time if the stamp makes
+ * no sense), `time` when the page saw it.
+ */
+type SeenPress = {
+  x: number;
+  y: number;
+  clicks: number;
+  drag: boolean;
+  at: number;
+  time: number;
+};
+
+/** When `event` went down, on `Date.now()`'s clock: `now` less its age on the page's own monotonic clock. */
+function pressedAt(event: Event, now: number, view: Window | null): number {
+  const age = view ? view.performance.now() - event.timeStamp : 0;
+  return age >= 0 && age <= PRESS_KEEP_MS ? now - age : now;
+}
 
 function isProbe(value: unknown): value is DragProbe {
   if (typeof value !== "object" || value === null) return false;
@@ -288,9 +306,10 @@ function isProbe(value: unknown): value is DragProbe {
  *   listener decides, as the press is dispatched, whether it landed on an
  *   empty part of a drag region, and keeps that. The shell's question,
  *   queued at the same moment, may run before or after it; it takes the
- *   kept decision for the same spot and click count, or waits up to
- *   `PRESS_WAIT_MS` for it. A press the page never sees (on an iframe, say)
- *   never drags.
+ *   kept decision for the same spot and click count that went down no
+ *   earlier than the press, or waits up to `PRESS_WAIT_MS` for it. A press
+ *   the page never sees (on an iframe, say), or one the shell could not
+ *   date, never drags.
  * - An inactive window's first press never reaches the page (WKWebView
  *   declines the first mouse), so there is no mousedown to wait for. The
  *   page reads its layout under the press when the question arrives, and
@@ -314,8 +333,12 @@ export function installWindowDrag(
   /** Mousedowns no question has claimed yet, oldest first. */
   let seen: SeenPress[] = [];
   /** A question whose press the page has not seen yet. */
-  let waiting: { probe: DragProbe; x: number; y: number; timer: ReturnType<typeof setTimeout> } | null =
-    null;
+  let waiting: {
+    probe: DragProbe;
+    x: number;
+    y: number;
+    timer: ReturnType<typeof setTimeout>;
+  } | null = null;
   /** An inactive window's press, in case WebKit hands it to the page after all. */
   let skip: { x: number; y: number; until: number } | null = null;
   /** When an element last entered or left the page, on `Date.now()`'s clock. */
@@ -329,6 +352,16 @@ export function installWindowDrag(
   };
   const near = (a: { x: number; y: number }, b: { x: number; y: number }) =>
     Math.abs(a.x - b.x) <= SAME_SPOT_PX && Math.abs(a.y - b.y) <= SAME_SPOT_PX;
+  /*
+   * Whether a mousedown is the page's own for the shell's press: the same
+   * spot and click count, and it went down no earlier than that press (so it
+   * is never an older press's, kept because its question gave up waiting).
+   */
+  const belongs = (press: SeenPress, probe: DragProbe, spot: { x: number; y: number }) =>
+    probe.at !== null &&
+    press.at >= probe.at - CLOCK_SLOP_MS &&
+    press.clicks === probe.clicks &&
+    near(press, spot);
   const stopWaiting = () => {
     if (waiting) clearTimeout(waiting.timer);
     waiting = null;
@@ -357,19 +390,21 @@ export function installWindowDrag(
    */
   const onPress = (event: MouseEvent) => {
     if (event.button !== 0) return;
+    const time = Date.now();
     const press: SeenPress = {
       x: event.clientX,
       y: event.clientY,
       clicks: event.detail,
       drag: event.detail === 1 && inDragRegion(event.target),
-      time: Date.now(),
+      at: pressedAt(event, time, view),
+      time,
     };
     const skipped = skip;
     skip = null;
-    if (skipped && press.time <= skipped.until && near(press, skipped)) return;
+    if (skipped && time <= skipped.until && near(press, skipped)) return;
     const asked = waiting;
     stopWaiting();
-    if (asked && near(press, asked) && press.clicks === asked.probe.clicks) {
+    if (asked && belongs(press, asked.probe, asked)) {
       if (press.drag && asked.probe.drag) approve(asked.probe.id);
       return;
     }
@@ -418,7 +453,7 @@ export function installWindowDrag(
       return;
     }
     seen = seen.filter((press) => now - press.time <= PRESS_KEEP_MS);
-    const index = seen.findIndex((press) => press.clicks === probe.clicks && near(press, spot));
+    const index = seen.findIndex((press) => belongs(press, probe, spot));
     const press = seen[index];
     if (press) {
       // Anything older is a press no question will claim.
