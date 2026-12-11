@@ -28,6 +28,14 @@ pub struct Project {
     pub created_at: DateTime<Utc>,
     /// Whether the folder is a git work tree.
     pub git: bool,
+    /// The repository the folder is a checkout of, as `host/owner/repo` in
+    /// lower case (`github.com/acme/api`), read from its `origin` remote (or
+    /// its only remote) each time projects are listed. Clients group the
+    /// same repository on several computers into one project by it
+    /// (ADR-134). Absent for a folder with no remote, and from older daemons.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub repo: Option<String>,
 }
 
 /// How to add a project.

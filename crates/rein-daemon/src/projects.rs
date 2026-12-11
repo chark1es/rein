@@ -12,6 +12,7 @@
 //! person picks another ([`ProjectService::managed_root`]).
 
 mod clone;
+pub mod repo;
 
 use std::collections::BTreeMap;
 use std::path::{Component, Path, PathBuf};
@@ -301,6 +302,7 @@ impl ProjectService {
             path: path_text,
             created_at: Utc::now(),
             git: path.join(".git").exists(),
+            repo: None,
         };
         projects.push(project.clone());
         self.save(&projects)?;

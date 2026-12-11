@@ -41,9 +41,22 @@ pub(super) async fn handle(
             if let Some(error) = conn.local_host_error(&host) {
                 return Err(error);
             }
-            Ok(ResponseBody::Projects {
-                projects: projects.list().await,
+            // Each names its repository, so a client can group the same
+            // repository on several computers (ADR-134).
+            let list = projects.list().await;
+            let projects = tokio::task::spawn_blocking(move || {
+                list.into_iter()
+                    .map(crate::projects::repo::described)
+                    .collect::<Vec<_>>()
             })
+            .await
+            .map_err(|error| {
+                ProtoError::plain(
+                    rein_protocol::ProtoErrorCode::Internal,
+                    format!("could not list projects: {error}"),
+                )
+            })?;
+            Ok(ResponseBody::Projects { projects })
         }
         ClientRequest::AddProject { host, source, name } => {
             if let Some(error) = conn.local_host_error(&host) {
@@ -52,7 +65,9 @@ pub(super) async fn handle(
             projects
                 .add(source, name)
                 .await
-                .map(|project| ResponseBody::Project { project })
+                .map(|project| ResponseBody::Project {
+                    project: crate::projects::repo::described(project),
+                })
         }
         ClientRequest::RenameProject {
             host,
@@ -65,7 +80,9 @@ pub(super) async fn handle(
             projects
                 .rename(&project_id, &name)
                 .await
-                .map(|project| ResponseBody::Project { project })
+                .map(|project| ResponseBody::Project {
+                    project: crate::projects::repo::described(project),
+                })
         }
         ClientRequest::RemoveProject { host, project_id } => {
             if let Some(error) = conn.local_host_error(&host) {
