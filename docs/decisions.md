@@ -8875,8 +8875,9 @@ neither moved the window nor lined up with the sidebar's top row.
   the desktop shell installs one `NSEvent` local monitor for left mouse-down, mouse-dragged and
   mouse-up (objc2 / objc2-app-kit, already in the tree through tao). Each left mouse-down on the
   main window (matched by identity: a window number may not exist before the window is first
-  shown) becomes the current press (`title_bar::Presses`), dated on the wall clock (the wall
-  clock now less the event's age, `systemUptime - NSEvent.timestamp`); mouse-up forgets it. A
+  shown) becomes the current press (`title_bar::Presses`), kept on the monotonic clock (its
+  `NSEvent.timestamp`, seconds of `systemUptime`) with the wall clock's offset from that clock
+  when it was recorded (`title_bar::press_time`); mouse-up forgets it. A
   press may drag only if it is a single click on the view (not a traffic light) outside
   fullscreen.
   In the page, a capture-phase `mousedown` listener decides each primary press as it is
@@ -8887,13 +8888,15 @@ neither moved the window nor lined up with the sidebar's top row.
   native press's time (`WebEventFactory.mm` builds the `WebMouseEvent` from
   `MonotonicTime::fromRawSeconds(event.timestamp)`, `MouseEvent::create` keeps that platform
   timestamp, and `event.timeStamp` is it relative to the page's time origin), so both sides read
-  the same instant. Each reads the wall clock when it sees the press, a few milliseconds apart,
-  so the two agree to within rounding. A stamp that makes no sense (negative, or older than a
-  second) sends nothing. On the main queue, the shell drags (`performWindowDragWithEvent:` with
-  the remembered event) only if the current press went down within 16 ms of `pressedAt`, the
-  press before it did not (or could not be dated), no drag from it has started yet, the primary
-  button is still held (`NSEvent.pressedMouseButtons & 1`) and it was on the main window.
-  Anything else, a click already released or any newer press, does nothing.
+  the same instant. A stamp that makes no sense (negative, or older than a second) sends
+  nothing. On the main queue, the shell reads both clocks again and turns `pressedAt` back into
+  monotonic time with the wall clock's offset as it is then. It drags
+  (`performWindowDragWithEvent:` with the remembered event) only if the current press went down
+  within 16 ms of that time, the press before it did not (or could not be dated), the wall
+  clock's offset has not moved by more than 4 ms since the current press, or a press before it
+  from the last 5 s, was recorded, no drag from it has started yet, the primary button is still
+  held (`NSEvent.pressedMouseButtons & 1`) and it was on the main window. Anything else, a click
+  already released or any newer press, does nothing.
   - *Why the time and not an age.* Sending only the age would compare it with the shell's age
     for the press when the request arrives, which differs by however long the IPC took. Turning
     the age into a time on each side when that side sees the press leaves only rounding.
@@ -8902,8 +8905,18 @@ neither moved the window nor lined up with the sidebar's top row.
     than that is refused (neither can be told apart). A late request from a quick click on a
     header therefore never matches a held press on a banner's button that followed it, wherever
     that button is (round 1 matched by position, which a press one pixel away, or on the same
-    pixel after a banner appeared, defeats). A clock step between the two readings can only make
-    a request miss.
+    pixel after a banner appeared, defeats).
+  - *Why a clock step cannot carry a request onto another press.* The page names its press on
+    the wall clock, and a step of that clock (NTP, a manual change, waking from sleep) between
+    the page's reading and the shell's would shift the name by the step, possibly onto a newer
+    press (round 4 compared wall-clock times on both sides and missed this; round 5 found it).
+    So the shell compares on the monotonic clock and refuses a request if the wall clock's
+    offset from it moved since the presses it is compared with were recorded: the step may be
+    on either side of the page's reading. A slew moves the offset by well under 4 ms over the
+    few seconds a press is trusted, so only real steps refuse, and then only that request. What
+    is left: a request that arrives after two newer presses, with the step between its own press
+    and the first of them, is compared with presses recorded after the step. That needs the page
+    to lag a whole click behind and a step of just the right size in that moment.
   - *Why it decides at dispatch.* The decision is made from the layout the press landed on,
     before any other handler for the press runs, and the request carries it; nothing in the page
     is asked later. A banner that goes away while the button is held changes nothing (round 2
@@ -8962,7 +8975,19 @@ neither moved the window nor lined up with the sidebar's top row.
   case measuring fails.
 - **90 px of room, as in T3 Code.** `--chrome-inset-w` is 90 px (T3 Code's
   `MACOS_TRAFFIC_LIGHTS_LEFT_INSET`), so "rein" starts 14 px after the last light even where
-  the lights are 23 pt apart. The collapsed rail and the header's padding follow the variable.
+  the lights are 23 pt apart. The collapsed rail follows the variable.
+- **Every first row starts after the room.** Since the room is a drag region above the app's
+  rows, a control under it would drag the window instead (round 5: with the sidebar collapsed,
+  Add a computer's **Back** started at x 56). So every row that can be first in the main column
+  with the sidebar collapsed (the thread and draft header, the full preview's bar, the maximized
+  panel's header, a page header, the phone-style top bar some pages keep on desktop) pads its
+  left by one value, `--q-lights-l`: the whole room where the row starts at the window's edge,
+  and the room less the 48 px rail beside it (42 px, so a first button starts at 90). A
+  headerless pane (Settings, Welcome, approval) gets the same empty top strip as on Windows, and
+  the sidebar's top row is the full header row, so its search field starts at 60. A sweep test
+  (`lightsRoom.sweep.test.ts`) renders every screen of the real app in Chromium as the macOS
+  shell lays it out, sidebar open and collapsed, at the default and the smallest window and
+  under a new-device notice, and fails if any control's box meets the room.
 - **The top banner drags and lines up.** `DRAG_REGION_LIST` adds the new-device notice's rows
   and a banner that is a direct child of the main column (`.q-banner:where(...)`, so the Windows
   rules keep one class's specificity and the no-drag rules still win). Its buttons stay
@@ -8980,7 +9005,8 @@ neither moved the window nor lined up with the sidebar's top row.
 - Dragging, the inactive-window press and the lights' position can only be checked on a Mac; the
   pure parts (the inset maths, the container offset either way up, the held-button rule,
   matching a request to its press against late, close and undated presses, the lights' room, the
-  shell's one retry, dating a press) are unit-tested, as is the window entry the builder gets.
+  shell's one retry, dating a press, refusing across a clock step) are unit-tested, as is the
+  window entry the builder gets. The room's layout is measured in Chromium (see above).
   The view is tested in jsdom: the request and its time, no request from a control, a
   double-click or a nonsense stamp, a decision taken before other handlers run, the lights' room
   as an empty drag region. The desktop crate is linted for macOS and Windows from Linux.
