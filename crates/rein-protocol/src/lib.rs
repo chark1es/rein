@@ -173,7 +173,8 @@ pub use skills::{
     SkillForeignEntry, SkillForeignKind, SkillHarnessAvailability, SkillImportCandidate,
     SkillImportPreview, SkillInstallState, SkillInventory, SkillManagedAction, SkillManagedChoice,
     SkillManagedPreview, SkillManifest, SkillPackageEntry, SkillPackageTool, SkillPlace,
-    SkillPlaceKind, SkillPlaceOwner, SkillSource, SkillSummary, SkillSyncAck, SkillSyncConflict,
+    SkillEnablement, SkillPlaceKind, SkillPlaceOwner, SkillSource, SkillSummary, SkillSyncAck,
+    SkillSyncConflict,
     SkillSyncEntry, SkillSyncPull, SkillSyncPullResponse, SkillSyncPush, SkillSyncPushResponse,
     SkillSyncState, SkillSyncStatus, SkillTwin, SkillVersionVector,
 };

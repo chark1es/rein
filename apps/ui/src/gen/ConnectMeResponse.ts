@@ -26,4 +26,9 @@ waiting?: Array<DeviceApproval>,
  * Whether the account asks for new devices to be approved by an
  * existing one (ADR-121). Absent (false) from older relays.
  */
-require_device_approval?: boolean, };
+require_device_approval?: boolean, 
+/**
+ * The account's "Sync skills and MCP servers" switch (ADR-135), on by
+ * default. Absent from older relays, which always sync.
+ */
+library_sync?: boolean, };

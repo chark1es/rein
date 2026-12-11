@@ -572,6 +572,9 @@ pub enum SkillSyncState {
     /// This computer's daemon has no rein-connect session, so nothing syncs.
     /// Signing in to the app does not sign the daemon in.
     SignedOut,
+    /// The account's "Sync skills and MCP servers" switch is off (ADR-135):
+    /// nothing is pushed or pulled, and the copies already here stay.
+    Off,
 }
 
 /// Result of the latest sync, also emitted as a transient event.
@@ -653,6 +656,28 @@ pub struct SkillSyncEntry {
     pub deleted: bool,
     /// ETag the sender believes is current, when updating.
     pub expected_etag: Option<String>,
+    /// The skill's on/off choice, shared by every machine (ADR-135). Absent
+    /// when nobody has switched the skill yet, and from older daemons and
+    /// relays; a relay keeps the choice it has when an entry without one
+    /// arrives, so an older daemon never wipes it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub enabled: Option<SkillEnablement>,
+}
+
+/// Which harnesses one skill is on for, across every machine (ADR-135).
+///
+/// Keyed by harness slug ([`crate::HarnessKind::slug`]), not by machine, so a
+/// choice made on one computer applies on the others. A harness a machine
+/// does not have is remembered there and not placed; a harness missing from
+/// the map keeps that machine's own default. Strings rather than the enum,
+/// so a harness a newer rein adds does not make an older one drop the entry.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct SkillEnablement {
+    /// On (`true`) or off for each harness slug.
+    pub harnesses: BTreeMap<String, bool>,
+    /// When the person last switched it; the latest choice wins.
+    pub updated_at: DateTime<Utc>,
 }
 
 /// Push request body.

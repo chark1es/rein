@@ -384,6 +384,20 @@ pub enum RelayServerEvent {
         /// Every live paired device.
         devices: Vec<ConnectDevice>,
     },
+    /// Something the account syncs between machines changed on rein-connect
+    /// (ADR-135): another machine pushed, or the account's sync switch
+    /// moved. Sent only to the owner's daemons, never to the one that made
+    /// the change. The daemon pulls at once; older daemons ignore it and
+    /// still pull on their own timer.
+    SyncChanged {
+        /// What changed.
+        kind: LibrarySyncKind,
+        /// The account's cursor for that kind after the change, when there
+        /// is one. A daemon already at or past it has nothing to pull.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        seq: Option<String>,
+    },
     /// A relay-level error, scoped to a session when `conn_id` is present.
     ///
     /// An error with a `conn_id` ends that session; one without is
@@ -396,6 +410,26 @@ pub enum RelayServerEvent {
         error: ConnectErrorBody,
     },
 }
+
+/// What a [`RelayServerEvent::SyncChanged`] is about: one library the
+/// account's "Sync skills and MCP servers" switch covers (ADR-135).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum LibrarySyncKind {
+    /// The skills registry.
+    Skills,
+    /// MCP servers.
+    Mcp,
+}
+
+impl LibrarySyncKind {
+    /// Every kind, for a change that touches all of them (the switch).
+    pub const ALL: [Self; 2] = [Self::Skills, Self::Mcp];
+}
+
+/// The error code connect answers a library sync with while the account's
+/// sync switch is off (ADR-135).
+pub const LIBRARY_SYNC_OFF: &str = "library_sync_off";
 
 /// The fixed error envelope every connect endpoint returns.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -559,6 +593,15 @@ pub struct ConnectMeResponse {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     #[ts(as = "Option<bool>", optional)]
     pub require_device_approval: bool,
+    /// The account's "Sync skills and MCP servers" switch (ADR-135), on by
+    /// default. Absent from older relays, which always sync.
+    #[serde(default = "library_sync_default")]
+    #[ts(as = "Option<bool>", optional)]
+    pub library_sync: bool,
+}
+
+fn library_sync_default() -> bool {
+    true
 }
 
 /// A device waiting for another device of the account to approve it
@@ -575,11 +618,18 @@ pub struct DeviceApproval {
     pub expires_at: DateTime<Utc>,
 }
 
-/// `PUT /v1/account/settings` (ADR-121).
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+/// `PUT /v1/account/settings` (ADR-121, ADR-135). Each field is changed
+/// only when present.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct AccountSettingsRequest {
     /// Ask for new devices to be approved by an existing one.
-    pub require_device_approval: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub require_device_approval: Option<bool>,
+    /// Sync skills and MCP servers between the account's machines.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub library_sync: Option<bool>,
 }
 
 /// Whether a machine host is the primary OS or a WSL distribution.
