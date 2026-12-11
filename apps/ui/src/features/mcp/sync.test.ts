@@ -83,7 +83,7 @@ describe("MCP sync (ADR-136)", () => {
       shared_to: [],
       imported_from: null,
       updated_at: "2026-12-11T10:00:00.000Z",
-      sync: { from_machine: "desk", waiting: true },
+      sync: { from_machine: "desk", waiting: true, held_back: false },
     });
     expect(label.tone).toBe("warn");
     expect(label.label).toBe("Waiting for secrets");

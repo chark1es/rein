@@ -559,6 +559,33 @@ async fn push_packet(
     Ok(true)
 }
 
+/// How long a machine that keeps waiting for values goes between telling the
+/// others again (ADR-136 rule 8): the first time is at once, so a new
+/// machine is served within seconds when a holder is online; after that a
+/// machine that nobody can serve yet (none confirmed it) does not wake the
+/// others with every pull.
+const WAITING_ANNOUNCE_EVERY: std::time::Duration = std::time::Duration::from_secs(5 * 60);
+
+/// When each waiting machine last made connect tell the others.
+static WAITING_ANNOUNCED: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<Uuid, std::time::Instant>>,
+> = std::sync::LazyLock::new(Default::default);
+
+/// Whether `device`, waiting for values, may wake the others now; records it
+/// when it may.
+fn waiting_announce_due(device: Uuid) -> bool {
+    let now = std::time::Instant::now();
+    let mut announced = WAITING_ANNOUNCED
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    announced.retain(|_, at| now.duration_since(*at) < WAITING_ANNOUNCE_EVERY);
+    if announced.contains_key(&device) {
+        return false;
+    }
+    announced.insert(device, now);
+    true
+}
+
 /// `POST /v1/mcp/sync/pull`: definitions after the cursor, the pulling
 /// machine's packets (after the cursor, or for the servers it waits for),
 /// and which approved machines lack a current packet. Read in one
@@ -661,6 +688,7 @@ pub(crate) async fn pull(
     if needs
         .iter()
         .any(|(_, _, _, _, recipient)| *recipient == own)
+        && waiting_announce_due(own)
     {
         announce_library_change(&state, user_id, Some(own), LibrarySyncKind::Mcp, None, None);
     }
@@ -745,4 +773,21 @@ pub(crate) async fn pull(
             revision: switch_revision,
         }),
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_waiting_machine_wakes_the_others_once_then_backs_off() {
+        let device = Uuid::now_v7();
+        assert!(waiting_announce_due(device));
+        assert!(!waiting_announce_due(device));
+        assert!(!waiting_announce_due(device));
+        assert!(
+            waiting_announce_due(Uuid::now_v7()),
+            "another machine is its own"
+        );
+    }
 }

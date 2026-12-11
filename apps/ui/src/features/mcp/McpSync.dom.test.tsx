@@ -46,7 +46,7 @@ const waiting: McpServerView = {
   shared_to: [],
   imported_from: null,
   updated_at: "2026-12-11T10:00:00.000Z",
-  sync: { from_machine: "desk", waiting: true },
+  sync: { from_machine: "desk", waiting: true, held_back: false },
 };
 
 beforeAll(async () => {
@@ -188,5 +188,24 @@ describe("confirming another computer for MCP secrets (ADR-136)", () => {
     const text = screen.getByRole("main").textContent ?? "";
     expect(text).toContain("Waiting for secrets — confirm this computer on one of your others");
     expect(text).toContain("3F2A 91C0 7BDE 1144 09AF");
+  });
+});
+
+describe("a server held back from sync (ADR-136 rule 8)", () => {
+  it("says why it does not reach the other computers", async () => {
+    const held: McpServerView = {
+      ...waiting,
+      status: "running",
+      tool_count: 3,
+      sync: { from_machine: null, waiting: false, held_back: true },
+    };
+    setMcpRequesterForTests(() =>
+      Promise.resolve({ type: "mcp_servers", servers: [held] } as ResponseBody),
+    );
+    await loadMcpServers();
+    render(<McpPage />);
+    expect(screen.getByRole("main").textContent ?? "").toContain(
+      "This server doesn't sync to your other computers",
+    );
   });
 });

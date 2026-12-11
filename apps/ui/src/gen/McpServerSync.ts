@@ -12,4 +12,10 @@ from_machine: string | null,
  * The synced definition is here, but its secrets have not arrived from
  * another machine yet: it does not run.
  */
-waiting: boolean, };
+waiting: boolean, 
+/**
+ * One of this server's secret values is missing on this computer, or
+ * they are too large to seal: the server does not go out to the other
+ * computers until its values are set again here.
+ */
+held_back: boolean, };

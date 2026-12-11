@@ -64,6 +64,11 @@ pub const KEY_LEN: usize = 32;
 /// The longest plaintext a packet may carry.
 pub const MAX_PLAINTEXT: usize = 64 * 1024;
 
+/// The most bytes of secret values (names and values together) one server
+/// may hold, checked when the person saves them, so its packet always fits
+/// under [`MAX_PLAINTEXT`] with room for its framing.
+pub const MAX_VALUES: usize = 48 * 1024;
+
 /// What a packet belongs to. Every field is bound into the seal.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SealContext<'a> {

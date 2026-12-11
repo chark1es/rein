@@ -382,4 +382,9 @@ pub struct McpServerSync {
     /// The synced definition is here, but its secrets have not arrived from
     /// another machine yet: it does not run.
     pub waiting: bool,
+    /// One of this server's secret values is missing on this computer, or
+    /// they are too large to seal: the server does not go out to the other
+    /// computers until its values are set again here.
+    #[serde(default)]
+    pub held_back: bool,
 }

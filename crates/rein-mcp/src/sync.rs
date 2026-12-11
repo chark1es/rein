@@ -32,7 +32,7 @@
 //!    UI. A synced server whose packet has not arrived shows as waiting and
 //!    does not run.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
@@ -314,6 +314,19 @@ struct Opened {
     values: BTreeMap<String, String>,
 }
 
+/// One machine's need for one server's packet: (server, recipient,
+/// revision, edit).
+type NeedKey = (String, String, i64, String);
+
+fn need_key(need: &McpPacketNeed) -> NeedKey {
+    (
+        need.server_id.clone(),
+        need.recipient_device_id.clone(),
+        need.revision,
+        need.edit_id.clone(),
+    )
+}
+
 /// The edit id an unsent change goes out as: the one recorded with the
 /// change, so a retried push is the same edit.
 fn edit_of(meta: Option<&Meta>) -> String {
@@ -358,6 +371,8 @@ struct Prepared {
     account: SyncAccount,
     entries: Vec<McpSyncEntry>,
     packets: Vec<McpSealedPacket>,
+    /// The needs this push seals for.
+    sealed_needs: BTreeSet<NeedKey>,
     /// Statements for the others, and what each says: (recipient,
     /// subject, subject key).
     confirmations: Vec<McpSealedConfirmation>,
@@ -401,6 +416,17 @@ pub struct McpSync {
     asks: Mutex<Vec<McpSyncMachine>>,
     /// Servers here wait for secrets and no machine has confirmed this one.
     awaiting: std::sync::atomic::AtomicBool,
+    /// Servers held back from the push because one of their values is
+    /// missing here or they do not fit a packet: shown, never retried on
+    /// their own (ADR-136 rule 8).
+    held_back: Mutex<BTreeSet<String>>,
+    /// Needs a push already sealed for: one still listed afterwards (the
+    /// relay dropped the packet) waits for the timed sync instead of waking
+    /// one at once, so nothing loops.
+    sealed_needs: Mutex<BTreeSet<NeedKey>>,
+    /// The needs of the last pull this machine can meet: only these wake a
+    /// sync.
+    meetable: Mutex<BTreeSet<NeedKey>>,
 }
 
 impl std::fmt::Debug for McpSync {
@@ -439,6 +465,9 @@ impl McpSync {
             me: Mutex::new(None),
             asks: Mutex::new(Vec::new()),
             awaiting: std::sync::atomic::AtomicBool::new(false),
+            held_back: Mutex::new(BTreeSet::new()),
+            sealed_needs: Mutex::new(BTreeSet::new()),
+            meetable: Mutex::new(BTreeSet::new()),
         });
         // All sync state belongs to the session signed in now; any other
         // session's, or state that names none, starts over before the first
@@ -565,6 +594,14 @@ impl McpSync {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clear();
         self.asks
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clear();
+        self.sealed_needs
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clear();
+        self.meetable
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clear();
@@ -1032,6 +1069,8 @@ impl McpSync {
         let mut entries = Vec::new();
         let mut packets = Vec::new();
         let mut changed = BTreeMap::new();
+        let mut held_back = BTreeSet::new();
+        let mut sealed_needs = BTreeSet::new();
         // Sealed only to machines the person confirmed here, or that one of
         // those vouched for (ADR-136): never to a key rein-connect merely
         // lists.
@@ -1068,16 +1107,29 @@ impl McpSync {
                 updated_at: record.updated_at,
                 updated_by: None,
             };
-            match self.hub.secret_values(record)? {
-                Some(values) => {
-                    for device in &recipients {
-                        packets.push(self.seal_for(&account, device, &entry, &values)?);
-                    }
-                }
-                None => tracing::warn!(
+            // A definition goes out only with its values sealed for every
+            // machine it is sent to: one whose value is missing here, or
+            // that does not fit a packet, is held back on its own and the
+            // rest of the sync goes on (ADR-136 rule 8).
+            let Some(values) = self.hub.secret_values(record)? else {
+                tracing::warn!(
                     server = %record.name,
-                    "a secret of this MCP server is missing here; it syncs without its values"
-                ),
+                    "a secret of this MCP server is missing here; it does not sync until it is set again"
+                );
+                held_back.insert(record.id.clone());
+                continue;
+            };
+            let sealed: Result<Vec<_>, _> = recipients
+                .iter()
+                .map(|device| self.seal_for(&account, device, &entry, &values))
+                .collect();
+            match sealed {
+                Ok(sealed) => packets.extend(sealed),
+                Err(error) => {
+                    tracing::warn!(server = %record.name, %error, "an MCP server's values could not be sealed; it does not sync");
+                    held_back.insert(record.id.clone());
+                    continue;
+                }
             }
             entries.push(entry);
         }
@@ -1101,8 +1153,16 @@ impl McpSync {
             // A removal is sealed like a definition, with no values: only a
             // machine of the account can remove a server elsewhere
             // (ADR-136 rule 3).
-            for device in &recipients {
-                packets.push(self.seal_for(&account, device, &entry, &BTreeMap::new())?);
+            let sealed: Result<Vec<_>, _> = recipients
+                .iter()
+                .map(|device| self.seal_for(&account, device, &entry, &BTreeMap::new()))
+                .collect();
+            match sealed {
+                Ok(sealed) => packets.extend(sealed),
+                Err(error) => {
+                    tracing::warn!(%error, "an MCP removal could not be sealed");
+                    continue;
+                }
             }
             entries.push(entry);
         }
@@ -1161,8 +1221,20 @@ impl McpSync {
                 updated_at: Utc::now(),
                 updated_by: None,
             };
-            packets.push(self.seal_for(&account, device, &entry, &values)?);
+            match self.seal_for(&account, device, &entry, &values) {
+                Ok(packet) => {
+                    sealed_needs.insert(need_key(&need));
+                    packets.push(packet);
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "an MCP server's values could not be sealed for another machine");
+                }
+            }
         }
+        *self
+            .held_back
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = held_back;
         // Tell every machine this one sends to whom it trusts that way,
         // itself included, once per session and key.
         let said = self.store.said().await?;
@@ -1183,6 +1255,7 @@ impl McpSync {
             account,
             entries,
             packets,
+            sealed_needs,
             confirmations,
             said: saying,
             changed,
@@ -1261,6 +1334,10 @@ impl McpSync {
         push: &McpSyncPushResponse,
     ) -> Result<(), SyncError> {
         self.store.put_said(&prepared.said).await?;
+        self.sealed_needs
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .extend(prepared.sealed_needs.iter().cloned());
         for ack in &push.acks {
             let Some(entry) = prepared.entries.iter().find(|entry| {
                 entry.server_id == ack.server_id
@@ -1477,9 +1554,28 @@ impl McpSync {
         let opened = self.open_packets(prepared, &peers, &pull.packets);
         self.settle(&opened).await?;
         self.ask_about(prepared, &peers, &pull.needs).await?;
+        let meetable: BTreeSet<NeedKey> = self
+            .satisfiable(prepared, &peers, pull.needs.clone())
+            .await?
+            .iter()
+            .map(need_key)
+            .collect();
         if let Some(cursor) = &pull.etag {
             self.store.set_cursor(cursor).await?;
         }
+        // Every need is kept for the next sync to check again (the person
+        // may confirm a machine meanwhile), but only one this machine can
+        // meet now wakes a sync: one it cannot (a machine nobody confirmed
+        // here, a revision it does not hold, a value missing here) would only
+        // make it sync again and again for nothing.
+        self.sealed_needs
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .retain(|key| meetable.contains(key));
+        *self
+            .meetable
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = meetable;
         *self
             .needs
             .lock()
@@ -1704,6 +1800,53 @@ impl McpSync {
         }
     }
 
+    /// The needs this machine can meet now: for a machine it sends to, a
+    /// revision it holds unchanged here, with every value here.
+    async fn satisfiable(
+        &self,
+        prepared: &Prepared,
+        peers: &Peers,
+        needs: Vec<McpPacketNeed>,
+    ) -> Result<Vec<McpPacketNeed>, SyncError> {
+        let metas = self.store.metas().await?;
+        let records = self.hub.registry().list().await?;
+        let held_back = self
+            .held_back
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        let mut out = Vec::new();
+        for need in needs {
+            if need.recipient_device_id == prepared.account.device_id
+                || !peers.sends(&need.recipient_device_id)
+                || held_back.contains(&need.server_id)
+            {
+                continue;
+            }
+            let Some(meta) = metas.get(&need.server_id) else {
+                continue;
+            };
+            if meta.revision != need.revision
+                || meta.version != need.version
+                || meta.edit_id != need.edit_id
+                || meta.changed > 0
+                || meta.held
+            {
+                continue;
+            }
+            if !meta.deleted {
+                let Some(record) = records.iter().find(|record| record.id == need.server_id) else {
+                    continue;
+                };
+                if self.hub.secret_values(record)?.is_none() {
+                    continue;
+                }
+            }
+            out.push(need);
+        }
+        Ok(out)
+    }
+
     /// Works out which machines to ask the person about: each that needs a
     /// server this machine holds (unchanged, values here) and that the
     /// person has neither confirmed nor declined here. Also whether this
@@ -1788,18 +1931,43 @@ impl McpSync {
     }
 
     /// Whether something here has not gone out yet.
+    /// Only what the next sync can actually send counts: a server held back
+    /// (a value missing, too large) and a need already sealed for do not, so
+    /// a sync never wakes the next one for nothing (ADR-136 rule 8).
     async fn unsent(&self) -> Result<bool, SyncError> {
         let metas = self.store.metas().await?;
         let records = self.hub.registry().list().await?;
-        Ok(metas
-            .values()
-            .any(|meta| meta.changed > 0 && !meta.held && (meta.revision > 0 || !meta.deleted))
-            || records.iter().any(|record| !metas.contains_key(&record.id))
-            || !self
-                .needs
+        let held_back = self
+            .held_back
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        let sealed = self
+            .sealed_needs
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        Ok(metas.values().any(|meta| {
+            meta.changed > 0
+                && !meta.held
+                && (meta.revision > 0 || !meta.deleted)
+                && !held_back.contains(&meta.server_id)
+        }) || records
+            .iter()
+            .any(|record| !metas.contains_key(&record.id) && !held_back.contains(&record.id))
+            || self
+                .meetable
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .is_empty())
+                .iter()
+                .any(|need| !sealed.contains(need)))
+    }
+
+    /// Whether a sync now would have something to send: a change here, or
+    /// a need of another machine's this one can meet and has not sealed for
+    /// yet. A sync wakes the next one only when this is true.
+    pub async fn has_unsent(&self) -> bool {
+        self.unsent().await.unwrap_or(false)
     }
 
     async fn conflict_views(&self) -> Result<Vec<McpSyncConflict>, SyncError> {
@@ -2099,6 +2267,11 @@ impl SyncHook for McpSync {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone();
+        let held_back = self
+            .held_back
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
         let me = self
             .me
             .lock()
@@ -2112,12 +2285,14 @@ impl SyncHook for McpSync {
         for view in views.iter_mut() {
             let meta = metas.get(&view.id);
             let waiting = pending.get(&view.id).is_some_and(|entry| !entry.deleted);
-            if meta.is_none() && !waiting {
+            let held = held_back.contains(&view.id);
+            if meta.is_none() && !waiting && !held {
                 continue;
             }
             view.sync = Some(McpServerSync {
                 from_machine: from(meta.and_then(|meta| meta.from_device.as_ref())),
                 waiting,
+                held_back: held,
             });
         }
         for (server_id, entry) in &pending {
@@ -2146,6 +2321,7 @@ impl SyncHook for McpSync {
                 sync: Some(McpServerSync {
                     from_machine: from(entry.updated_by.as_ref()),
                     waiting: true,
+                    held_back: false,
                 }),
             });
         }

@@ -1150,7 +1150,7 @@ function buildMcpServers(): McpServerView[] {
       runs_on: null,
       shared_to: [],
       imported_from: "user",
-      sync: { from_machine: "orion", waiting: false },
+      sync: { from_machine: "orion", waiting: false, held_back: false },
     }),
     // Synced from another computer; its secrets have not arrived yet
     // (ADR-136), so it does not run here.
@@ -1169,7 +1169,7 @@ function buildMcpServers(): McpServerView[] {
       runs_on: null,
       shared_to: [],
       imported_from: null,
-      sync: { from_machine: "orion", waiting: true },
+      sync: { from_machine: "orion", waiting: true, held_back: false },
     }),
     mcpServer({
       name: "postgres-dev",

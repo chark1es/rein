@@ -860,6 +860,22 @@ impl McpHub {
             Err(names::NameError::Reserved(_)) if existing.is_some() => {}
             Err(error) => return Err(error.into()),
         }
+        // Values sync sealed whole (ADR-136): one server's must fit a packet.
+        let size: usize = match &input.transport {
+            McpTransportInput::Stdio { env, .. } => env.as_slice(),
+            McpTransportInput::Http { headers, .. } | McpTransportInput::Sse { headers, .. } => {
+                headers.as_slice()
+            }
+        }
+        .iter()
+        .map(|secret| secret.name.len() + secret.value.as_deref().map_or(0, str::len))
+        .sum();
+        if size > crate::seal::MAX_VALUES {
+            return Err(HubError::Invalid(format!(
+                "this server's secret values are too large ({} KiB at most)",
+                crate::seal::MAX_VALUES / 1024
+            )));
+        }
         let now = Utc::now();
         let record = if let Some(existing) = &existing {
             ServerRecord {

@@ -43,6 +43,7 @@ struct Relay {
     replay: Vec<McpSyncEntry>,
     replay_packets: Vec<McpSealedPacket>,
     pushes: u32,
+    pulls: u32,
 }
 
 impl Relay {
@@ -152,6 +153,7 @@ impl Relay {
     }
 
     fn pull(&mut self, device: &str, request: McpSyncPull) -> McpSyncPullResponse {
+        self.pulls += 1;
         let since: i64 = request
             .since
             .as_deref()
@@ -1476,4 +1478,97 @@ async fn an_interrupted_replace_is_finished_or_undone_on_the_next_start() {
     assert_eq!(value_of(&b, "linear").await, Some(token("new")));
     assert!(!b.secrets.values().contains(&token("old")));
     assert!(store.replaces().await.unwrap().is_empty());
+}
+
+/// Rule 8 (ADR-136): a need nobody here can meet (a machine nobody
+/// confirmed) and a machine waiting for values nobody sends yet leave
+/// nothing to send, so neither daemon wakes itself to sync again; it waits
+/// for its timer or a notice.
+#[tokio::test]
+async fn an_unmet_need_or_a_waiting_machine_does_not_keep_syncing() {
+    let relay = relay();
+    let a = machine(&relay, "dev-a").await;
+    a.hub
+        .upsert(server("linear", "npx", Some(token("lin"))))
+        .await
+        .unwrap();
+    a.sync.sync_now().await;
+    let c = machine(&relay, "dev-c").await;
+    c.sync.sync_now().await;
+    a.sync.sync_now().await;
+    assert_eq!(a.sync.sync_status().confirm.len(), 1);
+    assert!(!a.sync.has_unsent().await, "an unmet need wakes nothing");
+    assert!(!c.sync.has_unsent().await, "waiting wakes nothing");
+    let pulls = relay.lock().unwrap().pulls;
+    a.sync.sync_now().await;
+    c.sync.sync_now().await;
+    assert_eq!(relay.lock().unwrap().pulls, pulls + 2);
+    assert!(!a.sync.has_unsent().await);
+
+    // Once the person confirms C, A has something to send, and sends it.
+    confirm(&a, &c).await;
+    a.sync.sync_now().await;
+    c.sync.sync_now().await;
+    assert_eq!(value_of(&c, "linear").await, Some(token("lin")));
+    assert!(!a.sync.has_unsent().await);
+}
+
+/// Rule 8 (ADR-136): one server whose value is missing here, or whose values
+/// do not fit a packet, is held back on its own: the others still sync, the
+/// sync still succeeds, the page says which server is held back, and it does
+/// not make the daemon sync again and again.
+#[tokio::test]
+async fn a_server_that_cannot_be_sealed_is_held_back_alone() {
+    let relay = relay();
+    let a = machine(&relay, "dev-a").await;
+    let b = machine(&relay, "dev-b").await;
+    trust_all(&[&a, &b]).await;
+    for name in ["big", "gone", "small"] {
+        a.hub
+            .upsert(server(name, "npx", Some(token(name))))
+            .await
+            .unwrap();
+    }
+    // Written behind the hub's back: too large for a packet, and missing.
+    let record = |name: &'static str| {
+        let hub = Arc::clone(&a.hub);
+        async move { hub.registry().get(name).await.unwrap().unwrap() }
+    };
+    let big = record("big").await;
+    a.secrets
+        .put(
+            &big.transport.secrets()[0].secret_id,
+            &"x".repeat(70 * 1024),
+        )
+        .unwrap();
+    let gone = record("gone").await;
+    a.secrets
+        .delete(&gone.transport.secrets()[0].secret_id)
+        .unwrap();
+
+    let status = a.sync.sync_now().await;
+    assert_eq!(status.state, McpSyncState::Synced, "{status:?}");
+    b.sync.sync_now().await;
+    assert_eq!(value_of(&b, "small").await, Some(token("small")));
+    assert!(b.hub.registry().get("big").await.unwrap().is_none());
+    assert!(b.hub.registry().get("gone").await.unwrap().is_none());
+    let views = a.hub.list_servers().await.unwrap();
+    let held: Vec<&str> = views
+        .iter()
+        .filter(|view| view.sync.as_ref().is_some_and(|sync| sync.held_back))
+        .map(|view| view.name.as_str())
+        .collect();
+    assert_eq!(held, vec!["big", "gone"]);
+    // Nothing more goes out for them until they change.
+    let pushes = relay.lock().unwrap().pushes;
+    a.sync.sync_now().await;
+    assert_eq!(relay.lock().unwrap().pushes, pushes);
+
+    // Values too large for a packet are refused when they are saved.
+    assert!(
+        a.hub
+            .upsert(server("huge", "npx", Some("y".repeat(60 * 1024))))
+            .await
+            .is_err()
+    );
 }

@@ -188,10 +188,24 @@ export function syncNote(server: McpServerView): string | null {
   return machine ? i18n.t("library:mcp.sync.from", { machine }) : null;
 }
 
-/** A server synced here whose secrets have not arrived from another computer. */
+/**
+ * A server synced here whose secrets have not arrived from another computer,
+ * or one of this computer's that does not sync because a value is missing
+ * here or too large.
+ */
 export function McpWaitingBanner({ server }: { server: McpServerView }) {
   const { t } = useTranslation(["library"]);
   const awaiting = useMcp((state) => Boolean(state.sync?.awaiting_confirmation));
+  if (server.sync?.held_back) {
+    return (
+      <div className="q-banner" style={{ margin: "0 0 16px" }} role="status">
+        <span className="ic">
+          <TriangleAlertIcon className="q-icon s14" aria-hidden />
+        </span>
+        <span className="grow">{t("mcp.sync.heldBack")}</span>
+      </div>
+    );
+  }
   if (!server.sync?.waiting) return null;
   const running = server.status !== "waiting";
   return (
