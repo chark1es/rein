@@ -8871,47 +8871,56 @@ neither moved the window nor lined up with the sidebar's top row.
 
 ### Decision
 
-- **The shell remembers the press.** In setup, on the main thread, the desktop shell installs
-  one `NSEvent` local monitor for left mouse-down, mouse-dragged and mouse-up (objc2 /
-  objc2-app-kit, already in the tree through tao). It keeps the main window's current press
-  (`title_bar::Presses`): the mouse-down, where it landed in the view and the view's size,
-  matched to the window by identity (a window number may not exist before the window is first
-  shown), and forgets it on mouse-up. A new command, `window_start_drag`, takes the press the
-  page saw (`clientX`/`clientY` and the page's size, so the shell can scale its points whatever
-  the zoom), runs on the main thread and calls `performWindowDragWithEvent:` with the remembered
-  event only if it is that press (within 2 CSS px), the primary button is still held
-  (`NSEvent.pressedMouseButtons & 1`) and the press was on the calling window; otherwise, as
-  after a quick click, it does nothing. Naming the press matters: the request arrives some time
-  after it, and by then a newer press may be current (a quick click on a header, then a held
-  press on a banner's button); a request, or its retry, never drags from a press it was not
-  sent for. This is the approach tinyjsapp took for the same
-  WKWebView race (tarwin/tinyjsapp #92). On Windows and Linux the command is `start_dragging`;
-  the view keeps calling `start_dragging` itself on Linux, and the capability is unchanged.
+- **The shell numbers each press and asks the view about it as it goes down.** In setup, on
+  the main thread, the desktop shell installs one `NSEvent` local monitor for left mouse-down
+  and mouse-up (objc2 / objc2-app-kit, already in the tree through tao). Each left mouse-down
+  on the main window (matched by identity: a window number may not exist before the window is
+  first shown) becomes the current press under a new id from a counter that only grows
+  (`title_bar::Presses`); mouse-up forgets it. For a single press (click count 1) on the view
+  rather than a traffic light, outside fullscreen, the monitor then runs
+  `window.__reinWindowDragProbe(id, x, y, width, height)` in the page (`eval`), with the
+  press's point and the view's size in points so the page can scale them whatever the zoom.
+  The page answers with `window_start_drag(id)` only if `elementFromPoint` there is an empty
+  part of a drag region (`inDragRegion`, the one list). The command runs on the main thread and
+  calls `performWindowDragWithEvent:` with the remembered event only if the press with that id
+  is still the current one, the primary button is still held (`NSEvent.pressedMouseButtons &
+  1`) and it was on the calling window; otherwise, as after a quick click, it does nothing.
+  The page's own `mousedown` asks for nothing on macOS (it still stops text selection and
+  handles the double-click).
+  - *Identity, not coordinates.* The answer arrives some time after the press, and by then a
+    newer press may be current: a quick click on a header, then a held press on a banner's
+    button one pixel away or on the same pixel. Round 1 matched a request to the press by where
+    the page saw it (within 2 CSS px), which such a pair defeats. An id names exactly one
+    native press, so a late answer, or its retry, can only ever drag the press it was asked
+    about.
+  - *Decided at the press.* The page answers from the layout under the press when it went
+    down, not after the press moves: if a banner's button is under the press and the banner
+    goes while the button is held (a device approval expiring), the press still never drags.
+  This is the approach tinyjsapp took for the same WKWebView race (tarwin/tinyjsapp #92),
+  with the press named by id. On Windows and Linux the command is `start_dragging`; the view
+  keeps calling `start_dragging` itself on Linux, and the capability is unchanged.
 - **The view asks once more.** On macOS, if a `mousemove` with the primary button down reaches
-  the page after the first request, the native drag did not take (a moving native drag takes the
-  pointer from the page), so the view asks once more, once per press, for the same press. A
+  the page after its answer, the native drag did not take (a moving native drag takes the
+  pointer from the page), so the view asks once more, once per press, with the same id. A
   second request during a drag that did start is harmless.
 - **An inactive window drags in one press, from its drag regions only.** WKWebView does not
   accept the first mouse, so a press on an inactive rein window only activates it and never
-  reaches the page. The shell cannot see the page's elements, so it does not guess from a
-  strip of points: the monitor marks such a press (on the view rather than a traffic light,
-  outside fullscreen) and, once it has moved 3 pt while held, asks the page about its starting
-  point (`window.__reinWindowDragProbe`, run with `eval`). The page answers with the same
-  `window_start_drag` request only if that point is an empty part of a drag region
-  (`inDragRegion` on `elementFromPoint`), so the one list of drag regions decides for both
-  paths. A still click only activates the window, as on any Mac window; a press on a button
-  never drags and is never half-clicked, because the drag never starts from inside the
-  monitor and the press is never handed to the page. The whole window does not accept first
-  mouse, because then every first click on an inactive window would press whatever it landed
-  on, such as a banner's **Remove**. (Round 1 of the review dragged from anywhere in the top
-  60 pt from inside the monitor, which could drag from a button and leave the page a mouse-down
-  with no mouse-up.)
+  reaches the page. The monitor sees it all the same, so the same question goes to the page at
+  the press: an empty part of a drag region drags the window in that one press, as in T3 Code;
+  a press on a button neither drags nor is half-clicked, because the page is never handed the
+  press; a press on anything else only activates the window. The whole window does not accept
+  first mouse, because then every first click on an inactive window would press whatever it
+  landed on, such as a banner's **Remove**. (Round 1 of the review dragged from anywhere in the
+  top 60 pt from inside the monitor, which could drag from a button; round 2 asked the page only
+  after the press had moved 3 pt, by which time the layout under it could have changed.)
 - **The traffic lights' inset is measured.** Tauri 2.12.5 sets the lights' position only when a
   window is built (`WebviewWindowBuilder::traffic_light_position`; the run-time setter exists in
   the runtime but not on `WebviewWindow`). So the macOS window entry is `create: false`, and
   setup builds the main window from that entry after measuring the close button in a window
   styled the same way (overlay title bar, hidden title) that is never shown: its height and its
-  bottom offset in the view that holds it. `title_bar::traffic_light_y` turns them into the y
+  bottom offset in the view tao resizes (the close button's superview's superview, the
+  title-bar container), converted into that view's coordinates whichever way its y axis runs,
+  so a view in between that does not start at the container's bottom is counted. `title_bar::traffic_light_y` turns them into the y
   that puts the lights' centre on the header row's centre (30 pt), and refuses metrics that make
   no sense. The probe lays out its frame view before reading the button, since a deferred,
   never-shown window may not have yet. The measured inset goes into a copy of the window entry
@@ -8940,9 +8949,9 @@ neither moved the window nor lined up with the sidebar's top row.
 ### Consequences
 
 - Dragging, the inactive-window press and the lights' position can only be checked on a Mac; the
-  pure parts (the inset maths, the held-button rule, matching a request to its press, the
-  inactive press's move threshold) are unit-tested, as is the window entry the builder gets;
-  the view's requests, retry and probe answer are tested in jsdom, and the desktop crate is
+  pure parts (the inset maths, the container offset either way up, the held-button rule, press
+  ids against adjacent and same-spot presses, which presses ask the view) are unit-tested, as is the window entry the builder gets;
+  the view's answers, retry and a banner that goes while the button is held are tested in jsdom, and the desktop crate is
   linted for macOS from Linux.
 - The macOS main window is built in setup rather than from config, so anything that looks it up
   must run after the first lines of setup (everything does).
