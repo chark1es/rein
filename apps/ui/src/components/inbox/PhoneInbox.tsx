@@ -24,6 +24,7 @@ import { useConnectionProblem, useSavedAt } from "@/components/shell/useConnecti
 import { LoadingState } from "@/components/ui/skeleton";
 import { useGroupPlace } from "@/features/projects/SidebarProjects";
 import {
+  idleProjects,
   isFolderClosed,
   manyHostsOnOneMachine,
   type SidebarProject,
@@ -183,7 +184,10 @@ export function PhoneInbox() {
       }),
     [inboxInput, now, settings.workingSection, grouped],
   );
-  const groups = useProjectGroups(parts.active, all, grouped);
+  // Built in either view: the ungrouped list shows the registered projects
+  // no computer has a thread in yet as folders of their own (ADR-134).
+  const groups = useProjectGroups(parts.active, all, true);
+  const idle = useMemo(() => (grouped ? [] : idleProjects(groups)), [grouped, groups]);
   const anyProject = useAnyProject();
   const showHost = useMemo(() => manyHostsOnOneMachine(all), [all]);
   // "No projects yet" waits for every computer's project list too.
@@ -262,6 +266,27 @@ export function PhoneInbox() {
                     />
                   ))
                 : undefined
+            }
+            afterActive={
+              idle.length > 0 ? (
+                <section aria-label={t("projects.title")}>
+                  <div className="q-ph-shelf" role="heading" aria-level={2}>
+                    <span>{t("projects.title")}</span>
+                    <span className="q-ph-shelf-fill" />
+                  </div>
+                  {idle.map((group) => (
+                    <PhoneFolder
+                      key={group.key}
+                      group={group}
+                      hosts={hosts}
+                      closed={false}
+                      revealId={revealId}
+                      selectedId={selectedId}
+                      now={now}
+                    />
+                  ))}
+                </section>
+              ) : undefined
             }
           />
         )}

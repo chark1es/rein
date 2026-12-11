@@ -29,7 +29,6 @@ import {
   getClient,
   getState,
   type NewThreadPlace,
-  type NewThreadTarget,
   onMachineReady,
   onThreadStarted,
   openNewChat,
@@ -1082,11 +1081,13 @@ export function placesOf(group: Pick<SidebarProject, "key" | "members">): NewThr
   return places;
 }
 
-/** Where a group's own "New thread" starts: its folder, or a new chat. */
-export function newThreadTargetOf(group: SidebarProject): NewThreadTarget {
-  const member = group.members[0];
-  const host = member?.ownHost ?? group.host;
-  return group.chat ? { host, chat: true } : { host, workspace: folderOf(group) };
+/**
+ * The registered projects with no thread on any computer (ADR-134). The
+ * ungrouped list shows every thread by itself, so these are the projects it
+ * would otherwise never show; they get their own folder rows under it.
+ */
+export function idleProjects(groups: readonly SidebarProject[]): SidebarProject[] {
+  return groups.filter((group) => !group.chat && !group.hasThreads && group.project !== null);
 }
 
 // ---------------------------------------------------------------------------

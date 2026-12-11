@@ -25,7 +25,7 @@ vi.mock("@/features/harnesses/harnessStore", async (importOriginal) => {
   return { ...actual, useHarnessVersions: () => undefined, useHarnesses: () => 0 };
 });
 
-import { loadProjects, resetProjectsForTests } from "@/features/projects/store";
+import { loadProjects, rememberProject, resetProjectsForTests } from "@/features/projects/store";
 import { reloadThreadSettings, setGroupByProject } from "@/features/threads/settings";
 import type { ThreadSummary } from "@/gen";
 import { projectKey } from "@/lib/grouping";
@@ -276,6 +276,7 @@ describe("the phone inbox's sections", () => {
       workspace: "/work/docs",
       places: [{ machine: "local", host: "host_a", workspace: "/work/docs" }],
       project: "path:/work/docs",
+      machine: "local",
     });
     daemon.projects = [];
     resetProjectsForTests();
@@ -336,6 +337,51 @@ describe("the desktop sidebar's sections", () => {
       expect(screen.getByRole("option", { name: /Work on the studio/ })).toBeTruthy();
       cleanup();
     }
+  });
+
+  it("shows a registered project no computer has a thread in, with every thread list empty (ADR-134)", async () => {
+    seed([]);
+    resetProjectsForTests();
+    const laptop = "machine:m_laptop";
+    store.setState({
+      ...getState(),
+      focus: "local",
+      localHostId: "host_a",
+      machines: {
+        local: { key: "local", name: "Mac", kind: "local", machineId: null, alwaysOn: null },
+        [laptop]: {
+          key: laptop,
+          name: "Studio",
+          kind: "account",
+          machineId: "m_laptop",
+          alwaysOn: null,
+        },
+      },
+      elsewhere: { [laptop]: { ...emptySlice(), loadingThreads: false } },
+    });
+    // The Mac has no projects; the studio has one and no threads.
+    daemon.projects = [];
+    await loadProjects();
+    rememberProject(
+      {
+        id: "p_far",
+        host: "host_far",
+        path: "/Users/studio/far",
+        name: "far",
+        created_at: "2026-01-01T00:00:00Z",
+        git: true,
+      } as never,
+      laptop,
+    );
+    // Grouping is off by default: the project still has its row, on both
+    // the desktop and the phone, and no empty state stands in for it.
+    for (const view of ["side", "phone"] as const) {
+      render(view === "side" ? <Sidebar /> : <PhoneInbox />);
+      expect(screen.queryByText("No projects yet")).toBeNull();
+      expect(screen.getByRole("region", { name: /^far/ })).toBeTruthy();
+      cleanup();
+    }
+    resetProjectsForTests();
   });
 
   it("waits for every computer before saying there are no projects", async () => {

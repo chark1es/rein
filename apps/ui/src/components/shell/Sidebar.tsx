@@ -63,6 +63,7 @@ import {
   useProjectDrag,
 } from "@/features/projects/SidebarProjects";
 import {
+  idleProjects,
   isFolderClosed,
   manyHostsOnOneMachine,
   useAnyProject,
@@ -735,7 +736,10 @@ function ThreadsSidebar() {
     [inboxInput, now, settings.workingSection, grouped],
   );
   const [dragging, setDragging] = useProjectDrag();
-  const groups = useProjectGroups(parts.active, mergedList, grouped);
+  // Built in either view: the ungrouped list shows the registered projects
+  // no computer has a thread in yet as folders of their own (ADR-134).
+  const groups = useProjectGroups(parts.active, mergedList, true);
+  const idle = useMemo(() => (grouped ? [] : idleProjects(groups)), [grouped, groups]);
   const anyProject = useAnyProject();
   const groupKeys = useMemo(() => groups.map((group) => group.key), [groups]);
   // Saved project names, for a row's project label outside its folder.
@@ -894,6 +898,27 @@ function ThreadsSidebar() {
                     />
                   ))}
                   <ProjectsTail order={groupKeys} dragging={dragging} onDragging={setDragging} />
+                </>
+              ) : undefined
+            }
+            afterActive={
+              !query && idle.length > 0 ? (
+                <>
+                  <ProjectsHeader />
+                  {idle.map((group) => (
+                    <ProjectGroupSection
+                      key={group.key}
+                      group={group}
+                      order={groupKeys}
+                      dragging={dragging}
+                      onDragging={setDragging}
+                      hosts={rowHosts}
+                      selectedId={selectedId}
+                      revealId={revealId}
+                      closed={false}
+                      now={now}
+                    />
+                  ))}
                 </>
               ) : undefined
             }

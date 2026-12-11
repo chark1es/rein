@@ -188,6 +188,7 @@ export function ThreadSections({
   showHost,
   projectNames,
   folders,
+  afterActive,
 }: {
   variant: Variant;
   parts: InboxPartition;
@@ -201,6 +202,11 @@ export function ThreadSections({
   projectNames?: Map<string, string>;
   /** Project folders in place of the Active rows, when grouping by project. */
   folders?: ReactNode;
+  /**
+   * Shown right under the Active rows (ADR-134): the ungrouped list's
+   * registered projects that have no thread yet.
+   */
+  afterActive?: ReactNode;
 }) {
   const { t } = useTranslation("sidebar");
   const settings = useThreadSettings();
@@ -305,6 +311,7 @@ export function ThreadSections({
       {view ? <DragBoundary view={view} /> : null}
       {rows(parts.pinned, "pinned", "q-inbox-pinned")}
       {folders ?? rows(parts.active, "active", "q-inbox-active")}
+      {afterActive}
       <div className="q-shelves">
         {parts.working.length > 0 ? (
           <section aria-label={t("sections.working")}>
