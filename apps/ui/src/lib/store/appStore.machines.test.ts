@@ -239,6 +239,7 @@ async function settle(): Promise<void> {
 }
 
 const LAPTOP = "machine:m_laptop";
+const STUDIO = "machine:m_studio";
 
 describe("every computer at once (ADR-115)", () => {
   beforeEach(async () => {
@@ -863,6 +864,135 @@ describe("every computer at once (ADR-115)", () => {
     expect(state.focus).toBe("local");
     expect(state.ui.newThreadPreset).toMatchObject({ host: "host_desk", machine: "local" });
     expect(store.machineInUse(state)).toBe(LAPTOP);
+  });
+
+  /** A third computer, kept in the background with one thread. */
+  async function keepStudio(): Promise<FakeClient> {
+    fake.lists.studio = [thread("t_s", "host_studio", "On the studio")];
+    store.keepMachine(
+      STUDIO,
+      { name: "Studio" },
+      () => fake.makeClient("studio", fake.answerFor("studio")) as unknown as ReinClient,
+    );
+    const studio = clientNamed("studio");
+    for (const listener of studio.handlers.status) listener(online());
+    for (const listener of studio.handlers.ready) listener(ready("host_studio", "m_studio", false));
+    await settle();
+    return studio;
+  }
+
+  const draftStart = (host: string, workspacePath: string, machine?: string) => ({
+    host,
+    harness: "claude_code" as const,
+    workspacePath,
+    model: "claude-sonnet-4-5",
+    prompt: "hello",
+    fromDraft: true,
+    ...(machine ? { machine } : {}),
+  });
+
+  it("moves a draft to a third computer in one step, whatever the hosts menu chose meanwhile (ADR-134)", async () => {
+    const studio = await keepStudio();
+    // A draft on the desktop; the hosts menu chooses the laptop behind it;
+    // the draft's own computer choice then picks the studio.
+    store.openNewThread({ host: "host_desk", workspace: "/home/desk/api" });
+    store.bringMachineToFront(LAPTOP);
+    expect(store.getState().chosenMachine).toBe(LAPTOP);
+    expect(
+      store.openNewThreadOn({ machine: STUDIO, host: "host_studio", workspace: "/srv/api" }),
+    ).toBe(true);
+    const state = store.getState();
+    // The studio is in front with the draft bound to it: the laptop never
+    // took the front in between, and the newer choice is the one in use.
+    expect(state.focus).toBe(STUDIO);
+    expect(state.ui.newThreadOpen).toBe(true);
+    expect(state.ui.newThreadPreset).toMatchObject({ host: "host_studio", machine: STUDIO });
+    expect(state.chosenMachine).toBeNull();
+    expect(store.machineInUse(state)).toBe(STUDIO);
+    // Start goes to the studio's own daemon, and nowhere else.
+    await store.startThread(draftStart("host_studio", "/srv/api", STUDIO));
+    const created = (client: FakeClient) =>
+      client.requests.filter((body) => body.type === "create_thread");
+    expect(created(studio)).toHaveLength(1);
+    expect(created(studio)[0]).toMatchObject({ host: "host_studio", workspace_path: "/srv/api" });
+    expect(created(clientNamed("laptop"))).toHaveLength(0);
+    expect(created(clientNamed("local"))).toHaveLength(0);
+  });
+
+  it("opens another computer's thread without the hosts menu's choice taking the front under it", async () => {
+    await keepStudio();
+    store.openNewThread({ host: "host_desk", workspace: "/home/desk/api" });
+    store.bringMachineToFront(LAPTOP);
+    store.openThread(scopedThreadId(STUDIO, "t_s"));
+    const state = store.getState();
+    expect(state.focus).toBe(STUDIO);
+    expect(state.ui.route).toEqual({ kind: "thread", threadId: "t_s" });
+    // The laptop still waits for the thread to be left.
+    expect(store.machineInUse(state)).toBe(LAPTOP);
+  });
+
+  it("refuses a start whose draft is no longer the one on screen, and sends nothing", async () => {
+    store.openNewThread({ host: "host_desk", workspace: "/home/desk/api" });
+    // Typed for the laptop, but the desktop's draft is the one in front.
+    const moved = await store.startThread(draftStart("host_laptop", "/Users/lap/api", LAPTOP));
+    expect(moved.ok).toBe(false);
+    // The desktop's draft, but another folder than the one it is bound to.
+    const elsewhere = await store.startThread(draftStart("host_desk", "/home/desk/other", "local"));
+    expect(elsewhere.ok).toBe(false);
+    // A host the draft's computer does not have.
+    const foreign = await store.startThread(draftStart("host_laptop", "/home/desk/api", "local"));
+    expect(foreign.ok).toBe(false);
+    for (const client of fake.made) {
+      expect(client.requests.some((body) => body.type === "create_thread")).toBe(false);
+    }
+    expect(store.getState().ui.newThreadOpen).toBe(true);
+  });
+
+  it("keeps the hosts menu's choice for new chats over a start that answers after it", async () => {
+    const local = clientNamed("local");
+    let answer: (value: unknown) => void = () => undefined;
+    const usual = local.request.getMockImplementation();
+    local.request.mockImplementation(async (body: Body) => {
+      if (body.type !== "create_thread") return usual?.(body);
+      local.requests.push(body);
+      return new Promise((resolve) => {
+        answer = resolve;
+      });
+    });
+    store.openNewThread({ host: "host_desk", workspace: "/home/desk/api" });
+    const started = store.startThread(draftStart("host_desk", "/home/desk/api", "local"));
+    await settle();
+    // While the desktop's start runs, the hosts menu chooses the laptop.
+    store.bringMachineToFront(LAPTOP);
+    expect(window.localStorage.getItem("rein.machines.new-thread")).toBe(LAPTOP);
+    answer({ type: "ok" });
+    await started;
+    expect(window.localStorage.getItem("rein.machines.new-thread")).toBe(LAPTOP);
+  });
+
+  it("brings a parked thread back over the start screen's own draft, with the start screen mounted", async () => {
+    await import("@/lib/i18n");
+    const { act, cleanup, render } = await import("@testing-library/react");
+    const { createElement } = await import("react");
+    const { InboxStart } = await import("@/features/newThread/InboxStart");
+    // A desktop thread; Add project; the dialog's computer choice: laptop.
+    store.openThread("t_1");
+    store.openAddProject();
+    expect(store.moveFrontNow(LAPTOP, { park: true })).toBe(true);
+    // The start screen under the dialog opens the laptop's own draft.
+    act(() => {
+      render(createElement(InboxStart));
+    });
+    expect(store.getState().ui.newThreadOpen).toBe(true);
+    expect(store.getState().ui.newThreadPreset?.auto).toBe(true);
+    act(() => {
+      store.closeAddProject();
+    });
+    const state = store.getState();
+    expect(state.focus).toBe("local");
+    expect(state.ui.route).toEqual({ kind: "thread", threadId: "t_1" });
+    expect(store.machineInUse(state)).toBe(LAPTOP);
+    cleanup();
   });
 
   it("splits merged ids back into computer and thread", () => {
