@@ -3374,6 +3374,7 @@ dependencies = [
  "p256",
  "rand 0.9.5",
  "rand_core 0.6.4",
+ "rein-mcp",
  "rein-protocol",
  "rein-skills",
  "reqwest 0.13.5",

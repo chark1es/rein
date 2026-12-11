@@ -474,6 +474,13 @@ pub(crate) async fn pull(
     .fetch_all(&mut *tx)
     .await?;
     tx.commit().await?;
+    // This machine waits for values another machine holds (it is new, or
+    // missed a revision): tell the others, so one that holds them seals
+    // them for it now rather than at its next timed sync.
+    let own = authed.device.id;
+    if needs.iter().any(|(_, _, _, recipient)| *recipient == own) {
+        announce_library_change(&state, user_id, Some(own), LibrarySyncKind::Mcp, None, None);
+    }
 
     let cursor = rows
         .iter()

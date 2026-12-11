@@ -1,0 +1,478 @@
+//! Postgres-backed MCP sync tests (ADR-136).
+//!
+//! Real daemons' sync (rein-mcp, each with its own hub, registry, secret
+//! store and X25519 key) talk to the real router and schema. They prove that
+//! rein-connect stores only ciphertext of secret values, hands packets only
+//! to the same account's approved machines, gets a new machine its values
+//! from one that holds them, and drops a revoked machine's packets with it.
+//!
+//! Ignored by default. Run it with `./scripts/test-connect.sh`, which starts
+//! Postgres and sets `REIN_TEST_DATABASE_URL` (ADR-029).
+
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use axum::body::Body;
+use axum::http::{Method, Request, StatusCode};
+use chrono::Utc;
+use ed25519_dalek::{Signer as _, SigningKey};
+use http_body_util::BodyExt;
+use rein_connect::api::{AppState, build_state, router};
+use rein_connect::config::Config;
+use rein_connect::crypto::{b64, random_b64, random_bytes};
+use rein_connect::dpop::canonical_proof;
+use rein_mcp::hub::McpHub;
+use rein_mcp::registry::{RegistryStore, SqliteRegistry};
+use rein_mcp::secrets::{MemorySecretStore, SecretStore};
+use rein_mcp::sync::{McpSync, McpSyncApi, SyncAccount, SyncDevice, SyncError};
+use rein_mcp::upstream::UpstreamLimits;
+use rein_protocol::library_sync::LibrarySwitch;
+use rein_protocol::{
+    ConnectDeviceKind, ConnectMeResponse, HostId, McpEnabledMatrix, McpSealedPacket,
+    McpSecretInput, McpServerInput, McpSyncPull, McpSyncPullResponse, McpSyncPush,
+    McpSyncPushResponse, McpSyncState, McpTransportInput,
+};
+use tower::ServiceExt as _;
+use uuid::Uuid;
+
+fn database_url() -> String {
+    rein_protocol::legacy::env_var("REIN_TEST_DATABASE_URL").expect(
+        "REIN_TEST_DATABASE_URL must be set; run ./scripts/test-connect.sh instead of cargo test directly",
+    )
+}
+
+async fn test_state() -> AppState {
+    let mut config = Config {
+        public_base_url: "http://localhost:8787".to_string(),
+        database_url: database_url(),
+        kek: random_b64(32),
+        signing_key: Some(random_b64(32)),
+        allow_insecure: true,
+        ..Config::default()
+    };
+    config.rate_limits.per_ip_per_minute = 10_000;
+    config.rate_limits.auth_per_minute = 10_000;
+    build_state(config).await.expect("build relay state")
+}
+
+struct Actor {
+    user_id: Uuid,
+    device_id: Uuid,
+    seed: [u8; 32],
+    access: String,
+}
+
+async fn actor(state: &AppState, subject: &str, noise_public: [u8; 32], machine: &str) -> Actor {
+    let seed: [u8; 32] = random_bytes(32).as_slice().try_into().unwrap();
+    let proof = SigningKey::from_bytes(&seed)
+        .verifying_key()
+        .as_bytes()
+        .to_vec();
+    let (user, device) = state
+        .store
+        .complete_login(
+            "test",
+            "https://idp.test",
+            subject,
+            Some(&format!("{subject}@example.test")),
+            true,
+            Some("MCP Tester"),
+            None,
+            serde_json::json!({"sub": subject}),
+            rein_connect::store::NewDevice {
+                kind: ConnectDeviceKind::Daemon,
+                name: machine.to_string(),
+                proof_public_key: proof,
+                noise_static_public_key: Some(noise_public.to_vec()),
+                platform: Some("linux".to_string()),
+                machine_name: Some(machine.to_string()),
+            },
+        )
+        .await
+        .expect("complete login");
+    let issued = state
+        .store
+        .issue_session(
+            &state.keystore,
+            &state.config,
+            user.id,
+            device.id,
+            None,
+            None,
+        )
+        .await
+        .expect("issue session");
+    Actor {
+        user_id: user.id,
+        device_id: device.id,
+        seed,
+        access: issued.tokens.access_token,
+    }
+}
+
+fn request(
+    method: Method,
+    path: &str,
+    actor: &Actor,
+    body: Option<Vec<u8>>,
+    revision: Option<i64>,
+) -> Request<Body> {
+    let timestamp = Utc::now().timestamp();
+    let nonce = random_b64(16);
+    let signature = SigningKey::from_bytes(&actor.seed)
+        .sign(canonical_proof(method.as_str(), path, timestamp, &nonce).as_bytes())
+        .to_bytes();
+    let mut builder = Request::builder()
+        .method(method)
+        .uri(path)
+        .header("authorization", format!("Bearer {}", actor.access))
+        .header("x-rein-proof", b64(&signature))
+        .header("x-rein-timestamp", timestamp.to_string())
+        .header("x-rein-nonce", nonce);
+    if let Some(revision) = revision {
+        builder = builder.header(rein_protocol::LIBRARY_SYNC_REVISION_HEADER, revision.to_string());
+    }
+    match body {
+        Some(body) => builder
+            .header("content-type", "application/json")
+            .body(Body::from(body))
+            .unwrap(),
+        None => builder.body(Body::empty()).unwrap(),
+    }
+}
+
+async fn send(state: &AppState, request: Request<Body>) -> (StatusCode, serde_json::Value) {
+    let response = router(state.clone()).oneshot(request).await.unwrap();
+    let status = response.status();
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    let value = if bytes.is_empty() {
+        serde_json::Value::Null
+    } else {
+        serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null)
+    };
+    (status, value)
+}
+
+/// A daemon's MCP sync API over the real router.
+struct TestApi {
+    state: AppState,
+    actor: Actor,
+}
+
+impl TestApi {
+    fn session(&self) -> String {
+        format!("session {}", self.actor.device_id)
+    }
+
+    async fn call<T: serde::de::DeserializeOwned>(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<Vec<u8>>,
+        revision: Option<i64>,
+    ) -> Result<T, SyncError> {
+        let (status, body) = send(
+            &self.state,
+            request(method, path, &self.actor, body, revision),
+        )
+        .await;
+        if status == StatusCode::FORBIDDEN && body["code"] == rein_protocol::LIBRARY_SYNC_OFF {
+            return Err(SyncError::Off);
+        }
+        if status != StatusCode::OK {
+            return Err(SyncError::Failed(format!("{status}: {body}")));
+        }
+        serde_json::from_value(body).map_err(|error| SyncError::Failed(error.to_string()))
+    }
+}
+
+#[async_trait]
+impl McpSyncApi for TestApi {
+    fn session(&self) -> Option<String> {
+        Some(TestApi::session(self))
+    }
+
+    fn account(&self, _session: &str) -> Option<SyncAccount> {
+        Some(SyncAccount {
+            user_id: self.actor.user_id.to_string(),
+            device_id: self.actor.device_id.to_string(),
+        })
+    }
+
+    async fn devices(&self, _session: &str) -> Result<Vec<SyncDevice>, SyncError> {
+        use base64::Engine as _;
+        let me: ConnectMeResponse = self.call(Method::GET, "/v1/me", None, None).await?;
+        Ok(me
+            .devices
+            .into_iter()
+            .filter(|device| device.kind == ConnectDeviceKind::Daemon && device.revoked_at.is_none())
+            .filter_map(|device| {
+                let key = base64::engine::general_purpose::URL_SAFE_NO_PAD
+                    .decode(device.noise_static_public_key?)
+                    .ok()?;
+                Some(SyncDevice {
+                    device_id: device.id,
+                    name: device.name,
+                    noise_public: key.as_slice().try_into().ok()?,
+                })
+            })
+            .collect())
+    }
+
+    async fn library_sync(&self, _session: &str) -> Result<LibrarySwitch, SyncError> {
+        let switch: rein_protocol::LibrarySyncResponse = self
+            .call(Method::GET, "/v1/me/library-sync", None, None)
+            .await?;
+        Ok(LibrarySwitch {
+            on: switch.library_sync,
+            revision: Some(switch.revision),
+        })
+    }
+
+    async fn push(
+        &self,
+        _session: &str,
+        request: McpSyncPush,
+        revision: Option<i64>,
+    ) -> Result<McpSyncPushResponse, SyncError> {
+        self.call(
+            Method::POST,
+            "/v1/mcp/sync/push",
+            Some(serde_json::to_vec(&request).unwrap()),
+            revision,
+        )
+        .await
+    }
+
+    async fn pull(
+        &self,
+        _session: &str,
+        request: McpSyncPull,
+    ) -> Result<McpSyncPullResponse, SyncError> {
+        self.call(
+            Method::POST,
+            "/v1/mcp/sync/pull",
+            Some(serde_json::to_vec(&request).unwrap()),
+            None,
+        )
+        .await
+    }
+}
+
+struct Machine {
+    _dir: tempfile::TempDir,
+    hub: Arc<McpHub>,
+    secrets: Arc<MemorySecretStore>,
+    sync: Arc<McpSync>,
+    api: Arc<TestApi>,
+}
+
+async fn machine(state: &AppState, subject: &str, name: &str) -> Machine {
+    let secret: [u8; 32] = random_bytes(32).as_slice().try_into().unwrap();
+    let actor = actor(state, subject, rein_mcp::seal::public_key(&secret), name).await;
+    let dir = tempfile::tempdir().unwrap();
+    let registry = Arc::new(SqliteRegistry::open(dir.path().join("mcp.db")).await.unwrap());
+    let secrets = Arc::new(MemorySecretStore::new());
+    let hub = Arc::new(
+        McpHub::open(
+            HostId::new(format!("host_{name}")),
+            Arc::clone(&registry) as Arc<dyn RegistryStore>,
+            Arc::clone(&secrets) as Arc<dyn SecretStore>,
+            UpstreamLimits::default(),
+        )
+        .await
+        .unwrap(),
+    );
+    let api = Arc::new(TestApi {
+        state: state.clone(),
+        actor,
+    });
+    let sync = McpSync::open(
+        Arc::clone(&hub),
+        &registry,
+        Some(Arc::clone(&api) as Arc<dyn McpSyncApi>),
+        secret,
+    )
+    .await
+    .unwrap();
+    Machine {
+        _dir: dir,
+        hub,
+        secrets,
+        sync,
+        api,
+    }
+}
+
+// Built at runtime: the repository holds no secret-shaped literal.
+fn token(tag: &str) -> String {
+    format!("tok-{tag}-{}", "z4".repeat(14))
+}
+
+fn server(name: &str, value: String) -> McpServerInput {
+    McpServerInput {
+        name: name.into(),
+        transport: McpTransportInput::Stdio {
+            command: "npx".into(),
+            args: vec!["-y".into(), "server".into()],
+            cwd: None,
+            env: vec![McpSecretInput {
+                name: "TOKEN".into(),
+                value: Some(value),
+            }],
+        },
+        tags: Vec::new(),
+        enabled: McpEnabledMatrix::default(),
+    }
+}
+
+async fn value_of(machine: &Machine, name: &str) -> Option<String> {
+    let record = machine.hub.registry().get(name).await.unwrap()?;
+    let id = record.transport.secrets().first()?.secret_id.clone();
+    machine.secrets.get(&id).unwrap()
+}
+
+async fn pool() -> sqlx::PgPool {
+    sqlx::PgPool::connect(&database_url()).await.unwrap()
+}
+
+#[tokio::test]
+#[ignore = "requires REIN_TEST_DATABASE_URL (use ./scripts/test-connect.sh)"]
+async fn values_reach_only_the_accounts_machines_and_only_as_ciphertext() {
+    let state = test_state().await;
+    let subject = format!("mcp-{}", Uuid::now_v7());
+    let a = machine(&state, &subject, "desk").await;
+    let b = machine(&state, &subject, "laptop").await;
+    let stranger = machine(&state, &format!("other-{}", Uuid::now_v7()), "theirs").await;
+
+    a.hub.upsert(server("github", token("a"))).await.unwrap();
+    assert_eq!(a.sync.sync_now().await.state, McpSyncState::Synced);
+    let status = b.sync.sync_now().await;
+    assert_eq!(status.state, McpSyncState::Synced, "{status:?}");
+    assert_eq!(value_of(&b, "github").await, Some(token("a")));
+
+    // Nothing rein-connect stores holds the value.
+    let pool = pool().await;
+    let user = a.api.actor.user_id;
+    let rows: Vec<(Vec<u8>,)> =
+        sqlx::query_as("SELECT ciphertext FROM mcp_sync_entries WHERE user_id = $1")
+            .bind(user)
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    let packets: Vec<(Uuid, Vec<u8>)> = sqlx::query_as(
+        "SELECT recipient_device_id, sealed FROM mcp_sync_packets WHERE user_id = $1",
+    )
+    .bind(user)
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    let needle = token("a").into_bytes();
+    for bytes in rows.iter().map(|row| &row.0).chain(packets.iter().map(|row| &row.1)) {
+        assert!(!bytes.windows(needle.len()).any(|window| window == needle));
+    }
+    // Sealed for the other machine only.
+    let recipients: Vec<Uuid> = packets.iter().map(|row| row.0).collect();
+    assert_eq!(recipients, vec![b.api.actor.device_id]);
+
+    // Another account sees none of it, and a packet addressed to its
+    // machine is not stored.
+    assert_eq!(stranger.sync.sync_now().await.waiting, 0);
+    assert!(stranger.hub.registry().list().await.unwrap().is_empty());
+    let entry_revision: (i64, String, String) = sqlx::query_as(
+        "SELECT revision, version, server_id FROM mcp_sync_entries WHERE user_id = $1",
+    )
+    .bind(user)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let switch: rein_protocol::LibrarySyncResponse = a
+        .api
+        .call(Method::GET, "/v1/me/library-sync", None, None)
+        .await
+        .unwrap();
+    let answer: McpSyncPushResponse = a
+        .api
+        .call(
+            Method::POST,
+            "/v1/mcp/sync/push",
+            Some(
+                serde_json::to_vec(&McpSyncPush {
+                    entries: Vec::new(),
+                    packets: vec![McpSealedPacket {
+                        server_id: entry_revision.2,
+                        revision: entry_revision.0,
+                        version: entry_revision.1,
+                        recipient_device_id: stranger.api.actor.device_id.to_string(),
+                        sender_device_id: String::new(),
+                        sealed: "AAAA".into(),
+                    }],
+                })
+                .unwrap(),
+            ),
+            Some(switch.revision),
+        )
+        .await
+        .unwrap();
+    assert_eq!(answer.packets_stored, 0);
+}
+
+#[tokio::test]
+#[ignore = "requires REIN_TEST_DATABASE_URL (use ./scripts/test-connect.sh)"]
+async fn a_new_machine_gets_its_values_resealed_and_a_revoked_one_loses_them() {
+    let state = test_state().await;
+    let subject = format!("mcp-{}", Uuid::now_v7());
+    let a = machine(&state, &subject, "desk").await;
+    a.hub.upsert(server("linear", token("lin"))).await.unwrap();
+    a.sync.sync_now().await;
+
+    let c = machine(&state, &subject, "new-laptop").await;
+    assert_eq!(c.sync.sync_now().await.waiting, 1);
+    assert!(c.hub.registry().get("linear").await.unwrap().is_none());
+
+    // A learns C lacks it, then seals it for C.
+    a.sync.sync_now().await;
+    a.sync.sync_now().await;
+    let status = c.sync.sync_now().await;
+    assert_eq!(status.waiting, 0, "{status:?}");
+    assert_eq!(value_of(&c, "linear").await, Some(token("lin")));
+
+    // Revoking C deletes what was sealed for it, in the same transaction.
+    let pool = pool().await;
+    let count = |device: Uuid| {
+        let pool = pool.clone();
+        async move {
+            sqlx::query_scalar::<_, i64>(
+                "SELECT count(*) FROM mcp_sync_packets WHERE recipient_device_id = $1",
+            )
+            .bind(device)
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+        }
+    };
+    assert_eq!(count(c.api.actor.device_id).await, 1);
+    state
+        .store
+        .revoke_device(c.api.actor.user_id, c.api.actor.device_id)
+        .await
+        .unwrap();
+    assert_eq!(count(c.api.actor.device_id).await, 0);
+
+    // The switch off: a push is refused before anything is stored.
+    state
+        .store
+        .set_library_sync(a.api.actor.user_id, false)
+        .await
+        .unwrap();
+    a.hub.upsert(server("linear", token("two"))).await.unwrap();
+    assert_eq!(a.sync.sync_now().await.state, McpSyncState::Off);
+    let revision: i64 = sqlx::query_scalar(
+        "SELECT revision FROM mcp_sync_entries WHERE user_id = $1",
+    )
+    .bind(a.api.actor.user_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(revision, 1, "nothing stored while off");
+}
