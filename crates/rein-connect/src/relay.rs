@@ -3133,6 +3133,7 @@ mod tests {
             created_at: Utc::now(),
             require_device_approval: false,
             library_sync: true,
+            library_sync_revision: 0,
         };
         let device = DeviceRow {
             id: Uuid::now_v7(),

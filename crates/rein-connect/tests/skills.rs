@@ -210,6 +210,32 @@ impl SkillSyncApi for TestApi {
         Ok(self.post("/v1/skills/sync/push", &request).await)
     }
 
+    async fn push_gated(
+        &self,
+        request: SkillSyncPush,
+        revision: Option<i64>,
+    ) -> Result<SkillSyncPushResponse, rein_skills::SkillError> {
+        let (status, body) = send(&self.state, gated_push(&self.actor, &request, revision)).await;
+        if status == StatusCode::FORBIDDEN && body["code"] == rein_protocol::LIBRARY_SYNC_OFF {
+            return Err(rein_skills::SkillError::SyncOff);
+        }
+        assert_eq!(status, StatusCode::OK, "unexpected connect body: {body}");
+        Ok(serde_json::from_value(body).expect("decode connect response"))
+    }
+
+    async fn library_sync(&self) -> Result<rein_skills::LibrarySwitch, rein_skills::SkillError> {
+        let (status, body) = send(
+            &self.state,
+            request(Method::GET, "/v1/me/library-sync", &self.actor, None),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "unexpected connect body: {body}");
+        Ok(rein_skills::LibrarySwitch {
+            on: body["library_sync"].as_bool().expect("library_sync"),
+            revision: body["revision"].as_i64(),
+        })
+    }
+
     async fn pull(
         &self,
         request: SkillSyncPull,
@@ -391,6 +417,42 @@ async fn a_bundle_that_does_not_match_its_version_is_rejected() {
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
     assert_eq!(body["code"], "skill_version_mismatch");
+}
+
+/// A daemon's push carrying the switch revision it read as on.
+fn gated_push(actor: &Actor, push: &SkillSyncPush, revision: Option<i64>) -> Request<Body> {
+    let mut request = request(
+        Method::POST,
+        "/v1/skills/sync/push",
+        actor,
+        Some(serde_json::to_value(push).unwrap()),
+    );
+    if let Some(revision) = revision {
+        request.headers_mut().insert(
+            rein_protocol::LIBRARY_SYNC_REVISION_HEADER,
+            revision.to_string().parse().unwrap(),
+        );
+    }
+    request
+}
+
+/// An on/off choice of these harnesses, to the microsecond like Postgres.
+fn choice(harnesses: &[(&str, bool)], at: chrono::DateTime<Utc>) -> rein_protocol::SkillEnablement {
+    let updated_at = chrono::SubsecRound::trunc_subsecs(at, 6);
+    rein_protocol::SkillEnablement {
+        harnesses: harnesses
+            .iter()
+            .map(|(slug, on)| {
+                (
+                    (*slug).to_owned(),
+                    rein_protocol::SkillHarnessChoice {
+                        on: *on,
+                        updated_at,
+                    },
+                )
+            })
+            .collect(),
+    }
 }
 
 fn request_with(
@@ -646,10 +708,12 @@ async fn a_push_is_announced_to_the_other_machines_and_on_off_syncs() {
             kind,
             seq,
             library_sync,
+            revision,
         }) => {
             assert_eq!(kind, LibrarySyncKind::Skills);
             assert_eq!(seq, pushed.status.etag);
             assert_eq!(library_sync, None, "a push is not a switch move");
+            assert_eq!(revision, None);
         }
         other => panic!("B was not told: {other:?}"),
     }
@@ -658,16 +722,7 @@ async fn a_push_is_announced_to_the_other_machines_and_on_off_syncs() {
     assert!(quiet(&mut stranger_rx).await, "another account is not told");
 
     // 2. A switches the skill off; B pulls the choice with the skill.
-    let off = rein_protocol::SkillEnablement {
-        harnesses: [
-            ("claude-code".to_owned(), false),
-            ("codex".to_owned(), false),
-        ]
-        .into_iter()
-        .collect(),
-        // As the daemon records it: to the microsecond, like Postgres.
-        updated_at: chrono::SubsecRound::trunc_subsecs(Utc::now(), 6),
-    };
+    let off = choice(&[("claude-code", false), ("codex", false)], Utc::now());
     registry_a.set_enablement(&record.id, &off).await.unwrap();
     let cursor_a = pushed.status.etag.clone();
     rein_skills::sync::sync_now(&registry_a, &a, &machine_a, cursor_a.clone(), true)
@@ -712,14 +767,14 @@ async fn a_push_is_announced_to_the_other_machines_and_on_off_syncs() {
     let (rows, _) = state.store.skill_pull(a.actor.user_id, None).await.unwrap();
     assert!(rows[0].enablement_json.is_some(), "the choice is kept");
     // A stale choice does not win either.
-    let stale = rein_protocol::SkillEnablement {
-        updated_at: off.updated_at - chrono::Duration::minutes(1),
-        ..rein_protocol::SkillEnablement::default()
-    };
+    let stale = choice(
+        &[("codex", true)],
+        off.latest().unwrap() - chrono::Duration::minutes(1),
+    );
     assert!(
         !state
             .store
-            .set_skill_enablement(a.actor.user_id, &record.id, "{}", stale.updated_at)
+            .set_skill_enablement(a.actor.user_id, &record.id, &stale, None)
             .await
             .unwrap()
     );
@@ -747,10 +802,7 @@ async fn a_push_is_announced_to_the_other_machines_and_on_off_syncs() {
     registry_a
         .set_enablement(
             &record.id,
-            &rein_protocol::SkillEnablement {
-                updated_at: Utc::now(),
-                ..off.clone()
-            },
+            &choice(&[("claude-code", true), ("codex", true)], Utc::now()),
         )
         .await
         .unwrap();
@@ -807,15 +859,26 @@ async fn a_push_is_announced_to_the_other_machines_and_on_off_syncs() {
         body["library_sync"], false,
         "the answer carries what was stored"
     );
+    let off_revision = body["revision"].as_i64().expect("a revision");
     for rx in [&mut a_rx, &mut b_rx] {
         assert!(matches!(
             notice(rx).await,
             Some(RelayServerEvent::SyncChanged {
                 library_sync: Some(false),
+                revision: Some(revision),
                 ..
-            })
+            }) if revision == off_revision
         ));
     }
+    // A daemon reads the same switch and revision right before a push.
+    let (status, body) = send(
+        &state,
+        request(Method::GET, "/v1/me/library-sync", &b.actor, None),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["library_sync"], false);
+    assert_eq!(body["revision"], off_revision);
     let (status, body) = send(
         &state,
         request_with(
@@ -862,7 +925,118 @@ async fn a_push_is_announced_to_the_other_machines_and_on_off_syncs() {
     .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["library_sync"], true);
+    let on_revision = body["revision"].as_i64().expect("a revision");
+    assert!(on_revision > off_revision, "every write moves the revision");
     let (_, me) = send(&state, request(Method::GET, "/v1/me", &app, None)).await;
     assert_eq!(me["library_sync"], true);
+    assert_eq!(me["library_sync_revision"], on_revision);
     assert_eq!(me["require_device_approval"], true);
+
+    // 6. A push carries the revision its daemon read as on: one read before
+    // the off-and-on is refused (before its body is read), one at the
+    // current revision goes through.
+    let push = SkillSyncPush {
+        entries: Vec::new(),
+    };
+    let (status, body) = send(&state, gated_push(&a.actor, &push, Some(off_revision))).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(body["code"], rein_protocol::LIBRARY_SYNC_OFF);
+    let (status, _) = send(&state, gated_push(&a.actor, &push, Some(on_revision))).await;
+    assert_eq!(status, StatusCode::OK);
+    // Every write checks it again in its own transaction: a write from a
+    // push whose revision went stale while it ran stores nothing.
+    let late = choice(&[("codex", false)], Utc::now());
+    assert!(
+        state
+            .store
+            .set_skill_enablement(a.actor.user_id, &record.id, &late, Some(off_revision))
+            .await
+            .is_err(),
+        "a stale revision writes nothing"
+    );
+    assert!(
+        state
+            .store
+            .set_skill_enablement(a.actor.user_id, &record.id, &late, Some(on_revision))
+            .await
+            .unwrap()
+    );
+}
+
+// GPT round 3 P1: two machines switch different harnesses of one skill
+// before either has seen the other's change. rein-connect merges them
+// harness by harness, so a third machine gets both, and so do they.
+#[tokio::test]
+#[ignore = "requires REIN_TEST_DATABASE_URL (use ./scripts/test-connect.sh)"]
+async fn choices_for_different_harnesses_from_two_machines_merge() {
+    let state = test_state().await;
+    let subject = format!("skills-merge-{}", Uuid::now_v7());
+    let mut apis = Vec::new();
+    for name in ["a", "b", "c"] {
+        apis.push(TestApi {
+            state: state.clone(),
+            actor: actor_as(&state, &subject, ConnectDeviceKind::Daemon, name).await,
+        });
+    }
+    let (_dir_a, registry_a) = registry().await;
+    let (_dir_b, registry_b) = registry().await;
+    let (_dir_c, registry_c) = registry().await;
+    let machine_a = registry_a.machine_id().await.unwrap();
+    let machine_b = registry_b.machine_id().await.unwrap();
+    let machine_c = registry_c.machine_id().await.unwrap();
+    let source = tempfile::tempdir().unwrap();
+    let bundle = make_skill(source.path(), "lint", "one");
+    let record = registry_a
+        .insert(
+            &bundle,
+            &rein_protocol::SkillSource::LocalFolder {
+                path: "/skills/lint".into(),
+            },
+            Utc::now(),
+        )
+        .await
+        .unwrap();
+    let first = rein_skills::sync::sync_now(&registry_a, &apis[0], &machine_a, None, true)
+        .await
+        .unwrap();
+    let cursor_b = rein_skills::sync::sync_now(&registry_b, &apis[1], &machine_b, None, false)
+        .await
+        .unwrap()
+        .status
+        .etag;
+
+    // A turns Codex off; a moment later B, which has not seen that, turns
+    // Claude Code off. Each pushes its own whole choice.
+    let now = Utc::now();
+    registry_a
+        .set_enablement(&record.id, &choice(&[("codex", false)], now))
+        .await
+        .unwrap();
+    registry_b
+        .set_enablement(
+            &record.id,
+            &choice(
+                &[("claude-code", false)],
+                now + chrono::Duration::milliseconds(5),
+            ),
+        )
+        .await
+        .unwrap();
+    rein_skills::sync::sync_now(&registry_a, &apis[0], &machine_a, first.status.etag, true)
+        .await
+        .unwrap();
+    rein_skills::sync::sync_now(&registry_b, &apis[1], &machine_b, cursor_b, true)
+        .await
+        .unwrap();
+
+    rein_skills::sync::sync_now(&registry_c, &apis[2], &machine_c, None, false)
+        .await
+        .unwrap();
+    let on_c = registry_c.enablement(&record.id).await.unwrap().unwrap();
+    assert_eq!(on_c.on_for("codex"), Some(false), "A's change survives");
+    assert_eq!(on_c.on_for("claude-code"), Some(false), "B's change survives");
+    rein_skills::sync::sync_now(&registry_a, &apis[0], &machine_a, None, false)
+        .await
+        .unwrap();
+    assert_eq!(registry_a.enablement(&record.id).await.unwrap(), Some(on_c));
 }

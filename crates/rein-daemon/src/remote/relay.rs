@@ -1875,8 +1875,9 @@ async fn handle_event(
             kind,
             seq,
             library_sync,
+            revision,
         } => {
-            sync_notice(&state.skills, kind, seq, library_sync);
+            sync_notice(&state.skills, kind, seq, library_sync, revision);
         }
         RelayServerEvent::Presence { presence } => {
             registry.topology().notify_one();
@@ -1921,18 +1922,19 @@ async fn handle_event(
 /// Another machine changed something the account syncs (ADR-135): pull it
 /// now rather than on the next timer. Runs on its own task, so the socket
 /// loop never waits on the registry. A notice that the account's sync
-/// switch moved is remembered at once: off, nothing is built or sent from
-/// then on. MCP servers sync from ADR-136 on; until then their notice has
-/// nothing to wake.
+/// switch moved is remembered at once, unless one with a newer revision
+/// already was: off, nothing is built or sent from then on. MCP servers
+/// sync from ADR-136 on; until then their notice has nothing to wake.
 fn sync_notice(
     skills: &Arc<rein_skills::SkillsService>,
     kind: rein_protocol::LibrarySyncKind,
     seq: Option<String>,
     library_sync: Option<bool>,
+    revision: Option<i64>,
 ) {
     match kind {
         rein_protocol::LibrarySyncKind::Skills if library_sync.is_some() => {
-            skills.library_sync_changed(library_sync == Some(true));
+            skills.library_sync_changed(library_sync == Some(true), revision);
         }
         rein_protocol::LibrarySyncKind::Skills => {
             let skills = Arc::clone(skills);
@@ -4628,7 +4630,13 @@ mod tests {
         let task = tokio::spawn(Arc::clone(&skills).run_sync());
         let pulls = || api.pulls.load(std::sync::atomic::Ordering::SeqCst);
 
-        sync_notice(&skills, rein_protocol::LibrarySyncKind::Skills, None, None);
+        sync_notice(
+            &skills,
+            rein_protocol::LibrarySyncKind::Skills,
+            None,
+            None,
+            None,
+        );
         // Until that sync is done (its cursor recorded), not just until its
         // pull went out: a notice before then is one more pull, by design.
         tokio::time::timeout(Duration::from_millis(1500), async {
@@ -4639,11 +4647,18 @@ mod tests {
         .await
         .expect("the notice did not pull before the timer would have");
         assert_eq!(pulls(), 1);
-        sync_notice(&skills, rein_protocol::LibrarySyncKind::Mcp, None, None);
+        sync_notice(
+            &skills,
+            rein_protocol::LibrarySyncKind::Mcp,
+            None,
+            None,
+            None,
+        );
         sync_notice(
             &skills,
             rein_protocol::LibrarySyncKind::Skills,
             Some("7".into()),
+            None,
             None,
         );
         tokio::time::sleep(Duration::from_millis(300)).await;
@@ -4656,6 +4671,7 @@ mod tests {
             rein_protocol::LibrarySyncKind::Skills,
             None,
             Some(false),
+            Some(1),
         );
         assert_eq!(
             skills.sync_status().state,
@@ -4669,6 +4685,7 @@ mod tests {
             rein_protocol::LibrarySyncKind::Skills,
             None,
             Some(true),
+            Some(2),
         );
         tokio::time::timeout(Duration::from_millis(1500), async {
             while pulls() < 2 {

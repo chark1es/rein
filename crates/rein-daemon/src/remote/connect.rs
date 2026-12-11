@@ -1200,22 +1200,63 @@ impl ConnectClient {
             .await
     }
 
-    /// Publishes local skill versions to connect.
+    /// Publishes local skill versions to connect, carrying the sync switch
+    /// revision the daemon just read as on (ADR-135): connect refuses the
+    /// push unless the switch is still on at exactly that revision. A
+    /// refusal keeps connect's error code ([`ConnectStatusError`]).
     pub async fn skills_push(
         &self,
         request: &rein_protocol::SkillSyncPush,
+        revision: Option<i64>,
     ) -> Result<rein_protocol::SkillSyncPushResponse> {
-        self.authorized_json(Method::POST, "/v1/skills/sync/push", Some(request))
-            .await
+        let body = serde_json::to_vec(request).context("serialise the skill push")?;
+        let headers: Vec<(&'static str, String)> = revision
+            .map(|revision| {
+                (
+                    rein_protocol::LIBRARY_SYNC_REVISION_HEADER,
+                    revision.to_string(),
+                )
+            })
+            .into_iter()
+            .collect();
+        let response = self
+            .authorized_any_with(Method::POST, "/v1/skills/sync/push", Some(body), &headers)
+            .await?;
+        decode(response, "the skill push").await
     }
 
-    /// Reads skill versions changed on another machine.
+    /// Reads skill versions changed on another machine. A refusal keeps
+    /// connect's error code ([`ConnectStatusError`]).
     pub async fn skills_pull(
         &self,
         request: &rein_protocol::SkillSyncPull,
     ) -> Result<rein_protocol::SkillSyncPullResponse> {
-        self.authorized_json(Method::POST, "/v1/skills/sync/pull", Some(request))
-            .await
+        let body = serde_json::to_vec(request).context("serialise the skill pull")?;
+        let response = self
+            .authorized_any(Method::POST, "/v1/skills/sync/pull", Some(body))
+            .await?;
+        decode(response, "the skill pull").await
+    }
+
+    /// The account's sync switch and its revision, read now (ADR-135). A
+    /// connect without `GET /v1/me/library-sync` predates the switch and
+    /// always syncs.
+    pub async fn library_sync(&self) -> Result<rein_skills::LibrarySwitch> {
+        let response = self
+            .authorized_any(Method::GET, "/v1/me/library-sync", None)
+            .await?;
+        if matches!(
+            response.status(),
+            reqwest::StatusCode::NOT_FOUND | reqwest::StatusCode::METHOD_NOT_ALLOWED
+        ) {
+            return Ok(rein_skills::LibrarySwitch::ALWAYS_ON);
+        }
+        let switch: rein_protocol::LibrarySyncResponse =
+            decode(response, "the sync switch").await?;
+        Ok(rein_skills::LibrarySwitch {
+            on: switch.library_sync,
+            revision: Some(switch.revision),
+        })
     }
 
     /// Pushes one idempotent usage batch to connect.
@@ -1246,6 +1287,7 @@ impl ConnectClient {
         method: Method,
         path: &str,
         body: Option<&[u8]>,
+        headers: &[(&'static str, String)],
         access_token: &str,
     ) -> Result<reqwest::Response> {
         let base = self.base_url()?;
@@ -1261,6 +1303,9 @@ impl ConnectClient {
             .header(rein_protocol::legacy::LEGACY_PROOF_HEADER, proof)
             .header(rein_protocol::legacy::LEGACY_TIMESTAMP_HEADER, timestamp.to_string())
             .header(rein_protocol::legacy::LEGACY_NONCE_HEADER, nonce);
+        for (name, value) in headers {
+            request = request.header(*name, value);
+        }
         if let Some(body) = body {
             request = request
                 .header(reqwest::header::CONTENT_TYPE, "application/json")
@@ -1292,12 +1337,23 @@ impl ConnectClient {
         path: &str,
         body: Option<Vec<u8>>,
     ) -> Result<reqwest::Response> {
+        self.authorized_any_with(method, path, body, &[]).await
+    }
+
+    /// [`Self::authorized_any`] with extra headers.
+    async fn authorized_any_with(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<Vec<u8>>,
+        headers: &[(&'static str, String)],
+    ) -> Result<reqwest::Response> {
         self.ensure_not_refused()?;
         let mut refreshed = false;
         loop {
             let token = self.fresh_access_token().await?;
             let response = self
-                .send_once(method.clone(), path, body.as_deref(), &token)
+                .send_once(method.clone(), path, body.as_deref(), headers, &token)
                 .await?;
             if response.status() == reqwest::StatusCode::UNAUTHORIZED && !refreshed {
                 refreshed = true;
@@ -1432,7 +1488,8 @@ impl RemoteLimits for ConnectClient {
 /// switch being off is its own state (ADR-135), anything else is "offline".
 fn skill_sync_error(error: &anyhow::Error) -> rein_skills::SkillError {
     let off = error
-        .downcast_ref::<ConnectStatusError>()
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<ConnectStatusError>())
         .is_some_and(|status| status.code() == Some(rein_protocol::LIBRARY_SYNC_OFF));
     if off {
         rein_skills::SkillError::SyncOff
@@ -1447,7 +1504,17 @@ impl rein_skills::SkillSyncApi for ConnectClient {
         &self,
         request: rein_protocol::SkillSyncPush,
     ) -> std::result::Result<rein_protocol::SkillSyncPushResponse, rein_skills::SkillError> {
-        self.skills_push(&request)
+        self.skills_push(&request, None)
+            .await
+            .map_err(|error| skill_sync_error(&error))
+    }
+
+    async fn push_gated(
+        &self,
+        request: rein_protocol::SkillSyncPush,
+        revision: Option<i64>,
+    ) -> std::result::Result<rein_protocol::SkillSyncPushResponse, rein_skills::SkillError> {
+        self.skills_push(&request, revision)
             .await
             .map_err(|error| skill_sync_error(&error))
     }
@@ -1461,12 +1528,12 @@ impl rein_skills::SkillSyncApi for ConnectClient {
             .map_err(|error| skill_sync_error(&error))
     }
 
-    /// The account's sync switch, read from `/v1/me` (ADR-135). A relay
-    /// that predates the switch leaves it out, which reads as on.
-    async fn library_sync(&self) -> std::result::Result<bool, rein_skills::SkillError> {
-        self.me()
+    /// The account's sync switch, read now (ADR-135).
+    async fn library_sync(
+        &self,
+    ) -> std::result::Result<rein_skills::LibrarySwitch, rein_skills::SkillError> {
+        ConnectClient::library_sync(self)
             .await
-            .map(|me| me.library_sync.unwrap_or(true))
             .map_err(|error| skill_sync_error(&error))
     }
 
@@ -1541,6 +1608,105 @@ mod tests {
             skill_sync_error(&disabled),
             rein_skills::SkillError::Sync(_)
         ));
+    }
+
+    /// A signed-in client of a local stand-in for rein-connect.
+    async fn client_of(router: axum::Router) -> (tempfile::TempDir, ConnectClient) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, router).await });
+        let dir = tempfile::tempdir().unwrap();
+        let token = |label: &str| format!("{label}-{}", uuid::Uuid::now_v7().simple());
+        Credentials {
+            connect_url: url,
+            user_id: "user-1".into(),
+            device_id: "device-1".into(),
+            machine_id: "machine-1".into(),
+            access_token: token("access"),
+            refresh_token: token("refresh"),
+            expires_at: Utc::now().timestamp() + 600,
+            token_type: "Bearer".into(),
+        }
+        .save(dir.path())
+        .unwrap();
+        let identity = DeviceIdentity::generate().unwrap();
+        let client =
+            ConnectClient::new(dir.path(), identity.clone(), ProofKey::ephemeral(identity))
+                .unwrap();
+        (dir, client)
+    }
+
+    // ADR-135 round 3: right before a push the daemon reads the switch and
+    // its revision; the push carries that revision; connect refusing it as
+    // off reaches the skill service as "sync is off" (the plain-text error
+    // it used to be read as "offline"). A relay without the read predates
+    // the switch and always syncs.
+    #[tokio::test]
+    async fn a_push_carries_the_switch_revision_and_a_refusal_reads_as_off() {
+        use rein_skills::SkillSyncApi as _;
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(None::<String>));
+        let router = axum::Router::new()
+            .route(
+                "/v1/me/library-sync",
+                axum::routing::get(|| async {
+                    axum::Json(rein_protocol::LibrarySyncResponse {
+                        library_sync: true,
+                        revision: 4,
+                    })
+                }),
+            )
+            .route(
+                "/v1/skills/sync/push",
+                axum::routing::post({
+                    let seen = std::sync::Arc::clone(&seen);
+                    move |headers: axum::http::HeaderMap| async move {
+                        *seen.lock().unwrap() = headers
+                            .get(rein_protocol::LIBRARY_SYNC_REVISION_HEADER)
+                            .and_then(|value| value.to_str().ok())
+                            .map(str::to_owned);
+                        (
+                            axum::http::StatusCode::FORBIDDEN,
+                            axum::Json(rein_protocol::ConnectErrorBody::new(
+                                rein_protocol::LIBRARY_SYNC_OFF,
+                                "sync is off",
+                                None,
+                            )),
+                        )
+                    }
+                }),
+            );
+        let (_dir, client) = client_of(router).await;
+        let switch = rein_skills::SkillSyncApi::library_sync(&client)
+            .await
+            .unwrap();
+        assert_eq!(
+            switch,
+            rein_skills::LibrarySwitch {
+                on: true,
+                revision: Some(4)
+            }
+        );
+        let refused = client
+            .push_gated(
+                rein_protocol::SkillSyncPush {
+                    entries: Vec::new(),
+                },
+                switch.revision,
+            )
+            .await;
+        assert!(
+            matches!(refused, Err(rein_skills::SkillError::SyncOff)),
+            "{refused:?}"
+        );
+        assert_eq!(seen.lock().unwrap().as_deref(), Some("4"));
+
+        let (_old_dir, old_relay) = client_of(axum::Router::new()).await;
+        assert_eq!(
+            rein_skills::SkillSyncApi::library_sync(&old_relay)
+                .await
+                .unwrap(),
+            rein_skills::LibrarySwitch::ALWAYS_ON
+        );
     }
 
     #[test]
