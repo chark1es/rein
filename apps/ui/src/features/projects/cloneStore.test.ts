@@ -187,6 +187,104 @@ describe("a clone's computer (ADR-134)", () => {
     });
   });
 
+  function later<T>() {
+    let resolve: (value: T) => void = () => undefined;
+    const promise = new Promise<T>((done) => {
+      resolve = done;
+    });
+    return { promise, resolve };
+  }
+
+  it("offers Start a thread on the clone's computer when its ending frame beats the start's reply", async () => {
+    // Add project… from the thread chooser on the Studio; the Mac comes to
+    // the front; the daemon reuses a checkout and its ending frame arrives
+    // before the start's reply names the clone.
+    const studioClient = {};
+    setFrameMachine((source) => (source === studioClient ? "studio" : "local"));
+    front.key = "studio";
+    beginAddThenThread();
+    appState.ui.addProjectOpen = true;
+    const reply = later<unknown>();
+    studioRequest.mockReturnValueOnce(reply.promise);
+    const started = startClone({ url: "acme/api", parent: null, folder: null }, "studio");
+    front.key = "local";
+    const ended = clone({
+      host: "host_studio",
+      state: "done",
+      percent: 100,
+      reused: true,
+      project: studioProject,
+    });
+    emitProjectCloneFrame(studioClient, { clone: ended });
+    // Nothing is said until the reply tells whose clone this is.
+    expect(toasts.pushToast).not.toHaveBeenCalled();
+    expect(projects.rememberProject).toHaveBeenCalledWith(studioProject, "studio");
+    reply.resolve({ type: "project_clone", clone: ended });
+    await started;
+    expect(toasts.pushToast).toHaveBeenCalledTimes(1);
+    const [input] = toasts.pushToast.mock.calls[0] ?? [];
+    expect(input.action.label).toBe("Start a thread");
+    input.action.onClick();
+    expect(openNewThread).toHaveBeenCalledWith({
+      host: "host_studio",
+      workspace: studioProject.path,
+      machine: "studio",
+    });
+  });
+
+  it("offers Start a thread when the reply comes first, even if the add was given up before it", async () => {
+    // The intent is the submit's: "Continue in background" (which gives up
+    // the pending add) before the reply still gets the offer in the toast.
+    const studioClient = {};
+    setFrameMachine((source) => (source === studioClient ? "studio" : "local"));
+    front.key = "studio";
+    beginAddThenThread();
+    appState.ui.addProjectOpen = true;
+    const reply = later<unknown>();
+    studioRequest.mockReturnValueOnce(reply.promise);
+    const started = startClone({ url: "acme/api", parent: null, folder: null }, "studio");
+    front.key = "local";
+    appState.ui.addProjectOpen = false;
+    clearPendingAdd();
+    reply.resolve({ type: "project_clone", clone: clone({ host: "host_studio" }) });
+    await started;
+    emitProjectCloneFrame(studioClient, {
+      clone: clone({ host: "host_studio", state: "done", percent: 100, project: studioProject }),
+    });
+    expect(toasts.pushToast).toHaveBeenCalledTimes(1);
+    const [input] = toasts.pushToast.mock.calls[0] ?? [];
+    expect(input.action.label).toBe("Start a thread");
+    input.action.onClick();
+    expect(openNewThread).toHaveBeenCalledWith({
+      host: "host_studio",
+      workspace: studioProject.path,
+      machine: "studio",
+    });
+  });
+
+  it("says another clone's ending once a waiting start's reply shows it was not this one", async () => {
+    const studioClient = {};
+    setFrameMachine((source) => (source === studioClient ? "studio" : "local"));
+    beginAddThenThread();
+    const reply = later<unknown>();
+    studioRequest.mockReturnValueOnce(reply.promise);
+    const started = startClone({ url: "acme/api", parent: null, folder: null }, "studio");
+    emitProjectCloneFrame(studioClient, {
+      clone: clone({
+        clone_id: "cln_other",
+        host: "host_studio",
+        state: "done",
+        percent: 100,
+        project: studioProject,
+      }),
+    });
+    expect(toasts.pushToast).not.toHaveBeenCalled();
+    reply.resolve({ type: "project_clone", clone: clone({ host: "host_studio" }) });
+    await started;
+    expect(toasts.pushToast).toHaveBeenCalledTimes(1);
+    expect(toasts.pushToast.mock.calls[0]?.[0].action).toBeUndefined();
+  });
+
   it("hears a clone end on a computer in the background, and updates that computer", () => {
     const studioClient = {};
     setFrameMachine((source) => (source === studioClient ? "studio" : "local"));

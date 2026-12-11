@@ -68,6 +68,45 @@ const forNewThread = new Set<string>();
 /** The computer each clone runs on, from its request or its first frame. */
 const cloneMachines = new Map<string, MachineKey>();
 
+/**
+ * Clone starts whose reply has not come yet, each with what was meant when
+ * it was submitted: its computer and whether it continues into a new
+ * thread. A daemon can end a clone (a reused checkout) and send that frame
+ * before the start's reply names its id; such an ending is held until the
+ * replies on that computer say whose it is (ADR-134).
+ */
+type StartInFlight = {
+  machine: MachineKey;
+  forNewThread: boolean;
+  /** Clones this view already knew when the start was sent: never this one. */
+  known: ReadonlySet<string>;
+};
+const startsInFlight = new Set<StartInFlight>();
+/** Endings held for a start's reply, with the computer they came from. */
+const heldEndings = new Map<string, MachineKey>();
+
+/** Whether a start still waiting on `machine` could be the one `cloneId` answers. */
+function awaitsReply(cloneId: string, machine: MachineKey): boolean {
+  for (const start of startsInFlight) {
+    if (start.machine === machine && !start.known.has(cloneId)) return true;
+  }
+  return false;
+}
+
+/**
+ * A start on `machine` was answered (or refused): its own held ending, if
+ * any, is settled with the intent captured at submit; any other held ending
+ * no start still waiting could claim is settled as someone else's.
+ */
+function releaseEndings(machine: MachineKey): void {
+  for (const [cloneId, from] of [...heldEndings]) {
+    if (from !== machine || awaitsReply(cloneId, machine)) continue;
+    heldEndings.delete(cloneId);
+    const clone = state.clones[cloneId];
+    if (clone) settleClone(clone, machine);
+  }
+}
+
 function set(patch: Partial<CloneState>): void {
   state = { ...state, ...patch };
   for (const listener of listeners) listener();
@@ -94,6 +133,8 @@ export function resetCloneStoreForTests(patch: Partial<CloneState> = {}): void {
   announced.clear();
   forNewThread.clear();
   cloneMachines.clear();
+  startsInFlight.clear();
+  heldEndings.clear();
   for (const listener of listeners) listener();
 }
 
@@ -195,6 +236,13 @@ export async function startClone(
   const on = target(machine);
   if (!on) return { error: i18n.t("sidebar:projects.noHost") };
   const { ref, host } = on;
+  // What this start is for is decided now, not when its reply comes.
+  const start: StartInFlight = {
+    machine: ref.machine,
+    forNewThread: pendingAdd() !== null,
+    known: new Set(Object.keys(state.clones)),
+  };
+  startsInFlight.add(start);
   try {
     const response = await send(ref, {
       type: "start_project_clone",
@@ -209,14 +257,18 @@ export async function startClone(
       throw new Error(`Unexpected answer \`${response.type}\`.`);
     }
     const id = response.clone.clone_id;
+    startsInFlight.delete(start);
     cloneMachines.set(id, ref.machine);
     // The dialog shows the clone only while it is still on the computer the
     // clone runs on; one that moved on hears of it in a toast instead.
     if (frontMachine() === ref.machine) set({ watching: id });
-    if (pendingAdd()) forNewThread.add(id);
+    if (start.forNewThread) forNewThread.add(id);
     applyClone(response.clone, ref.machine);
+    releaseEndings(ref.machine);
     return { clone: response.clone };
   } catch (error) {
+    startsInFlight.delete(start);
+    releaseEndings(ref.machine);
     return { error: cloneErrorText(toProtoError(error)) };
   }
 }
@@ -307,6 +359,21 @@ export function applyClone(clone: ProjectClone, from?: MachineKey): void {
   // Frames can cross a request's answer; never step back from an ending.
   if (previous && previous.state !== "running" && clone.state === "running") return;
   set({ clones: { ...state.clones, [clone.clone_id]: clone } });
+  // An ending that may answer a start still waiting for its reply: the
+  // project joins the list now; what to say waits for the reply.
+  if (
+    clone.state !== "running" &&
+    (heldEndings.has(clone.clone_id) || awaitsReply(clone.clone_id, machine))
+  ) {
+    heldEndings.set(clone.clone_id, machine);
+    if (clone.project) rememberProject(clone.project, machine);
+    return;
+  }
+  settleClone(clone, machine);
+}
+
+/** What one snapshot means once this view knows whose clone it is. */
+function settleClone(clone: ProjectClone, machine: MachineKey): void {
   // A clone for a new thread that ends while the dialog shows it continues
   // into the draft, even when it only reopened the project listed last.
   if (
