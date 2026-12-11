@@ -52,10 +52,27 @@ windows-sys = { version = "0.61.2", features = [
     "Win32_UI_Input_KeyboardAndMouse",
 ] }
 
-# The title-bar double-click setting (ADR-131); already in the tree through tao.
+# The title bar (ADR-131, ADR-133): the double-click setting, the window drag
+# from a remembered mouse-down, and the traffic lights' measured inset. All
+# already in the tree through tao.
 [target.'cfg(target_os = "macos")'.dependencies]
+block2 = "0.6.2"
+objc2 = "0.6.5"
+objc2-app-kit = { version = "0.3.2", default-features = false, features = [
+    "std",
+    "block2",
+    "objc2-core-foundation",
+    "NSButton",
+    "NSControl",
+    "NSEvent",
+    "NSGraphics",
+    "NSResponder",
+    "NSView",
+    "NSWindow",
+] }
 objc2-foundation = { version = "0.3.2", default-features = false, features = [
     "std",
+    "NSGeometry",
     "NSString",
     "NSUserDefaults",
 ] }

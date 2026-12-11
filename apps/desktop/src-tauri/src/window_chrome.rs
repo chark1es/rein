@@ -1,4 +1,4 @@
-//! The main window's frame (ADR-131), as in T3 Code.
+//! The main window's frame (ADR-131, ADR-133), as in T3 Code.
 //!
 //! - **Windows and Linux:** no native frame. The view's own top rows reach the
 //!   window's edge, its headers drag the window, and it draws quiet minimize,
@@ -7,20 +7,29 @@
 //!   window to close like the native one did, so `tray::watch_window` still
 //!   hides or minimizes it and nothing quits.
 //! - **macOS:** the native traffic lights stay, inset over the view's header
-//!   row: an overlay title bar with a hidden title. Tauri 2.12 offers the
-//!   title-bar style at run time but not the hidden title or the traffic
-//!   lights' position, so all three come from `tauri.macos.conf.json`, whose
-//!   window entry repeats the base one (config merges as JSON Merge Patch,
-//!   which replaces arrays); a test keeps the two in step.
+//!   row: an overlay title bar with a hidden title, from
+//!   `tauri.macos.conf.json`, whose window entry repeats the base one (config
+//!   merges as JSON Merge Patch, which replaces arrays); a test keeps the two
+//!   in step. Tauri 2.12 can set the lights' position only when a window is
+//!   built, and where a given position puts them depends on the macOS
+//!   version's button metrics, so that entry is not created from config
+//!   (`create: false`): setup measures this Mac's close button and builds the
+//!   window with the inset that centres the lights on the header row
+//!   (`build_macos_main_window`). tao keeps that inset and re-applies it after
+//!   fullscreen and title changes.
 //!
-//! Two commands finish the native behaviour the view cannot reach itself:
+//! Three commands finish the native behaviour the view cannot reach itself:
 //! `window_snap_layouts` opens Windows 11's snap-layout menu (the native
 //! maximize button's hover flyout) by sending Win+Z, as `tauri-plugin-decorum`
-//! does, and `window_title_double_click` does what the person's macOS setting
-//! says a title-bar double-click does.
+//! does; `window_title_double_click` does what the person's macOS setting
+//! says a title-bar double-click does; and `window_start_drag` moves the
+//! window on macOS from the press the shell saw (see `start_drag`).
 
 use tauri::{Runtime, WebviewWindow};
 use tauri_plugin_window_state::StateFlags;
+
+#[cfg(target_os = "macos")]
+use crate::title_bar::{HEADER_HEIGHT, TRAFFIC_LIGHTS_X, traffic_light_centre, traffic_light_y};
 
 /// Whether this platform draws its own window controls instead of a native frame.
 pub const CUSTOM_FRAME: bool = cfg!(any(windows, target_os = "linux"));
@@ -198,6 +207,243 @@ pub fn window_title_double_click<R: Runtime>(window: WebviewWindow<R>) -> Result
     result.map_err(|error| error.to_string())
 }
 
+/// Builds the macOS main window from its config entry with the traffic
+/// lights' inset measured on this Mac. Runs in setup, on the main thread,
+/// before anything looks the window up. Returns the window and a line for
+/// the diagnostics log.
+#[cfg(target_os = "macos")]
+pub fn build_macos_main_window<R: Runtime>(
+    app: &tauri::AppHandle<R>,
+) -> Result<(WebviewWindow<R>, String), String> {
+    use tauri::LogicalPosition;
+    let config = app
+        .config()
+        .app
+        .windows
+        .iter()
+        .find(|window| window.label == "main")
+        .cloned()
+        .ok_or("the config has no main window")?;
+    let fallback = config
+        .traffic_light_position
+        .as_ref()
+        .map(|position| position.y);
+    let mut builder = tauri::WebviewWindowBuilder::from_config(app, &config)
+        .map_err(|error| error.to_string())?;
+    let note = match macos::close_button_metrics() {
+        Some(button) => match traffic_light_y(HEADER_HEIGHT / 2.0, button) {
+            Some(y) => {
+                builder = builder.traffic_light_position(LogicalPosition::new(TRAFFIC_LIGHTS_X, y));
+                format!(
+                    "traffic lights: close button {}pt tall, {}pt from the title bar's bottom; inset y {y} centres them at {}pt (the static {} would put them at {}pt)",
+                    button.height,
+                    button.bottom,
+                    traffic_light_centre(y, button),
+                    fallback.unwrap_or_default(),
+                    fallback
+                        .map(|fallback| traffic_light_centre(fallback, button))
+                        .unwrap_or_default(),
+                )
+            }
+            None => format!(
+                "traffic lights: measured metrics {button:?} make no sense; keeping the static inset"
+            ),
+        },
+        None => "traffic lights: could not measure the close button; keeping the static inset"
+            .to_owned(),
+    };
+    let window = builder.build().map_err(|error| error.to_string())?;
+    Ok((window, note))
+}
+
+/// Starts watching presses for `start_drag` and the inactive-window drag.
+/// Runs once in setup, on the main thread. Does nothing outside macOS.
+pub fn install_drag_monitor<R: Runtime>(window: &WebviewWindow<R>) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    {
+        let ns_window = window.ns_window().map_err(|error| error.to_string())?;
+        // SAFETY: Tauri hands out the window's live NSWindow; setup runs on
+        // the main thread, which owns it.
+        let number = unsafe { &*ns_window.cast::<objc2_app_kit::NSWindow>() }.windowNumber();
+        macos::install_monitor(number)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = window;
+        Ok(())
+    }
+}
+
+/// Moves the window from a press on one of the view's drag regions.
+///
+/// On macOS the view's request arrives over IPC after AppKit has finished
+/// with the mouse-down, so `NSApp.currentEvent` is nil or an unrelated
+/// event, and tao's `drag_window` (what `start_dragging` runs) gives up on
+/// it. The shell remembers the last mouse-down instead (`install_drag_monitor`)
+/// and drags with that, if the primary button is still held and the press
+/// was on this window; otherwise (a quick click already released) it does
+/// nothing. Elsewhere it is `start_dragging`.
+#[tauri::command]
+pub fn window_start_drag<R: Runtime>(window: WebviewWindow<R>) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    {
+        let target = window.clone();
+        window
+            .run_on_main_thread(move || {
+                if let Ok(ns_window) = target.ns_window() {
+                    // SAFETY: as above; this closure runs on the main thread.
+                    macos::start_drag(unsafe { &*ns_window.cast::<objc2_app_kit::NSWindow>() });
+                }
+            })
+            .map_err(|error| error.to_string())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        window.start_dragging().map_err(|error| error.to_string())
+    }
+}
+
+#[cfg(target_os = "macos")]
+mod macos {
+    use std::cell::RefCell;
+    use std::ptr::NonNull;
+
+    use block2::RcBlock;
+    use objc2::rc::Retained;
+    use objc2::runtime::AnyObject;
+    use objc2::{MainThreadMarker, MainThreadOnly, Message};
+    use objc2_app_kit::{
+        NSBackingStoreType, NSEvent, NSEventMask, NSEventType, NSWindow, NSWindowButton,
+        NSWindowStyleMask, NSWindowTitleVisibility,
+    };
+    use objc2_foundation::{NSPoint, NSRect, NSSize};
+
+    use crate::title_bar::{ButtonMetrics, first_press_drags, primary_held};
+
+    thread_local! {
+        /// The last left mouse-down on the main window, until its mouse-up.
+        static PRESS: RefCell<Option<Retained<NSEvent>>> = const { RefCell::new(None) };
+        /// The local event monitor, kept for the app's lifetime.
+        static MONITOR: RefCell<Option<Retained<AnyObject>>> = const { RefCell::new(None) };
+    }
+
+    /// The close button's metrics in a window styled like the main one (an
+    /// overlay title bar with a hidden title), measured in a window that is
+    /// never shown.
+    pub fn close_button_metrics() -> Option<ButtonMetrics> {
+        let mtm = MainThreadMarker::new()?;
+        let style = NSWindowStyleMask::Titled
+            | NSWindowStyleMask::Closable
+            | NSWindowStyleMask::Miniaturizable
+            | NSWindowStyleMask::Resizable
+            | NSWindowStyleMask::FullSizeContentView;
+        let rect = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(480.0, 320.0));
+        // SAFETY: a plain, deferred, never-shown window, created and closed
+        // on the main thread.
+        let probe = unsafe {
+            NSWindow::initWithContentRect_styleMask_backing_defer(
+                NSWindow::alloc(mtm),
+                rect,
+                style,
+                NSBackingStoreType::Buffered,
+                true,
+            )
+        };
+        // SAFETY: the `Retained` owns the window; closing must not free it too.
+        unsafe { probe.setReleasedWhenClosed(false) };
+        probe.setExcludedFromWindowsMenu(true);
+        probe.setTitlebarAppearsTransparent(true);
+        probe.setTitleVisibility(NSWindowTitleVisibility::Hidden);
+        let metrics = probe
+            .standardWindowButton(NSWindowButton::CloseButton)
+            .and_then(|close| {
+                let frame = close.frame();
+                // SAFETY: reading the button's superview on the main thread.
+                let parent = unsafe { close.superview() }?;
+                let bottom = if parent.isFlipped() {
+                    parent.frame().size.height - frame.origin.y - frame.size.height
+                } else {
+                    frame.origin.y
+                };
+                Some(ButtonMetrics {
+                    height: frame.size.height,
+                    bottom,
+                })
+            });
+        probe.close();
+        metrics
+    }
+
+    pub fn install_monitor(main_window: isize) -> Result<(), String> {
+        let mtm = MainThreadMarker::new().ok_or("not on the main thread")?;
+        if MONITOR.with_borrow(Option::is_some) {
+            return Ok(());
+        }
+        let handler = RcBlock::new(move |event: NonNull<NSEvent>| -> *mut NSEvent {
+            // SAFETY: AppKit hands the monitor a live event.
+            let press = unsafe { event.as_ref() };
+            let kind = press.r#type();
+            if kind == NSEventType::LeftMouseDown && press.windowNumber() == main_window {
+                PRESS.set(Some(press.retain()));
+                first_press(press, mtm);
+            } else if kind == NSEventType::LeftMouseUp {
+                PRESS.set(None);
+            }
+            event.as_ptr()
+        });
+        let mask = NSEventMask::LeftMouseDown | NSEventMask::LeftMouseUp;
+        // SAFETY: the handler returns the event it was given, never a dangling
+        // pointer.
+        let monitor =
+            unsafe { NSEvent::addLocalMonitorForEventsMatchingMask_handler(mask, &handler) }
+                .ok_or("AppKit refused the event monitor")?;
+        MONITOR.set(Some(monitor));
+        Ok(())
+    }
+
+    /// An inactive window's first press in the header strip: drag it now,
+    /// while the press is the current event (`first_press_drags`).
+    fn first_press(press: &NSEvent, mtm: MainThreadMarker) {
+        let Some(window) = press.window(mtm) else {
+            return;
+        };
+        if window.isKeyWindow() {
+            return;
+        }
+        let fullscreen = window.styleMask().contains(NSWindowStyleMask::FullScreen);
+        let point = press.locationInWindow();
+        let from_top = window.frame().size.height - point.y;
+        let on_view = window
+            .contentView()
+            .and_then(|content| {
+                // SAFETY: AppKit view tree reads on the main thread.
+                let frame_view = unsafe { content.superview() }?;
+                let hit = frame_view.hitTest(point)?;
+                Some(hit.isDescendantOf(&content))
+            })
+            .unwrap_or(false);
+        if first_press_drags(fullscreen, from_top, on_view) {
+            window.performWindowDragWithEvent(press);
+        }
+    }
+
+    /// Drags `window` with the remembered mouse-down, if it is still held.
+    pub fn start_drag(window: &NSWindow) {
+        // Cloned out first: the drag can run AppKit's loop, whose mouse-up
+        // clears `PRESS` through the monitor.
+        let Some(press) = PRESS.with_borrow(Clone::clone) else {
+            return;
+        };
+        if !primary_held(NSEvent::pressedMouseButtons()) {
+            return;
+        }
+        if press.windowNumber() != window.windowNumber() {
+            return;
+        }
+        window.performWindowDragWithEvent(&press);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -297,13 +543,16 @@ mod tests {
         let mut macos = main_window(include_str!("../tauri.macos.conf.json"));
         assert_eq!(macos.remove("titleBarStyle"), Some("Overlay".into()));
         assert_eq!(macos.remove("hiddenTitle"), Some(true.into()));
+        // Setup builds it, with the lights' inset measured on the Mac.
+        assert_eq!(macos.remove("create"), Some(false.into()));
         let lights = macos
             .remove("trafficLightPosition")
             .expect("trafficLightPosition");
-        assert_eq!(lights["x"], 16.0);
-        // Centred on the view's 60 px header row: half of it less a light's
-        // 7 px radius, as T3 Code positions them on its own top bar.
-        assert_eq!(lights["y"], 60.0 / 2.0 - 7.0);
+        assert_eq!(lights["x"], crate::title_bar::TRAFFIC_LIGHTS_X);
+        // The fallback if measuring fails: on macOS 26 (rein 2.5.0) y = 23
+        // put the lights' centre near 19.5 pt, 10.5 pt above the 60 pt
+        // header row's middle.
+        assert_eq!(lights["y"], 33.5);
         assert_eq!(macos, base);
     }
 }

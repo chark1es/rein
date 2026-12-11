@@ -3284,10 +3284,13 @@ checksum = "d6f6ff9a378485b298a5286656da665ba74413d36db0979633275d2e708145d4"
 name = "rein-desktop"
 version = "2.5.0"
 dependencies = [
+ "block2",
  "dirs 6.0.0",
  "getrandom 0.3.4",
  "keyring",
  "libc",
+ "objc2",
+ "objc2-app-kit",
  "objc2-foundation",
  "semver",
  "serde",
