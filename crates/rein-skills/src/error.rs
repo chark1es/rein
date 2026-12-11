@@ -69,6 +69,11 @@ pub enum SkillError {
     /// The account's "Sync skills and MCP servers" switch is off (ADR-135).
     #[error("sync is off for this account")]
     SyncOff,
+    /// The Connect session a sync started with is no longer the one signed
+    /// in (a sign-out, another account): the sync ends, and nothing of it
+    /// is sent as the new session (ADR-135).
+    #[error("the rein-connect session changed while skills were syncing")]
+    SessionChanged,
     /// A git command failed.
     #[error("git: {0}")]
     Git(String),
@@ -92,6 +97,9 @@ impl SkillError {
             Self::Sync(_) => Some(
                 "Sign the daemon in to connect, or retry when the relay is reachable".to_owned(),
             ),
+            Self::SessionChanged => {
+                Some("Skills sync again for the account signed in now".to_owned())
+            }
             Self::SyncOff => Some(
                 "Turn on Sync skills and MCP servers in Settings → Account; skills still work here"
                     .to_owned(),
@@ -117,7 +125,7 @@ impl SkillError {
             Self::InvalidSkill { .. } | Self::InvalidSource(_) | Self::TooLarge(_) => {
                 ProtoErrorCode::InvalidRequest
             }
-            Self::Sync(_) => ProtoErrorCode::Internal,
+            Self::Sync(_) | Self::SessionChanged => ProtoErrorCode::Internal,
             Self::Io(_) | Self::Database(_) | Self::Serialisation(_) | Self::Git(_) => {
                 ProtoErrorCode::Internal
             }

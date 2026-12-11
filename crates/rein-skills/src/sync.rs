@@ -73,50 +73,50 @@ impl LibrarySwitch {
 }
 
 /// The small API the daemon implements on top of its connect client.
+///
+/// Every request names the Connect session it belongs to (ADR-135): the one
+/// [`Self::session`] returned when the sync started. The API sends it only
+/// while that session is still the one signed in, and refreshes and retries
+/// it only as that session; once another session is signed in (or none),
+/// the request fails with [`SkillError::SessionChanged`] and nothing goes
+/// out under the new one.
 #[async_trait]
 pub trait SkillSyncApi: Send + Sync {
-    /// Publishes local entries and returns the server's decisions.
-    async fn push(&self, request: SkillSyncPush) -> Result<SkillSyncPushResponse, SkillError>;
+    /// The Connect session signed in right now, re-read each time (`reind
+    /// login` and `reind logout` run in another process while the daemon
+    /// keeps serving); `None` when signed out. Two values are equal exactly
+    /// when they are the same session: the same account on the same
+    /// rein-connect, as the same device. All of the daemon's sync state
+    /// belongs to one session; another one starts it over.
+    fn session(&self) -> Option<String> {
+        Some(String::new())
+    }
 
-    /// [`Self::push`], carrying the switch revision the daemon just read as
+    /// Publishes local entries as `session` and returns the server's
+    /// decisions. `revision` is the switch revision the daemon just read as
     /// on (ADR-135): rein-connect refuses the push before reading it unless
     /// the switch is still on at exactly that revision, and stores nothing
     /// from it once the switch moved.
-    async fn push_gated(
+    async fn push(
         &self,
+        session: &str,
         request: SkillSyncPush,
-        _revision: Option<i64>,
-    ) -> Result<SkillSyncPushResponse, SkillError> {
-        self.push(request).await
-    }
+        revision: Option<i64>,
+    ) -> Result<SkillSyncPushResponse, SkillError>;
 
-    /// Reads entries changed since a cursor.
-    async fn pull(&self, request: SkillSyncPull) -> Result<SkillSyncPullResponse, SkillError>;
-
-    /// Whether a rein-connect session exists right now.
-    ///
-    /// Asked before every sync and on every status check rather than once at
-    /// startup: `reind login` and `reind logout` run in another process while
-    /// the daemon keeps serving, and the screen must follow them.
-    fn signed_in(&self) -> bool {
-        true
-    }
-
-    /// The Connect session identity syncing now: the account (and the
-    /// rein-connect it is on) whose switch, revision and pull cursor the
-    /// daemon keeps (ADR-135). Signing in to another account starts all of
-    /// that over, and an answer for the old one is never applied. `None`
-    /// when the API has no accounts to tell apart.
-    fn account(&self) -> Option<String> {
-        None
-    }
+    /// Reads entries changed since a cursor, as `session`.
+    async fn pull(
+        &self,
+        session: &str,
+        request: SkillSyncPull,
+    ) -> Result<SkillSyncPullResponse, SkillError>;
 
     /// The account's "Sync skills and MCP servers" switch as rein-connect
-    /// has it right now (ADR-135). Asked before anything is built or sent
-    /// while the daemon does not know the switch is on, and right before
-    /// every push, whose request then carries the revision. A connect that
-    /// predates the switch always syncs.
-    async fn library_sync(&self) -> Result<LibrarySwitch, SkillError> {
+    /// has it right now (ADR-135), read as `session`. Asked before anything
+    /// is built or sent while the daemon does not know the switch is on,
+    /// and once per sync after preparing, whose push then carries the
+    /// revision. A connect that predates the switch always syncs.
+    async fn library_sync(&self, _session: &str) -> Result<LibrarySwitch, SkillError> {
         Ok(LibrarySwitch::ALWAYS_ON)
     }
 }
@@ -467,6 +467,10 @@ impl Exchanged {
 /// Step 2, without any lock: only network I/O. Pushes the snapshot when it
 /// says so, then pulls.
 ///
+/// Every request goes out as `session`, the Connect session the sync
+/// started with (ADR-135): once another one is signed in, the API refuses
+/// to send it ([`SkillError::SessionChanged`]).
+///
 /// The push carries `revision`, the switch revision the caller read as on
 /// right before (ADR-135): rein-connect refuses it unless the switch is on
 /// at exactly that revision. `still_on` is asked right before each request,
@@ -474,6 +478,7 @@ impl Exchanged {
 /// ends the sync as [`SkillError::SyncOff`] before anything leaves.
 pub async fn exchange(
     api: &dyn SkillSyncApi,
+    session: &str,
     prepared: &Prepared,
     revision: Option<i64>,
     still_on: &(dyn Fn() -> bool + Sync),
@@ -490,7 +495,7 @@ pub async fn exchange(
             entries: prepared.entries.clone(),
         };
         go()?;
-        api.push_gated(request, revision).await?
+        api.push(session, request, revision).await?
     } else {
         SkillSyncPushResponse {
             accepted: Vec::new(),
@@ -503,13 +508,16 @@ pub async fn exchange(
     };
     go()?;
     let pull = api
-        .pull(SkillSyncPull {
-            since: prepared.cursor.clone(),
-        })
+        .pull(
+            session,
+            SkillSyncPull {
+                since: prepared.cursor.clone(),
+            },
+        )
         .await?;
     let replay = if prepared.replay_enablement {
         go()?;
-        Some(api.pull(SkillSyncPull { since: None }).await?)
+        Some(api.pull(session, SkillSyncPull { since: None }).await?)
     } else {
         None
     };
@@ -701,7 +709,8 @@ pub async fn finish(
 }
 
 /// Runs one push/pull cycle in one go (no lock to give back between the
-/// steps). With `push` false only the pull runs.
+/// steps), as the session signed in now. With `push` false only the pull
+/// runs.
 pub async fn sync_now(
     registry: &Registry,
     api: &dyn SkillSyncApi,
@@ -716,7 +725,10 @@ pub async fn sync_now(
         if push { Push::Always } else { Push::Never },
     )
     .await?;
-    let exchanged = exchange(api, &prepared, None, &|| true).await?;
+    let session = api
+        .session()
+        .ok_or_else(|| SkillError::Sync("not signed in to rein-connect".to_owned()))?;
+    let exchanged = exchange(api, &session, &prepared, None, &|| true).await?;
     finish(registry, machine_id, &prepared, exchanged).await
 }
 
@@ -908,7 +920,12 @@ mod tests {
 
     #[async_trait]
     impl SkillSyncApi for FakeApi {
-        async fn push(&self, request: SkillSyncPush) -> Result<SkillSyncPushResponse, SkillError> {
+        async fn push(
+            &self,
+            _session: &str,
+            request: SkillSyncPush,
+            _revision: Option<i64>,
+        ) -> Result<SkillSyncPushResponse, SkillError> {
             let mut pushed = self.pushed.lock().unwrap();
             let accepted = request
                 .entries
@@ -932,7 +949,11 @@ mod tests {
             })
         }
 
-        async fn pull(&self, _request: SkillSyncPull) -> Result<SkillSyncPullResponse, SkillError> {
+        async fn pull(
+            &self,
+            _session: &str,
+            _request: SkillSyncPull,
+        ) -> Result<SkillSyncPullResponse, SkillError> {
             Ok(self.pull.lock().unwrap().clone())
         }
     }

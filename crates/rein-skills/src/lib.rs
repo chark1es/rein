@@ -295,7 +295,7 @@ impl SkillsService {
             hint: None,
             blocked: Vec::new(),
         };
-        let signed_in = sync_api.as_ref().is_some_and(|api| api.signed_in());
+        let signed_in = sync_api.as_ref().is_some_and(|api| api.session().is_some());
         let status = if signed_in {
             idle
         } else {
@@ -364,7 +364,9 @@ impl SkillsService {
 
     /// Whether this daemon can reach a rein-connect session right now.
     fn signed_in(&self) -> bool {
-        self.sync_api.as_ref().is_some_and(|api| api.signed_in())
+        self.sync_api
+            .as_ref()
+            .is_some_and(|api| api.session().is_some())
     }
 
     /// Re-reads the connect session and, when sign-in changed since the last
@@ -1227,7 +1229,7 @@ impl SkillsService {
     /// own (see [`Self::run_maintenance`]).
     pub async fn sync_now(&self) -> Result<SkillSyncStatus, SkillError> {
         let api = match self.sync_api.clone() {
-            Some(api) if api.signed_in() => api,
+            Some(api) if api.session().is_some() => api,
             _ => {
                 let status = SkillSyncStatus {
                     conflicts: self.registry.conflicts().await?.len() as u32,
@@ -1310,7 +1312,7 @@ impl SkillsService {
         // The Connect session this sync runs for. Everything it learns and
         // keeps belongs to that account, and nothing of it is applied once
         // another account is signed in.
-        let account = api.account().unwrap_or_default();
+        let account = api.session().unwrap_or_default();
 
         // 0. Unless the daemon knows the switch is on, it asks connect
         //    before anything else; off, nothing is built or sent.
@@ -1351,7 +1353,7 @@ impl SkillsService {
         if !still_on() {
             return self.stopped(before).await;
         }
-        let exchanged = sync::exchange(api, &prepared, revision, &still_on).await;
+        let exchanged = sync::exchange(api, &account, &prepared, revision, &still_on).await;
 
         // 3. Under the folder lock again: every registry write (rejected
         //    pushes, pulled entries) and placing what was pulled.
@@ -1365,7 +1367,6 @@ impl SkillsService {
                 // A `reind login` or `reind logout` in another process is
                 // seen here: an answer for the account signed out is
                 // dropped.
-                api.signed_in();
                 if !self.library_sync_unchanged(epoch, &account) {
                     return self.stopped(before).await;
                 }
@@ -1514,7 +1515,7 @@ impl SkillsService {
     fn current_account(&self) -> String {
         self.sync_api
             .as_ref()
-            .and_then(|api| api.account())
+            .and_then(|api| api.session())
             .unwrap_or_default()
     }
 
@@ -1554,7 +1555,7 @@ impl SkillsService {
         api: &dyn SkillSyncApi,
         account: &str,
     ) -> Result<Option<(u64, Option<i64>)>, SkillError> {
-        let switch = api.library_sync().await?;
+        let switch = api.library_sync(account).await?;
         let mut view = self.library_sync_view();
         view.accept(account, switch);
         Ok((view.on_for(account) == Some(true)).then_some((view.epoch, view.revision)))
@@ -2877,7 +2878,9 @@ mod tests {
     impl SkillSyncApi for SwitchableApi {
         async fn push(
             &self,
+            _session: &str,
             _request: rein_protocol::SkillSyncPush,
+            _revision: Option<i64>,
         ) -> Result<rein_protocol::SkillSyncPushResponse, SkillError> {
             Ok(rein_protocol::SkillSyncPushResponse {
                 enablement: true,
@@ -2891,6 +2894,7 @@ mod tests {
 
         async fn pull(
             &self,
+            _session: &str,
             _request: rein_protocol::SkillSyncPull,
         ) -> Result<rein_protocol::SkillSyncPullResponse, SkillError> {
             Ok(rein_protocol::SkillSyncPullResponse {
@@ -2903,8 +2907,10 @@ mod tests {
             })
         }
 
-        fn signed_in(&self) -> bool {
-            self.signed_in.load(std::sync::atomic::Ordering::SeqCst)
+        fn session(&self) -> Option<String> {
+            self.signed_in
+                .load(std::sync::atomic::Ordering::SeqCst)
+                .then(String::new)
         }
     }
 
@@ -2966,7 +2972,9 @@ mod tests {
     impl SkillSyncApi for BadPullApi {
         async fn push(
             &self,
+            _session: &str,
             _request: rein_protocol::SkillSyncPush,
+            _revision: Option<i64>,
         ) -> Result<rein_protocol::SkillSyncPushResponse, SkillError> {
             Ok(rein_protocol::SkillSyncPushResponse {
                 enablement: true,
@@ -2980,6 +2988,7 @@ mod tests {
 
         async fn pull(
             &self,
+            _session: &str,
             _request: rein_protocol::SkillSyncPull,
         ) -> Result<rein_protocol::SkillSyncPullResponse, SkillError> {
             Ok(rein_protocol::SkillSyncPullResponse {

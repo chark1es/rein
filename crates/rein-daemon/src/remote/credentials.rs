@@ -43,15 +43,15 @@ pub struct SessionIdentity {
 }
 
 impl SessionIdentity {
-    /// The account library sync keeps its state for (ADR-135): the
-    /// rein-connect and the user on it. A session saved before user ids
-    /// were kept is told apart by its device instead.
-    pub fn sync_account(&self) -> String {
-        if self.user_id.is_empty() {
-            format!("{} device:{}", self.connect_url, self.device_id)
-        } else {
-            format!("{} user:{}", self.connect_url, self.user_id)
-        }
+    /// The Connect session library sync belongs to (ADR-135): this device,
+    /// signed in to this account on this rein-connect. A token refresh
+    /// keeps it; a sign-out, another account or another sign-in of this
+    /// computer is another session, and skill sync starts over for it.
+    pub fn sync_session(&self) -> String {
+        format!(
+            "{} user:{} device:{}",
+            self.connect_url, self.user_id, self.device_id
+        )
     }
 }
 
@@ -325,33 +325,37 @@ mod tests {
         assert!(!credentials.expires_within(1));
     }
 
-    // ADR-135 round 4: library sync keeps its switch and cursor per
-    // account. Token rotation keeps the account; another user, or the same
-    // user on another rein-connect, is another one.
+    // ADR-135: all of library sync belongs to one Connect session. A token
+    // refresh keeps it; another user, another rein-connect or another
+    // sign-in of this computer (a new device) is another session.
     #[test]
-    fn the_sync_account_is_the_user_on_one_connect() {
+    fn the_sync_session_is_this_device_signed_in_to_one_account() {
         let first = credentials();
-        let mut rotated = credentials();
-        rotated.access_token = "access-2".into();
-        rotated.device_id = "device-2".into();
+        let mut refreshed = credentials();
+        refreshed.access_token = "access-2".into();
+        refreshed.refresh_token = "refresh-2".into();
         assert_eq!(
-            first.identity().sync_account(),
-            rotated.identity().sync_account()
+            first.identity().sync_session(),
+            refreshed.identity().sync_session()
         );
-        let mut other_user = credentials();
-        other_user.user_id = "user-2".into();
-        assert_ne!(
-            first.identity().sync_account(),
-            other_user.identity().sync_account()
-        );
-        let mut other_connect = credentials();
-        other_connect.connect_url = "https://other.example.com".into();
-        assert_ne!(
-            first.identity().sync_account(),
-            other_connect.identity().sync_account()
-        );
-        let mut legacy = credentials();
-        legacy.user_id.clear();
-        assert!(legacy.identity().sync_account().contains("device:device-1"));
+        for other in [
+            Credentials {
+                user_id: "user-2".into(),
+                ..credentials()
+            },
+            Credentials {
+                connect_url: "https://other.example.com".into(),
+                ..credentials()
+            },
+            Credentials {
+                device_id: "device-2".into(),
+                ..credentials()
+            },
+        ] {
+            assert_ne!(
+                first.identity().sync_session(),
+                other.identity().sync_session()
+            );
+        }
     }
 }

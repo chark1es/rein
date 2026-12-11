@@ -2047,7 +2047,9 @@ printf '[\n {"name": "%s", "status": "installed", "path": "%s"}\n]\n' "$name" "$
     impl crate::SkillSyncApi for CountingApi {
         async fn push(
             &self,
+            _session: &str,
             request: rein_protocol::SkillSyncPush,
+            _revision: Option<i64>,
         ) -> Result<rein_protocol::SkillSyncPushResponse, SkillError> {
             self.pushes
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -2077,6 +2079,7 @@ printf '[\n {"name": "%s", "status": "installed", "path": "%s"}\n]\n' "$name" "$
         }
         async fn pull(
             &self,
+            _session: &str,
             _request: rein_protocol::SkillSyncPull,
         ) -> Result<rein_protocol::SkillSyncPullResponse, SkillError> {
             self.pulls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -2313,16 +2316,19 @@ printf '[\n {"name": "%s", "status": "installed", "path": "%s"}\n]\n' "$name" "$
     impl crate::SkillSyncApi for GatedApi {
         async fn push(
             &self,
+            _session: &str,
             request: rein_protocol::SkillSyncPush,
+            _revision: Option<i64>,
         ) -> Result<rein_protocol::SkillSyncPushResponse, SkillError> {
             if self.gate.swap(false, std::sync::atomic::Ordering::SeqCst) {
                 self.entered.notify_one();
                 self.release.notified().await;
             }
-            self.inner.push(request).await
+            self.inner.push(_session, request, _revision).await
         }
         async fn pull(
             &self,
+            _session: &str,
             request: rein_protocol::SkillSyncPull,
         ) -> Result<rein_protocol::SkillSyncPullResponse, SkillError> {
             if self
@@ -2332,7 +2338,7 @@ printf '[\n {"name": "%s", "status": "installed", "path": "%s"}\n]\n' "$name" "$
                 self.entered.notify_one();
                 self.release.notified().await;
             }
-            self.inner.pull(request).await
+            self.inner.pull(_session, request).await
         }
     }
 
@@ -2807,13 +2813,7 @@ printf '[\n {"name": "%s", "status": "installed", "path": "%s"}\n]\n' "$name" "$
     impl crate::SkillSyncApi for MemoryRelay {
         async fn push(
             &self,
-            request: rein_protocol::SkillSyncPush,
-        ) -> Result<rein_protocol::SkillSyncPushResponse, SkillError> {
-            self.push_gated(request, None).await
-        }
-
-        async fn push_gated(
-            &self,
+            _session: &str,
             request: rein_protocol::SkillSyncPush,
             revision: Option<i64>,
         ) -> Result<rein_protocol::SkillSyncPushResponse, SkillError> {
@@ -2872,6 +2872,7 @@ printf '[\n {"name": "%s", "status": "installed", "path": "%s"}\n]\n' "$name" "$
 
         async fn pull(
             &self,
+            _session: &str,
             request: rein_protocol::SkillSyncPull,
         ) -> Result<rein_protocol::SkillSyncPullResponse, SkillError> {
             self.pulls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -2919,7 +2920,7 @@ printf '[\n {"name": "%s", "status": "installed", "path": "%s"}\n]\n' "$name" "$
             })
         }
 
-        async fn library_sync(&self) -> Result<crate::LibrarySwitch, SkillError> {
+        async fn library_sync(&self, _session: &str) -> Result<crate::LibrarySwitch, SkillError> {
             self.checks
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             let switch = crate::LibrarySwitch {
@@ -3729,12 +3730,18 @@ printf '[\n {"name": "%s", "status": "installed", "path": "%s"}\n]\n' "$name" "$
         fn sign_in_to_b(&self) {
             self.on_b.store(true, std::sync::atomic::Ordering::SeqCst);
         }
-        fn relay(&self) -> &MemoryRelay {
-            if self.on_b.load(std::sync::atomic::Ordering::SeqCst) {
+        /// The relay of `session`, as the daemon's connect client sends:
+        /// only while that session is the one signed in.
+        fn relay_of(&self, session: &str) -> Result<&MemoryRelay, SkillError> {
+            use crate::SkillSyncApi as _;
+            if self.session().as_deref() != Some(session) {
+                return Err(SkillError::SessionChanged);
+            }
+            Ok(if session == "user-b" {
                 &self.b
             } else {
                 &self.a
-            }
+            })
         }
     }
 
@@ -3742,27 +3749,25 @@ printf '[\n {"name": "%s", "status": "installed", "path": "%s"}\n]\n' "$name" "$
     impl crate::SkillSyncApi for TwoAccounts {
         async fn push(
             &self,
-            request: rein_protocol::SkillSyncPush,
-        ) -> Result<rein_protocol::SkillSyncPushResponse, SkillError> {
-            self.relay().push(request).await
-        }
-        async fn push_gated(
-            &self,
+            session: &str,
             request: rein_protocol::SkillSyncPush,
             revision: Option<i64>,
         ) -> Result<rein_protocol::SkillSyncPushResponse, SkillError> {
-            self.relay().push_gated(request, revision).await
+            self.relay_of(session)?
+                .push(session, request, revision)
+                .await
         }
         async fn pull(
             &self,
+            session: &str,
             request: rein_protocol::SkillSyncPull,
         ) -> Result<rein_protocol::SkillSyncPullResponse, SkillError> {
-            self.relay().pull(request).await
+            self.relay_of(session)?.pull(session, request).await
         }
-        async fn library_sync(&self) -> Result<crate::LibrarySwitch, SkillError> {
-            self.relay().library_sync().await
+        async fn library_sync(&self, session: &str) -> Result<crate::LibrarySwitch, SkillError> {
+            self.relay_of(session)?.library_sync(session).await
         }
-        fn account(&self) -> Option<String> {
+        fn session(&self) -> Option<String> {
             Some(if self.on_b.load(std::sync::atomic::Ordering::SeqCst) {
                 "user-b".to_owned()
             } else {
@@ -3815,7 +3820,7 @@ printf '[\n {"name": "%s", "status": "installed", "path": "%s"}\n]\n' "$name" "$
         assert_eq!(service.sync_status().state, SkillSyncState::Off);
 
         api.sign_in_to_b();
-        assert_eq!(b.library_sync().await.unwrap().revision, Some(0));
+        assert_eq!(b.library_sync("").await.unwrap().revision, Some(0));
         let status = service.sync_now().await.unwrap();
         assert_eq!(status.state, SkillSyncState::Synced);
         assert_eq!(service.library_sync_cached(), Some(true));

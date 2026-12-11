@@ -1950,7 +1950,7 @@ fn sync_notice(
     match kind {
         rein_protocol::LibrarySyncKind::Skills if library_sync.is_some() => {
             skills.library_sync_changed(
-                &session.sync_account(),
+                &session.sync_session(),
                 library_sync == Some(true),
                 revision,
             );
@@ -4611,7 +4611,9 @@ mod tests {
     impl rein_skills::SkillSyncApi for CountingSkillSync {
         async fn push(
             &self,
+            _session: &str,
             _request: rein_protocol::SkillSyncPush,
+            _revision: Option<i64>,
         ) -> Result<rein_protocol::SkillSyncPushResponse, rein_skills::SkillError> {
             Ok(rein_protocol::SkillSyncPushResponse {
                 enablement: true,
@@ -4625,6 +4627,7 @@ mod tests {
 
         async fn pull(
             &self,
+            _session: &str,
             _request: rein_protocol::SkillSyncPull,
         ) -> Result<rein_protocol::SkillSyncPullResponse, rein_skills::SkillError> {
             self.pulls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -4638,8 +4641,8 @@ mod tests {
             })
         }
 
-        fn account(&self) -> Option<String> {
-            Some(notice_session("user-1").sync_account())
+        fn session(&self) -> Option<String> {
+            Some(notice_session("user-1").sync_session())
         }
     }
 

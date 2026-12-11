@@ -205,13 +205,7 @@ impl TestApi {
 impl SkillSyncApi for TestApi {
     async fn push(
         &self,
-        request: SkillSyncPush,
-    ) -> Result<SkillSyncPushResponse, rein_skills::SkillError> {
-        Ok(self.post("/v1/skills/sync/push", &request).await)
-    }
-
-    async fn push_gated(
-        &self,
+        _session: &str,
         request: SkillSyncPush,
         revision: Option<i64>,
     ) -> Result<SkillSyncPushResponse, rein_skills::SkillError> {
@@ -223,7 +217,10 @@ impl SkillSyncApi for TestApi {
         Ok(serde_json::from_value(body).expect("decode connect response"))
     }
 
-    async fn library_sync(&self) -> Result<rein_skills::LibrarySwitch, rein_skills::SkillError> {
+    async fn library_sync(
+        &self,
+        _session: &str,
+    ) -> Result<rein_skills::LibrarySwitch, rein_skills::SkillError> {
         let (status, body) = send(
             &self.state,
             request(Method::GET, "/v1/me/library-sync", &self.actor, None),
@@ -238,6 +235,7 @@ impl SkillSyncApi for TestApi {
 
     async fn pull(
         &self,
+        _session: &str,
         request: SkillSyncPull,
     ) -> Result<SkillSyncPullResponse, rein_skills::SkillError> {
         Ok(self.post("/v1/skills/sync/pull", &request).await)

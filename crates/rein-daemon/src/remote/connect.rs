@@ -971,6 +971,13 @@ impl ConnectClient {
         let started = self
             .credentials()
             .ok_or_else(|| anyhow::anyhow!("not signed in"))?;
+        self.refresh_from(started).await
+    }
+
+    /// Refreshes the tokens of `started`, the session the caller holds:
+    /// fails with [`SessionChanged`], refreshing nothing, once the stored
+    /// session is another one.
+    async fn refresh_from(&self, started: Credentials) -> Result<ConnectSessionTokens> {
         self.ensure_not_refused()?;
         let _flight = self.refreshing.lock().await;
         let credentials = self
@@ -1200,12 +1207,14 @@ impl ConnectClient {
             .await
     }
 
-    /// Publishes local skill versions to connect, carrying the sync switch
-    /// revision the daemon just read as on (ADR-135): connect refuses the
-    /// push unless the switch is still on at exactly that revision. A
-    /// refusal keeps connect's error code ([`ConnectStatusError`]).
+    /// Publishes local skill versions to connect as `session`, carrying the
+    /// sync switch revision the daemon just read as on (ADR-135): connect
+    /// refuses the push unless the switch is still on at exactly that
+    /// revision. A refusal keeps connect's error code
+    /// ([`ConnectStatusError`]).
     pub async fn skills_push(
         &self,
+        session: &str,
         request: &rein_protocol::SkillSyncPush,
         revision: Option<i64>,
     ) -> Result<rein_protocol::SkillSyncPushResponse> {
@@ -1220,30 +1229,43 @@ impl ConnectClient {
             .into_iter()
             .collect();
         let response = self
-            .authorized_any_with(Method::POST, "/v1/skills/sync/push", Some(body), &headers)
+            .authorized_as(
+                session,
+                Method::POST,
+                "/v1/skills/sync/push",
+                Some(body),
+                &headers,
+            )
             .await?;
         decode(response, "the skill push").await
     }
 
-    /// Reads skill versions changed on another machine. A refusal keeps
-    /// connect's error code ([`ConnectStatusError`]).
+    /// Reads skill versions changed on another machine, as `session`. A
+    /// refusal keeps connect's error code ([`ConnectStatusError`]).
     pub async fn skills_pull(
         &self,
+        session: &str,
         request: &rein_protocol::SkillSyncPull,
     ) -> Result<rein_protocol::SkillSyncPullResponse> {
         let body = serde_json::to_vec(request).context("serialise the skill pull")?;
         let response = self
-            .authorized_any(Method::POST, "/v1/skills/sync/pull", Some(body))
+            .authorized_as(
+                session,
+                Method::POST,
+                "/v1/skills/sync/pull",
+                Some(body),
+                &[],
+            )
             .await?;
         decode(response, "the skill pull").await
     }
 
-    /// The account's sync switch and its revision, read now (ADR-135). A
-    /// connect without `GET /v1/me/library-sync` predates the switch and
-    /// always syncs.
-    pub async fn library_sync(&self) -> Result<rein_skills::LibrarySwitch> {
+    /// The account's sync switch and its revision, read now as `session`
+    /// (ADR-135). A connect without `GET /v1/me/library-sync` predates the
+    /// switch and always syncs.
+    pub async fn library_sync(&self, session: &str) -> Result<rein_skills::LibrarySwitch> {
         let response = self
-            .authorized_any(Method::GET, "/v1/me/library-sync", None)
+            .authorized_as(session, Method::GET, "/v1/me/library-sync", None, &[])
             .await?;
         if matches!(
             response.status(),
@@ -1284,13 +1306,13 @@ impl ConnectClient {
 
     async fn send_once(
         &self,
+        base: &str,
         method: Method,
         path: &str,
         body: Option<&[u8]>,
         headers: &[(&'static str, String)],
         access_token: &str,
     ) -> Result<reqwest::Response> {
-        let base = self.base_url()?;
         let (proof, timestamp, nonce) = self.proof_headers(&method, path);
         let mut request = self
             .http
@@ -1337,12 +1359,44 @@ impl ConnectClient {
         path: &str,
         body: Option<Vec<u8>>,
     ) -> Result<reqwest::Response> {
-        self.authorized_any_with(method, path, body, &[]).await
+        self.ensure_not_refused()?;
+        let mut refreshed = false;
+        loop {
+            let token = self.fresh_access_token().await?;
+            let base = self.base_url()?;
+            let response = self
+                .send_once(&base, method.clone(), path, body.as_deref(), &[], &token)
+                .await?;
+            if response.status() == reqwest::StatusCode::UNAUTHORIZED && !refreshed {
+                refreshed = true;
+                self.refresh().await?;
+                continue;
+            }
+            return Ok(response);
+        }
     }
 
-    /// [`Self::authorized_any`] with extra headers.
-    async fn authorized_any_with(
+    /// The stored session, while it is still `session`
+    /// ([`super::SessionIdentity::sync_session`]); [`SessionChanged`] once
+    /// it is another one or none.
+    fn credentials_of(&self, session: &str) -> Result<Credentials> {
+        match self.credentials() {
+            Some(credentials) if credentials.identity().sync_session() == session => {
+                Ok(credentials)
+            }
+            _ => Err(SessionChanged.into()),
+        }
+    }
+
+    /// [`Self::authorized_any`] for one session only (ADR-135): the request
+    /// goes out with that session's token to its rein-connect, and the
+    /// token refresh and the retry after a 401 happen only while it is
+    /// still the session stored. Once another one is (a sign-in to another
+    /// account, a sign-out), it fails with [`SessionChanged`]: nothing is
+    /// ever sent, refreshed or retried as the new session.
+    async fn authorized_as(
         &self,
+        session: &str,
         method: Method,
         path: &str,
         body: Option<Vec<u8>>,
@@ -1351,13 +1405,19 @@ impl ConnectClient {
         self.ensure_not_refused()?;
         let mut refreshed = false;
         loop {
-            let token = self.fresh_access_token().await?;
+            let credentials = self.credentials_of(session)?;
+            let token = if credentials.expires_within(REFRESH_SKEW_SECS) {
+                self.refresh_from(credentials.clone()).await?.access_token
+            } else {
+                credentials.access_token.clone()
+            };
+            let base = credentials.connect_url.trim_end_matches('/');
             let response = self
-                .send_once(method.clone(), path, body.as_deref(), headers, &token)
+                .send_once(base, method.clone(), path, body.as_deref(), headers, &token)
                 .await?;
             if response.status() == reqwest::StatusCode::UNAUTHORIZED && !refreshed {
                 refreshed = true;
-                self.refresh().await?;
+                self.refresh_from(self.credentials_of(session)?).await?;
                 continue;
             }
             return Ok(response);
@@ -1485,8 +1545,15 @@ impl RemoteLimits for ConnectClient {
 }
 
 /// A skill sync failure as the skill service reads it: the account's sync
-/// switch being off is its own state (ADR-135), anything else is "offline".
+/// switch being off and the session having changed are their own states
+/// (ADR-135), anything else is "offline".
 fn skill_sync_error(error: &anyhow::Error) -> rein_skills::SkillError {
+    if error
+        .chain()
+        .any(|cause| cause.downcast_ref::<SessionChanged>().is_some())
+    {
+        return rein_skills::SkillError::SessionChanged;
+    }
     let off = error
         .chain()
         .find_map(|cause| cause.downcast_ref::<ConnectStatusError>())
@@ -1500,30 +1567,32 @@ fn skill_sync_error(error: &anyhow::Error) -> rein_skills::SkillError {
 
 #[async_trait::async_trait]
 impl rein_skills::SkillSyncApi for ConnectClient {
-    async fn push(
-        &self,
-        request: rein_protocol::SkillSyncPush,
-    ) -> std::result::Result<rein_protocol::SkillSyncPushResponse, rein_skills::SkillError> {
-        self.skills_push(&request, None)
-            .await
-            .map_err(|error| skill_sync_error(&error))
+    /// The stored session's [`super::SessionIdentity::sync_session`],
+    /// re-read from disk first, so a `reind login` or `reind logout` in
+    /// another process is seen.
+    fn session(&self) -> Option<String> {
+        self.reload_credentials();
+        self.credentials()
+            .map(|credentials| credentials.identity().sync_session())
     }
 
-    async fn push_gated(
+    async fn push(
         &self,
+        session: &str,
         request: rein_protocol::SkillSyncPush,
         revision: Option<i64>,
     ) -> std::result::Result<rein_protocol::SkillSyncPushResponse, rein_skills::SkillError> {
-        self.skills_push(&request, revision)
+        self.skills_push(session, &request, revision)
             .await
             .map_err(|error| skill_sync_error(&error))
     }
 
     async fn pull(
         &self,
+        session: &str,
         request: rein_protocol::SkillSyncPull,
     ) -> std::result::Result<rein_protocol::SkillSyncPullResponse, rein_skills::SkillError> {
-        self.skills_pull(&request)
+        self.skills_pull(session, &request)
             .await
             .map_err(|error| skill_sync_error(&error))
     }
@@ -1531,22 +1600,11 @@ impl rein_skills::SkillSyncApi for ConnectClient {
     /// The account's sync switch, read now (ADR-135).
     async fn library_sync(
         &self,
+        session: &str,
     ) -> std::result::Result<rein_skills::LibrarySwitch, rein_skills::SkillError> {
-        ConnectClient::library_sync(self)
+        ConnectClient::library_sync(self, session)
             .await
             .map_err(|error| skill_sync_error(&error))
-    }
-
-    fn signed_in(&self) -> bool {
-        self.reload_credentials();
-        self.is_logged_in()
-    }
-
-    /// The signed-in session's account (ADR-135); as of the last re-read
-    /// of the stored session ([`Self::signed_in`] re-reads it).
-    fn account(&self) -> Option<String> {
-        self.credentials()
-            .map(|credentials| credentials.identity().sync_account())
     }
 }
 
@@ -1683,7 +1741,8 @@ mod tests {
                 }),
             );
         let (_dir, client) = client_of(router).await;
-        let switch = rein_skills::SkillSyncApi::library_sync(&client)
+        let session = client.session().expect("signed in");
+        let switch = rein_skills::SkillSyncApi::library_sync(&client, &session)
             .await
             .unwrap();
         assert_eq!(
@@ -1693,14 +1752,15 @@ mod tests {
                 revision: Some(4)
             }
         );
-        let refused = client
-            .push_gated(
-                rein_protocol::SkillSyncPush {
-                    entries: Vec::new(),
-                },
-                switch.revision,
-            )
-            .await;
+        let refused = rein_skills::SkillSyncApi::push(
+            &client,
+            &session,
+            rein_protocol::SkillSyncPush {
+                entries: Vec::new(),
+            },
+            switch.revision,
+        )
+        .await;
         assert!(
             matches!(refused, Err(rein_skills::SkillError::SyncOff)),
             "{refused:?}"
@@ -1708,12 +1768,119 @@ mod tests {
         assert_eq!(seen.lock().unwrap().as_deref(), Some("4"));
 
         let (_old_dir, old_relay) = client_of(axum::Router::new()).await;
+        let old_session = old_relay.session().expect("signed in");
         assert_eq!(
-            rein_skills::SkillSyncApi::library_sync(&old_relay)
+            rein_skills::SkillSyncApi::library_sync(&old_relay, &old_session)
                 .await
                 .unwrap(),
             rein_skills::LibrarySwitch::ALWAYS_ON
         );
+    }
+
+    // GPT round 5 P0 (ADR-135 rule 1): a push prepared for account A gets a
+    // 401 after the daemon loaded account B's session. The refresh and the
+    // retry belonged to whichever session was stored by then, so A's
+    // skills went to B. A sync's requests now belong to the session it
+    // started with: the push ends as "session changed", and nothing is
+    // refreshed or sent as B.
+    #[tokio::test]
+    async fn a_push_for_one_account_is_never_retried_as_another() {
+        use rein_skills::SkillSyncApi as _;
+        let held: std::sync::Arc<std::sync::OnceLock<(PathBuf, std::sync::Arc<ConnectClient>)>> =
+            std::sync::Arc::default();
+        let pushes = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let refreshes = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let router = axum::Router::new()
+            .route(
+                "/v1/skills/sync/push",
+                axum::routing::post({
+                    let held = std::sync::Arc::clone(&held);
+                    let pushes = std::sync::Arc::clone(&pushes);
+                    move |headers: axum::http::HeaderMap| async move {
+                        let bearer = headers
+                            .get(axum::http::header::AUTHORIZATION)
+                            .and_then(|value| value.to_str().ok())
+                            .unwrap_or_default()
+                            .to_owned();
+                        pushes.lock().unwrap().push(bearer);
+                        // While A's push is out, the daemon loads B's session
+                        // (`reind login` in another process), and A's token
+                        // is refused.
+                        let (dir, client) = held.get().expect("client");
+                        let current = client.credentials().expect("signed in");
+                        Credentials {
+                            user_id: "user-2".into(),
+                            device_id: "device-2".into(),
+                            access_token: ["access", "b"].join("-"),
+                            refresh_token: ["refresh", "b"].join("-"),
+                            ..current
+                        }
+                        .save(dir)
+                        .unwrap();
+                        assert!(client.reload_credentials());
+                        axum::http::StatusCode::UNAUTHORIZED
+                    }
+                }),
+            )
+            .route(
+                "/v1/auth/refresh",
+                axum::routing::post({
+                    let refreshes = std::sync::Arc::clone(&refreshes);
+                    move || async move {
+                        refreshes.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        axum::Json(serde_json::json!({
+                            "access_token": (["access", "b", "2"].join("-")),
+                            "refresh_token": (["refresh", "b", "2"].join("-")),
+                            "expires_in": 600,
+                            "token_type": "Bearer",
+                        }))
+                    }
+                }),
+            );
+        let (dir, client) = client_of(router).await;
+        let client = std::sync::Arc::new(client);
+        held.set((dir.path().to_path_buf(), std::sync::Arc::clone(&client)))
+            .unwrap_or_else(|_| unreachable!());
+        let session_a = client.session().expect("signed in as A");
+        let token_a = client.credentials().unwrap().access_token;
+
+        let pushed = rein_skills::SkillSyncApi::push(
+            client.as_ref(),
+            &session_a,
+            rein_protocol::SkillSyncPush {
+                entries: Vec::new(),
+            },
+            None,
+        )
+        .await;
+
+        assert!(
+            matches!(pushed, Err(rein_skills::SkillError::SessionChanged)),
+            "{pushed:?}"
+        );
+        assert_eq!(
+            *pushes.lock().unwrap(),
+            vec![format!("Bearer {token_a}")],
+            "only A's push went out, once"
+        );
+        assert_eq!(
+            refreshes.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "B's session is not refreshed for A's push"
+        );
+        assert_ne!(client.session().as_deref(), Some(session_a.as_str()));
+        // The switch read and the pull of A's sync end the same way.
+        assert!(matches!(
+            client.library_sync(&session_a).await,
+            Err(error) if error.downcast_ref::<SessionChanged>().is_some()
+        ));
+        assert!(matches!(
+            client
+                .pull(&session_a, rein_protocol::SkillSyncPull { since: None })
+                .await,
+            Err(rein_skills::SkillError::SessionChanged)
+        ));
+        assert_eq!(pushes.lock().unwrap().len(), 1);
     }
 
     #[test]
@@ -1738,7 +1905,7 @@ mod tests {
         let daemon =
             ConnectClient::new(dir.path(), identity.clone(), ProofKey::ephemeral(identity))
                 .unwrap();
-        assert!(!daemon.signed_in());
+        assert!(daemon.session().is_none());
 
         // What `reind login` writes from its own process.
         let token = |label: &str| format!("{label}-{}", uuid::Uuid::now_v7().simple());
@@ -1754,7 +1921,7 @@ mod tests {
         }
         .save(dir.path())
         .unwrap();
-        assert!(daemon.signed_in());
+        assert!(daemon.session().is_some());
         assert_eq!(daemon.machine_id().as_deref(), Some("machine-1"));
         assert_eq!(
             daemon.public_base_url().as_deref(),
@@ -1763,7 +1930,7 @@ mod tests {
 
         // And what `reind logout` removes.
         Credentials::remove(dir.path()).unwrap();
-        assert!(!daemon.signed_in());
+        assert!(daemon.session().is_none());
     }
 
     // P1 (#7): after connect revoked this device, `reind login` (another
@@ -1804,7 +1971,7 @@ mod tests {
         .save(dir.path())
         .unwrap();
 
-        assert!(daemon.signed_in());
+        assert!(daemon.session().is_some());
         assert_eq!(daemon.proof_public_key(), rotated);
     }
 
