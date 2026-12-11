@@ -159,7 +159,10 @@
       "synced": "Synced {{when}}",
       "waiting": "Waiting for the first sync",
       "offline": "Can't reach rein-connect. rein retries on its own; skills keep working here.",
-      "blocked": "Sync paused: {{hint}}"
+      "blocked": "Sync paused: {{hint}}",
+      "blockedSkill": "Synced {{when}}. {{names}} stays on this computer: {{hint}}",
+      "off": "Sync is off for your account. Skills here stay as they are.",
+      "openSettings": "Turn it on in Settings"
     },
     "conflicts": {
       "resolutionFor": "Resolution for {{name}}",

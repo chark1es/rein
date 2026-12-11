@@ -658,7 +658,8 @@ async fn a_push_is_announced_to_the_other_machines_and_on_off_syncs() {
         harnesses: [("claude-code".to_owned(), false), ("codex".to_owned(), false)]
             .into_iter()
             .collect(),
-        updated_at: Utc::now(),
+        // As the daemon records it: to the microsecond, like Postgres.
+        updated_at: chrono::SubsecRound::trunc_subsecs(Utc::now(), 6),
     };
     registry_a.set_enablement(&record.id, &off).await.unwrap();
     let cursor_a = pushed.status.etag.clone();

@@ -1361,12 +1361,15 @@ impl SkillsService {
                 .collect(),
         };
         change(&mut harnesses);
+        // Microseconds, as rein-connect's database keeps them, so every
+        // machine ends up with exactly the same choice and time.
+        let updated_at = chrono::SubsecRound::trunc_subsecs(Utc::now(), 6);
         self.registry
             .set_enablement(
                 skill_id,
                 &rein_protocol::SkillEnablement {
                     harnesses,
-                    updated_at: Utc::now(),
+                    updated_at,
                 },
             )
             .await

@@ -190,6 +190,8 @@ export type RemoteState = {
   waiting: DeviceApproval[];
   /** The account asks for new devices to be approved (ADR-121). */
   requireDeviceApproval: boolean;
+  /** The account's "Sync skills and MCP servers" switch (ADR-135). */
+  librarySync: boolean;
   machines: MachineSummary[];
   /** The machines this device is linked to (or runs), for presence rows. */
   linkedMachines: MachineSummary[];
@@ -352,6 +354,7 @@ function createInitialState(): RemoteState {
     devices: [],
     waiting: [],
     requireDeviceApproval: false,
+    librarySync: true,
     machines: [],
     linkedMachines: [],
     linkedSupported: null,
@@ -1117,6 +1120,8 @@ export async function refresh(): Promise<boolean> {
       me.devices.find((candidate) => candidate.id === client.device.id) ?? client.device;
     const waiting = me.waiting ?? [];
     const requireDeviceApproval = me.require_device_approval === true;
+    // Absent from older relays, which always sync.
+    const librarySync = me.library_sync !== false;
     if (waiting.some((entry) => entry.device_id === client.device.id)) {
       // This device waits for approval (ADR-121): the relay refuses
       // everything but `/v1/me` until another device lets it in.
@@ -1128,6 +1133,7 @@ export async function refresh(): Promise<boolean> {
         devices: me.devices,
         waiting,
         requireDeviceApproval,
+        librarySync,
         lastSyncAt: Date.now(),
         error: null,
       });
@@ -1149,6 +1155,7 @@ export async function refresh(): Promise<boolean> {
       devices: me.devices,
       waiting,
       requireDeviceApproval,
+      librarySync,
       ...(fresh ? machinesPatch(machines, linked, read) : {}),
       pairings,
       activeMachineId: remoteStore.getState().activeMachineId,
@@ -3110,6 +3117,33 @@ export async function approveWaitingDevice(id: string): Promise<boolean> {
       description: remoteErrorText(deviceActionError(error)),
     });
     void refresh();
+    return false;
+  }
+}
+
+/**
+ * The account's "Sync skills and MCP servers" (ADR-135). Every machine
+ * follows it: rein-connect tells each one, and off stops their sync.
+ */
+export async function setLibrarySync(on: boolean): Promise<boolean> {
+  const before = getRemoteState().librarySync;
+  patch({ librarySync: on });
+  if (mockFixtures) return true;
+  const client = await loadConnectClient();
+  if (!client) {
+    patch({ librarySync: before });
+    return false;
+  }
+  try {
+    await client.setLibrarySync(on);
+    return true;
+  } catch (error) {
+    patch({ librarySync: before });
+    pushToast({
+      variant: "error",
+      title: i18n.t("settings:devices.toasts.settingFailed"),
+      description: remoteErrorText(deviceActionError(error)),
+    });
     return false;
   }
 }

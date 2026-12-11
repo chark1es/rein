@@ -777,6 +777,10 @@
     "pairedMachinesHint": "通过 rein-connect 访问",
     "onlineOf_other": "{{count}} 台中 {{online}} 台在线",
     "manageHosts": "管理主机",
+    "librarySync": {
+      "label": "同步技能和 MCP 服务器",
+      "hint": "让此账号下的所有电脑保持一致：在一台电脑上添加、修改、删除或关闭，几秒内其他电脑也会同样变化。"
+    },
     "account": "账户",
     "signedIn": "已登录",
     "thisDevice": "此设备",

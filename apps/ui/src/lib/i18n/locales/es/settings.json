@@ -797,6 +797,10 @@
     "onlineOf_many": "{{online}} en línea de {{count}}",
     "onlineOf_other": "{{online}} en línea de {{count}}",
     "manageHosts": "Gestionar hosts",
+    "librarySync": {
+      "label": "Sincronizar skills y servidores MCP",
+      "hint": "Mantén al día todos los equipos de esta cuenta: añadir, cambiar, quitar o desactivar uno en un equipo hace lo mismo en los demás en segundos."
+    },
     "account": "Cuenta",
     "signedIn": "Sesión iniciada",
     "thisDevice": "Este dispositivo",

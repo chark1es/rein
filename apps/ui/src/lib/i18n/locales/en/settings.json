@@ -787,6 +787,10 @@
     "onlineOf_one": "{{online}} online of {{count}}",
     "onlineOf_other": "{{online}} online of {{count}}",
     "manageHosts": "Manage hosts",
+    "librarySync": {
+      "label": "Sync skills and MCP servers",
+      "hint": "Keep every computer on this account in step: adding, changing, removing or switching one off on one computer does the same on the others within seconds."
+    },
     "account": "Account",
     "signedIn": "Signed in",
     "thisDevice": "This device",

@@ -302,3 +302,53 @@ describe("the Skills list", () => {
     expect(toast?.variant).toBe("error");
   });
 });
+
+// ---------------------------------------------------------------------------
+// The status line (ADR-135)
+// ---------------------------------------------------------------------------
+
+describe("the sync status line", () => {
+  function showWith(sync: Partial<NonNullable<SkillInventory["sync"]>>) {
+    const inventory = page([npxSkill(true)]);
+    const base = inventory.sync as NonNullable<SkillInventory["sync"]>;
+    inventory.sync = { ...base, ...sync };
+    setSkillsRequesterForTests((request) =>
+      request.type === "skills_list"
+        ? Promise.resolve({ type: "skills", inventory })
+        : Promise.resolve({ type: "skill_conflicts", conflicts: [] }),
+    );
+  }
+
+  it("says sync is off for the account and opens the switch in Settings", async () => {
+    showWith({
+      state: "off",
+      message: "sync is off for this account",
+      hint: "Turn on Sync skills and MCP servers in Settings → Account; skills still work here",
+    });
+    await act(async () => {
+      render(<SkillsPage />);
+    });
+    const status = screen.getByRole("status");
+    expect(status.textContent).toContain("Sync is off for your account.");
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Turn it on in Settings" }));
+    });
+    expect(getState().ui.route).toMatchObject({ surface: "settings", path: "/settings/account" });
+  });
+
+  it("names the skill a secret kept on this computer and still says the rest synced", async () => {
+    showWith({
+      state: "blocked",
+      last_sync: new Date().toISOString(),
+      message: "deploy-notes",
+      hint: "Remove the secret (SKILL.md:6 looks like a GitHub token) and rotate it; skills are synced between machines",
+    });
+    await act(async () => {
+      render(<SkillsPage />);
+    });
+    const status = screen.getByRole("status");
+    expect(status.textContent).toContain("Synced");
+    expect(status.textContent).toContain("deploy-notes stays on this computer");
+    expect(status.textContent).toContain("SKILL.md:6");
+  });
+});

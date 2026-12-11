@@ -153,7 +153,10 @@
       "synced": "{{when}}に同期済み",
       "waiting": "最初の同期を待っています",
       "offline": "rein-connect に接続できません。rein が自動で再試行します。スキルはここでそのまま使えます。",
-      "blocked": "同期を一時停止中：{{hint}}"
+      "blocked": "同期を一時停止中：{{hint}}",
+      "blockedSkill": "{{when}}に同期しました。{{names}} はこのコンピューターに残ります：{{hint}}",
+      "off": "このアカウントでは同期がオフです。ここにあるスキルはそのまま残ります。",
+      "openSettings": "設定でオンにする"
     },
     "conflicts": {
       "resolutionFor": "{{name}} の解決方法",
