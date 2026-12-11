@@ -12,7 +12,8 @@
 //! - [`secret`] refuses to upload credentials;
 //! - [`sync`] speaks the connect push/pull protocol;
 //! - [`managed`] moves folders rein does not manage aside when managed mode
-//!   is on (ADR-076).
+//!   is on (ADR-076);
+//! - `watch` notices edits in the skill folders as they happen (ADR-135).
 //!
 //! [`SkillsService`] is the object the daemon holds. It is the only place that
 //! mutates the registry and the harness folders, so every change emits one
@@ -33,6 +34,7 @@ pub mod skillssh;
 pub mod source;
 pub mod store;
 pub mod sync;
+mod watch;
 
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
@@ -110,6 +112,9 @@ pub struct SkillsService {
     sync_gate: tokio::sync::Mutex<()>,
     /// Wakes the background sync after a registry change.
     sync_wake: Notify,
+    /// Wakes the background sync at once: another machine changed
+    /// something (a relay notice, ADR-135).
+    pull_wake: Notify,
     /// `npx` for skills.sh packages; `None` falls back to git.
     npx: Mutex<Option<PathBuf>>,
     /// Content keys by version, for twin detection.
@@ -248,6 +253,7 @@ impl SkillsService {
             fs: tokio::sync::Mutex::new(()),
             sync_gate: tokio::sync::Mutex::new(()),
             sync_wake: Notify::new(),
+            pull_wake: Notify::new(),
             npx: Mutex::new(None),
             content_keys: Mutex::new(HashMap::new()),
             timing: SyncTiming::default(),
@@ -313,6 +319,27 @@ impl SkillsService {
             self.sync_wake.notify_one();
         }
         next
+    }
+
+    /// Another machine changed the skills on rein-connect (a relay notice,
+    /// ADR-135): pull at once instead of on the next timer. `seq` is the
+    /// account's cursor after that change; a registry already there has
+    /// nothing to pull. Notices that arrive while a sync runs become one
+    /// more sync after it, never a second one alongside.
+    pub async fn remote_changed(&self, seq: Option<&str>) {
+        if let Some(seq) = seq.and_then(|seq| seq.parse::<i64>().ok()) {
+            let have = self
+                .registry
+                .state("sync_etag")
+                .await
+                .ok()
+                .flatten()
+                .and_then(|etag| etag.parse::<i64>().ok());
+            if have.is_some_and(|have| have >= seq) {
+                return;
+            }
+        }
+        self.pull_wake.notify_one();
     }
 
     /// Whether managed mode is on for this machine.
@@ -582,6 +609,22 @@ impl SkillsService {
     pub async fn set_on(&self, skill_id: &str, on: bool) -> Result<SkillSummary, SkillError> {
         let _fs = self.fs.lock().await;
         let record = self.registry.get(skill_id).await?;
+        // One switch: on or off for every harness, here and on every other
+        // machine, including harnesses this machine does not have.
+        let harnesses: Vec<&'static str> = self
+            .layouts
+            .iter()
+            .map(|layout| layout.harness.slug())
+            .collect();
+        self.record_enablement_locked(&record.id, |choice| {
+            for value in choice.values_mut() {
+                *value = on;
+            }
+            for harness in harnesses {
+                choice.insert(harness.to_owned(), on);
+            }
+        })
+        .await?;
         if on {
             self.switch_on_locked(&record.id, true).await?;
         } else {
@@ -655,6 +698,10 @@ impl SkillsService {
                 Utc::now(),
             )
             .await?;
+        self.record_enablement_locked(&record.id, |choice| {
+            choice.insert(harness.slug().to_owned(), enabled);
+        })
+        .await?;
         self.reconcile_skill_locked(&record.id).await?;
         self.emit_changed();
         self.summary_now(&record.id).await
@@ -1155,22 +1202,22 @@ impl SkillsService {
 
         // 1. Under the folder lock: one consistent snapshot of the registry.
         //    Exactly these entries are pushed.
-        let (prepared, push) = {
+        let prepared = {
             let _fs = self.fs.lock().await;
             let cursor = self.registry.state("sync_etag").await?;
-            match sync::prepare(&self.registry, &machine_id, cursor).await? {
-                sync::Prepare::Ready(prepared) => {
-                    let stored = self.registry.state(SYNC_PUSHED_KEY).await?;
-                    let push = stored.as_deref() != Some(prepared.fingerprint.as_str());
-                    (prepared, push)
-                }
-                sync::Prepare::Blocked(status) => return Ok(status),
-            }
+            let pushed = self.registry.state(SYNC_PUSHED_KEY).await?;
+            sync::prepare(
+                &self.registry,
+                &machine_id,
+                cursor,
+                sync::Push::IfChangedFrom(pushed),
+            )
+            .await?
         };
 
         // 2. Without any lock, only the network: the switch and the dialogs
         //    keep working while a slow relay answers.
-        let exchanged = sync::exchange(api, &prepared, push).await;
+        let exchanged = sync::exchange(api, &prepared).await;
 
         // 3. Under the folder lock again: every registry write (rejected
         //    pushes, pulled entries) and placing what was pulled.
@@ -1179,7 +1226,16 @@ impl SkillsService {
                 let _fs = self.fs.lock().await;
                 let report =
                     sync::finish(&self.registry, &machine_id, &prepared, exchanged).await?;
-                for skill_id in &report.applied {
+                for skill_id in &report.switched {
+                    if let Err(error) = self.follow_enablement_locked(skill_id).await {
+                        tracing::warn!(skill = %skill_id, %error, "could not switch a synced skill");
+                    }
+                }
+                for skill_id in report
+                    .applied
+                    .iter()
+                    .chain(report.switched.iter().filter(|id| !report.applied.contains(id)))
+                {
                     match self.registry.get(skill_id).await {
                         Ok(record) => {
                             if let Err(error) = self.reconcile_skill_locked(&record.id).await {
@@ -1198,12 +1254,22 @@ impl SkillsService {
                         ),
                     }
                 }
-                self.record_pushed(&prepared, &report.applied).await?;
-                if !report.applied.is_empty() {
+                let pulled: Vec<String> = report
+                    .applied
+                    .iter()
+                    .chain(&report.switched)
+                    .cloned()
+                    .collect();
+                self.record_pushed(&prepared, &pulled).await?;
+                if !pulled.is_empty() {
                     // Not `emit_changed`: what sync applied needs no push.
                     let _ = self.notify.send(SkillNotice::Changed);
                 }
                 report.status
+            }
+            Err(SkillError::SyncOff) => {
+                let conflicts = self.registry.conflicts().await?.len() as u32;
+                off_status(&self.sync_status(), conflicts)
             }
             Err(error) => {
                 let conflicts = self.registry.conflicts().await?.len() as u32;
@@ -1225,41 +1291,85 @@ impl SkillsService {
     async fn record_pushed(
         &self,
         prepared: &sync::Prepared,
-        applied: &[String],
+        pulled: &[String],
     ) -> Result<(), SkillError> {
-        let sent: std::collections::BTreeMap<&str, (i64, &str, bool)> = prepared
-            .entries
+        let now = self.registry.sync_stamps().await?;
+        let changed_here = now
             .iter()
-            .map(|entry| {
-                (
-                    entry.skill_id.as_str(),
-                    (
-                        entry
-                            .vector
-                            .clocks
-                            .get(&self.machine_id)
-                            .copied()
-                            .unwrap_or(0),
-                        entry.version.as_str(),
-                        entry.deleted,
-                    ),
-                )
-            })
-            .collect();
-        let now = self.registry.list_for_sync().await?;
-        let changed_here = now.iter().any(|record| {
-            !applied.contains(&record.id)
-                && sent.get(record.id.as_str())
-                    != Some(&(record.revision, record.version.as_str(), record.deleted))
-        }) || sent
-            .keys()
-            .any(|id| !now.iter().any(|record| record.id == *id));
+            .any(|(id, stamp)| !pulled.contains(id) && prepared.stamps.get(id) != Some(stamp))
+            || prepared.stamps.keys().any(|id| !now.contains_key(id));
         let fingerprint = if changed_here {
             prepared.fingerprint.clone()
         } else {
-            self.registry.sync_fingerprint().await?
+            sync::fingerprint_of(&now)
         };
         self.registry.set_state(SYNC_PUSHED_KEY, &fingerprint).await
+    }
+
+    /// Places a skill as another machine's on/off choice says: every
+    /// harness here that the choice names follows it, and what the switch
+    /// set aside comes back first when it turns on. The caller holds the
+    /// folder lock and places the skill afterwards.
+    async fn follow_enablement_locked(&self, skill_id: &str) -> Result<(), SkillError> {
+        let Some(enablement) = self.registry.enablement(skill_id).await? else {
+            return Ok(());
+        };
+        let installs = self.registry.installs(&self.machine_id).await?;
+        let mut turned_on = false;
+        let now = Utc::now();
+        for layout in self.layouts.iter().filter(|layout| layout.detected) {
+            let Some(on) = enablement.harnesses.get(layout.harness.slug()).copied() else {
+                continue;
+            };
+            let current = installs
+                .iter()
+                .find(|row| row.skill_id == skill_id && row.harness == layout.harness)
+                .map(|row| row.enabled);
+            if current == Some(on) {
+                continue;
+            }
+            turned_on |= on;
+            self.registry
+                .set_install(skill_id, layout.harness, &self.machine_id, "", on, now)
+                .await?;
+        }
+        if turned_on {
+            for (name, path) in self.restore_hidden_locked(skill_id).await? {
+                let _ = self.notify.send(SkillNotice::FolderKept { name, path });
+            }
+        }
+        Ok(())
+    }
+
+    /// Records the person's on/off choice so every machine follows it
+    /// (ADR-135). `change` gets the choice as it stands (from the last
+    /// switch, or this machine's rows when there was none) and edits it.
+    async fn record_enablement_locked(
+        &self,
+        skill_id: &str,
+        change: impl FnOnce(&mut std::collections::BTreeMap<String, bool>),
+    ) -> Result<(), SkillError> {
+        let mut harnesses = match self.registry.enablement(skill_id).await? {
+            Some(existing) => existing.harnesses,
+            None => self
+                .registry
+                .installs(&self.machine_id)
+                .await?
+                .into_iter()
+                .filter(|row| row.skill_id == skill_id)
+                .map(|row| (row.harness.slug().to_owned(), row.enabled))
+                .collect(),
+        };
+        change(&mut harnesses);
+        self.registry
+            .set_enablement(
+                skill_id,
+                &rein_protocol::SkillEnablement {
+                    harnesses,
+                    updated_at: Utc::now(),
+                },
+            )
+            .await
     }
 
     async fn summary_now(&self, skill_id: &str) -> Result<SkillSummary, SkillError> {
@@ -1647,6 +1757,7 @@ impl SkillsService {
     /// rein-connect on its own ([`Self::run_sync`]).
     pub async fn run_maintenance(self: Arc<Self>, period: Duration) {
         tokio::spawn(Arc::clone(&self).run_sync());
+        tokio::spawn(Arc::clone(&self).run_watch(period * SCAN_EVERY_TICKS as u32));
         let mut ticker = tokio::time::interval(period);
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut tick = 0u64;
@@ -1666,18 +1777,19 @@ impl SkillsService {
     }
 
     /// One periodic rescan, skipped while another change holds the folders.
-    async fn scan_tick(&self) {
-        // A package add is writing into the shared folder; the next tick
-        // scans once it is done.
+    /// Returns false when it was skipped because the folders were busy.
+    async fn scan_tick(&self) -> bool {
+        // A package add is writing into the shared folder; it rescans its
+        // own result when it is done.
         if self
             .packages_running
             .load(std::sync::atomic::Ordering::SeqCst)
             > 0
         {
-            return;
+            return true;
         }
         let Ok(_fs) = self.fs.try_lock() else {
-            return;
+            return false;
         };
         match self.reconcile_all_locked().await {
             Ok(true) => {
@@ -1687,13 +1799,53 @@ impl SkillsService {
             Ok(false) => {}
             Err(error) => tracing::warn!(%error, "could not rescan the skill folders"),
         }
+        true
+    }
+
+    /// Rescans soon after something changes in a skill folder (ADR-135), so
+    /// a hand edit or `npx skills update` is picked up, and synced, within a
+    /// few seconds instead of at the next scan. Roots that appear later are
+    /// watched from the next `refollow`.
+    pub async fn run_watch(self: Arc<Self>, refollow: Duration) {
+        let (mut watch, mut changes) = match watch::FolderWatch::start() {
+            Ok(started) => started,
+            Err(error) => {
+                tracing::warn!(%error, "could not watch the skill folders; the periodic scan still runs");
+                return;
+            }
+        };
+        let roots = |service: &Self| -> Vec<PathBuf> {
+            service.roots().into_iter().map(|root| root.path).collect()
+        };
+        watch.follow(roots(&self));
+        let mut ticker = tokio::time::interval(refollow);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            tokio::select! {
+                change = changes.recv() => {
+                    if change.is_none() || !watch::settle(&mut changes).await {
+                        return;
+                    }
+                    // Another change holds the folders (a sync placing what
+                    // it pulled, a switch): try again shortly rather than
+                    // drop the edit until the next scan.
+                    for _ in 0..20 {
+                        if self.scan_tick().await {
+                            break;
+                        }
+                        tokio::time::sleep(watch::WATCH_QUIET).await;
+                    }
+                }
+                _ = ticker.tick() => watch.follow(roots(&self)),
+            }
+        }
     }
 
     /// Syncs on its own: [`SYNC_DEBOUNCE`] after a registry change (a burst
-    /// is one sync), every [`SYNC_PERIOD`], and right after sign-in. Signed
-    /// out it waits; offline it backs off from [`SYNC_FIRST_BACKOFF`] to
-    /// [`SYNC_MAX_BACKOFF`]. A sync blocked by the secret scanner is retried
-    /// only when something changes.
+    /// is one sync), at once when another machine's change is announced
+    /// ([`Self::remote_changed`]), every [`SYNC_PERIOD`] as a fallback, and
+    /// right after sign-in. Signed out it waits; offline it backs off from
+    /// [`SYNC_FIRST_BACKOFF`] to [`SYNC_MAX_BACKOFF`].
     pub async fn run_sync(self: Arc<Self>) {
         let timing = self.timing;
         let mut backoff = timing.first_backoff;
@@ -1705,6 +1857,9 @@ impl SkillsService {
                     // Changes during the wait are part of this sync.
                     let _ = tokio::time::timeout(Duration::ZERO, self.sync_wake.notified()).await;
                 }
+                // Another machine's change: no debounce, the person is
+                // waiting to see it here.
+                () = self.pull_wake.notified() => {}
                 () = tokio::time::sleep_until(next) => {}
             }
             if !self.signed_in() {
@@ -2057,6 +2212,21 @@ fn failed_status(
 ) -> SkillSyncStatus {
     SkillSyncStatus {
         state: SkillSyncState::Offline,
+        last_sync: before.last_sync,
+        pushed: 0,
+        pulled: 0,
+        conflicts,
+        etag: before.etag.clone(),
+        message: Some(proto.message),
+        hint: proto.hint,
+    }
+}
+
+/// The status while the account's sync switch is off (ADR-135).
+fn off_status(before: &SkillSyncStatus, conflicts: u32) -> SkillSyncStatus {
+    let proto = SkillError::SyncOff.into_proto();
+    SkillSyncStatus {
+        state: SkillSyncState::Off,
         last_sync: before.last_sync,
         pushed: 0,
         pulled: 0,
@@ -2463,6 +2633,7 @@ mod tests {
             updated_at: Utc::now(),
             deleted: false,
             expected_etag: None,
+            enabled: None,
         };
         let service = SkillsService::with_layouts(
             dir.path(),

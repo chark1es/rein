@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use chrono::{DateTime, Utc};
-use rein_protocol::{HarnessKind, SkillConflict, SkillManifest, SkillSource};
+use rein_protocol::{HarnessKind, SkillConflict, SkillEnablement, SkillManifest, SkillSource};
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
 use sqlx::{FromRow, Row, SqlitePool};
 
@@ -71,6 +71,20 @@ pub struct PlacementRow {
     pub kind: PlacementKind,
     /// For a copy, the version its files were when rein wrote them.
     pub version: String,
+}
+
+/// What a push carries for one registry row: enough to tell whether it
+/// changed since the last push.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SyncStamp {
+    /// Local revision (the version-vector clock).
+    pub revision: i64,
+    /// Content version.
+    pub version: String,
+    /// Tombstone.
+    pub deleted: bool,
+    /// When the shared on/off choice was last made, as stored.
+    pub enabled_at: Option<String>,
 }
 
 /// What rein placed.
@@ -265,6 +279,119 @@ impl Registry {
                 value TEXT NOT NULL
             )",
         )
+        .execute(&self.pool)
+        .await?;
+        // The on/off choice every machine shares (ADR-135). Only a person's
+        // switch writes it (here or on another machine); the rows rein makes
+        // by itself (an import, a newly detected harness) do not.
+        sqlx::query(
+            "CREATE TABLE IF NOT EXISTS skill_enablement (
+                skill_id       TEXT PRIMARY KEY,
+                harnesses_json TEXT NOT NULL,
+                updated_at     TEXT NOT NULL
+            )",
+        )
+        .execute(&self.pool)
+        .await?;
+        // The version rein last saw in a folder it did not place, while that
+        // folder agreed with the registry (ADR-135). A folder still holding
+        // exactly that version was not changed here since, so a newer
+        // registry version may be written into it.
+        sqlx::query(
+            "CREATE TABLE IF NOT EXISTS skill_folder_seen (
+                machine_id TEXT NOT NULL,
+                path       TEXT NOT NULL,
+                skill_id   TEXT NOT NULL,
+                version    TEXT NOT NULL,
+                PRIMARY KEY (machine_id, path)
+            )",
+        )
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// The shared on/off choice for one skill, when someone has made one.
+    pub async fn enablement(&self, skill_id: &str) -> Result<Option<SkillEnablement>, SkillError> {
+        let row: Option<(String, String)> = sqlx::query_as(
+            "SELECT harnesses_json, updated_at FROM skill_enablement WHERE skill_id = ?",
+        )
+        .bind(skill_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        row.map(|(json, updated_at)| enablement_from_row(&json, &updated_at))
+            .transpose()
+    }
+
+    /// Every shared on/off choice, by skill id.
+    pub async fn enablements(&self) -> Result<BTreeMap<String, SkillEnablement>, SkillError> {
+        let rows: Vec<(String, String, String)> =
+            sqlx::query_as("SELECT skill_id, harnesses_json, updated_at FROM skill_enablement")
+                .fetch_all(&self.pool)
+                .await?;
+        rows.into_iter()
+            .map(|(id, json, updated_at)| Ok((id, enablement_from_row(&json, &updated_at)?)))
+            .collect()
+    }
+
+    /// Records the shared on/off choice for one skill.
+    pub async fn set_enablement(
+        &self,
+        skill_id: &str,
+        enablement: &SkillEnablement,
+    ) -> Result<(), SkillError> {
+        sqlx::query(
+            "INSERT INTO skill_enablement (skill_id, harnesses_json, updated_at)
+             VALUES (?, ?, ?)
+             ON CONFLICT(skill_id) DO UPDATE SET
+                harnesses_json = excluded.harnesses_json,
+                updated_at = excluded.updated_at",
+        )
+        .bind(skill_id)
+        .bind(serde_json::to_string(&enablement.harnesses)?)
+        .bind(enablement.updated_at.to_rfc3339())
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// The version last seen in each folder rein did not place, by path.
+    pub async fn folders_seen(
+        &self,
+        machine_id: &str,
+    ) -> Result<std::collections::HashMap<String, (String, String)>, SkillError> {
+        let rows: Vec<(String, String, String)> = sqlx::query_as(
+            "SELECT path, skill_id, version FROM skill_folder_seen WHERE machine_id = ?",
+        )
+        .bind(machine_id)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows
+            .into_iter()
+            .map(|(path, skill_id, version)| (path, (skill_id, version)))
+            .collect())
+    }
+
+    /// Records the version a folder rein did not place holds while it
+    /// agrees with the registry.
+    pub async fn set_folder_seen(
+        &self,
+        machine_id: &str,
+        path: &str,
+        skill_id: &str,
+        version: &str,
+    ) -> Result<(), SkillError> {
+        sqlx::query(
+            "INSERT INTO skill_folder_seen (machine_id, path, skill_id, version)
+             VALUES (?, ?, ?, ?)
+             ON CONFLICT(machine_id, path) DO UPDATE SET
+                skill_id = excluded.skill_id,
+                version = excluded.version",
+        )
+        .bind(machine_id)
+        .bind(path)
+        .bind(skill_id)
+        .bind(version)
         .execute(&self.pool)
         .await?;
         Ok(())
@@ -675,21 +802,35 @@ impl Registry {
         Ok(row.is_some())
     }
 
-    /// A digest of every row's id, revision, version and tombstone, the same
-    /// as [`crate::sync::fingerprint_of`] over a push of this state: it
-    /// changes exactly when there is something new to push.
-    pub async fn sync_fingerprint(&self) -> Result<String, SkillError> {
-        let rows: Vec<(String, i64, String, i64)> = sqlx::query_as(
-            "SELECT id, revision, latest_version, deleted FROM skill_skills
-              ORDER BY id, revision, latest_version, deleted",
+    /// What a push of the registry as it is now would carry, row by row: it
+    /// changes exactly when there is something new to push (see
+    /// [`crate::sync::fingerprint_of`]).
+    pub async fn sync_stamps(&self) -> Result<BTreeMap<String, SyncStamp>, SkillError> {
+        let rows: Vec<(String, i64, String, i64, Option<String>)> = sqlx::query_as(
+            "SELECT s.id, s.revision, s.latest_version, s.deleted, e.updated_at
+               FROM skill_skills s LEFT JOIN skill_enablement e ON e.skill_id = s.id",
         )
         .fetch_all(&self.pool)
         .await?;
-        let mut hasher = blake3::Hasher::new();
-        for (id, revision, version, deleted) in rows {
-            hasher.update(format!("{id}\0{revision}\0{version}\0{deleted}\n").as_bytes());
-        }
-        Ok(hasher.finalize().to_hex().to_string())
+        Ok(rows
+            .into_iter()
+            .map(|(id, revision, version, deleted, enabled_at)| {
+                (
+                    id,
+                    SyncStamp {
+                        revision,
+                        version,
+                        deleted: deleted != 0,
+                        enabled_at,
+                    },
+                )
+            })
+            .collect())
+    }
+
+    /// A digest of [`Self::sync_stamps`].
+    pub async fn sync_fingerprint(&self) -> Result<String, SkillError> {
+        Ok(crate::sync::fingerprint_of(&self.sync_stamps().await?))
     }
 
     /// Records a content conflict, replacing an older unresolved one for the
@@ -878,11 +1019,19 @@ fn parse_time(value: &str) -> Result<DateTime<Utc>, SkillError> {
         })
 }
 
+fn enablement_from_row(json: &str, updated_at: &str) -> Result<SkillEnablement, SkillError> {
+    Ok(SkillEnablement {
+        harnesses: serde_json::from_str(json)?,
+        updated_at: parse_time(updated_at)?,
+    })
+}
+
 fn harness_slug(harness: HarnessKind) -> &'static str {
     harness.slug()
 }
 
-fn harness_from_slug(value: &str) -> Option<HarnessKind> {
+/// The harness a slug names, among those that load skills.
+pub(crate) fn harness_from_slug(value: &str) -> Option<HarnessKind> {
     [
         HarnessKind::ClaudeCode,
         HarnessKind::Codex,

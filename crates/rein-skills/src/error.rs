@@ -66,6 +66,9 @@ pub enum SkillError {
     /// Connect was not available or the daemon is signed out.
     #[error("{0}")]
     Sync(String),
+    /// The account's "Sync skills and MCP servers" switch is off (ADR-135).
+    #[error("sync is off for this account")]
+    SyncOff,
     /// A git command failed.
     #[error("git: {0}")]
     Git(String),
@@ -89,6 +92,10 @@ impl SkillError {
             Self::Sync(_) => Some(
                 "Sign the daemon in to connect, or retry when the relay is reachable".to_owned(),
             ),
+            Self::SyncOff => Some(
+                "Turn on Sync skills and MCP servers in Settings → Account; skills still work here"
+                    .to_owned(),
+            ),
             Self::TooLarge(_) => {
                 Some("Remove large assets from the skill directory and try again".to_owned())
             }
@@ -106,7 +113,7 @@ impl SkillError {
             | Self::Stale(_)
             | Self::Blocked { .. }
             | Self::Retire { .. } => ProtoErrorCode::Conflict,
-            Self::Secrets(_) => ProtoErrorCode::Forbidden,
+            Self::Secrets(_) | Self::SyncOff => ProtoErrorCode::Forbidden,
             Self::InvalidSkill { .. } | Self::InvalidSource(_) | Self::TooLarge(_) => {
                 ProtoErrorCode::InvalidRequest
             }

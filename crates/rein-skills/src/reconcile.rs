@@ -427,10 +427,13 @@ impl SkillsService {
         Ok(changed)
     }
 
-    /// Gives every detected harness an on/off row. A skill with no rows on
-    /// this machine (pulled from another one) is on everywhere; a harness
-    /// that was detected later starts as it sees the skill today.
+    /// Gives every detected harness an on/off row. A harness the person's
+    /// shared on/off choice names (made here or on another machine, ADR-135)
+    /// starts as it says. Otherwise a skill with no rows on this machine
+    /// (pulled from another one) is on everywhere, and a harness that was
+    /// detected later starts as it sees the skill today.
     async fn init_rows_locked(&self, record: &SkillRecord, disk: &Disk) -> Result<(), SkillError> {
+        let choice = self.registry.enablement(&record.id).await?;
         let rows: Vec<InstallRow> = self
             .registry
             .installs(&self.machine_id)
@@ -447,18 +450,79 @@ impl SkillsService {
             if rows.iter().any(|row| row.harness == harness) {
                 continue;
             }
+            let on = choice
+                .as_ref()
+                .and_then(|choice| choice.harnesses.get(harness.slug()).copied())
+                .unwrap_or(fresh || visible.contains(&harness));
             self.registry
-                .set_install(
-                    &record.id,
-                    harness,
-                    &self.machine_id,
-                    "",
-                    fresh || visible.contains(&harness),
-                    Utc::now(),
-                )
+                .set_install(&record.id, harness, &self.machine_id, "", on, Utc::now())
                 .await?;
         }
         Ok(())
+    }
+
+    /// Brings folders rein did not place up to the registry version when
+    /// nobody changed them here (ADR-135): a folder holding exactly the
+    /// version rein last saw in it, while it agreed with the registry, is
+    /// rewritten in place. A folder that differs (a hand edit, extra files,
+    /// a `.git`), a link, or one rein never saw agree is left alone, so
+    /// nothing local is lost; a local edit takes the usual path
+    /// ([`Self::pick_up_local_change`]). Returns whether a folder changed.
+    async fn refresh_foreign_locked(
+        &self,
+        record: &SkillRecord,
+        disk: &Disk,
+        dir: &str,
+    ) -> Result<bool, SkillError> {
+        let seen = self.registry.folders_seen(&self.machine_id).await?;
+        let mut bundle = None;
+        let mut changed = false;
+        for entry in disk.named(&record.name) {
+            if entry.dir != dir || entry.link || disk.placements.contains_key(&path_key(&entry.path))
+            {
+                continue;
+            }
+            let Some(version) = &entry.version else {
+                continue;
+            };
+            let key = path_key(&entry.path);
+            let last = seen.get(&key);
+            if *version == record.version {
+                if last != Some(&(record.id.clone(), record.version.clone())) {
+                    self.registry
+                        .set_folder_seen(&self.machine_id, &key, &record.id, version)
+                        .await?;
+                }
+                continue;
+            }
+            // Only a folder that still holds what rein saw there last.
+            if last != Some(&(record.id.clone(), version.clone())) {
+                continue;
+            }
+            let Ok(previous) = self.registry.bundle(version).await else {
+                continue;
+            };
+            if bundle.is_none() {
+                bundle = Some(self.registry.bundle(&record.version).await?);
+            }
+            let Some(next) = &bundle else { continue };
+            match install::rewrite_copy(&entry.path, next, Some(&previous.manifest)) {
+                Ok(()) => {
+                    tracing::info!(skill = %record.name, path = %entry.path.display(), "brought a skill folder up to the synced version");
+                    self.registry
+                        .set_folder_seen(&self.machine_id, &key, &record.id, &record.version)
+                        .await?;
+                    changed = true;
+                }
+                // It holds more than the old version (a `.git`, a new
+                // file): someone's work, so it stays as it is.
+                Err(SkillError::Retire { .. }) => {
+                    tracing::info!(skill = %record.name, path = %entry.path.display(), "left a changed skill folder at its own version");
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(changed)
     }
 
     /// A folder rein tracks holds a version the registry never had: that is
@@ -557,6 +621,9 @@ impl SkillsService {
         let mut changed = false;
         if let Some(updated) = self.pick_up_local_change(&record, &disk, &dir).await? {
             record = updated;
+            changed = true;
+        }
+        if self.refresh_foreign_locked(&record, &disk, &dir).await? {
             changed = true;
         }
         let rows: Vec<InstallRow> = self
@@ -2307,6 +2374,7 @@ printf '[\n {"name": "%s", "status": "installed", "path": "%s"}\n]\n' "$name" "$
                 updated_at: Utc::now() + chrono::Duration::hours(1),
                 deleted: false,
                 expected_etag: None,
+                enabled: None,
             });
         let syncing = tokio::spawn({
             let service = Arc::clone(&service);
