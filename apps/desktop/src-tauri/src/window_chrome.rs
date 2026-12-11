@@ -298,7 +298,9 @@ pub fn install_drag_monitor<R: Runtime>(window: &WebviewWindow<R>) -> Result<(),
     {
         let ns_window = window.ns_window().map_err(|error| error.to_string())?;
         let page = window.clone();
-        let probe = move |id: PressId, at: crate::title_bar::Point, view: crate::title_bar::Size| {
+        let probe = move |id: PressId,
+                          at: crate::title_bar::Point,
+                          view: crate::title_bar::Size| {
             let script = drag_probe_script(id, at.x, at.y, view.width, view.height);
             if let Err(error) = page.eval(script) {
                 crate::diagnostics::warn(&format!("could not ask the view about a drag: {error}"));

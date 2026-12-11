@@ -1,5 +1,5 @@
 //! The macOS title bar's geometry and press rules (ADR-133): pure logic,
-//! std and serde only, so its tests run on any host. `window_chrome` applies it.
+//! std only, so its tests run on any host. `window_chrome` applies it.
 
 #![cfg_attr(not(target_os = "macos"), allow(dead_code))]
 
@@ -226,7 +226,10 @@ mod tests {
         let second = presses.down("second");
         let third = presses.down("third, with no mouse-up seen in between");
         assert!(first < second && second < third);
-        assert_eq!(presses.held(third), Some(&"third, with no mouse-up seen in between"));
+        assert_eq!(
+            presses.held(third),
+            Some(&"third, with no mouse-up seen in between")
+        );
         assert_eq!(presses.held(second), None);
         presses.up();
         assert_eq!(presses.held(third), None);
