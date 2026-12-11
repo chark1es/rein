@@ -1048,6 +1048,46 @@ describe("every computer's projects (ADR-134)", () => {
     projects.stopProjectSyncForTests();
   });
 
+  it("never lets a list asked before a finished clone erase it", async () => {
+    const projects = await import("@/features/projects/store");
+    projects.ensureProjectSync();
+    await settle();
+    await settle();
+    let answerFirst: (value: unknown) => void = () => undefined;
+    fake.projectAnswers.laptop = [
+      () =>
+        new Promise((resolve) => {
+          answerFirst = resolve;
+        }),
+    ];
+    const laptop = clientNamed("laptop");
+    // A new connection asks for the list; it is slow to answer.
+    for (const listener of laptop.handlers.ready) listener(ready("host_laptop", "m_laptop"));
+    await settle();
+    const cloned = {
+      id: "p_clone",
+      host: "host_laptop",
+      path: "/Users/lap/cloned",
+      name: "cloned",
+      created_at: "2026-01-01T00:00:00Z",
+      git: true,
+    };
+    // The clone finishes meanwhile; the daemon's list has it from now on.
+    fake.projects.laptop = [...(fake.projects.laptop ?? []), cloned];
+    projects.rememberProject(cloned as never, LAPTOP);
+    await settle();
+    // The snapshot taken before the clone ended answers last, without it.
+    answerFirst({ type: "projects", projects: [] });
+    await settle();
+    expect(
+      projects
+        .getProjectsState()
+        .byMachine[LAPTOP]?.projects.map((p) => p.name)
+        .sort(),
+    ).toEqual(["api", "cloned"]);
+    projects.stopProjectSyncForTests();
+  });
+
   it("remembers a project's computer when a thread starts there, however the draft opened", async () => {
     const projects = await import("@/features/projects/store");
     fake.projects.laptop = [

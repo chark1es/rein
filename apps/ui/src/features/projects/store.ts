@@ -183,6 +183,17 @@ function setMachine(key: MachineKey, patch: Partial<MachineProjects>): void {
   emit();
 }
 
+/**
+ * Applies a change this device just made or heard of (an add, a finished
+ * clone, a rename, a removal) to computer `key`'s list. A list asked before
+ * the change may answer without it: that answer is superseded and the list
+ * asked again, so a slow snapshot never erases the change.
+ */
+function changeProjects(key: MachineKey, change: (projects: Project[]) => Project[]): void {
+  setMachine(key, { projects: change(byMachine[key]?.projects ?? []) });
+  if (loading.has(key)) void loadProjects(key, { force: true });
+}
+
 function setPrefs(patch: Partial<Prefs>): void {
   prefs = { ...prefs, ...patch };
   try {
@@ -472,10 +483,7 @@ export function rememberProject(
   project: Project,
   key: MachineKey = machineOfOwnHost(project.host),
 ): void {
-  const list = byMachine[key]?.projects ?? [];
-  setMachine(key, {
-    projects: [...list.filter((entry) => entry.id !== project.id), project],
-  });
+  changeProjects(key, (list) => [...list.filter((entry) => entry.id !== project.id), project]);
 }
 
 /** Adds a project on computer `key` (the one in front by default). */
@@ -518,11 +526,7 @@ export async function renameProject(
     const response = await send({ type: "rename_project", host, project_id: projectId, name }, key);
     if (response.type !== "project") return false;
     const project = response.project;
-    setMachine(key, {
-      projects: (byMachine[key]?.projects ?? []).map((entry) =>
-        entry.id === project.id ? project : entry,
-      ),
-    });
+    changeProjects(key, (list) => list.map((entry) => (entry.id === project.id ? project : entry)));
     return true;
   } catch (error) {
     toastError(
@@ -542,9 +546,7 @@ export async function removeProject(
   if (!host) return false;
   try {
     await send({ type: "remove_project", host, project_id: projectId }, key);
-    setMachine(key, {
-      projects: (byMachine[key]?.projects ?? []).filter((entry) => entry.id !== projectId),
-    });
+    changeProjects(key, (list) => list.filter((entry) => entry.id !== projectId));
     return true;
   } catch (error) {
     toastError(

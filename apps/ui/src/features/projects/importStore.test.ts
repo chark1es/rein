@@ -221,7 +221,8 @@ describe("import progress", () => {
       warnings: [],
       finished_at: "2026-11-20T10:00:02Z",
     });
-    await vi.waitFor(() => expect(loadProjects).toHaveBeenCalled());
+    // Forced: a list asked before the import ended would miss its projects.
+    await vi.waitFor(() => expect(loadProjects).toHaveBeenCalledWith(undefined, { force: true }));
     expect(getImportState().progress?.running).toBe(false);
   });
 

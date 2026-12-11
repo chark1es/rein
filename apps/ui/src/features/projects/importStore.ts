@@ -228,8 +228,9 @@ export function applyImportEvent(progress: ImportProgress): void {
   set({ progress });
   if (finished) {
     // The imported threads arrived as ordinary journal events; refresh what
-    // the dialog shows and register the newly added projects.
-    void loadProjects();
+    // the dialog shows and register the newly added projects. A list asked
+    // before the import ended would miss them: this one supersedes it.
+    void loadProjects(undefined, { force: true });
     void loadImportScan();
   }
 }
