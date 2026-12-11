@@ -778,6 +778,164 @@ describe("installWindowDrag", () => {
     stop();
   });
 
+  /**
+   * The Windows shell's finger drag as `title_bar::PagePresses` keeps it:
+   * the newest report wins; a start needs its press newest and held and
+   * remembers where the window is; a move needs that touch newest and held;
+   * the window's loop takes the newest spot, and a lifted touch's last one
+   * once. Every call waits until the test lets it reach the shell, in any
+   * order, as separate IPC requests may. The window starts at 0, 0.
+   */
+  const touchShell = (bridge: ReturnType<typeof fakeBridge>) => {
+    let latest: { seq: number; up: boolean } | null = null;
+    let touch: { seq: number; origin: [number, number]; spot: [number, number] | null } | null =
+      null;
+    const window = { x: 0, y: 0 };
+    const queue: { name: string; run: () => void; done: () => void }[] = [];
+    const report = (seq: number, up: boolean) => {
+      if (!latest || seq > latest.seq || (seq === latest.seq && up && !latest.up)) {
+        latest = { seq, up };
+      }
+    };
+    const held = (seq: number) => latest?.seq === seq && !latest.up;
+    const hold = (name: string, run: () => void) =>
+      new Promise<undefined>((resolve) => {
+        queue.push({ name, run, done: () => resolve(undefined) });
+      });
+    bridge.touchDrag.mockImplementation((press) =>
+      hold("start", () => {
+        report(press.seq, false);
+        if (held(press.seq)) touch = { seq: press.seq, origin: [window.x, window.y], spot: null };
+      }),
+    );
+    bridge.touchMove.mockImplementation((press, x, y) =>
+      hold("move", () => {
+        if (touch?.seq === press.seq && held(press.seq)) {
+          touch.spot = [touch.origin[0] + x, touch.origin[1] + y];
+        }
+      }),
+    );
+    bridge.reportPress.mockImplementation((press, down) =>
+      hold("press", () => report(press.seq, !down)),
+    );
+    /** The window's loop moving it (`take_touch_target`). */
+    const loop = () => {
+      if (!touch) return;
+      const { seq, spot } = touch;
+      touch.spot = null;
+      if (spot && latest?.seq === seq) [window.x, window.y] = spot;
+      if (!held(seq)) touch = null;
+    };
+    return {
+      window,
+      loop,
+      /** Lets the oldest waiting call named `name` reach the shell, if there is one. */
+      async let(name: string) {
+        const index = queue.findIndex((call) => call.name === name);
+        const [call] = index < 0 ? [] : queue.splice(index, 1);
+        call?.run();
+        call?.done();
+        await settle();
+      },
+      /** Lets every call through in order, the window's loop running after each. */
+      async flush() {
+        for (let call = queue.shift(); call; call = queue.shift()) {
+          call.run();
+          loop();
+          call.done();
+          await settle();
+        }
+      },
+    };
+  };
+
+  // GPT round 4: the lift's own last offset still moves the window.
+  it("keeps a finger's last offset when it lifts before the request is through, and drops it on a cancel (Windows)", async () => {
+    freezeClocks();
+    const el = renderShell();
+    const bridge = fakeBridge();
+    const shell = touchShell(bridge);
+    const stop = installWindowDrag(bridge, "windows");
+    finger(el("title"), "pointerdown", 49_990, { screenX: 0, screenY: 0 });
+    finger(el("title"), "pointermove", 49_991, { screenX: 40, screenY: 0 });
+    finger(el("title"), "pointerup", 49_992, { screenX: 40, screenY: 0 });
+    await settle();
+    // The request is still on its way; nothing else has gone.
+    expect(bridge.touchMove).not.toHaveBeenCalled();
+    expect(bridge.reportPress).not.toHaveBeenCalled();
+    await shell.let("start");
+    await shell.let("move");
+    // The lift goes only after its last offset, and the shell may hear it
+    // before its loop gets to that offset.
+    await shell.let("press");
+    shell.loop();
+    expect(shell.window).toEqual({ x: 40, y: 0 });
+    const press = { page: bridge.touchDrag.mock.calls[0]?.[0].page, seq: 1 };
+    expect(bridge.reportPress.mock.calls).toEqual([[press, false]]);
+
+    // A cancel drops what was waiting and tells the shell at once.
+    finger(el("title"), "pointerdown", 49_995, { screenX: 40, screenY: 0 });
+    finger(el("title"), "pointermove", 49_996, { screenX: 90, screenY: 0 });
+    finger(el("title"), "pointercancel", 49_997, { screenX: 90, screenY: 0 });
+    expect(bridge.reportPress.mock.calls.at(-1)).toEqual([{ ...press, seq: 2 }, false]);
+    await shell.flush();
+    expect(bridge.touchMove).toHaveBeenCalledTimes(1);
+    expect(shell.window).toEqual({ x: 40, y: 0 });
+    stop();
+  });
+
+  // GPT round 4: one gesture's calls coming back never act for the next.
+  it("never lets one finger's late call send or drop the next finger's offset (Windows)", async () => {
+    freezeClocks();
+    const el = renderShell();
+    const bridge = fakeBridge();
+    const shell = touchShell(bridge);
+    const stop = installWindowDrag(bridge, "windows");
+    finger(el("title"), "pointerdown", 49_990, { screenX: 0, screenY: 0 });
+    await shell.let("start");
+    finger(el("title"), "pointermove", 49_991, { screenX: 20, screenY: 0 });
+    finger(el("title"), "pointerup", 49_992, { screenX: 20, screenY: 0 });
+    // The next finger goes down and moves while the first one's move is out.
+    finger(el("title"), "pointerdown", 49_995, { screenX: 100, screenY: 0 });
+    finger(el("title"), "pointermove", 49_996, { screenX: 130, screenY: 0 });
+    await shell.let("move");
+    shell.loop();
+    expect(shell.window).toEqual({ x: 20, y: 0 });
+    // Nothing of the second finger reaches the shell before its request.
+    await shell.let("move");
+    await shell.flush();
+    finger(el("title"), "pointerup", 49_997, { screenX: 130, screenY: 0 });
+    await shell.flush();
+    expect(shell.window).toEqual({ x: 50, y: 0 });
+    const seqs = bridge.touchMove.mock.calls.map(([{ seq }, x]) => [seq, x]);
+    expect(seqs).toEqual([
+      [1, 20],
+      [2, 30],
+    ]);
+    stop();
+  });
+
+  // DeepSeek round 4: each move counts at the scale it happened at.
+  it("adds each move at the pixel ratio of its own monitor (Windows)", async () => {
+    freezeClocks();
+    vi.stubGlobal("devicePixelRatio", 1);
+    const el = renderShell();
+    const bridge = fakeBridge();
+    const shell = touchShell(bridge);
+    const stop = installWindowDrag(bridge, "windows");
+    finger(el("title"), "pointerdown", 49_990, { screenX: 0, screenY: 0 });
+    finger(el("title"), "pointermove", 49_991, { screenX: 100, screenY: 10 });
+    await shell.flush();
+    expect(shell.window).toEqual({ x: 100, y: 10 });
+    // The window crosses onto a 150% monitor.
+    vi.stubGlobal("devicePixelRatio", 1.5);
+    finger(el("title"), "pointermove", 49_992, { screenX: 120, screenY: 10 });
+    finger(el("title"), "pointerup", 49_993, { screenX: 120, screenY: 14 });
+    await shell.flush();
+    expect(shell.window).toEqual({ x: 130, y: 16 });
+    stop();
+  });
+
   it("tells of a finger's lift however long it was held (Windows)", () => {
     freezeClocks();
     const el = renderShell();

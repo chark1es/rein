@@ -660,8 +660,9 @@ mod windows {
     }
 
     /// Puts the window where the finger's newest offset says, if that touch
-    /// is still the newest press and not lifted. Offsets that came in while
-    /// the message waited are folded into the newest one.
+    /// is still the newest press: lifted, its last offset still goes, once
+    /// (`PagePresses::take_touch_target`). Offsets that came in while the
+    /// message waited are folded into the newest one.
     fn move_with_touch(hwnd: HWND) {
         let Some((x, y)) = presses().take_touch_target() else {
             return;
