@@ -299,7 +299,9 @@ sends nothing. On, the push goes out at once carrying that revision
 (`x-rein-library-sync-revision`). rein-connect refuses a push whose revision is
 not the current one before reading its body (`library_sync_off`), and every
 write a push makes checks the switch again in its own transaction, so nothing
-is stored after the switch is off. The only bytes that can still leave a
+is stored after the switch is off: not a new version, not an on/off choice, and
+not a conflict (an entry's conflict is recorded in the same transaction as its
+content). The only bytes that can still leave a
 computer after the switch went off belong to a push whose read answered on just
 before: at most one request, sent within one round trip, refused unread. This
 holds even when the computer missed the notice (its relay socket was down).

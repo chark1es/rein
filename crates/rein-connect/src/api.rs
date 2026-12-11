@@ -2724,6 +2724,11 @@ async fn skills_push(
 
 /// Decides one pushed entry's content against the stored one (ADR-035).
 /// Returns the acknowledgement and whether a new version was written.
+///
+/// The decision, any conflict it records and the new version are one
+/// transaction holding the account's sync switch at `revision`
+/// ([`crate::store::Store::skill_write`], ADR-135): once the switch has
+/// moved, the push stores neither an entry nor a conflict.
 async fn push_skill_content(
     state: &AppState,
     authed: &Authed,
@@ -2769,10 +2774,15 @@ async fn push_skill_content(
         &vector_json,
         entry.updated_at,
     );
-    let existing = state
-        .store
-        .skill_entry(authed.user.id, &entry.skill_id)
-        .await?;
+    // Sealed before the transaction: no row is held while the bundle is
+    // encrypted.
+    let plaintext = serde_json::to_vec(&payload)
+        .map_err(|error| AppError::internal(format!("serialise skill payload: {error}")))?;
+    let aad = skill_aad(authed.user.id, &entry.skill_id, &entry.version);
+    let sealed = state.envelope.seal(&plaintext, &aad)?;
+
+    let mut tx = state.store.skill_write(authed.user.id, revision).await?;
+    let existing = Store::skill_entry_in(&mut tx, authed.user.id, &entry.skill_id).await?;
     let refused = |row: &crate::store::SkillEntryRow, reason: &str| SkillSyncAck {
         skill_id: entry.skill_id.clone(),
         version: entry.version.clone(),
@@ -2793,19 +2803,20 @@ async fn push_skill_content(
         let concurrent = existing_vector.concurrent(&entry.vector);
 
         if etag_mismatch {
-            state
-                .store
-                .record_skill_conflict(
-                    authed.user.id,
-                    &entry.skill_id,
-                    Some(&row.version),
-                    &entry.version,
-                    "the client updated a version the server has already replaced",
-                )
-                .await?;
+            Store::record_skill_conflict_in(
+                &mut tx,
+                authed.user.id,
+                &entry.skill_id,
+                Some(&row.version),
+                &entry.version,
+                "the client updated a version the server has already replaced",
+            )
+            .await?;
+            tx.commit().await?;
             return Ok((refused(row, "etag mismatch"), false));
         }
         if same_content && !entry.vector.dominates(&existing_vector) {
+            tx.commit().await?;
             return Ok((
                 SkillSyncAck {
                     skill_id: entry.skill_id.clone(),
@@ -2818,33 +2829,33 @@ async fn push_skill_content(
             ));
         }
         if stale {
-            state
-                .store
-                .record_skill_conflict(
-                    authed.user.id,
-                    &entry.skill_id,
-                    Some(&row.version),
-                    &entry.version,
-                    "the server already has a newer version",
-                )
-                .await?;
+            Store::record_skill_conflict_in(
+                &mut tx,
+                authed.user.id,
+                &entry.skill_id,
+                Some(&row.version),
+                &entry.version,
+                "the server already has a newer version",
+            )
+            .await?;
+            tx.commit().await?;
             return Ok((
                 refused(row, "the remote vector dominates this version"),
                 false,
             ));
         }
         if concurrent {
-            state
-                .store
-                .record_skill_conflict(
-                    authed.user.id,
-                    &entry.skill_id,
-                    Some(&row.version),
-                    &entry.version,
-                    "both machines changed the skill at the same time",
-                )
-                .await?;
+            Store::record_skill_conflict_in(
+                &mut tx,
+                authed.user.id,
+                &entry.skill_id,
+                Some(&row.version),
+                &entry.version,
+                "both machines changed the skill at the same time",
+            )
+            .await?;
             if entry.updated_at < row.updated_at {
+                tx.commit().await?;
                 return Ok((
                     refused(row, "a concurrent version has a newer timestamp"),
                     false,
@@ -2853,29 +2864,24 @@ async fn push_skill_content(
         }
     }
 
-    let plaintext = serde_json::to_vec(&payload)
-        .map_err(|error| AppError::internal(format!("serialise skill payload: {error}")))?;
-    let aad = skill_aad(authed.user.id, &entry.skill_id, &entry.version);
-    let sealed = state.envelope.seal(&plaintext, &aad)?;
-    state
-        .store
-        .upsert_skill_entry(
-            authed.user.id,
-            Some(authed.device.id),
-            &NewSkillEntry {
-                skill_id: &entry.skill_id,
-                name: &entry.name,
-                description: &entry.description,
-                version: &entry.version,
-                vector_json: &vector_json,
-                etag: &etag,
-                deleted: entry.deleted,
-                sealed,
-                updated_at: entry.updated_at,
-            },
-            revision,
-        )
-        .await?;
+    Store::upsert_skill_entry_in(
+        &mut tx,
+        authed.user.id,
+        Some(authed.device.id),
+        &NewSkillEntry {
+            skill_id: &entry.skill_id,
+            name: &entry.name,
+            description: &entry.description,
+            version: &entry.version,
+            vector_json: &vector_json,
+            etag: &etag,
+            deleted: entry.deleted,
+            sealed,
+            updated_at: entry.updated_at,
+        },
+    )
+    .await?;
+    tx.commit().await?;
     Ok((
         SkillSyncAck {
             skill_id: entry.skill_id.clone(),

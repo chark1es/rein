@@ -9060,10 +9060,13 @@ updated." It did not, quickly or completely:
     before anything else, so nothing is even prepared while it is off.
   - Connect checks that header against the user row it authenticated the request with, before
     reading the body, and refuses with `library_sync_off` unless the switch is on at exactly that
-    revision. Every write of the push (each entry's content, each on/off choice) then checks the
-    switch again inside its own transaction (`SELECT … FOR SHARE` on the user row), and a switch
-    write (`UPDATE users`) waits for those transactions; so no skill write commits after an off
-    commits. An older daemon sends no revision; for it only on/off counts.
+    revision. Every write of the push then checks the switch again inside its own transaction
+    (`SELECT … FOR SHARE` on the user row), and a switch write (`UPDATE users`) waits for those
+    transactions; so no skill write commits after an off commits. An entry's content is decided in
+    one such transaction: the stored entry is read, any conflict the decision records is inserted,
+    and the new version is written, all after the switch check, so a push whose revision went stale
+    stores neither a version nor a conflict (round 4). Each on/off choice is its own such
+    transaction. An older daemon sends no revision; for it only on/off counts.
   - Notices are an accelerator. Each switch notice carries the new value and revision; a daemon
     (and the app) ignores one older than the revision it already knows, so two notices that
     overtake each other cannot leave a machine on the older value. A daemon keeps what it knows

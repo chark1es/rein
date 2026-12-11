@@ -1072,3 +1072,92 @@ async fn choices_for_different_harnesses_from_two_machines_merge() {
         .unwrap();
     assert_eq!(registry_a.enablement(&record.id).await.unwrap(), Some(on_c));
 }
+
+/// A push entry for `bundle` with machine-a's clock at `clock`.
+fn push_entry(skill_id: &str, bundle: &SkillBundle, clock: i64) -> rein_protocol::SkillSyncEntry {
+    let mut vector = SkillVersionVector::default();
+    vector.clocks.insert("machine-a".into(), clock);
+    rein_protocol::SkillSyncEntry {
+        skill_id: skill_id.into(),
+        name: bundle.manifest.name.clone(),
+        description: bundle.manifest.description.clone(),
+        version: bundle.version(),
+        manifest: bundle.manifest.clone(),
+        files: bundle.wire_files(),
+        vector,
+        updated_at: Utc::now(),
+        deleted: false,
+        expected_etag: None,
+        enabled: None,
+    }
+}
+
+// GPT + DeepSeek round 4: a push is admitted at the switch revision its
+// daemon read, and the switch moves (off and on again) while its body is
+// still arriving. The conflict that push would record is decided in the
+// same transaction that holds the switch, so it records none, like the
+// content it would write.
+#[tokio::test]
+#[ignore = "requires REIN_TEST_DATABASE_URL (use ./scripts/test-connect.sh)"]
+async fn a_push_whose_switch_revision_went_stale_records_no_conflict() {
+    let state = test_state().await;
+    let a = actor(&state, &format!("skills-stale-conflict-{}", Uuid::now_v7())).await;
+    let user = a.user_id;
+    let (_, revision) = state.store.library_sync(user).await.unwrap();
+    let source = tempfile::tempdir().unwrap();
+    let newer = make_skill(source.path(), "demo", "two");
+    let older = make_skill(source.path(), "demo", "one");
+    let stored = SkillSyncPush {
+        entries: vec![push_entry("sk_stale", &newer, 2)],
+    };
+    let (status, _) = send(&state, gated_push(&a, &stored, Some(revision))).await;
+    assert_eq!(status, StatusCode::OK);
+
+    // An older version than the stored one: on its own it would record
+    // "the server already has a newer version".
+    let stale = serde_json::to_vec(&SkillSyncPush {
+        entries: vec![push_entry("sk_stale", &older, 1)],
+    })
+    .unwrap();
+    let (reading_tx, reading_rx) = tokio::sync::oneshot::channel::<()>();
+    let (body_tx, body_rx) = tokio::sync::oneshot::channel::<Vec<u8>>();
+    let body = Body::from_stream(futures::stream::once(async move {
+        // Polled only once connect passed the header check and reads the
+        // body.
+        let _ = reading_tx.send(());
+        Ok::<_, std::io::Error>(body_rx.await.unwrap_or_default())
+    }));
+    let mut request = request(Method::POST, "/v1/skills/sync/push", &a, None);
+    *request.body_mut() = body;
+    request
+        .headers_mut()
+        .insert("content-type", "application/json".parse().unwrap());
+    request.headers_mut().insert(
+        rein_protocol::LIBRARY_SYNC_REVISION_HEADER,
+        revision.to_string().parse().unwrap(),
+    );
+    let pushing = tokio::spawn({
+        let state = state.clone();
+        async move { send(&state, request).await }
+    });
+    reading_rx.await.expect("connect reads the body");
+    state.store.set_library_sync(user, false).await.unwrap();
+    let (_, now) = state.store.set_library_sync(user, true).await.unwrap();
+    assert!(now > revision);
+    body_tx.send(stale).unwrap();
+    let (status, body) = pushing.await.unwrap();
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(body["code"], rein_protocol::LIBRARY_SYNC_OFF);
+    assert!(
+        state.store.skill_conflicts(user).await.unwrap().is_empty(),
+        "a push whose revision went stale records no conflict"
+    );
+
+    // The same push at the current revision records it.
+    let stale = SkillSyncPush {
+        entries: vec![push_entry("sk_stale", &older, 1)],
+    };
+    let (status, _) = send(&state, gated_push(&a, &stale, Some(now))).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(state.store.skill_conflicts(user).await.unwrap().len(), 1);
+}

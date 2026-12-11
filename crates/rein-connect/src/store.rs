@@ -4041,7 +4041,7 @@ pub fn library_sync_refused() -> AppError {
     )
 }
 
-/// Input for [`Store::upsert_skill_entry`].
+/// Input for [`Store::upsert_skill_entry_in`].
 #[derive(Clone, Debug)]
 pub struct NewSkillEntry<'a> {
     /// Registry id.
@@ -4082,9 +4082,24 @@ pub struct SkillConflictRow {
 }
 
 impl Store {
-    /// One stored skill entry.
-    pub async fn skill_entry(
+    /// Starts the transaction one pushed entry's content is decided and
+    /// written in (ADR-135): it holds the account's sync switch at
+    /// `revision` ([`Self::library_sync_gate_in`]) until it commits, so
+    /// the entry and any conflict it records are stored together, and only
+    /// while the switch is on at that revision.
+    pub async fn skill_write(
         &self,
+        user_id: Uuid,
+        revision: Option<i64>,
+    ) -> Result<Transaction<'_, Postgres>> {
+        let mut tx = self.pool.begin().await?;
+        Self::library_sync_gate_in(&mut tx, user_id, revision).await?;
+        Ok(tx)
+    }
+
+    /// One stored skill entry, read inside `tx`.
+    pub async fn skill_entry_in(
+        tx: &mut Transaction<'_, Postgres>,
         user_id: Uuid,
         skill_id: &str,
     ) -> Result<Option<SkillEntryRow>> {
@@ -4096,7 +4111,7 @@ impl Store {
         )
         .bind(user_id)
         .bind(skill_id)
-        .fetch_optional(&self.pool)
+        .fetch_optional(&mut **tx)
         .await
         .map_err(Into::into)
     }
@@ -4133,23 +4148,6 @@ impl Store {
         .fetch_all(&mut **tx)
         .await
         .map_err(Into::into)
-    }
-
-    /// Inserts or replaces one entry in its own transaction, only while the
-    /// account's sync switch is on at `revision`
-    /// ([`Self::library_sync_gate_in`]).
-    pub async fn upsert_skill_entry(
-        &self,
-        user_id: Uuid,
-        device_id: Option<Uuid>,
-        entry: &NewSkillEntry<'_>,
-        revision: Option<i64>,
-    ) -> Result<()> {
-        let mut tx = self.pool.begin().await?;
-        Self::library_sync_gate_in(&mut tx, user_id, revision).await?;
-        Self::upsert_skill_entry_in(&mut tx, user_id, device_id, entry).await?;
-        tx.commit().await?;
-        Ok(())
     }
 
     /// Inserts or replaces one entry inside `tx`.
@@ -4299,9 +4297,11 @@ impl Store {
         .map_err(Into::into)
     }
 
-    /// Records one sync conflict.
-    pub async fn record_skill_conflict(
-        &self,
+    /// Records one sync conflict inside `tx`: the push's content
+    /// transaction ([`Self::skill_write`]), so a push whose switch revision
+    /// went stale records none.
+    pub async fn record_skill_conflict_in(
+        tx: &mut Transaction<'_, Postgres>,
         user_id: Uuid,
         skill_id: &str,
         local_version: Option<&str>,
@@ -4318,7 +4318,7 @@ impl Store {
         .bind(local_version)
         .bind(remote_version)
         .bind(reason)
-        .execute(&self.pool)
+        .execute(&mut **tx)
         .await?;
         Ok(())
     }
