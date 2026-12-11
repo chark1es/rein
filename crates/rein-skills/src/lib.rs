@@ -88,31 +88,29 @@ pub enum SkillNotice {
     },
 }
 
-/// The account's sync switch as the daemon knows it (ADR-135). It belongs
-/// to one Connect session identity ([`SkillSyncApi::account`]): what one
-/// account said never counts for another.
+/// The account's sync switch as the daemon knows it (ADR-135), for the
+/// Connect session all sync state belongs to now. Another session starts
+/// it over ([`Self::reset`]): nothing one session said counts for another.
 #[derive(Clone, Debug, Default)]
 struct LibrarySyncView {
-    /// The account this is about; `""` when the sync API names none.
-    account: String,
+    /// The session ([`SkillSyncApi::session`]) the daemon's sync state
+    /// belongs to; `None` while signed out.
+    session: Option<String>,
     /// `None` until the daemon asked or was told, or after connect refused.
     on: Option<bool>,
-    /// The newest switch revision the daemon has seen for `account`
-    /// (rein-connect's, growing with every write of the switch). A notice
-    /// or answer older than it is ignored.
+    /// The newest switch revision the daemon has seen (rein-connect's,
+    /// growing with every write of the switch). A notice or answer older
+    /// than it is ignored.
     revision: Option<i64>,
-    /// Moves whenever what the daemon knows of the switch changes,
-    /// including when the account changes.
+    /// Moves whenever what the daemon knows of the switch changes, and
+    /// with every new session.
     epoch: u64,
 }
 
 impl LibrarySyncView {
-    /// Takes what rein-connect said for `account`, unless it is older than
-    /// what is known for that account. Another account's answer first
-    /// forgets everything known of the last one, revision included.
-    /// Returns whether anything changed.
-    fn accept(&mut self, account: &str, switch: sync::LibrarySwitch) -> bool {
-        self.belong_to(account);
+    /// Takes what rein-connect said, unless it is older than what is
+    /// known. Returns whether anything changed.
+    fn accept(&mut self, switch: sync::LibrarySwitch) -> bool {
         if let (Some(known), Some(said)) = (self.revision, switch.revision)
             && said < known
         {
@@ -127,25 +125,19 @@ impl LibrarySyncView {
         true
     }
 
-    /// Makes this the view of `account`: if it was another's, nothing of it
-    /// is known, and the epoch moves so a sync that ran for the other
-    /// account applies nothing.
-    fn belong_to(&mut self, account: &str) {
-        if self.account != account {
-            self.account = account.to_owned();
-            self.on = None;
-            self.revision = None;
-            self.epoch += 1;
-        }
+    /// Makes this the view of `session`, knowing nothing of its switch
+    /// yet. The epoch moves, so nothing a sync of the last session still
+    /// holds counts.
+    fn reset(&mut self, session: Option<String>) {
+        self.session = session;
+        self.on = None;
+        self.revision = None;
+        self.epoch += 1;
     }
 
-    /// What is known of `account`'s switch: nothing, when this is another's.
-    fn on_for(&self, account: &str) -> Option<bool> {
-        if self.account == account {
-            self.on
-        } else {
-            None
-        }
+    /// Whether this is the view of `session`.
+    fn is_of(&self, session: &str) -> bool {
+        self.session.as_deref() == Some(session)
     }
 }
 
@@ -176,8 +168,9 @@ pub struct SkillsService {
     /// Wakes the background sync at once: another machine changed
     /// something (a relay notice, ADR-135).
     pull_wake: Notify,
-    /// The account's "Sync skills and MCP servers" switch as the daemon
-    /// last learned it, and the epoch every switch notice moves (ADR-135).
+    /// The Connect session sync belongs to now, the account's "Sync skills
+    /// and MCP servers" switch as the daemon last learned it, and the epoch
+    /// every switch notice moves (ADR-135).
     library_sync: Mutex<LibrarySyncView>,
     /// `npx` for skills.sh packages; `None` falls back to git.
     npx: Mutex<Option<PathBuf>>,
@@ -295,7 +288,11 @@ impl SkillsService {
             hint: None,
             blocked: Vec::new(),
         };
-        let signed_in = sync_api.as_ref().is_some_and(|api| api.session().is_some());
+        // All sync state belongs to the session signed in now; any other
+        // session's is gone before the first sync (ADR-135).
+        let session = sync_api.as_ref().and_then(|api| api.session());
+        sync_state_for(&registry, session.as_deref()).await?;
+        let signed_in = session.is_some();
         let status = if signed_in {
             idle
         } else {
@@ -324,7 +321,10 @@ impl SkillsService {
             sync_gate: tokio::sync::Mutex::new(()),
             sync_wake: Notify::new(),
             pull_wake: Notify::new(),
-            library_sync: Mutex::new(LibrarySyncView::default()),
+            library_sync: Mutex::new(LibrarySyncView {
+                session,
+                ..LibrarySyncView::default()
+            }),
             npx: Mutex::new(None),
             content_keys: Mutex::new(HashMap::new()),
             exec_bits: model::EXEC_BITS,
@@ -362,18 +362,22 @@ impl SkillsService {
             .clone()
     }
 
-    /// Whether this daemon can reach a rein-connect session right now.
-    fn signed_in(&self) -> bool {
-        self.sync_api
-            .as_ref()
-            .is_some_and(|api| api.session().is_some())
+    /// The Connect session signed in right now ([`SkillSyncApi::session`]).
+    fn current_session(&self) -> Option<String> {
+        self.sync_api.as_ref().and_then(|api| api.session())
     }
 
     /// Re-reads the connect session and, when sign-in changed since the last
-    /// look, publishes the new status. Returns the current status. Signing in
-    /// starts a sync.
+    /// look, publishes the new status. Returns the current status. Another
+    /// session than the one sync belongs to (a sign-in, a sign-out, another
+    /// account) wakes the sync loop, which starts sync over for it
+    /// ([`Self::follow_session`]).
     pub fn refresh_session(&self) -> SkillSyncStatus {
-        let signed_in = self.signed_in();
+        let session = self.current_session();
+        if self.library_sync_view().session != session {
+            self.session_moved();
+        }
+        let signed_in = session.is_some();
         let current = self.sync_status();
         let next = match (signed_in, current.state) {
             // A running sync reports its own outcome.
@@ -389,21 +393,81 @@ impl SkillsService {
         };
         self.set_status(next.clone());
         self.emit_sync(next.clone());
-        if signed_in {
-            self.sync_wake.notify_one();
-        }
         next
+    }
+
+    /// The Connect session may have changed (the daemon's connect client
+    /// says so the moment it stores another one). Only wakes the sync
+    /// loop, which re-reads the session: callable from anywhere, including
+    /// while the client holds its own locks.
+    pub fn session_moved(&self) {
+        self.pull_wake.notify_one();
+    }
+
+    /// Makes all of sync belong to the Connect session signed in now
+    /// (ADR-135): when it is another one than sync belongs to (a sign-out,
+    /// another account, another sign-in), sync starts over.
+    pub async fn follow_session(&self) -> Result<(), SkillError> {
+        if self.library_sync_view().session == self.current_session() {
+            return Ok(());
+        }
+        let _gate = self.sync_gate.lock().await;
+        self.follow_session_locked().await.map(|_| ())
+    }
+
+    /// [`Self::follow_session`] with the sync gate held, so no sync is in
+    /// flight: an account change is a hard reset of skill sync. Everything
+    /// kept for the last session goes (the pull cursor, what was pushed,
+    /// what the relay stores, the switch and its revision), the status
+    /// starts fresh, and a new session syncs from its beginning at once.
+    /// Returns the session signed in now.
+    async fn follow_session_locked(&self) -> Result<Option<String>, SkillError> {
+        let session = self.current_session();
+        if self.library_sync_view().session == session {
+            return Ok(session);
+        }
+        {
+            let _fs = self.fs.lock().await;
+            sync_state_for(&self.registry, session.as_deref()).await?;
+            // After the registry: a notice for the new session is taken
+            // only once its state is the new session's.
+            self.library_sync_view().reset(session.clone());
+        }
+        let conflicts = self.registry.conflicts().await?.len() as u32;
+        let fresh = SkillSyncStatus {
+            state: SkillSyncState::Idle,
+            last_sync: None,
+            pushed: 0,
+            pulled: 0,
+            conflicts,
+            etag: None,
+            message: None,
+            hint: None,
+            blocked: Vec::new(),
+        };
+        let status = if session.is_some() {
+            self.pull_wake.notify_one();
+            fresh
+        } else {
+            signed_out_status(&fresh)
+        };
+        self.set_status(status.clone());
+        self.emit_sync(status);
+        Ok(session)
     }
 
     /// Another machine changed the skills on rein-connect (a relay notice,
     /// ADR-135): pull at once instead of on the next timer. `seq` is the
     /// account's cursor after that change; a registry already there has
     /// nothing to pull. Notices that arrive while a sync runs become one
-    /// more sync after it, never a second one alongside.
-    pub async fn remote_changed(&self, seq: Option<&str>) {
-        let cursor_is_ours = self.registry.state(SYNC_ACCOUNT_KEY).await.ok().flatten()
-            == Some(self.current_account());
-        if cursor_is_ours && let Some(seq) = seq.and_then(|seq| seq.parse::<i64>().ok()) {
+    /// more sync after it, never a second one alongside. `session` is the
+    /// Connect session the notice came over: one from a session sync does
+    /// not belong to (a socket still open across a sign-in) is ignored.
+    pub async fn remote_changed(&self, session: &str, seq: Option<&str>) {
+        if !self.library_sync_view().is_of(session) {
+            return;
+        }
+        if let Some(seq) = seq.and_then(|seq| seq.parse::<i64>().ok()) {
             let have = self
                 .registry
                 .state("sync_etag")
@@ -1228,19 +1292,16 @@ impl SkillsService {
     /// through connect. Never two at once; the daemon also runs this on its
     /// own (see [`Self::run_maintenance`]).
     pub async fn sync_now(&self) -> Result<SkillSyncStatus, SkillError> {
-        let api = match self.sync_api.clone() {
-            Some(api) if api.session().is_some() => api,
-            _ => {
-                let status = SkillSyncStatus {
-                    conflicts: self.registry.conflicts().await?.len() as u32,
-                    ..signed_out_status(&self.sync_status())
-                };
-                self.set_status(status.clone());
-                self.emit_sync(status.clone());
-                return Ok(status);
-            }
+        let Some(api) = self.sync_api.clone() else {
+            return self.signed_out().await;
         };
         let _gate = self.sync_gate.lock().await;
+        // A sync belongs to one session from start to finish: the one
+        // signed in now, for which all sync state was started over if it
+        // is new.
+        let Some(session) = self.follow_session_locked().await? else {
+            return self.signed_out().await;
+        };
         let before = self.sync_status();
         self.set_status(SkillSyncStatus {
             state: SkillSyncState::Syncing,
@@ -1249,7 +1310,7 @@ impl SkillsService {
         // Whatever goes wrong inside the cycle, the status leaves `Syncing`:
         // an error in a locked step (a bad pulled bundle, a database error)
         // ends as `Offline` with its message, like a network error does.
-        let status = match self.sync_cycle(api.as_ref(), &before).await {
+        let status = match self.sync_cycle(api.as_ref(), &session, &before).await {
             Ok(status) => status,
             Err(error) => {
                 let conflicts = self
@@ -1261,6 +1322,17 @@ impl SkillsService {
             }
         };
         let status = self.publish_sync_outcome(status);
+        Ok(status)
+    }
+
+    /// Publishes and returns the signed-out status.
+    async fn signed_out(&self) -> Result<SkillSyncStatus, SkillError> {
+        let status = SkillSyncStatus {
+            conflicts: self.registry.conflicts().await?.len() as u32,
+            ..signed_out_status(&self.sync_status())
+        };
+        self.set_status(status.clone());
+        self.emit_sync(status.clone());
         Ok(status)
     }
 
@@ -1303,21 +1375,42 @@ impl SkillsService {
     /// folder lock. Notices only make all of this faster; nothing here
     /// depends on one arriving. The status a sync ends with says Off when
     /// the switch went off while it ran.
+    ///
+    /// Every request goes out as `session`, the Connect session the sync
+    /// started with; the caller holds the sync gate, so the session's state
+    /// cannot be started over while this runs ([`Self::follow_session`]).
+    /// Once another session is signed in, the next request fails and the
+    /// sync ends as it was, waking the loop to start over for that one.
     async fn sync_cycle(
         &self,
         api: &dyn SkillSyncApi,
+        session: &str,
+        before: &SkillSyncStatus,
+    ) -> Result<SkillSyncStatus, SkillError> {
+        match self.sync_cycle_as(api, session, before).await {
+            Err(SkillError::SessionChanged) => {
+                self.session_moved();
+                Ok(SkillSyncStatus {
+                    conflicts: self.registry.conflicts().await?.len() as u32,
+                    ..before.clone()
+                })
+            }
+            outcome => outcome,
+        }
+    }
+
+    async fn sync_cycle_as(
+        &self,
+        api: &dyn SkillSyncApi,
+        session: &str,
         before: &SkillSyncStatus,
     ) -> Result<SkillSyncStatus, SkillError> {
         let machine_id = self.machine_id.clone();
-        // The Connect session this sync runs for. Everything it learns and
-        // keeps belongs to that account, and nothing of it is applied once
-        // another account is signed in.
-        let account = api.session().unwrap_or_default();
 
         // 0. Unless the daemon knows the switch is on, it asks connect
         //    before anything else; off, nothing is built or sent.
-        if self.library_sync_view().on_for(&account) != Some(true)
-            && self.read_library_sync(api, &account).await?.is_none()
+        if self.library_sync_view().on != Some(true)
+            && self.read_library_sync(api, session).await?.is_none()
         {
             return self.stopped(before).await;
         }
@@ -1326,7 +1419,6 @@ impl SkillsService {
         //    Exactly these entries are pushed.
         let prepared = {
             let _fs = self.fs.lock().await;
-            self.sync_state_for_locked(&account).await?;
             let cursor = self.registry.state("sync_etag").await?;
             let pushed = self.registry.state(SYNC_PUSHED_KEY).await?;
             sync::prepare(
@@ -1344,16 +1436,16 @@ impl SkillsService {
         //    this sync runs at the revision it answers. The push goes out
         //    with it, with nothing awaited in between, and what is pulled
         //    is applied only if it was served under it too.
-        let Some((epoch, revision)) = self.read_library_sync(api, &account).await? else {
+        let Some((epoch, revision)) = self.read_library_sync(api, session).await? else {
             return self.stopped(before).await;
         };
         // Checked again right before each request goes out, with no await
         // in between: a switch notice since the read ends the sync there.
-        let still_on = || self.library_sync_unchanged(epoch, &account);
+        let still_on = || self.library_sync_unchanged(epoch);
         if !still_on() {
             return self.stopped(before).await;
         }
-        let exchanged = sync::exchange(api, &account, &prepared, revision, &still_on).await;
+        let exchanged = sync::exchange(api, session, &prepared, revision, &still_on).await;
 
         // 3. Under the folder lock again: every registry write (rejected
         //    pushes, pulled entries) and placing what was pulled.
@@ -1361,21 +1453,25 @@ impl SkillsService {
             // The switch moved while the answer was out (a notice, or a
             // newer read): what was pulled is not applied, the cursor stays,
             // and the next sync, if the switch is on, reads it again.
-            Ok(_) if !self.library_sync_unchanged(epoch, &account) => self.stopped(before).await?,
+            Ok(_) if !self.library_sync_unchanged(epoch) => self.stopped(before).await?,
             Ok(exchanged) => {
                 let _fs = self.fs.lock().await;
-                // A `reind login` or `reind logout` in another process is
-                // seen here: an answer for the account signed out is
-                // dropped.
-                if !self.library_sync_unchanged(epoch, &account) {
+                if !self.library_sync_unchanged(epoch) {
                     return self.stopped(before).await;
+                }
+                // The one check of the session after the network: an answer
+                // that arrived after a sign-out or a sign-in to another
+                // account is not applied. Sync starts over for the session
+                // signed in now as soon as this one ends.
+                if api.session().as_deref() != Some(session) {
+                    return Err(SkillError::SessionChanged);
                 }
                 // Served under another revision than the one this sync
                 // read (the switch moved between the read and the pull,
                 // with or without a notice): nothing of it is applied, the
                 // cursor stays, and the sync ends as the switch now says.
                 if let Err(served) = exchanged.served_under(revision) {
-                    return self.served_elsewhere(&account, served, before).await;
+                    return self.served_elsewhere(served, before).await;
                 }
                 let report =
                     sync::finish(&self.registry, &machine_id, &prepared, exchanged).await?;
@@ -1433,7 +1529,7 @@ impl SkillsService {
             }
             // A notice moved the switch while the sync was out: it stopped
             // before its next request, and the notice decides what follows.
-            Err(SkillError::SyncOff) if !self.library_sync_unchanged(epoch, &account) => {
+            Err(SkillError::SyncOff) if !self.library_sync_unchanged(epoch) => {
                 self.stopped(before).await?
             }
             // Connect refused: the switch is off, or moved since the read.
@@ -1441,7 +1537,7 @@ impl SkillsService {
             // with the next sync.
             Err(SkillError::SyncOff) => {
                 self.library_sync_refused();
-                match self.read_library_sync(api, &account).await {
+                match self.read_library_sync(api, session).await {
                     Ok(Some(_)) => {
                         self.sync_wake.notify_one();
                         self.stopped(before).await?
@@ -1453,6 +1549,7 @@ impl SkillsService {
                     }
                 }
             }
+            Err(SkillError::SessionChanged) => return Err(SkillError::SessionChanged),
             Err(error) => {
                 let conflicts = self.registry.conflicts().await?.len() as u32;
                 failed_status(&self.sync_status(), conflicts, error.into_proto())
@@ -1506,17 +1603,7 @@ impl SkillsService {
     /// What the daemon last learned of the account's sync switch: `None`
     /// until it asked or was told (ADR-135).
     pub fn library_sync_cached(&self) -> Option<bool> {
-        let account = self.current_account();
-        self.library_sync_view().on_for(&account)
-    }
-
-    /// The Connect session identity sync runs for now
-    /// ([`SkillSyncApi::account`]); `""` when the API names none.
-    fn current_account(&self) -> String {
-        self.sync_api
-            .as_ref()
-            .and_then(|api| api.session())
-            .unwrap_or_default()
+        self.library_sync_view().on
     }
 
     fn library_sync_view(&self) -> std::sync::MutexGuard<'_, LibrarySyncView> {
@@ -1525,15 +1612,11 @@ impl SkillsService {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    /// Whether the switch is known on and has not moved since `epoch`.
-    /// Also false once `account` is not the one signed in, or not the one
-    /// the daemon's view is about.
-    fn library_sync_unchanged(&self, epoch: u64, account: &str) -> bool {
-        if self.current_account() != account {
-            return false;
-        }
+    /// Whether the switch is known on and has not moved since `epoch`
+    /// (nor has the session: a new one moves the epoch too).
+    fn library_sync_unchanged(&self, epoch: u64) -> bool {
         let view = self.library_sync_view();
-        view.epoch == epoch && view.on_for(account) == Some(true)
+        view.epoch == epoch && view.on == Some(true)
     }
 
     /// Connect refused a sync as off: what the daemon knew is stale, and
@@ -1544,40 +1627,22 @@ impl SkillsService {
         view.epoch += 1;
     }
 
-    /// Asks connect for the account's sync switch now and keeps the answer
-    /// unless a newer revision is already known. Returns, when the switch
-    /// is on, the epoch it is on at and the revision a push carries.
-    ///
-    /// The answer is kept as `account`'s, the session the sync runs for:
-    /// another account's revision never hides it.
+    /// Asks connect for the account's sync switch now, as `session`, and
+    /// keeps the answer unless a newer revision is already known. Returns,
+    /// when the switch is on, the epoch it is on at and the revision a push
+    /// carries.
     async fn read_library_sync(
         &self,
         api: &dyn SkillSyncApi,
-        account: &str,
+        session: &str,
     ) -> Result<Option<(u64, Option<i64>)>, SkillError> {
-        let switch = api.library_sync(account).await?;
+        let switch = api.library_sync(session).await?;
         let mut view = self.library_sync_view();
-        view.accept(account, switch);
-        Ok((view.on_for(account) == Some(true)).then_some((view.epoch, view.revision)))
-    }
-
-    /// Makes the registry's per-account sync state (the pull cursor, what
-    /// was pushed, what the relay stores) `account`'s, under the folder
-    /// lock. Signed in to another account than the one it was kept for, it
-    /// starts over: that account is pulled from its beginning and is sent
-    /// everything. State from before it was kept per account belongs to
-    /// the first account that syncs.
-    async fn sync_state_for_locked(&self, account: &str) -> Result<(), SkillError> {
-        let kept = self.registry.state(SYNC_ACCOUNT_KEY).await?;
-        if kept.as_deref() == Some(account) {
-            return Ok(());
-        }
-        if kept.is_some() {
-            for key in PER_ACCOUNT_SYNC_KEYS {
-                self.registry.remove_state(key).await?;
-            }
-        }
-        self.registry.set_state(SYNC_ACCOUNT_KEY, account).await
+        // Cheap and never expected to fail: the caller holds the sync gate,
+        // and only a start-over, which takes it too, changes the session.
+        debug_assert!(view.is_of(session), "a sync outlived its session");
+        view.accept(switch);
+        Ok((view.on == Some(true)).then_some((view.epoch, view.revision)))
     }
 
     /// A pull answer was served under another switch revision than the
@@ -1588,7 +1653,6 @@ impl SkillsService {
     /// error, never applied.
     async fn served_elsewhere(
         &self,
-        account: &str,
         served: Option<sync::LibrarySwitch>,
         before: &SkillSyncStatus,
     ) -> Result<SkillSyncStatus, SkillError> {
@@ -1597,7 +1661,7 @@ impl SkillsService {
                 "rein-connect did not say which sync switch its answer belongs to".to_owned(),
             ));
         };
-        self.library_sync_changed(account, switch.on, switch.revision);
+        self.switch_moved(switch);
         if switch.on {
             self.pull_wake.notify_one();
         }
@@ -1607,8 +1671,8 @@ impl SkillsService {
     /// The status of a sync the switch stopped before anything went out.
     /// Off, it says so. Back on (an off-and-on while it prepared), it is
     /// the status from before: that notice already asked for a new sync.
-    /// Unknown, because another account is signed in now, it is the status
-    /// from before too, and a sync for that account starts at once.
+    /// Unknown (connect refused, and the read after failed), it is the
+    /// status from before too, and the next sync reads it again.
     async fn stopped(&self, before: &SkillSyncStatus) -> Result<SkillSyncStatus, SkillError> {
         let conflicts = self.registry.conflicts().await?.len() as u32;
         match self.library_sync_cached() {
@@ -1631,20 +1695,22 @@ impl SkillsService {
     /// once. Off: nothing is built or sent from now on, and the status says
     /// so straight away.
     ///
-    /// `account` is the Connect session identity the notice came over
-    /// ([`SkillSyncApi::account`]); one from a session that is over (a
-    /// socket still open across a sign-in to another account) is ignored.
-    pub fn library_sync_changed(&self, account: &str, on: bool, revision: Option<i64>) {
-        if account != self.current_account() {
+    /// `session` is the Connect session the notice came over
+    /// ([`SkillSyncApi::session`]); one from a session sync does not belong
+    /// to (a socket still open across a sign-in) is ignored.
+    pub fn library_sync_changed(&self, session: &str, on: bool, revision: Option<i64>) {
+        if !self.library_sync_view().is_of(session) {
             return;
         }
-        let moved = self
-            .library_sync_view()
-            .accept(account, sync::LibrarySwitch { on, revision });
-        if !moved {
+        self.switch_moved(sync::LibrarySwitch { on, revision });
+    }
+
+    /// Takes a switch rein-connect named for the session sync belongs to.
+    fn switch_moved(&self, switch: sync::LibrarySwitch) {
+        if !self.library_sync_view().accept(switch) {
             return;
         }
-        if on {
+        if switch.on {
             self.pull_wake.notify_one();
             return;
         }
@@ -2221,7 +2287,12 @@ impl SkillsService {
                 () = self.pull_wake.notified() => {}
                 () = tokio::time::sleep_until(next) => {}
             }
-            if !self.signed_in() {
+            // Another session than sync belongs to (a sign-out, another
+            // account) starts sync over first, whatever woke the loop.
+            if let Err(error) = self.follow_session().await {
+                tracing::warn!(%error, "could not start skill sync over for the new session");
+            }
+            if self.current_session().is_none() {
                 // Sign-in wakes the loop (see `refresh_session`).
                 next = tokio::time::Instant::now() + timing.period;
                 continue;
@@ -2550,20 +2621,45 @@ fn same_package(left: &SkillSource, right: &SkillSource) -> bool {
 /// Registry state key: the sync fingerprint as of the last successful sync.
 const SYNC_PUSHED_KEY: &str = "sync_pushed_fingerprint";
 
-/// The `skill_state` key naming the Connect account
-/// ([`SkillSyncApi::account`]) the per-account sync state belongs to.
-const SYNC_ACCOUNT_KEY: &str = "sync_account";
+/// The `skill_state` key naming the Connect session
+/// ([`SkillSyncApi::session`]) the sync state belongs to.
+const SYNC_SESSION_KEY: &str = "sync_session";
 
-/// The `skill_state` keys that belong to one Connect account: what this
-/// machine pulled from it, pushed to it and learned of it. Another
-/// account starts without them ([`SkillsService::sync_state_for_locked`]).
-const PER_ACCOUNT_SYNC_KEYS: [&str; 5] = [
+/// The `skill_state` keys that belong to one Connect session: what this
+/// machine pulled from it, pushed to it and learned of it. Another session
+/// starts without them ([`sync_state_for`]).
+const SESSION_SYNC_KEYS: [&str; 6] = [
     "sync_etag",
     "sync_last",
     SYNC_PUSHED_KEY,
     sync::RELAY_WITHOUT_ENABLEMENT_KEY,
     sync::ENABLEMENT_READ_KEY,
+    // Where round 4 kept the owner (never released).
+    "sync_account",
 ];
+
+/// Makes the registry's sync state `session`'s (ADR-135): kept when it is
+/// already, otherwise all of it goes, so that session syncs from its
+/// beginning. Signed out (`None`), nothing is kept. State kept before
+/// sessions were recorded belongs to the first session that syncs.
+async fn sync_state_for(
+    registry: &store::Registry,
+    session: Option<&str>,
+) -> Result<(), SkillError> {
+    let kept = registry.state(SYNC_SESSION_KEY).await?;
+    if kept.is_some() && kept.as_deref() == session {
+        return Ok(());
+    }
+    if kept.is_some() || session.is_none() {
+        for key in SESSION_SYNC_KEYS {
+            registry.remove_state(key).await?;
+        }
+    }
+    match session {
+        Some(session) => registry.set_state(SYNC_SESSION_KEY, session).await,
+        None => registry.remove_state(SYNC_SESSION_KEY).await,
+    }
+}
 
 /// A temporary clone of a skills.sh package, removed when dropped.
 struct Checkout {

@@ -3144,22 +3144,22 @@ printf '[\n {"name": "%s", "status": "installed", "path": "%s"}\n]\n' "$name" "$
             .expect("the pull did not come");
         };
 
-        service.remote_changed(None).await;
+        service.remote_changed("", None).await;
         wait_for(1).await;
 
         // Already there: the cursor is past the announced change.
         service.registry.set_state("sync_etag", "42").await.unwrap();
-        service.remote_changed(Some("40")).await;
+        service.remote_changed("", Some("40")).await;
         tokio::time::sleep(std::time::Duration::from_millis(300)).await;
         assert_eq!(pulls(), 1);
 
         // A burst while a pull is out.
         api.gate_pull
             .store(true, std::sync::atomic::Ordering::SeqCst);
-        service.remote_changed(Some("43")).await;
+        service.remote_changed("", Some("43")).await;
         api.entered.notified().await;
         for seq in 44..50 {
-            service.remote_changed(Some(&seq.to_string())).await;
+            service.remote_changed("", Some(&seq.to_string())).await;
         }
         api.release.notify_one();
         wait_for(3).await;
@@ -3602,13 +3602,10 @@ printf '[\n {"name": "%s", "status": "installed", "path": "%s"}\n]\n' "$name" "$
         assert_eq!(service.library_sync_cached(), Some(false));
         assert_eq!(service.sync_status().state, SkillSyncState::Off);
         // A read connect answered before that write does not undo it.
-        service.library_sync_view().accept(
-            "",
-            crate::LibrarySwitch {
-                on: true,
-                revision: Some(3),
-            },
-        );
+        service.library_sync_view().accept(crate::LibrarySwitch {
+            on: true,
+            revision: Some(3),
+        });
         assert_eq!(service.library_sync_cached(), Some(false));
     }
 
@@ -3717,6 +3714,7 @@ printf '[\n {"name": "%s", "status": "installed", "path": "%s"}\n]\n' "$name" "$
         a: Arc<MemoryRelay>,
         b: Arc<MemoryRelay>,
         on_b: std::sync::atomic::AtomicBool,
+        signed_out: std::sync::atomic::AtomicBool,
     }
 
     impl TwoAccounts {
@@ -3725,10 +3723,17 @@ printf '[\n {"name": "%s", "status": "installed", "path": "%s"}\n]\n' "$name" "$
                 a: Arc::clone(a),
                 b: Arc::clone(b),
                 on_b: std::sync::atomic::AtomicBool::new(false),
+                signed_out: std::sync::atomic::AtomicBool::new(false),
             })
         }
         fn sign_in_to_b(&self) {
             self.on_b.store(true, std::sync::atomic::Ordering::SeqCst);
+            self.signed_out
+                .store(false, std::sync::atomic::Ordering::SeqCst);
+        }
+        fn sign_out(&self) {
+            self.signed_out
+                .store(true, std::sync::atomic::Ordering::SeqCst);
         }
         /// The relay of `session`, as the daemon's connect client sends:
         /// only while that session is the one signed in.
@@ -3768,6 +3773,9 @@ printf '[\n {"name": "%s", "status": "installed", "path": "%s"}\n]\n' "$name" "$
             self.relay_of(session)?.library_sync(session).await
         }
         fn session(&self) -> Option<String> {
+            if self.signed_out.load(std::sync::atomic::Ordering::SeqCst) {
+                return None;
+            }
             Some(if self.on_b.load(std::sync::atomic::Ordering::SeqCst) {
                 "user-b".to_owned()
             } else {
@@ -3877,6 +3885,63 @@ printf '[\n {"name": "%s", "status": "installed", "path": "%s"}\n]\n' "$name" "$
             "A's answer is not applied once B is signed in"
         );
         assert_eq!(service.registry.state("sync_etag").await.unwrap(), cursor);
+        // The sync loop then starts sync over for B.
+        service.follow_session().await.unwrap();
+        assert_eq!(service.registry.state("sync_etag").await.unwrap(), None);
+    }
+
+    // ADR-135 rule 2: an account change is a hard reset of skill sync.
+    // Signing out clears everything kept for the session (the cursor, what
+    // was pushed, what the relay stores, the switch and its revision), so
+    // nothing of it can be mixed up with the next account's: B's switch
+    // notice, at revision 0 after A's 3, counts at once, before B's first
+    // sync, and one still coming over A's old socket does not.
+    #[tokio::test]
+    async fn a_sign_out_starts_skill_sync_over() {
+        let a = Arc::new(MemoryRelay::default());
+        let b = Arc::new(MemoryRelay::default());
+        let api = TwoAccounts::new(&a, &b);
+        let (_data, _home, service) =
+            synced_service(Arc::clone(&api) as Arc<dyn crate::SkillSyncApi>).await;
+        add_folder(&service, "lint", "v1").await;
+        assert_eq!(
+            service.sync_now().await.unwrap().state,
+            SkillSyncState::Synced
+        );
+        let revision = (0..3).map(|_| a.set_off(false)).last().flatten();
+        service.library_sync_changed("user-a", true, revision);
+        assert_eq!(service.library_sync_view().revision, Some(3));
+        for key in ["sync_etag", "sync_last", crate::SYNC_PUSHED_KEY] {
+            assert!(
+                service.registry.state(key).await.unwrap().is_some(),
+                "{key}"
+            );
+        }
+
+        api.sign_out();
+        service.follow_session().await.unwrap();
+        for key in crate::SESSION_SYNC_KEYS
+            .iter()
+            .chain(std::iter::once(&crate::SYNC_SESSION_KEY))
+        {
+            assert_eq!(service.registry.state(key).await.unwrap(), None, "{key}");
+        }
+        assert_eq!(service.library_sync_cached(), None);
+        assert_eq!(service.library_sync_view().revision, None);
+        assert_eq!(service.sync_status().state, SkillSyncState::SignedOut);
+        assert_eq!(service.sync_status().last_sync, None);
+
+        api.sign_in_to_b();
+        service.follow_session().await.unwrap();
+        assert_eq!(service.sync_status().state, SkillSyncState::Idle);
+        service.library_sync_changed("user-b", false, Some(0));
+        assert_eq!(
+            service.library_sync_cached(),
+            Some(false),
+            "B's notice counts"
+        );
+        service.library_sync_changed("user-a", true, Some(9));
+        assert_eq!(service.library_sync_cached(), Some(false), "A's does not");
     }
 
     // DeepSeek round 3 P2: the Off notice lands after the sync's last look

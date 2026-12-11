@@ -741,6 +741,14 @@ impl DaemonBuilder {
         // one (another account, a sign-out) drops the previous one's devices
         // the moment it is stored (ADR-097).
         crate::remote::follow_connect_owner(&owner_client, &devices, secure.clone());
+        // Skill sync belongs to one Connect session: another one (a sign-in,
+        // a sign-out, another account) starts it over at once (ADR-135).
+        // The observer runs while the client stores the session, so it only
+        // wakes the sync loop, which reads the session itself.
+        {
+            let skills = Arc::clone(&skills);
+            owner_client.observe_identity(Arc::new(move |_| skills.session_moved()));
+        }
 
         if let Some(service) = &secure {
             // The registry is the only source of authorisation, so the

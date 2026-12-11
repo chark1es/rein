@@ -406,7 +406,7 @@ pub struct ConnectClient {
     refused: RwLock<Option<(super::SessionIdentity, String)>>,
     /// Told the session this client holds whenever it changes; see
     /// [`Self::observe_identity`].
-    identity_observer: RwLock<Option<IdentityObserver>>,
+    identity_observers: RwLock<Vec<IdentityObserver>>,
 }
 
 /// Told the session a [`ConnectClient`] now holds (`None` when it holds
@@ -451,7 +451,7 @@ impl ConnectClient {
             connect_url: RwLock::new(connect_url),
             refreshing: tokio::sync::Mutex::new(()),
             refused: RwLock::new(None),
-            identity_observer: RwLock::new(None),
+            identity_observers: RwLock::new(Vec::new()),
         })
     }
 
@@ -461,20 +461,20 @@ impl ConnectClient {
     /// (ADR-097). It runs while the change is being made, so nothing can use
     /// the new session before the observer has seen it.
     pub fn observe_identity(&self, observer: IdentityObserver) {
-        *self
-            .identity_observer
+        self.identity_observers
             .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(observer);
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .push(observer);
     }
 
     fn announce(&self, identity: Option<super::SessionIdentity>) {
-        let observer = self
-            .identity_observer
+        let observers = self
+            .identity_observers
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone();
-        if let Some(observer) = observer {
-            observer(identity);
+        for observer in observers {
+            observer(identity.clone());
         }
     }
 

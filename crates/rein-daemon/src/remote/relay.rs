@@ -1957,7 +1957,8 @@ fn sync_notice(
         }
         rein_protocol::LibrarySyncKind::Skills => {
             let skills = Arc::clone(skills);
-            tokio::spawn(async move { skills.remote_changed(seq.as_deref()).await });
+            let session = session.sync_session();
+            tokio::spawn(async move { skills.remote_changed(&session, seq.as_deref()).await });
         }
         rein_protocol::LibrarySyncKind::Mcp => {
             tracing::debug!("rein-connect announced an MCP server change");
