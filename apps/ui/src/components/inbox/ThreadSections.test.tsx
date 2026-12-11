@@ -338,12 +338,14 @@ describe("the desktop sidebar's sections", () => {
     }
   });
 
-  it("waits for every computer before saying there are no projects", () => {
+  it("waits for every computer before saying there are no projects", async () => {
     seed([]);
+    resetProjectsForTests();
     const laptop = "machine:m_laptop";
     store.setState({
       ...getState(),
       focus: "local",
+      localHostId: "host_a",
       elsewhere: { [laptop]: { ...emptySlice(), loadingThreads: true } },
     });
     render(<Sidebar />);
@@ -353,8 +355,14 @@ describe("the desktop sidebar's sections", () => {
       ...getState(),
       elsewhere: { [laptop]: { ...emptySlice(), loadingThreads: false } },
     });
+    // Every thread list is in, but this computer's project list is not.
     render(<Sidebar />);
+    expect(screen.queryByText("No projects yet")).toBeNull();
+    await act(async () => {
+      await loadProjects();
+    });
     expect(screen.getByText("No projects yet")).toBeTruthy();
+    resetProjectsForTests();
   });
 
   it("shows project folders and the Projects heading when grouping is on", () => {
