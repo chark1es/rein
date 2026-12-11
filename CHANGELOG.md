@@ -12,9 +12,12 @@ All notable changes to rein are recorded here. The format follows
   the installed WebView2 reads those page rules differently from what rein assumed, so most of
   the row ("rein" and the sidebar's top row among it) did nothing. A press on the top row now asks
   Windows itself to move the window, as Linux already did, so snapping to the edges and corners,
-  shaking, double-click to maximize and dragging out of maximize work as on a native title bar.
-  A right-click on the top row opens the window's menu (Restore, Move, Size, Minimize, Maximize,
-  Close). A menu or tooltip opened over the top row keeps its clicks on every platform (ADR-137).
+  shaking, double-click to maximize and dragging out of maximize work as on a native title bar,
+  on a monitor left of or above the main one too. The move starts only while the button is still
+  held, so a quick click on the top row never leaves the window following the pointer. A
+  right-click on the top row opens the window's menu (Restore, Move, Size, Minimize, Maximize,
+  Close) where you clicked. A menu or tooltip opened over the top row keeps its clicks on every
+  platform (ADR-137).
 - **The macOS window drags again.** rein 2.5.0 could not be moved by its header on macOS: the
   request reached the app after the click had been handled, and the window system ignored it.
   The app now remembers each click itself, the page decides from what was under the click as it

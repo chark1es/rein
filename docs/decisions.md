@@ -9118,5 +9118,12 @@ depend on it.
   open.
 - The CSS/list equality test is replaced by the no-`app-region` guard; the Chromium sweep checks
   the top row on every screen, sidebar open and collapsed, under a notice, and at the smallest
-  window for the screens that change shape there. The desktop crate is linted for macOS and
-  Windows from Linux; the system menu and the drag itself need a Windows device test.
+  window for the screens that change shape there, sampling each top row every 4 px across and
+  down its whole height. The desktop crate is linted for macOS and Windows from Linux, and the
+  pure parts of the Windows handoff (the packed position, the button check, the right-click's
+  position) are unit-tested; the system menu and the drag itself need a Windows device test:
+  a quick click on the top row (nothing moves, and the window does not follow the pointer
+  afterwards), dragging a maximized window out of maximize on a second monitor left of the
+  primary one (the window comes out under the pointer), and a right-click menu on the top row
+  while a thread streams (it opens where clicked, and the stream keeps rendering after it
+  closes).
