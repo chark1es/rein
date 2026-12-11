@@ -2086,6 +2086,7 @@ printf '[\n {"name": "%s", "status": "installed", "path": "%s"}\n]\n' "$name" "$
                 conflicts: Vec::new(),
                 etag: Some("e1".into()),
                 server_time: Utc::now(),
+                library_sync: None,
             })
         }
     }
@@ -2874,6 +2875,9 @@ printf '[\n {"name": "%s", "status": "installed", "path": "%s"}\n]\n' "$name" "$
             request: rein_protocol::SkillSyncPull,
         ) -> Result<rein_protocol::SkillSyncPullResponse, SkillError> {
             self.pulls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            // Admitted under the switch as the request found it, as
+            // rein-connect checks the signed-in user row first...
+            self.refuse_if_off()?;
             if self
                 .pause_pull
                 .swap(false, std::sync::atomic::Ordering::SeqCst)
@@ -2881,7 +2885,13 @@ printf '[\n {"name": "%s", "status": "installed", "path": "%s"}\n]\n' "$name" "$
                 self.entered.notify_one();
                 self.release.notified().await;
             }
+            // ...and served under the switch read with the entries, which
+            // the answer names (ADR-135).
             self.refuse_if_off()?;
+            let served = rein_protocol::LibrarySyncResponse {
+                library_sync: true,
+                revision: self.current_revision(),
+            };
             let since = request
                 .since
                 .and_then(|since| since.parse::<i64>().ok())
@@ -2905,6 +2915,7 @@ printf '[\n {"name": "%s", "status": "installed", "path": "%s"}\n]\n' "$name" "$
                         .to_string(),
                 ),
                 server_time: Utc::now(),
+                library_sync: Some(served),
             })
         }
 
@@ -3199,10 +3210,11 @@ printf '[\n {"name": "%s", "status": "installed", "path": "%s"}\n]\n' "$name" "$
         service.sync_now().await.unwrap();
         assert_eq!(service.library_sync_cached(), Some(true));
         let pushes = MemoryRelay::count(&relay.pushes);
-        // Only pulls: no need to ask again.
+        // Every sync asks once, one that only pulls too (round 4): what it
+        // pulls is applied only if served at the revision it read.
         let checks = MemoryRelay::count(&relay.checks);
         service.sync_now().await.unwrap();
-        assert_eq!(MemoryRelay::count(&relay.checks), checks);
+        assert_eq!(MemoryRelay::count(&relay.checks), checks + 1);
 
         relay.set_off(true);
         add_folder(&service, "fmt", "v1").await;
@@ -3627,6 +3639,71 @@ printf '[\n {"name": "%s", "status": "installed", "path": "%s"}\n]\n' "$name" "$
             "A's switch was not applied"
         );
         assert_eq!(b.registry.state("sync_etag").await.unwrap(), cursor);
+    }
+
+    // GPT + DeepSeek round 4 P1: as above, but no notice ever arrives (the
+    // relay socket is down). The pull is served under the switch as it is
+    // when the entries are read, so it is refused; nothing is applied, the
+    // cursor stays, and the sync ends Off.
+    #[tokio::test]
+    async fn a_pull_out_when_the_switch_goes_off_unannounced_is_not_applied() {
+        let (relay, [(_da, _ha, a), (_db, _hb, b)], record) = two_machines().await;
+        a.set_on(&record.id, false).await.unwrap();
+        a.sync_now().await.unwrap();
+        let cursor = b.registry.state("sync_etag").await.unwrap();
+        relay
+            .pause_pull
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let syncing = tokio::spawn({
+            let b = Arc::clone(&b);
+            async move { b.sync_now().await }
+        });
+        relay.entered.notified().await;
+        relay.set_off(true);
+        relay.release.notify_one();
+        let status = syncing.await.unwrap().unwrap();
+        assert_eq!(status.state, SkillSyncState::Off);
+        assert_eq!(b.sync_status().state, SkillSyncState::Off);
+        assert!(
+            rows_of(&b, &record.id).await.values().all(|on| *on),
+            "A's switch was not applied"
+        );
+        assert_eq!(b.registry.state("sync_etag").await.unwrap(), cursor);
+    }
+
+    // GPT + DeepSeek round 4 P1: the switch goes off and on again while a
+    // pull is out, and no notice arrives. The answer is served under a
+    // newer revision than the one this sync read, so it is dropped (the
+    // cursor stays) and the next sync, at the new revision, applies it.
+    #[tokio::test]
+    async fn a_pull_served_under_another_switch_revision_is_not_applied() {
+        let (relay, [(_da, _ha, a), (_db, _hb, b)], record) = two_machines().await;
+        a.set_on(&record.id, false).await.unwrap();
+        a.sync_now().await.unwrap();
+        let cursor = b.registry.state("sync_etag").await.unwrap();
+        relay
+            .pause_pull
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let syncing = tokio::spawn({
+            let b = Arc::clone(&b);
+            async move { b.sync_now().await }
+        });
+        relay.entered.notified().await;
+        relay.set_off(true);
+        let now = relay.set_off(false);
+        relay.release.notify_one();
+        let status = syncing.await.unwrap().unwrap();
+        assert_ne!(status.state, SkillSyncState::Off, "the switch is on");
+        assert!(
+            rows_of(&b, &record.id).await.values().all(|on| *on),
+            "an answer from another revision is not applied"
+        );
+        assert_eq!(b.registry.state("sync_etag").await.unwrap(), cursor);
+        assert_eq!(b.library_sync_view().revision, now, "ends as it now is");
+        // The next sync runs at the new revision and applies it.
+        let status = b.sync_now().await.unwrap();
+        assert_eq!(status.state, SkillSyncState::Synced);
+        assert!(rows_of(&b, &record.id).await.values().all(|on| !*on));
     }
 
     // DeepSeek round 3 P2: the Off notice lands after the sync's last look

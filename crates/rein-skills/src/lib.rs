@@ -1261,13 +1261,15 @@ impl SkillsService {
     /// One push/pull cycle. Returns the status to publish; the caller
     /// publishes it, and turns an error into an `Offline` status.
     ///
-    /// The account's sync switch (ADR-135) is rein-connect's to decide:
-    /// right before every push the daemon reads it there, and the push
-    /// carries the revision it read as on, so connect refuses it once the
-    /// switch moved. Notices only make that faster; nothing here depends on
-    /// one arriving. A pull is applied only if the switch did not move
-    /// between its read and taking the folder lock, and the status a sync
-    /// ends with says Off when the switch went off while it ran.
+    /// The account's sync switch (ADR-135) is rein-connect's to decide, by
+    /// one rule: every sync reads it there once, after preparing, and runs
+    /// at the revision it read as on. The push carries that revision, so
+    /// connect refuses it, and stores nothing from it, once the switch
+    /// moved; every pull answer names the revision it was served under,
+    /// and is applied only when that is the same one, checked under the
+    /// folder lock. Notices only make all of this faster; nothing here
+    /// depends on one arriving. The status a sync ends with says Off when
+    /// the switch went off while it ran.
     async fn sync_cycle(
         &self,
         api: &dyn SkillSyncApi,
@@ -1281,7 +1283,6 @@ impl SkillsService {
         {
             return self.stopped(before).await;
         }
-        let mut epoch = self.library_sync_epoch();
 
         // 1. Under the folder lock: one consistent snapshot of the registry.
         //    Exactly these entries are pushed.
@@ -1299,18 +1300,13 @@ impl SkillsService {
         };
 
         // 2. Without any lock, only the network: the switch and the dialogs
-        //    keep working while a slow relay answers. A push carries
-        //    bundles, so connect is asked right before every one, after all
-        //    of the preparing and waiting above; the push goes out with the
-        //    revision it answered, with nothing awaited in between.
-        let revision = if prepared.push {
-            let Some((at, revision)) = self.read_library_sync(api).await? else {
-                return self.stopped(before).await;
-            };
-            epoch = at;
-            revision
-        } else {
-            None
+        //    keep working while a slow relay answers. Connect is asked for
+        //    the switch once, after all of the preparing and waiting above:
+        //    this sync runs at the revision it answers. The push goes out
+        //    with it, with nothing awaited in between, and what is pulled
+        //    is applied only if it was served under it too.
+        let Some((epoch, revision)) = self.read_library_sync(api).await? else {
+            return self.stopped(before).await;
         };
         // Checked again right before each request goes out, with no await
         // in between: a switch notice since the read ends the sync there.
@@ -1331,6 +1327,13 @@ impl SkillsService {
                 let _fs = self.fs.lock().await;
                 if !self.library_sync_unchanged(epoch) {
                     return self.stopped(before).await;
+                }
+                // Served under another revision than the one this sync
+                // read (the switch moved between the read and the pull,
+                // with or without a notice): nothing of it is applied, the
+                // cursor stays, and the sync ends as the switch now says.
+                if let Err(served) = exchanged.served_under(revision) {
+                    return self.served_elsewhere(served, before).await;
                 }
                 let report =
                     sync::finish(&self.registry, &machine_id, &prepared, exchanged).await?;
@@ -1470,12 +1473,6 @@ impl SkillsService {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    /// The switch epoch: it moves whenever what the daemon knows of the
-    /// switch changes, so a sync can tell that it moved while it ran.
-    fn library_sync_epoch(&self) -> u64 {
-        self.library_sync_view().epoch
-    }
-
     /// Whether the switch is known on and has not moved since `epoch`.
     fn library_sync_unchanged(&self, epoch: u64) -> bool {
         let view = self.library_sync_view();
@@ -1501,6 +1498,29 @@ impl SkillsService {
         let mut view = self.library_sync_view();
         view.accept(switch);
         Ok((view.on == Some(true)).then_some((view.epoch, view.revision)))
+    }
+
+    /// A pull answer was served under another switch revision than the
+    /// one this sync read (ADR-135), and was dropped. The switch it names
+    /// is the newest the daemon knows, and the sync ends as it says: Off
+    /// shows Off; on at a newer revision pulls again at once. An answer
+    /// that names no switch from a relay the daemon read one from is an
+    /// error, never applied.
+    async fn served_elsewhere(
+        &self,
+        served: Option<sync::LibrarySwitch>,
+        before: &SkillSyncStatus,
+    ) -> Result<SkillSyncStatus, SkillError> {
+        let Some(switch) = served else {
+            return Err(SkillError::Sync(
+                "rein-connect did not say which sync switch its answer belongs to".to_owned(),
+            ));
+        };
+        self.library_sync_changed(switch.on, switch.revision);
+        if switch.on {
+            self.pull_wake.notify_one();
+        }
+        self.stopped(before).await
     }
 
     /// The status of a sync the switch stopped before anything went out.
@@ -2770,6 +2790,7 @@ mod tests {
                 conflicts: Vec::new(),
                 etag: Some("etag-1".into()),
                 server_time: Utc::now(),
+                library_sync: None,
             })
         }
 
@@ -2858,6 +2879,7 @@ mod tests {
                 conflicts: Vec::new(),
                 etag: Some("etag-bad".into()),
                 server_time: Utc::now(),
+                library_sync: None,
             })
         }
     }

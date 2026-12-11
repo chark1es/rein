@@ -430,6 +430,31 @@ pub struct Exchanged {
     pub replay: Option<SkillSyncPullResponse>,
 }
 
+impl Exchanged {
+    /// Whether every pull answer here was served under the switch at
+    /// exactly `revision`, the one the daemon read for this sync (ADR-135).
+    /// `Err` carries the switch an answer was served under instead, when it
+    /// named one: the caller drops the whole answer and ends as that switch
+    /// says. A relay from before the switch names none, and the daemon read
+    /// none from it either.
+    pub fn served_under(&self, revision: Option<i64>) -> Result<(), Option<LibrarySwitch>> {
+        for answer in std::iter::once(&self.pull).chain(self.replay.as_ref()) {
+            match &answer.library_sync {
+                Some(served) if served.library_sync && Some(served.revision) == revision => {}
+                Some(served) => {
+                    return Err(Some(LibrarySwitch {
+                        on: served.library_sync,
+                        revision: Some(served.revision),
+                    }));
+                }
+                None if revision.is_none() => {}
+                None => return Err(None),
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Step 2, without any lock: only network I/O. Pushes the snapshot when it
 /// says so, then pulls.
 ///
@@ -927,6 +952,7 @@ mod tests {
             conflicts: Vec::new(),
             etag: Some("etag-1".into()),
             server_time: Utc::now(),
+            library_sync: None,
         }
     }
 

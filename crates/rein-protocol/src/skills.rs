@@ -824,6 +824,15 @@ pub struct SkillSyncPullResponse {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     #[ts(as = "Option<bool>", optional)]
     pub enablement: bool,
+    /// The account's sync switch this answer was served under (ADR-135):
+    /// read together with the entries, holding the switch still until they
+    /// are read, so it is exactly the switch these entries belong to. A
+    /// daemon applies the answer only when it is on at the revision the
+    /// daemon read for this sync. A relay from before the switch leaves it
+    /// out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub library_sync: Option<crate::connect::LibrarySyncResponse>,
 }
 
 #[cfg(test)]

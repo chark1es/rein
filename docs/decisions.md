@@ -9050,12 +9050,14 @@ updated." It did not, quickly or completely:
   connect refuses skill pushes and pulls with `library_sync_off`, announces nothing, and each
   daemon shows `SkillSyncState::Off`; what every machine already has stays. MCP sync (ADR-136)
   uses the same switch. rein-connect is the authority, not the notices:
-  - Right before every push, after the folder lock and all of the preparing (bundles read and
-    scanned), the daemon reads the switch from connect (`GET /v1/me/library-sync`, which answers
-    `LibrarySyncResponse { library_sync, revision }`). Off, nothing is sent. On, the push goes out
-    with nothing awaited in between but the request, carrying the revision it read
-    (`x-rein-library-sync-revision`). A daemon that does not know the switch is on also reads it
-    before anything else, pull included.
+  - One rule for every request a sync makes: the sync reads the switch from connect once, after
+    the folder lock and all of the preparing (bundles read and scanned), with `GET
+    /v1/me/library-sync` (`LibrarySyncResponse { library_sync, revision }`), and runs at the
+    revision it read as on. Off, nothing is sent. On, the push (if any) goes out with nothing
+    awaited in between but the request, carrying that revision (`x-rein-library-sync-revision`),
+    and every pull answer must have been served under that same revision (below). A sync that
+    only pulls reads it too (round 4). A daemon that does not know the switch is on also reads it
+    before anything else, so nothing is even prepared while it is off.
   - Connect checks that header against the user row it authenticated the request with, before
     reading the body, and refuses with `library_sync_off` unless the switch is on at exactly that
     revision. Every write of the push (each entry's content, each on/off choice) then checks the
@@ -9082,10 +9084,25 @@ updated." It did not, quickly or completely:
   connected. (Holding the body back until connect confirms the headers would need HTTP
   `Expect: 100-continue`, which the daemon's HTTP client does not do.) A pull already answered
   when the switch moves is not applied (below).
-- **A pull is applied only while the switch has not moved.** After a pull answers, the daemon
-  takes the folder lock and checks that the switch is still on at the epoch the sync read; if it
-  moved, nothing pulled is applied and the cursor stays, so the next sync (if the switch is on)
-  pulls it again. The status a sync ends with says Off when the switch went off while it ran,
+- **A pull is applied only at the revision the sync read.** rein-connect reads the switch and the
+  entries of a pull in one transaction, the switch first with `SELECT … FOR SHARE`, so a switch
+  write waits until the entries are read; off, it refuses (`library_sync_off`). Every pull answer
+  (the replay of every on/off choice too) names the revision it was served under
+  (`SkillSyncPullResponse.library_sync`). After the answers arrive, the daemon takes the folder
+  lock and applies them only if each was served on at exactly the revision this sync read, and
+  the daemon has learned nothing newer since (a notice moves its epoch). Otherwise nothing pulled
+  is applied, the cursor stays, and the sync ends as the newest switch it knows says: Off shows
+  Off; on at a newer revision (an off and on again) syncs again at once. An answer that names no
+  switch, from a relay the daemon read one from, is an error and is not applied.
+
+  What this guarantees for pulls, precisely: whatever a daemon applies was read by rein-connect
+  while the switch was on, at the revision the daemon read for that sync, with no switch write in
+  between; nothing read after an off is stored is ever applied, with or without a notice. What it
+  does not do is take back an answer rein-connect served before the off was stored: if the off
+  commits after the pull's transaction and no notice reaches the machine before it takes the folder
+  lock, that answer (served while on) is applied, and the machine learns of the off at its next
+  read of the switch (its next sync, at most five minutes later, or the notice). No later check
+  could close that: the off could always land right after it. The status a sync ends with says Off when the switch went off while it ran,
   instead of "Synced": an Off notice shows Off at once, even mid-sync, and the sync publishes
   its outcome under the same status lock after reading the switch, so whichever comes last, Off
   stays.

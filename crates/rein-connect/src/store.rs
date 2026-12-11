@@ -4108,6 +4108,18 @@ impl Store {
         user_id: Uuid,
         since: Option<i64>,
     ) -> Result<Vec<SkillEntryRow>> {
+        let mut tx = self.pool.begin().await?;
+        let rows = Self::skill_entries_since_in(&mut tx, user_id, since).await?;
+        tx.commit().await?;
+        Ok(rows)
+    }
+
+    /// [`Self::skill_entries_since`] inside `tx`.
+    async fn skill_entries_since_in(
+        tx: &mut Transaction<'_, Postgres>,
+        user_id: Uuid,
+        since: Option<i64>,
+    ) -> Result<Vec<SkillEntryRow>> {
         sqlx::query_as::<_, SkillEntryRow>(
             "SELECT user_id, skill_id, name, description, version, vector_json, etag,
                     deleted, dek_nonce, wrapped_dek, nonce, ciphertext, updated_at,
@@ -4118,7 +4130,7 @@ impl Store {
         )
         .bind(user_id)
         .bind(since)
-        .fetch_all(&self.pool)
+        .fetch_all(&mut **tx)
         .await
         .map_err(Into::into)
     }
@@ -4323,9 +4335,34 @@ impl Store {
         user_id: Uuid,
         since: Option<i64>,
     ) -> Result<(Vec<SkillEntryRow>, Option<i64>)> {
-        let rows = self.skill_entries_since(user_id, since).await?;
-        let cursor = rows.iter().map(|row| row.sync_seq).max().or(since);
+        let (rows, cursor, _) = self.skill_pull_served(user_id, since).await?;
         Ok((rows, cursor))
+    }
+
+    /// [`Self::skill_pull`] together with the sync switch revision it was
+    /// served under (ADR-135). The switch is read first, `FOR SHARE`, in
+    /// the transaction that reads the entries: a switch write waits until
+    /// they are read, so these entries belong to exactly that revision.
+    /// Refused while the switch is off.
+    pub async fn skill_pull_served(
+        &self,
+        user_id: Uuid,
+        since: Option<i64>,
+    ) -> Result<(Vec<SkillEntryRow>, Option<i64>, i64)> {
+        let mut tx = self.pool.begin().await?;
+        let (on, revision) = sqlx::query_as::<_, (bool, i64)>(
+            "SELECT library_sync, library_sync_revision FROM users WHERE id = $1 FOR SHARE",
+        )
+        .bind(user_id)
+        .fetch_one(&mut *tx)
+        .await?;
+        if !on {
+            return Err(library_sync_refused());
+        }
+        let rows = Self::skill_entries_since_in(&mut tx, user_id, since).await?;
+        tx.commit().await?;
+        let cursor = rows.iter().map(|row| row.sync_seq).max().or(since);
+        Ok((rows, cursor, revision))
     }
 
     /// The newest commit-ordered sequence, used as the pull cursor.

@@ -2888,7 +2888,11 @@ async fn push_skill_content(
     ))
 }
 
-/// Reads entries changed since a cursor.
+/// Reads entries changed since a cursor, and says which revision of the
+/// account's sync switch they were served under (ADR-135): the switch is
+/// read with the entries and held still until they are read, so a daemon
+/// can tell an answer that belongs to the switch it read from one served
+/// after the switch moved.
 async fn skills_pull(
     State(state): State<AppState>,
     authed: Authed,
@@ -2904,7 +2908,10 @@ async fn skills_pull(
         None | Some("") => None,
         Some(value) => value.parse::<i64>().ok(),
     };
-    let (rows, pull_cursor) = state.store.skill_pull(authed.user.id, since).await?;
+    let (rows, pull_cursor, revision) = state
+        .store
+        .skill_pull_served(authed.user.id, since)
+        .await?;
     let mut entries = Vec::with_capacity(rows.len());
     for row in rows {
         let aad = skill_aad(row.user_id, &row.skill_id, &row.version);
@@ -2950,6 +2957,11 @@ async fn skills_pull(
         etag: pull_cursor.map(|seq| seq.to_string()),
         server_time: Utc::now(),
         enablement: true,
+        // Served only while on: an off switch was refused above.
+        library_sync: Some(rein_protocol::LibrarySyncResponse {
+            library_sync: true,
+            revision,
+        }),
     };
     Ok(Json(response))
 }

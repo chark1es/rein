@@ -961,6 +961,34 @@ async fn a_push_is_announced_to_the_other_machines_and_on_off_syncs() {
             .await
             .unwrap()
     );
+
+    // 7. (Round 4.) A pull names the switch revision it was served under,
+    // read with its entries, so a daemon can drop an answer that belongs to
+    // another revision than the one it read. The read itself refuses once
+    // the switch is off, whatever the request was admitted under.
+    let (status, body) = send(
+        &state,
+        request_with(
+            Method::POST,
+            "/v1/skills/sync/pull",
+            &a.actor,
+            serde_json::json!({"since": null}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["library_sync"]["library_sync"], true);
+    assert_eq!(body["library_sync"]["revision"], on_revision);
+    let user = a.actor.user_id;
+    let (_, off_again) = state.store.set_library_sync(user, false).await.unwrap();
+    assert!(off_again > on_revision);
+    assert!(
+        state.store.skill_pull_served(user, None).await.is_err(),
+        "an off switch serves nothing"
+    );
+    let (_, back_on) = state.store.set_library_sync(user, true).await.unwrap();
+    let (_, _, served) = state.store.skill_pull_served(user, None).await.unwrap();
+    assert_eq!(served, back_on);
 }
 
 // GPT round 3 P1: two machines switch different harnesses of one skill

@@ -4605,6 +4605,7 @@ mod tests {
                 conflicts: Vec::new(),
                 etag: Some("7".into()),
                 server_time: chrono::Utc::now(),
+                library_sync: None,
             })
         }
     }

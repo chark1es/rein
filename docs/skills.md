@@ -293,9 +293,9 @@ is waiting or after one started or finished during the refresh, and not with a
 revision older than one the app already saw.
 
 While it is off, nothing more is sent, and rein-connect, not a notice, decides
-that. Right before every push, after the folder lock and all of the preparing,
-the daemon reads the switch (`GET /v1/me/library-sync`); off, it sends nothing.
-On, the push goes out at once carrying the revision it read
+that. Every sync reads the switch once (`GET /v1/me/library-sync`), after the
+folder lock and all of the preparing, and runs at the revision it read; off, it
+sends nothing. On, the push goes out at once carrying that revision
 (`x-rein-library-sync-revision`). rein-connect refuses a push whose revision is
 not the current one before reading its body (`library_sync_off`), and every
 write a push makes checks the switch again in its own transaction, so nothing
@@ -304,10 +304,21 @@ computer after the switch went off belong to a push whose read answered on just
 before: at most one request, sent within one round trip, refused unread. This
 holds even when the computer missed the notice (its relay socket was down).
 
+Pulls follow the same revision. rein-connect reads the switch and the
+entries in one transaction (holding the switch still until the entries are
+read), refuses while it is off, and names in every answer the revision it was
+served under. A computer applies an answer only if it was served at exactly the
+revision its sync read; otherwise it applies nothing, keeps its cursor, and
+ends as the switch now is: off shows off, on again syncs again at once. So
+nothing rein-connect read after the switch went off is ever applied, notice or
+not. One thing it cannot take back: an answer served while the switch was
+still on, when the off lands after it and no notice reaches the computer in
+time, is applied; that computer shows off at its next sync.
+
 The notice that the switch moved carries its value and revision, and stops a
 sync early; a notice older than what a computer already knows (notices can
-overtake each other) changes nothing. A pull that was out when the switch
-moved is not applied, and the sync ends saying sync is off rather than
+overtake each other) changes nothing. A pull that was out when a notice moved
+the switch is not applied, and the sync ends saying sync is off rather than
 "Synced"; the off notice shows on the Skills page at once, even while a sync
 is still running. rein-connect also refuses pulls while the switch is off, tells no
 computer anything, and each Skills page says sync is off with a link to the
