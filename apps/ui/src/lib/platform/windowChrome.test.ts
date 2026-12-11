@@ -661,6 +661,23 @@ describe("installSystemMenu", () => {
     expect(bridge.systemMenu.mock.calls.at(-1)).toEqual([300, 59]);
     stop();
   });
+
+  // DeepSeek round 2: Shift+F10 or the menu key on a focused header part
+  // fires a contextmenu with no right button and no spot (0, 0); the menu
+  // must not open at the window's corner.
+  it("leaves a keyboard context menu to the page (Windows)", () => {
+    const el = renderShell();
+    const bridge = fakeBridge();
+    const stop = installSystemMenu(bridge);
+    expect(rightClick(el("title"), { button: 0, clientX: 0, clientY: 0 }).defaultPrevented).toBe(
+      false,
+    );
+    expect(rightClick(el("head"), { button: 1 }).defaultPrevented).toBe(false);
+    expect(bridge.systemMenu).not.toHaveBeenCalled();
+    expect(rightClick(el("title"), { button: 2 }).defaultPrevented).toBe(true);
+    expect(bridge.systemMenu).toHaveBeenCalledTimes(1);
+    stop();
+  });
 });
 
 describe("createSnapHover", () => {

@@ -459,11 +459,13 @@ export function installWindowDrag(
  * window's system menu where it landed, as a right-click on a native title
  * bar does, instead of the webview's own context menu. The spot goes to the
  * shell in physical pixels (CSS pixels times `devicePixelRatio`, which
- * counts the zoom too). Returns the uninstaller.
+ * counts the zoom too). Only a right-click: a context menu asked for from
+ * the keyboard (Shift+F10, the menu key) has no spot on the title bar and
+ * reads 0, 0, so it stays the page's. Returns the uninstaller.
  */
 export function installSystemMenu(bridge: WindowBridge, doc: Document = document): () => void {
   const onContextMenu = (event: MouseEvent) => {
-    if (event.defaultPrevented || !inDragRegion(event.target)) return;
+    if (event.button !== 2 || event.defaultPrevented || !inDragRegion(event.target)) return;
     event.preventDefault();
     const scale = doc.defaultView?.devicePixelRatio || 1;
     void bridge.systemMenu(event.clientX * scale, event.clientY * scale).catch(() => undefined);
