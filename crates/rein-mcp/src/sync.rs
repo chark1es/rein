@@ -354,10 +354,6 @@ impl McpSync {
     ) -> Result<Arc<Self>, SyncError> {
         let store = SyncStore::open(registry.pool()).await?;
         let session = api.as_ref().and_then(|api| api.session());
-        // All sync state belongs to the session signed in now; any other
-        // session's, or state that names none, is gone before the first
-        // sync (ADR-135 rule 3).
-        store.follow(session.as_deref()).await?;
         let status = if session.is_some() {
             McpSyncStatus::idle()
         } else {
@@ -368,7 +364,7 @@ impl McpSync {
             store,
             api,
             noise_secret,
-            view: Mutex::new(LibrarySyncView::of(session)),
+            view: Mutex::new(LibrarySyncView::of(session.clone())),
             status: RwLock::new(status),
             gate: tokio::sync::Mutex::new(()),
             wake: Notify::new(),
@@ -378,6 +374,14 @@ impl McpSync {
             known_devices: Mutex::new(None),
             me: Mutex::new(None),
         });
+        // All sync state belongs to the session signed in now; any other
+        // session's, or state that names none, starts over before the first
+        // sync (ADR-135 rule 3), and another account's servers go first
+        // (ADR-136 rule 1).
+        {
+            let _edit = hub.edit_lock().await;
+            sync.follow_store(session.as_deref()).await?;
+        }
         let hook: Arc<dyn SyncHook> = sync.clone();
         hub.set_sync(Arc::downgrade(&hook));
         Ok(sync)
@@ -486,7 +490,7 @@ impl McpSync {
         }
         {
             let _edit = self.hub.edit_lock().await;
-            self.store.follow(session.as_deref()).await?;
+            self.follow_store(session.as_deref()).await?;
         }
         self.needs
             .lock()
@@ -517,6 +521,33 @@ impl McpSync {
             self.pull_wake.notify_one();
         }
         Ok(session)
+    }
+
+    /// Makes the stored sync state belong to `session`, with the hub's edit
+    /// lock held. A session of another account first removes every server
+    /// (and its secret values) that came here from the previous account:
+    /// they are that account's, never this machine's to send to the new one
+    /// (ADR-136 rule 1). The same account signed in again keeps what it
+    /// holds; signing out keeps everything as it is.
+    async fn follow_store(&self, session: Option<&str>) -> Result<(), SyncError> {
+        let account = match session {
+            Some(session) => Some(
+                self.api
+                    .as_ref()
+                    .and_then(|api| api.account(session))
+                    .ok_or(SyncError::SessionChanged)?
+                    .user_id,
+            ),
+            None => None,
+        };
+        let Some(plan) = self.store.follow_plan(session, account.as_deref()).await? else {
+            return Ok(());
+        };
+        for server_id in &plan.remove {
+            self.hub.remove_synced(server_id).await?;
+        }
+        self.store.follow(session, account.as_deref(), &plan).await?;
+        Ok(())
     }
 
     /// Follows the session signed in now (a sign-in, a sign-out, another
@@ -1039,6 +1070,7 @@ impl McpSync {
                         local_edit,
                         held: false,
                         from_device: Some(prepared.account.device_id.clone()),
+                        downloaded: meta.downloaded,
                     })
                     .await?;
                 continue;
@@ -1160,6 +1192,7 @@ impl McpSync {
                     local_edit: None,
                     held: false,
                     from_device: None,
+                    downloaded: false,
                 })
                 .await?;
             if self
@@ -1349,6 +1382,7 @@ impl McpSync {
                             local_edit: None,
                             held: false,
                             from_device: entry.updated_by.clone(),
+                            downloaded: false,
                         })
                         .await?;
                     self.store.remove_pending(&server_id).await?;
@@ -1402,6 +1436,9 @@ impl McpSync {
                         local_edit: None,
                         held: false,
                         from_device: entry.updated_by.clone(),
+                        // Another machine's definition and values: the
+                        // account's, not this machine's (rule 1).
+                        downloaded: true,
                     })
                     .await?;
                 self.store.remove_pending(&server_id).await?;
@@ -1561,6 +1598,7 @@ impl McpSync {
                         local_edit: Some(new_edit()),
                         held: false,
                         from_device: None,
+                        downloaded: false,
                     })
                     .await?;
             }
@@ -1592,6 +1630,7 @@ impl McpSync {
                         local_edit: Some(new_edit()),
                         held: false,
                         from_device: None,
+                        downloaded: false,
                     })
                     .await?;
             }
@@ -1650,6 +1689,7 @@ impl McpSync {
                         local_edit: Some(new_edit()),
                         held: false,
                         from_device: None,
+                        downloaded: meta.as_ref().is_some_and(|meta| meta.downloaded),
                     })
                     .await?;
             }

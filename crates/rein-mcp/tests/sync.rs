@@ -196,7 +196,10 @@ impl Relay {
 type Hook = Box<dyn FnOnce() -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> + Send>;
 
 struct Api {
-    relay: Arc<Mutex<Relay>>,
+    /// The account's rein-connect: another account is another relay.
+    relay: Mutex<Arc<Mutex<Relay>>>,
+    /// The account signed in.
+    user: Mutex<String>,
     device: String,
     session: Mutex<Option<String>>,
     /// Runs once while this machine's next push is out, after the relay
@@ -207,6 +210,17 @@ struct Api {
 }
 
 impl Api {
+    fn relay(&self) -> Arc<Mutex<Relay>> {
+        Arc::clone(&self.relay.lock().unwrap())
+    }
+
+    /// Signs this machine in to `user` on `relay`, as a new session.
+    fn sign_in(&self, user: &str, relay: &Arc<Mutex<Relay>>, session: &str) {
+        *self.relay.lock().unwrap() = Arc::clone(relay);
+        *self.user.lock().unwrap() = user.to_owned();
+        *self.session.lock().unwrap() = Some(session.to_owned());
+    }
+
     fn during_push(&self, hook: Hook) {
         *self.during_push.lock().unwrap() = Some(hook);
     }
@@ -224,14 +238,14 @@ impl McpSyncApi for Api {
 
     fn account(&self, session: &str) -> Option<SyncAccount> {
         (self.session().as_deref() == Some(session)).then(|| SyncAccount {
-            user_id: USER.into(),
+            user_id: self.user.lock().unwrap().clone(),
             device_id: self.device.clone(),
         })
     }
 
     async fn devices(&self, _session: &str) -> Result<Vec<SyncDevice>, SyncError> {
         Ok(self
-            .relay
+            .relay()
             .lock()
             .unwrap()
             .devices
@@ -245,7 +259,8 @@ impl McpSyncApi for Api {
     }
 
     async fn library_sync(&self, _session: &str) -> Result<LibrarySwitch, SyncError> {
-        let relay = self.relay.lock().unwrap();
+        let relay = self.relay();
+        let relay = relay.lock().unwrap();
         Ok(LibrarySwitch {
             on: relay.on,
             revision: Some(relay.revision),
@@ -259,7 +274,8 @@ impl McpSyncApi for Api {
         revision: Option<i64>,
     ) -> Result<McpSyncPushResponse, SyncError> {
         let answer = {
-            let mut relay = self.relay.lock().unwrap();
+            let relay = self.relay();
+            let mut relay = relay.lock().unwrap();
             if !relay.on || revision != Some(relay.revision) {
                 return Err(SyncError::Off);
             }
@@ -281,7 +297,8 @@ impl McpSyncApi for Api {
         if let Some(hook) = hook {
             hook().await;
         }
-        let mut relay = self.relay.lock().unwrap();
+        let relay = self.relay();
+        let mut relay = relay.lock().unwrap();
         if !relay.on {
             return Err(SyncError::Off);
         }
@@ -342,7 +359,8 @@ async fn machine_with(
         hub.upsert(input).await.unwrap();
     }
     let api = Arc::new(Api {
-        relay: Arc::clone(relay),
+        relay: Mutex::new(Arc::clone(relay)),
+        user: Mutex::new(USER.to_owned()),
         device: device.to_owned(),
         session: Mutex::new(Some(format!("session {device}"))),
         during_push: Mutex::new(None),
@@ -672,7 +690,7 @@ async fn a_change_another_machine_made_first_is_kept_for_the_person() {
 }
 
 #[tokio::test]
-async fn nothing_is_sent_while_the_switch_is_off_and_another_account_starts_over() {
+async fn nothing_is_sent_while_the_switch_is_off_and_a_new_session_starts_over() {
     let relay = relay();
     let a = machine(&relay, "dev-a").await;
     relay.lock().unwrap().on = false;
@@ -692,12 +710,13 @@ async fn nothing_is_sent_while_the_switch_is_off_and_another_account_starts_over
     assert_eq!(a.sync.sync_now().await.state, McpSyncState::Synced);
     assert_eq!(relay.lock().unwrap().pushes, 1);
 
-    // Another account on this computer: everything is sent to it again,
-    // from its own beginning.
-    *a.api.session.lock().unwrap() = Some("session other".into());
+    // The same account signed in again on this computer: a new session
+    // starts over (it pulls from the beginning), but what this machine holds
+    // of the account is still the account's, so nothing is sent again.
+    *a.api.session.lock().unwrap() = Some("session again".into());
     a.sync.follow_session().await.unwrap();
     assert_eq!(a.sync.sync_now().await.state, McpSyncState::Synced);
-    assert_eq!(relay.lock().unwrap().pushes, 2, "the server went out again");
+    assert_eq!(relay.lock().unwrap().pushes, 1, "nothing went out again");
 }
 
 #[tokio::test]
@@ -949,4 +968,61 @@ async fn a_removal_rein_connect_forged_deletes_nothing() {
     b.sync.sync_now().await;
     assert_eq!(command_of(&b, "github").await.as_deref(), Some("npx"));
     assert_eq!(value_of(&b, "github").await, Some(token("one")));
+}
+
+/// Rule 1 (ADR-136): servers that came from one account never go to
+/// another. Signing this computer in to a second account removes what it
+/// downloaded from the first, values included, and sends only its own
+/// servers; signing back in to the first brings them back.
+#[tokio::test]
+async fn another_account_never_gets_the_first_accounts_servers_or_values() {
+    let first = relay();
+    let a = machine(&first, "dev-a").await;
+    let b = machine(&first, "dev-b").await;
+    // B's github reaches A; A has its own linear.
+    b.hub
+        .upsert(server("github", "npx", Some(token("first"))))
+        .await
+        .unwrap();
+    a.hub
+        .upsert(server("linear", "npx", Some(token("mine"))))
+        .await
+        .unwrap();
+    b.sync.sync_now().await;
+    a.sync.sync_now().await;
+    assert_eq!(value_of(&a, "github").await, Some(token("first")));
+
+    // A signs in to another account, on its own relay.
+    let second = relay();
+    second.lock().unwrap().devices.insert(
+        "dev-a".into(),
+        first.lock().unwrap().devices["dev-a"].clone(),
+    );
+    a.api.sign_in("user-2", &second, "session a/user-2");
+    a.sync.follow_session().await.unwrap();
+    let status = a.sync.sync_now().await;
+    assert_eq!(status.state, McpSyncState::Synced, "{status:?}");
+    // The first account's server and its value are gone from this computer.
+    assert!(a.hub.registry().get("github").await.unwrap().is_none());
+    assert!(!a.secrets.values().contains(&token("first")));
+    // The second account got this computer's own server, and nothing else.
+    {
+        let second = second.lock().unwrap();
+        let names: Vec<&str> = second
+            .entries
+            .values()
+            .map(|(entry, _)| entry.name.as_str())
+            .collect();
+        assert_eq!(names, vec!["linear"]);
+        let stored = format!("{:?}{:?}", second.entries, second.packets);
+        assert!(!stored.contains("github"));
+    }
+
+    // Back to the first account: its servers come back.
+    a.api.sign_in(USER, &first, "session a/user-1 again");
+    a.sync.follow_session().await.unwrap();
+    a.sync.sync_now().await;
+    b.sync.sync_now().await;
+    a.sync.sync_now().await;
+    assert_eq!(value_of(&a, "github").await, Some(token("first")));
 }

@@ -49,6 +49,12 @@ pub struct Meta {
     pub held: bool,
     /// The connect device that wrote the revision held.
     pub from_device: Option<String>,
+    /// The definition or values here came from another machine of the
+    /// account the rows belong to (ADR-136 rule 1). It stays set through
+    /// later edits here: a token that arrived from the account is the
+    /// account's. Signing in to another account removes such a server
+    /// rather than sending it there.
+    pub downloaded: bool,
 }
 
 /// One conflict row.
@@ -75,6 +81,16 @@ pub fn new_edit() -> String {
     uuid::Uuid::now_v7().simple().to_string()
 }
 
+/// What following a new Connect session does ([`SyncStore::follow_plan`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FollowPlan {
+    /// Servers that came from another account: removed, with their secret
+    /// values, before the new account syncs.
+    pub remove: Vec<String>,
+    /// The account stays the same (or this machine signed out).
+    pub same_account: bool,
+}
+
 /// MCP sync's tables.
 #[derive(Clone)]
 pub struct SyncStore {
@@ -85,7 +101,8 @@ const OWNER: &str = "owner";
 const SCHEMA: &str = "schema";
 /// The shape of the tables below. State from another shape (a build of
 /// this feature before it was released) is dropped, never adopted.
-const SCHEMA_VERSION: &str = "2";
+const SCHEMA_VERSION: &str = "3";
+const ACCOUNT: &str = "account";
 const TABLES: [&str; 4] = [
     "mcp_sync_meta",
     "mcp_sync_pending",
@@ -122,7 +139,8 @@ impl SyncStore {
                 changed INTEGER NOT NULL DEFAULT 0,\
                 local_edit TEXT,\
                 held INTEGER NOT NULL DEFAULT 0,\
-                from_device TEXT\
+                from_device TEXT,\
+                downloaded INTEGER NOT NULL DEFAULT 0\
             )",
             "CREATE TABLE IF NOT EXISTS mcp_sync_pending (\
                 server_id TEXT PRIMARY KEY NOT NULL,\
@@ -134,7 +152,8 @@ impl SyncStore {
                 kind TEXT NOT NULL,\
                 record TEXT NOT NULL,\
                 other_server_id TEXT,\
-                created_at TEXT NOT NULL\
+                created_at TEXT NOT NULL,\
+                account TEXT\
             )",
             "CREATE TABLE IF NOT EXISTS mcp_sync_state (\
                 key TEXT PRIMARY KEY NOT NULL,\
@@ -180,28 +199,74 @@ impl SyncStore {
         self.state(OWNER).await
     }
 
-    /// Makes all sync state belong to `session`, starting it over when it
-    /// belonged to another one (or to none: state from before sessions were
-    /// recorded is never adopted). Everything kept for the last session
-    /// goes: the cursor, the pinned keys, what is held as synced, what
-    /// waited, and the name conflicts. A conflict that keeps this machine's
-    /// own edit stays: it is this machine's data, not the account's.
-    /// Returns whether it started over.
-    pub async fn follow(&self, session: Option<&str>) -> Result<bool, RegistryError> {
-        if self.owner().await?.as_deref() == session && session.is_some() {
-            return Ok(false);
+    /// The account the sync rows belong to.
+    pub async fn account(&self) -> Result<Option<String>, RegistryError> {
+        self.state(ACCOUNT).await
+    }
+
+    /// What following `session` of `account` means for the servers here:
+    /// `None` when sync already belongs to it. Otherwise the servers to
+    /// remove first, because they came from another account (ADR-136
+    /// rule 1), and whether the account stays the same.
+    pub async fn follow_plan(
+        &self,
+        session: Option<&str>,
+        account: Option<&str>,
+    ) -> Result<Option<FollowPlan>, RegistryError> {
+        if session.is_some() && self.owner().await?.as_deref() == session {
+            return Ok(None);
         }
+        let held = self.account().await?;
+        // Signed out, or the same account signed in again: what this machine
+        // holds of the account stays the account's.
+        let same = account.is_none() || held.as_deref() == account;
+        let remove = if same {
+            Vec::new()
+        } else {
+            self.metas()
+                .await?
+                .into_values()
+                .filter(|meta| meta.downloaded && !meta.deleted)
+                .map(|meta| meta.server_id)
+                .collect()
+        };
+        Ok(Some(FollowPlan {
+            remove,
+            same_account: same,
+        }))
+    }
+
+    /// Makes all sync state belong to `session` of `account`, after the
+    /// caller removed the servers `plan` named. Every session starts over:
+    /// the cursor, what waited, the name conflicts. Another account (or
+    /// none recorded: state from before accounts were) also drops every
+    /// sync row: the servers left here are this machine's own and go to the
+    /// new account as new. A "changed elsewhere" conflict keeps this
+    /// machine's edit for the account it belongs to, and is shown and
+    /// settled only while that account is signed in. Signing out keeps the
+    /// account, so its servers stay its own.
+    pub async fn follow(
+        &self,
+        session: Option<&str>,
+        account: Option<&str>,
+        plan: &FollowPlan,
+    ) -> Result<(), RegistryError> {
         let mut tx = self.pool.begin().await?;
-        sqlx::query("DELETE FROM mcp_sync_meta")
-            .execute(&mut *tx)
-            .await?;
+        if !plan.same_account {
+            sqlx::query("DELETE FROM mcp_sync_meta")
+                .execute(&mut *tx)
+                .await?;
+        }
         sqlx::query("DELETE FROM mcp_sync_pending")
             .execute(&mut *tx)
             .await?;
         sqlx::query("DELETE FROM mcp_sync_conflicts WHERE kind = 'same_name'")
             .execute(&mut *tx)
             .await?;
-        sqlx::query("DELETE FROM mcp_sync_state WHERE key <> 'schema'")
+        sqlx::query("UPDATE mcp_sync_meta SET held = 0")
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("DELETE FROM mcp_sync_state WHERE key NOT IN ('schema', 'account')")
             .execute(&mut *tx)
             .await?;
         if let Some(session) = session {
@@ -211,8 +276,18 @@ impl SyncStore {
                 .execute(&mut *tx)
                 .await?;
         }
+        if let Some(account) = account {
+            sqlx::query(
+                "INSERT INTO mcp_sync_state (key, value) VALUES (?, ?) \
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            )
+            .bind(ACCOUNT)
+            .bind(account)
+            .execute(&mut *tx)
+            .await?;
+        }
         tx.commit().await?;
-        Ok(true)
+        Ok(())
     }
 
     /// The pull cursor.
@@ -250,6 +325,7 @@ impl SyncStore {
             local_edit: row.try_get("local_edit")?,
             held: row.try_get::<i64, _>("held")? != 0,
             from_device: row.try_get("from_device")?,
+            downloaded: row.try_get::<i64, _>("downloaded")? != 0,
         })
     }
 
@@ -277,13 +353,13 @@ impl SyncStore {
         sqlx::query(
             "INSERT INTO mcp_sync_meta \
                 (server_id, revision, version, edit_id, deleted, changed, local_edit, held, \
-                 from_device) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) \
+                 from_device, downloaded) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
              ON CONFLICT(server_id) DO UPDATE SET revision = excluded.revision, \
                 version = excluded.version, edit_id = excluded.edit_id, \
                 deleted = excluded.deleted, changed = excluded.changed, \
                 local_edit = excluded.local_edit, held = excluded.held, \
-                from_device = excluded.from_device",
+                from_device = excluded.from_device, downloaded = excluded.downloaded",
         )
         .bind(&meta.server_id)
         .bind(meta.revision)
@@ -294,6 +370,7 @@ impl SyncStore {
         .bind(&meta.local_edit)
         .bind(i64::from(meta.held))
         .bind(&meta.from_device)
+        .bind(i64::from(meta.downloaded))
         .execute(&self.pool)
         .await?;
         Ok(())
@@ -329,6 +406,7 @@ impl SyncStore {
                     local_edit: Some(new_edit()),
                     held: false,
                     from_device: None,
+                    downloaded: false,
                 })
                 .await
             }
@@ -381,9 +459,15 @@ impl SyncStore {
 
     /// Every open conflict, newest first.
     pub async fn conflicts(&self) -> Result<Vec<ConflictRow>, RegistryError> {
-        let rows = sqlx::query("SELECT * FROM mcp_sync_conflicts ORDER BY created_at DESC, id")
-            .fetch_all(&self.pool)
-            .await?;
+        // Only the signed-in account's: another account's kept edit stays
+        // here, inert, until that account is signed in again.
+        let rows = sqlx::query(
+            "SELECT * FROM mcp_sync_conflicts \
+              WHERE account IS (SELECT value FROM mcp_sync_state WHERE key = 'account') \
+              ORDER BY created_at DESC, id",
+        )
+        .fetch_all(&self.pool)
+        .await?;
         rows.iter()
             .map(|row| {
                 let kind = match row.try_get::<String, _>("kind")?.as_str() {
@@ -410,8 +494,9 @@ impl SyncStore {
         };
         sqlx::query(
             "INSERT INTO mcp_sync_conflicts \
-                (id, server_id, kind, record, other_server_id, created_at) \
-             VALUES (?, ?, ?, ?, ?, ?) \
+                (id, server_id, kind, record, other_server_id, created_at, account) \
+             VALUES (?, ?, ?, ?, ?, ?, \
+                (SELECT value FROM mcp_sync_state WHERE key = 'account')) \
              ON CONFLICT(id) DO UPDATE SET record = excluded.record, \
                 other_server_id = excluded.other_server_id",
         )
