@@ -338,7 +338,7 @@
     "description": "Un proyecto es una carpeta en {{host}}. Los hilos que inicies ahí aparecen debajo.",
     "descriptionNoHost": "Un proyecto es una carpeta en un host. Los hilos que inicies ahí aparecen debajo.",
     "computerOffline": "Sin conexión ahora",
-    "computerLocked": "Se queda en este ordenador mientras se añade un proyecto aquí.",
+    "background": "Seguir en segundo plano",
     "interrupted": "{{host}} no está conectado. Lo que se inició allí sigue en marcha y un aviso dirá cómo terminó cuando vuelva.",
     "howTo": "Cómo añadir el proyecto",
     "modes": {
@@ -387,7 +387,6 @@
     "addFailed": "No se pudo añadir el proyecto",
     "clone": {
       "advanced": "Avanzado",
-      "background": "Seguir en segundo plano",
       "cancel": "Cancelar clonación",
       "retry": "Reintentar",
       "barLabel": "Clonando {{name}}",

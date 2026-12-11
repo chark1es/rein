@@ -44,6 +44,7 @@ import { CloneProgress } from "./CloneProgress";
 import {
   cancelClone,
   cloneDialogShown,
+  detachClone,
   forgetClone,
   loadProjectSettings,
   startClone,
@@ -309,6 +310,21 @@ export function AddProjectDialog() {
     if (!open) detachImport();
   }, [open]);
 
+  // Another computer, chosen here or brought to the front under the dialog,
+  // detaches the work in flight whatever was showing (ADR-134 rule 4): it
+  // goes on, ends in a notice, and the dialog shows the new computer's form.
+  const shownOn = useRef(focus);
+  useEffect(() => {
+    if (shownOn.current === focus) return;
+    shownOn.current = focus;
+    if (!open) return;
+    opening.current += 1;
+    setBusy(false);
+    setProblem(null);
+    detachImport();
+    detachClone();
+  }, [open, focus]);
+
   // Another computer chosen while the dialog is open has its own clone folder.
   const settingsHost = useRef(localHostId);
   useEffect(() => {
@@ -364,19 +380,23 @@ export function AddProjectDialog() {
       : null;
 
   const offline = connection !== "online" || !localHostId;
-  // Work started here waits on the dialog's computer. While that computer
-  // is away nothing here waits on it (ADR-134): the work is shown as
-  // interrupted and the computer choice is free; its next handshake reads
-  // the work again, and its end comes as a notice.
-  const working = busy || importStarting || importRunning || watched?.state === "running";
+  // The dialog's own work, from its submit until it ends or is detached
+  // (ADR-134 rule 4). While it runs, or while a shown clone's result waits
+  // for Close or Try again, the dialog shows that work only: no way to add
+  // and no computer choice. While its computer is away nothing here waits on
+  // it: the work is shown as interrupted, with the computer choice; its next
+  // handshake reads the work again, and its end comes as a notice.
+  const importing = importStarting || importRunning;
+  const working = busy || importing || watched?.state === "running";
   const interrupted = offline && working;
+  const occupied = working || showingClone;
+  const view: Mode | "cloning" = showingClone ? "cloning" : importing ? "import" : mode;
   const ready =
     !offline &&
     (mode === "import"
       ? importSelected > 0 && !importStarting && !importRunning
       : mode === "clone"
         ? !busy &&
-          !showingClone &&
           url.trim().length > 0 &&
           (advanced ? Boolean(listing) && cloneName.length > 0 : true)
         : !busy &&
@@ -468,8 +488,8 @@ export function AddProjectDialog() {
 
   const openName = listing?.path.split(/[\\/]/).filter(Boolean).pop();
   const submitLabel =
-    mode === "import"
-      ? importStarting || importRunning
+    view === "import"
+      ? importing
         ? t("addProject.submit.importing")
         : importSelected > 0
           ? t("addProject.submit.importCount", { count: importSelected })
@@ -503,14 +523,12 @@ export function AddProjectDialog() {
               ? t("addProject.description", { host: hostName })
               : t("addProject.descriptionNoHost")}
           </DialogDescription>
-          {/* While the computer a shown clone runs on is away, another can
-              be chosen: the clone goes on in a toast (ADR-134). */}
-          {many && (!showingClone || interrupted) ? (
-            <AddProjectMachine locked={!offline && (busy || importStarting || importRunning)} />
-          ) : null}
+          {/* While its computer is away, another can be chosen: the work
+              goes on and ends in a notice (ADR-134). */}
+          {many && (!occupied || interrupted) ? <AddProjectMachine /> : null}
         </DialogHeader>
         <DialogBody>
-          {showingClone ? null : (
+          {occupied ? null : (
             <RadioGroup
               className="q-addp-modes"
               aria-label={t("addProject.howTo")}
@@ -543,11 +561,13 @@ export function AddProjectDialog() {
             </RadioGroup>
           )}
 
-          {mode === "import" ? (
+          {view === "cloning" ? (
+            watched ? (
+              <CloneProgress clone={watched} home={home} />
+            ) : null
+          ) : view === "import" ? (
             <ImportPanel machine={importMachine} />
-          ) : showingClone && watched ? (
-            <CloneProgress clone={watched} home={home} />
-          ) : mode === "clone" ? (
+          ) : view === "clone" ? (
             <>
               <label className="q-addp-field">
                 <span className="lab">{t("fields.repository")}</span>
@@ -602,7 +622,7 @@ export function AddProjectDialog() {
             </>
           ) : (
             <>
-              {mode === "new" ? (
+              {view === "new" ? (
                 <label className="q-addp-field">
                   <span className="lab">{t("fields.name")}</span>
                   <input
@@ -623,7 +643,7 @@ export function AddProjectDialog() {
               ) : null}
 
               <div className="q-addp-field">
-                <span className="lab">{t(`addProject.folderLabel.${mode}`)}</span>
+                <span className="lab">{t(`addProject.folderLabel.${view}`)}</span>
                 <FolderBrowser
                   listing={listing}
                   loading={browser.loading}
@@ -632,7 +652,7 @@ export function AddProjectDialog() {
                 />
               </div>
 
-              {mode === "new" ? (
+              {view === "new" ? (
                 <label className="q-addp-check">
                   <input
                     type="checkbox"
@@ -673,7 +693,7 @@ export function AddProjectDialog() {
                   closeAddProject();
                 }}
               >
-                {t("addProject.clone.background")}
+                {t("addProject.background")}
               </Button>
               <Button variant="destructive" onClick={() => void cancelClone(watched.clone_id)}>
                 {t("addProject.clone.cancel")}
@@ -695,7 +715,8 @@ export function AddProjectDialog() {
           ) : (
             <>
               <Button variant="ghost" onClick={closeAddProject}>
-                {t("common:cancel")}
+                {/* Closing detaches a running import; its end is a notice. */}
+                {importing ? t("addProject.background") : t("common:cancel")}
               </Button>
               <Button onClick={() => void submit()} disabled={!ready}>
                 {submitLabel}
@@ -712,11 +733,10 @@ export function AddProjectDialog() {
  * Which computer the project is added on, while more than one is connected
  * (ADR-134). Choosing another brings it to the front at once; the folders
  * below are then that computer's, and a thread open underneath opens again
- * once the dialog closes. While an add, clone or import started here is in
- * flight it is `locked`: the dialog belongs to that computer until the work
- * ends or the dialog closes.
+ * once the dialog closes. It is not offered while work started here runs on
+ * a connected computer (rule 4).
  */
-function AddProjectMachine({ locked }: { locked: boolean }) {
+function AddProjectMachine() {
   const { t } = useTranslation("dialogs");
   const focus = useApp((state) => state.focus);
   const names = useApp((state) => state.machines);
@@ -750,14 +770,12 @@ function AddProjectMachine({ locked }: { locked: boolean }) {
         side="bottom"
         align="start"
         triggerClassName="q-model -ms-1.5"
-        disabled={locked}
         onChange={(value) => {
           // The dialog needs that computer's folders now; a thread open
           // underneath opens again when the dialog closes.
-          if (!locked && value !== "" && value !== focus) moveFrontNow(value, { park: true });
+          if (value !== "" && value !== focus) moveFrontNow(value, { park: true });
         }}
       />
-      {locked ? <span className="q-faint text-xs">{t("addProject.computerLocked")}</span> : null}
     </div>
   );
 }

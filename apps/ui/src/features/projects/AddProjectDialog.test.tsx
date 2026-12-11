@@ -33,6 +33,23 @@ const appState: {
   connection: { status: "online" },
 };
 
+/** A run the dialog started, still going. */
+const RUN = {
+  import_id: "imp_1",
+  running: true,
+  projects_done: 0,
+  projects_total: 1,
+  conversations_done: 3,
+  conversations_total: 9,
+  imported: 3,
+  skipped: 0,
+  failed: 0,
+  current_project: "api",
+  warnings: [],
+  finished_at: null,
+};
+
+// Every opening starts with no run of its own (ADR-134).
 const importState: {
   machine: string | null;
   selected: string[];
@@ -41,21 +58,8 @@ const importState: {
 } = {
   machine: "local",
   selected: ["path:/code/api"],
-  starting: true,
-  progress: {
-    import_id: "imp_1",
-    running: true,
-    projects_done: 0,
-    projects_total: 1,
-    conversations_done: 3,
-    conversations_total: 9,
-    imported: 3,
-    skipped: 0,
-    failed: 0,
-    current_project: "api",
-    warnings: [],
-    finished_at: null,
-  },
+  starting: false,
+  progress: null,
 };
 
 const cloneState: {
@@ -72,6 +76,10 @@ const clones = vi.hoisted(() => ({
   startClone: vi.fn(async () => ({ error: "nope" })),
   cancelClone: vi.fn(async () => undefined),
   forgetClone: vi.fn(),
+  // The store lets go of the shown clone (cloneStore test).
+  detachClone: vi.fn(() => {
+    cloneState.watching = null;
+  }),
 }));
 
 function running(patch: Partial<ProjectClone> = {}): ProjectClone {
@@ -105,6 +113,7 @@ vi.mock("./cloneStore", async (importOriginal) => {
     startClone: clones.startClone,
     cancelClone: clones.cancelClone,
     forgetClone: clones.forgetClone,
+    detachClone: clones.detachClone,
     cloneDialogShown: vi.fn(),
     loadClones: vi.fn(async () => undefined),
     loadProjectSettings: vi.fn(async () => undefined),
@@ -150,11 +159,17 @@ vi.mock("./store", () => ({
   browseDirectories: projectsStore.browseDirectories,
 }));
 
-const imports = vi.hoisted(() => ({ startImport: vi.fn(async () => {}) }));
+const imports = vi.hoisted(() => ({
+  startImport: vi.fn(async () => {}),
+  // The store lets go of the dialog's run (importStore test).
+  detachImport: vi.fn(() => {
+    Object.assign(importState, { progress: null, starting: false });
+  }),
+}));
 
 vi.mock("./importStore", () => ({
   useImportState: (selector: (state: typeof importState) => unknown) => selector(importState),
-  detachImport: vi.fn(),
+  detachImport: imports.detachImport,
   startImport: imports.startImport,
 }));
 
@@ -183,14 +198,20 @@ beforeEach(() => {
 });
 
 describe("AddProjectDialog", () => {
-  it("shows the import status instead of a spinner while a run is going", () => {
-    render(<AddProjectDialog />);
-
-    fireEvent.click(screen.getByRole("radio", { name: /Import/ }));
-
-    expect(screen.getByTestId("import-panel")).toBeDefined();
-    expect(screen.getByRole("button", { name: "Importing…" })).toBeDefined();
-    expect(document.querySelector(".animate-spin")).toBeNull();
+  it("shows only the import while its run is going, with no spinner", () => {
+    const before = { ...importState };
+    Object.assign(importState, { starting: true, progress: RUN });
+    try {
+      render(<AddProjectDialog />);
+      // The run's own view; no other way to add is offered (ADR-134 rule 4).
+      expect(screen.getByTestId("import-panel")).toBeDefined();
+      expect(screen.queryByRole("radio")).toBeNull();
+      expect(screen.getByRole("button", { name: "Importing…" })).toBeDefined();
+      expect(screen.getByRole("button", { name: "Continue in background" })).toBeDefined();
+      expect(document.querySelector(".animate-spin")).toBeNull();
+    } finally {
+      Object.assign(importState, before);
+    }
   });
 
   it("imports on the dialog's computer and counts no other computer's selection (ADR-134)", async () => {
@@ -237,24 +258,23 @@ describe("the dialog's computer while work is in flight (ADR-134)", () => {
   const picker = () =>
     document.querySelector<HTMLButtonElement>('[data-picker="computer"]') as HTMLButtonElement;
 
-  it("locks the computer choice while an import started here runs", () => {
+  it("offers no computer and no other way to add while an import started here runs", () => {
     const before = { ...importState };
     const beforeApp = { ...appState };
     two();
-    Object.assign(importState, { machine: "mac", starting: false });
+    Object.assign(importState, { machine: "mac", starting: false, progress: RUN });
     try {
       render(<AddProjectDialog />);
-      expect(picker().disabled).toBe(true);
-      expect(
-        screen.getByText("Stays on this computer while a project is being added here."),
-      ).toBeDefined();
+      expect(picker()).toBeNull();
+      expect(screen.queryByRole("radio")).toBeNull();
+      expect(screen.getByTestId("import-panel").dataset.machine).toBe("mac");
     } finally {
       Object.assign(importState, before);
       Object.assign(appState, beforeApp);
     }
   });
 
-  it("locks the computer choice while a clone started here is being sent, and frees it after", async () => {
+  it("offers no Import while a clone's start has not answered, and shows its failure in the dialog", async () => {
     const before = { ...importState };
     const beforeApp = { ...appState };
     two();
@@ -267,14 +287,21 @@ describe("the dialog's computer while work is in flight (ADR-134)", () => {
     );
     try {
       render(<AddProjectDialog />);
-      expect(picker().disabled).toBe(false);
+      expect(picker()).not.toBeNull();
       fireEvent.click(screen.getByRole("radio", { name: /Clone repository/ }));
       fireEvent.change(screen.getByRole("textbox", { name: "Repository" }), {
         target: { value: "acme/api" },
       });
       fireEvent.click(screen.getByRole("button", { name: "Clone" }));
-      await waitFor(() => expect(picker().disabled).toBe(true));
-      await act(async () => answer({ error: "nope" }));
+      await waitFor(() => expect(clones.startClone).toHaveBeenCalledTimes(1));
+      // Before the reply: only the clone, no Import to cover it and no
+      // computer to move to.
+      expect(screen.queryByRole("radio", { name: /Import/ })).toBeNull();
+      expect(picker()).toBeNull();
+      expect(screen.queryByTestId("import-panel")).toBeNull();
+      await act(async () => answer({ error: "repository not found" }));
+      expect(screen.getByRole("alert").textContent).toContain("repository not found");
+      expect(screen.getByRole("radio", { name: /Import/ })).toBeDefined();
       expect(picker().disabled).toBe(false);
     } finally {
       Object.assign(importState, before);
@@ -293,7 +320,7 @@ describe("work on a computer that went away (ADR-134)", () => {
       machines: { mac: { name: "Mac" }, studio: { name: "Studio" } },
       connection: { status: "reconnecting" },
     });
-    Object.assign(importState, { machine: "mac", starting: false });
+    Object.assign(importState, { machine: "mac", starting: false, progress: RUN });
     try {
       render(<AddProjectDialog />);
       const picker = document.querySelector<HTMLButtonElement>('[data-picker="computer"]');
@@ -303,6 +330,51 @@ describe("work on a computer that went away (ADR-134)", () => {
           "Mac is not connected. What was started there goes on, and a notice says how it ended once it is back.",
         ),
       ).toBeDefined();
+    } finally {
+      Object.assign(importState, before);
+      Object.assign(appState, beforeApp);
+    }
+  });
+
+  it("detaches an import when the dialog moves to another computer, and is free back on its own", async () => {
+    // Import on the Mac; the Mac drops; the Studio is chosen; the Mac comes
+    // back and is chosen again before the import ends.
+    const before = { ...importState };
+    const beforeApp = { ...appState, connection: { ...appState.connection } };
+    Object.assign(appState, {
+      focus: "mac",
+      elsewhere: { studio: {} },
+      machines: { mac: { name: "Mac" }, studio: { name: "Studio" } },
+      connection: { status: "reconnecting" },
+    });
+    Object.assign(importState, { machine: "mac", starting: false, progress: RUN });
+    const { moveFrontNow } = await import("@/lib/store/appStore");
+    const picker = () =>
+      document.querySelector<HTMLButtonElement>('[data-picker="computer"]') as HTMLButtonElement;
+    try {
+      const view = render(<AddProjectDialog />);
+      expect(screen.getByTestId("import-panel").dataset.machine).toBe("mac");
+      expect(screen.queryByRole("radio")).toBeNull();
+      fireEvent.pointerDown(picker(), { button: 0, pointerType: "mouse" });
+      fireEvent.click(await screen.findByRole("menuitemradio", { name: /Studio/ }));
+      expect(moveFrontNow).toHaveBeenCalledWith("studio", { park: true });
+      Object.assign(appState, {
+        focus: "studio",
+        elsewhere: { mac: {} },
+        connection: { status: "online" },
+      });
+      view.rerender(<AddProjectDialog />);
+      expect(imports.detachImport).toHaveBeenCalledTimes(1);
+      expect(screen.getByRole("radio", { name: /Open folder/ })).toBeDefined();
+
+      // Back on the Mac while its import still runs there: the Mac's
+      // ordinary form, with the computer choice free.
+      Object.assign(appState, { focus: "mac", elsewhere: { studio: {} } });
+      Object.assign(importState, { machine: "mac" });
+      view.rerender(<AddProjectDialog />);
+      expect(screen.getByRole("radio", { name: /Open folder/ })).toBeDefined();
+      expect(picker().disabled).toBe(false);
+      expect(screen.queryByRole("button", { name: "Importing…" })).toBeNull();
     } finally {
       Object.assign(importState, before);
       Object.assign(appState, beforeApp);
@@ -331,15 +403,15 @@ describe("work on a computer that went away (ADR-134)", () => {
       fireEvent.click(await screen.findByRole("menuitemradio", { name: /Studio/ }));
       expect(moveFrontNow).toHaveBeenCalledWith("studio", { park: true });
 
-      // The store detaches the clone (cloneStore test); the dialog is the
+      // The dialog detaches the clone on the computer change; it is the
       // Studio's form.
       Object.assign(appState, {
         focus: "studio",
         elsewhere: { mac: {} },
         connection: { status: "online" },
       });
-      cloneState.watching = null;
       view.rerender(<AddProjectDialog />);
+      expect(clones.detachClone).toHaveBeenCalledTimes(1);
       expect(screen.queryByRole("progressbar")).toBeNull();
       expect(screen.getByRole("radio", { name: /Clone repository/ })).toBeDefined();
       expect(screen.getByText(/A project is a folder on Studio\./)).toBeDefined();
@@ -393,12 +465,12 @@ describe("each opening's own requests (ADR-134)", () => {
       appState.ui.addProjectOpen = true;
       view.rerender(<AddProjectDialog />);
       cloneFrom("acme/web");
-      await waitFor(() => expect(picker().disabled).toBe(true));
+      await waitFor(() => expect(picker()).toBeNull());
 
       // The Mac's refusal is a notice; the Studio's opening stays busy and
       // shows no Mac error.
       await act(async () => mac.resolve({ error: "mac refused" }));
-      expect(picker().disabled).toBe(true);
+      expect(picker()).toBeNull();
       expect(screen.queryByRole("alert")).toBeNull();
       expect(pushToast).toHaveBeenCalledWith(
         expect.objectContaining({ title: "Could not clone api", description: "mac refused" }),

@@ -333,7 +333,7 @@
     "description": "A project is a folder on {{host}}. Threads you start there are listed under it.",
     "descriptionNoHost": "A project is a folder on a host. Threads you start there are listed under it.",
     "computerOffline": "Offline right now",
-    "computerLocked": "Stays on this computer while a project is being added here.",
+    "background": "Continue in background",
     "interrupted": "{{host}} is not connected. What was started there goes on, and a notice says how it ended once it is back.",
     "howTo": "How to add the project",
     "modes": {
@@ -382,7 +382,6 @@
     "addFailed": "Could not add the project",
     "clone": {
       "advanced": "Advanced",
-      "background": "Continue in background",
       "cancel": "Cancel clone",
       "retry": "Try again",
       "barLabel": "Cloning {{name}}",

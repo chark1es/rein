@@ -15,8 +15,9 @@
  * Its end is handled here, once, whatever is mounted: the project joins its
  * computer's list, and a clone this view started gets its toast, with
  * "Start a thread" when it was started for one. The Add project dialog
- * shows only the clone it started itself while it stays open; closing it
- * detaches the clone, and no later dialog takes it up again. Frames sent
+ * shows only the clone it started itself while it stays open on that
+ * computer; closing it or choosing another computer detaches the clone, and
+ * no later dialog takes it up again. Frames sent
  * while a computer was away are lost, so each (re)connect of a computer
  * this view follows clones on reads its list again: a clone that ended
  * meanwhile ends here once, and one it no longer has is dropped.
@@ -305,13 +306,25 @@ export async function loadClones(machine?: MachineKey | null): Promise<void> {
 
 /**
  * The Add project dialog opened or closed (ADR-134). Each opening starts
- * with no clone shown; closing detaches the one it showed, and every running
- * clone of this view shows its progress in a toast.
+ * with no clone shown; closing detaches the one it showed.
  */
 export function cloneDialogShown(open: boolean): void {
   if (open === dialog.open) return;
   dialog = { open, session: dialog.session + 1 };
-  if (open) return;
+  if (!open) release();
+}
+
+/**
+ * The open dialog moved to another computer (ADR-134 rule 4): the clone it
+ * shows, and one whose start has not answered yet, go on without it.
+ */
+export function detachClone(): void {
+  dialog = { ...dialog, session: dialog.session + 1 };
+  release();
+}
+
+/** No clone is shown: every running clone of this view shows its progress in a toast, and ends in one. */
+function release(): void {
   if (state.watching !== null) set({ watching: null });
   for (const clone of Object.values(state.clones)) syncToast(clone);
 }
@@ -423,9 +436,7 @@ let seen: { focus: unknown; elsewhere: unknown } | null = null;
  * Keeps this view's clones with their computers (ADR-134). One that is no
  * longer connected takes its clones with it: the dialog stops showing one
  * and its toast goes, rather than waiting for an end that will never be
- * heard. The dialog shows a clone only while it is on the clone's computer:
- * another computer chosen there (while the clone's is away) detaches the
- * clone, which goes on in a toast and ends in one.
+ * heard.
  */
 function followComputers(): void {
   if (mine.size === 0) return;
@@ -434,12 +445,6 @@ function followComputers(): void {
   seen = { focus: app.focus, elsewhere: app.elsewhere };
   const connected = new Set(connectedMachines(app));
   dropClones([...mine].filter(([, own]) => !connected.has(own.machine)).map(([id]) => id));
-  const watched = state.watching;
-  const own = watched === null ? undefined : mine.get(watched);
-  if (watched === null || !own || own.machine === frontMachine(app)) return;
-  set({ watching: null });
-  const clone = state.clones[watched];
-  if (clone) syncToast(clone);
 }
 
 /** Stops following clones whose end will never be heard: out of the list, the dialog and the toasts. */

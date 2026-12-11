@@ -328,7 +328,7 @@
     "description": "项目是 {{host}} 上的一个文件夹。在那里开始的对话会列在它下面。",
     "descriptionNoHost": "项目是主机上的一个文件夹。在那里开始的对话会列在它下面。",
     "computerOffline": "目前离线",
-    "computerLocked": "在这里添加项目期间，会一直使用这台电脑。",
+    "background": "在后台继续",
     "interrupted": "{{host}} 未连接。在那里开始的操作仍在继续，重新连接后会通知结果。",
     "howTo": "如何添加项目",
     "modes": {
@@ -377,7 +377,6 @@
     "addFailed": "无法添加项目",
     "clone": {
       "advanced": "高级",
-      "background": "在后台继续",
       "cancel": "取消克隆",
       "retry": "重试",
       "barLabel": "正在克隆 {{name}}",
