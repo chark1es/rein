@@ -5,8 +5,8 @@
  * dead spot, neither, is a title bar that will not drag there. This renders
  * the real app in Chromium as the Windows and Linux shell lays it out
  * (`data-chrome="controls"`), visits every screen, sidebar open and
- * collapsed, at the default and the smallest window, with and without a
- * notice as the first row, and asks `elementFromPoint` along three lines
+ * collapsed, at the default window (and the ones that change shape at the
+ * smallest), with and without a notice as the first row, and asks `elementFromPoint` along three lines
  * across the top row what a press there lands on: just under the window's
  * edge, and the middle and bottom of the shortest first row (the 44 px
  * phone-style bar some pages keep on desktop; the others are 60 px).
@@ -55,10 +55,19 @@ const SCREENS: Screen[] = [
   { name: "computers", path: "/hosts" },
 ];
 
-/** The default window, and the smallest the shell allows (tauri.conf.json). */
+/**
+ * The default window with every screen, and the smallest the shell allows
+ * (tauri.conf.json) with the screens whose top row changes shape there: a
+ * page header's actions take a second row, a thread header and the panel
+ * beside it narrow.
+ */
 const WINDOWS = [
-  { width: 1280, height: 800 },
-  { width: 960, height: 600 },
+  { width: 1280, height: 800, screens: null },
+  {
+    width: 960,
+    height: 600,
+    screens: ["thread", "right panel beside a thread", "pull requests", "usage", "Settings"],
+  },
 ];
 
 /** A run of samples on one line that land on neither a drag region nor a control. */
@@ -178,12 +187,12 @@ sweepOrSkip("the Windows and Linux title bar", () => {
 
   it("drags or reaches a control from every point of the top row, on every screen", async () => {
     const found: string[] = [];
-    for (const size of WINDOWS) {
+    for (const { screens, ...size } of WINDOWS) {
       const context = await app.browser.newContext({ viewport: size });
       const page = await context.newPage();
       await open(page, "/");
       let clean = true;
-      for (const screen of SCREENS) {
+      for (const screen of SCREENS.filter((s) => !screens || screens.includes(s.name))) {
         await open(page, screen.path, clean);
         clean = !screen.setup && !screen.path.includes("?");
         await answerNotices(page);
