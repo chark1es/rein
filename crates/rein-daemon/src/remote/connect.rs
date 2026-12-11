@@ -1428,6 +1428,19 @@ impl RemoteLimits for ConnectClient {
     }
 }
 
+/// A skill sync failure as the skill service reads it: the account's sync
+/// switch being off is its own state (ADR-135), anything else is "offline".
+fn skill_sync_error(error: &anyhow::Error) -> rein_skills::SkillError {
+    let off = error
+        .downcast_ref::<ConnectStatusError>()
+        .is_some_and(|status| status.code() == Some(rein_protocol::LIBRARY_SYNC_OFF));
+    if off {
+        rein_skills::SkillError::SyncOff
+    } else {
+        rein_skills::SkillError::Sync(error.to_string())
+    }
+}
+
 #[async_trait::async_trait]
 impl rein_skills::SkillSyncApi for ConnectClient {
     async fn push(
@@ -1436,7 +1449,7 @@ impl rein_skills::SkillSyncApi for ConnectClient {
     ) -> std::result::Result<rein_protocol::SkillSyncPushResponse, rein_skills::SkillError> {
         self.skills_push(&request)
             .await
-            .map_err(|error| rein_skills::SkillError::Sync(error.to_string()))
+            .map_err(|error| skill_sync_error(&error))
     }
 
     async fn pull(
@@ -1445,7 +1458,7 @@ impl rein_skills::SkillSyncApi for ConnectClient {
     ) -> std::result::Result<rein_protocol::SkillSyncPullResponse, rein_skills::SkillError> {
         self.skills_pull(&request)
             .await
-            .map_err(|error| rein_skills::SkillError::Sync(error.to_string()))
+            .map_err(|error| skill_sync_error(&error))
     }
 
     fn signed_in(&self) -> bool {
@@ -1501,6 +1514,23 @@ mod tests {
         let bytes = URL_SAFE_NO_PAD.decode(signature).unwrap();
         let signature: [u8; 64] = bytes.try_into().unwrap();
         DeviceIdentity::verify(&identity.public(), canonical.as_bytes(), &signature).unwrap();
+    }
+
+    #[test]
+    fn sync_off_on_the_account_is_its_own_skill_state() {
+        let off = anyhow::Error::from(ConnectStatusError::for_test(
+            403,
+            Some(rein_protocol::LIBRARY_SYNC_OFF),
+        ));
+        assert!(matches!(
+            skill_sync_error(&off),
+            rein_skills::SkillError::SyncOff
+        ));
+        let disabled = anyhow::Error::from(ConnectStatusError::for_test(403, Some("host_disabled")));
+        assert!(matches!(
+            skill_sync_error(&disabled),
+            rein_skills::SkillError::Sync(_)
+        ));
     }
 
     #[test]

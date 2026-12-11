@@ -3,6 +3,41 @@
 All notable changes to rein are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses semantic versioning.
 
+## Unreleased
+
+### Added
+
+- **Skills reach your other computers within seconds.** rein-connect now tells your other
+  computers the moment one of them pushes a skill change, and they fetch it at once instead of
+  on their next five-minute check. A hand edit or `npx skills update` is noticed about a second
+  later instead of within 30 seconds. With both computers online, a change usually shows on the
+  other one in about two seconds, and its Skills page says "Synced just now".
+- **On and off sync too.** Turning a skill off on one computer turns it off on the others, and a
+  skill you turned off is not installed on a computer that gets it for the first time. The latest
+  choice wins. A harness a computer does not have is remembered there.
+- **One switch for it all.** Settings → Account → **Sync skills and MCP servers** turns sync on
+  or off for your whole account (on by default). While it is off nothing is sent or fetched, and
+  each computer keeps the skills it has.
+
+### Changed
+
+- **A secret in one skill no longer stops sync.** That skill stays on the computer it is on, the
+  status line names it and the file and line to fix, and every other skill still syncs both ways.
+- **The skills CLI's folder gets the synced version.** A skill folder rein did not make (the one
+  `npx skills add` keeps in `~/.agents/skills`, or your own) is brought up to the version another
+  computer synced, as long as nobody changed it on this computer. A folder you edited, or one
+  with more in it (a `.git`), is left alone. See [docs/skills.md](docs/skills.md) (ADR-135).
+
+### Fixed
+
+- **The docs said rein-connect never decrypts skills.** It stores them encrypted at rest but opens
+  them to hand them to your other computers; ADR-035 now says so.
+
+### Needs
+
+- The relay change needs the next release deployed to rein-connect before computers get the
+  instant notices and the switch. Until then they sync every five minutes, as before.
+
 ## 2.5.0 — 2026-12-10
 
 The desktop app loses its separate title bar and looks and moves like T3 Code. Agents can show

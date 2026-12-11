@@ -1109,11 +1109,11 @@ Installs are copies, not symlinks, because the `.rein-managed` marker must trave
 
 **Status:** Accepted
 
-Skill sync reuses rein-connect as a per-user mailbox, not as an authority. Each push carries the full bundle and a Lamport-style version vector keyed by the registry's stable machine id. The registry's monotonic `revision` is that machine's clock, so two machines cannot silently reuse a counter. Bundles are validated (`SkillBundle::from_wire`) and must hash to the advertised version before the relay stores anything; the relay never decrypts them.
+Skill sync reuses rein-connect as a per-user mailbox, not as an authority. Each push carries the full bundle and a Lamport-style version vector keyed by the registry's stable machine id. The registry's monotonic `revision` is that machine's clock, so two machines cannot silently reuse a counter. Bundles are validated (`SkillBundle::from_wire`) and must hash to the advertised version before the relay stores anything. The relay seals each bundle with its own key and opens it again to answer a pull, so rein-connect can read skill contents; the encryption protects a database dump, not the bundle from the relay. (Corrected by ADR-135: this paragraph used to say the relay never decrypts bundles. MCP secrets, which need more, sync end to end under ADR-136.)
 
 Rows are envelope-encrypted at rest with the connect KEK and an AAD binding `user_id`, `skill_id` and `version`. Metadata (name, description, version, vector, ETag) stays plaintext so the relay can compare causality without reading skill contents. A push uses the server's stored vector: a dominating incoming vector wins, a dominated incoming vector is rejected with a conflict row, and concurrent vectors use `updated_at` as last-writer-wins while recording a conflict on the relay. A daemon whose push is rejected also records a local conflict pointing at its still-stored losing bundle, so the user can restore it; the winner has no equivalent local candidate and keeps the relay-side conflict row. The server returns an opaque cursor derived from a per-user sequence assigned at commit under a clock-row lock; a pull returns rows after that cursor, including tombstones. The sequence cannot be overtaken by a concurrent push that started earlier but commits later, so a pull never resumes past an entry it has not seen. Conflicts are visible until the user resolves one by keeping local, keeping remote or keeping both (the last renames the candidate).
 
-Before the first byte leaves the machine the daemon scans the exact bundle for private keys, cloud and provider tokens, JWTs and credential assignments. A finding blocks the sync with `Blocked` state and a file/line hint; it is a successful, visible refusal rather than a transport error. The tradeoff is a deliberately noisy scanner and a relay that stores opaque bytes, which is the correct bias for a feature whose whole purpose is moving text between machines.
+Before the first byte leaves the machine the daemon scans the exact bundle for private keys, cloud and provider tokens, JWTs and credential assignments. A finding keeps that skill on the machine with `Blocked` state and a file/line hint; it is a successful, visible refusal rather than a transport error. (Since ADR-135 a finding holds back only the skill it is in; the rest still push and pull.) The tradeoff is a deliberately noisy scanner and a relay that stores opaque bytes, which is the correct bias for a feature whose whole purpose is moving text between machines.
 
 ## ADR-036: MCP is implemented in-tree, with `server__tool` names and deterministic collisions
 
@@ -8641,7 +8641,8 @@ ran only from a button.
 - A skill whose shared folder the skills CLI owns can be older than the registry after another
   computer pushed a newer version: rein does not write into that folder, the row shows the older
   version as needing attention, and `npx skills update` (or keeping rein's version in a
-  duplicate) settles it.
+  duplicate) settles it. (Changed by ADR-135: a folder nobody changed since rein last saw it
+  agree with the registry is now brought to the synced version.)
 - Managed mode (ADR-076) stays Labs-only and unchanged in scope; its sweep reads ownership from
   the placements and treats a link into the shared folder of a registry skill as rein's.
 
@@ -8841,3 +8842,77 @@ idle, although ADR-127 gave it `next_deadline`.
   once, batched presence, the daemon's stat-gated session poll), each because it changed timing
   or codes a client or another process could see. What remains changes how much work is done,
   not what anyone observes.
+
+## ADR-135: Skills sync reaches every machine within seconds, on/off included, behind one account switch
+
+**Status:** Accepted (2026-12-10). Amends ADR-035 (the relay reads bundles; a secret holds back
+one skill, not the sync) and ADR-130 (on/off is shared; rein updates someone else's folder when
+nobody changed it).
+
+**Problem.** "If I update on one machine, the other machine should have it automatically
+updated." It did not, quickly or completely:
+
+- rein-connect never told a daemon that another machine had pushed. Machine B saw A's change on
+  its next five-minute pull, so up to about five and a half minutes later.
+- On A, a hand edit or `npx skills update` waited for the 30-second folder scan.
+- On/off was per machine. Turning a skill off on A left it on at B, and a skill new to B started
+  on everywhere.
+- One secret-scanner finding blocked the whole sync, pull included, until something changed.
+- A skill whose folder was the skills CLI's (`~/.agents/skills`) or the person's never got the
+  synced version: rein rewrote only its own copies, so the harness kept reading the old one.
+- Nothing let the person turn sync off.
+
+**Decision.**
+
+- **One account switch.** "Sync skills and MCP servers" (Settings → Account) is a column on the
+  account's `users` row on rein-connect, on by default, so every machine, the phone and the web
+  app read one value (`ConnectMeResponse.library_sync`, `PUT /v1/account/settings`). Off: connect
+  refuses skill pushes and pulls with `library_sync_off`, announces nothing, and each daemon
+  shows `SkillSyncState::Off`; what every machine already has stays. MCP sync (ADR-136) uses the
+  same switch.
+- **Connect announces changes.** When a push writes a version or an on/off choice, connect sends
+  `RelayServerEvent::SyncChanged { kind, seq }` over the relay socket each daemon already holds,
+  to the same account's other daemons only: never the pusher, never an app, never a machine whose
+  host is switched off (ADR-057). Moving the account switch announces every kind to every daemon.
+  The payload is generic (`kind: skills | mcp`, `seq` the account's cursor) so MCP sync reuses it.
+  On a notice the daemon pulls at once, without the two-second debounce; a notice for a cursor it
+  already has pulls nothing, and notices during a sync become one more sync after it (one
+  `Notify` permit, the existing sync gate). The five-minute timer stays as the fallback, for
+  older relays and missed notices; older daemons ignore the event.
+- **The folders are watched.** The daemon watches every folder a detected harness reads (links
+  not followed) and rescans about 750 ms after the last change (at most five seconds into a
+  stream of them). Reads are not changes: inotify reports opens, and every scan reads every
+  folder. The 30-second scan stays as the fallback.
+- **On/off is shared.** A sync entry carries an optional `SkillEnablement`: a map of harness slug
+  (not machine) to on/off, and when it was made. Only the person's switches write it (`SkillsSetOn`
+  sets every harness rein knows, `SkillsSetEnabled` one); rows rein makes by itself (an import, a
+  newly detected harness) do not. Connect stores it beside the content (`enablement_json`,
+  `enablement_at`), decides it on its own (the latest wins, as content does on a tie) and moves
+  the entry to the end of the account's sequence so others pull it. An entry without one (an older
+  daemon) leaves it as it is. A machine applies a newer choice to the harnesses it has; one it
+  does not have is remembered there and placed if it is detected later; a harness the choice does
+  not name keeps that machine's default. Times are kept to the microsecond, as Postgres keeps
+  them, so every machine holds the same value.
+- **A secret holds back one skill.** The scanner's finding keeps that skill off the push; every
+  other skill pushes and everything pulls. The status stays `Blocked`, now with `last_sync` set,
+  the skill's name in `message` and the file and line in `hint`, and a sync that only pulls still
+  says so. Bundles are read and scanned only when a push is due.
+- **Someone else's folder gets the synced version when nobody changed it.** rein records the
+  version it last saw in each folder it did not place while that folder agreed with the registry
+  (`skill_folder_seen`). When the registry moves on (a pull, or an update in rein) and the folder
+  still holds exactly that version, its files and nothing else, rein rewrites it in place the way
+  it rewrites its own copies. A folder that changed here (a hand edit becomes the new version, as
+  before), holds anything more (a `.git`), is a link, or was never seen agreeing is left alone.
+  rein still never removes or moves someone else's folder except to hide a skill that is off.
+
+**Consequences.**
+
+- A change on one machine reaches the others in a second or two when both are online: the push
+  after the two-second debounce, the notice, one pull.
+- The Labs switch "Manage skill folders with rein" keeps its meaning: it decides which folders
+  rein moves aside. Updating a folder nobody changed is not managing it.
+- Bundles stay sealed with the relay's key; this ADR only corrects ADR-035's claim that the relay
+  never decrypts them.
+- A push still sends every skill's bundle when anything changed; sending only what changed is
+  left for later.
+- The relay change needs a prod deploy after the release.

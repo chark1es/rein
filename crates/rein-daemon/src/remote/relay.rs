@@ -1871,6 +1871,9 @@ async fn handle_event(
         event @ (RelayServerEvent::Snapshot { .. }
         | RelayServerEvent::DevicePaired { .. }
         | RelayServerEvent::DeviceRevoked { .. }) => apply_device_event(service, registry, event),
+        RelayServerEvent::SyncChanged { kind, seq } => {
+            sync_notice(&state.skills, kind, seq);
+        }
         RelayServerEvent::Presence { presence } => {
             registry.topology().notify_one();
             tracing::debug!(
@@ -1909,6 +1912,26 @@ async fn handle_event(
         }
     }
     Ok(())
+}
+
+/// Another machine changed something the account syncs (ADR-135): pull it
+/// now rather than on the next timer. Runs on its own task, so the socket
+/// loop never waits on the registry. MCP servers sync from ADR-136 on;
+/// until then their notice has nothing to wake.
+fn sync_notice(
+    skills: &Arc<rein_skills::SkillsService>,
+    kind: rein_protocol::LibrarySyncKind,
+    seq: Option<String>,
+) {
+    match kind {
+        rein_protocol::LibrarySyncKind::Skills => {
+            let skills = Arc::clone(skills);
+            tokio::spawn(async move { skills.remote_changed(seq.as_deref()).await });
+        }
+        rein_protocol::LibrarySyncKind::Mcp => {
+            tracing::debug!("rein-connect announced an MCP server change");
+        }
+    }
 }
 
 /// Applies a change to the devices that may reach this machine: a snapshot,
@@ -4534,6 +4557,81 @@ mod tests {
         Credentials::remove(harness.dir.path()).expect("sign out");
         tokio::time::sleep(CREDENTIALS_POLL * 2).await;
         assert_eq!(harness.status().state, RelayLinkState::NotSignedIn);
+        task.abort();
+    }
+
+    /// Counts the skill pulls a daemon makes.
+    #[derive(Default)]
+    struct CountingSkillSync {
+        pulls: std::sync::atomic::AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl rein_skills::SkillSyncApi for CountingSkillSync {
+        async fn push(
+            &self,
+            _request: rein_protocol::SkillSyncPush,
+        ) -> Result<rein_protocol::SkillSyncPushResponse, rein_skills::SkillError> {
+            Ok(rein_protocol::SkillSyncPushResponse {
+                accepted: Vec::new(),
+                rejected: Vec::new(),
+                conflicts: Vec::new(),
+                etag: None,
+                server_time: chrono::Utc::now(),
+            })
+        }
+
+        async fn pull(
+            &self,
+            _request: rein_protocol::SkillSyncPull,
+        ) -> Result<rein_protocol::SkillSyncPullResponse, rein_skills::SkillError> {
+            self.pulls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(rein_protocol::SkillSyncPullResponse {
+                entries: Vec::new(),
+                conflicts: Vec::new(),
+                etag: Some("7".into()),
+                server_time: chrono::Utc::now(),
+            })
+        }
+    }
+
+    // ADR-135: rein-connect's "another machine changed your skills" makes
+    // the daemon pull once, at once (well before its own first sync, which
+    // waits for the debounce); an MCP notice has nothing to wake yet, and a
+    // notice for a change this daemon already pulled pulls nothing.
+    #[tokio::test]
+    async fn a_sync_notice_pulls_once_at_once() {
+        let data = tempfile::tempdir().expect("data dir");
+        let api = Arc::new(CountingSkillSync::default());
+        let skills = Arc::new(
+            rein_skills::SkillsService::with_layouts(
+                data.path(),
+                rein_protocol::HostId::new("host_test"),
+                Vec::new(),
+                Some(Arc::clone(&api) as Arc<dyn rein_skills::SkillSyncApi>),
+            )
+            .await
+            .expect("skills"),
+        );
+        let task = tokio::spawn(Arc::clone(&skills).run_sync());
+        let pulls = || api.pulls.load(std::sync::atomic::Ordering::SeqCst);
+
+        sync_notice(&skills, rein_protocol::LibrarySyncKind::Skills, None);
+        tokio::time::timeout(Duration::from_millis(1500), async {
+            while pulls() == 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the notice did not pull before the timer would have");
+        sync_notice(&skills, rein_protocol::LibrarySyncKind::Mcp, None);
+        sync_notice(
+            &skills,
+            rein_protocol::LibrarySyncKind::Skills,
+            Some("7".into()),
+        );
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(pulls(), 1, "one notice, one pull");
         task.abort();
     }
 }
