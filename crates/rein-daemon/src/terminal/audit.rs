@@ -150,9 +150,4 @@ mod tests {
         assert_eq!(parsed.device_id, "dev_phone");
         assert_eq!(parsed.cwd, "/home/you/code/rein");
     }
-
-    #[test]
-    fn tracing_audit_never_panics() {
-        TracingAudit.record(&entry());
-    }
 }

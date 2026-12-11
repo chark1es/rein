@@ -454,8 +454,6 @@ mod tests {
     use super::*;
     use crate::{HarnessEvent, UserInput};
 
-    const DEATH_DETAIL_WAIT: Duration = Duration::from_millis(500);
-
     fn silent_policy() -> AcpSessionPolicy {
         AcpSessionPolicy {
             detect_limit,
@@ -773,14 +771,6 @@ mod tests {
 
         agent.await.expect("agent");
         session.shutdown().await.expect("shutdown");
-    }
-
-    #[test]
-    fn agy_reports_a_version_string() {
-        // The installer test path is not available here; the helper's shape is
-        // what matters: a trimmed first line without a leading `v`.
-        assert_eq!(Path::new("/usr/bin/agy").file_name().unwrap(), "agy");
-        assert_eq!(DEATH_DETAIL_WAIT, Duration::from_millis(500));
     }
 
     #[test]

@@ -31,13 +31,5 @@ pub use price::{CUSTOM_PRICE_TABLE, CostEstimate, ModelPrice, PROXY_INPUT_PER_OU
 pub use report::{ModelMerges, ReportQuery, build_merged_report, build_report, counted_rows};
 pub use schedule::{SchedulePlan, is_due, plan_resume};
 
-/// Crate name, used by skeleton tests and startup diagnostics.
+/// Crate name, used by startup diagnostics.
 pub const CRATE_NAME: &str = "rein-meter";
-
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn crate_is_wired() {
-        assert_eq!(super::CRATE_NAME, "rein-meter");
-    }
-}
