@@ -413,7 +413,7 @@ pub fn pushed_fingerprint(
 }
 
 /// What the relay answered.
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub struct Exchanged {
     /// The push answer (empty when nothing was pushed).
     pub push: SkillSyncPushResponse,
@@ -424,6 +424,11 @@ pub struct Exchanged {
     /// Whether [`Self::pull`] is the relay's answer, to be applied; false
     /// once it was dropped ([`Self::push_only`]).
     pub pulled: bool,
+    /// What stopped the pull after the relay accepted the push: a switch
+    /// notice before it went out, the relay refusing it, the network. The
+    /// push is still recorded ([`Self::pulled`] is false, so only it is),
+    /// and the sync then ends as this says.
+    pub pull_stopped: Option<SkillError>,
 }
 
 impl Exchanged {
@@ -450,19 +455,25 @@ impl Exchanged {
     /// stores), and the pull cursor stays where it was. The push was
     /// stored under the revision the sync read, so it is not sent again.
     pub fn push_only(self) -> Self {
-        let enablement = self.push.enablement;
         Self {
-            pull: SkillSyncPullResponse {
-                entries: Vec::new(),
-                conflicts: Vec::new(),
-                etag: None,
-                server_time: self.pull.server_time,
-                enablement,
-                library_sync: None,
-            },
+            pull: no_pull(&self.push),
             pulled: false,
             ..self
         }
+    }
+}
+
+/// The pull answer of an exchange whose pull was dropped or never made:
+/// nothing to apply, and the relay's handling of choices as its push
+/// answer said.
+fn no_pull(push: &SkillSyncPushResponse) -> SkillSyncPullResponse {
+    SkillSyncPullResponse {
+        entries: Vec::new(),
+        conflicts: Vec::new(),
+        etag: None,
+        server_time: push.server_time,
+        enablement: push.enablement,
+        library_sync: None,
     }
 }
 
@@ -478,6 +489,11 @@ impl Exchanged {
 /// at exactly that revision. `still_on` is asked right before each request,
 /// with nothing awaited in between: a switch notice since the caller's read
 /// ends the sync as [`SkillError::SyncOff`] before anything leaves.
+///
+/// Once the relay accepted the push, the exchange is `Ok` however the pull
+/// ends: a pull that did not go out or failed is
+/// [`Exchanged::pull_stopped`], so the caller still records the push and
+/// the next sync does not send it again.
 pub async fn exchange(
     api: &dyn SkillSyncApi,
     session: &str,
@@ -508,21 +524,35 @@ pub async fn exchange(
             enablement: false,
         }
     };
-    go()?;
-    let pull = api
-        .pull(
-            session,
-            SkillSyncPull {
-                since: prepared.cursor.clone(),
-            },
-        )
-        .await?;
-    Ok(Exchanged {
-        push: answer,
-        pull,
-        pushed: prepared.push,
-        pulled: true,
-    })
+    let pull = match go() {
+        Ok(()) => {
+            api.pull(
+                session,
+                SkillSyncPull {
+                    since: prepared.cursor.clone(),
+                },
+            )
+            .await
+        }
+        Err(stopped) => Err(stopped),
+    };
+    match pull {
+        Ok(pull) => Ok(Exchanged {
+            push: answer,
+            pull,
+            pushed: prepared.push,
+            pulled: true,
+            pull_stopped: None,
+        }),
+        Err(stopped) if prepared.push => Ok(Exchanged {
+            pull: no_pull(&answer),
+            push: answer,
+            pushed: true,
+            pulled: false,
+            pull_stopped: Some(stopped),
+        }),
+        Err(stopped) => Err(stopped),
+    }
 }
 
 /// Step 3, under the caller's lock: record rejected pushes as conflicts and
@@ -541,6 +571,7 @@ pub async fn finish(
         pull,
         pushed,
         pulled,
+        pull_stopped: _,
     } = exchanged;
     // What the relay does with on/off choices, as it said this time. The
     // pull always runs, so it always says.

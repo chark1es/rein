@@ -2774,6 +2774,9 @@ printf '[\n {"name": "%s", "status": "installed", "path": "%s"}\n]\n' "$name" "$
         pause_pull: std::sync::atomic::AtomicBool,
         entered: tokio::sync::Notify,
         release: tokio::sync::Notify,
+        /// Runs once, right after the next push was accepted.
+        #[allow(clippy::type_complexity)]
+        after_push: std::sync::Mutex<Option<Box<dyn FnOnce(&MemoryRelay) + Send>>>,
     }
 
     impl MemoryRelay {
@@ -2859,6 +2862,10 @@ printf '[\n {"name": "%s", "status": "installed", "path": "%s"}\n]\n' "$name" "$
                     accepted: true,
                     reason: None,
                 });
+            }
+            drop(rows);
+            if let Some(after) = self.after_push.lock().unwrap().take() {
+                after(self);
             }
             Ok(rein_protocol::SkillSyncPushResponse {
                 enablement: !legacy,
@@ -3737,6 +3744,97 @@ printf '[\n {"name": "%s", "status": "installed", "path": "%s"}\n]\n' "$name" "$
         assert_eq!(status.state, SkillSyncState::Synced);
         assert!(rows_of(&b, &record.id).await.values().all(|on| !*on));
         assert_eq!(MemoryRelay::count(&relay.pushes), pushes, "sent once");
+    }
+
+    /// How the switch moves after the relay accepted a sync's push.
+    #[derive(Clone, Copy, Debug)]
+    enum AfterPush {
+        /// An Off notice lands before the pull goes out.
+        NoticeBeforePull,
+        /// An Off notice lands while the pull is out, which connect refuses.
+        NoticeDuringPull,
+        /// Off with no notice: connect refuses the pull.
+        RefusedWithoutNotice,
+        /// Off and on again, both announced, while the pull is out.
+        OffAndOnDuringPull,
+    }
+
+    // GPT round 6 P2 (sync.rs:511) / DeepSeek round 6 P2 (lib.rs:1456,
+    // :1546): only a pull served under another revision recorded the push
+    // that went out before it. Every other way the pull stopped (a notice
+    // before or during it, connect refusing it as off) left the accepted
+    // push unrecorded, so turning sync back on sent it all again. Now any
+    // stopped pull records the push, and the cursor stays.
+    #[tokio::test]
+    async fn a_push_the_relay_accepted_is_recorded_however_the_pull_stops() {
+        for case in [
+            AfterPush::NoticeBeforePull,
+            AfterPush::NoticeDuringPull,
+            AfterPush::RefusedWithoutNotice,
+            AfterPush::OffAndOnDuringPull,
+        ] {
+            let relay = Arc::new(MemoryRelay::default());
+            let (_data, _home, service) =
+                synced_service(Arc::clone(&relay) as Arc<dyn crate::SkillSyncApi>).await;
+            let deploy = add_folder(&service, "deploy", "v1").await;
+            let cursor = service.registry.state("sync_etag").await.unwrap();
+            match case {
+                AfterPush::NoticeBeforePull => {
+                    let weak = Arc::downgrade(&service);
+                    *relay.after_push.lock().unwrap() = Some(Box::new(move |relay| {
+                        let revision = relay.set_off(true);
+                        if let Some(service) = weak.upgrade() {
+                            service.library_sync_changed("", false, revision);
+                        }
+                    }));
+                }
+                _ => relay
+                    .pause_pull
+                    .store(true, std::sync::atomic::Ordering::SeqCst),
+            }
+            let syncing = tokio::spawn({
+                let service = Arc::clone(&service);
+                async move { service.sync_now().await }
+            });
+            if !matches!(case, AfterPush::NoticeBeforePull) {
+                relay.entered.notified().await;
+                let off = relay.set_off(true);
+                match case {
+                    AfterPush::NoticeDuringPull => service.library_sync_changed("", false, off),
+                    AfterPush::OffAndOnDuringPull => {
+                        service.library_sync_changed("", false, off);
+                        let on = relay.set_off(false);
+                        service.library_sync_changed("", true, on);
+                    }
+                    _ => {}
+                }
+                relay.release.notify_one();
+            }
+            let status = syncing.await.unwrap().unwrap();
+            assert_ne!(status.state, SkillSyncState::Synced, "{case:?}");
+            assert!(
+                relay.rows.lock().unwrap().contains_key(&deploy.id),
+                "{case:?}: the relay accepted the push"
+            );
+            assert_eq!(
+                service.registry.state("sync_etag").await.unwrap(),
+                cursor,
+                "{case:?}: the cursor stays"
+            );
+            assert_eq!(MemoryRelay::count(&relay.pushes), 1, "{case:?}");
+
+            if relay.off.load(std::sync::atomic::Ordering::SeqCst) {
+                let on = relay.set_off(false);
+                service.library_sync_changed("", true, on);
+            }
+            let status = service.sync_now().await.unwrap();
+            assert_eq!(status.state, SkillSyncState::Synced, "{case:?}");
+            assert_eq!(
+                MemoryRelay::count(&relay.pushes),
+                1,
+                "{case:?}: sent once, not again after sync came back on"
+            );
+        }
     }
 
     /// One machine's Connect session that signs out of one account and into

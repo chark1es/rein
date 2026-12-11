@@ -312,7 +312,10 @@ whole answer is read), refuses while it is off, and names in every answer the
 revision it was served under. A computer applies an answer only if it was
 served at exactly the revision its sync read; otherwise it applies nothing,
 keeps its cursor, and ends as the switch now is: off shows off, on again syncs
-again at once. A push in that same sync was stored, so it counts as sent. So
+again at once. A push in that same sync was stored, so it counts as sent,
+however the pull stopped (an answer from another revision, an off notice, the
+pull refused as off, the network), and turning sync back on does not send it
+again. So
 nothing rein-connect read after the switch went off is ever applied, notice or
 not. One thing it cannot take back: an answer served while the switch was
 still on, when the off lands after it and no notice reaches the computer in

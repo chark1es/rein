@@ -9098,7 +9098,10 @@ updated." It did not, quickly or completely:
   the newest switch it knows says: Off shows Off; on at a newer revision (an off and on again)
   syncs again at once; an answer older than what the daemon knows changes nothing. A push made
   in the same sync was stored at the revision the sync read, so it is still recorded as sent
-  (round 5). An answer that names no switch, from a relay the daemon read one from, is an error
+  (round 5), whatever stopped the pull: an answer from another revision, a notice before the
+  pull went out or while it was out, rein-connect refusing the pull as off, or the network
+  (round 6: `sync::exchange` returns an accepted push with `pull_stopped`, and every such path
+  records it under the folder lock without moving the cursor). An answer that names no switch, from a relay the daemon read one from, is an error
   and is not applied.
 
   What this guarantees for pulls, precisely: whatever a daemon applies was read by rein-connect

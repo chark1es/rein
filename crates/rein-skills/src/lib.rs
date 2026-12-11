@@ -88,6 +88,16 @@ pub enum SkillNotice {
     },
 }
 
+/// Why a sync does not apply what it pulled (ADR-135).
+enum PullStop {
+    /// The answer was served under another switch revision than the one
+    /// the sync read; the switch it names, when it names one.
+    ServedElsewhere(Option<sync::LibrarySwitch>),
+    /// The pull did not happen or failed, or the switch moved while it was
+    /// out ([`SkillError::SyncOff`]).
+    Failed(SkillError),
+}
+
 /// The account's sync switch as the daemon knows it (ADR-135), for the
 /// Connect session all sync state belongs to now. Another session starts
 /// it over ([`Self::reset`]): nothing one session said counts for another.
@@ -1458,15 +1468,8 @@ impl SkillsService {
         // 3. Under the folder lock again: every registry write (rejected
         //    pushes, pulled entries) and placing what was pulled.
         let status = match exchanged {
-            // The switch moved while the answer was out (a notice, or a
-            // newer read): what was pulled is not applied, the cursor stays,
-            // and the next sync, if the switch is on, reads it again.
-            Ok(_) if !self.library_sync_unchanged(epoch) => self.stopped(before).await?,
-            Ok(exchanged) => {
+            Ok(mut exchanged) => {
                 let _fs = self.fs.lock().await;
-                if !self.library_sync_unchanged(epoch) {
-                    return self.stopped(before).await;
-                }
                 // The one check of the session after the network: an answer
                 // that arrived after a sign-out or a sign-in to another
                 // account is not applied. Sync starts over for the session
@@ -1474,14 +1477,27 @@ impl SkillsService {
                 if api.session().as_deref() != Some(session) {
                     return Err(SkillError::SessionChanged);
                 }
-                // Served under another revision than the one this sync
-                // read (the switch moved between the read and the pull,
-                // with or without a notice): nothing of it is applied, the
-                // cursor stays, and the sync ends as the switch now says.
-                if let Err(served) = exchanged.served_under(revision) {
-                    // What was pushed was stored at the revision this sync
-                    // read: it is recorded, so the next sync does not send
-                    // it again.
+                // Why what was pulled is not applied, if it is not: the pull
+                // stopped after the push (a notice, the relay refusing it as
+                // off, the network); the switch moved while the answer was
+                // out (a notice, or a newer read); or the answer was served
+                // under another revision than the one this sync read, with
+                // or without a notice. The cursor then stays, and the sync
+                // ends as the switch now says.
+                let stop = match exchanged.pull_stopped.take() {
+                    Some(stopped) => Some(PullStop::Failed(stopped)),
+                    None if !self.library_sync_unchanged(epoch) => {
+                        Some(PullStop::Failed(SkillError::SyncOff))
+                    }
+                    None => exchanged
+                        .served_under(revision)
+                        .err()
+                        .map(PullStop::ServedElsewhere),
+                };
+                if let Some(stop) = stop {
+                    // Whatever stopped the pull, a push the relay accepted
+                    // was stored at the revision this sync read: it is
+                    // recorded, so the next sync does not send it again.
                     if exchanged.pushed {
                         let report = sync::finish(
                             &self.registry,
@@ -1493,7 +1509,8 @@ impl SkillsService {
                         let now = self.registry.sync_stamps().await?;
                         self.record_pushed(&prepared, &now, &report).await?;
                     }
-                    return self.served_elsewhere(served, before).await;
+                    drop(_fs);
+                    return self.pull_stopped(api, session, epoch, stop, before).await;
                 }
                 let report =
                     sync::finish(&self.registry, &machine_id, &prepared, exchanged).await?;
@@ -1549,35 +1566,65 @@ impl SkillsService {
                     off_status(&report.status, report.status.conflicts)
                 }
             }
+            // Nothing the relay accepted: the push was refused, or there
+            // was none and the pull did not happen.
+            Err(error) => {
+                return self
+                    .pull_stopped(api, session, epoch, PullStop::Failed(error), before)
+                    .await;
+            }
+        };
+        Ok(status)
+    }
+
+    /// How a sync ends when what it pulled is not applied (anything it
+    /// pushed is already recorded).
+    async fn pull_stopped(
+        &self,
+        api: &dyn SkillSyncApi,
+        session: &str,
+        epoch: u64,
+        stop: PullStop,
+        before: &SkillSyncStatus,
+    ) -> Result<SkillSyncStatus, SkillError> {
+        match stop {
+            PullStop::ServedElsewhere(served) => self.served_elsewhere(served, before).await,
             // A notice moved the switch while the sync was out: it stopped
             // before its next request, and the notice decides what follows.
-            Err(SkillError::SyncOff) if !self.library_sync_unchanged(epoch) => {
-                self.stopped(before).await?
+            PullStop::Failed(SkillError::SyncOff) if !self.library_sync_unchanged(epoch) => {
+                self.stopped(before).await
             }
             // Connect refused: the switch is off, or moved since the read.
             // What it is now is read once more; on again, the push goes out
             // with the next sync.
-            Err(SkillError::SyncOff) => {
+            PullStop::Failed(SkillError::SyncOff) => {
                 self.library_sync_refused();
                 match self.read_library_sync(api, session).await {
                     Ok(Some(_)) => {
                         self.sync_wake.notify_one();
-                        self.stopped(before).await?
+                        self.stopped(before).await
                     }
-                    Ok(None) => self.stopped(before).await?,
+                    Ok(None) => self.stopped(before).await,
                     Err(error) => {
                         let conflicts = self.registry.conflicts().await?.len() as u32;
-                        failed_status(&self.sync_status(), conflicts, error.into_proto())
+                        Ok(failed_status(
+                            &self.sync_status(),
+                            conflicts,
+                            error.into_proto(),
+                        ))
                     }
                 }
             }
-            Err(SkillError::SessionChanged) => return Err(SkillError::SessionChanged),
-            Err(error) => {
+            PullStop::Failed(SkillError::SessionChanged) => Err(SkillError::SessionChanged),
+            PullStop::Failed(error) => {
                 let conflicts = self.registry.conflicts().await?.len() as u32;
-                failed_status(&self.sync_status(), conflicts, error.into_proto())
+                Ok(failed_status(
+                    &self.sync_status(),
+                    conflicts,
+                    error.into_proto(),
+                ))
             }
-        };
-        Ok(status)
+        }
     }
 
     /// Records what is on the relay after a successful sync. Called under
