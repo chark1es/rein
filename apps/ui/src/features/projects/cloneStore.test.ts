@@ -720,6 +720,29 @@ describe("background clones", () => {
     expect(toasts.pushToast).toHaveBeenCalledTimes(1);
   });
 
+  /*
+   * GPT round 11: a clone list keeps ended clones for a while. Clone A ends
+   * here and is removed; a later list read (a lost start's recovery, a
+   * reconnect) still shows A done and must not put its project back.
+   */
+  it("never puts back a removed project from an old ending in a clone list", async () => {
+    request.mockResolvedValueOnce({ type: "project_clone", clone: clone() });
+    await startClone({ url: "acme/api", parent: null, folder: null });
+    applyClone(clone({ state: "done", percent: 100, project }), "local");
+    expect(projects.rememberProject).toHaveBeenCalledTimes(1);
+    // The person removes the project; a later list still lists A as done.
+    projects.rememberProject.mockClear();
+    request.mockResolvedValueOnce({
+      type: "project_clones",
+      clones: [clone({ state: "done", percent: 100, project })],
+    });
+    await loadClones();
+    expect(projects.rememberProject).not.toHaveBeenCalled();
+    // A live end frame of another device's clone still adds its project.
+    applyClone(clone({ clone_id: "cln_7", state: "done", percent: 100, project }), "local");
+    expect(projects.rememberProject).toHaveBeenCalledTimes(1);
+  });
+
   it("does not announce clones that ended before this view connected", async () => {
     request.mockResolvedValueOnce({
       type: "project_clones",

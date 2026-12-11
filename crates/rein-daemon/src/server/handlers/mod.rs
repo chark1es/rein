@@ -142,7 +142,8 @@ pub(super) fn submission_id(id: Option<String>) -> Result<Option<String>, ProtoE
     let Some(id) = id.filter(|id| !id.trim().is_empty()) else {
         return Ok(None);
     };
-    if id.len() > SUBMISSION_ID_MAX || id.chars().any(char::is_control) {
+    // Characters, as the protocol says, not bytes (at most four bytes each).
+    if id.chars().count() > SUBMISSION_ID_MAX || id.chars().any(char::is_control) {
         return Err(ProtoError::new(
             rein_protocol::ProtoErrorCode::InvalidRequest,
             "the submission id is too long or has control characters",
@@ -171,5 +172,8 @@ mod submission_tests {
         assert!(submission_id(Some("x".repeat(129))).is_err());
         assert!(submission_id(Some("a\nb".into())).is_err());
         assert!(submission_id(Some("x".repeat(128))).is_ok());
+        // The limit counts characters, not bytes.
+        assert!(submission_id(Some("é".repeat(128))).is_ok());
+        assert!(submission_id(Some("é".repeat(129))).is_err());
     }
 }

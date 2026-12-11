@@ -366,7 +366,7 @@ export async function loadClones(machine?: MachineKey | null): Promise<void> {
       if (clone.state === "running" && !mine.has(clone.clone_id) && !ended(clone.clone_id)) {
         mine.set(clone.clone_id, { machine: ref.machine, forNewThread: false });
       }
-      applyClone(clone, ref.machine);
+      applyClone(clone, ref.machine, true);
     }
     for (const [settle, clone] of claims) settle(clone);
   } catch {
@@ -430,9 +430,13 @@ function syncToast(clone: ProjectClone): void {
 
 /**
  * Folds one snapshot from computer `from` in: progress, the finished
- * project, and what to say.
+ * project, and what to say. `listed`: the snapshot came from a clone list,
+ * which keeps ended clones for a while (the daemon's `KEEP_ENDED`), so an
+ * ended clone this view does not follow there may be history whose project
+ * was removed since: it never puts that project back. The computer's own
+ * project list, read on every (re)connect, says which projects it has.
  */
-export function applyClone(clone: ProjectClone, from: MachineKey): void {
+export function applyClone(clone: ProjectClone, from: MachineKey, listed = false): void {
   const previous = state.clones[clone.clone_id];
   // Frames can cross a request's answer; never step back from an ending.
   const current = previous && previous.state !== "running" ? previous : clone;
@@ -441,8 +445,9 @@ export function applyClone(clone: ProjectClone, from: MachineKey): void {
   if (current !== previous && (own || current.state !== "running")) {
     set({ clones: { ...state.clones, [clone.clone_id]: current } });
   }
-  // The project joins its computer's list whoever started the clone.
-  if (current.project) rememberProject(current.project, from);
+  // The project joins its computer's list whoever started the clone, as its
+  // end is heard; a list's old ending of someone else's clone does not.
+  if (current.project && (own || !listed)) rememberProject(current.project, from);
   if (!own) return;
   if (current.state === "running") {
     syncToast(current);
