@@ -116,7 +116,7 @@ describe("windowBridge", () => {
     await bridge.startDragging();
     await bridge.startDrag(1_000_000.5);
     await bridge.snapLayouts();
-    await bridge.systemMenu();
+    await bridge.systemMenu(61, 30);
     await bridge.titleDoubleClick();
     expect(await bridge.isMaximized()).toBe(true);
     expect(await bridge.isFullscreen()).toBe(false);
@@ -130,7 +130,7 @@ describe("windowBridge", () => {
       ["window_start_drag", undefined],
       ["window_start_drag", { pressedAt: 1_000_000.5 }],
       ["window_snap_layouts", undefined],
-      ["window_system_menu", undefined],
+      ["window_system_menu", { x: 61, y: 30 }],
       ["window_title_double_click", undefined],
       ["plugin:window|is_maximized", undefined],
       ["plugin:window|is_fullscreen", undefined],
@@ -198,7 +198,7 @@ function fakeBridge() {
     startDragging: vi.fn(async () => undefined),
     startDrag: vi.fn(async () => undefined),
     snapLayouts: vi.fn(async () => undefined),
-    systemMenu: vi.fn(async () => undefined),
+    systemMenu: vi.fn(async (_x: number, _y: number) => undefined),
     titleDoubleClick: vi.fn(async () => undefined),
     onResize: vi.fn(async () => () => undefined),
   } satisfies WindowBridge;
@@ -490,8 +490,13 @@ describe("installWindowDrag", () => {
 });
 
 describe("installSystemMenu", () => {
-  const rightClick = (target: HTMLElement) => {
-    const event = new MouseEvent("contextmenu", { bubbles: true, cancelable: true, button: 2 });
+  const rightClick = (target: HTMLElement, init: MouseEventInit = {}) => {
+    const event = new MouseEvent("contextmenu", {
+      bubbles: true,
+      cancelable: true,
+      button: 2,
+      ...init,
+    });
     target.dispatchEvent(event);
     return event;
   };
@@ -514,6 +519,21 @@ describe("installSystemMenu", () => {
     stop();
     rightClick(el("head"));
     expect(bridge.systemMenu).toHaveBeenCalledTimes(2);
+  });
+
+  // GPT round 1: the menu opens where the right-click landed, in the
+  // physical pixels the shell places it with, at any scale or zoom.
+  it("opens the menu where the right-click landed, in physical pixels (Windows)", () => {
+    const el = renderShell();
+    const bridge = fakeBridge();
+    const stop = installSystemMenu(bridge);
+    vi.spyOn(window, "devicePixelRatio", "get").mockReturnValue(1.5);
+    rightClick(el("title"), { clientX: 40, clientY: 20 });
+    expect(bridge.systemMenu.mock.calls).toEqual([[60, 30]]);
+    vi.spyOn(window, "devicePixelRatio", "get").mockReturnValue(1);
+    rightClick(el("head"), { clientX: 300, clientY: 59 });
+    expect(bridge.systemMenu.mock.calls.at(-1)).toEqual([300, 59]);
+    stop();
   });
 });
 
@@ -657,7 +677,9 @@ describe("bootWindowChrome", () => {
     await settleCalls();
     expect(commands()).toEqual(["window_start_drag", "plugin:window|toggle_maximize"]);
     // A right-click on the header opens the system menu, on a button the button's own.
-    expect(fire(el("title"), "contextmenu", { button: 2 }).defaultPrevented).toBe(true);
+    expect(
+      fire(el("title"), "contextmenu", { button: 2, clientX: 40, clientY: 20 }).defaultPrevented,
+    ).toBe(true);
     expect(fire(el("action"), "contextmenu", { button: 2 }).defaultPrevented).toBe(false);
     await settleCalls();
     expect(commands()).toEqual([
@@ -665,6 +687,7 @@ describe("bootWindowChrome", () => {
       "plugin:window|toggle_maximize",
       "window_system_menu",
     ]);
+    expect(calls.at(-1)).toEqual(["window_system_menu", { x: 40, y: 20 }]);
     unlistenAll(listen);
   });
 

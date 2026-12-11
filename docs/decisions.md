@@ -9090,12 +9090,17 @@ depend on it.
   now `OVERLAY_LIST`, and `inDragRegion` treats it like `NO_DRAG_LIST`, so a popup opened inside a
   header never drags the window from its empty parts, on Windows, Linux or macOS.
 - **The system menu on a right-click.** A right-click on an empty part of a drag region on
-  Windows calls the shell's `window_system_menu` instead of opening the webview's menu. It takes
-  the window's own system menu (`GetSystemMenu`), turns its items on and off as Windows does for a
-  native caption (`title_bar::system_menu_items`: a maximized window can be restored but not
-  moved, sized or maximized; unit-tested), shows it at the pointer with `TrackPopupMenu`, and
-  posts the picked `WM_SYSCOMMAND`. Close goes through `WM_CLOSE`, so the tray still hides the
-  window. Alt+Space is unchanged.
+  Windows calls the shell's `window_system_menu` with where it landed (CSS pixels times
+  `devicePixelRatio`: physical pixels from the view's corner, zoom included) instead of opening
+  the webview's menu. The command only turns that spot into screen coordinates (`ClientToScreen`;
+  a spot that makes no sense, `title_bar::client_point`, falls back to the pointer's position)
+  and posts it to the window: `TrackPopupMenu` runs a modal loop, which must not start inside
+  WebView2's synchronous IPC callback (and `run_on_main_thread` would run it inline there, since
+  the callback is already on the main thread). The window's subclass then takes the window's own
+  system menu (`GetSystemMenu`), turns its items on and off as Windows does for a native caption
+  (`title_bar::system_menu_items`: a maximized window can be restored but not moved, sized or
+  maximized; unit-tested), shows it at that spot, and posts the picked `WM_SYSCOMMAND`. Close
+  goes through `WM_CLOSE`, so the tray still hides the window. Alt+Space is unchanged.
 - **Linux is unchanged.** tao's GTK `drag_window` sends `WindowRequest::DragWindow` to the main
   thread, which calls `begin_move_drag(1, x, y, 0)` with the seat's pointer position; it does
   not need the current event, so the IPC request works while the button is held.

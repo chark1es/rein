@@ -103,8 +103,11 @@ export type WindowBridge = {
   startDrag(pressedAt: number): Promise<void>;
   /** Windows: opens the snap-layout menu (the shell sends Win+Z). */
   snapLayouts(): Promise<void>;
-  /** Windows: opens the window's system menu (restore, move, size, ...) at the pointer. */
-  systemMenu(): Promise<void>;
+  /**
+   * Windows: opens the window's system menu (restore, move, size, ...) at
+   * `x`, `y`: physical pixels from the view's top-left corner.
+   */
+  systemMenu(x: number, y: number): Promise<void>;
   /** macOS: zoom, minimize or nothing, as System Settings say a title double-click does. */
   titleDoubleClick(): Promise<void>;
   /** Calls `listener` whenever the window's size changes; resolves to an unsubscribe. */
@@ -142,8 +145,8 @@ export function windowBridge(): WindowBridge | null {
     snapLayouts: async () => {
       await shell.invoke("window_snap_layouts");
     },
-    systemMenu: async () => {
-      await shell.invoke("window_system_menu");
+    systemMenu: async (x, y) => {
+      await shell.invoke("window_system_menu", { x, y });
     },
     titleDoubleClick: async () => {
       await shell.invoke("window_title_double_click");
@@ -349,14 +352,17 @@ export function installWindowDrag(
 
 /**
  * Windows: a right-click on an empty part of a drag region opens the
- * window's system menu, as a right-click on a native title bar does, instead
- * of the webview's own context menu. Returns the uninstaller.
+ * window's system menu where it landed, as a right-click on a native title
+ * bar does, instead of the webview's own context menu. The spot goes to the
+ * shell in physical pixels (CSS pixels times `devicePixelRatio`, which
+ * counts the zoom too). Returns the uninstaller.
  */
 export function installSystemMenu(bridge: WindowBridge, doc: Document = document): () => void {
   const onContextMenu = (event: MouseEvent) => {
     if (event.defaultPrevented || !inDragRegion(event.target)) return;
     event.preventDefault();
-    void bridge.systemMenu().catch(() => undefined);
+    const scale = doc.defaultView?.devicePixelRatio || 1;
+    void bridge.systemMenu(event.clientX * scale, event.clientY * scale).catch(() => undefined);
   };
   doc.addEventListener("contextmenu", onContextMenu);
   return () => doc.removeEventListener("contextmenu", onContextMenu);

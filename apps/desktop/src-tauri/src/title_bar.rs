@@ -382,9 +382,39 @@ pub fn lparam_point(lparam: isize) -> (i32, i32) {
     (signed(bits), signed(bits >> 16))
 }
 
+/// Where in the window a right-click landed, from the page: physical
+/// pixels from the webview's top-left corner (the page's CSS position times
+/// its `devicePixelRatio`, which counts the zoom too), rounded. `None` for
+/// a position no press inside the window can have: negative, past what a
+/// packed point holds, or not a number.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn client_point(x: f64, y: f64) -> Option<(i32, i32)> {
+    let inside = |value: f64| (0.0..=f64::from(i16::MAX)).contains(&value);
+    (inside(x) && inside(y)).then(|| (x.round() as i32, y.round() as i32))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// GPT round 1: the system menu opens where the right-click landed, from
+    /// the page's position, not wherever the pointer is once the menu runs.
+    #[test]
+    fn a_right_click_position_from_the_page_is_a_whole_pixel_in_the_window() {
+        assert_eq!(client_point(0.0, 0.0), Some((0, 0)));
+        // 150% scaling: CSS (40.5, 20) is physical (60.75, 30).
+        assert_eq!(client_point(40.5 * 1.5, 20.0 * 1.5), Some((61, 30)));
+        assert_eq!(client_point(2559.4, 59.6), Some((2559, 60)));
+        for (x, y) in [
+            (-1.0, 10.0),
+            (10.0, -0.5),
+            (f64::NAN, 10.0),
+            (10.0, f64::INFINITY),
+            (40_000.0, 10.0),
+        ] {
+            assert_eq!(client_point(x, y), None, "({x}, {y})");
+        }
+    }
 
     /// GPT round 1 (ADR-137): tao 0.37.2's `drag_window` posts
     /// `WM_NCLBUTTONDOWN` with the address of a local `POINTS` as its

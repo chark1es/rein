@@ -26,10 +26,12 @@
 //! right-click on the view's title bar asks for it (ADR-137);
 //! `window_title_double_click` does what the person's macOS setting says a
 //! title-bar double-click does; and `window_start_drag` moves the window on
-//! macOS from the press the page names (see `window_start_drag`). On Windows
-//! and Linux the view drags with the window plugin's `start_dragging`
-//! (ADR-137): on Windows that is the system's own caption move, so snap and
-//! shake work as on a native title bar.
+//! macOS from the press the page names, and on Windows hands a still-held
+//! press to the system's own caption move, so snap and shake work as on a
+//! native title bar (see `window_start_drag`, ADR-137). Linux drags with the
+//! window plugin's `start_dragging`. On Windows the drag and the system menu
+//! each run a modal loop, so both run from the window's own message loop,
+//! never inside the page's request (`windows`).
 
 use tauri::{Runtime, WebviewWindow};
 use tauri_plugin_window_state::StateFlags;
@@ -153,82 +155,31 @@ fn send_keys(strokes: &[KeyStroke]) -> Result<(), String> {
     }
 }
 
-/// Opens the window's system menu at the pointer, as a right-click on a
-/// native title bar does, and runs the command picked from it (Close asks
-/// the window to close, so the tray still hides it). The view calls it on a
-/// right-click on an empty part of a drag region. Does nothing outside
+/// Opens the window's system menu where a right-click on the view's title
+/// bar landed, as a right-click on a native title bar does, and runs the
+/// command picked from it (Close asks the window to close, so the tray still
+/// hides it). `x` and `y` are that spot in physical pixels from the view's
+/// top-left corner (`title_bar::client_point`); a position that makes no
+/// sense falls back to the pointer's. The menu runs a modal loop, so this
+/// only queues it: the window shows it from its own message loop once this
+/// call has returned (`windows::request_menu`). Does nothing outside
 /// Windows.
 #[tauri::command]
-pub fn window_system_menu<R: Runtime>(window: WebviewWindow<R>) -> Result<(), String> {
+pub fn window_system_menu<R: Runtime>(
+    window: WebviewWindow<R>,
+    x: f64,
+    y: f64,
+) -> Result<(), String> {
     #[cfg(windows)]
     {
         let hwnd = window.hwnd().map_err(|error| error.to_string())?;
-        show_system_menu(hwnd.0)
+        windows::request_menu(hwnd.0, crate::title_bar::client_point(x, y))
     }
     #[cfg(not(windows))]
     {
-        let _ = window;
+        let _ = (window, x, y);
         Ok(())
     }
-}
-
-#[cfg(windows)]
-fn show_system_menu(hwnd: windows_sys::Win32::Foundation::HWND) -> Result<(), String> {
-    use crate::title_bar::{MenuWindow, SystemCommand, system_menu_items};
-    use windows_sys::Win32::Foundation::POINT;
-    use windows_sys::Win32::UI::WindowsAndMessaging::{
-        EnableMenuItem, GWL_STYLE, GetCursorPos, GetSystemMenu, GetWindowLongW, IsZoomed,
-        MF_BYCOMMAND, MF_ENABLED, MF_GRAYED, PostMessageW, SC_CLOSE, SC_MAXIMIZE, SC_MINIMIZE,
-        SC_MOVE, SC_RESTORE, SC_SIZE, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu,
-        WM_SYSCOMMAND, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_SIZEBOX,
-    };
-    // SAFETY: `hwnd` is the live main window, handed out by Tauri; the
-    // command runs on the main thread, which owns it and its menu.
-    unsafe {
-        let menu = GetSystemMenu(hwnd, 0);
-        if menu.is_null() {
-            return Err("the window has no system menu".to_owned());
-        }
-        let style = GetWindowLongW(hwnd, GWL_STYLE) as u32;
-        let window = MenuWindow {
-            maximized: IsZoomed(hwnd) != 0,
-            resizable: style & WS_SIZEBOX != 0,
-            minimizable: style & WS_MINIMIZEBOX != 0,
-            maximizable: style & WS_MAXIMIZEBOX != 0,
-        };
-        for (command, on) in system_menu_items(window) {
-            let id = match command {
-                SystemCommand::Restore => SC_RESTORE,
-                SystemCommand::Move => SC_MOVE,
-                SystemCommand::Size => SC_SIZE,
-                SystemCommand::Minimize => SC_MINIMIZE,
-                SystemCommand::Maximize => SC_MAXIMIZE,
-                SystemCommand::Close => SC_CLOSE,
-            };
-            EnableMenuItem(
-                menu,
-                id,
-                MF_BYCOMMAND | if on { MF_ENABLED } else { MF_GRAYED },
-            );
-        }
-        let mut at = POINT { x: 0, y: 0 };
-        if GetCursorPos(&mut at) == 0 {
-            return Err("could not read the pointer's position".to_owned());
-        }
-        let picked = TrackPopupMenu(
-            menu,
-            TPM_RETURNCMD | TPM_RIGHTBUTTON,
-            at.x,
-            at.y,
-            0,
-            hwnd,
-            std::ptr::null(),
-        );
-        if picked > 0 {
-            PostMessageW(hwnd, WM_SYSCOMMAND, picked as usize, 0);
-        }
-    }
-    Ok(())
 }
 
 /// What a double-click on the title bar does on macOS.
@@ -437,7 +388,7 @@ pub fn window_start_drag<R: Runtime>(
 }
 
 /// The Windows main window's own drag and system menu, run from its message
-/// loop rather than inside a page request.
+/// loop rather than inside a page request (ADR-137).
 ///
 /// Every command reaches the shell inside WebView2's IPC callback, on the
 /// UI thread. A caption move (`WM_NCLBUTTONDOWN` on `HTCAPTION`) and the
@@ -450,14 +401,21 @@ mod windows {
     use std::sync::OnceLock;
 
     use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
+    use windows_sys::Win32::Graphics::Gdi::ClientToScreen;
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, ReleaseCapture};
     use windows_sys::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        GetCursorPos, GetSystemMetrics, HTCAPTION, PostMessageW, RegisterWindowMessageW,
-        SM_SWAPBUTTON, SendMessageW, WM_NCLBUTTONDOWN,
+        EnableMenuItem, GWL_STYLE, GetCursorPos, GetSystemMenu, GetSystemMetrics, GetWindowLongW,
+        HTCAPTION, IsZoomed, MF_BYCOMMAND, MF_ENABLED, MF_GRAYED, PostMessageW,
+        RegisterWindowMessageW, SC_CLOSE, SC_MAXIMIZE, SC_MINIMIZE, SC_MOVE, SC_RESTORE, SC_SIZE,
+        SM_SWAPBUTTON, SendMessageW, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu,
+        WM_NCLBUTTONDOWN, WM_SYSCOMMAND, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_SIZEBOX,
     };
 
-    use crate::title_bar::{point_lparam, windows_primary_held};
+    use crate::title_bar::{
+        MenuWindow, SystemCommand, lparam_point, point_lparam, system_menu_items,
+        windows_primary_held,
+    };
 
     /// This subclass's id on the window ("rein").
     const SUBCLASS_ID: usize = 0x7265_696E;
@@ -465,6 +423,7 @@ mod windows {
     /// The private messages the commands post to the window.
     struct Messages {
         drag: u32,
+        menu: u32,
     }
 
     static MESSAGES: OnceLock<Messages> = OnceLock::new();
@@ -480,8 +439,9 @@ mod windows {
     fn messages() -> Result<&'static Messages, String> {
         let messages = MESSAGES.get_or_init(|| Messages {
             drag: register("rein.window.drag"),
+            menu: register("rein.window.systemMenu"),
         });
-        if messages.drag == 0 {
+        if messages.drag == 0 || messages.menu == 0 {
             return Err("could not register the window's messages".to_owned());
         }
         Ok(messages)
@@ -556,6 +516,82 @@ mod windows {
         }
     }
 
+    /// The page's request for the system menu at `client` (physical pixels
+    /// in the window, or `None` for the pointer's position now): the spot in
+    /// screen coordinates, packed into a posted message, so the menu opens
+    /// from the window's loop after this call returns.
+    pub fn request_menu(hwnd: HWND, client: Option<(i32, i32)>) -> Result<(), String> {
+        let mut at = POINT { x: 0, y: 0 };
+        // SAFETY: `at` is a live POINT; `hwnd` is the live main window.
+        let placed = unsafe {
+            match client {
+                Some((x, y)) => {
+                    at = POINT { x, y };
+                    ClientToScreen(hwnd, &mut at) != 0
+                }
+                None => GetCursorPos(&mut at) != 0,
+            }
+        };
+        if !placed {
+            return Err("could not place the system menu".to_owned());
+        }
+        let menu = messages()?.menu;
+        // SAFETY: posting to the live main window from its own thread.
+        if unsafe { PostMessageW(hwnd, menu, 0, point_lparam(at.x, at.y)) } == 0 {
+            return Err("could not queue the system menu".to_owned());
+        }
+        Ok(())
+    }
+
+    /// Shows the window's own system menu (`GetSystemMenu`) at `x`, `y` on
+    /// the screen, its items on and off as Windows sets them for a native
+    /// caption (`title_bar::system_menu_items`), and posts the picked
+    /// command. Runs inside the window procedure, where its modal loop may.
+    fn show_system_menu(hwnd: HWND, x: i32, y: i32) {
+        // SAFETY: `hwnd` is the live main window; this runs on the thread
+        // that owns it and its menu.
+        unsafe {
+            let menu = GetSystemMenu(hwnd, 0);
+            if menu.is_null() {
+                return;
+            }
+            let style = GetWindowLongW(hwnd, GWL_STYLE) as u32;
+            let window = MenuWindow {
+                maximized: IsZoomed(hwnd) != 0,
+                resizable: style & WS_SIZEBOX != 0,
+                minimizable: style & WS_MINIMIZEBOX != 0,
+                maximizable: style & WS_MAXIMIZEBOX != 0,
+            };
+            for (command, on) in system_menu_items(window) {
+                let id = match command {
+                    SystemCommand::Restore => SC_RESTORE,
+                    SystemCommand::Move => SC_MOVE,
+                    SystemCommand::Size => SC_SIZE,
+                    SystemCommand::Minimize => SC_MINIMIZE,
+                    SystemCommand::Maximize => SC_MAXIMIZE,
+                    SystemCommand::Close => SC_CLOSE,
+                };
+                EnableMenuItem(
+                    menu,
+                    id,
+                    MF_BYCOMMAND | if on { MF_ENABLED } else { MF_GRAYED },
+                );
+            }
+            let picked = TrackPopupMenu(
+                menu,
+                TPM_RETURNCMD | TPM_RIGHTBUTTON,
+                x,
+                y,
+                0,
+                hwnd,
+                std::ptr::null(),
+            );
+            if picked > 0 {
+                PostMessageW(hwnd, WM_SYSCOMMAND, picked as usize, 0);
+            }
+        }
+    }
+
     /// The main window's subclass: the commands' private messages, then
     /// everything else on to tao.
     unsafe extern "system" fn subclass(
@@ -566,12 +602,16 @@ mod windows {
         _id: usize,
         _data: usize,
     ) -> LRESULT {
-        if MESSAGES
-            .get()
-            .is_some_and(|messages| message == messages.drag)
-        {
-            drag(hwnd);
-            return 0;
+        if let Some(messages) = MESSAGES.get() {
+            if message == messages.drag {
+                drag(hwnd);
+                return 0;
+            }
+            if message == messages.menu {
+                let (x, y) = lparam_point(lparam);
+                show_system_menu(hwnd, x, y);
+                return 0;
+            }
         }
         // SAFETY: the arguments are the message this subclass was handed.
         unsafe { DefSubclassProc(hwnd, message, wparam, lparam) }
