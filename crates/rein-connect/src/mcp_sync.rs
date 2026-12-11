@@ -128,6 +128,15 @@ async fn next_seq(tx: &mut Transaction<'_, Postgres>, user_id: Uuid) -> Result<i
 }
 
 /// `POST /v1/mcp/sync/push`.
+///
+/// The push must carry the switch revision the daemon read
+/// (`x-rein-library-sync-revision`); one without it is refused, unlike a
+/// skills push from an older daemon, because no MCP daemon predates the rule.
+/// Every write of the push (definitions and packets) is decided in one
+/// transaction that holds the switch at that revision: a switch write waits
+/// for it, and it either commits whole or not at all, so a switch change
+/// mid-push can never leave a committed definition whose answer the daemon
+/// never got.
 pub(crate) async fn push(
     State(state): State<AppState>,
     authed: Authed,
@@ -136,8 +145,13 @@ pub(crate) async fn push(
 ) -> Result<Json<McpSyncPushResponse>> {
     require_daemon(&authed)?;
     require_enabled_daemon(&state, &authed).await?;
-    let revision = library_sync_revision(&headers)?;
-    require_library_sync(&authed, revision)?;
+    let Some(revision) = library_sync_revision(&headers)? else {
+        return Err(AppError::bad_request(
+            "library_sync_revision_required",
+            "an MCP push carries the sync switch revision it was prepared under",
+        ));
+    };
+    require_library_sync(&authed, Some(revision))?;
     let Json(request) =
         <Json<McpSyncPush> as axum::extract::FromRequest<AppState>>::from_request(body, &state)
             .await
@@ -149,23 +163,46 @@ pub(crate) async fn push(
     }
     let user_id = authed.user.id;
     let device_id = authed.device.id;
+    // Sealing with the relay's key needs no database; do it before the
+    // transaction so the switch is held only for the writes.
+    let mut sealed = Vec::with_capacity(request.entries.len());
+    for entry in &request.entries {
+        let plaintext = serde_json::to_vec(&entry.definition)
+            .map_err(|_| AppError::internal("serialise an MCP definition"))?;
+        sealed.push(state.envelope.seal(
+            &plaintext,
+            &definition_aad(user_id, &entry.server_id, entry.revision, &entry.version),
+        )?);
+    }
+    let mut packets = Vec::with_capacity(request.packets.len());
+    for packet in &request.packets {
+        packets.push(decode_packet(packet)?);
+    }
+
+    let mut tx = state.store.pool.begin().await?;
+    Store::library_sync_gate_in(&mut tx, user_id, Some(revision)).await?;
     let mut acks = Vec::with_capacity(request.entries.len());
     let mut changed = false;
-    for entry in &request.entries {
-        let (ack, wrote) = push_entry(&state, user_id, device_id, entry, revision).await?;
+    for (entry, sealed) in request.entries.iter().zip(&sealed) {
+        let (ack, wrote) = push_entry(&mut tx, user_id, device_id, entry, sealed).await?;
         changed |= wrote;
         acks.push(ack);
     }
     let mut stored = 0;
-    for packet in &request.packets {
-        if push_packet(&state, user_id, device_id, packet, revision).await? {
+    for (packet, bytes) in request.packets.iter().zip(&packets) {
+        if let Some(bytes) = bytes
+            && push_packet(&mut tx, user_id, device_id, packet, bytes).await?
+        {
             stored += 1;
             changed = true;
         }
     }
-    let etag = clock(&state.store, user_id)
+    let etag = sqlx::query_scalar::<_, i64>("SELECT last_seq FROM mcp_sync_clock WHERE user_id = $1")
+        .bind(user_id)
+        .fetch_optional(&mut *tx)
         .await?
         .map(|seq| seq.to_string());
+    tx.commit().await?;
     if changed {
         announce_library_change(
             &state,
@@ -184,22 +221,33 @@ pub(crate) async fn push(
     }))
 }
 
-/// Decides one definition in one transaction holding the switch at the
-/// push's revision: stored only when newer than what connect has, and only
-/// under a name no other live server has.
+/// A packet's sealed bytes; `None` when it is addressed to nobody connect
+/// could store it for (not a device id, or the pusher itself).
+fn decode_packet(packet: &McpSealedPacket) -> Result<Option<Vec<u8>>> {
+    let sealed = URL_SAFE_NO_PAD
+        .decode(packet.sealed.trim())
+        .map_err(|_| AppError::bad_request("mcp_packet_invalid", "a packet is not base64url"))?;
+    if sealed.is_empty() || sealed.len() > MAX_PACKET {
+        return Err(AppError::bad_request(
+            "mcp_packet_invalid",
+            "a packet is empty or too large",
+        ));
+    }
+    Ok(Uuid::parse_str(&packet.recipient_device_id)
+        .is_ok()
+        .then_some(sealed))
+}
+
+/// Decides one definition inside the push's transaction: stored only when
+/// newer than what connect has, and only under a name no other live server
+/// has.
 async fn push_entry(
-    state: &AppState,
+    tx: &mut Transaction<'_, Postgres>,
     user_id: Uuid,
     device_id: Uuid,
     entry: &McpSyncEntry,
-    revision: Option<i64>,
+    sealed: &SealedSecret,
 ) -> Result<(McpSyncAck, bool)> {
-    let plaintext = serde_json::to_vec(&entry.definition)
-        .map_err(|_| AppError::internal("serialise an MCP definition"))?;
-    let sealed = state.envelope.seal(
-        &plaintext,
-        &definition_aad(user_id, &entry.server_id, entry.revision, &entry.version),
-    )?;
     let ack = |accepted: bool| McpSyncAck {
         server_id: entry.server_id.clone(),
         revision: entry.revision,
@@ -209,22 +257,17 @@ async fn push_entry(
         stored_server_id: None,
         stored_version: None,
     };
-
-    let mut tx = state.store.pool.begin().await?;
-    Store::library_sync_gate_in(&mut tx, user_id, revision).await?;
-    let seq = next_seq(&mut tx, user_id).await?;
     let stored = sqlx::query_as::<_, (i64, String)>(
         "SELECT revision, version FROM mcp_sync_entries
           WHERE user_id = $1 AND server_id = $2 FOR UPDATE",
     )
     .bind(user_id)
     .bind(&entry.server_id)
-    .fetch_optional(&mut *tx)
+    .fetch_optional(&mut **tx)
     .await?;
     if let Some((stored_revision, stored_version)) = stored
         && entry.revision <= stored_revision
     {
-        tx.rollback().await?;
         // The very same definition is already stored (a machine that signed
         // in again pushes what it has): nothing to store, and the answer
         // says at which revision. Anything else lost to a newer change.
@@ -246,10 +289,9 @@ async fn push_entry(
         .bind(user_id)
         .bind(&entry.name)
         .bind(&entry.server_id)
-        .fetch_optional(&mut *tx)
+        .fetch_optional(&mut **tx)
         .await?;
         if let Some((other, other_revision, other_version)) = other {
-            tx.rollback().await?;
             return Ok((
                 McpSyncAck {
                     refusal: Some(McpSyncRefusal::NameTaken),
@@ -262,6 +304,7 @@ async fn push_entry(
             ));
         }
     }
+    let seq = next_seq(tx, user_id).await?;
     sqlx::query(
         "INSERT INTO mcp_sync_entries
             (user_id, server_id, name, revision, version, deleted, dek_nonce, wrapped_dek,
@@ -288,7 +331,7 @@ async fn push_entry(
     .bind(entry.updated_at)
     .bind(device_id)
     .bind(seq)
-    .execute(&mut *tx)
+    .execute(&mut **tx)
     .await?;
     // Packets of an older revision are of no use to anyone now.
     sqlx::query(
@@ -302,22 +345,21 @@ async fn push_entry(
     } else {
         entry.revision
     })
-    .execute(&mut *tx)
+    .execute(&mut **tx)
     .await?;
-    tx.commit().await?;
     Ok((ack(true), true))
 }
 
-/// Stores one packet, in a transaction holding the switch, when it is for
-/// the server's current revision and version and its recipient is an
-/// approved, unrevoked daemon of the same account. Returns whether it was
-/// stored.
+/// Stores one packet inside the push's transaction, when it is for the
+/// server's current revision and version and its recipient is an approved,
+/// unrevoked daemon of the same account other than the pusher. Returns
+/// whether it was stored.
 async fn push_packet(
-    state: &AppState,
+    tx: &mut Transaction<'_, Postgres>,
     user_id: Uuid,
     device_id: Uuid,
     packet: &McpSealedPacket,
-    revision: Option<i64>,
+    sealed: &[u8],
 ) -> Result<bool> {
     let Ok(recipient) = Uuid::parse_str(&packet.recipient_device_id) else {
         return Ok(false);
@@ -325,18 +367,6 @@ async fn push_packet(
     if recipient == device_id {
         return Ok(false);
     }
-    let sealed = URL_SAFE_NO_PAD
-        .decode(packet.sealed.trim())
-        .map_err(|_| AppError::bad_request("mcp_packet_invalid", "a packet is not base64url"))?;
-    if sealed.is_empty() || sealed.len() > MAX_PACKET {
-        return Err(AppError::bad_request(
-            "mcp_packet_invalid",
-            "a packet is empty or too large",
-        ));
-    }
-    let mut tx = state.store.pool.begin().await?;
-    Store::library_sync_gate_in(&mut tx, user_id, revision).await?;
-    let seq = next_seq(&mut tx, user_id).await?;
     let current = sqlx::query_scalar::<_, bool>(
         "SELECT EXISTS (
             SELECT 1 FROM mcp_sync_entries
@@ -348,7 +378,7 @@ async fn push_packet(
     .bind(&packet.server_id)
     .bind(packet.revision)
     .bind(&packet.version)
-    .fetch_one(&mut *tx)
+    .fetch_one(&mut **tx)
     .await?;
     let approved = sqlx::query_scalar::<_, bool>(
         "SELECT EXISTS (
@@ -360,12 +390,12 @@ async fn push_packet(
     )
     .bind(recipient)
     .bind(user_id)
-    .fetch_one(&mut *tx)
+    .fetch_one(&mut **tx)
     .await?;
     if !current || !approved {
-        tx.rollback().await?;
         return Ok(false);
     }
+    let seq = next_seq(tx, user_id).await?;
     sqlx::query(
         "INSERT INTO mcp_sync_packets
             (user_id, server_id, recipient_device_id, sender_device_id, revision, version,
@@ -382,21 +412,11 @@ async fn push_packet(
     .bind(device_id)
     .bind(packet.revision)
     .bind(&packet.version)
-    .bind(&sealed)
+    .bind(sealed)
     .bind(seq)
-    .execute(&mut *tx)
+    .execute(&mut **tx)
     .await?;
-    tx.commit().await?;
     Ok(true)
-}
-
-async fn clock(store: &Store, user_id: Uuid) -> Result<Option<i64>> {
-    Ok(
-        sqlx::query_scalar::<_, i64>("SELECT last_seq FROM mcp_sync_clock WHERE user_id = $1")
-            .bind(user_id)
-            .fetch_optional(&store.pool)
-            .await?,
-    )
 }
 
 /// `POST /v1/mcp/sync/pull`: definitions after the cursor, the pulling

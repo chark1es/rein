@@ -488,3 +488,139 @@ async fn a_new_machine_gets_its_values_resealed_and_a_revoked_one_loses_them() {
             .unwrap();
     assert_eq!(revision, 1, "nothing stored while off");
 }
+
+/// Rule 7 (ADR-136): an MCP push without the switch revision it was
+/// prepared under is refused, and every write of a push commits together:
+/// a switch change racing it never leaves a stored definition behind a push
+/// the daemon was told failed.
+#[tokio::test]
+#[ignore = "requires REIN_TEST_DATABASE_URL (use ./scripts/test-connect.sh)"]
+async fn a_push_needs_the_switch_revision_and_commits_whole() {
+    let state = test_state().await;
+    let subject = format!("mcp-{}", Uuid::now_v7());
+    let a = machine(&state, &subject, "desk").await;
+    let b = machine(&state, &subject, "laptop").await;
+
+    let entry = |server_id: &str| {
+        let definition = rein_protocol::McpSyncDefinition {
+            name: server_id.to_owned(),
+            transport: rein_protocol::McpTransportView::Stdio {
+                command: "npx".into(),
+                args: Vec::new(),
+                cwd: None,
+                env_keys: Vec::new(),
+            },
+            tags: Vec::new(),
+            enabled: McpEnabledMatrix::default(),
+        };
+        rein_protocol::McpSyncEntry {
+            server_id: server_id.to_owned(),
+            name: server_id.to_owned(),
+            revision: 1,
+            version: rein_protocol::McpSyncDefinition::version_of(server_id, Some(&definition)),
+            definition: Some(definition),
+            deleted: false,
+            updated_at: Utc::now(),
+            updated_by: None,
+        }
+    };
+    let body = |entry: &rein_protocol::McpSyncEntry| {
+        serde_json::to_vec(&McpSyncPush {
+            entries: vec![entry.clone()],
+            // Many packets: an answer that wrote them one transaction at a
+            // time had many points for the switch to move between.
+            packets: (0..24)
+                .map(|_| McpSealedPacket {
+                    server_id: entry.server_id.clone(),
+                    revision: entry.revision,
+                    version: entry.version.clone(),
+                    recipient_device_id: b.api.actor.device_id.to_string(),
+                    sender_device_id: String::new(),
+                    sealed: "AAAA".into(),
+                })
+                .collect(),
+        })
+        .unwrap()
+    };
+
+    // No revision: refused before anything is read or stored.
+    let first = entry("srv_norev");
+    let (status, answer) = send(
+        &state,
+        request(
+            Method::POST,
+            "/v1/mcp/sync/push",
+            &a.api.actor,
+            Some(body(&first)),
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{answer}");
+    assert_eq!(answer["code"], "library_sync_revision_required");
+    let pool = pool().await;
+    let user = a.api.actor.user_id;
+    let stored = |server_id: String| {
+        let pool = pool.clone();
+        async move {
+            sqlx::query_scalar::<_, i64>(
+                "SELECT count(*) FROM mcp_sync_entries WHERE user_id = $1 AND server_id = $2",
+            )
+            .bind(user)
+            .bind(server_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+        }
+    };
+    assert_eq!(stored(first.server_id.clone()).await, 0);
+
+    // A switch write landing in the middle of a push. The recipient's device
+    // row is held so the push stops at its first packet with its definition
+    // already decided; the switch write then queues behind the push, and
+    // the row is let go. Written one transaction per write, the definition
+    // committed, the switch moved, the next packet was refused and the
+    // daemon was told the whole push failed. In one transaction the push
+    // either commits whole before the switch moves, or not at all.
+    let switch: rein_protocol::LibrarySyncResponse = a
+        .api
+        .call(Method::GET, "/v1/me/library-sync", None, None)
+        .await
+        .unwrap();
+    let raced = entry("srv_raced");
+    let mut hold = pool.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM devices WHERE id = $1 FOR UPDATE")
+        .bind(b.api.actor.device_id)
+        .execute(&mut *hold)
+        .await
+        .unwrap();
+    let push = tokio::spawn({
+        let state = state.clone();
+        let request = request(
+            Method::POST,
+            "/v1/mcp/sync/push",
+            &a.api.actor,
+            Some(body(&raced)),
+            Some(switch.revision),
+        );
+        async move { send(&state, request).await }
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+    let flip = tokio::spawn({
+        let state = state.clone();
+        async move { state.store.set_library_sync(user, false).await.unwrap() }
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+    hold.rollback().await.unwrap();
+    let (status, answer) = push.await.unwrap();
+    flip.await.unwrap();
+    let rows = stored(raced.server_id.clone()).await;
+    if status == StatusCode::OK {
+        assert_eq!(rows, 1, "answered stored, nothing stored: {answer}");
+    } else {
+        assert_eq!(
+            rows, 0,
+            "answered refused ({status} {answer}), yet a definition was stored"
+        );
+    }
+}
