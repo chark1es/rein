@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
-import { readFileSync } from "node:fs";
-import { resolve } from "node:path";
+import { readdirSync, readFileSync } from "node:fs";
+import { join, resolve } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import {
@@ -8,10 +8,9 @@ import {
   bootWindowChrome,
   chromeKind,
   createSnapHover,
-  DRAG_REGION_LIST,
   inDragRegion,
+  installSystemMenu,
   installWindowDrag,
-  NO_DRAG_LIST,
   trackFullscreen,
   type WindowBridge,
   windowBridge,
@@ -117,6 +116,7 @@ describe("windowBridge", () => {
     await bridge.startDragging();
     await bridge.startDrag(1_000_000.5);
     await bridge.snapLayouts();
+    await bridge.systemMenu();
     await bridge.titleDoubleClick();
     expect(await bridge.isMaximized()).toBe(true);
     expect(await bridge.isFullscreen()).toBe(false);
@@ -129,6 +129,7 @@ describe("windowBridge", () => {
       ["plugin:window|start_dragging", undefined],
       ["window_start_drag", { pressedAt: 1_000_000.5 }],
       ["window_snap_layouts", undefined],
+      ["window_system_menu", undefined],
       ["window_title_double_click", undefined],
       ["plugin:window|is_maximized", undefined],
       ["plugin:window|is_fullscreen", undefined],
@@ -169,6 +170,7 @@ function renderShell() {
           <input id="field" />
           <div role="tab" id="tab"><span id="tab-label">Changes</span></div>
           <span data-no-drag id="opt-out">kept</span>
+          <div popover="manual" id="popup"><p id="popup-text">A tooltip opened from the header</p></div>
         </header>
         <div class="q-stream" id="stream"><p id="text">A reply</p></div>
       </main>
@@ -187,6 +189,7 @@ function fakeBridge() {
     startDragging: vi.fn(async () => undefined),
     startDrag: vi.fn(async () => undefined),
     snapLayouts: vi.fn(async () => undefined),
+    systemMenu: vi.fn(async () => undefined),
     titleDoubleClick: vi.fn(async () => undefined),
     onResize: vi.fn(async () => () => undefined),
   } satisfies WindowBridge;
@@ -205,6 +208,12 @@ describe("drag regions", () => {
     for (const id of ["action", "glyph", "field", "tab", "tab-label", "opt-out"]) {
       expect(inDragRegion(el(id)), id).toBe(false);
     }
+  });
+
+  it("leave a popup opened inside a header to its own press, even its empty parts", () => {
+    const el = renderShell();
+    expect(inDragRegion(el("popup"))).toBe(false);
+    expect(inDragRegion(el("popup-text"))).toBe(false);
   });
 
   it("are not the pane's content or its blank space", () => {
@@ -230,41 +239,26 @@ describe("drag regions", () => {
   });
 });
 
-/** The selectors inside the `nth` `:is(...)` after `marker` in quiet.css. */
-function cssList(marker: string, nth = 0): string[] {
-  const css = readFileSync(resolve(__dirname, "../../styles/quiet.css"), "utf8");
-  let at = css.indexOf(marker);
-  expect(at, marker).toBeGreaterThan(-1);
-  for (let i = 0; i <= nth; i++) at = css.indexOf(":is(", at + 1);
-  const items: string[] = [];
-  let depth = 0;
-  let current = "";
-  for (const char of css.slice(at + 4)) {
-    if (char === "(") depth++;
-    if (char === ")") {
-      if (depth === 0) break;
-      depth--;
-    }
-    if (char === "," && depth === 0) {
-      items.push(current.trim());
-      current = "";
-    } else current += char;
-  }
-  items.push(current.trim());
-  return normal(items.filter(Boolean));
+/** Every stylesheet the app ships, as text. */
+function stylesheets(): { file: string; css: string }[] {
+  const dir = resolve(__dirname, "../../styles");
+  return readdirSync(dir, { recursive: true })
+    .map(String)
+    .filter((file) => file.endsWith(".css"))
+    .map((file) => ({ file, css: readFileSync(join(dir, file), "utf8") }));
 }
 
-const normal = (list: readonly string[]) =>
-  list.map((selector) => selector.replace(/"/g, "'").replace(/=(\w+)\]/g, "='$1']"));
-
-describe("Windows app-region rules in quiet.css", () => {
-  it("mark exactly DRAG_REGION_LIST as drag, and reset the regions' children", () => {
-    expect(cssList("/* drag-regions */", 0)).toEqual(normal(DRAG_REGION_LIST));
-    expect(cssList("/* drag-regions */", 1)).toEqual(normal(DRAG_REGION_LIST));
-  });
-
-  it("mark exactly NO_DRAG_LIST as no-drag", () => {
-    expect(cssList("/* no-drag */", 0)).toEqual(normal(NO_DRAG_LIST));
+describe("the stylesheets", () => {
+  // ADR-137: WebView2 reads `app-region` by its own rules (it inherits and
+  // starts as `no-drag`), which change with the installed runtime, and a
+  // press it takes as caption never reaches the page. The drag regions are
+  // DRAG_REGION_LIST, moved by script on every platform.
+  it("never mark an app-region, so WebView2 never takes a press from the page", () => {
+    const sheets = stylesheets();
+    expect(sheets.map(({ file }) => file)).toContain("quiet.css");
+    for (const { file, css } of sheets) {
+      expect(css, file).not.toMatch(/app-region\s*:/);
+    }
   });
 });
 
@@ -486,6 +480,34 @@ describe("installWindowDrag", () => {
   });
 });
 
+describe("installSystemMenu", () => {
+  const rightClick = (target: HTMLElement) => {
+    const event = new MouseEvent("contextmenu", { bubbles: true, cancelable: true, button: 2 });
+    target.dispatchEvent(event);
+    return event;
+  };
+
+  it("opens the window's system menu from a drag region's empty parts only (Windows)", () => {
+    const el = renderShell();
+    const bridge = fakeBridge();
+    const stop = installSystemMenu(bridge);
+    expect(rightClick(el("title")).defaultPrevented).toBe(true);
+    expect(rightClick(el("notice-row")).defaultPrevented).toBe(true);
+    expect(bridge.systemMenu).toHaveBeenCalledTimes(2);
+    for (const id of ["action", "field", "tab", "popup-text", "banner-more", "stream", "pane"]) {
+      expect(rightClick(el(id)).defaultPrevented, id).toBe(false);
+    }
+    expect(bridge.systemMenu).toHaveBeenCalledTimes(2);
+    // A handler that already answered the right-click keeps it.
+    el("titles").addEventListener("contextmenu", (event) => event.preventDefault());
+    rightClick(el("title"));
+    expect(bridge.systemMenu).toHaveBeenCalledTimes(2);
+    stop();
+    rightClick(el("head"));
+    expect(bridge.systemMenu).toHaveBeenCalledTimes(2);
+  });
+});
+
 describe("createSnapHover", () => {
   it("opens the snap menu after the pointer rests on maximize, once per hover", () => {
     vi.useFakeTimers();
@@ -580,15 +602,61 @@ describe("trackFullscreen", () => {
 });
 
 describe("bootWindowChrome", () => {
-  it("leaves dragging to Windows itself: app-region, no script listener", () => {
-    stubShell(WINDOWS_UA, "Win32");
+  /** Removes every document listener `listen` saw added. */
+  const unlistenAll = (listen: { mock: { calls: unknown[][] } }) => {
+    for (const [type, listener, options] of listen.mock.calls) {
+      document.removeEventListener(
+        type as string,
+        listener as EventListener,
+        options as boolean | undefined,
+      );
+    }
+  };
+  const fire = (target: HTMLElement, type: string, init: MouseEventInit = {}) => {
+    const event = new MouseEvent(type, { bubbles: true, cancelable: true, ...init });
+    target.dispatchEvent(event);
+    return event;
+  };
+  const settleCalls = () => new Promise((resolve) => setTimeout(resolve, 0));
+
+  it("drags through the shell on Windows: the system's caption move, not app-region", async () => {
+    const { calls } = stubShell(WINDOWS_UA, "Win32");
     const listen = vi.spyOn(document, "addEventListener");
     bootWindowChrome();
     expect(document.documentElement.dataset.chrome).toBe("controls");
-    expect(document.documentElement.dataset.drag).toBe("native");
-    expect(listen.mock.calls.map(([type]) => type)).not.toContain("mousedown");
-    expect(listen.mock.calls.map(([type]) => type)).not.toContain("mouseup");
+    expect(document.documentElement.dataset.drag).toBeUndefined();
     expect(document.querySelector(".q-lights-room")).toBeNull();
+    const types = listen.mock.calls.map(([type]) => type);
+    expect(types).toContain("mousedown");
+    expect(types).toContain("contextmenu");
+    expect(types).not.toContain("mouseup");
+
+    const el = renderShell();
+    const commands = () => calls.map(([command]) => command);
+    // A press on an empty part of the header drags, once.
+    expect(fire(el("title"), "mousedown", { detail: 1 }).defaultPrevented).toBe(true);
+    await settleCalls();
+    expect(commands()).toEqual(["plugin:window|start_dragging"]);
+    // A button, a field and the pane keep their presses.
+    for (const id of ["action", "glyph", "field", "tab", "popup-text", "stream"]) {
+      expect(fire(el(id), "mousedown", { detail: 1 }).defaultPrevented, id).toBe(false);
+    }
+    await settleCalls();
+    expect(commands()).toEqual(["plugin:window|start_dragging"]);
+    // The second press of a double-click toggles maximize.
+    fire(el("head"), "mousedown", { detail: 2 });
+    await settleCalls();
+    expect(commands()).toEqual(["plugin:window|start_dragging", "plugin:window|toggle_maximize"]);
+    // A right-click on the header opens the system menu, on a button the button's own.
+    expect(fire(el("title"), "contextmenu", { button: 2 }).defaultPrevented).toBe(true);
+    expect(fire(el("action"), "contextmenu", { button: 2 }).defaultPrevented).toBe(false);
+    await settleCalls();
+    expect(commands()).toEqual([
+      "plugin:window|start_dragging",
+      "plugin:window|toggle_maximize",
+      "window_system_menu",
+    ]);
+    unlistenAll(listen);
   });
 
   it("drags through the shell on Linux", () => {
@@ -599,7 +667,9 @@ describe("bootWindowChrome", () => {
     expect(document.documentElement.dataset.drag).toBeUndefined();
     expect(document.querySelector(".q-lights-room")).toBeNull();
     expect(listen).toHaveBeenCalledWith("mousedown", expect.any(Function));
-    document.removeEventListener("mousedown", listen.mock.calls[0]?.[1] as EventListener);
+    // The system menu is Windows' own.
+    expect(listen.mock.calls.map(([type]) => type)).not.toContain("contextmenu");
+    unlistenAll(listen);
   });
 
   it("marks the inset traffic lights on macOS, follows fullscreen and the double-click setting", async () => {
@@ -612,10 +682,8 @@ describe("bootWindowChrome", () => {
     expect(types).toContain("mousedown");
     expect(types).toContain("mouseup");
     expect(types).not.toContain("mousemove");
-    for (const [type, listener, options] of listen.mock.calls) {
-      document.removeEventListener(type, listener as EventListener, options);
-    }
-    await new Promise((resolve) => setTimeout(resolve, 0));
+    unlistenAll(listen);
+    await settleCalls();
     expect(calls.map(([command]) => command)).toContain("plugin:window|is_fullscreen");
   });
 

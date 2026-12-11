@@ -1,5 +1,6 @@
-//! The macOS title bar's geometry and press rules (ADR-133): pure logic,
-//! std only, so its tests run on any host. `window_chrome` applies it.
+//! The macOS title bar's geometry and press rules (ADR-133), and which of
+//! the Windows system menu's commands are on (ADR-137): pure logic, std
+//! only, so its tests run on any host. `window_chrome` applies it.
 
 #![cfg_attr(not(target_os = "macos"), allow(dead_code))]
 
@@ -291,9 +292,103 @@ impl<E> Presses<E> {
     }
 }
 
+/// One command of the window's system menu, the one a right-click on a
+/// native title bar (or Alt+Space) opens.
+#[cfg_attr(not(windows), allow(dead_code))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SystemCommand {
+    Restore,
+    Move,
+    Size,
+    Minimize,
+    Maximize,
+    Close,
+}
+
+/// The window, as far as its system menu cares.
+#[cfg_attr(not(windows), allow(dead_code))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MenuWindow {
+    pub maximized: bool,
+    pub resizable: bool,
+    pub minimizable: bool,
+    pub maximizable: bool,
+}
+
+/// Which of the system menu's commands are on, as Windows sets them for a
+/// native title bar: a maximized window can be restored but not moved,
+/// sized or maximized again; a normal one the other way round. The menu
+/// itself comes from the window (`GetSystemMenu`), but nothing updates its
+/// items for a window without a native caption, so the shell does.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn system_menu_items(window: MenuWindow) -> [(SystemCommand, bool); 6] {
+    let normal = !window.maximized;
+    [
+        (SystemCommand::Restore, window.maximized),
+        (SystemCommand::Move, normal),
+        (SystemCommand::Size, normal && window.resizable),
+        (SystemCommand::Minimize, window.minimizable),
+        (SystemCommand::Maximize, normal && window.maximizable),
+        (SystemCommand::Close, true),
+    ]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn system_menu_matches_a_native_title_bar() {
+        use SystemCommand::*;
+        let normal = MenuWindow {
+            maximized: false,
+            resizable: true,
+            minimizable: true,
+            maximizable: true,
+        };
+        assert_eq!(
+            system_menu_items(normal),
+            [
+                (Restore, false),
+                (Move, true),
+                (Size, true),
+                (Minimize, true),
+                (Maximize, true),
+                (Close, true),
+            ]
+        );
+        let maximized = MenuWindow {
+            maximized: true,
+            ..normal
+        };
+        assert_eq!(
+            system_menu_items(maximized),
+            [
+                (Restore, true),
+                (Move, false),
+                (Size, false),
+                (Minimize, true),
+                (Maximize, false),
+                (Close, true),
+            ]
+        );
+        let fixed = MenuWindow {
+            resizable: false,
+            maximizable: false,
+            ..normal
+        };
+        assert_eq!(
+            system_menu_items(fixed),
+            [
+                (Restore, false),
+                (Move, true),
+                (Size, false),
+                (Minimize, true),
+                (Maximize, false),
+                (Close, true),
+            ]
+        );
+    }
 
     #[test]
     fn the_traffic_lights_centre_on_the_header_row_for_any_button_metrics() {

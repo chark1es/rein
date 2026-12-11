@@ -1,17 +1,20 @@
 /**
  * The desktop window's own title bar (ADR-131), as in T3 Code.
  *
- * - **Windows** (`data-chrome="controls"`, `data-drag="native"`): the shell's
- *   main window has no native frame. The app's top rows reach the window's
- *   edge and `WindowControls` draws minimize, maximize and close at the top
- *   right. The drag regions are `app-region: drag` in quiet.css, which
- *   WebView2 turns into real caption area: Windows itself moves, snaps,
- *   shakes and maximizes the window and opens its system menu. Hovering
- *   maximize opens the snap-layout menu through the shell (`snapLayouts`).
- * - **Linux** (`data-chrome="controls"`): the same frame and buttons, but
- *   WebKitGTK has no `app-region`, so a press on a drag region asks the shell
- *   to move the window (`start_dragging`) and a double-click toggles
- *   maximize.
+ * - **Windows and Linux** (`data-chrome="controls"`): the shell's main
+ *   window has no native frame. The app's top rows reach the window's edge
+ *   and `WindowControls` draws minimize, maximize and close at the top
+ *   right. A press on a drag region asks the shell to move the window
+ *   (`start_dragging`) and a double-click toggles maximize (ADR-137). On
+ *   Windows that drag is the system's own move from the caption (tao
+ *   releases the press and sends the window `WM_NCLBUTTONDOWN` on
+ *   `HTCAPTION`), so Aero snap, shake and dragging out of maximize all
+ *   work; a right-click there opens the window's system menu
+ *   (`systemMenu`), and hovering maximize opens the snap-layout menu
+ *   (`snapLayouts`). No CSS `app-region` is used anywhere: WebView2 reads it
+ *   by its own rules (it inherits, and its initial value is `no-drag`),
+ *   which differ by runtime version, and a press it takes as caption never
+ *   reaches the page.
  * - **macOS** (`data-chrome="inset"`): the native traffic lights stay, inset
  *   over the header row at the top left, and the row there keeps room for
  *   them except in fullscreen (`data-fullscreen`). A press drags through the
@@ -87,7 +90,7 @@ export type WindowBridge = {
   close(): Promise<void>;
   isMaximized(): Promise<boolean>;
   isFullscreen(): Promise<boolean>;
-  /** Linux: the window plugin's drag, from the press being handled. */
+  /** Windows and Linux: the window plugin's drag, from the press being handled. */
   startDragging(): Promise<void>;
   /**
    * macOS: the shell drags from the press that went down at `pressedAt`
@@ -96,6 +99,8 @@ export type WindowBridge = {
   startDrag(pressedAt: number): Promise<void>;
   /** Windows: opens the snap-layout menu (the shell sends Win+Z). */
   snapLayouts(): Promise<void>;
+  /** Windows: opens the window's system menu (restore, move, size, ...) at the pointer. */
+  systemMenu(): Promise<void>;
   /** macOS: zoom, minimize or nothing, as System Settings say a title double-click does. */
   titleDoubleClick(): Promise<void>;
   /** Calls `listener` whenever the window's size changes; resolves to an unsubscribe. */
@@ -126,6 +131,9 @@ export function windowBridge(): WindowBridge | null {
     snapLayouts: async () => {
       await shell.invoke("window_snap_layouts");
     },
+    systemMenu: async () => {
+      await shell.invoke("window_system_menu");
+    },
     titleDoubleClick: async () => {
       await shell.invoke("window_title_double_click");
     },
@@ -146,9 +154,8 @@ export function windowBridge(): WindowBridge | null {
  * (a new-device notice, the demo or connection banner) pushes those headers
  * down, so its empty parts drag too; its buttons and the connection
  * details it can open keep their presses. The one list of drag regions: components carry
- * no attribute for it, Tauri's `data-tauri-drag-region` is never used, and
- * quiet.css marks the same selectors `app-region: drag` for Windows (a test
- * holds the two lists equal).
+ * no attribute for it, and neither Tauri's `data-tauri-drag-region` nor CSS
+ * `app-region` is used (a test keeps `app-region` out of the stylesheets).
  */
 export const DRAG_REGION_LIST = [
   ".q-lights-room",
@@ -169,10 +176,7 @@ export const DRAG_REGION_LIST = [
 
 export const DRAG_REGIONS = DRAG_REGION_LIST.join(",");
 
-/**
- * What a press inside a drag region still reaches instead of moving the
- * window; quiet.css marks the same selectors `app-region: no-drag`.
- */
+/** What a press inside a drag region still reaches instead of moving the window. */
 export const NO_DRAG_LIST = [
   "a",
   "button",
@@ -198,12 +202,39 @@ export const NO_DRAG_LIST = [
   "[data-no-drag]",
 ] as const;
 
-const INTERACTIVE = NO_DRAG_LIST.join(",");
+/**
+ * What can open over a header and takes its own presses, even its empty
+ * parts: every UI SDK popup (dialogs and their backdrops, menus, popovers,
+ * selects, comboboxes, sheets, the command palette, tooltips, the toast
+ * region) is a top-layer `[popover]`, plus rein's own scrims and floating
+ * panels, and the window's buttons.
+ */
+export const OVERLAY_LIST = [
+  "[popover]",
+  "[role=dialog]",
+  "[role=alertdialog]",
+  "[role=menu]",
+  "[role=listbox]",
+  "[role=tooltip]",
+  "[data-slot$='-backdrop']",
+  "[data-slot$='-content']",
+  ".q-scrim",
+  ".q-ph-scrim",
+  ".q-ph-sheet",
+  ".q-switch-scrim",
+  ".q-switch-dialog",
+  ".q-comp-menu",
+  ".q-find",
+  ".q-cite",
+  ".q-winctl",
+] as const;
+
+const TAKES_PRESS = [...NO_DRAG_LIST, ...OVERLAY_LIST].join(",");
 
 /** Whether something between `target` and its region (both included) takes the press. */
 function interactiveWithin(target: Element, region: Element): boolean {
   for (let node: Element | null = target; node; node = node.parentElement) {
-    if (node.matches(INTERACTIVE)) return true;
+    if (node.matches(TAKES_PRESS)) return true;
     if (node === region) return false;
   }
   return false;
@@ -217,8 +248,8 @@ export function inDragRegion(target: EventTarget | null): boolean {
 }
 
 /**
- * How a double-click on a drag region is answered: Linux toggles maximize on
- * the second press; macOS asks the shell on the second release, and only if
+ * How a double-click on a drag region is answered: Windows and Linux toggle
+ * maximize on the second press; macOS asks the shell on the second release, and only if
  * the pointer has not moved, as Tauri's own drag script does there.
  */
 export type DoubleClickStyle = "maximize" | "macos";
@@ -239,10 +270,14 @@ function pressedAt(event: Event, view: Window | null): number | null {
 }
 
 /**
- * Moves the window from its drag regions where the webview cannot do it
- * natively (Linux and macOS): a primary press drags it, a double-click does
- * what the platform's title bar does. Windows uses `app-region` instead and
- * never installs this. Returns the uninstaller.
+ * Moves the window from its drag regions: a primary press drags it, a
+ * double-click does what the platform's title bar does. Returns the
+ * uninstaller.
+ *
+ * On Windows and Linux the press asks the window plugin to drag
+ * (`start_dragging`) as it bubbles; the shell drags from the press still
+ * held (Windows: the system's caption move; Linux: GTK's move drag from the
+ * pointer).
  *
  * On macOS the press is decided in the capture phase, as it is dispatched,
  * from the layout it landed on, and the page asks once, naming the press by
@@ -299,6 +334,21 @@ export function installWindowDrag(
     doc.removeEventListener("mousedown", onMouseDown, macos);
     doc.removeEventListener("mouseup", onMouseUp);
   };
+}
+
+/**
+ * Windows: a right-click on an empty part of a drag region opens the
+ * window's system menu, as a right-click on a native title bar does, instead
+ * of the webview's own context menu. Returns the uninstaller.
+ */
+export function installSystemMenu(bridge: WindowBridge, doc: Document = document): () => void {
+  const onContextMenu = (event: MouseEvent) => {
+    if (event.defaultPrevented || !inDragRegion(event.target)) return;
+    event.preventDefault();
+    void bridge.systemMenu().catch(() => undefined);
+  };
+  doc.addEventListener("contextmenu", onContextMenu);
+  return () => doc.removeEventListener("contextmenu", onContextMenu);
 }
 
 /**
@@ -387,24 +437,19 @@ export function trackFullscreen(
 /**
  * Runs once before the first render: marks the title bar on `<html>`, so the
  * top rows keep the window buttons' room from the first paint, and starts
- * the drag regions where they need script (and, on macOS, the fullscreen
- * tracking).
+ * the drag regions (plus, on Windows, the system menu; on macOS, the
+ * lights' room and the fullscreen tracking).
  */
 export function bootWindowChrome(): void {
   if (typeof document === "undefined") return;
   const platform = windowPlatform();
   const kind = chromeKind();
   if (!platform || !kind) return;
-  const root = document.documentElement;
-  root.dataset.chrome = kind;
-  // Windows: WebView2 honours `app-region`, so the OS owns dragging.
-  if (platform === "windows") {
-    root.dataset.drag = "native";
-    return;
-  }
+  document.documentElement.dataset.chrome = kind;
   const bridge = windowBridge();
   if (!bridge) return;
   installWindowDrag(bridge, platform === "macos" ? "macos" : "maximize");
+  if (platform === "windows") installSystemMenu(bridge);
   if (platform === "macos") {
     addLightsRoom();
     trackFullscreen(bridge);

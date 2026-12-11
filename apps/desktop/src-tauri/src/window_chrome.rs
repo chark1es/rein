@@ -19,12 +19,17 @@
 //!   stores as the window's inset, so fullscreen exit and title changes
 //!   re-apply the measured position too.
 //!
-//! Three commands finish the native behaviour the view cannot reach itself:
+//! Four commands finish the native behaviour the view cannot reach itself:
 //! `window_snap_layouts` opens Windows 11's snap-layout menu (the native
 //! maximize button's hover flyout) by sending Win+Z, as `tauri-plugin-decorum`
-//! does; `window_title_double_click` does what the person's macOS setting
-//! says a title-bar double-click does; and `window_start_drag` moves the
-//! window on macOS from the press the page names (see `window_start_drag`).
+//! does; `window_system_menu` opens the window's system menu where a
+//! right-click on the view's title bar asks for it (ADR-137);
+//! `window_title_double_click` does what the person's macOS setting says a
+//! title-bar double-click does; and `window_start_drag` moves the window on
+//! macOS from the press the page names (see `window_start_drag`). On Windows
+//! and Linux the view drags with the window plugin's `start_dragging`
+//! (ADR-137): on Windows that is the system's own caption move, so snap and
+//! shake work as on a native title bar.
 
 use tauri::{Runtime, WebviewWindow};
 use tauri_plugin_window_state::StateFlags;
@@ -146,6 +151,84 @@ fn send_keys(strokes: &[KeyStroke]) -> Result<(), String> {
     } else {
         Err(format!("sent {sent} of {count} key events"))
     }
+}
+
+/// Opens the window's system menu at the pointer, as a right-click on a
+/// native title bar does, and runs the command picked from it (Close asks
+/// the window to close, so the tray still hides it). The view calls it on a
+/// right-click on an empty part of a drag region. Does nothing outside
+/// Windows.
+#[tauri::command]
+pub fn window_system_menu<R: Runtime>(window: WebviewWindow<R>) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        let hwnd = window.hwnd().map_err(|error| error.to_string())?;
+        show_system_menu(hwnd.0)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = window;
+        Ok(())
+    }
+}
+
+#[cfg(windows)]
+fn show_system_menu(hwnd: windows_sys::Win32::Foundation::HWND) -> Result<(), String> {
+    use crate::title_bar::{MenuWindow, SystemCommand, system_menu_items};
+    use windows_sys::Win32::Foundation::POINT;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        EnableMenuItem, GWL_STYLE, GetCursorPos, GetSystemMenu, GetWindowLongW, IsZoomed,
+        MF_BYCOMMAND, MF_ENABLED, MF_GRAYED, PostMessageW, SC_CLOSE, SC_MAXIMIZE, SC_MINIMIZE,
+        SC_MOVE, SC_RESTORE, SC_SIZE, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu,
+        WM_SYSCOMMAND, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_SIZEBOX,
+    };
+    // SAFETY: `hwnd` is the live main window, handed out by Tauri; the
+    // command runs on the main thread, which owns it and its menu.
+    unsafe {
+        let menu = GetSystemMenu(hwnd, 0);
+        if menu.is_null() {
+            return Err("the window has no system menu".to_owned());
+        }
+        let style = GetWindowLongW(hwnd, GWL_STYLE) as u32;
+        let window = MenuWindow {
+            maximized: IsZoomed(hwnd) != 0,
+            resizable: style & WS_SIZEBOX != 0,
+            minimizable: style & WS_MINIMIZEBOX != 0,
+            maximizable: style & WS_MAXIMIZEBOX != 0,
+        };
+        for (command, on) in system_menu_items(window) {
+            let id = match command {
+                SystemCommand::Restore => SC_RESTORE,
+                SystemCommand::Move => SC_MOVE,
+                SystemCommand::Size => SC_SIZE,
+                SystemCommand::Minimize => SC_MINIMIZE,
+                SystemCommand::Maximize => SC_MAXIMIZE,
+                SystemCommand::Close => SC_CLOSE,
+            };
+            EnableMenuItem(
+                menu,
+                id,
+                MF_BYCOMMAND | if on { MF_ENABLED } else { MF_GRAYED },
+            );
+        }
+        let mut at = POINT { x: 0, y: 0 };
+        if GetCursorPos(&mut at) == 0 {
+            return Err("could not read the pointer's position".to_owned());
+        }
+        let picked = TrackPopupMenu(
+            menu,
+            TPM_RETURNCMD | TPM_RIGHTBUTTON,
+            at.x,
+            at.y,
+            0,
+            hwnd,
+            std::ptr::null(),
+        );
+        if picked > 0 {
+            PostMessageW(hwnd, WM_SYSCOMMAND, picked as usize, 0);
+        }
+    }
+    Ok(())
 }
 
 /// What a double-click on the title bar does on macOS.
