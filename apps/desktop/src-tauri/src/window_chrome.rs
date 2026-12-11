@@ -425,7 +425,7 @@ pub fn window_press(page: u32, seq: u64, down: bool) {
 #[cfg(windows)]
 mod windows {
     use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
-    use std::time::{SystemTime, UNIX_EPOCH};
+    use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
     use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
     use windows_sys::Win32::Graphics::Gdi::ClientToScreen;
@@ -440,7 +440,7 @@ mod windows {
     };
 
     use crate::title_bar::{
-        MenuWindow, PagePress, PagePresses, SystemCommand, lparam_point, point_lparam,
+        MenuWindow, PagePress, PagePresses, ShellNow, SystemCommand, lparam_point, point_lparam,
         system_menu_items, windows_primary_held,
     };
 
@@ -504,11 +504,17 @@ mod windows {
         PRESSES.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Now on `Date.now()`'s clock: milliseconds since the Unix epoch.
-    fn now_ms() -> f64 {
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(f64::NAN, |since| since.as_secs_f64() * 1000.0)
+    /// The shell's clocks now: the wall clock as `Date.now()` reads it, and
+    /// a monotonic one counting from the first read.
+    fn now() -> ShellNow {
+        static START: OnceLock<Instant> = OnceLock::new();
+        let start = *START.get_or_init(Instant::now);
+        ShellNow {
+            wall_ms: SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(f64::NAN, |since| since.as_secs_f64() * 1000.0),
+            mono_ms: start.elapsed().as_secs_f64() * 1000.0,
+        }
     }
 
     /// The page's report of a primary press or release (`window_press`).
@@ -522,7 +528,7 @@ mod windows {
     /// window drags once its loop handles the posted message, if that is
     /// all still so (`drag`).
     pub fn request_drag(hwnd: HWND, press: PagePress, pressed_at: f64) -> Result<(), String> {
-        if !primary_held() || !presses().request(press, pressed_at, now_ms()) {
+        if !primary_held() || !presses().request(press, pressed_at, now()) {
             return Ok(());
         }
         let drag = messages()?.drag;
@@ -547,7 +553,7 @@ mod windows {
         // The press may have ended, or a newer one begun, while the message
         // waited: the button being down says only that some press is held,
         // so the page's numbering decides which (`PagePresses::take`).
-        let named = presses().take(now_ms());
+        let named = presses().take(now());
         if !named || !primary_held() {
             return;
         }

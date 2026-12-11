@@ -418,12 +418,34 @@ pub const PAGE_PRESS_MAX_AGE_MS: f64 = 500.0;
 #[cfg_attr(not(windows), allow(dead_code))]
 pub const PAGE_CLOCK_SLACK_MS: f64 = 50.0;
 
+/// The longest the window's loop may take to get to a request, in ms on the
+/// monotonic clock, before it no longer drags from it. The page's reports
+/// of a release or a newer press that arrive while the loop is stalled queue
+/// behind the posted drag, so the shell cannot hear of them in time; it
+/// drags only if no such stall happened. A person cannot release a press,
+/// move to a control and press it within this, and the loop normally gets
+/// there within a millisecond.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub const PAGE_DISPATCH_MAX_MS: f64 = 100.0;
+
+/// The shell's clocks, read together: the wall clock (`wall_ms`, what the
+/// page's `Date.now()` reads) and a monotonic one (`mono_ms`, from any
+/// fixed start), both in ms.
+#[cfg_attr(not(windows), allow(dead_code))]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ShellNow {
+    pub wall_ms: f64,
+    pub mono_ms: f64,
+}
+
 /// A request to drag that waits for the window's loop.
 #[derive(Debug, Clone, Copy)]
 struct PageRequest {
     press: PagePress,
     /// When the press went down, on `Date.now()`'s clock.
     pressed_at: f64,
+    /// When the shell took the request, on its monotonic clock.
+    taken_mono_ms: f64,
 }
 
 /// What the Windows shell knows of the page's primary presses, so a request
@@ -437,7 +459,7 @@ struct PageRequest {
 /// names its press, and for a while after it the page reports every primary
 /// press and release (`report`). The window drags only if the named press is
 /// still the newest the page has told of, not released, never dragged
-/// before, and young (`take`).
+/// before, young, and the loop got to it promptly (`take`).
 ///
 /// Reports may arrive out of order (each is its own IPC request), so the
 /// newest wins whatever order they come in: a higher `seq`, and for one
@@ -479,34 +501,40 @@ impl PagePresses {
         });
     }
 
-    fn may_drag(&self, request: PageRequest, now_ms: f64) -> bool {
-        let age = now_ms - request.pressed_at;
+    fn may_drag(&self, request: PageRequest, now: ShellNow) -> bool {
+        let age = now.wall_ms - request.pressed_at;
+        let waited = now.mono_ms - request.taken_mono_ms;
         self.latest == Some((request.press, false))
             && self.started != Some(request.press)
             && (-PAGE_CLOCK_SLACK_MS..=PAGE_PRESS_MAX_AGE_MS).contains(&age)
+            && (0.0..=PAGE_DISPATCH_MAX_MS).contains(&waited)
     }
 
     /// The page's request to drag from `press`, which went down at
-    /// `pressed_at` (`Date.now()`'s clock), at `now_ms` on the same clock.
-    /// It tells of the press too (it may arrive before the press's own
-    /// report). True if it may drag, and then it waits for `take`.
-    pub fn request(&mut self, press: PagePress, pressed_at: f64, now_ms: f64) -> bool {
+    /// `pressed_at` (`Date.now()`'s clock), taken `now`. It tells of the
+    /// press too (it may arrive before the press's own report). True if it
+    /// may drag, and then it waits for `take`.
+    pub fn request(&mut self, press: PagePress, pressed_at: f64, now: ShellNow) -> bool {
         self.report(press, true);
-        let request = PageRequest { press, pressed_at };
-        let ok = self.may_drag(request, now_ms);
+        let request = PageRequest {
+            press,
+            pressed_at,
+            taken_mono_ms: now.mono_ms,
+        };
+        let ok = self.may_drag(request, now);
         self.pending = ok.then_some(request);
         ok
     }
 
-    /// The window's loop, ready to drag at `now_ms`: true, once, if the
-    /// waiting request's press is still the newest one, held as far as the
-    /// page has said, never dragged, and young enough. Either way the
-    /// request is done.
-    pub fn take(&mut self, now_ms: f64) -> bool {
+    /// The window's loop, ready to drag `now`: true, once, if the waiting
+    /// request's press is still the newest one, held as far as the page has
+    /// said, never dragged, young enough, and the loop got to it within
+    /// `PAGE_DISPATCH_MAX_MS`. Either way the request is done.
+    pub fn take(&mut self, now: ShellNow) -> bool {
         let Some(request) = self.pending.take() else {
             return false;
         };
-        let ok = self.may_drag(request, now_ms);
+        let ok = self.may_drag(request, now);
         if ok {
             self.started = Some(request.press);
         }
@@ -972,17 +1000,26 @@ mod tests {
         PagePress { page: PAGE, seq }
     }
 
+    /// The shell's clocks at `wall_ms`, the monotonic one counting from the
+    /// first press.
+    fn shell_at(wall_ms: f64) -> ShellNow {
+        ShellNow {
+            wall_ms,
+            mono_ms: wall_ms - PRESSED,
+        }
+    }
+
     #[test]
     fn a_windows_request_drags_its_own_held_press_once() {
         let mut presses = PagePresses::new();
-        assert!(presses.request(page_press(1), PRESSED, PRESSED + 3.0));
-        assert!(presses.take(PRESSED + 8.0));
+        assert!(presses.request(page_press(1), PRESSED, shell_at(PRESSED + 3.0)));
+        assert!(presses.take(shell_at(PRESSED + 8.0)));
         // Once: the request is done, and the press has dragged.
-        assert!(!presses.take(PRESSED + 9.0));
-        assert!(!presses.request(page_press(1), PRESSED, PRESSED + 10.0));
-        assert!(!presses.take(PRESSED + 11.0));
+        assert!(!presses.take(shell_at(PRESSED + 9.0)));
+        assert!(!presses.request(page_press(1), PRESSED, shell_at(PRESSED + 10.0)));
+        assert!(!presses.take(shell_at(PRESSED + 11.0)));
         // Nothing waiting: nothing to drag.
-        assert!(!PagePresses::new().take(PRESSED));
+        assert!(!PagePresses::new().take(shell_at(PRESSED)));
     }
 
     /// GPT and DeepSeek round 2: a quick click on a header is released and a
@@ -991,19 +1028,19 @@ mod tests {
     #[test]
     fn a_windows_request_never_drags_from_a_newer_press() {
         let mut presses = PagePresses::new();
-        assert!(presses.request(page_press(1), PRESSED, PRESSED + 2.0));
+        assert!(presses.request(page_press(1), PRESSED, shell_at(PRESSED + 2.0)));
         presses.report(page_press(1), false);
         presses.report(page_press(2), true);
-        assert!(!presses.take(PRESSED + 120.0));
+        assert!(!presses.take(shell_at(PRESSED + 20.0)));
         // The newer press drags only through its own request.
-        assert!(presses.request(page_press(2), PRESSED + 110.0, PRESSED + 121.0));
-        assert!(presses.take(PRESSED + 122.0));
+        assert!(presses.request(page_press(2), PRESSED + 110.0, shell_at(PRESSED + 121.0)));
+        assert!(presses.take(shell_at(PRESSED + 122.0)));
 
         // Released, no newer press yet: nothing either.
         let mut presses = PagePresses::new();
-        assert!(presses.request(page_press(1), PRESSED, PRESSED + 2.0));
+        assert!(presses.request(page_press(1), PRESSED, shell_at(PRESSED + 2.0)));
         presses.report(page_press(1), false);
-        assert!(!presses.take(PRESSED + 5.0));
+        assert!(!presses.take(shell_at(PRESSED + 5.0)));
     }
 
     /// Each report is its own IPC request, so they may arrive in any order:
@@ -1013,23 +1050,23 @@ mod tests {
         // The release arrives before the request it follows.
         let mut presses = PagePresses::new();
         presses.report(page_press(1), false);
-        assert!(!presses.request(page_press(1), PRESSED, PRESSED + 2.0));
-        assert!(!presses.take(PRESSED + 3.0));
+        assert!(!presses.request(page_press(1), PRESSED, shell_at(PRESSED + 2.0)));
+        assert!(!presses.take(shell_at(PRESSED + 3.0)));
 
         // The newer press arrives before the older press's request.
         let mut presses = PagePresses::new();
         presses.report(page_press(2), true);
-        assert!(!presses.request(page_press(1), PRESSED, PRESSED + 2.0));
+        assert!(!presses.request(page_press(1), PRESSED, shell_at(PRESSED + 2.0)));
         // ...and its late release changes nothing.
         presses.report(page_press(1), false);
-        assert!(presses.request(page_press(2), PRESSED + 1.0, PRESSED + 3.0));
-        assert!(presses.take(PRESSED + 4.0));
+        assert!(presses.request(page_press(2), PRESSED + 1.0, shell_at(PRESSED + 3.0)));
+        assert!(presses.take(shell_at(PRESSED + 4.0)));
 
         // The press's own report arrives after its request.
         let mut presses = PagePresses::new();
-        assert!(presses.request(page_press(3), PRESSED, PRESSED + 2.0));
+        assert!(presses.request(page_press(3), PRESSED, shell_at(PRESSED + 2.0)));
         presses.report(page_press(3), true);
-        assert!(presses.take(PRESSED + 3.0));
+        assert!(presses.take(shell_at(PRESSED + 3.0)));
     }
 
     /// A reloaded view counts from 1 again under a new page id.
@@ -1038,10 +1075,10 @@ mod tests {
         let mut presses = PagePresses::new();
         presses.report(page_press(40), false);
         let reloaded = PagePress { page: 9, seq: 1 };
-        assert!(presses.request(reloaded, PRESSED, PRESSED + 2.0));
+        assert!(presses.request(reloaded, PRESSED, shell_at(PRESSED + 2.0)));
         // A late report from the old page: fail safe, nothing drags.
         presses.report(page_press(41), true);
-        assert!(!presses.take(PRESSED + 3.0));
+        assert!(!presses.take(shell_at(PRESSED + 3.0)));
     }
 
     /// The backstop behind the press numbers: a request whose press is too
@@ -1049,22 +1086,46 @@ mod tests {
     /// the future, never drags.
     #[test]
     fn a_windows_request_must_be_young_when_the_window_gets_to_it() {
+        let late = PRESSED + PAGE_PRESS_MAX_AGE_MS - 10.0;
         let mut presses = PagePresses::new();
-        assert!(presses.request(page_press(1), PRESSED, PRESSED + 2.0));
-        assert!(!presses.take(PRESSED + PAGE_PRESS_MAX_AGE_MS + 1.0));
+        assert!(presses.request(page_press(1), PRESSED, shell_at(late)));
+        assert!(!presses.take(shell_at(PRESSED + PAGE_PRESS_MAX_AGE_MS + 1.0)));
 
         let mut presses = PagePresses::new();
-        assert!(presses.request(page_press(1), PRESSED, PRESSED + 2.0));
-        assert!(presses.take(PRESSED + PAGE_PRESS_MAX_AGE_MS));
+        assert!(presses.request(page_press(1), PRESSED, shell_at(late)));
+        assert!(presses.take(shell_at(PRESSED + PAGE_PRESS_MAX_AGE_MS)));
 
         let mut presses = PagePresses::new();
-        assert!(!presses.request(page_press(1), PRESSED, PRESSED + 600.0));
+        assert!(!presses.request(page_press(1), PRESSED, shell_at(PRESSED + 600.0)));
         let mut presses = PagePresses::new();
-        assert!(!presses.request(page_press(1), PRESSED, PRESSED - 60.0));
+        assert!(!presses.request(page_press(1), PRESSED, shell_at(PRESSED - 60.0)));
         let mut presses = PagePresses::new();
-        assert!(presses.request(page_press(1), PRESSED, PRESSED - 10.0));
+        assert!(presses.request(page_press(1), PRESSED, shell_at(PRESSED - 10.0)));
         let mut presses = PagePresses::new();
-        assert!(!presses.request(page_press(1), f64::NAN, PRESSED));
+        assert!(!presses.request(page_press(1), f64::NAN, shell_at(PRESSED)));
+    }
+
+    /// The window's loop stalled between taking a request and getting to
+    /// it: reports the page sent meanwhile queue behind the drag, so the
+    /// shell cannot know the press is still the one held, and does not drag.
+    #[test]
+    fn a_windows_request_the_loop_got_to_late_never_drags() {
+        let mut presses = PagePresses::new();
+        assert!(presses.request(page_press(1), PRESSED, shell_at(PRESSED + 2.0)));
+        assert!(!presses.take(shell_at(PRESSED + 3.0 + PAGE_DISPATCH_MAX_MS)));
+
+        let mut presses = PagePresses::new();
+        assert!(presses.request(page_press(1), PRESSED, shell_at(PRESSED + 2.0)));
+        assert!(presses.take(shell_at(PRESSED + 2.0 + PAGE_DISPATCH_MAX_MS)));
+
+        // The monotonic clock never runs back; if it reads so, no drag.
+        let mut presses = PagePresses::new();
+        assert!(presses.request(page_press(1), PRESSED, shell_at(PRESSED + 2.0)));
+        let back = ShellNow {
+            wall_ms: PRESSED + 3.0,
+            mono_ms: -1.0,
+        };
+        assert!(!presses.take(back));
     }
 
     /// The lights' room is the view's: the page keeps the same width free
