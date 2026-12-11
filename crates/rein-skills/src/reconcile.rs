@@ -3601,10 +3601,13 @@ printf '[\n {"name": "%s", "status": "installed", "path": "%s"}\n]\n' "$name" "$
         assert_eq!(service.library_sync_cached(), Some(false));
         assert_eq!(service.sync_status().state, SkillSyncState::Off);
         // A read connect answered before that write does not undo it.
-        service.library_sync_view().accept("", crate::LibrarySwitch {
-            on: true,
-            revision: Some(3),
-        });
+        service.library_sync_view().accept(
+            "",
+            crate::LibrarySwitch {
+                on: true,
+                revision: Some(3),
+            },
+        );
         assert_eq!(service.library_sync_cached(), Some(false));
     }
 
@@ -3821,7 +3824,12 @@ printf '[\n {"name": "%s", "status": "installed", "path": "%s"}\n]\n' "$name" "$
             "this machine's skills went out to B"
         );
         assert!(
-            service.registry.find_by_name("fmt").await.unwrap().is_some(),
+            service
+                .registry
+                .find_by_name("fmt")
+                .await
+                .unwrap()
+                .is_some(),
             "B was pulled from its beginning"
         );
     }
@@ -3855,7 +3863,12 @@ printf '[\n {"name": "%s", "status": "installed", "path": "%s"}\n]\n' "$name" "$
         let status = syncing.await.unwrap().unwrap();
         assert_ne!(status.state, SkillSyncState::Off);
         assert!(
-            service.registry.find_by_name("fmt").await.unwrap().is_none(),
+            service
+                .registry
+                .find_by_name("fmt")
+                .await
+                .unwrap()
+                .is_none(),
             "A's answer is not applied once B is signed in"
         );
         assert_eq!(service.registry.state("sync_etag").await.unwrap(), cursor);

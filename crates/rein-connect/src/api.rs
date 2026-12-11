@@ -2914,10 +2914,8 @@ async fn skills_pull(
         None | Some("") => None,
         Some(value) => value.parse::<i64>().ok(),
     };
-    let (rows, pull_cursor, revision) = state
-        .store
-        .skill_pull_served(authed.user.id, since)
-        .await?;
+    let (rows, pull_cursor, revision) =
+        state.store.skill_pull_served(authed.user.id, since).await?;
     let mut entries = Vec::with_capacity(rows.len());
     for row in rows {
         let aad = skill_aad(row.user_id, &row.skill_id, &row.version);
