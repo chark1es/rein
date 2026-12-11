@@ -327,6 +327,7 @@
     "title": "添加项目",
     "description": "项目是 {{host}} 上的一个文件夹。在那里开始的对话会列在它下面。",
     "descriptionNoHost": "项目是主机上的一个文件夹。在那里开始的对话会列在它下面。",
+    "computerOffline": "目前离线",
     "howTo": "如何添加项目",
     "modes": {
       "open": {

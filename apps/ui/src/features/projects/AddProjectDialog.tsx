@@ -10,8 +10,9 @@ import {
   GitBranchIcon,
   HomeIcon,
 } from "lucide-react";
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
+import { CompactPicker } from "@/components/thread/CompactPicker";
 import { Button } from "@/components/ui/button";
 import { Collapsible, CollapsiblePanel, CollapsibleTrigger } from "@/components/ui/collapsible";
 import {
@@ -27,7 +28,15 @@ import { LoadingState, Skeleton } from "@/components/ui/skeleton";
 import { Tip } from "@/components/ui/tooltip";
 import { clearPendingAdd, markAdded } from "@/features/newThread/continueAfterAdd";
 import type { DirectoryListing, ProjectSource } from "@/gen";
-import { closeAddProject, pushToast, useApp } from "@/lib/store/appStore";
+import { machineName } from "@/hooks/use-inbox-input";
+import {
+  bringMachineToFront,
+  closeAddProject,
+  connectedMachines,
+  pushToast,
+  sliceFor,
+  useApp,
+} from "@/lib/store/appStore";
 import { cn } from "@/lib/utils";
 import { CloneProgress } from "./CloneProgress";
 import {
@@ -173,7 +182,7 @@ function FolderBrowser({
   );
 }
 
-function useFolderBrowser(open: boolean) {
+function useFolderBrowser(open: boolean, machine: string | null) {
   const [listing, setListing] = useState<DirectoryListing | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -191,6 +200,7 @@ function useFolderBrowser(open: boolean) {
     return true;
   }, []);
 
+  // biome-ignore lint/correctness/useExhaustiveDependencies: another computer chosen in the dialog (`machine`) browses its own folders
   useEffect(() => {
     if (!open) return;
     setListing(null);
@@ -199,7 +209,7 @@ function useFolderBrowser(open: boolean) {
     void go("~/code").then((ok) => {
       if (!ok) void go(null);
     });
-  }, [open, go]);
+  }, [open, go, machine]);
 
   return { listing, loading, error, go };
 }
@@ -212,8 +222,19 @@ export function AddProjectDialog() {
   const { t } = useTranslation(["dialogs", "common"]);
   const open = useApp((state) => state.ui.addProjectOpen);
   const localHostId = useApp((state) => state.localHostId);
+  const focus = useApp((state) => state.focus);
+  const many = useApp((state) => Object.keys(state.elsewhere).length > 0);
+  const machineLabel = useApp((state) =>
+    state.focus ? machineName(state.focus, state.machines[state.focus]?.name) : null,
+  );
+  // With more than one computer, the dialog names the computer it adds to
+  // (ADR-134); with one, its host as before.
   const hostName = useApp((state) =>
-    state.localHostId ? (state.hosts[state.localHostId]?.name ?? state.localHostId) : null,
+    many && machineLabel
+      ? machineLabel
+      : state.localHostId
+        ? (state.hosts[state.localHostId]?.name ?? state.localHostId)
+        : null,
   );
   const connection = useApp((state) => state.connection.status);
   const [mode, setMode] = useState<Mode>("open");
@@ -227,7 +248,7 @@ export function AddProjectDialog() {
   const importStarting = useImportState((state) => state.starting);
   const importRunning = useImportState((state) => state.progress?.running ?? false);
   const [advanced, setAdvanced] = useState(false);
-  const browser = useFolderBrowser(open);
+  const browser = useFolderBrowser(open, focus);
   const managedRoot = useClones((state) => state.settings?.managed_root ?? null);
   const watched = useClones((state) =>
     state.watching ? (state.clones[state.watching] ?? null) : null,
@@ -260,6 +281,14 @@ export function AddProjectDialog() {
   useEffect(() => {
     if (connection === "online" && localHostId) void loadClones();
   }, [connection, localHostId]);
+
+  // Another computer chosen while the dialog is open has its own clone folder.
+  const settingsHost = useRef(localHostId);
+  useEffect(() => {
+    if (!open || settingsHost.current === localHostId) return;
+    settingsHost.current = localHostId;
+    void loadProjectSettings();
+  }, [open, localHostId]);
 
   // A finished clone closes the dialog (a toast says where it went); a
   // cancelled one goes back to the form with the URL still in it.
@@ -408,6 +437,7 @@ export function AddProjectDialog() {
               ? t("addProject.description", { host: hostName })
               : t("addProject.descriptionNoHost")}
           </DialogDescription>
+          {many && !showingClone ? <AddProjectMachine /> : null}
         </DialogHeader>
         <DialogBody>
           {showingClone ? null : (
@@ -600,5 +630,52 @@ export function AddProjectDialog() {
         </DialogFooter>
       </DialogContent>
     </Dialog>
+  );
+}
+
+/**
+ * Which computer the project is added on, while more than one is connected
+ * (ADR-134). Choosing another brings it to the front at once; the folders
+ * below are then that computer's.
+ */
+function AddProjectMachine() {
+  const { t } = useTranslation("dialogs");
+  const focus = useApp((state) => state.focus);
+  const names = useApp((state) => state.machines);
+  // Read as one string so the selector's answer is stable between updates.
+  const keys = useApp((state) =>
+    connectedMachines(state)
+      .map(
+        (key) => `${key}\u0001${sliceFor(key, state)?.connection.status === "online" ? "1" : "0"}`,
+      )
+      .join("\u0000"),
+  );
+  if (focus === null || keys === "") return null;
+  const options = keys
+    .split("\u0000")
+    .map((entry) => {
+      const [key = "", up = "0"] = entry.split("\u0001");
+      const label = machineName(key, names[key]?.name);
+      return up === "1" || key === focus
+        ? { value: key, label }
+        : { value: key, label, disabled: true, hint: t("addProject.computerOffline") };
+    })
+    .sort((left, right) => left.label.localeCompare(right.label));
+  return (
+    <div className="mt-1">
+      <CompactPicker
+        kind="computer"
+        label={t("newThread.chooser.computer")}
+        placeholder={t("newThread.chooser.computer")}
+        value={focus}
+        groups={[{ key: "computers", label: t("newThread.chooser.computer"), options }]}
+        side="bottom"
+        align="start"
+        triggerClassName="q-model -ms-1.5"
+        onChange={(value) => {
+          if (value !== "" && value !== focus) bringMachineToFront(value);
+        }}
+      />
+    </div>
   );
 }

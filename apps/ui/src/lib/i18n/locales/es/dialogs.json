@@ -337,6 +337,7 @@
     "title": "Añadir proyecto",
     "description": "Un proyecto es una carpeta en {{host}}. Los hilos que inicies ahí aparecen debajo.",
     "descriptionNoHost": "Un proyecto es una carpeta en un host. Los hilos que inicies ahí aparecen debajo.",
+    "computerOffline": "Sin conexión ahora",
     "howTo": "Cómo añadir el proyecto",
     "modes": {
       "open": {

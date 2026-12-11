@@ -7,6 +7,7 @@ import {
   folderRows,
   isFolderClosed,
   newThreadMember,
+  type Prefs,
   placedProjects,
   placesOf,
   shortPath,
@@ -226,7 +227,7 @@ describe("shortPath", () => {
 // Every computer's projects in one sidebar (ADR-134)
 // ---------------------------------------------------------------------------
 
-const PREFS = { projectSort: "activity", threadSort: "activity", order: [] } as const;
+const PREFS: Prefs = { projectSort: "activity", threadSort: "activity", order: [] };
 const STUDIO = "machine:studio";
 
 function registered(id: string, path: string, patch: Partial<Project> = {}): Project {
