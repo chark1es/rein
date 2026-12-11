@@ -45,7 +45,6 @@ import {
   cancelClone,
   cloneDialogShown,
   forgetClone,
-  loadClones,
   loadProjectSettings,
   startClone,
   useClones,
@@ -310,11 +309,6 @@ export function AddProjectDialog() {
     if (!open) detachImport();
   }, [open]);
 
-  // Clones keep going across reconnects; pick up where they are.
-  useEffect(() => {
-    if (connection === "online" && localHostId) void loadClones(getState().focus);
-  }, [connection, localHostId]);
-
   // Another computer chosen while the dialog is open has its own clone folder.
   const settingsHost = useRef(localHostId);
   useEffect(() => {
@@ -370,6 +364,12 @@ export function AddProjectDialog() {
       : null;
 
   const offline = connection !== "online" || !localHostId;
+  // Work started here waits on the dialog's computer. While that computer
+  // is away nothing here waits on it (ADR-134): the work is shown as
+  // interrupted and the computer choice is free; its next handshake reads
+  // the work again, and its end comes as a notice.
+  const working = busy || importStarting || importRunning || watched?.state === "running";
+  const interrupted = offline && working;
   const ready =
     !offline &&
     (mode === "import"
@@ -504,7 +504,7 @@ export function AddProjectDialog() {
               : t("addProject.descriptionNoHost")}
           </DialogDescription>
           {many && !showingClone ? (
-            <AddProjectMachine locked={busy || importStarting || importRunning} />
+            <AddProjectMachine locked={!offline && (busy || importStarting || importRunning)} />
           ) : null}
         </DialogHeader>
         <DialogBody>
@@ -653,6 +653,11 @@ export function AddProjectDialog() {
               ) : null}
             </>
           )}
+          {interrupted ? (
+            <div className="q-banner" role="status">
+              {t("addProject.interrupted", { host: hostName ?? "" })}
+            </div>
+          ) : null}
         </DialogBody>
         <DialogFooter>
           {showingClone && watched?.state === "running" ? (

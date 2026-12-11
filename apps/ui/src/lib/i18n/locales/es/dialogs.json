@@ -339,6 +339,7 @@
     "descriptionNoHost": "Un proyecto es una carpeta en un host. Los hilos que inicies ahí aparecen debajo.",
     "computerOffline": "Sin conexión ahora",
     "computerLocked": "Se queda en este ordenador mientras se añade un proyecto aquí.",
+    "interrupted": "{{host}} no está conectado. Lo que se inició allí sigue en marcha y un aviso dirá cómo terminó cuando vuelva.",
     "howTo": "Cómo añadir el proyecto",
     "modes": {
       "open": {

@@ -9,7 +9,10 @@
  * it refreshes that computer's projects, and a run started here that no
  * dialog shows any more ends in a toast. The dialog shows only the run it
  * started itself, on its own computer: closing it, or a scan of another
- * computer, detaches the run, and no later dialog takes it up again.
+ * computer, detaches the run, and no later dialog takes it up again. Frames
+ * sent while a computer was away are lost, so each (re)connect of a computer
+ * with a run this view follows reads that run again: one that ended
+ * meanwhile ends here once, and one its daemon no longer has is dropped.
  */
 import { useSyncExternalStore } from "react";
 
@@ -23,6 +26,7 @@ import {
   getState,
   type MachineRef,
   machineRef,
+  onMachineReady,
   pushToast,
   sliceFor,
 } from "@/lib/store/appStore";
@@ -78,8 +82,11 @@ let scanRequest = 0;
  */
 let session = 0;
 
-/** Runs this view started that have not ended yet, by import id; only these end in a toast. */
-const mine = new Set<string>();
+/**
+ * Runs this view started that have not ended yet, by import id, with their
+ * computer; only these end in a toast.
+ */
+const mine = new Map<string, MachineKey>();
 /**
  * Runs whose end was handled (their computer's projects refreshed once), by
  * import id. The daemon can send a run's end before the reply to its start,
@@ -283,7 +290,7 @@ export async function startImport(): Promise<void> {
     }
     const progress = ends.get(response.progress.import_id) ?? response.progress;
     if (own === session) set({ progress, starting: false });
-    mine.add(progress.import_id);
+    mine.set(progress.import_id, ref.machine);
     if (!progress.running) applyImportEvent(progress, ref.machine);
   } catch (error) {
     if (own === session) set({ starting: false });
@@ -329,9 +336,49 @@ export function applyImportEvent(progress: ImportProgress, from: MachineKey): vo
   });
 }
 
+/**
+ * Computer `machine` (re)connected (ADR-134): the frames it sent while away
+ * are lost, so each run this view follows there is read again. One it says
+ * has ended ends here once; one it no longer has (its daemon restarted) is
+ * dropped, out of the dialog too.
+ */
+export async function reconcileImports(machine: MachineKey): Promise<void> {
+  const asked = [...mine].filter(([, on]) => on === machine).map(([id]) => id);
+  const target = asked.length > 0 ? importTarget(machine) : null;
+  if (!target) return;
+  let now: ImportProgress | null;
+  try {
+    const response = (await target.ref.client.request({
+      type: "session_import_status",
+      host: target.host,
+    } as ClientRequest)) as ResponseBody;
+    if (response.type !== "session_import_status") return;
+    now = response.progress;
+  } catch {
+    // The next connection asks again.
+    return;
+  }
+  for (const id of asked) {
+    // A frame may have ended it while the status was read.
+    if (!mine.has(id)) continue;
+    if (now?.import_id === id) {
+      applyImportEvent(now, machine);
+      continue;
+    }
+    mine.delete(id);
+    if (state.progress?.import_id === id) set({ progress: null });
+  }
+}
+
 // Frames come from every connected computer, each naming its own; one from
 // a computer no longer connected is dropped.
 onImportFrame((event, source) => {
   const machine = frameMachine(source, frontMachine());
   if (machine !== null) applyImportEvent(event.progress, machine);
 });
+
+try {
+  onMachineReady((key) => void reconcileImports(key));
+} catch {
+  // A test that replaces the app store has no handshakes to hear.
+}

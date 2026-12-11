@@ -329,6 +329,7 @@
     "descriptionNoHost": "项目是主机上的一个文件夹。在那里开始的对话会列在它下面。",
     "computerOffline": "目前离线",
     "computerLocked": "在这里添加项目期间，会一直使用这台电脑。",
+    "interrupted": "{{host}} 未连接。在那里开始的操作仍在继续，重新连接后会通知结果。",
     "howTo": "如何添加项目",
     "modes": {
       "open": {

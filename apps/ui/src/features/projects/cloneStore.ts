@@ -16,7 +16,10 @@
  * computer's list, and a clone this view started gets its toast, with
  * "Start a thread" when it was started for one. The Add project dialog
  * shows only the clone it started itself while it stays open; closing it
- * detaches the clone, and no later dialog takes it up again.
+ * detaches the clone, and no later dialog takes it up again. Frames sent
+ * while a computer was away are lost, so each (re)connect of a computer
+ * this view follows clones on reads its list again: a clone that ended
+ * meanwhile ends here once, and one it no longer has is dropped.
  */
 import { useSyncExternalStore } from "react";
 
@@ -32,6 +35,7 @@ import {
   getState,
   type MachineRef,
   machineRef,
+  onMachineReady,
   openNewThread,
   sliceFor,
 } from "@/lib/store/appStore";
@@ -41,7 +45,10 @@ import { markAdded, pendingAdd } from "../newThread/continueAfterAdd";
 import { getProjectsState, rememberProject, shortPath } from "./store";
 
 export type CloneState = {
-  /** Every clone the daemon reported, by id, newest snapshot only. */
+  /**
+   * Clones by id, newest snapshot only: the running ones this view follows
+   * (`mine`) and every ending heard.
+   */
   clones: Record<string, ProjectClone>;
   /** The clone the Add project dialog is showing, if any. */
   watching: string | null;
@@ -265,14 +272,23 @@ export async function cancelClone(cloneId: string): Promise<void> {
   }
 }
 
-/** Reads the clones computer `machine`'s daemon is running, after a (re)connect. */
+/**
+ * Reads the clones computer `machine`'s daemon has, after a (re)connect. One
+ * this view followed there that the list no longer has ended unheard (its
+ * daemon restarted): it is dropped.
+ */
 export async function loadClones(machine?: MachineKey | null): Promise<void> {
   const on = target(machine);
   if (!on) return;
   const { ref, host } = on;
+  // Only clones followed when the list was asked: a start answered since
+  // may not be in it yet.
+  const asked = [...mine].filter(([, own]) => own.machine === ref.machine).map(([id]) => id);
   try {
     const response = await send(ref, { type: "list_project_clones", host });
     if (response.type !== "project_clones") return;
+    const listed = new Set(response.clones.map((clone) => clone.clone_id));
+    dropClones(asked.filter((id) => !listed.has(id) && mine.has(id)));
     for (const clone of response.clones) {
       // One still running is followed here (ended before this view
       // connected: nothing to announce). A list read before an end this
@@ -337,10 +353,13 @@ export function applyClone(clone: ProjectClone, from: MachineKey): void {
   const previous = state.clones[clone.clone_id];
   // Frames can cross a request's answer; never step back from an ending.
   const current = previous && previous.state !== "running" ? previous : clone;
-  if (current !== previous) set({ clones: { ...state.clones, [clone.clone_id]: current } });
+  const own = mine.get(current.clone_id);
+  // A running clone is kept only while this view follows it.
+  if (current !== previous && (own || current.state !== "running")) {
+    set({ clones: { ...state.clones, [clone.clone_id]: current } });
+  }
   // The project joins its computer's list whoever started the clone.
   if (current.project) rememberProject(current.project, from);
-  const own = mine.get(current.clone_id);
   if (!own) return;
   if (current.state === "running") {
     syncToast(current);
@@ -411,22 +430,36 @@ function dropGoneClones(): void {
   if (seen?.focus === app.focus && seen.elsewhere === app.elsewhere) return;
   seen = { focus: app.focus, elsewhere: app.elsewhere };
   const connected = new Set(connectedMachines(app));
-  const gone = [...mine].filter(([, own]) => !connected.has(own.machine)).map(([id]) => id);
-  if (gone.length === 0) return;
+  dropClones([...mine].filter(([, own]) => !connected.has(own.machine)).map(([id]) => id));
+}
+
+/** Stops following clones whose end will never be heard: out of the list, the dialog and the toasts. */
+function dropClones(ids: string[]): void {
+  if (ids.length === 0) return;
   const clones = { ...state.clones };
-  for (const id of gone) {
+  for (const id of ids) {
     mine.delete(id);
     finished.add(id);
     delete clones[id];
     dismissToast(toastId(id));
   }
-  set({ clones, watching: gone.includes(state.watching ?? "") ? null : state.watching });
+  set({ clones, watching: ids.includes(state.watching ?? "") ? null : state.watching });
 }
 
 try {
   appStore.subscribe(dropGoneClones);
 } catch {
   // A test that replaces the app store has no computers to follow.
+}
+try {
+  // Each handshake of the computer in front, or of one this view follows
+  // clones on, reads its list again, whatever dialog is open (ADR-134).
+  onMachineReady((key) => {
+    const follows = [...mine.values()].some((own) => own.machine === key);
+    if (follows || key === frontMachine()) void loadClones(key);
+  });
+} catch {
+  // A test that replaces the app store has no handshakes to hear.
 }
 
 // Frames come from every connected computer, each naming its own; one from

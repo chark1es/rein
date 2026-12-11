@@ -283,6 +283,33 @@ describe("the dialog's computer while work is in flight (ADR-134)", () => {
   });
 });
 
+describe("work on a computer that went away (ADR-134)", () => {
+  it("shows an import as interrupted and frees the computer choice while its computer is away", () => {
+    const before = { ...importState };
+    const beforeApp = { ...appState, connection: { ...appState.connection } };
+    Object.assign(appState, {
+      focus: "mac",
+      elsewhere: { studio: {} },
+      machines: { mac: { name: "Mac" }, studio: { name: "Studio" } },
+      connection: { status: "reconnecting" },
+    });
+    Object.assign(importState, { machine: "mac", starting: false });
+    try {
+      render(<AddProjectDialog />);
+      const picker = document.querySelector<HTMLButtonElement>('[data-picker="computer"]');
+      expect(picker?.disabled).toBe(false);
+      expect(
+        screen.getByText(
+          "Mac is not connected. What was started there goes on, and a notice says how it ended once it is back.",
+        ),
+      ).toBeDefined();
+    } finally {
+      Object.assign(importState, before);
+      Object.assign(appState, beforeApp);
+    }
+  });
+});
+
 describe("each opening's own requests (ADR-134)", () => {
   function later<T>() {
     let resolve: (value: T) => void = () => undefined;

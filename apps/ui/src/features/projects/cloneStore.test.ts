@@ -16,6 +16,11 @@ const request = vi.fn();
 const studioRequest = vi.fn();
 const front = { key: "local" };
 const openNewThread = vi.hoisted(() => vi.fn());
+/** Handshake listeners (`onMachineReady`); `handshake` plays one computer's. */
+const ready = vi.hoisted(() => new Set<(key: string) => void>());
+const handshake = (key: string) => {
+  for (const listener of ready) listener(key);
+};
 
 vi.mock("@/lib/store/appStore", () => ({
   store: {
@@ -34,6 +39,10 @@ vi.mock("@/lib/store/appStore", () => ({
     return { machine, client: { request: machine === "studio" ? studioRequest : request } };
   },
   frontMachine: () => front.key,
+  onMachineReady: (listener: (key: string) => void) => {
+    ready.add(listener);
+    return () => ready.delete(listener);
+  },
   sliceFor: (key: string) => (key === "studio" ? { localHostId: "host_studio" } : appState),
   openNewThread,
 }));
@@ -403,6 +412,51 @@ describe("a clone's computer (ADR-134)", () => {
     // A later dialog has nothing of it either.
     cloneDialogShown(false);
     expect(toasts.progressToast).not.toHaveBeenCalled();
+  });
+
+  it("ends a clone whose ending frame was missed once its computer reconnects, once", async () => {
+    studioRequest.mockResolvedValueOnce({
+      type: "project_clone",
+      clone: clone({ host: "host_studio" }),
+    });
+    await startClone({ url: "acme/api", parent: null, folder: null }, "studio");
+    // The Studio's connection dropped while the clone ended; it comes back
+    // with the Mac still in front.
+    studioRequest.mockResolvedValueOnce({
+      type: "project_clones",
+      clones: [clone({ host: "host_studio", state: "done", percent: 100, project: studioProject })],
+    });
+    handshake("studio");
+    await vi.waitFor(() => expect(toasts.pushToast).toHaveBeenCalledTimes(1));
+    expect(toasts.pushToast).toHaveBeenCalledWith(
+      expect.objectContaining({ title: "Added api.", variant: "success" }),
+    );
+    expect(toasts.dismissToast).toHaveBeenCalledWith("clone\u0000cln_1");
+    expect(projects.rememberProject).toHaveBeenCalledWith(studioProject, "studio");
+    // Nothing is followed there any more: the next handshake asks nothing.
+    studioRequest.mockClear();
+    handshake("studio");
+    expect(studioRequest).not.toHaveBeenCalled();
+  });
+
+  it("drops a clone its computer's restarted daemon no longer lists, out of the dialog", async () => {
+    appState.ui.addProjectOpen = true;
+    cloneDialogShown(true);
+    front.key = "studio";
+    studioRequest.mockResolvedValueOnce({
+      type: "project_clone",
+      clone: clone({ host: "host_studio" }),
+    });
+    await startClone({ url: "acme/api", parent: null, folder: null }, "studio");
+    expect(getCloneState().watching).toBe("cln_1");
+    studioRequest.mockResolvedValueOnce({ type: "project_clones", clones: [] });
+    handshake("studio");
+    await vi.waitFor(() => expect(getCloneState().watching).toBeNull());
+    expect(getCloneState().clones).toEqual({});
+    expect(toasts.dismissToast).toHaveBeenCalledWith("clone\u0000cln_1");
+    // A late frame of the lost clone says nothing.
+    applyClone(clone({ host: "host_studio", state: "done", project: studioProject }), "studio");
+    expect(toasts.pushToast).not.toHaveBeenCalled();
   });
 
   it("drops a frame from a computer that is no longer connected", () => {

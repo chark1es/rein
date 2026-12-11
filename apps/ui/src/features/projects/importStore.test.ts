@@ -10,6 +10,11 @@ const clients = vi.hoisted(
 const { loadProjects } = vi.hoisted(() => ({ loadProjects: vi.fn() }));
 const local = vi.hoisted(() => ({ host: "host_local" as string | null }));
 const pushToast = vi.hoisted(() => vi.fn());
+/** Handshake listeners (`onMachineReady`); `handshake` plays one computer's. */
+const ready = vi.hoisted(() => new Set<(key: string) => void>());
+const handshake = (key: string) => {
+  for (const listener of ready) listener(key);
+};
 
 vi.mock("@/lib/store/appStore", () => ({
   machineRef: (key?: string | null) => ({
@@ -20,6 +25,10 @@ vi.mock("@/lib/store/appStore", () => ({
   getState: () => ({ localHostId: local.host }),
   sliceFor: () => ({ localHostId: local.host }),
   pushToast,
+  onMachineReady: (listener: (key: string) => void) => {
+    ready.add(listener);
+    return () => ready.delete(listener);
+  },
 }));
 
 vi.mock("./store", () => ({ loadProjects }));
@@ -421,6 +430,42 @@ describe("an import's end, on every computer (ADR-134)", () => {
     );
     // Its computer's projects are read again once for the run.
     expect(loadProjects).toHaveBeenCalledTimes(1);
+  });
+
+  it("ends a run whose ending frame was missed once its computer reconnects, once", async () => {
+    const studio = vi.fn();
+    clients.studio = { request: studio };
+    resetImportStoreForTests({ machine: "studio", scan: scan(), selected: ["path:/home/me/api"] });
+    studio.mockResolvedValueOnce({ type: "session_import_status", progress: run() });
+    await startImport();
+    detachImport();
+    // The Studio's connection dropped while the run ended; it comes back.
+    studio.mockResolvedValueOnce({ type: "session_import_status", progress: ended() });
+    handshake("studio");
+    await vi.waitFor(() => expect(pushToast).toHaveBeenCalledTimes(1));
+    expect(pushToast).toHaveBeenCalledWith(
+      expect.objectContaining({ title: "Imported 4 conversations." }),
+    );
+    expect(loadProjects).toHaveBeenCalledTimes(1);
+    expect(loadProjects).toHaveBeenCalledWith("studio", { force: true });
+    // Nothing is followed there any more: the next handshake asks nothing.
+    studio.mockClear();
+    handshake("studio");
+    expect(studio).not.toHaveBeenCalled();
+  });
+
+  it("drops a run its computer's restarted daemon no longer has, out of the dialog", async () => {
+    resetImportStoreForTests({ machine: "local", scan: scan(), selected: ["path:/home/me/api"] });
+    request.mockResolvedValueOnce({ type: "session_import_status", progress: run() });
+    await startImport();
+    expect(getImportState().progress?.running).toBe(true);
+    request.mockResolvedValueOnce({ type: "session_import_status", progress: null });
+    handshake("local");
+    await vi.waitFor(() => expect(getImportState().progress).toBeNull());
+    expect(pushToast).not.toHaveBeenCalled();
+    // A late frame of the lost run says nothing either.
+    applyImportEvent(ended(), "local");
+    expect(pushToast).not.toHaveBeenCalled();
   });
 
   it("refreshes projects once when a run's end beats its start's reply in an open dialog", async () => {
