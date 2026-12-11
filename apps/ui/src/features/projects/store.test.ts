@@ -222,6 +222,16 @@ describe("shortPath", () => {
     expect(shortPath("/home/me/repo")).toBe("~/repo");
     expect(shortPath("/srv/code", "/srv")).toBe("~/code");
   });
+
+  it("matches a Windows home with either separator and in any case", () => {
+    expect(shortPath("C:\\Users\\Me\\code\\api", "c:\\users\\me")).toBe("~\\code\\api");
+    expect(shortPath("C:/Users/Me/code/api", "C:\\Users\\Me\\")).toBe("~/code/api");
+    expect(shortPath("\\\\?\\C:\\Users\\Me\\api", "C:\\Users\\Me")).toBe("~\\api");
+    // Another user's folder is not under this home.
+    expect(shortPath("C:\\Users\\Meg\\api", "C:\\Users\\Me")).toBe("C:\\Users\\Meg\\api");
+    // A Unix home stays case-sensitive.
+    expect(shortPath("/srv/Code", "/SRV")).toBe("/srv/Code");
+  });
 });
 
 // ---------------------------------------------------------------------------
@@ -397,6 +407,25 @@ describe("projects across computers", () => {
     expect(groups.map((group) => [group.key, group.threads.length]).sort()).toEqual([
       ["path:/srv/notes", 1],
       ["path:~/notes", 2],
+    ]);
+  });
+
+  it("groups a Windows folder with the same place under home on another computer", () => {
+    const groups = sidebarProjects({
+      visible: [
+        thread({ thread_id: "a", workspace_path: "/Users/me/code/notes" }),
+        studioThread({ thread_id: "b", workspace_path: "C:\\Users\\Me\\code\\notes" }),
+      ],
+      all: [],
+      placed: [
+        { machine: "local", projects: [], home: "/Users/me" },
+        { machine: STUDIO, projects: [], home: "c:\\users\\me" },
+      ],
+      front: "local",
+      prefs: PREFS,
+    });
+    expect(groups.map((group) => [group.key, group.threads.length])).toEqual([
+      ["path:~/code/notes", 2],
     ]);
   });
 

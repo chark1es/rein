@@ -711,12 +711,28 @@ export function folderOf(group: SidebarProject): string {
   return group.members[0]?.path ?? group.threads[0]?.workspace_path ?? "";
 }
 
-/** `~/code/api` for display when the path is under the host user's home. */
+/** A Windows verbatim path (`\\?\C:\...`, `\\?\UNC\server\...`) in its plain form. */
+function plainPath(path: string): string {
+  return path.replace(/^\\\\\?\\UNC\\/i, "\\\\").replace(/^\\\\\?\\/, "");
+}
+
+/**
+ * `~/code/api` for display when the path is under the host user's home. A
+ * Windows path matches its home with either separator and in any case
+ * (`C:\Users\Me` is `c:/users/me`), and keeps its own separators after `~`.
+ */
 export function shortPath(path: string, home?: string | null): string {
-  // Windows verbatim paths (`\\?\C:\...`, `\\?\UNC\server\...`) read as the plain form.
-  path = path.replace(/^\\\\\?\\UNC\\/i, "\\\\").replace(/^\\\\\?\\/, "");
-  if (home && (path === home || path.startsWith(`${home}/`))) {
-    return `~${path.slice(home.length)}`;
+  path = plainPath(path);
+  if (home) {
+    const root = plainPath(home).replace(/(?<=.)[\\/]+$/, "");
+    const windows = /^[a-z]:([\\/]|$)/i.test(root) || root.includes("\\");
+    const comparable = (value: string) => {
+      const slashed = value.replace(/\\/g, "/");
+      return windows ? slashed.toLowerCase() : slashed;
+    };
+    const at = comparable(path);
+    const under = comparable(root);
+    if (at === under || at.startsWith(`${under}/`)) return `~${path.slice(root.length)}`;
   }
   const match = /^\/(?:home|Users)\/[^/]+(\/.*)?$/.exec(path);
   return match ? `~${match[1] ?? ""}` : path;
