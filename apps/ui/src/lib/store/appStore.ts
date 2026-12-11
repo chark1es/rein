@@ -2692,7 +2692,7 @@ export function moveFrontNow(key: MachineKey, { parkThread = false } = {}): bool
     const open = route.kind === "thread" ? route.threadId : before.ui.selectedThreadId;
     parkedThread =
       parkThread && open !== null && before.focus !== null
-        ? scopedThreadId(before.focus, splitThreadId(open).threadId)
+        ? rescopeThreadId(open, before.focus, key)
         : null;
     navigate({ kind: "inbox" }, { keepNewThread: true });
   }

@@ -17,13 +17,19 @@ const host = vi.hoisted(() => ({
   elsewhere: {} as Record<string, unknown>,
   /** Every computer brought to the front. */
   fronted: [] as string[],
+  /** The computer in front. */
+  focus: null as string | null,
+  /** A thread or draft holds the front: a choice waits instead (ADR-134). */
+  held: false,
 }));
 
 vi.mock("@/lib/store/appStore", () => ({
   keepMachine: () => undefined,
   bringMachineToFront: (key: string) => {
     host.fronted.push(key);
-    return key in host.elsewhere;
+    if (!(key in host.elsewhere)) return false;
+    if (!host.held) host.focus = key;
+    return true;
   },
   focusMachine: () => false,
   releaseMachine: () => undefined,
@@ -34,7 +40,7 @@ vi.mock("@/lib/store/appStore", () => ({
   navigate: vi.fn(),
   onConnectionReady: () => () => undefined,
   getState: () => ({
-    focus: null,
+    focus: host.focus,
     elsewhere: host.elsewhere,
     connection: { status: "offline" },
     ui: { route: { kind: "inbox" } },
@@ -149,6 +155,8 @@ beforeEach(() => {
   host.toasts = [];
   host.elsewhere = {};
   host.fronted = [];
+  host.focus = null;
+  host.held = false;
   vi.resetModules();
 });
 
@@ -190,6 +198,23 @@ describe("a computer the account vouches for", () => {
     expect(host.restarts).toBe(1);
     expect(store.getRemoteState().activeMachineId).toBe(ATLAS.id);
     expect(store.getRemoteState().active?.daemonNoiseKey).toBe(keyHex(0xaa));
+  });
+
+  it("waits behind an open thread without naming itself the one in use yet (ADR-134)", async () => {
+    const relay = fakeRelay();
+    const store = await startApp(relay);
+    expect(await store.pickMachine(ATLAS.id)).toBe("connected");
+    // Another computer is in front with a thread open; atlas is kept behind it.
+    host.elsewhere = { [`machine:${ATLAS.id}`]: {} };
+    host.fronted = [];
+    host.held = true;
+    store.remoteStore.setState({ ...store.remoteStore.getState(), activeMachineId: null });
+
+    expect(await store.pickMachine(ATLAS.id)).toBe("connected");
+    expect(host.fronted).toEqual([`machine:${ATLAS.id}`]);
+    // The thread's computer is still the one in use until it is left.
+    expect(store.getRemoteState().activeMachineId).toBeNull();
+    expect(relay.client.me).toHaveBeenCalledTimes(1);
   });
 
   it("is still picked by the person: nothing is chosen for them", async () => {

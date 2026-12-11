@@ -2232,7 +2232,7 @@ export async function pickMachine(
     // Picked again after it was removed here: it comes back (ADR-115).
     addMachineBack(machineId);
     bringMachineToFront(machineKeyFor(machineId));
-    patch({ activeMachineId: machineId });
+    if (inFront(machineId)) patch({ activeMachineId: machineId });
     return "connected";
   }
   // Already connected (in front or kept in the background): it comes to the
@@ -2242,7 +2242,13 @@ export async function pickMachine(
   if (kept) {
     addMachineBack(machineId);
     if (!bringMachineToFront(machineKeyFor(machineId))) return "failed";
-    patch({ active: kept, activeMachineId: machineId, busy: null, error: null });
+    // While a thread or draft holds the front, the chosen computer waits;
+    // the record of the one in use follows when it comes (`writeFrontRecord`).
+    patch(
+      inFront(machineId)
+        ? { active: kept, activeMachineId: machineId, busy: null, error: null }
+        : { busy: null, error: null },
+    );
     return "connected";
   }
   const client = await loadConnectClient();
@@ -2307,11 +2313,16 @@ export async function pickMachine(
     // with no new handshake. Otherwise it is connected now and brought there.
     const key = machineKeyFor(machineId);
     keepMachine(key, { name: machine.name }, () => createMachineClient(machineId));
-    if (!bringMachineToFront(key)) {
+    const brought = bringMachineToFront(key);
+    if (!brought) {
       writeActiveRemote(active);
       restartConnection();
     }
-    patch({ active, activeMachineId: machineId, busy: null, error: null });
+    patch(
+      !brought || inFront(machineId)
+        ? { active, activeMachineId: machineId, busy: null, error: null }
+        : { busy: null, error: null },
+    );
     return "connected";
   } catch (error) {
     patch({ busy: null, error: describe(error) });
@@ -2322,6 +2333,11 @@ export async function pickMachine(
     });
     return "failed";
   }
+}
+
+/** Whether rein-connect machine `machineId` is the computer in front now. */
+function inFront(machineId: string): boolean {
+  return getAppState().focus === machineKeyFor(machineId);
 }
 
 /**
