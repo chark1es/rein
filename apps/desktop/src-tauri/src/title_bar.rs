@@ -49,14 +49,127 @@ pub fn primary_held(pressed_buttons: usize) -> bool {
     pressed_buttons & 1 != 0
 }
 
-/// A press on an inactive window never reaches the view (WKWebView does not
-/// accept the first mouse), so the shell moves the window itself when the
-/// press lands in the header strip, on the view rather than on a traffic
-/// light, outside fullscreen. A press that does not move simply activates
-/// the window, as it did before; a header button there is not clicked by it
-/// either way.
-pub fn first_press_drags(fullscreen: bool, from_top: f64, on_view: bool) -> bool {
-    !fullscreen && on_view && (0.0..HEADER_HEIGHT).contains(&from_top)
+/// A point in the view, in points from its top-left corner.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Point {
+    pub x: f64,
+    pub y: f64,
+}
+
+/// The view's size, in points.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Size {
+    pub width: f64,
+    pub height: f64,
+}
+
+/// The press the view asks the shell to drag from, as the page saw it: its
+/// `clientX`/`clientY` and the page's `innerWidth`/`innerHeight`, in CSS px.
+/// Sizes are passed so the shell can scale its points to CSS px whatever the
+/// page's zoom.
+#[derive(Debug, Clone, Copy, PartialEq, serde::Deserialize)]
+pub struct ViewPress {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+}
+
+/// How far, in CSS px, the view's press may sit from the shell's and still
+/// be the same one (the page rounds its coordinates).
+pub const PRESS_SLOP: f64 = 2.0;
+
+/// How far, in points, an inactive window's first press must move while
+/// held before the shell asks the view whether it can drag the window
+/// (AppKit's own drag threshold is about this).
+pub const DRAG_THRESHOLD: f64 = 3.0;
+
+impl ViewPress {
+    /// Whether this is the press at `at` in a view `view` points large.
+    pub fn is_at(&self, at: Point, view: Size) -> bool {
+        let sane = [self.x, self.y, self.width, self.height]
+            .iter()
+            .all(|value| value.is_finite())
+            && self.width > 0.0
+            && self.height > 0.0
+            && view.width > 0.0
+            && view.height > 0.0;
+        if !sane {
+            return false;
+        }
+        let x = at.x * self.width / view.width;
+        let y = at.y * self.height / view.height;
+        (x - self.x).abs() <= PRESS_SLOP && (y - self.y).abs() <= PRESS_SLOP
+    }
+}
+
+struct Press<E> {
+    event: E,
+    at: Point,
+    view: Size,
+    /// An inactive window's first press, not yet put to the view.
+    probe: bool,
+}
+
+/// The main window's current left press, from its mouse-down to its
+/// mouse-up, as the shell's event monitor saw it. `E` is the native event.
+///
+/// The view's drag request arrives over IPC some time after the press, and
+/// by then another press may have replaced it (a quick click on a header,
+/// then a held press on a banner's button). So a request names its press by
+/// where the page saw it (`ViewPress`), and only a press still current at
+/// that spot is dragged from (`matching`); a stale request drags nothing.
+pub struct Presses<E> {
+    current: Option<Press<E>>,
+}
+
+impl<E> Presses<E> {
+    pub const fn new() -> Self {
+        Self { current: None }
+    }
+
+    /// A left mouse-down on the main window, `at` in a view `view` large.
+    /// `probe` marks an inactive window's first press on the view: AppKit
+    /// does not hand it to the page (WKWebView declines the first mouse), so
+    /// the shell asks the view about it once it moves (`moved`).
+    pub fn down(&mut self, event: E, at: Point, view: Size, probe: bool) {
+        self.current = Some(Press {
+            event,
+            at,
+            view,
+            probe,
+        });
+    }
+
+    /// The left mouse-up: no press is current any more.
+    pub fn up(&mut self) {
+        self.current = None;
+    }
+
+    /// The held press was dragged to `to`. Once per press, when an inactive
+    /// window's first press has moved past `DRAG_THRESHOLD`, returns where
+    /// it started and the view's size, for the shell to ask the view whether
+    /// that spot is an empty part of a drag region. A still click never gets
+    /// here, so it only activates the window, as on any Mac window, and a
+    /// press on a control never moves the window: the view says no.
+    pub fn moved(&mut self, to: Point) -> Option<(Point, Size)> {
+        let press = self.current.as_mut()?;
+        if !press.probe {
+            return None;
+        }
+        let distance = (to.x - press.at.x).hypot(to.y - press.at.y);
+        if distance.is_nan() || distance < DRAG_THRESHOLD {
+            return None;
+        }
+        press.probe = false;
+        Some((press.at, press.view))
+    }
+
+    /// The current press, if it is the one the view's request names.
+    pub fn matching(&self, request: &ViewPress) -> Option<&E> {
+        let press = self.current.as_ref()?;
+        request.is_at(press.at, press.view).then_some(&press.event)
+    }
 }
 
 #[cfg(test)]
@@ -117,16 +230,108 @@ mod tests {
         assert!(!primary_held(4));
     }
 
+    const VIEW: Size = Size {
+        width: 1000.0,
+        height: 700.0,
+    };
+
+    fn at(x: f64, y: f64) -> Point {
+        Point { x, y }
+    }
+
+    fn seen(x: f64, y: f64) -> ViewPress {
+        ViewPress {
+            x,
+            y,
+            width: VIEW.width,
+            height: VIEW.height,
+        }
+    }
+
+    /// GPT round 1: a quick click on a header, then a held press on a
+    /// banner's button before the click's request reached the main thread.
+    /// The click's request (and its retry) must not drag from the button.
     #[test]
-    fn an_inactive_window_drags_from_its_header_strip_only() {
-        assert!(first_press_drags(false, 0.0, true));
-        assert!(first_press_drags(false, 59.5, true));
-        // Below the header row the press only activates the window.
-        assert!(!first_press_drags(false, HEADER_HEIGHT, true));
-        assert!(!first_press_drags(false, 400.0, true));
-        // A traffic light takes its own press.
-        assert!(!first_press_drags(false, 20.0, false));
-        // Fullscreen has no window to move.
-        assert!(!first_press_drags(true, 20.0, true));
+    fn a_drag_request_only_ever_drags_from_its_own_press() {
+        let mut presses = Presses::new();
+        presses.down("click on the header", at(300.0, 20.0), VIEW, false);
+        let click = seen(300.0, 20.0);
+        assert_eq!(presses.matching(&click), Some(&"click on the header"));
+        presses.up();
+        // Released: nothing to drag from.
+        assert_eq!(presses.matching(&click), None);
+        presses.down("held on a button", at(900.0, 30.0), VIEW, false);
+        // The click's late request, and its retry, find another press.
+        assert_eq!(presses.matching(&click), None);
+        assert_eq!(presses.matching(&click), None);
+        // The button's press sends no request of its own, but a request for
+        // that spot would be its own.
+        assert_eq!(
+            presses.matching(&seen(901.0, 29.0)),
+            Some(&"held on a button")
+        );
+    }
+
+    #[test]
+    fn a_press_is_matched_in_css_px_whatever_the_page_zoom() {
+        let mut presses = Presses::new();
+        presses.down("press", at(300.0, 20.0), VIEW, false);
+        // The page zoomed to 125%: 1000 pt show 800 CSS px.
+        let zoomed = ViewPress {
+            x: 240.0,
+            y: 16.0,
+            width: 800.0,
+            height: 560.0,
+        };
+        assert_eq!(presses.matching(&zoomed), Some(&"press"));
+        // Just inside and just outside the slop.
+        assert!(seen(302.0, 18.0).is_at(at(300.0, 20.0), VIEW));
+        assert!(!seen(302.5, 20.0).is_at(at(300.0, 20.0), VIEW));
+        // Nonsense from the page never matches.
+        assert!(!seen(f64::NAN, 20.0).is_at(at(300.0, 20.0), VIEW));
+        let empty = ViewPress {
+            width: 0.0,
+            ..seen(300.0, 20.0)
+        };
+        assert!(!empty.is_at(at(300.0, 20.0), VIEW));
+    }
+
+    #[test]
+    fn an_inactive_first_press_asks_the_view_once_it_moves_past_the_threshold() {
+        let mut presses = Presses::new();
+        presses.down("first press", at(300.0, 20.0), VIEW, true);
+        // A still press, or a jitter, asks nothing: it only activates.
+        assert_eq!(presses.moved(at(300.0, 20.0)), None);
+        assert_eq!(presses.moved(at(302.0, 21.0)), None);
+        assert_eq!(presses.moved(at(303.0, 20.0)), Some((at(300.0, 20.0), VIEW)));
+        // Once per press.
+        assert_eq!(presses.moved(at(340.0, 60.0)), None);
+        // The view's answer names the press, so it drags from it.
+        assert_eq!(presses.matching(&seen(300.0, 20.0)), Some(&"first press"));
+        presses.up();
+        assert_eq!(presses.moved(at(340.0, 60.0)), None);
+        // A press in an active window reaches the page, which asks itself.
+        presses.down("active", at(300.0, 20.0), VIEW, false);
+        assert_eq!(presses.moved(at(340.0, 60.0)), None);
+    }
+
+    /// The shell centres the lights on the view's header row, so the two
+    /// heights are one number.
+    #[test]
+    fn the_header_height_is_the_views() {
+        let tokens = include_str!("../../../ui/src/styles/tokens.css");
+        let heights: Vec<f64> = tokens
+            .lines()
+            .filter_map(|line| line.trim().strip_prefix("--header-height:"))
+            .map(|value| {
+                value
+                    .trim()
+                    .trim_end_matches(';')
+                    .trim_end_matches("px")
+                    .parse()
+                    .expect("--header-height in px")
+            })
+            .collect();
+        assert_eq!(heights, [HEADER_HEIGHT]);
     }
 }

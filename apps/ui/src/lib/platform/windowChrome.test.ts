@@ -114,7 +114,7 @@ describe("windowBridge", () => {
     await bridge.toggleMaximize();
     await bridge.close();
     await bridge.startDragging();
-    await bridge.startDrag();
+    await bridge.startDrag({ x: 300, y: 20, width: 1440, height: 900 });
     await bridge.snapLayouts();
     await bridge.titleDoubleClick();
     expect(await bridge.isMaximized()).toBe(true);
@@ -126,7 +126,7 @@ describe("windowBridge", () => {
       ["plugin:window|toggle_maximize", undefined],
       ["plugin:window|close", undefined],
       ["plugin:window|start_dragging", undefined],
-      ["window_start_drag", undefined],
+      ["window_start_drag", { press: { x: 300, y: 20, width: 1440, height: 900 } }],
       ["window_snap_layouts", undefined],
       ["window_title_double_click", undefined],
       ["plugin:window|is_maximized", undefined],
@@ -337,11 +337,77 @@ describe("installWindowDrag", () => {
     const el = renderShell();
     const bridge = fakeBridge();
     const stop = installWindowDrag(bridge, "macos");
-    expect(press(el("head"), { detail: 1 }).defaultPrevented).toBe(true);
+    expect(press(el("head"), { detail: 1, clientX: 300, clientY: 20 }).defaultPrevented).toBe(true);
     expect(bridge.startDrag).toHaveBeenCalledTimes(1);
-    press(el("notice-row"), { detail: 1 });
+    expect(bridge.startDrag).toHaveBeenLastCalledWith({
+      x: 300,
+      y: 20,
+      width: window.innerWidth,
+      height: window.innerHeight,
+    });
+    press(el("notice-row"), { detail: 1, clientX: 500, clientY: 30 });
     expect(bridge.startDrag).toHaveBeenCalledTimes(2);
+    expect(bridge.startDrag).toHaveBeenLastCalledWith(expect.objectContaining({ x: 500, y: 30 }));
     expect(bridge.startDragging).not.toHaveBeenCalled();
+    stop();
+  });
+
+  it("names the press in each request and its retry, so a newer press is never dragged from (macOS)", () => {
+    const el = renderShell();
+    const bridge = fakeBridge();
+    const stop = installWindowDrag(bridge, "macos");
+    // A quick click on the header...
+    press(el("head"), { detail: 1, clientX: 300, clientY: 20 });
+    press(el("head"), { detail: 1, clientX: 300, clientY: 20 }, "mouseup");
+    // ...then a held press on a banner's button, which asks for no drag.
+    press(el("notice-ok"), { detail: 1, clientX: 900, clientY: 30 });
+    press(el("notice-ok"), { buttons: 1, clientX: 910, clientY: 30 }, "mousemove");
+    expect(bridge.startDrag).toHaveBeenCalledTimes(1);
+    expect(bridge.startDrag).toHaveBeenLastCalledWith(expect.objectContaining({ x: 300, y: 20 }));
+    // A held press retries with its own spot, not where the pointer went.
+    press(el("head"), { detail: 1, clientX: 320, clientY: 24 });
+    press(el("head"), { buttons: 1, clientX: 360, clientY: 40 }, "mousemove");
+    expect(bridge.startDrag).toHaveBeenCalledTimes(3);
+    expect(bridge.startDrag.mock.calls.slice(1)).toEqual([
+      [expect.objectContaining({ x: 320, y: 24 })],
+      [expect.objectContaining({ x: 320, y: 24 })],
+    ]);
+    stop();
+  });
+
+  it("answers the shell's question about an inactive window's first press (macOS)", () => {
+    const el = renderShell();
+    const bridge = fakeBridge();
+    const at = vi.spyOn(document, "elementFromPoint");
+    const stop = installWindowDrag(bridge, "macos");
+    const probe = window.__reinWindowDragProbe;
+    if (!probe) throw new Error("no probe");
+    const width = window.innerWidth;
+    const height = window.innerHeight;
+    // An empty part of the header: drag from that press. The shell's points
+    // are scaled to CSS px (here the page is zoomed to 50%).
+    at.mockReturnValue(el("title"));
+    probe(150, 10, width / 2, height / 2);
+    expect(at).toHaveBeenLastCalledWith(300, 20);
+    expect(bridge.startDrag).toHaveBeenCalledTimes(1);
+    expect(bridge.startDrag).toHaveBeenLastCalledWith({ x: 300, y: 20, width, height });
+    // A banner's button, the pane, or nothing at all: no drag.
+    for (const target of [el("notice-ok"), el("action"), el("stream"), null]) {
+      at.mockReturnValue(target);
+      probe(150, 10, width, height);
+    }
+    // Nonsense sizes are ignored.
+    at.mockReturnValue(el("title"));
+    probe(150, 10, 0, height);
+    expect(bridge.startDrag).toHaveBeenCalledTimes(1);
+    stop();
+    expect(window.__reinWindowDragProbe).toBeUndefined();
+    at.mockRestore();
+  });
+
+  it("leaves no probe on Linux", () => {
+    const stop = installWindowDrag(fakeBridge(), "maximize");
+    expect(window.__reinWindowDragProbe).toBeUndefined();
     stop();
   });
 

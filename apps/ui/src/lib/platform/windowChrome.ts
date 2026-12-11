@@ -18,8 +18,12 @@
  *   shell's own command (`startDrag`, ADR-133): the window plugin's
  *   `start_dragging` needs AppKit's current event to be the press, and by the
  *   time an IPC call arrives it no longer is, so the shell drags with the
- *   mouse-down it remembered. A double-click does what the person's System
- *   Settings say (`titleDoubleClick`), on mouseup, as AppKit does.
+ *   mouse-down it remembered, and only if it is the press the request names
+ *   (`DragPress`). An inactive window's first press never reaches the page;
+ *   once it moves, the shell asks the page whether it started on an empty
+ *   part of a drag region (`answerDragProbe`). A double-click does what the
+ *   person's System Settings say (`titleDoubleClick`), on mouseup, as AppKit
+ *   does.
  *
  * The phone, the hosted web app and the browser build have no window to
  * manage: no attribute, no listener. The view never imports
@@ -74,6 +78,14 @@ export function chromeKind(env: ChromeEnvironment = currentEnvironment()): Chrom
   return platform === "macos" ? "inset" : "controls";
 }
 
+/**
+ * The press a macOS drag request is for, where the page saw it: the shell
+ * drags only from that press, so a late request never moves the window from
+ * a newer press elsewhere. CSS px, with the page's size so the shell can
+ * scale its points whatever the zoom.
+ */
+export type DragPress = { x: number; y: number; width: number; height: number };
+
 /** The main window, as the controls and drag regions need it. */
 export type WindowBridge = {
   minimize(): Promise<void>;
@@ -84,8 +96,8 @@ export type WindowBridge = {
   isFullscreen(): Promise<boolean>;
   /** Linux: the window plugin's drag, from the press being handled. */
   startDragging(): Promise<void>;
-  /** macOS: the shell drags from the mouse-down it saw, if still held. */
-  startDrag(): Promise<void>;
+  /** macOS: the shell drags from the mouse-down at `press`, if still held. */
+  startDrag(press: DragPress): Promise<void>;
   /** Windows: opens the snap-layout menu (the shell sends Win+Z). */
   snapLayouts(): Promise<void>;
   /** macOS: zoom, minimize or nothing, as System Settings say a title double-click does. */
@@ -112,8 +124,8 @@ export function windowBridge(): WindowBridge | null {
     isMaximized: () => shell.invoke<boolean>("plugin:window|is_maximized"),
     isFullscreen: () => shell.invoke<boolean>("plugin:window|is_fullscreen"),
     startDragging: () => run("start_dragging"),
-    startDrag: async () => {
-      await shell.invoke("window_start_drag");
+    startDrag: async (press) => {
+      await shell.invoke("window_start_drag", { press });
     },
     snapLayouts: async () => {
       await shell.invoke("window_snap_layouts");
@@ -221,7 +233,8 @@ export type DoubleClickStyle = "maximize" | "macos";
  *
  * On macOS a moving native drag takes the pointer from the page, so a
  * `mousemove` with the primary button still down means the first request
- * did not take (it can race the press); the shell is asked once more then.
+ * did not take (it can race the press); the shell is asked once more then,
+ * for the same press.
  */
 export function installWindowDrag(
   bridge: WindowBridge,
@@ -229,14 +242,21 @@ export function installWindowDrag(
   doc: Document = document,
 ): () => void {
   const macos = doubleClick === "macos";
+  const view = doc.defaultView;
   let secondPress: { x: number; y: number } | null = null;
-  let retry = false;
-  const drag = () => {
-    const started = macos ? bridge.startDrag() : bridge.startDragging();
+  let retry: DragPress | null = null;
+  const pressAt = (x: number, y: number): DragPress => ({
+    x,
+    y,
+    width: view?.innerWidth ?? 0,
+    height: view?.innerHeight ?? 0,
+  });
+  const drag = (press: DragPress) => {
+    const started = macos ? bridge.startDrag(press) : bridge.startDragging();
     void started.catch(() => undefined);
   };
   const onMouseDown = (event: MouseEvent) => {
-    retry = false;
+    retry = null;
     if (event.button !== 0 || event.defaultPrevented) return;
     if (event.detail > 2) return;
     if (!inDragRegion(event.target)) return;
@@ -250,17 +270,19 @@ export function installWindowDrag(
       void bridge.toggleMaximize().catch(() => undefined);
       return;
     }
-    drag();
-    retry = macos;
+    const press = pressAt(event.clientX, event.clientY);
+    drag(press);
+    if (macos) retry = press;
   };
   const onMouseMove = (event: MouseEvent) => {
-    if (!retry) return;
-    retry = false;
+    const press = retry;
+    if (!press) return;
+    retry = null;
     if ((event.buttons & 1) === 0) return;
-    drag();
+    drag(press);
   };
   const onMouseUp = (event: MouseEvent) => {
-    retry = false;
+    retry = null;
     const press = secondPress;
     secondPress = null;
     if (!press || event.button !== 0 || event.detail !== 2) return;
@@ -268,16 +290,39 @@ export function installWindowDrag(
     if (!inDragRegion(event.target)) return;
     void bridge.titleDoubleClick().catch(() => undefined);
   };
+  /*
+   * macOS, an inactive window: its first press activates the window and
+   * never reaches the page (WKWebView declines the first mouse), so the shell
+   * watches it and, once it has moved a few points while held, asks here
+   * whether it started on an empty part of a drag region. Only then does the
+   * shell drag; a still click just activates the window, and a press on a
+   * control neither drags nor half-clicks it.
+   */
+  const answerProbe = (x: number, y: number, width: number, height: number) => {
+    if (!view || !(width > 0) || !(height > 0)) return;
+    const press = pressAt((x * view.innerWidth) / width, (y * view.innerHeight) / height);
+    if (!inDragRegion(doc.elementFromPoint(press.x, press.y))) return;
+    drag(press);
+  };
   doc.addEventListener("mousedown", onMouseDown);
   if (macos) {
     doc.addEventListener("mousemove", onMouseMove);
     doc.addEventListener("mouseup", onMouseUp);
+    if (view) view.__reinWindowDragProbe = answerProbe;
   }
   return () => {
     doc.removeEventListener("mousedown", onMouseDown);
     doc.removeEventListener("mousemove", onMouseMove);
     doc.removeEventListener("mouseup", onMouseUp);
+    if (view && view.__reinWindowDragProbe === answerProbe) delete view.__reinWindowDragProbe;
   };
+}
+
+declare global {
+  interface Window {
+    /** The macOS shell's question about an inactive window's first press (`installWindowDrag`). */
+    __reinWindowDragProbe?: (x: number, y: number, width: number, height: number) => void;
+  }
 }
 
 /** How long the pointer rests on maximize before the snap-layout menu opens. */
