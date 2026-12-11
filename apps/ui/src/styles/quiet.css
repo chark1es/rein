@@ -5525,6 +5525,19 @@ dl.q-tool-io-in {
 .q-conflict .t {
   font-weight: 500;
 }
+/* A question for the person (MCP sync's "Send MCP secrets to …?"), not a
+   warning: the same card on the quiet fill. */
+.q-conflict.q-ask {
+  background: var(--fill);
+}
+/* A machine key's fingerprint, compared by eye on two screens. */
+.q-fingerprint {
+  font-family: var(--font-mono);
+  font-size: 13px;
+  letter-spacing: 0.04em;
+  color: var(--fg);
+  overflow-wrap: anywhere;
+}
 
 .q-resolve-opt {
   display: flex;

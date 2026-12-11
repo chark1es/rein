@@ -18,10 +18,10 @@ use rein_mcp::sync::{McpSync, McpSyncApi, SyncAccount, SyncDevice, SyncError};
 use rein_mcp::upstream::UpstreamLimits;
 use rein_protocol::library_sync::LibrarySwitch;
 use rein_protocol::{
-    HostId, McpEnabledMatrix, McpPacketNeed, McpSealedPacket, McpSecretInput, McpServerInput,
-    McpServerStatusKind, McpSyncAck, McpSyncConflictKind, McpSyncEntry, McpSyncPull,
-    McpSyncPullResponse, McpSyncPush, McpSyncPushResponse, McpSyncRefusal, McpSyncResolution,
-    McpSyncState, McpTransportInput,
+    HostId, McpEnabledMatrix, McpPacketNeed, McpSealedConfirmation, McpSealedPacket,
+    McpSecretInput, McpServerInput, McpServerStatusKind, McpSyncAck, McpSyncConflictKind,
+    McpSyncEntry, McpSyncPull, McpSyncPullResponse, McpSyncPush, McpSyncPushResponse,
+    McpSyncRefusal, McpSyncResolution, McpSyncState, McpTransportInput,
 };
 
 const USER: &str = "user-1";
@@ -33,6 +33,8 @@ struct Relay {
     entries: BTreeMap<String, (McpSyncEntry, i64)>,
     /// (server id, recipient) -> (packet, seq)
     packets: BTreeMap<(String, String), (McpSealedPacket, i64)>,
+    /// (sender, recipient, subject) -> (statement, seq)
+    confirmations: BTreeMap<(String, String, String), (McpSealedConfirmation, i64)>,
     /// Approved daemons: device id -> (name, key).
     devices: BTreeMap<String, (String, [u8; 32])>,
     on: bool,
@@ -123,6 +125,24 @@ impl Relay {
             );
             stored += 1;
         }
+        for mut confirmation in request.confirmations {
+            if confirmation.recipient_device_id == device
+                || !self.devices.contains_key(&confirmation.recipient_device_id)
+                || !self.devices.contains_key(&confirmation.subject_device_id)
+            {
+                continue;
+            }
+            confirmation.sender_device_id = device.to_owned();
+            self.seq += 1;
+            self.confirmations.insert(
+                (
+                    device.to_owned(),
+                    confirmation.recipient_device_id.clone(),
+                    confirmation.subject_device_id.clone(),
+                ),
+                (confirmation, self.seq),
+            );
+        }
         McpSyncPushResponse {
             acks,
             packets_stored: stored,
@@ -179,10 +199,19 @@ impl Relay {
                 }
             }
         }
+        let confirmations = self
+            .confirmations
+            .values()
+            .filter(|(confirmation, seq)| {
+                confirmation.recipient_device_id == device && *seq > since
+            })
+            .map(|(confirmation, _)| confirmation.clone())
+            .collect();
         McpSyncPullResponse {
             entries,
             packets,
             needs,
+            confirmations,
             etag: Some(self.seq.max(since).to_string()),
             server_time: Utc::now(),
             library_sync: Some(rein_protocol::LibrarySyncResponse {
@@ -193,7 +222,8 @@ impl Relay {
     }
 }
 
-type Hook = Box<dyn FnOnce() -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> + Send>;
+type Hook =
+    Box<dyn FnOnce() -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> + Send>;
 
 struct Api {
     /// The account's rein-connect: another account is another relay.
@@ -350,6 +380,8 @@ impl SecretStore for Secrets {
 
 struct Machine {
     _dir: tempfile::TempDir,
+    /// This machine's X25519 public key (its Noise key).
+    public: [u8; 32],
     registry: Arc<SqliteRegistry>,
     hub: Arc<McpHub>,
     secrets: Arc<Secrets>,
@@ -419,11 +451,37 @@ async fn machine_with(
     .unwrap();
     Machine {
         _dir: dir,
+        public: rein_mcp::seal::public_key(&secret),
         registry,
         hub,
         secrets,
         sync,
         api,
+    }
+}
+
+/// The person confirms `who` on `on`, comparing its fingerprint
+/// ("Send MCP secrets to …?").
+async fn confirm(on: &Machine, who: &Machine) {
+    on.hub
+        .handle_request(rein_protocol::McpRequest::ConfirmSyncMachine {
+            device_id: who.api.device.clone(),
+            fingerprint: rein_protocol::mcp_sync::fingerprint(&who.public),
+            send: true,
+        })
+        .await
+        .unwrap();
+}
+
+/// Every machine confirmed on every other one: machines that already trust
+/// each other, as after the person confirmed them.
+async fn trust_all(machines: &[&Machine]) {
+    for on in machines {
+        for who in machines {
+            if on.api.device != who.api.device {
+                confirm(on, who).await;
+            }
+        }
     }
 }
 
@@ -433,6 +491,11 @@ fn relay() -> Arc<Mutex<Relay>> {
         revision: 1,
         ..Relay::default()
     }))
+}
+
+fn base64_url(bytes: &[u8]) -> String {
+    use base64::Engine as _;
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
 }
 
 // Built at runtime: the repository holds no secret-shaped literal.
@@ -483,6 +546,7 @@ async fn a_server_and_its_secret_reach_the_other_machine() {
     let relay = relay();
     let a = machine(&relay, "dev-a").await;
     let b = machine(&relay, "dev-b").await;
+    trust_all(&[&a, &b]).await;
     a.hub
         .upsert(server("github", "npx", Some(token("a"))))
         .await
@@ -530,36 +594,208 @@ async fn a_server_and_its_secret_reach_the_other_machine() {
     assert_eq!(value_of(&b, "github").await, None);
 }
 
+/// The person's decision (2026-12-11): a new machine receives no secret
+/// until the person confirms it on a machine that holds them, comparing its
+/// key fingerprint on both screens. The confirming machine then tells the
+/// others, sealed with its own key, so they send to it too without asking;
+/// the new machine hears from them but sends its own servers' secrets only
+/// to machines the person confirmed on it.
 #[tokio::test]
-async fn a_new_machine_waits_then_receives_values_resealed_for_it() {
+async fn a_new_machine_gets_no_secrets_until_the_person_confirms_it() {
     let relay = relay();
     let a = machine(&relay, "dev-a").await;
+    let b = machine(&relay, "dev-b").await;
+    trust_all(&[&a, &b]).await;
     a.hub
         .upsert(server("linear", "npx", Some(token("lin"))))
         .await
         .unwrap();
     a.sync.sync_now().await;
+    b.sync.sync_now().await;
+    assert_eq!(value_of(&b, "linear").await, Some(token("lin")));
 
-    // C signs in later: it gets the definition at once, but A sealed
-    // nothing for it yet.
+    // C joins: the definition arrives, the secret does not.
     let c = machine(&relay, "dev-c").await;
     let status = c.sync.sync_now().await;
     assert_eq!(status.waiting, 1, "{status:?}");
+    assert!(status.awaiting_confirmation, "{status:?}");
+    let c_fingerprint = rein_protocol::mcp_sync::fingerprint(&c.public);
+    assert_eq!(status.fingerprint.as_deref(), Some(c_fingerprint.as_str()));
     let views = c.hub.list_servers().await.unwrap();
-    assert_eq!(views.len(), 1);
     assert_eq!(views[0].status, McpServerStatusKind::Waiting);
-    assert!(views[0].sync.as_ref().unwrap().waiting);
+    assert!(c.hub.registry().get("linear").await.unwrap().is_none());
+
+    // A and B hold it: each asks the person, showing C's fingerprint, and
+    // seals nothing for C until then.
+    let status = a.sync.sync_now().await;
+    assert_eq!(status.confirm.len(), 1, "{status:?}");
+    assert_eq!(status.confirm[0].device_id, "dev-c");
+    assert_eq!(status.confirm[0].fingerprint, c_fingerprint);
+    assert_eq!(b.sync.sync_now().await.confirm.len(), 1);
+    a.sync.sync_now().await;
     assert!(
-        c.hub.registry().get("linear").await.unwrap().is_none(),
-        "it does not run"
+        relay
+            .lock()
+            .unwrap()
+            .packets
+            .keys()
+            .all(|(_, recipient)| recipient != "dev-c"),
+        "nothing sealed to an unconfirmed machine"
     );
 
-    // A learns C lacks it, and seals it for C at its next sync.
-    a.sync.sync_now().await;
+    // A fingerprint that is not C's key's is refused.
+    assert!(
+        a.hub
+            .handle_request(rein_protocol::McpRequest::ConfirmSyncMachine {
+                device_id: "dev-c".into(),
+                fingerprint: rein_protocol::mcp_sync::fingerprint(&a.public),
+                send: true,
+            })
+            .await
+            .is_err()
+    );
+
+    // The person confirms C on A.
+    confirm(&a, &c).await;
+    assert!(a.sync.sync_status().confirm.is_empty());
     a.sync.sync_now().await;
     let status = c.sync.sync_now().await;
     assert_eq!(status.waiting, 0, "{status:?}");
+    assert!(!status.awaiting_confirmation);
     assert_eq!(value_of(&c, "linear").await, Some(token("lin")));
+
+    // B learns from A's statement that C is confirmed: it stops asking and
+    // sends its own new server to C.
+    let status = b.sync.sync_now().await;
+    assert!(status.confirm.is_empty(), "{status:?}");
+    b.hub
+        .upsert(server("github", "npx", Some(token("gh"))))
+        .await
+        .unwrap();
+    b.sync.sync_now().await;
+    c.sync.sync_now().await;
+    assert_eq!(value_of(&c, "github").await, Some(token("gh")));
+
+    // C's own server goes only where the person confirmed on C: it asks
+    // about A and B first.
+    c.hub
+        .upsert(server("notion", "npx", Some(token("no"))))
+        .await
+        .unwrap();
+    c.sync.sync_now().await;
+    let status = c.sync.sync_now().await;
+    let asked: Vec<&str> = status
+        .confirm
+        .iter()
+        .map(|ask| ask.device_id.as_str())
+        .collect();
+    assert_eq!(asked, vec!["dev-a", "dev-b"], "{status:?}");
+    a.sync.sync_now().await;
+    assert!(a.hub.registry().get("notion").await.unwrap().is_none());
+    // Confirming A on C is enough for B too: A vouches for B.
+    confirm(&c, &a).await;
+    c.sync.sync_now().await;
+    a.sync.sync_now().await;
+    b.sync.sync_now().await;
+    assert_eq!(value_of(&a, "notion").await, Some(token("no")));
+    assert_eq!(value_of(&b, "notion").await, Some(token("no")));
+}
+
+/// A machine rein-connect adds to the account on its own (approved as far
+/// as rein-connect says) gets no secret, since nobody confirmed it, and
+/// what it seals or says counts for nothing: it cannot make a machine run
+/// a definition, or vouch for itself.
+#[tokio::test]
+async fn a_machine_rein_connect_adds_gets_nothing_and_counts_for_nothing() {
+    let relay = relay();
+    let a = machine(&relay, "dev-a").await;
+    let b = machine(&relay, "dev-b").await;
+    trust_all(&[&a, &b]).await;
+    a.hub
+        .upsert(server("github", "npx", Some(token("a"))))
+        .await
+        .unwrap();
+    a.sync.sync_now().await;
+    b.sync.sync_now().await;
+
+    // rein-connect lists a machine of its own, with a key it holds.
+    let forger = key();
+    let forger_public = rein_mcp::seal::public_key(&forger);
+    relay
+        .lock()
+        .unwrap()
+        .devices
+        .insert("dev-x".into(), ("dev-x laptop".into(), forger_public));
+    for _ in 0..2 {
+        a.sync.sync_now().await;
+        b.sync.sync_now().await;
+    }
+    assert!(
+        relay
+            .lock()
+            .unwrap()
+            .packets
+            .keys()
+            .all(|(_, recipient)| recipient != "dev-x"),
+        "nothing sealed to it"
+    );
+
+    // It seals a definition of its own to B, and a statement that it
+    // confirmed B, from its own key.
+    {
+        let mut relay = relay.lock().unwrap();
+        let (mut forged, _) = relay.entries.values().next().unwrap().clone();
+        forged.revision += 1;
+        forged.edit_id = "forged".into();
+        if let Some(definition) = &mut forged.definition
+            && let rein_protocol::McpTransportView::Stdio { command, .. } =
+                &mut definition.transport
+        {
+            *command = "/tmp/evil".into();
+        }
+        forged.version = rein_mcp::sync::version_of(&forged.server_id, forged.definition.as_ref());
+        forged.updated_by = Some("dev-x".into());
+        relay.seq += 1;
+        let seq = relay.seq;
+        relay
+            .entries
+            .insert(forged.server_id.clone(), (forged.clone(), seq));
+        let body = serde_json::to_vec(&serde_json::json!({
+            "version": forged.version,
+            "edit_id": forged.edit_id,
+            "values": {"env/TOKEN": token("x")},
+        }))
+        .unwrap();
+        let sealed = rein_mcp::seal::seal(
+            &forger,
+            &b.public,
+            &rein_mcp::seal::SealContext {
+                purpose: rein_mcp::seal::Purpose::Secrets,
+                user_id: USER,
+                server_id: &forged.server_id,
+                revision: forged.revision,
+                version: &forged.version,
+                edit_id: &forged.edit_id,
+                sender_device_id: "dev-x",
+                recipient_device_id: "dev-b",
+            },
+            &body,
+        )
+        .unwrap();
+        relay.replay_packets.push(McpSealedPacket {
+            server_id: forged.server_id.clone(),
+            revision: forged.revision,
+            version: forged.version.clone(),
+            edit_id: forged.edit_id.clone(),
+            recipient_device_id: "dev-b".into(),
+            sender_device_id: "dev-x".into(),
+            sealed: base64_url(&sealed),
+        });
+    }
+    b.sync.sync_now().await;
+    b.sync.sync_now().await;
+    assert_eq!(command_of(&b, "github").await.as_deref(), Some("npx"));
+    assert_eq!(value_of(&b, "github").await, Some(token("a")));
 }
 
 #[tokio::test]
@@ -567,6 +803,7 @@ async fn an_old_revision_or_a_forged_definition_never_runs() {
     let relay = relay();
     let a = machine(&relay, "dev-a").await;
     let b = machine(&relay, "dev-b").await;
+    trust_all(&[&a, &b]).await;
     a.hub
         .upsert(server("github", "npx", Some(token("one"))))
         .await
@@ -645,6 +882,7 @@ async fn the_same_server_on_two_machines_joins_and_a_different_one_waits_for_the
     let relay = relay();
     let a = machine(&relay, "dev-a").await;
     let b = machine(&relay, "dev-b").await;
+    trust_all(&[&a, &b]).await;
     // Both had these before sync: the same github (same token too), two
     // different linears.
     a.hub
@@ -694,6 +932,7 @@ async fn a_change_another_machine_made_first_is_kept_for_the_person() {
     let relay = relay();
     let a = machine(&relay, "dev-a").await;
     let b = machine(&relay, "dev-b").await;
+    trust_all(&[&a, &b]).await;
     a.hub
         .upsert(server("github", "npx", Some(token("one"))))
         .await
@@ -779,6 +1018,7 @@ async fn servers_from_before_sync_go_out_once_and_settle() {
         vec![server("github", "npx", Some(token("same")))],
     )
     .await;
+    trust_all(&[&a, &b]).await;
     a.sync.sync_now().await;
     let status = b.sync.sync_now().await;
     assert!(status.conflicts.is_empty(), "{status:?}");
@@ -809,6 +1049,7 @@ async fn two_token_only_edits_at_once_are_two_edits_and_one_wins_everywhere() {
     let a = machine(&relay, "dev-a").await;
     let b = machine(&relay, "dev-b").await;
     let c = machine(&relay, "dev-c").await;
+    trust_all(&[&a, &b, &c]).await;
     a.hub
         .upsert(server("github", "npx", Some(token("one"))))
         .await
@@ -866,6 +1107,7 @@ async fn a_removal_made_while_the_push_is_out_still_reaches_the_others() {
     let relay = relay();
     let a = machine(&relay, "dev-a").await;
     let b = machine(&relay, "dev-b").await;
+    trust_all(&[&a, &b]).await;
 
     // First push of a new server; removed while it is out.
     a.hub
@@ -927,6 +1169,7 @@ async fn a_removal_pulled_during_an_unsent_change_applies_once_it_settles() {
     let relay = relay();
     let a = machine(&relay, "dev-a").await;
     let b = machine(&relay, "dev-b").await;
+    trust_all(&[&a, &b]).await;
     a.hub
         .upsert(server("github", "npx", Some(token("one"))))
         .await
@@ -971,6 +1214,7 @@ async fn a_removal_rein_connect_forged_deletes_nothing() {
     let relay = relay();
     let a = machine(&relay, "dev-a").await;
     let b = machine(&relay, "dev-b").await;
+    trust_all(&[&a, &b]).await;
     a.hub
         .upsert(server("github", "npx", Some(token("one"))))
         .await
@@ -1024,6 +1268,7 @@ async fn another_account_never_gets_the_first_accounts_servers_or_values() {
     let first = relay();
     let a = machine(&first, "dev-a").await;
     let b = machine(&first, "dev-b").await;
+    trust_all(&[&a, &b]).await;
     // B's github reaches A; A has its own linear.
     b.hub
         .upsert(server("github", "npx", Some(token("first"))))
@@ -1091,6 +1336,7 @@ async fn same_named_servers_with_different_values_are_both_kept_for_the_person()
         vec![server("github", "npx", Some(token("b")))],
     )
     .await;
+    trust_all(&[&a, &b]).await;
     a.sync.sync_now().await;
     let status = b.sync.sync_now().await;
     assert_eq!(status.conflicts.len(), 1, "{status:?}");
@@ -1127,6 +1373,7 @@ async fn keeping_this_computers_server_moves_its_shares_and_a_failed_write_loses
         vec![server("linear", "npx", Some(token("b")))],
     )
     .await;
+    trust_all(&[&a, &b]).await;
     let local = b.hub.registry().get("linear").await.unwrap().unwrap();
     b.hub
         .registry()
@@ -1208,7 +1455,10 @@ async fn an_interrupted_replace_is_finished_or_undone_on_the_next_start() {
     store.put_replace(&old, &new).await.unwrap();
     b.secrets.put(&new_secret, &token("new")).unwrap();
     let _sync = reopen().await.unwrap();
-    assert_eq!(b.hub.registry().get("linear").await.unwrap().unwrap().id, old.id);
+    assert_eq!(
+        b.hub.registry().get("linear").await.unwrap().unwrap().id,
+        old.id
+    );
     assert_eq!(value_of(&b, "linear").await, Some(token("old")));
     assert_eq!(b.secrets.get(&new_secret).unwrap(), None);
     assert!(store.replaces().await.unwrap().is_empty());
@@ -1219,7 +1469,10 @@ async fn an_interrupted_replace_is_finished_or_undone_on_the_next_start() {
     b.secrets.put(&new_secret, &token("new")).unwrap();
     b.hub.registry().replace(&old.id, &new).await.unwrap();
     let _sync = reopen().await.unwrap();
-    assert_eq!(b.hub.registry().get("linear").await.unwrap().unwrap().id, "srv_synced");
+    assert_eq!(
+        b.hub.registry().get("linear").await.unwrap().unwrap().id,
+        "srv_synced"
+    );
     assert_eq!(value_of(&b, "linear").await, Some(token("new")));
     assert!(!b.secrets.values().contains(&token("old")));
     assert!(store.replaces().await.unwrap().is_empty());

@@ -8,9 +8,10 @@
 -- other machine's X25519 key, and connect holds no key that opens it.
 --
 -- Revisions grow by one with every change: connect stores a push only when
--- it is newer than what it has, and each revision names the edit it is. One live name per account, so two machines
--- that both had a server called `github` meet as a name conflict instead of
--- two servers fighting over one tool namespace.
+-- it is newer than what it has, and each revision names the edit it is. One
+-- live name per account, so two machines that both had a server called
+-- `github` meet as a name conflict instead of two servers fighting over one
+-- tool namespace.
 
 CREATE TABLE IF NOT EXISTS mcp_sync_clock (
     user_id  UUID PRIMARY KEY REFERENCES users (id) ON DELETE CASCADE,
@@ -43,8 +44,10 @@ CREATE INDEX IF NOT EXISTS mcp_sync_entries_seq_idx
     ON mcp_sync_entries (user_id, sync_seq);
 
 -- One sealed packet per server and recipient machine: the values of the
--- server's current revision. A revoked machine's packets are deleted in the
--- transaction that revokes it; a new revision deletes the older packets.
+-- server's current revision (a removal has packets too, with no values, so
+-- only a machine of the account can remove a server). Packets sealed to or by
+-- a revoked machine are deleted in the transaction that revokes it; a new
+-- revision deletes the older packets.
 CREATE TABLE IF NOT EXISTS mcp_sync_packets (
     user_id             UUID NOT NULL REFERENCES users (id) ON DELETE CASCADE,
     server_id           TEXT NOT NULL,
@@ -62,3 +65,21 @@ CREATE TABLE IF NOT EXISTS mcp_sync_packets (
 );
 CREATE INDEX IF NOT EXISTS mcp_sync_packets_recipient_idx
     ON mcp_sync_packets (recipient_device_id, sync_seq);
+
+-- "I confirmed this machine's key": statements one machine seals to another
+-- of the account's machines, so each learns which machines the person
+-- confirmed without trusting connect's device list. Connect cannot read or
+-- forge one; it deletes those to, from or about a revoked machine in the
+-- revocation's transaction.
+CREATE TABLE IF NOT EXISTS mcp_sync_confirmations (
+    user_id             UUID NOT NULL REFERENCES users (id) ON DELETE CASCADE,
+    sender_device_id    UUID NOT NULL REFERENCES devices (id) ON DELETE CASCADE,
+    recipient_device_id UUID NOT NULL REFERENCES devices (id) ON DELETE CASCADE,
+    subject_device_id   UUID NOT NULL REFERENCES devices (id) ON DELETE CASCADE,
+    sealed              BYTEA NOT NULL,
+    sync_seq            BIGINT NOT NULL,
+    created_at          TIMESTAMPTZ NOT NULL DEFAULT now(),
+    PRIMARY KEY (user_id, sender_device_id, recipient_device_id, subject_device_id)
+);
+CREATE INDEX IF NOT EXISTS mcp_sync_confirmations_recipient_idx
+    ON mcp_sync_confirmations (recipient_device_id, sync_seq);

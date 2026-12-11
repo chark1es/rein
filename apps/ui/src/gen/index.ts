@@ -232,6 +232,7 @@ export type * from "./McpShareApproval";
 export type * from "./McpSharePolicy";
 export type * from "./McpSyncConflict";
 export type * from "./McpSyncConflictKind";
+export type * from "./McpSyncMachine";
 export type * from "./McpSyncResolution";
 export type * from "./McpSyncState";
 export type * from "./McpSyncStatus";

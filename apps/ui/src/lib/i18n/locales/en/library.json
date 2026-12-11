@@ -173,7 +173,20 @@
       "keepBothLabel": "Keep both versions of {{name}}",
       "keepBothName": "Name for this computer's server",
       "keepBoth": "Keep both",
-      "resolveFailed": "Couldn't settle the conflict"
+      "resolveFailed": "Couldn't settle the conflict",
+      "thisKey": "This computer's key:",
+      "fingerprintLabel": "Key fingerprint",
+      "confirmSection": "Confirm computers",
+      "confirmAside": "Secrets go only to computers you confirm",
+      "confirmTitle": "Send MCP secrets to {{name}}?",
+      "confirmBody": "{{name}} needs secrets this computer holds. On {{name}}, open MCP servers and check that it shows this key for itself. Send only if they match.",
+      "confirmSend": "Send secrets",
+      "confirmDecline": "Not this computer",
+      "confirmLocalOnly": "Answer this in the rein app on this computer.",
+      "confirmFailed": "Couldn't confirm the computer",
+      "awaitingTitle": "Waiting for secrets — confirm this computer on one of your others",
+      "awaitingBody": "Open MCP servers in rein on a computer that already has these servers. It asks to send their secrets here and shows this computer's key. Check that it matches:",
+      "waitingConfirm": "Waiting for secrets — confirm this computer on one of your others. The server runs here once you do."
     }
   },
   "skills": {

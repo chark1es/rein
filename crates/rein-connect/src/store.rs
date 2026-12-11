@@ -4647,9 +4647,16 @@ async fn revoke_device_in(
     sqlx::query(
         "DELETE FROM mcp_sync_packets WHERE recipient_device_id = $1 OR sender_device_id = $1",
     )
-        .bind(device_id)
-        .execute(&mut **tx)
-        .await?;
+    .bind(device_id)
+    .execute(&mut **tx)
+    .await?;
+    sqlx::query(
+        "DELETE FROM mcp_sync_confirmations
+          WHERE recipient_device_id = $1 OR sender_device_id = $1 OR subject_device_id = $1",
+    )
+    .bind(device_id)
+    .execute(&mut **tx)
+    .await?;
     sqlx::query(
         "UPDATE sessions SET revoked_at = now(), revoke_reason = 'device_revoked'
          WHERE device_id = $1 AND revoked_at IS NULL",

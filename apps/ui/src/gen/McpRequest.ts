@@ -130,7 +130,20 @@ conflict_id: string,
 /**
  * What to keep.
  */
-resolution: McpSyncResolution, } | { "type": "set_agent_tools_enabled", 
+resolution: McpSyncResolution, } | { "type": "confirm_sync_machine", 
+/**
+ * The other machine's connect device id.
+ */
+device_id: string, 
+/**
+ * The fingerprint the person saw. Refused when the machine's key no
+ * longer has it.
+ */
+fingerprint: string, 
+/**
+ * Send (`true`) or decline (`false`).
+ */
+send: boolean, } | { "type": "set_agent_tools_enabled", 
 /**
  * Harness whose sessions get the tools.
  */

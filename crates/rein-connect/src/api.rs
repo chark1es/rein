@@ -1632,10 +1632,16 @@ async fn me(State(state): State<AppState>, authed: Authed) -> Result<Json<Connec
     }
     // Read after the device list, not taken from sign-in: an approval that
     // lands while this request runs must not hand back a spent code.
-    let waiting = state
-        .store
-        .pending_approvals(authed.user.id)
-        .await?
+    let pending = state.store.pending_approvals(authed.user.id).await?;
+    let pending_approval = if waiting_self {
+        Vec::new()
+    } else {
+        pending
+            .iter()
+            .map(|waiting| waiting.device_id.to_string())
+            .collect()
+    };
+    let waiting = pending
         .into_iter()
         .filter(|waiting| {
             if waiting_self {
@@ -1654,6 +1660,7 @@ async fn me(State(state): State<AppState>, authed: Authed) -> Result<Json<Connec
         user: user_to_wire(&authed.user),
         devices,
         waiting,
+        pending_approval,
         require_device_approval: state.store.require_device_approval(authed.user.id).await?,
         library_sync: Some(authed.user.library_sync),
         library_sync_revision: Some(authed.user.library_sync_revision),

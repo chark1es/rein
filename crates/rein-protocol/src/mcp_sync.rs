@@ -109,6 +109,24 @@ pub struct McpSealedPacket {
     pub sealed: String,
 }
 
+/// "I confirmed this machine's key": a statement one machine seals to
+/// another of the account's machines (ADR-136). The person confirmed the
+/// subject on the sender, or on a machine the sender trusts; the recipient
+/// opens it with the sender's key, so rein-connect, which forwards it, can
+/// neither read nor forge one.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpSealedConfirmation {
+    /// The machine whose key is vouched for (it may be the recipient).
+    pub subject_device_id: String,
+    /// The machine that can open it.
+    pub recipient_device_id: String,
+    /// The machine that sealed it; rein-connect sets it to the pusher.
+    #[serde(default)]
+    pub sender_device_id: String,
+    /// The sealed statement, base64url without padding.
+    pub sealed: String,
+}
+
 /// A push: changed definitions, and packets for the account's machines.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct McpSyncPush {
@@ -119,6 +137,9 @@ pub struct McpSyncPush {
     /// that lacks the current one.
     #[serde(default)]
     pub packets: Vec<McpSealedPacket>,
+    /// Confirmation statements for the account's other machines.
+    #[serde(default)]
+    pub confirmations: Vec<McpSealedConfirmation>,
 }
 
 /// Why rein-connect refused one pushed definition.
@@ -208,6 +229,10 @@ pub struct McpSyncPullResponse {
     pub packets: Vec<McpSealedPacket>,
     /// Every current revision some approved machine has no packet for.
     pub needs: Vec<McpPacketNeed>,
+    /// Confirmation statements for the pulling machine stored since the
+    /// cursor (all of them without one).
+    #[serde(default)]
+    pub confirmations: Vec<McpSealedConfirmation>,
     /// Cursor for the next pull.
     pub etag: Option<String>,
     /// Server time.
@@ -233,6 +258,35 @@ pub enum McpSyncState {
     Off,
     /// This computer's daemon is not signed in to rein-connect.
     SignedOut,
+}
+
+/// One of the account's other computers as MCP sync's confirmation shows it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct McpSyncMachine {
+    /// Its connect device id.
+    pub device_id: String,
+    /// Its name.
+    pub name: String,
+    /// Its key's fingerprint, the same on both screens
+    /// ([`fingerprint`]).
+    pub fingerprint: String,
+}
+
+/// A machine key's fingerprint: the first 80 bits of SHA-256 over a label
+/// and the X25519 key, as five groups of four hex digits. Short enough to
+/// compare by eye on two screens; long enough that nobody can make a key
+/// with the same one.
+pub fn fingerprint(key: &[u8]) -> String {
+    use sha2::Digest as _;
+    let mut hash = sha2::Sha256::new();
+    hash.update(b"rein machine key v1\0");
+    hash.update(key);
+    let digest = hash.finalize();
+    digest[..10]
+        .chunks(2)
+        .map(|pair| format!("{:02X}{:02X}", pair[0], pair[1]))
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 /// What kind of conflict waits for the person.
@@ -292,6 +346,16 @@ pub struct McpSyncStatus {
     pub waiting: u32,
     /// Conflicts waiting for the person.
     pub conflicts: Vec<McpSyncConflict>,
+    /// This computer's key fingerprint, to compare with the one another
+    /// computer shows when it asks to send secrets here.
+    pub fingerprint: Option<String>,
+    /// Servers here wait for secrets and none of the account's other
+    /// computers has confirmed this one yet: the person confirms it on one
+    /// of them.
+    pub awaiting_confirmation: bool,
+    /// Computers that need secrets this one holds and that the person has
+    /// not confirmed here: each is a "Send MCP secrets to …?" question.
+    pub confirm: Vec<McpSyncMachine>,
 }
 
 impl McpSyncStatus {
@@ -303,6 +367,9 @@ impl McpSyncStatus {
             message: None,
             waiting: 0,
             conflicts: Vec::new(),
+            fingerprint: None,
+            awaiting_confirmation: false,
+            confirm: Vec::new(),
         }
     }
 }

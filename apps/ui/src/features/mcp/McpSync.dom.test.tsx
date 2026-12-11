@@ -5,12 +5,18 @@ import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vite
 import type { McpRequest, McpServerView, ResponseBody } from "@/gen";
 
 const mock = vi.hoisted(() => ({
+  /** The app runs on the computer whose daemon it talks to. */
+  local: true,
   app: {
     connection: { status: "online" },
     localHostId: "atlas" as string | null,
     hosts: { atlas: { name: "atlas", online: true } } as Record<string, unknown>,
     ui: { layout: { librarySelected: "linear" } },
   },
+}));
+
+vi.mock("@/features/remote/computerSignIn", () => ({
+  attachedToLocalDaemon: () => mock.local,
 }));
 
 vi.mock("@/lib/store/appStore", () => ({
@@ -83,6 +89,9 @@ describe("MCP sync on the MCP page (ADR-136)", () => {
               at: "2026-12-11T10:00:00.000Z",
             },
           ],
+          fingerprint: null,
+          awaiting_confirmation: false,
+          confirm: [],
         },
       }),
     );
@@ -101,5 +110,83 @@ describe("MCP sync on the MCP page (ADR-136)", () => {
       conflict_id: "name_srv_2",
       resolution: { action: "use_synced" },
     });
+  });
+});
+
+describe("confirming another computer for MCP secrets (ADR-136)", () => {
+  const asking = {
+    state: "synced" as const,
+    last_sync: new Date().toISOString(),
+    message: null,
+    waiting: 0,
+    conflicts: [],
+    fingerprint: "3F2A 91C0 7BDE 1144 09AF",
+    awaiting_confirmation: false,
+    confirm: [{ device_id: "dev_studio", name: "studio", fingerprint: "7C1E 40A9 D35B 8F02 6E7D" }],
+  };
+
+  it("asks with the other computer's fingerprint and sends what the person saw", async () => {
+    mock.local = true;
+    const sent: McpRequest[] = [];
+    setMcpRequesterForTests((request) => {
+      sent.push(request);
+      if (request.type === "confirm_sync_machine") {
+        return Promise.resolve({
+          type: "mcp_sync_status",
+          status: { ...asking, confirm: [] },
+        } as ResponseBody);
+      }
+      return Promise.resolve({ type: "mcp_servers", servers: [waiting] } as ResponseBody);
+    });
+    await loadMcpServers();
+    render(<McpPage />);
+    act(() => applyMcpEvent({ type: "mcp_sync_changed", status: asking }));
+    const text = screen.getByRole("main").textContent ?? "";
+    expect(text).toContain("Send MCP secrets to studio?");
+    expect(text).toContain("7C1E 40A9 D35B 8F02 6E7D");
+    // This computer's own key, for the other screen.
+    expect(text).toContain("3F2A 91C0 7BDE 1144 09AF");
+
+    fireEvent.click(screen.getByRole("button", { name: "Send secrets" }));
+    await act(async () => undefined);
+    expect(sent).toContainEqual({
+      type: "confirm_sync_machine",
+      device_id: "dev_studio",
+      fingerprint: "7C1E 40A9 D35B 8F02 6E7D",
+      send: true,
+    });
+    expect(screen.queryByText("Send MCP secrets to studio?")).toBeNull();
+  });
+
+  it("only this computer's own app can answer; elsewhere it says so", async () => {
+    mock.local = false;
+    setMcpRequesterForTests(() =>
+      Promise.resolve({ type: "mcp_servers", servers: [waiting] } as ResponseBody),
+    );
+    await loadMcpServers();
+    render(<McpPage />);
+    act(() => applyMcpEvent({ type: "mcp_sync_changed", status: asking }));
+    expect(screen.queryByRole("button", { name: "Send secrets" })).toBeNull();
+    expect(screen.getByRole("main").textContent ?? "").toContain(
+      "Answer this in the rein app on this computer.",
+    );
+    mock.local = true;
+  });
+
+  it("a computer nobody confirmed yet says where to confirm it, with its fingerprint", async () => {
+    setMcpRequesterForTests(() =>
+      Promise.resolve({ type: "mcp_servers", servers: [waiting] } as ResponseBody),
+    );
+    await loadMcpServers();
+    render(<McpPage />);
+    act(() =>
+      applyMcpEvent({
+        type: "mcp_sync_changed",
+        status: { ...asking, waiting: 1, awaiting_confirmation: true, confirm: [] },
+      }),
+    );
+    const text = screen.getByRole("main").textContent ?? "";
+    expect(text).toContain("Waiting for secrets — confirm this computer on one of your others");
+    expect(text).toContain("3F2A 91C0 7BDE 1144 09AF");
   });
 });

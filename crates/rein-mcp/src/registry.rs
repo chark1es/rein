@@ -471,12 +471,13 @@ impl RegistryStore for SqliteRegistry {
 
     async fn replace(&self, old_id: &str, record: &ServerRecord) -> Result<(), RegistryError> {
         let mut tx = self.pool.begin().await?;
-        let conflict = sqlx::query("SELECT id FROM mcp_servers WHERE name = ? AND id != ? AND id != ?")
-            .bind(&record.name)
-            .bind(&record.id)
-            .bind(old_id)
-            .fetch_optional(&mut *tx)
-            .await?;
+        let conflict =
+            sqlx::query("SELECT id FROM mcp_servers WHERE name = ? AND id != ? AND id != ?")
+                .bind(&record.name)
+                .bind(&record.id)
+                .bind(old_id)
+                .fetch_optional(&mut *tx)
+                .await?;
         if conflict.is_some() {
             return Err(RegistryError::Conflict(record.name.clone()));
         }
@@ -505,13 +506,11 @@ impl RegistryStore for SqliteRegistry {
         .await?;
         if old_id != record.id {
             // A grant the new id already has wins; the rest move.
-            sqlx::query(
-                "UPDATE OR IGNORE mcp_shares SET server_id = ? WHERE server_id = ?",
-            )
-            .bind(&record.id)
-            .bind(old_id)
-            .execute(&mut *tx)
-            .await?;
+            sqlx::query("UPDATE OR IGNORE mcp_shares SET server_id = ? WHERE server_id = ?")
+                .bind(&record.id)
+                .bind(old_id)
+                .execute(&mut *tx)
+                .await?;
             sqlx::query("DELETE FROM mcp_shares WHERE server_id = ?")
                 .bind(old_id)
                 .execute(&mut *tx)

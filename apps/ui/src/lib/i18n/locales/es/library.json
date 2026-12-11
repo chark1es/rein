@@ -179,7 +179,20 @@
       "keepBothLabel": "Conservar ambas versiones de {{name}}",
       "keepBothName": "Nombre para el servidor de este ordenador",
       "keepBoth": "Conservar ambos",
-      "resolveFailed": "No se pudo resolver el conflicto"
+      "resolveFailed": "No se pudo resolver el conflicto",
+      "thisKey": "Clave de este ordenador:",
+      "fingerprintLabel": "Huella de la clave",
+      "confirmSection": "Confirmar ordenadores",
+      "confirmAside": "Los secretos solo van a los ordenadores que confirmes",
+      "confirmTitle": "¿Enviar los secretos MCP a {{name}}?",
+      "confirmBody": "{{name}} necesita secretos que tiene este ordenador. En {{name}}, abre Servidores MCP y comprueba que muestra esta clave como la suya. Envíalos solo si coinciden.",
+      "confirmSend": "Enviar secretos",
+      "confirmDecline": "No es este ordenador",
+      "confirmLocalOnly": "Responde a esto en la app de rein de este ordenador.",
+      "confirmFailed": "No se pudo confirmar el ordenador",
+      "awaitingTitle": "Esperando los secretos: confirma este ordenador en otro de los tuyos",
+      "awaitingBody": "Abre Servidores MCP en rein en un ordenador que ya tenga estos servidores. Pedirá enviar sus secretos aquí y mostrará la clave de este ordenador. Comprueba que coincide:",
+      "waitingConfirm": "Esperando los secretos: confirma este ordenador en otro de los tuyos. El servidor se ejecutará aquí en cuanto lo hagas."
     }
   },
   "skills": {

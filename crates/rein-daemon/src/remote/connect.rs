@@ -1662,24 +1662,7 @@ impl rein_mcp::sync::McpSyncApi for ConnectClient {
         let me: ConnectMeResponse = decode(response, "the account")
             .await
             .map_err(|error| mcp_sync_error(&error))?;
-        Ok(me
-            .devices
-            .into_iter()
-            .filter(|device| {
-                device.kind == rein_protocol::ConnectDeviceKind::Daemon
-                    && device.revoked_at.is_none()
-            })
-            .filter_map(|device| {
-                let key = URL_SAFE_NO_PAD
-                    .decode(device.noise_static_public_key?.trim())
-                    .ok()?;
-                Some(rein_mcp::sync::SyncDevice {
-                    device_id: device.id,
-                    name: device.name,
-                    noise_public: key.as_slice().try_into().ok()?,
-                })
-            })
-            .collect())
+        Ok(rein_mcp::sync::sync_devices(me))
     }
 
     async fn library_sync(

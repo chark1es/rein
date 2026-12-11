@@ -2,23 +2,33 @@
  * MCP sync between the account's computers on the MCP page (ADR-136).
  *
  * Sync runs by itself on the computer; this only says where it stands, links
- * to the account switch when it is off, and lets the person settle a
- * conflict. Secret values never reach the app: a server whose values have not
+ * to the account switch when it is off, lets the person settle a conflict,
+ * and asks before secrets go to a computer the person has not confirmed
+ * here ("Send MCP secrets to …?", comparing a key fingerprint shown on both
+ * screens). Secret values never reach the app: a server whose values have not
  * arrived says it is waiting for them.
  */
-import { CloudOffIcon, RotateCwIcon, TriangleAlertIcon, WifiOffIcon } from "lucide-react";
+import {
+  CloudOffIcon,
+  KeyRoundIcon,
+  RotateCwIcon,
+  TriangleAlertIcon,
+  WifiOffIcon,
+} from "lucide-react";
 import { useState } from "react";
 import { useTranslation } from "react-i18next";
 import { Popover } from "@/components/common/Popover";
 import { Button } from "@/components/ui/button";
-import type { McpServerView, McpSyncConflict } from "@/gen";
+import { attachedToLocalDaemon } from "@/features/remote/computerSignIn";
+import type { McpServerView, McpSyncConflict, McpSyncMachine } from "@/gen";
 import { useIsPhone } from "@/hooks/use-media-query";
 import { useNow } from "@/hooks/use-now";
+import { readBootConfig } from "@/lib/client/config";
 import { formatRelativeTime, i18n } from "@/lib/i18n";
 import { navigate, useApp } from "@/lib/store/appStore";
 import { cn } from "@/lib/utils";
 import { transportSummary } from "./labels";
-import { resolveMcpSync, useMcp } from "./store";
+import { confirmMcpMachine, resolveMcpSync, useMcp } from "./store";
 
 function openAccountSettings() {
   navigate({ kind: "placeholder", surface: "settings", path: "/settings/account" });
@@ -66,7 +76,108 @@ export function McpSyncLine() {
         {sync.waiting > 0 ? (
           <span> · {t("mcp.sync.waitingCount", { count: sync.waiting })}</span>
         ) : null}
+        {sync.fingerprint && sync.state !== "off" ? (
+          <span className="block q-faint">
+            {t("mcp.sync.thisKey")} <span className="q-mono">{sync.fingerprint}</span>
+          </span>
+        ) : null}
       </span>
+    </div>
+  );
+}
+
+/**
+ * Whether this app may answer "Send MCP secrets to …?": only the app on the
+ * computer itself (the daemon refuses a remote client), or the mock daemon.
+ */
+function canConfirmHere(): boolean {
+  return attachedToLocalDaemon() || readBootConfig().mock;
+}
+
+function ConfirmMachine({ machine, local }: { machine: McpSyncMachine; local: boolean }) {
+  const { t } = useTranslation(["library"]);
+  const busy = useMcp((state) => Boolean(state.pending[`${machine.device_id}:confirm`]));
+  return (
+    <div className="q-conflict q-ask">
+      <KeyRoundIcon className="q-icon q-faint" aria-hidden />
+      <div className="grow min-w-0">
+        <div className="t">{t("mcp.sync.confirmTitle", { name: machine.name })}</div>
+        <div className="q-muted text-xs mt-0.5">
+          {t("mcp.sync.confirmBody", { name: machine.name })}
+        </div>
+        <div className="q-fingerprint mt-2">
+          <span className="sr-only">{t("mcp.sync.fingerprintLabel")}: </span>
+          {machine.fingerprint}
+        </div>
+        {local ? (
+          <div className="mt-2 flex flex-wrap gap-2">
+            <Button
+              disabled={busy}
+              onClick={() => void confirmMcpMachine(machine.device_id, machine.fingerprint, true)}
+            >
+              {t("mcp.sync.confirmSend")}
+            </Button>
+            <Button
+              variant="secondary"
+              disabled={busy}
+              onClick={() => void confirmMcpMachine(machine.device_id, machine.fingerprint, false)}
+            >
+              {t("mcp.sync.confirmDecline")}
+            </Button>
+          </div>
+        ) : (
+          <div className="q-faint text-xs mt-2">{t("mcp.sync.confirmLocalOnly")}</div>
+        )}
+      </div>
+    </div>
+  );
+}
+
+const NO_MACHINES: McpSyncMachine[] = [];
+
+/**
+ * Computers that need secrets this one holds and that the person has not
+ * confirmed here, each with its fingerprint; and, on a computer nobody has
+ * confirmed yet, what to do on another one.
+ */
+export function McpConfirmMachines() {
+  const machines = useMcp((state) => state.sync?.confirm ?? NO_MACHINES);
+  const awaiting = useMcp((state) => Boolean(state.sync?.awaiting_confirmation));
+  const fingerprint = useMcp((state) => state.sync?.fingerprint ?? null);
+  const isPhone = useIsPhone();
+  const { t } = useTranslation(["library"]);
+  if (machines.length === 0 && !awaiting) return null;
+  const local = canConfirmHere();
+  return (
+    <div className="q-sec" style={{ marginTop: 0 }}>
+      {machines.length > 0 ? (
+        <>
+          <div className="q-sec-h">
+            <h2>{t("mcp.sync.confirmSection")}</h2>
+            {isPhone ? null : <span className="aside">{t("mcp.sync.confirmAside")}</span>}
+          </div>
+          <div className="grid gap-2">
+            {machines.map((machine) => (
+              <ConfirmMachine key={machine.device_id} machine={machine} local={local} />
+            ))}
+          </div>
+        </>
+      ) : null}
+      {awaiting ? (
+        <div className="q-conflict q-ask" role="status">
+          <KeyRoundIcon className="q-icon q-faint" aria-hidden />
+          <div className="grow min-w-0">
+            <div className="t">{t("mcp.sync.awaitingTitle")}</div>
+            <div className="q-muted text-xs mt-0.5">{t("mcp.sync.awaitingBody")}</div>
+            {fingerprint ? (
+              <div className="q-fingerprint mt-2">
+                <span className="sr-only">{t("mcp.sync.fingerprintLabel")}: </span>
+                {fingerprint}
+              </div>
+            ) : null}
+          </div>
+        </div>
+      ) : null}
     </div>
   );
 }
@@ -80,6 +191,7 @@ export function syncNote(server: McpServerView): string | null {
 /** A server synced here whose secrets have not arrived from another computer. */
 export function McpWaitingBanner({ server }: { server: McpServerView }) {
   const { t } = useTranslation(["library"]);
+  const awaiting = useMcp((state) => Boolean(state.sync?.awaiting_confirmation));
   if (!server.sync?.waiting) return null;
   const running = server.status !== "waiting";
   return (
@@ -88,7 +200,11 @@ export function McpWaitingBanner({ server }: { server: McpServerView }) {
         <RotateCwIcon className="q-icon s14" aria-hidden />
       </span>
       <span className="grow">
-        {running ? t("mcp.sync.updateWaiting") : t("mcp.sync.waitingBody")}
+        {running
+          ? t("mcp.sync.updateWaiting")
+          : awaiting
+            ? t("mcp.sync.waitingConfirm")
+            : t("mcp.sync.waitingBody")}
       </span>
     </div>
   );

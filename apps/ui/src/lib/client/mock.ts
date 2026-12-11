@@ -42,6 +42,7 @@ import type {
   McpServerInput,
   McpServerView,
   McpSyncConflict,
+  McpSyncMachine,
   McpSyncStatus,
   McpTestCallResult,
   McpToolInfo,
@@ -4501,6 +4502,15 @@ class MockDaemon {
     },
   ];
 
+  /** Computers asking for this one's MCP secrets (ADR-136). */
+  private mcpSyncAsks: McpSyncMachine[] = [
+    {
+      device_id: "dev_mock_studio",
+      name: "studio-mini",
+      fingerprint: "7C1E 40A9 D35B 8F02 6E7D",
+    },
+  ];
+
   private mcpSyncStatus(): McpSyncStatus {
     return {
       state: "synced",
@@ -4508,6 +4518,9 @@ class MockDaemon {
       message: null,
       waiting: this.mcpServers.filter((server) => server.sync?.waiting).length,
       conflicts: this.mcpSyncConflicts,
+      fingerprint: "3F2A 91C0 7BDE 1144 09AF",
+      awaiting_confirmation: false,
+      confirm: this.mcpSyncAsks,
     };
   }
 
@@ -4542,6 +4555,11 @@ class MockDaemon {
         return;
       }
       case "sync_status": {
+        this.ok(id, { type: "mcp_sync_status", status: this.mcpSyncStatus() });
+        return;
+      }
+      case "confirm_sync_machine": {
+        this.mcpSyncAsks = this.mcpSyncAsks.filter((ask) => ask.device_id !== request.device_id);
         this.ok(id, { type: "mcp_sync_status", status: this.mcpSyncStatus() });
         return;
       }

@@ -236,6 +236,41 @@ export async function resolveMcpSync(
   }
 }
 
+/**
+ * Answers "Send MCP secrets to …?" for one computer (ADR-136). The
+ * fingerprint is the one the person compared; the daemon refuses it when the
+ * computer's key changed since, and refuses any app but the computer's own.
+ */
+export async function confirmMcpMachine(
+  deviceId: string,
+  fingerprint: string,
+  trust: boolean,
+): Promise<boolean> {
+  const key = `${deviceId}:confirm`;
+  set({ pending: { ...state.pending, [key]: true } });
+  try {
+    const response = await send({
+      type: "confirm_sync_machine",
+      device_id: deviceId,
+      fingerprint,
+      send: trust,
+    });
+    if (response.type === "mcp_sync_status") set({ sync: response.status });
+    return true;
+  } catch (error) {
+    const proto = toProtoError(error);
+    pushToast({
+      title: i18n.t("library:mcp.sync.confirmFailed"),
+      description: joinSentences([proto.message, proto.hint]),
+      variant: "error",
+    });
+    return false;
+  } finally {
+    const { [key]: _, ...rest } = state.pending;
+    set({ pending: rest });
+  }
+}
+
 /** Adds a server or replaces the configuration of one with the same name. */
 export async function upsertMcpServer(input: McpServerInput): Promise<McpServerView | null> {
   const key = `${input.name}:upsert`;

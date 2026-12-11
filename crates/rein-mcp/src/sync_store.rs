@@ -85,6 +85,90 @@ pub fn new_edit() -> String {
     uuid::Uuid::now_v7().simple().to_string()
 }
 
+/// How far this machine trusts another machine's key (ADR-136).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum TrustLevel {
+    /// The person declined to send secrets to it here: neither sent to
+    /// nor heard from, and not asked again for this key.
+    Declined,
+    /// Vouched for by a machine this one only receives from: heard from,
+    /// never sent to.
+    VouchedReceive,
+    /// It confirmed this machine (a statement naming this machine's own
+    /// key): heard from, never sent to. This machine did nothing to check
+    /// its key, so it gets nothing of this machine's.
+    Confirmer,
+    /// Vouched for by a machine this one sends to (whom the person
+    /// confirmed here, or one vouched by such a machine): sent to and heard
+    /// from.
+    Vouched,
+    /// The person confirmed it here, comparing its fingerprint.
+    Confirmed,
+}
+
+impl TrustLevel {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Declined => "declined",
+            Self::VouchedReceive => "vouched_receive",
+            Self::Confirmer => "confirmer",
+            Self::Vouched => "vouched",
+            Self::Confirmed => "confirmed",
+        }
+    }
+
+    fn parse(value: &str) -> Option<Self> {
+        Some(match value {
+            "declined" => Self::Declined,
+            "vouched_receive" => Self::VouchedReceive,
+            "confirmer" => Self::Confirmer,
+            "vouched" => Self::Vouched,
+            "confirmed" => Self::Confirmed,
+            _ => return None,
+        })
+    }
+
+    /// Secrets may be sealed to it.
+    pub fn sends(self) -> bool {
+        matches!(self, Self::Vouched | Self::Confirmed)
+    }
+
+    /// Its packets and statements are opened.
+    pub fn receives(self) -> bool {
+        !matches!(self, Self::Declined)
+    }
+}
+
+/// "`sender` confirmed `subject`'s key `key`", as this machine opened it
+/// with `sender`'s key `sender_key`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Heard {
+    /// The machine that sealed it.
+    pub sender: String,
+    /// The key it opened with, base64url.
+    pub sender_key: String,
+    /// The machine vouched for (this one, when it confirmed this machine).
+    pub subject: String,
+    /// The key vouched for, base64url.
+    pub key: String,
+}
+
+/// What the person decided here about one machine's key: the roots of
+/// everything this machine trusts ([`TrustLevel::Confirmed`] or
+/// [`TrustLevel::Declined`]; the other levels are derived each sync from
+/// these and the statements heard).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Trust {
+    /// Its connect device id.
+    pub device_id: String,
+    /// The X25519 key trusted, base64url.
+    pub key: String,
+    /// How far.
+    pub level: TrustLevel,
+    /// The machine whose statement it came from, when vouched.
+    pub via: Option<String>,
+}
+
 /// What following a new Connect session does ([`SyncStore::follow_plan`]).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct FollowPlan {
@@ -105,17 +189,19 @@ const OWNER: &str = "owner";
 const SCHEMA: &str = "schema";
 /// The shape of the tables below. State from another shape (a build of
 /// this feature before it was released) is dropped, never adopted.
-const SCHEMA_VERSION: &str = "4";
+const SCHEMA_VERSION: &str = "6";
 const ACCOUNT: &str = "account";
-const TABLES: [&str; 5] = [
+const TABLES: [&str; 8] = [
     "mcp_sync_meta",
     "mcp_sync_pending",
     "mcp_sync_conflicts",
     "mcp_sync_state",
     "mcp_sync_replace",
+    "mcp_sync_trust",
+    "mcp_sync_said",
+    "mcp_sync_heard",
 ];
 const CURSOR: &str = "cursor";
-const PINS: &str = "pins";
 
 impl SyncStore {
     /// Opens the tables in the registry's database.
@@ -164,6 +250,29 @@ impl SyncStore {
             "CREATE TABLE IF NOT EXISTS mcp_sync_state (\
                 key TEXT PRIMARY KEY NOT NULL,\
                 value TEXT NOT NULL\
+            )",
+            "CREATE TABLE IF NOT EXISTS mcp_sync_trust (\
+                account TEXT NOT NULL,\
+                device_id TEXT NOT NULL,\
+                key TEXT NOT NULL,\
+                level TEXT NOT NULL,\
+                via TEXT,\
+                at TEXT NOT NULL,\
+                PRIMARY KEY (account, device_id)\
+            )",
+            "CREATE TABLE IF NOT EXISTS mcp_sync_heard (\
+                account TEXT NOT NULL,\
+                sender TEXT NOT NULL,\
+                sender_key TEXT NOT NULL,\
+                subject TEXT NOT NULL,\
+                key TEXT NOT NULL,\
+                PRIMARY KEY (account, sender, subject)\
+            )",
+            "CREATE TABLE IF NOT EXISTS mcp_sync_said (\
+                recipient TEXT NOT NULL,\
+                subject TEXT NOT NULL,\
+                key TEXT NOT NULL,\
+                PRIMARY KEY (recipient, subject)\
             )",
             "CREATE TABLE IF NOT EXISTS mcp_sync_replace (\
                 old_id TEXT PRIMARY KEY NOT NULL,\
@@ -271,6 +380,11 @@ impl SyncStore {
         sqlx::query("DELETE FROM mcp_sync_pending")
             .execute(&mut *tx)
             .await?;
+        // What this machine told the others goes out again to the new
+        // session's relay; whom it trusts stays with the account.
+        sqlx::query("DELETE FROM mcp_sync_said")
+            .execute(&mut *tx)
+            .await?;
         sqlx::query("DELETE FROM mcp_sync_conflicts WHERE kind = 'same_name'")
             .execute(&mut *tx)
             .await?;
@@ -311,18 +425,116 @@ impl SyncStore {
         self.set_state(CURSOR, cursor).await
     }
 
-    /// Machine keys pinned so far: connect device id to X25519 key.
-    pub async fn pins(&self) -> Result<BTreeMap<String, String>, RegistryError> {
-        Ok(self
-            .state(PINS)
-            .await?
-            .and_then(|json| serde_json::from_str(&json).ok())
-            .unwrap_or_default())
+    /// Whom this machine trusts in the signed-in account, by device id.
+    pub async fn trusts(&self) -> Result<BTreeMap<String, Trust>, RegistryError> {
+        let rows = sqlx::query(
+            "SELECT device_id, key, level, via FROM mcp_sync_trust \
+              WHERE account IS (SELECT value FROM mcp_sync_state WHERE key = 'account')",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        let mut out = BTreeMap::new();
+        for row in rows {
+            let Some(level) = TrustLevel::parse(&row.try_get::<String, _>("level")?) else {
+                continue;
+            };
+            let trust = Trust {
+                device_id: row.try_get("device_id")?,
+                key: row.try_get("key")?,
+                level,
+                via: row.try_get("via")?,
+            };
+            out.insert(trust.device_id.clone(), trust);
+        }
+        Ok(out)
     }
 
-    /// Replaces the pinned keys.
-    pub async fn set_pins(&self, pins: &BTreeMap<String, String>) -> Result<(), RegistryError> {
-        self.set_state(PINS, &serde_json::to_string(pins)?).await
+    /// Records whom this machine trusts, for the signed-in account.
+    pub async fn put_trust(&self, trust: &Trust) -> Result<(), RegistryError> {
+        sqlx::query(
+            "INSERT INTO mcp_sync_trust (account, device_id, key, level, via, at) \
+             SELECT value, ?, ?, ?, ?, ? FROM mcp_sync_state WHERE key = 'account' \
+             ON CONFLICT(account, device_id) DO UPDATE SET key = excluded.key, \
+                level = excluded.level, via = excluded.via, at = excluded.at",
+        )
+        .bind(&trust.device_id)
+        .bind(&trust.key)
+        .bind(trust.level.as_str())
+        .bind(&trust.via)
+        .bind(Utc::now())
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Every confirmation statement this machine opened in the signed-in
+    /// account.
+    pub async fn heard(&self) -> Result<Vec<Heard>, RegistryError> {
+        let rows = sqlx::query(
+            "SELECT sender, sender_key, subject, key FROM mcp_sync_heard \
+              WHERE account IS (SELECT value FROM mcp_sync_state WHERE key = 'account')",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter()
+            .map(|row| {
+                Ok(Heard {
+                    sender: row.try_get("sender")?,
+                    sender_key: row.try_get("sender_key")?,
+                    subject: row.try_get("subject")?,
+                    key: row.try_get("key")?,
+                })
+            })
+            .collect()
+    }
+
+    /// Keeps a statement this machine opened.
+    pub async fn put_heard(&self, heard: &Heard) -> Result<(), RegistryError> {
+        sqlx::query(
+            "INSERT INTO mcp_sync_heard (account, sender, sender_key, subject, key) \
+             SELECT value, ?, ?, ?, ? FROM mcp_sync_state WHERE key = 'account' \
+             ON CONFLICT(account, sender, subject) DO UPDATE SET \
+                sender_key = excluded.sender_key, key = excluded.key",
+        )
+        .bind(&heard.sender)
+        .bind(&heard.sender_key)
+        .bind(&heard.subject)
+        .bind(&heard.key)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// The statements this machine already sent in this session:
+    /// (recipient, subject) to the subject key said.
+    pub async fn said(&self) -> Result<BTreeMap<(String, String), String>, RegistryError> {
+        let rows = sqlx::query("SELECT recipient, subject, key FROM mcp_sync_said")
+            .fetch_all(&self.pool)
+            .await?;
+        rows.iter()
+            .map(|row| {
+                Ok((
+                    (row.try_get("recipient")?, row.try_get("subject")?),
+                    row.try_get("key")?,
+                ))
+            })
+            .collect()
+    }
+
+    /// Records statements rein-connect took.
+    pub async fn put_said(&self, said: &[(String, String, String)]) -> Result<(), RegistryError> {
+        for (recipient, subject, key) in said {
+            sqlx::query(
+                "INSERT INTO mcp_sync_said (recipient, subject, key) VALUES (?, ?, ?) \
+                 ON CONFLICT(recipient, subject) DO UPDATE SET key = excluded.key",
+            )
+            .bind(recipient)
+            .bind(subject)
+            .bind(key)
+            .execute(&self.pool)
+            .await?;
+        }
+        Ok(())
     }
 
     fn meta_of(row: &sqlx::sqlite::SqliteRow) -> Result<Meta, RegistryError> {

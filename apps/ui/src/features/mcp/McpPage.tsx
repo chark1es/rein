@@ -54,7 +54,13 @@ import {
   McpShareDialog,
   McpToolsDialog,
 } from "./McpDialogs";
-import { McpSyncConflicts, McpSyncLine, McpWaitingBanner, syncNote } from "./McpSync";
+import {
+  McpConfirmMachines,
+  McpSyncConflicts,
+  McpSyncLine,
+  McpWaitingBanner,
+  syncNote,
+} from "./McpSync";
 import {
   ensureMcpEvents,
   loadMcpServers,
@@ -602,6 +608,7 @@ function ServerList({
             onRetry={() => void loadMcpServers({ force: true })}
           />
           <McpSyncLine />
+          <McpConfirmMachines />
           <McpSyncConflicts />
 
           {loading && servers.length === 0 ? (
@@ -830,6 +837,7 @@ export function McpPage() {
           <div className="q-form wide">
             {errorBanner}
             {isPhone ? null : <McpSyncLine />}
+            {isPhone ? null : <McpConfirmMachines />}
             {isPhone ? null : <McpSyncConflicts />}
 
             {isPhone ? (

@@ -203,25 +203,8 @@ impl McpSyncApi for TestApi {
     }
 
     async fn devices(&self, _session: &str) -> Result<Vec<SyncDevice>, SyncError> {
-        use base64::Engine as _;
         let me: ConnectMeResponse = self.call(Method::GET, "/v1/me", None, None).await?;
-        Ok(me
-            .devices
-            .into_iter()
-            .filter(|device| {
-                device.kind == ConnectDeviceKind::Daemon && device.revoked_at.is_none()
-            })
-            .filter_map(|device| {
-                let key = base64::engine::general_purpose::URL_SAFE_NO_PAD
-                    .decode(device.noise_static_public_key?)
-                    .ok()?;
-                Some(SyncDevice {
-                    device_id: device.id,
-                    name: device.name,
-                    noise_public: key.as_slice().try_into().ok()?,
-                })
-            })
-            .collect())
+        Ok(rein_mcp::sync::sync_devices(me))
     }
 
     async fn library_sync(&self, _session: &str) -> Result<LibrarySwitch, SyncError> {
@@ -266,6 +249,8 @@ impl McpSyncApi for TestApi {
 
 struct Machine {
     _dir: tempfile::TempDir,
+    /// This machine's X25519 public key.
+    public: [u8; 32],
     hub: Arc<McpHub>,
     secrets: Arc<MemorySecretStore>,
     sync: Arc<McpSync>,
@@ -306,6 +291,7 @@ async fn machine(state: &AppState, subject: &str, name: &str) -> Machine {
     .unwrap();
     Machine {
         _dir: dir,
+        public: rein_mcp::seal::public_key(&secret),
         hub,
         secrets,
         sync,
@@ -341,9 +327,29 @@ async fn value_of(machine: &Machine, name: &str) -> Option<String> {
     machine.secrets.get(&id).unwrap()
 }
 
+/// The person confirms `who` on `on`, comparing its fingerprint.
+async fn confirm(on: &Machine, who: &Machine) {
+    on.hub
+        .handle_request(rein_protocol::McpRequest::ConfirmSyncMachine {
+            device_id: who.api.actor.device_id.to_string(),
+            fingerprint: rein_protocol::mcp_sync::fingerprint(&who.public),
+            send: true,
+        })
+        .await
+        .unwrap();
+}
+
 /// Makes every machine trust every other one, as the person confirming
 /// them would. Machines trust only themselves until then.
-async fn trust_all(_machines: &[&Machine]) {}
+async fn trust_all(machines: &[&Machine]) {
+    for on in machines {
+        for who in machines {
+            if on.api.actor.device_id != who.api.actor.device_id {
+                confirm(on, who).await;
+            }
+        }
+    }
+}
 
 async fn pool() -> sqlx::PgPool {
     sqlx::PgPool::connect(&database_url()).await.unwrap()
@@ -357,6 +363,7 @@ async fn values_reach_only_the_accounts_machines_and_only_as_ciphertext() {
     let a = machine(&state, &subject, "desk").await;
     let b = machine(&state, &subject, "laptop").await;
     let stranger = machine(&state, &format!("other-{}", Uuid::now_v7()), "theirs").await;
+    trust_all(&[&a, &b]).await;
 
     a.hub.upsert(server("github", token("a"))).await.unwrap();
     assert_eq!(a.sync.sync_now().await.state, McpSyncState::Synced);
@@ -415,6 +422,7 @@ async fn values_reach_only_the_accounts_machines_and_only_as_ciphertext() {
             "/v1/mcp/sync/push",
             Some(
                 serde_json::to_vec(&McpSyncPush {
+                    confirmations: Vec::new(),
                     entries: Vec::new(),
                     packets: vec![McpSealedPacket {
                         server_id: entry_revision.2,
@@ -445,11 +453,21 @@ async fn a_new_machine_gets_its_values_resealed_and_a_revoked_one_loses_them() {
     a.sync.sync_now().await;
 
     let c = machine(&state, &subject, "new-laptop").await;
-    assert_eq!(c.sync.sync_now().await.waiting, 1);
+    let status = c.sync.sync_now().await;
+    assert_eq!(status.waiting, 1);
+    assert!(status.awaiting_confirmation);
     assert!(c.hub.registry().get("linear").await.unwrap().is_none());
 
-    // A learns C lacks it, then seals it for C.
-    a.sync.sync_now().await;
+    // A learns C lacks it and asks; nothing is sealed for C until the
+    // person confirms C on A.
+    let status = a.sync.sync_now().await;
+    assert_eq!(status.confirm.len(), 1, "{status:?}");
+    assert_eq!(
+        status.confirm[0].fingerprint,
+        rein_protocol::mcp_sync::fingerprint(&c.public)
+    );
+    assert_eq!(c.sync.sync_now().await.waiting, 1);
+    confirm(&a, &c).await;
     a.sync.sync_now().await;
     let status = c.sync.sync_now().await;
     assert_eq!(status.waiting, 0, "{status:?}");
@@ -532,6 +550,7 @@ async fn a_push_needs_the_switch_revision_and_commits_whole() {
     };
     let body = |entry: &rein_protocol::McpSyncEntry| {
         serde_json::to_vec(&McpSyncPush {
+            confirmations: Vec::new(),
             entries: vec![entry.clone()],
             // Many packets: an answer that wrote them one transaction at a
             // time had many points for the switch to move between.
@@ -751,4 +770,71 @@ async fn two_token_only_edits_are_two_edits_on_the_relay() {
     c.sync.sync_now().await;
     assert!(b.hub.registry().get("github").await.unwrap().is_none());
     assert!(c.hub.registry().get("github").await.unwrap().is_none());
+}
+
+/// A device still waiting for approval (ADR-121) is not one of the
+/// account's machines for MCP sync: it is never listed to sync, so it is
+/// never asked about or sealed to, and the relay refuses its pulls. Once
+/// approved and confirmed, it gets its values; revoking it drops every
+/// statement to, from or about it with its packets.
+#[tokio::test]
+#[ignore = "requires REIN_TEST_DATABASE_URL (use ./scripts/test-connect.sh)"]
+async fn a_device_waiting_for_approval_is_never_sealed_to() {
+    let state = test_state().await;
+    let subject = format!("mcp-{}", Uuid::now_v7());
+    let a = machine(&state, &subject, "desk").await;
+    a.hub.upsert(server("github", token("a"))).await.unwrap();
+    a.sync.sync_now().await;
+    state
+        .store
+        .set_require_device_approval(a.api.actor.user_id, true)
+        .await
+        .unwrap();
+    let c = machine(&state, &subject, "new-laptop").await;
+    let listed = a.api.devices("").await.unwrap();
+    assert!(
+        listed
+            .iter()
+            .all(|device| device.device_id != c.api.actor.device_id.to_string()),
+        "a waiting device is not listed for sync"
+    );
+    let status = a.sync.sync_now().await;
+    assert!(status.confirm.is_empty(), "{status:?}");
+    assert!(c.sync.sync_now().await.state != McpSyncState::Synced);
+
+    // Approved, it is listed; confirmed, it gets the value.
+    state
+        .store
+        .approve_waiting_device(a.api.actor.user_id, c.api.actor.device_id)
+        .await
+        .unwrap();
+    c.sync.sync_now().await;
+    a.sync.sync_now().await;
+    confirm(&a, &c).await;
+    a.sync.sync_now().await;
+    c.sync.sync_now().await;
+    assert_eq!(value_of(&c, "github").await, Some(token("a")));
+
+    let pool = pool().await;
+    let statements = |device: Uuid| {
+        let pool = pool.clone();
+        async move {
+            sqlx::query_scalar::<_, i64>(
+                "SELECT count(*) FROM mcp_sync_confirmations
+                  WHERE recipient_device_id = $1 OR sender_device_id = $1
+                     OR subject_device_id = $1",
+            )
+            .bind(device)
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+        }
+    };
+    assert!(statements(c.api.actor.device_id).await > 0);
+    state
+        .store
+        .revoke_device(c.api.actor.user_id, c.api.actor.device_id)
+        .await
+        .unwrap();
+    assert_eq!(statements(c.api.actor.device_id).await, 0);
 }

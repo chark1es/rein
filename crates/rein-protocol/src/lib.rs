@@ -140,10 +140,10 @@ pub use mcp::{
     OutsideAgentView,
 };
 pub use mcp_sync::{
-    McpPacketNeed, McpSealedPacket, McpServerSync, McpSyncAck, McpSyncConflict,
-    McpSyncConflictKind, McpSyncDefinition, McpSyncEntry, McpSyncPull, McpSyncPullResponse,
-    McpSyncPush, McpSyncPushResponse, McpSyncRefusal, McpSyncResolution, McpSyncState,
-    McpSyncStatus,
+    McpPacketNeed, McpSealedConfirmation, McpSealedPacket, McpServerSync, McpSyncAck,
+    McpSyncConflict, McpSyncConflictKind, McpSyncDefinition, McpSyncEntry, McpSyncMachine,
+    McpSyncPull, McpSyncPullResponse, McpSyncPush, McpSyncPushResponse, McpSyncRefusal,
+    McpSyncResolution, McpSyncState, McpSyncStatus,
 };
 pub use memory::{
     Memory, MemoryCategory, MemoryChangeReason, MemoryDeleteScope, MemoryDelivery, MemoryDraft,

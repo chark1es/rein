@@ -43,8 +43,20 @@ pub const SEAL_V1: u8 = 1;
 /// HKDF `info` for [`SEAL_V1`].
 const INFO_V1: &[u8] = b"rein mcp secrets seal v1";
 
-/// Domain label at the start of the associated data.
+/// Domain label at the start of the associated data of a secrets packet.
 const AAD_LABEL: &[u8] = b"rein-mcp-secrets-v1";
+/// Domain label at the start of the associated data of a confirmation
+/// statement, so neither can ever pass as the other.
+const AAD_CONFIRM_LABEL: &[u8] = b"rein-mcp-confirm-v1";
+
+/// What a sealed message is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Purpose {
+    /// One server's secret values (or a removal) at one edit.
+    Secrets,
+    /// "I confirmed this machine's key" ([`rein_protocol::McpSealedConfirmation`]).
+    Confirmation,
+}
 
 /// Length of an X25519 key.
 pub const KEY_LEN: usize = 32;
@@ -55,6 +67,8 @@ pub const MAX_PLAINTEXT: usize = 64 * 1024;
 /// What a packet belongs to. Every field is bound into the seal.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SealContext<'a> {
+    /// What it is.
+    pub purpose: Purpose,
     /// The account (rein-connect user id).
     pub user_id: &'a str,
     /// The server id.
@@ -76,7 +90,10 @@ impl SealContext<'_> {
     /// no two contexts encode the same.
     fn aad(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(256);
-        out.extend_from_slice(AAD_LABEL);
+        out.extend_from_slice(match self.purpose {
+            Purpose::Secrets => AAD_LABEL,
+            Purpose::Confirmation => AAD_CONFIRM_LABEL,
+        });
         for field in [
             self.user_id.as_bytes(),
             self.server_id.as_bytes(),
@@ -248,6 +265,7 @@ mod tests {
 
     fn context<'a>(recipient: &'a str, revision: i64) -> SealContext<'a> {
         SealContext {
+            purpose: Purpose::Secrets,
             user_id: "user-1",
             server_id: "srv_1",
             revision,
@@ -349,6 +367,11 @@ mod tests {
         let mut version = context("dev-b", 3);
         version.version = "v2";
         assert!(open(&recipient, &sender_public, &version, &sealed).is_err());
+        // The same fields for another purpose: a secrets packet never passes
+        // as a confirmation statement.
+        let mut purpose = context("dev-b", 3);
+        purpose.purpose = Purpose::Confirmation;
+        assert!(open(&recipient, &sender_public, &purpose, &sealed).is_err());
         // Another edit at the same revision and version (two machines that
         // rotated one token): it does not pass as the stored one.
         let mut edit = context("dev-b", 3);
