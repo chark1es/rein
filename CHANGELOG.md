@@ -15,10 +15,14 @@ All notable changes to rein are recorded here. The format follows
   shaking, double-click to maximize and dragging out of maximize work as on a native title bar,
   on a monitor left of or above the main one too. The move starts only from the press that asked
   for it, while it is still held, so a quick click on the top row never leaves the window
-  following the pointer, and never moves the window from a button you press right after it, even
-  when the app is busy. The third press of a triple-click drags like the first (on macOS and
+  following the pointer, and does not move the window from a button you press right after it.
+  One case is left: if the app stalls for a moment just as you click, and within half a second
+  you let go and press a button right beside the top row, the window can still move from that
+  button's press (ADR-137 says when). The third press of a triple-click drags like the first (on macOS and
   Linux too). A finger on the top row moves the window too: the app follows the finger itself,
-  because Windows' own window move follows only the mouse and a pen. A finger drag does not snap
+  because Windows' own window move follows only the mouse and a pen. The window ends where the
+  finger lifts, keeps up when it crosses onto a monitor with another scale, and stops following
+  the finger as soon as you press with the mouse or a pen. A finger drag does not snap
   to the edges or drag a maximized window out of maximize (a double tap restores it), and it is
   untested on a touch screen so far. A right-click on the top row opens the window's menu
   (Restore, Move, Size, Minimize, Maximize, Close) where you clicked; a keyboard context menu
