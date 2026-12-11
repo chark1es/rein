@@ -53,7 +53,12 @@ All notable changes to rein are recorded here. The format follows
   Continue in background and the work finishes by itself with a message, on the computer it was
   started on, also when that computer's connection dropped or its daemon restarted meanwhile
   (the message comes once it is back), or the connection dropped before the computer answered the
-  start. While that computer is away, Add project lets you choose
+  start. In that last case rein takes up only the clone or import that the computer says came
+  from this very start (each start carries its own id, which the daemon now echoes), never
+  another device's clone of a repository with the same name or its import; when the computer
+  can't say (nothing of this start, or an older daemon), a message says rein couldn't confirm
+  the work started, and anything it added still appears in the sidebar. While that computer is
+  away, Add project lets you choose
   another one; the work goes on there and ends in a message, and the dialog shows the chosen
   computer's form. Resizing the window across the phone width keeps the dialog and its work as
   they were. See [docs/computers.md](docs/computers.md) (ADR-134).

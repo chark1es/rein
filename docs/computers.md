@@ -107,9 +107,12 @@ on in a message, like after **Continue in background**, also if you come back to
 computer before it ends. When the first computer reconnects, rein asks it how the work went and
 says so once (or forgets work its restarted daemon no longer has). This holds also when the
 connection dropped right after you pressed **Clone** or **Import**, before the computer answered:
-the dialog keeps showing the work, and once the computer is back rein takes up the clone of that
-repository or the import it is running; if it runs none, a message says rein couldn't confirm the
-work started. A refusal from the computer still shows at once. Work the dialog no longer
+the dialog keeps showing the work, and once the computer is back rein takes up the clone or
+import that came from that very start: each start carries an id of its own, which the computer
+keeps with the work and reports back. Another device's clone (even of a repository with the same
+name) or import is never taken for yours. If the computer reports nothing of that start, or it
+runs an older rein that reports no ids, a message says rein couldn't confirm the work started;
+whatever it added still appears in the sidebar. A refusal from the computer still shows at once. Work the dialog no longer
 shows always ends in a message, whatever else is on screen. The dialog is one for the whole app,
 so resizing the window across the phone width keeps it, and its work, as it was. When you chose **Add
 project…** in the new-thread chooser, the draft that follows opens on the computer the project

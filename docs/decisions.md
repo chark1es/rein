@@ -9150,17 +9150,26 @@ was already connected. The `~` home folder was read once and kept across compute
      handshake of a computer this view follows work on (and of the one in front, for clones)
      reads its clone list and import status again (`onMachineReady`): work that ended meanwhile
      ends once; work a restarted daemon no longer has is dropped. Nothing depends on which pane
-     or dialog is mounted. This covers a start whose reply never came: each start knows its
-     computer (and, for a clone, its repository's name) before it is sent. A daemon's refusal,
-     or a request that never left (`neverDispatched`), fails at once as before. One whose
-     outcome is unknown (`outcomeUnknown`: the connection dropped or the request timed out after
-     it was written) waits, its view still shown (interrupted while its computer is away), for
-     that computer's next status read or clone list, asked at once and again on each handshake.
-     The first answer settles it once: it takes the import reported as running, or a running
-     clone of its repository, that nothing here follows yet, and goes on exactly as if its reply
-     had named it (shown in the dialog that sent it while that opening lasts, else a notice;
-     a clone for a new thread still offers it). With none, it says it couldn't confirm the work
-     started (an import that ended unheard still has its computer's projects read).
+     or dialog is mounted. This covers a start whose reply never came, by identity, not by
+     guessing: before it is sent, each start knows its computer and makes a random submission
+     id (`submission_id` on `StartProjectClone` and `ImportSessions`, optional on the wire). The
+     daemon stores it with the clone or run and echoes it in the start reply, every
+     `ProjectClone` (`ListProjectClones`, clone frames) and every `ImportProgress`
+     (`SessionImportStatus`, import frames). A daemon's refusal, or a request that never left
+     (`neverDispatched`), fails at once as before. One whose outcome is unknown
+     (`outcomeUnknown`: the connection dropped or the request timed out after it was written)
+     waits, its view still shown (interrupted while its computer is away), for that computer's
+     next status read or clone list, asked at once and again on each handshake. The first answer
+     settles it once: it takes only the clone or run whose echoed id is its own, running or
+     already ended, and goes on exactly as if its reply had named it (shown in the dialog that
+     sent it while that opening lasts, else a notice; a clone for a new thread still offers it).
+     Nothing is matched by repository name or by "the import that is running": an earlier
+     round did, and took another device's clone of a same-named repository (`team-a/api` for a
+     lost `team-b/api`) or another device's import after this start's "already running"
+     refusal was lost. With no match, including every answer from an older daemon that echoes
+     no id, it says it couldn't confirm the work started; whatever that work added still
+     reaches the sidebar (an import's end refreshes its computer's projects whoever started it,
+     a finished clone's project joins its computer's list).
   3. **The Add project dialog belongs to one computer while its work is in flight.** Closing it
      (or sending its work to the background) detaches the work, which rule 2 finishes; every
      opening starts empty and never takes up an earlier dialog's or another computer's clone or
