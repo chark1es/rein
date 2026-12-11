@@ -8665,7 +8665,8 @@ for an add. A folder that could not go back is announced (`SkillFolderKept`).
 
 **Status:** Accepted. Amended by [ADR-133](#adr-133-macos-drags-from-a-remembered-mouse-down-and-measures-where-its-traffic-lights-go)
 for macOS dragging, the traffic lights' position and the room kept for them, and for the top
-banner as a drag region.
+banner as a drag region; by [ADR-137](#adr-137-windows-drags-its-title-bar-by-script-as-linux-does-and-no-css-app-region-is-used)
+for Windows dragging, which no longer uses `app-region`.
 
 The desktop app showed each platform's native title bar above its own header: on Windows a
 dark caption strip (icon, "rein", minimize, maximize, close), on macOS and Linux a title bar
@@ -8701,15 +8702,16 @@ the window.
   desktop shell on Windows and Linux, `"inset"` on macOS, and nothing in the browser, the hosted
   web app and the phone (whose Android user agent names Linux, but `secretShell()` calls it
   mobile first). `<html data-chrome>` carries it from before the first render, and
-  `data-drag="native"` marks Windows.
+  `data-drag="native"` marked Windows (dropped by ADR-137).
 - **Drag regions are one list.** `DRAG_REGION_LIST` in `windowChrome.ts`: the sidebar's top
   block, the collapsed rail, every pane header (thread, new-thread draft, IDE, pages, right
   panel, full preview, phone-style top bar), the right panel's top strip and the strip over a
   headerless pane. `NO_DRAG_LIST` is what a press inside them still reaches: links, buttons,
   fields, labels, focusable and draggable elements, interactive roles and `[data-no-drag]`.
-  quiet.css repeats both lists for Windows and a test holds them equal. Components carry no
+  quiet.css repeated both lists for Windows until ADR-137. Components carry no
   attribute, and Tauri's `data-tauri-drag-region` is not used.
-- **Windows drags natively.** wry 0.57 turns on WebView2's non-client region support, so the
+- **Windows drags natively** (superseded by ADR-137: it did not drag in 2.5.0, and Windows now
+  drags through the shell like Linux). wry 0.57 turns on WebView2's non-client region support, so the
   regions are `app-region: drag` and Windows treats them as caption: it moves the window
   (mouse, touch and pen), maximizes on a double-click, snaps (Aero snap, shake) and opens the
   system menu on a right-click, with no script. As in T3 Code, a region's children reset to
@@ -8992,7 +8994,7 @@ neither moved the window nor lined up with the sidebar's top row.
   and a banner that is a direct child of the main column (`.q-banner:where(...)`, so the Windows
   rules keep one class's specificity and the no-drag rules still win). Its buttons stay
   clickable and the connection details it can open are `data-no-drag`, so their text stays
-  selectable; on Windows the same lists become `app-region` rules. Whatever banner comes first
+  selectable; on Windows the same lists became `app-region` rules (until ADR-137). Whatever banner comes first
   in the main column (a new-device notice, the demo banner, the connection or saved-threads
   banner) takes the header row's place on every desktop: it is as tall as the row and its line
   shares the centre of "rein", the sidebar's buttons and the window buttons. A plain banner
@@ -9020,3 +9022,83 @@ neither moved the window nor lined up with the sidebar's top row.
   was released, nothing drags (press again). If a future WebKit stopped stamping events with the
   native time, requests would stop matching and the window would not drag; it would never drag
   the wrong press. An inactive window drags in one press only from the lights' room.
+
+## ADR-137: Windows drags its title bar by script, as Linux does, and no CSS `app-region` is used
+
+**Status:** Accepted (2026-12-11). Amends ADR-131.
+
+**Problem.** In rein 2.5.0 the Windows window could not be dragged by its title bar. ADR-131 left
+Windows dragging entirely to WebView2: quiet.css marked the drag regions `app-region: drag`, wry
+0.57.2 turns on `ICoreWebView2Settings9::IsNonClientRegionSupportEnabled`, and no script ran on a
+press. What was found:
+
+1. **The CSS was written for rules WebView2 does not follow.** Every region's children were reset
+   to `app-region: initial` on the assumption that `initial` means "no rectangle of its own", as
+   upstream Chromium's `none` does. WebView2's spec for the setting
+   ([IsNonClientRegionSupportEnabled.md](https://github.com/MicrosoftEdge/WebView2Feedback/blob/main/specs/IsNonClientRegionSupportEnabled.md),
+   "Declaring Non-client App Regions") says "The app-region CSS property inherits. The initial
+   value is no-drag." So in WebView2 every direct child of every drag region was a `no-drag`
+   hole. A Chromium sweep of the real app shows how much that covers: on the thread screen the
+   sidebar's top row is about 90% `.q-side-top`, a direct child of `.q-side-hd`, so the row with
+   "rein" on it could not drag at all; the same goes for a new-device notice's text and for
+   whatever a header holds in a child element.
+2. **The native path changes under the app.** WebView2 is the evergreen runtime the person has
+   installed, not something rein ships. Runtime 152 changed how `app-region` inherits
+   ([WebView2Feedback #5696](https://github.com/MicrosoftEdge/WebView2Feedback/issues/5696)), and
+   the Chromium in the sweep (159) computes these values differently again. A press that WebView2
+   takes as caption never reaches the page, so nothing in the page can notice or recover, and no
+   test on Linux or in CI can see what a given runtime does.
+3. **The page side was sound.** `dragRegions.sweep.test.ts` renders every screen in Chromium as
+   the Windows and Linux shell lays it out and asks `elementFromPoint` along the top row: every
+   point lands on an empty part of a drag region (`inDragRegion`) or on a control. No overlay,
+   no full-width window-controls layer and no stale class blocks the row, so the script path
+   that Linux uses works from every point.
+
+Whether the bare parts of the thread header (which were still `drag` under WebView2's rules)
+also failed for the reporter cannot be checked without a Windows machine; the fix does not
+depend on it.
+
+### Decision
+
+- **Windows drags through the shell, like Linux.** `bootWindowChrome` installs the same
+  `installWindowDrag(bridge, "maximize")` listener on Windows: a primary press on an empty part
+  of a drag region calls the window plugin's `start_dragging`, and the second press of a
+  double-click calls `toggle_maximize`. On Windows `start_dragging` is tao's `drag_window`: it
+  releases the mouse capture and posts `WM_NCLBUTTONDOWN` with `HTCAPTION` to the window, so the
+  system's own caption move runs: Aero snap to the edges and corners, shake, and dragging a
+  maximized window out of maximize all behave as on a native title bar. Unlike macOS (ADR-133),
+  it does not need the press to be AppKit's current event; it reads the cursor position and works
+  while the button is held.
+- **No `app-region` anywhere.** quiet.css drops every `app-region` rule and `data-drag="native"`
+  is gone, so WebView2 has no non-client region to take a press from the page, whatever its
+  version. A unit test fails if any stylesheet in `src/styles` sets `app-region`.
+  `DRAG_REGION_LIST`, `NO_DRAG_LIST` and the new `OVERLAY_LIST` in `windowChrome.ts` are the only
+  description of the regions.
+- **Overlays keep their presses on every platform.** The overlay list quiet.css used to mark
+  `no-drag` for Windows (UI SDK popups, rein's scrims and floating panels, the window buttons) is
+  now `OVERLAY_LIST`, and `inDragRegion` treats it like `NO_DRAG_LIST`, so a popup opened inside a
+  header never drags the window from its empty parts, on Windows, Linux or macOS.
+- **The system menu on a right-click.** A right-click on an empty part of a drag region on
+  Windows calls the shell's `window_system_menu` instead of opening the webview's menu. It takes
+  the window's own system menu (`GetSystemMenu`), turns its items on and off as Windows does for a
+  native caption (`title_bar::system_menu_items`: a maximized window can be restored but not
+  moved, sized or maximized; unit-tested), shows it at the pointer with `TrackPopupMenu`, and
+  posts the picked `WM_SYSCOMMAND`. Close goes through `WM_CLOSE`, so the tray still hides the
+  window. Alt+Space is unchanged.
+- **Linux is unchanged.** tao's GTK `drag_window` sends `WindowRequest::DragWindow` to the main
+  thread, which calls `begin_move_drag(1, x, y, 0)` with the seat's pointer position; it does
+  not need the current event, so the IPC request works while the button is held.
+
+### Consequences
+
+- Windows dragging now waits for the page's `mousedown` and one IPC hop, as on Linux. If the
+  page's main thread is busy, the press does nothing until it is free; if the button is released
+  before the request lands, the window does not move (press again).
+- Touch and pen dragging on the title bar depend on WebView2's compatibility mouse events;
+  WebView2's native caption handled them before. A device test covers it.
+- A modal dialog's backdrop still covers the headers, so the window does not drag while one is
+  open.
+- The CSS/list equality test is replaced by the no-`app-region` guard; the Chromium sweep checks
+  the top row on every screen, sidebar open and collapsed, under a notice, and at the smallest
+  window for the screens that change shape there. The desktop crate is linted for macOS and
+  Windows from Linux; the system menu and the drag itself need a Windows device test.
