@@ -114,6 +114,7 @@ describe("windowBridge", () => {
     await bridge.toggleMaximize();
     await bridge.close();
     await bridge.startDragging();
+    await bridge.startDrag();
     await bridge.snapLayouts();
     await bridge.titleDoubleClick();
     expect(await bridge.isMaximized()).toBe(true);
@@ -125,6 +126,7 @@ describe("windowBridge", () => {
       ["plugin:window|toggle_maximize", undefined],
       ["plugin:window|close", undefined],
       ["plugin:window|start_dragging", undefined],
+      ["window_start_drag", undefined],
       ["window_snap_layouts", undefined],
       ["window_title_double_click", undefined],
       ["plugin:window|is_maximized", undefined],
@@ -145,6 +147,19 @@ describe("windowBridge", () => {
 function renderShell() {
   document.body.innerHTML = `
     <div class="q-app">
+      <div data-slot="resizable-panel" id="column">
+        <section class="q-device-notice" id="notice">
+          <div class="q-device-notice-row" id="notice-row">
+            <span class="q-device-notice-text" id="notice-text">local signed in to your account.</span>
+            <span class="q-device-notice-actions"><button type="button" id="notice-ok">It's me</button></span>
+          </div>
+        </section>
+        <div class="q-banner q-conn" id="banner">
+          <span class="grow" id="banner-text">Can't reach local</span>
+          <button type="button" id="banner-more">Details</button>
+          <section class="q-conn-details" data-no-drag id="banner-details"><p id="banner-step">Open rein</p></section>
+        </div>
+      </div>
       <div class="q-pane-strip" id="strip"></div>
       <main class="q-main" id="pane">
         <header class="q-th-head" id="head">
@@ -169,6 +184,7 @@ function fakeBridge() {
     isMaximized: vi.fn(async () => false),
     isFullscreen: vi.fn(async () => false),
     startDragging: vi.fn(async () => undefined),
+    startDrag: vi.fn(async () => undefined),
     snapLayouts: vi.fn(async () => undefined),
     titleDoubleClick: vi.fn(async () => undefined),
     onResize: vi.fn(async () => () => undefined),
@@ -200,6 +216,16 @@ describe("drag regions", () => {
   it("include the strip over a headerless pane's top", () => {
     const el = renderShell();
     expect(inDragRegion(el("strip"))).toBe(true);
+  });
+
+  it("include a banner across the top of the main column, but not its buttons or details", () => {
+    const el = renderShell();
+    for (const id of ["notice-row", "notice-text", "banner", "banner-text"]) {
+      expect(inDragRegion(el(id)), id).toBe(true);
+    }
+    for (const id of ["notice-ok", "banner-more", "banner-details", "banner-step", "column"]) {
+      expect(inDragRegion(el(id)), id).toBe(false);
+    }
   });
 });
 
@@ -305,6 +331,59 @@ describe("installWindowDrag", () => {
     stop();
     press(el("head"), { detail: 1 });
     expect(bridge.startDragging).toHaveBeenCalledTimes(1);
+  });
+
+  it("drags through the shell's own command on macOS, never start_dragging", () => {
+    const el = renderShell();
+    const bridge = fakeBridge();
+    const stop = installWindowDrag(bridge, "macos");
+    expect(press(el("head"), { detail: 1 }).defaultPrevented).toBe(true);
+    expect(bridge.startDrag).toHaveBeenCalledTimes(1);
+    press(el("notice-row"), { detail: 1 });
+    expect(bridge.startDrag).toHaveBeenCalledTimes(2);
+    expect(bridge.startDragging).not.toHaveBeenCalled();
+    stop();
+  });
+
+  it("asks once more on the first move while the press is held, if the drag did not take (macOS)", () => {
+    const el = renderShell();
+    const bridge = fakeBridge();
+    const stop = installWindowDrag(bridge, "macos");
+    press(el("head"), { detail: 1 });
+    press(el("head"), { buttons: 1 }, "mousemove");
+    expect(bridge.startDrag).toHaveBeenCalledTimes(2);
+    // Once per press.
+    press(el("head"), { buttons: 1 }, "mousemove");
+    expect(bridge.startDrag).toHaveBeenCalledTimes(2);
+    press(el("head"), { detail: 1 }, "mouseup");
+
+    // A move after the release, or with the button already up, asks nothing.
+    press(el("head"), { detail: 1 });
+    press(el("head"), { detail: 1 }, "mouseup");
+    press(el("head"), { buttons: 1 }, "mousemove");
+    press(el("head"), { detail: 1 });
+    press(el("head"), { buttons: 0 }, "mousemove");
+    press(el("head"), { buttons: 1 }, "mousemove");
+    expect(bridge.startDrag).toHaveBeenCalledTimes(4);
+
+    // A press outside the drag regions arms nothing.
+    press(el("stream"), { detail: 1 });
+    press(el("stream"), { buttons: 1 }, "mousemove");
+    expect(bridge.startDrag).toHaveBeenCalledTimes(4);
+    stop();
+    press(el("head"), { detail: 1 });
+    expect(bridge.startDrag).toHaveBeenCalledTimes(4);
+  });
+
+  it("never retries on Linux, where the plugin drags from the press itself", () => {
+    const el = renderShell();
+    const bridge = fakeBridge();
+    const stop = installWindowDrag(bridge, "maximize");
+    press(el("head"), { detail: 1 });
+    press(el("head"), { buttons: 1 }, "mousemove");
+    expect(bridge.startDragging).toHaveBeenCalledTimes(1);
+    expect(bridge.startDrag).not.toHaveBeenCalled();
+    stop();
   });
 
   it("asks the shell on the second release of a still double-click (macOS)", () => {
@@ -458,6 +537,7 @@ describe("bootWindowChrome", () => {
     expect(document.documentElement.dataset.chrome).toBe("inset");
     const types = listen.mock.calls.map(([type]) => type);
     expect(types).toContain("mousedown");
+    expect(types).toContain("mousemove");
     expect(types).toContain("mouseup");
     for (const [type, listener] of listen.mock.calls) {
       document.removeEventListener(type, listener as EventListener);

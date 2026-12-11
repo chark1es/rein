@@ -15,8 +15,11 @@
  * - **macOS** (`data-chrome="inset"`): the native traffic lights stay, inset
  *   over the header row at the top left, and the row there keeps room for
  *   them except in fullscreen (`data-fullscreen`). A press drags through the
- *   shell; a double-click does what the person's System Settings say
- *   (`titleDoubleClick`), on mouseup, as AppKit does.
+ *   shell's own command (`startDrag`, ADR-133): the window plugin's
+ *   `start_dragging` needs AppKit's current event to be the press, and by the
+ *   time an IPC call arrives it no longer is, so the shell drags with the
+ *   mouse-down it remembered. A double-click does what the person's System
+ *   Settings say (`titleDoubleClick`), on mouseup, as AppKit does.
  *
  * The phone, the hosted web app and the browser build have no window to
  * manage: no attribute, no listener. The view never imports
@@ -79,7 +82,10 @@ export type WindowBridge = {
   close(): Promise<void>;
   isMaximized(): Promise<boolean>;
   isFullscreen(): Promise<boolean>;
+  /** Linux: the window plugin's drag, from the press being handled. */
   startDragging(): Promise<void>;
+  /** macOS: the shell drags from the mouse-down it saw, if still held. */
+  startDrag(): Promise<void>;
   /** Windows: opens the snap-layout menu (the shell sends Win+Z). */
   snapLayouts(): Promise<void>;
   /** macOS: zoom, minimize or nothing, as System Settings say a title double-click does. */
@@ -106,6 +112,9 @@ export function windowBridge(): WindowBridge | null {
     isMaximized: () => shell.invoke<boolean>("plugin:window|is_maximized"),
     isFullscreen: () => shell.invoke<boolean>("plugin:window|is_fullscreen"),
     startDragging: () => run("start_dragging"),
+    startDrag: async () => {
+      await shell.invoke("window_start_drag");
+    },
     snapLayouts: async () => {
       await shell.invoke("window_snap_layouts");
     },
@@ -124,7 +133,10 @@ export function windowBridge(): WindowBridge | null {
  * preview, and the phone-style top bar some pages keep on desktop), plus the
  * empty strips the Windows and Linux frame adds: above the right panel when
  * it is open beside a thread, and above a pane with no header (Settings,
- * Welcome, the start screen). The one list of drag regions: components carry
+ * Welcome, the start screen). A banner across the top of the main column
+ * (a new-device notice, the demo or connection banner) pushes those headers
+ * down, so its empty parts drag too; its buttons and the connection
+ * details it can open keep their presses. The one list of drag regions: components carry
  * no attribute for it, Tauri's `data-tauri-drag-region` is never used, and
  * quiet.css marks the same selectors `app-region: drag` for Windows (a test
  * holds the two lists equal).
@@ -139,6 +151,10 @@ export const DRAG_REGION_LIST = [
   ".q-pane-strip",
   ".q-pv-full-bar",
   ".q-ph-nav",
+  ".q-device-notice-row",
+  // Kept at one class's specificity, so these rules never outrank the
+  // no-drag ones in quiet.css.
+  ".q-banner:where([data-slot='resizable-panel'] > *)",
 ] as const;
 
 export const DRAG_REGIONS = DRAG_REGION_LIST.join(",");
@@ -202,30 +218,49 @@ export type DoubleClickStyle = "maximize" | "macos";
  * natively (Linux and macOS): a primary press drags it, a double-click does
  * what the platform's title bar does. Windows uses `app-region` instead and
  * never installs this. Returns the uninstaller.
+ *
+ * On macOS a moving native drag takes the pointer from the page, so a
+ * `mousemove` with the primary button still down means the first request
+ * did not take (it can race the press); the shell is asked once more then.
  */
 export function installWindowDrag(
   bridge: WindowBridge,
   doubleClick: DoubleClickStyle,
   doc: Document = document,
 ): () => void {
+  const macos = doubleClick === "macos";
   let secondPress: { x: number; y: number } | null = null;
+  let retry = false;
+  const drag = () => {
+    const started = macos ? bridge.startDrag() : bridge.startDragging();
+    void started.catch(() => undefined);
+  };
   const onMouseDown = (event: MouseEvent) => {
+    retry = false;
     if (event.button !== 0 || event.defaultPrevented) return;
     if (event.detail > 2) return;
     if (!inDragRegion(event.target)) return;
     // No text selection or focus change from a press that moves the window.
     event.preventDefault();
     if (event.detail === 2) {
-      if (doubleClick === "macos") {
+      if (macos) {
         secondPress = { x: event.clientX, y: event.clientY };
         return;
       }
       void bridge.toggleMaximize().catch(() => undefined);
       return;
     }
-    void bridge.startDragging().catch(() => undefined);
+    drag();
+    retry = macos;
+  };
+  const onMouseMove = (event: MouseEvent) => {
+    if (!retry) return;
+    retry = false;
+    if ((event.buttons & 1) === 0) return;
+    drag();
   };
   const onMouseUp = (event: MouseEvent) => {
+    retry = false;
     const press = secondPress;
     secondPress = null;
     if (!press || event.button !== 0 || event.detail !== 2) return;
@@ -234,9 +269,13 @@ export function installWindowDrag(
     void bridge.titleDoubleClick().catch(() => undefined);
   };
   doc.addEventListener("mousedown", onMouseDown);
-  if (doubleClick === "macos") doc.addEventListener("mouseup", onMouseUp);
+  if (macos) {
+    doc.addEventListener("mousemove", onMouseMove);
+    doc.addEventListener("mouseup", onMouseUp);
+  }
   return () => {
     doc.removeEventListener("mousedown", onMouseDown);
+    doc.removeEventListener("mousemove", onMouseMove);
     doc.removeEventListener("mouseup", onMouseUp);
   };
 }
