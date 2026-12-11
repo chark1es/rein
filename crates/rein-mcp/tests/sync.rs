@@ -239,6 +239,9 @@ struct Api {
     during_push: Mutex<Option<Hook>>,
     /// Runs once while this machine's next pull is out.
     during_pull: Mutex<Option<Hook>>,
+    /// Runs once while this machine's next switch read is out, after the
+    /// relay answered.
+    during_switch: Mutex<Option<Hook>>,
 }
 
 impl Api {
@@ -259,6 +262,10 @@ impl Api {
 
     fn during_pull(&self, hook: Hook) {
         *self.during_pull.lock().unwrap() = Some(hook);
+    }
+
+    fn during_switch(&self, hook: Hook) {
+        *self.during_switch.lock().unwrap() = Some(hook);
     }
 }
 
@@ -291,12 +298,19 @@ impl McpSyncApi for Api {
     }
 
     async fn library_sync(&self, _session: &str) -> Result<LibrarySwitch, SyncError> {
-        let relay = self.relay();
-        let relay = relay.lock().unwrap();
-        Ok(LibrarySwitch {
-            on: relay.on,
-            revision: Some(relay.revision),
-        })
+        let switch = {
+            let relay = self.relay();
+            let relay = relay.lock().unwrap();
+            LibrarySwitch {
+                on: relay.on,
+                revision: Some(relay.revision),
+            }
+        };
+        let hook = self.during_switch.lock().unwrap().take();
+        if let Some(hook) = hook {
+            hook().await;
+        }
+        Ok(switch)
     }
 
     async fn push(
@@ -442,6 +456,7 @@ async fn machine_with(
         session: Mutex::new(Some(format!("session {device}"))),
         during_push: Mutex::new(None),
         during_pull: Mutex::new(None),
+        during_switch: Mutex::new(None),
     });
     let sync = McpSync::open(
         Arc::clone(&hub),
@@ -1581,4 +1596,38 @@ async fn a_device_notice_wakes_sync_only_for_its_session() {
     let a = machine(&relay, "dev-a").await;
     assert!(!a.sync.devices_changed("session someone else"));
     assert!(a.sync.devices_changed("session dev-a"));
+}
+
+/// A sync runs only at a switch revision it read itself (ADR-135, review
+/// round 1's pre-existing note): when a newer switch notice lands while the
+/// read is out, the read's answer is older than what the daemon knows, so
+/// the sync stops there and the notice's own sync follows, rather than
+/// pushing at the notice's revision.
+#[tokio::test]
+async fn a_newer_notice_during_the_switch_read_stops_that_sync() {
+    let relay = relay();
+    let a = machine(&relay, "dev-a").await;
+    a.hub
+        .upsert(server("github", "npx", Some(token("a"))))
+        .await
+        .unwrap();
+    // The switch moves to revision 2 while A's read (answered 1) is out.
+    let sync = Arc::downgrade(&a.sync);
+    let moved = Arc::clone(&relay);
+    a.api.during_switch(Box::new(move || {
+        Box::pin(async move {
+            moved.lock().unwrap().revision = 2;
+            if let Some(sync) = sync.upgrade() {
+                sync.library_sync_changed("session dev-a", true, Some(2));
+            }
+        })
+    }));
+    a.sync.sync_now().await;
+    assert_eq!(
+        relay.lock().unwrap().pushes,
+        0,
+        "nothing went out at a revision not read"
+    );
+    assert_eq!(a.sync.sync_now().await.state, McpSyncState::Synced);
+    assert_eq!(relay.lock().unwrap().pushes, 1);
 }

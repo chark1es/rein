@@ -550,6 +550,11 @@ impl McpSync {
             if have.is_some_and(|have| have >= seq) {
                 return;
             }
+            // The session may have changed while the cursor was read: a
+            // notice of the old one wakes nothing for the new one.
+            if !self.view().is_of(session) {
+                return;
+            }
         }
         self.pull_wake.notify_one();
     }
@@ -736,6 +741,15 @@ impl McpSync {
             return Err(SyncError::SessionChanged);
         }
         view.accept(switch);
+        // A notice newer than this read arrived while it was out: the sync
+        // runs only at a revision it read itself, so it stops here and the
+        // notice's own sync follows.
+        if switch.revision.is_some() && view.revision != switch.revision {
+            if view.on == Some(true) {
+                self.pull_wake.notify_one();
+            }
+            return Ok(None);
+        }
         Ok((view.on == Some(true)).then_some((view.epoch, view.revision)))
     }
 
