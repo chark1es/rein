@@ -36,7 +36,8 @@
 //! Linux drags with the
 //! window plugin's `start_dragging`. On Windows the drag and the system menu
 //! each run a modal loop, so both run from the window's own message loop,
-//! never inside the page's request (`windows`).
+//! never inside the page's request; a finger's move runs none and moves the
+//! window in its own command (`windows`).
 
 use tauri::{Runtime, WebviewWindow};
 use tauri_plugin_window_state::StateFlags;
@@ -416,7 +417,7 @@ pub fn window_start_drag<R: Runtime>(
 /// it went down, so the main window moves that far from where it was then,
 /// if that touch is still the one moving it, the newest press and not
 /// lifted (`window_start_drag` with `touch`, `title_bar::PagePresses`). The
-/// window moves from its own message loop. Does nothing elsewhere.
+/// window moves inside this command. Does nothing elsewhere.
 #[tauri::command]
 pub fn window_touch_move<R: Runtime>(
     window: WebviewWindow<R>,
@@ -431,7 +432,8 @@ pub fn window_touch_move<R: Runtime>(
             return Ok(());
         }
         let hwnd = window.hwnd().map_err(|error| error.to_string())?;
-        windows::touch_move(hwnd.0, crate::title_bar::PagePress { page, seq }, x, y)
+        windows::touch_move(hwnd.0, crate::title_bar::PagePress { page, seq }, x, y);
+        Ok(())
     }
     #[cfg(not(windows))]
     {
@@ -464,7 +466,8 @@ pub fn window_press<R: Runtime>(window: WebviewWindow<R>, page: u32, seq: u64, d
 /// system menu (`TrackPopupMenu`) each run a modal message loop, which must
 /// not start inside that callback. So a command only checks its request and
 /// posts the window a private message; the window's subclass handles it once
-/// the callback has returned and the loop dispatches it.
+/// the callback has returned and the loop dispatches it. A finger's move is
+/// a plain `SetWindowPos`, with no modal loop, so it runs in its own command.
 #[cfg(windows)]
 mod windows {
     use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
@@ -495,7 +498,6 @@ mod windows {
     struct Messages {
         drag: u32,
         menu: u32,
-        touch: u32,
     }
 
     static MESSAGES: OnceLock<Messages> = OnceLock::new();
@@ -512,9 +514,8 @@ mod windows {
         let messages = MESSAGES.get_or_init(|| Messages {
             drag: register("rein.window.drag"),
             menu: register("rein.window.systemMenu"),
-            touch: register("rein.window.touchMove"),
         });
-        if messages.drag == 0 || messages.menu == 0 || messages.touch == 0 {
+        if messages.drag == 0 || messages.menu == 0 {
             return Err("could not register the window's messages".to_owned());
         }
         Ok(messages)
@@ -646,27 +647,20 @@ mod windows {
     }
 
     /// The page's offset for the touch `press`: if it is the one moving the
-    /// window, the window moves from its own loop (`move_with_touch`).
-    pub fn touch_move(hwnd: HWND, press: PagePress, x: f64, y: f64) -> Result<(), String> {
-        if !presses().touch_move(press, x, y) {
-            return Ok(());
+    /// window, the window moves now, inside this command
+    /// (`PagePresses::touch_move`), so no move is left waiting to land
+    /// after the finger's end or a newer press.
+    pub fn touch_move(hwnd: HWND, press: PagePress, x: f64, y: f64) {
+        let spot = presses().touch_move(press, x, y);
+        if let Some(spot) = spot {
+            place(hwnd, spot);
         }
-        let touch = messages()?.touch;
-        // SAFETY: posting to the live main window from its own thread.
-        if unsafe { PostMessageW(hwnd, touch, 0, 0) } == 0 {
-            return Err("could not queue the window move".to_owned());
-        }
-        Ok(())
     }
 
-    /// Puts the window where the finger's newest offset says, if that touch
-    /// is still the newest press: lifted, its last offset still goes, once
-    /// (`PagePresses::take_touch_target`). Offsets that came in while the
-    /// message waited are folded into the newest one.
-    fn move_with_touch(hwnd: HWND) {
-        let Some((x, y)) = presses().take_touch_target() else {
-            return;
-        };
+    /// Puts the window's top-left corner at `x`, `y` on the screen.
+    /// `SetWindowPos` runs no modal loop, so it may run inside a page's
+    /// request; the press record is not locked meanwhile.
+    fn place(hwnd: HWND, (x, y): (i32, i32)) {
         // SAFETY: moves the live main window from its own thread, keeping
         // its size, z-order and activation.
         unsafe {
@@ -776,10 +770,6 @@ mod windows {
             if message == messages.menu {
                 let (x, y) = lparam_point(lparam);
                 show_system_menu(hwnd, x, y);
-                return 0;
-            }
-            if message == messages.touch {
-                move_with_touch(hwnd);
                 return 0;
             }
         }

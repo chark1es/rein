@@ -781,15 +781,14 @@ describe("installWindowDrag", () => {
   /**
    * The Windows shell's finger drag as `title_bar::PagePresses` keeps it:
    * the newest report wins; a start needs its press newest and held and
-   * remembers where the window is; a move needs that touch newest and held;
-   * the window's loop takes the newest spot, and a lifted touch's last one
-   * once. Every call waits until the test lets it reach the shell, in any
-   * order, as separate IPC requests may. The window starts at 0, 0.
+   * remembers where the window is; a move needs that touch newest and held,
+   * and moves the window in its own command. Every call waits until the test
+   * lets it reach the shell, in any order, as separate IPC requests may. The
+   * window starts at 0, 0.
    */
   const touchShell = (bridge: ReturnType<typeof fakeBridge>) => {
     let latest: { seq: number; up: boolean } | null = null;
-    let touch: { seq: number; origin: [number, number]; spot: [number, number] | null } | null =
-      null;
+    let touch: { seq: number; origin: [number, number] } | null = null;
     const window = { x: 0, y: 0 };
     const queue: { name: string; run: () => void; done: () => void }[] = [];
     const report = (seq: number, up: boolean) => {
@@ -805,30 +804,21 @@ describe("installWindowDrag", () => {
     bridge.touchDrag.mockImplementation((press) =>
       hold("start", () => {
         report(press.seq, false);
-        if (held(press.seq)) touch = { seq: press.seq, origin: [window.x, window.y], spot: null };
+        if (held(press.seq)) touch = { seq: press.seq, origin: [window.x, window.y] };
       }),
     );
     bridge.touchMove.mockImplementation((press, x, y) =>
       hold("move", () => {
         if (touch?.seq === press.seq && held(press.seq)) {
-          touch.spot = [touch.origin[0] + x, touch.origin[1] + y];
+          [window.x, window.y] = [touch.origin[0] + x, touch.origin[1] + y];
         }
       }),
     );
     bridge.reportPress.mockImplementation((press, down) =>
       hold("press", () => report(press.seq, !down)),
     );
-    /** The window's loop moving it (`take_touch_target`). */
-    const loop = () => {
-      if (!touch) return;
-      const { seq, spot } = touch;
-      touch.spot = null;
-      if (spot && latest?.seq === seq) [window.x, window.y] = spot;
-      if (!held(seq)) touch = null;
-    };
     return {
       window,
-      loop,
       /** Lets the oldest waiting call named `name` reach the shell, if there is one. */
       async let(name: string) {
         const index = queue.findIndex((call) => call.name === name);
@@ -837,11 +827,10 @@ describe("installWindowDrag", () => {
         call?.done();
         await settle();
       },
-      /** Lets every call through in order, the window's loop running after each. */
+      /** Lets every call through in order. */
       async flush() {
         for (let call = queue.shift(); call; call = queue.shift()) {
           call.run();
-          loop();
           call.done();
           await settle();
         }
@@ -865,10 +854,8 @@ describe("installWindowDrag", () => {
     expect(bridge.reportPress).not.toHaveBeenCalled();
     await shell.let("start");
     await shell.let("move");
-    // The lift goes only after its last offset, and the shell may hear it
-    // before its loop gets to that offset.
+    // The lift goes only after its last offset.
     await shell.let("press");
-    shell.loop();
     expect(shell.window).toEqual({ x: 40, y: 0 });
     const press = { page: bridge.touchDrag.mock.calls[0]?.[0].page, seq: 1 };
     expect(bridge.reportPress.mock.calls).toEqual([[press, false]]);
@@ -899,7 +886,6 @@ describe("installWindowDrag", () => {
     finger(el("title"), "pointerdown", 49_995, { screenX: 100, screenY: 0 });
     finger(el("title"), "pointermove", 49_996, { screenX: 130, screenY: 0 });
     await shell.let("move");
-    shell.loop();
     expect(shell.window).toEqual({ x: 20, y: 0 });
     // Nothing of the second finger reaches the shell before its request.
     await shell.let("move");
