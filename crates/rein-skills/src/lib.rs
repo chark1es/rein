@@ -1471,6 +1471,20 @@ impl SkillsService {
                 // with or without a notice): nothing of it is applied, the
                 // cursor stays, and the sync ends as the switch now says.
                 if let Err(served) = exchanged.served_under(revision) {
+                    // What was pushed was stored at the revision this sync
+                    // read: it is recorded, so the next sync does not send
+                    // it again.
+                    if exchanged.pushed {
+                        let report = sync::finish(
+                            &self.registry,
+                            &machine_id,
+                            &prepared,
+                            exchanged.push_only(),
+                        )
+                        .await?;
+                        let now = self.registry.sync_stamps().await?;
+                        self.record_pushed(&prepared, &now, &report).await?;
+                    }
                     return self.served_elsewhere(served, before).await;
                 }
                 let report =
@@ -1661,10 +1675,9 @@ impl SkillsService {
                 "rein-connect did not say which sync switch its answer belongs to".to_owned(),
             ));
         };
+        // On at a newer revision, this pulls again at once; an answer older
+        // than what is known changes nothing and wakes nothing.
         self.switch_moved(switch);
-        if switch.on {
-            self.pull_wake.notify_one();
-        }
         self.stopped(before).await
     }
 

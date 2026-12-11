@@ -3699,12 +3699,17 @@ printf '[\n {"name": "%s", "status": "installed", "path": "%s"}\n]\n' "$name" "$
     // pull is out, and no notice arrives. The answer is served under a
     // newer revision than the one this sync read, so it is dropped (the
     // cursor stays) and the next sync, at the new revision, applies it.
+    //
+    // DeepSeek round 5 P2: B pushed in that same sync. The push was stored
+    // at the revision B read, so it is recorded although the pull was
+    // dropped, and the next sync does not send it again.
     #[tokio::test]
     async fn a_pull_served_under_another_switch_revision_is_not_applied() {
         let (relay, [(_da, _ha, a), (_db, _hb, b)], record) = two_machines().await;
         a.set_on(&record.id, false).await.unwrap();
         a.sync_now().await.unwrap();
         let cursor = b.registry.state("sync_etag").await.unwrap();
+        let deploy = add_folder(&b, "deploy", "v1").await;
         relay
             .pause_pull
             .store(true, std::sync::atomic::Ordering::SeqCst);
@@ -3724,10 +3729,14 @@ printf '[\n {"name": "%s", "status": "installed", "path": "%s"}\n]\n' "$name" "$
         );
         assert_eq!(b.registry.state("sync_etag").await.unwrap(), cursor);
         assert_eq!(b.library_sync_view().revision, now, "ends as it now is");
-        // The next sync runs at the new revision and applies it.
+        assert!(relay.rows.lock().unwrap().contains_key(&deploy.id));
+        let pushes = MemoryRelay::count(&relay.pushes);
+        // The next sync runs at the new revision and applies it, and has
+        // nothing to push.
         let status = b.sync_now().await.unwrap();
         assert_eq!(status.state, SkillSyncState::Synced);
         assert!(rows_of(&b, &record.id).await.values().all(|on| !*on));
+        assert_eq!(MemoryRelay::count(&relay.pushes), pushes, "sent once");
     }
 
     /// One machine's Connect session that signs out of one account and into

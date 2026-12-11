@@ -421,6 +421,9 @@ pub struct Exchanged {
     pub pull: SkillSyncPullResponse,
     /// Whether the entries were pushed.
     pub pushed: bool,
+    /// Whether [`Self::pull`] is the relay's answer, to be applied; false
+    /// once it was dropped ([`Self::push_only`]).
+    pub pulled: bool,
 }
 
 impl Exchanged {
@@ -439,6 +442,26 @@ impl Exchanged {
             })),
             None if revision.is_none() => Ok(()),
             None => Err(None),
+        }
+    }
+
+    /// This exchange with its pull answer dropped: only what the push did
+    /// is recorded by [`finish`] (rejections as conflicts, what the relay
+    /// stores), and the pull cursor stays where it was. The push was
+    /// stored under the revision the sync read, so it is not sent again.
+    pub fn push_only(self) -> Self {
+        let enablement = self.push.enablement;
+        Self {
+            pull: SkillSyncPullResponse {
+                entries: Vec::new(),
+                conflicts: Vec::new(),
+                etag: None,
+                server_time: self.pull.server_time,
+                enablement,
+                library_sync: None,
+            },
+            pulled: false,
+            ..self
         }
     }
 }
@@ -498,6 +521,7 @@ pub async fn exchange(
         push: answer,
         pull,
         pushed: prepared.push,
+        pulled: true,
     })
 }
 
@@ -512,7 +536,12 @@ pub async fn finish(
     prepared: &Prepared,
     exchanged: Exchanged,
 ) -> Result<SyncReport, SkillError> {
-    let Exchanged { push, pull, pushed } = exchanged;
+    let Exchanged {
+        push,
+        pull,
+        pushed,
+        pulled,
+    } = exchanged;
     // What the relay does with on/off choices, as it said this time. The
     // pull always runs, so it always says.
     let relay_stores_choices = pull.enablement || (pushed && push.enablement);
@@ -601,7 +630,13 @@ pub async fn finish(
         }
     }
     let conflicts = registry.conflicts().await?.len() as u32;
-    let etag = pull.etag.or(push.etag).or_else(|| prepared.cursor.clone());
+    // A dropped pull leaves the cursor where it was: the push's own
+    // cursor would skip what other machines wrote before it.
+    let etag = if pulled {
+        pull.etag.or(push.etag).or_else(|| prepared.cursor.clone())
+    } else {
+        prepared.cursor.clone()
+    };
     if let Some(etag) = &etag {
         registry.set_state("sync_etag", etag).await?;
     }
