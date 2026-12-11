@@ -15,8 +15,10 @@
  * with a run this view follows reads that run again: one that ended
  * meanwhile ends here once, and one its daemon no longer has is dropped. A
  * start whose reply never came (the connection dropped after it was sent)
- * is followed the same way: its computer's next status read adopts the run
- * it reports as running, once.
+ * is followed the same way: each start sends a random submission id, the
+ * daemon echoes it in the run's status, and its computer's next status read
+ * adopts the run only when that id is this start's, once. A daemon that
+ * echoes no id (an older one) is never guessed at.
  */
 import { useSyncExternalStore } from "react";
 
@@ -31,6 +33,7 @@ import {
   getState,
   type MachineRef,
   machineRef,
+  newStartId,
   onMachineReady,
   pushToast,
   sliceFor,
@@ -106,16 +109,17 @@ const ends = new Map<string, ImportProgress>();
 /**
  * Starts sent whose reply never came: the connection dropped, or the request
  * timed out, after it was written, so the daemon may have taken it (ADR-134
- * rule 2). One per computer, since its daemon runs one import at a time, by
- * the number the start got before it was sent. That computer's next status
- * read settles it once: with the run it reports as running, which the start
- * then follows as if its reply had named it, or with null.
+ * rule 2). By submission id, the random id each start sends and the daemon
+ * echoes in the run's status, with the start's computer. That computer's next
+ * status read settles each once: with the run that carries the start's id
+ * (running or ended), which the start then follows as if its reply had named
+ * it, or with null. Never with a run that carries another id or none: that
+ * is another device's, an earlier one's, or an older daemon's.
  */
 const unanswered = new Map<
-  MachineKey,
-  { start: number; settle: (run: ImportProgress | null) => void }
+  string,
+  { machine: MachineKey; settle: (run: ImportProgress | null) => void }
 >();
-let starts = 0;
 
 /**
  * Captures computer `key` (the one in front when absent) for an import
@@ -166,7 +170,6 @@ export function resetImportStoreForTests(patch: Partial<ImportState> = {}): void
   mine.clear();
   ends.clear();
   unanswered.clear();
-  starts = 0;
   scanRequest = 0;
   session = 0;
   for (const listener of listeners) listener();
@@ -303,8 +306,9 @@ export async function startImport(): Promise<void> {
   }
   const { ref, host } = target;
   const own = session;
-  // This start's identity, before it is sent: its computer and its number.
-  const start = ++starts;
+  // This start's identity, before it is sent: its computer and a random id
+  // the daemon keeps with the run and echoes back.
+  const submission = newStartId();
   set({ starting: true });
   let run: ImportProgress;
   try {
@@ -312,6 +316,7 @@ export async function startImport(): Promise<void> {
       type: "import_sessions",
       host,
       projects: state.selected,
+      submission_id: submission,
     } as ClientRequest)) as ResponseBody;
     if (response.type !== "session_import_status" || !response.progress) {
       // i18n-ignore-next-line: a reply of the wrong type is a bug, not a state
@@ -334,8 +339,7 @@ export async function startImport(): Promise<void> {
     // showing it (interrupted while its computer is away) until that
     // computer says what it runs.
     const adopted = await new Promise<ImportProgress | null>((settle) => {
-      unanswered.get(ref.machine)?.settle(null);
-      unanswered.set(ref.machine, { start, settle });
+      unanswered.set(submission, { machine: ref.machine, settle });
       void reconcileImports(ref.machine);
     });
     if (adopted === null) {
@@ -395,13 +399,14 @@ export function applyImportEvent(progress: ImportProgress, from: MachineKey): vo
  * are lost, so each run this view follows there is read again. One it says
  * has ended ends here once; one it no longer has (its daemon restarted) is
  * dropped, out of the dialog too. A start there that never had its reply
- * takes the run the daemon reports as running, once; with none, it did not
- * start (or ended unheard, and only its computer's projects are read again).
+ * takes the run the daemon reports only when it carries that start's
+ * submission id, once; otherwise it did not start, or its daemon echoes no
+ * id, and it says it couldn't confirm (an ended run's projects are read).
  */
 export async function reconcileImports(machine: MachineKey): Promise<void> {
   const asked = [...mine].filter(([, on]) => on === machine).map(([id]) => id);
-  const waiting = unanswered.get(machine);
-  const target = asked.length > 0 || waiting ? importTarget(machine) : null;
+  const waiting = [...unanswered].filter(([, start]) => start.machine === machine);
+  const target = asked.length > 0 || waiting.length > 0 ? importTarget(machine) : null;
   if (!target) return;
   let now: ImportProgress | null;
   try {
@@ -415,14 +420,15 @@ export async function reconcileImports(machine: MachineKey): Promise<void> {
     // The next connection asks again.
     return;
   }
-  // Settled once: a status read that answered first already did.
-  if (waiting && unanswered.get(machine) === waiting) {
-    unanswered.delete(machine);
-    const taken =
-      now?.running === true && !mine.has(now.import_id) && !ends.has(now.import_id) ? now : null;
-    // A run that ended unheard may be this start's: its projects are read.
-    if (taken === null && now && !now.running) applyImportEvent(now, machine);
-    waiting.settle(taken);
+  // Each settled once: a status read that answered first already did.
+  for (const [submission, start] of waiting) {
+    if (unanswered.get(submission) !== start) continue;
+    unanswered.delete(submission);
+    const ours = now !== null && now.submission_id === submission && !mine.has(now.import_id);
+    // A run that ended unheard and is not this start's still had its
+    // projects added: they are read.
+    if (!ours && now && !now.running) applyImportEvent(now, machine);
+    start.settle(ours ? now : null);
   }
   for (const id of asked) {
     // A frame may have ended it while the status was read.

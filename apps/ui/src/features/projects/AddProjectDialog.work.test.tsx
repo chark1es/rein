@@ -89,6 +89,7 @@ vi.mock("@/lib/store/appStore", async () => {
       return client ? { machine, client } : null;
     },
     onMachineReady: () => () => undefined,
+    newStartId: () => crypto.randomUUID(),
     moveFrontNow: vi.fn((key: string) => app.front(key)),
     closeAddProject: vi.fn(() => {
       app.state.ui = { addProjectOpen: false };

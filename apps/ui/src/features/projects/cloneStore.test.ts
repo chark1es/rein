@@ -22,6 +22,9 @@ const handshake = (key: string) => {
   for (const listener of ready) listener(key);
 };
 
+/** Submission ids handed out so far; the mock numbers them `sub_1`, `sub_2`, ... */
+const submissions = vi.hoisted(() => ({ count: 0 }));
+
 vi.mock("@/lib/store/appStore", () => ({
   store: {
     subscribe: (listener: () => void) => {
@@ -45,6 +48,7 @@ vi.mock("@/lib/store/appStore", () => ({
   },
   sliceFor: (key: string) => (key === "studio" ? { localHostId: "host_studio" } : appState),
   openNewThread,
+  newStartId: () => `sub_${++submissions.count}`,
 }));
 
 const toasts = vi.hoisted(() => ({
@@ -534,6 +538,7 @@ describe("background clones", () => {
       parent: null,
       folder: null,
       name: null,
+      submission_id: expect.stringMatching(/^sub_/),
     });
     expect(result).toEqual({ clone: clone() });
     expect(getCloneState().watching).toBe("cln_1");
@@ -767,12 +772,32 @@ describe("a clone start whose reply never came (ADR-134 rule 2)", () => {
   const studioProject = { ...project, host: "host_studio", path: "/Users/me/rein/api" };
   const onStudio = (patch: Partial<ProjectClone> = {}) =>
     clone({ host: "host_studio", path: "/Users/me/rein/api", ...patch });
+  /** The submission id the last clone start sent through `client`. */
+  const sent = (client: ReturnType<typeof vi.fn>): string => {
+    const starts = client.mock.calls
+      .map(([body]) => body as { type: string; submission_id?: string })
+      .filter((body) => body.type === "start_project_clone");
+    const id = starts.at(-1)?.submission_id;
+    if (!id) throw new Error("no clone start sent a submission id");
+    return id;
+  };
 
-  it("takes the clone its computer lists on reconnecting, for the start's own thread, and ends it in one notice", async () => {
+  it("sends a new submission id with every start", async () => {
+    studioRequest
+      .mockResolvedValueOnce({ type: "project_clone", clone: onStudio() })
+      .mockResolvedValueOnce({ type: "project_clone", clone: onStudio({ clone_id: "cln_2" }) });
+    await startClone({ url: "acme/api", parent: null, folder: null }, "studio");
+    const first = sent(studioRequest);
+    await startClone({ url: "acme/web", parent: null, folder: null }, "studio");
+    expect(first).toMatch(/^sub_/);
+    expect(sent(studioRequest)).not.toBe(first);
+  });
+
+  it("takes the clone that echoes its submission id on reconnecting, for the start's own thread, and ends it in one notice", async () => {
     beginAddThenThread();
     studioRequest.mockRejectedValueOnce(dropped()).mockRejectedValueOnce(away());
     let result: Awaited<ReturnType<typeof startClone>> | null = null;
-    const started = startClone({ url: "acme/api", parent: null, folder: null }, "studio").then(
+    const started = startClone({ url: "team-b/api", parent: null, folder: null }, "studio").then(
       (value) => {
         result = value;
       },
@@ -780,24 +805,29 @@ describe("a clone start whose reply never came (ADR-134 rule 2)", () => {
     await vi.waitFor(() => expect(studioRequest).toHaveBeenCalledTimes(2));
     // Nothing is said yet: the clone may be running there.
     expect(result).toBeNull();
-    // The Studio comes back; another device's clone of another repository
-    // runs there too, and stays that device's.
+    // The Studio comes back. Another device's clone of team-a/api, a
+    // repository with the same name, runs there too, and stays that device's.
+    const ours = onStudio({
+      url: "https://github.com/team-b/api",
+      submission_id: sent(studioRequest),
+    });
     studioRequest.mockResolvedValueOnce({
       type: "project_clones",
       clones: [
         onStudio({
-          clone_id: "cln_other",
-          url: "https://github.com/acme/web",
-          path: "/Users/me/rein/web",
+          clone_id: "cln_team_a",
+          url: "https://github.com/team-a/api",
+          path: "/Users/me/rein/api-team-a",
+          submission_id: "sub_phone",
         }),
-        onStudio(),
+        ours,
       ],
     });
     handshake("studio");
     await started;
-    expect(result).toEqual({ clone: onStudio() });
-    applyClone(onStudio({ state: "done", percent: 100, project: studioProject }), "studio");
-    applyClone(onStudio({ state: "done", percent: 100, project: studioProject }), "studio");
+    expect(result).toEqual({ clone: ours });
+    applyClone({ ...ours, state: "done", percent: 100, project: studioProject }, "studio");
+    applyClone({ ...ours, state: "done", percent: 100, project: studioProject }, "studio");
     expect(toasts.pushToast).toHaveBeenCalledTimes(1);
     expect(toasts.pushToast).toHaveBeenCalledWith(
       expect.objectContaining({
@@ -814,7 +844,78 @@ describe("a clone start whose reply never came (ADR-134 rule 2)", () => {
     expect(toasts.pushToast).toHaveBeenCalledTimes(1);
   });
 
-  it("says it could not confirm the clone when its computer lists none of that repository", async () => {
+  it("never takes another device's clone of a repository with the same name", async () => {
+    // team-a/api is cloning there for another device; the reply to this
+    // start of team-b/api is lost, and the daemon never took it.
+    beginAddThenThread();
+    cloneDialogShown(true);
+    studioRequest.mockRejectedValueOnce(dropped()).mockResolvedValueOnce({
+      type: "project_clones",
+      clones: [
+        onStudio({
+          clone_id: "cln_team_a",
+          url: "https://github.com/team-a/api",
+          submission_id: "sub_phone",
+        }),
+      ],
+    });
+    front.key = "studio";
+    const result = await startClone({ url: "team-b/api", parent: null, folder: null }, "studio");
+    expect("error" in result && result.error).toContain("Couldn't confirm that the clone started.");
+    // Not shown in the dialog, and its end opens no draft and offers none.
+    expect(getCloneState().watching).toBeNull();
+    applyClone(
+      onStudio({
+        clone_id: "cln_team_a",
+        url: "https://github.com/team-a/api",
+        submission_id: "sub_phone",
+        state: "done",
+        percent: 100,
+        project: studioProject,
+      }),
+      "studio",
+    );
+    expect(openNewThread).not.toHaveBeenCalled();
+    expect(toasts.pushToast).not.toHaveBeenCalledWith(
+      expect.objectContaining({ action: expect.objectContaining({ label: "Start a thread" }) }),
+    );
+  });
+
+  it("never guesses on a daemon that echoes no submission id", async () => {
+    // An older daemon lists the clone, maybe this start's, with no id.
+    studioRequest.mockRejectedValueOnce(dropped()).mockResolvedValueOnce({
+      type: "project_clones",
+      clones: [onStudio()],
+    });
+    const result = await startClone({ url: "acme/api", parent: null, folder: null }, "studio");
+    expect("error" in result && result.error).toContain("Couldn't confirm that the clone started.");
+    expect(getCloneState().watching).toBeNull();
+  });
+
+  it("takes its clone that already ended, and says how it went once", async () => {
+    // The folder already held the repository: the daemon answered with a
+    // finished clone, and that answer was lost.
+    studioRequest.mockRejectedValueOnce(dropped()).mockImplementationOnce(async () => ({
+      type: "project_clones",
+      clones: [
+        onStudio({
+          state: "done",
+          percent: 100,
+          reused: true,
+          project: studioProject,
+          submission_id: sent(studioRequest),
+        }),
+      ],
+    }));
+    const result = await startClone({ url: "acme/api", parent: null, folder: null }, "studio");
+    expect("clone" in result && result.clone.state).toBe("done");
+    expect(toasts.pushToast).toHaveBeenCalledTimes(1);
+    expect(toasts.pushToast).toHaveBeenCalledWith(
+      expect.objectContaining({ title: "Added api.", variant: "success" }),
+    );
+  });
+
+  it("says it could not confirm the clone when its computer lists none of its own", async () => {
     studioRequest.mockRejectedValueOnce(dropped()).mockResolvedValueOnce({
       type: "project_clones",
       clones: [onStudio({ clone_id: "cln_other", url: "https://github.com/acme/web" })],

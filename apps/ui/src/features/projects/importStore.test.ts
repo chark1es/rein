@@ -16,6 +16,9 @@ const handshake = (key: string) => {
   for (const listener of ready) listener(key);
 };
 
+/** Submission ids handed out so far; the mock numbers them `sub_1`, `sub_2`, ... */
+const submissions = vi.hoisted(() => ({ count: 0 }));
+
 vi.mock("@/lib/store/appStore", () => ({
   machineRef: (key?: string | null) => ({
     machine: key ?? "local",
@@ -25,6 +28,7 @@ vi.mock("@/lib/store/appStore", () => ({
   getState: () => ({ localHostId: local.host }),
   sliceFor: () => ({ localHostId: local.host }),
   pushToast,
+  newStartId: () => `sub_${++submissions.count}`,
   onMachineReady: (listener: (key: string) => void) => {
     ready.add(listener);
     return () => ready.delete(listener);
@@ -225,6 +229,7 @@ describe("import progress", () => {
       type: "import_sessions",
       host: "host_local",
       projects: ["path:/home/me/api"],
+      submission_id: expect.stringMatching(/^sub_/),
     });
     expect(getImportState().progress?.import_id).toBe("imp_1");
   });
@@ -333,6 +338,7 @@ describe("import on the dialog's computer (ADR-134)", () => {
       type: "import_sessions",
       host: "host_local",
       projects: ["path:/srv/studio-api"],
+      submission_id: expect.stringMatching(/^sub_/),
     });
     expect(mac).toHaveBeenCalledTimes(1);
     expect(getImportState().progress?.import_id).toBe("imp_s");
@@ -521,8 +527,32 @@ describe("a start whose reply never came (ADR-134 rule 2)", () => {
   const dropped = () => new ReinRequestError(clientProto("internal", "closed"));
   // While the Studio is away, its status can't be asked.
   const away = () => new ReinRequestError(clientProto("internal", "notConnected"));
+  /** The submission id the last import start sent through `client`. */
+  const sent = (client: ReturnType<typeof vi.fn>): string => {
+    const starts = client.mock.calls
+      .map(([body]) => body as { type: string; submission_id?: string })
+      .filter((body) => body.type === "import_sessions");
+    const id = starts.at(-1)?.submission_id;
+    if (!id) throw new Error("no import start sent a submission id");
+    return id;
+  };
 
-  it("takes the run its computer reports on reconnecting, and ends it in one notice", async () => {
+  it("sends a new submission id with every start", async () => {
+    resetImportStoreForTests({ machine: "local", scan: scan(), selected: ["path:/home/me/api"] });
+    request.mockResolvedValueOnce({ type: "session_import_status", progress: run() });
+    await startImport();
+    const first = sent(request);
+    detachImport();
+    request.mockResolvedValueOnce({
+      type: "session_import_status",
+      progress: run({ import_id: "imp_2" }),
+    });
+    await startImport();
+    expect(first).toMatch(/^sub_/);
+    expect(sent(request)).not.toBe(first);
+  });
+
+  it("takes the run that echoes its submission id on reconnecting, and ends it in one notice", async () => {
     const studio = vi.fn();
     clients.studio = { request: studio };
     resetImportStoreForTests({ machine: "studio", scan: scan(), selected: ["path:/home/me/api"] });
@@ -535,9 +565,10 @@ describe("a start whose reply never came (ADR-134 rule 2)", () => {
     // The person sends the dialog to the background.
     detachImport();
 
+    const ours = sent(studio);
     studio.mockResolvedValueOnce({
       type: "session_import_status",
-      progress: run({ import_id: "imp_studio" }),
+      progress: run({ import_id: "imp_studio", submission_id: ours }),
     });
     handshake("studio");
     await started;
@@ -559,13 +590,77 @@ describe("a start whose reply never came (ADR-134 rule 2)", () => {
 
   it("shows the taken run in the dialog that sent it", async () => {
     resetImportStoreForTests({ machine: "local", scan: scan(), selected: ["path:/home/me/api"] });
-    request
-      .mockRejectedValueOnce(dropped())
-      .mockResolvedValueOnce({ type: "session_import_status", progress: run() });
+    request.mockRejectedValueOnce(dropped()).mockImplementationOnce(async () => ({
+      type: "session_import_status",
+      progress: run({ submission_id: sent(request) }),
+    }));
     await startImport();
     expect(getImportState().starting).toBe(false);
     expect(getImportState().progress?.import_id).toBe("imp_1");
     expect(pushToast).not.toHaveBeenCalled();
+  });
+
+  it("takes its run that ended unheard, and says how it went once", async () => {
+    resetImportStoreForTests({ machine: "local", scan: scan(), selected: ["path:/home/me/api"] });
+    request.mockRejectedValueOnce(dropped()).mockImplementationOnce(async () => ({
+      type: "session_import_status",
+      progress: ended({ submission_id: sent(request) }),
+    }));
+    // Sent to the background before the status answers.
+    const started = startImport();
+    detachImport();
+    await started;
+    expect(pushToast).toHaveBeenCalledTimes(1);
+    expect(pushToast).toHaveBeenCalledWith(
+      expect.objectContaining({ title: "Imported 4 conversations.", variant: "success" }),
+    );
+    expect(loadProjects).toHaveBeenCalledTimes(1);
+    // A repeated end says nothing more.
+    applyImportEvent(ended(), "local");
+    expect(pushToast).toHaveBeenCalledTimes(1);
+    expect(loadProjects).toHaveBeenCalledTimes(1);
+  });
+
+  it("never takes another device's run: its lost refusal says it couldn't confirm", async () => {
+    // The phone imports on this computer; this start is refused ("already
+    // running") and the refusal is lost.
+    resetImportStoreForTests({ machine: "local", scan: scan(), selected: ["path:/home/me/other"] });
+    request.mockRejectedValueOnce(dropped()).mockResolvedValueOnce({
+      type: "session_import_status",
+      progress: run({ import_id: "imp_phone", submission_id: "sub_phone" }),
+    });
+    await startImport();
+    expect(getImportState().starting).toBe(false);
+    expect(getImportState().progress).toBeNull();
+    expect(pushToast).toHaveBeenCalledTimes(1);
+    expect(pushToast).toHaveBeenCalledWith(
+      expect.objectContaining({
+        title: "Couldn't confirm that the import started.",
+        variant: "error",
+      }),
+    );
+    // The phone's run ends: its projects are read, and it is not reported here.
+    applyImportEvent(ended({ import_id: "imp_phone", submission_id: "sub_phone" }), "local");
+    expect(pushToast).toHaveBeenCalledTimes(1);
+    expect(loadProjects).toHaveBeenCalledWith("local", { force: true });
+  });
+
+  it("never guesses on a daemon that echoes no submission id", async () => {
+    resetImportStoreForTests({ machine: "local", scan: scan(), selected: ["path:/home/me/api"] });
+    // An older daemon: the run may well be this start's, but nothing says so.
+    request
+      .mockRejectedValueOnce(dropped())
+      .mockResolvedValueOnce({ type: "session_import_status", progress: run() });
+    await startImport();
+    expect(getImportState().progress).toBeNull();
+    expect(pushToast).toHaveBeenCalledWith(
+      expect.objectContaining({ title: "Couldn't confirm that the import started." }),
+    );
+    // Its end still reads the computer's projects, once, with no notice of
+    // its own.
+    applyImportEvent(ended(), "local");
+    expect(pushToast).toHaveBeenCalledTimes(1);
+    expect(loadProjects).toHaveBeenCalledTimes(1);
   });
 
   it("says it could not confirm the start when its computer runs nothing", async () => {
@@ -587,12 +682,17 @@ describe("a start whose reply never came (ADR-134 rule 2)", () => {
 
   it("never takes a run this view already follows: that start was refused", async () => {
     resetImportStoreForTests({ machine: "local", scan: scan(), selected: ["path:/home/me/api"] });
-    request.mockResolvedValueOnce({ type: "session_import_status", progress: run() });
+    request.mockImplementationOnce(async () => ({
+      type: "session_import_status",
+      progress: run({ submission_id: sent(request) }),
+    }));
     await startImport();
+    const first = sent(request);
     detachImport();
-    request
-      .mockRejectedValueOnce(dropped())
-      .mockResolvedValueOnce({ type: "session_import_status", progress: run() });
+    request.mockRejectedValueOnce(dropped()).mockResolvedValueOnce({
+      type: "session_import_status",
+      progress: run({ submission_id: first }),
+    });
     await startImport();
     expect(pushToast).toHaveBeenCalledWith(
       expect.objectContaining({ title: "Couldn't confirm that the import started." }),

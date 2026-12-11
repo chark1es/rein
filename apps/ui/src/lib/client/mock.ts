@@ -3974,7 +3974,15 @@ class MockDaemon {
         this.ok(frame.id, { type: "ack" });
         return;
       case "start_project_clone":
-        this.startClone(frame.id, body.host, body.url, body.parent, body.folder, body.name);
+        this.startClone(
+          frame.id,
+          body.host,
+          body.url,
+          body.parent,
+          body.folder,
+          body.name,
+          body.submission_id,
+        );
         return;
       case "cancel_project_clone": {
         const clone = this.clones.get(body.clone_id);
@@ -6572,6 +6580,7 @@ class MockDaemon {
     parent: string | null,
     folder: string | null,
     name: string | null,
+    submissionId?: string,
   ): void {
     const trimmed = url.trim();
     if (!/^(https?:|git@|ssh:|[\w.-]+\/[\w.-]+$)/.test(trimmed)) {
@@ -6615,6 +6624,7 @@ class MockDaemon {
       reused: Boolean(existing),
       started_at: iso(),
       finished_at: existing ? iso() : null,
+      ...(submissionId ? { submission_id: submissionId } : {}),
     };
     this.clones.set(clone.clone_id, clone);
     this.ok(id, { type: "project_clone", clone });

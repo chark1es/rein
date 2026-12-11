@@ -22,8 +22,10 @@
  * this view follows clones on reads its list again: a clone that ended
  * meanwhile ends here once, and one it no longer has is dropped. A start
  * whose reply never came (the connection dropped after it was sent) is
- * settled by that computer's next list: it takes the running clone of its
- * repository there, once.
+ * settled by that computer's next list: each start sends a random submission
+ * id, the daemon echoes it on the clone, and the start takes only the clone
+ * carrying its id, once. A daemon that echoes no id (an older one) is never
+ * guessed at.
  */
 import { useSyncExternalStore } from "react";
 
@@ -40,6 +42,7 @@ import {
   getState,
   type MachineRef,
   machineRef,
+  newStartId,
   onMachineReady,
   openNewThread,
   sliceFor,
@@ -96,28 +99,17 @@ const finished = new Set<string>();
 /**
  * Starts sent whose reply never came: the connection dropped, or the request
  * timed out, after it was written, so the daemon may have taken it (ADR-134
- * rule 2). By computer; each knows its repository's name before it is sent.
- * That computer's next list settles each once: with a running clone of that
- * repository no one here follows yet, which the start then follows as if its
- * reply had named it, or with null.
+ * rule 2). By computer; each knows, before it is sent, the random submission
+ * id it sends, which the daemon keeps with the clone and echoes in its list.
+ * That computer's next list settles each once: with the clone that carries
+ * its id (running or ended), which the start then follows as if its reply had
+ * named it, or with null. Never with a clone that carries another id or none,
+ * whatever its repository: that is another device's, or an older daemon's.
  */
 const unanswered = new Map<
   MachineKey,
-  Array<{ repo: string; settle: (clone: ProjectClone | null) => void }>
+  Array<{ submission: string; settle: (clone: ProjectClone | null) => void }>
 >();
-
-/** The repository's name in a clone URL or `owner/repo`, for matching a start to its clone. */
-function repoName(url: string): string {
-  return (
-    url
-      .trim()
-      .replace(/\/+$/, "")
-      .split(/[/:]/)
-      .pop()
-      ?.replace(/\.git$/i, "")
-      .toLowerCase() ?? ""
-  );
-}
 
 /** Whether this view already knows clone `id` has ended. */
 function ended(id: string): boolean {
@@ -259,6 +251,7 @@ export async function startClone(
   // What this start is for is decided now, not when its reply comes.
   const intent = { machine: ref.machine, forNewThread: pendingAdd() !== null };
   const from = dialog.session;
+  const submission = newStartId();
   let clone: ProjectClone;
   try {
     const response = await send(ref, {
@@ -268,6 +261,7 @@ export async function startClone(
       parent: input.parent,
       folder: input.folder?.trim() ? input.folder.trim() : null,
       name: null,
+      submission_id: submission,
     });
     if (response.type !== "project_clone") {
       // i18n-ignore-next-line: a reply of the wrong type is a daemon bug, not a state to word
@@ -281,9 +275,8 @@ export async function startClone(
     // Sent, but no reply: the daemon may be cloning. The dialog keeps
     // showing the start (interrupted while its computer is away) until that
     // computer's list says.
-    const repo = repoName(input.url);
     const taken = await new Promise<ProjectClone | null>((settle) => {
-      unanswered.set(ref.machine, [...(unanswered.get(ref.machine) ?? []), { repo, settle }]);
+      unanswered.set(ref.machine, [...(unanswered.get(ref.machine) ?? []), { submission, settle }]);
       void loadClones(ref.machine);
     });
     if (taken === null) {
@@ -329,8 +322,8 @@ export async function cancelClone(cloneId: string): Promise<void> {
  * Reads the clones computer `machine`'s daemon has, after a (re)connect. One
  * this view followed there that the list no longer has ended unheard (its
  * daemon restarted): it is dropped. A start there that never had its reply
- * takes a running clone of its repository that no one here follows, once;
- * with none, it did not start (or ended unheard; its project is listed).
+ * takes the clone that carries its submission id, once; with none, it did
+ * not start, or its daemon echoes no id (a project it added is listed).
  */
 export async function loadClones(machine?: MachineKey | null): Promise<void> {
   const on = target(machine);
@@ -358,11 +351,9 @@ export async function loadClones(machine?: MachineKey | null): Promise<void> {
       const clone =
         response.clones.find(
           (entry) =>
-            entry.state === "running" &&
+            entry.submission_id === start.submission &&
             !mine.has(entry.clone_id) &&
-            !ended(entry.clone_id) &&
-            !taken.has(entry.clone_id) &&
-            repoName(entry.url) === start.repo,
+            !finished.has(entry.clone_id),
         ) ?? null;
       if (clone) taken.set(clone.clone_id, clone);
       claims.push([start.settle, clone]);
