@@ -283,7 +283,6 @@ describe("the phone inbox's sections", () => {
       places: [{ machine: "local", host: "host_a", workspace: "/work/docs" }],
       project: "path:/work/docs",
       machine: "local",
-      placed: expect.any(Number),
     });
     daemon.projects = [];
     resetProjectsForTests();

@@ -958,13 +958,6 @@ export type NewThreadTarget = (
   places?: NewThreadPlace[];
   /** The project's key across computers (`SidebarProject.key`), to remember the choice by. */
   project?: string;
-  /**
-   * When the draft was placed, in the order of the person's choices of
-   * computer (ADR-134). `openNewThread` sets it; a start from this draft
-   * records its computer for new chats only when this is newer than the
-   * last hosts-menu choice.
-   */
-  placed?: number;
   /** Text typed in the draft before it moved here, shown when this slot is empty. */
   carry?: string;
   /**
@@ -1010,11 +1003,10 @@ export function openNewThread(preset?: NewThreadTarget): boolean {
     return true;
   }
   const state = getState();
-  // Placing a draft is a choice of computer (ADR-134), newer than any made
-  // before it; the start screen's own draft is not the person's choice.
+  // Placing a draft is a choice of computer (ADR-134), made now; the start
+  // screen's own draft is not the person's choice.
   const chosen = preset.auto !== true;
-  const placed = chosen ? ++machineChoices : machineChoices;
-  let target: NewThreadTarget = { ...preset, placed };
+  let target: NewThreadTarget = { ...preset };
   const open = {
     newThreadOpen: true,
     newThreadChooserOpen: false,
@@ -1803,7 +1795,7 @@ export type StartedThread = {
 
 const threadStartedListeners = new Set<(started: StartedThread) => void>();
 
-/** Notifies when the daemon has taken a new thread, however its draft was opened. */
+/** Notifies when Start is pressed for a new thread, however its draft was opened (ADR-134). */
 export function onThreadStarted(listener: (started: StartedThread) => void): () => void {
   threadStartedListeners.add(listener);
   return () => threadStartedListeners.delete(listener);
@@ -2826,7 +2818,6 @@ export function bringMachineToFront(key: MachineKey): boolean {
   const before = getState();
   if (before.focus !== key && !background.has(key)) return false;
   writeLastNewThreadMachine(key);
-  noteMenuChoice();
   if (before.focus === key) {
     if (before.chosenMachine != null) setState({ ...before, chosenMachine: null });
     return true;
@@ -2955,29 +2946,12 @@ export function returnToParked(): void {
     // The dialog's computer stays in use, chosen after the draft reopened.
     chooseMachine(inUse);
     writeLastNewThreadMachine(inUse);
-    noteMenuChoice();
   }
 }
 
 /** Forgets what was parked (something else opens in its place). */
 function forgetParked(): void {
   parked = null;
-}
-
-/**
- * The person's choices of computer for new chats, in order (ADR-134): a
- * hosts-menu choice, placing a draft, a start that came from no draft. The
- * newest wins whatever order replies come in: a start records its computer
- * for new chats only when its draft was placed after the last hosts-menu
- * choice.
- */
-let machineChoices = 0;
-/** The number of the last hosts-menu choice (or what keeps one in use). */
-let lastMenuChoice = 0;
-
-function noteMenuChoice(): void {
-  machineChoices += 1;
-  lastMenuChoice = machineChoices;
 }
 
 /** Test hook: every background computer goes, and the bookkeeping starts over. */
@@ -6423,14 +6397,22 @@ async function runStart(
     return { ok: false, error: route.error };
   }
   const { machine: key, client: app } = route;
-  // Where this start sits among the choices of computer: its draft's
-  // placement, or the start itself when no choice placed it (no draft, or
-  // the start screen's own). A hosts-menu choice newer than it, before or
-  // while this runs, keeps naming where new chats start (ADR-134).
-  const choice =
-    draftTarget?.placed !== undefined && draftTarget.auto !== true
-      ? draftTarget.placed
-      : ++machineChoices;
+  // Where new chats and this project start next is decided by choices the
+  // person makes, at the moment they make them (ADR-134), never by a reply:
+  // pressing Start is one only for the start screen's own draft (or no
+  // draft), whose computer nobody chose before. A placed draft already
+  // recorded its computer when it was placed.
+  if (key !== null) {
+    if (!draftTarget || draftTarget.auto === true) writeLastNewThreadMachine(key);
+    const started: StartedThread = {
+      machine: key,
+      host: input.host,
+      workspace: input.workspacePath,
+      chat: input.chat === true,
+      ...(draftTarget?.project ? { project: draftTarget.project } : {}),
+    };
+    for (const listener of [...threadStartedListeners]) listener(started);
+  }
   const tempId = `local-thread-${++localCounter}`;
   // Shown until the daemon names the thread; the prompt's own words win.
   const title = input.prompt.split("\n")[0]?.slice(0, 56) || i18n.t("sidebar:untitledThread");
@@ -6543,19 +6525,6 @@ async function runStart(
       );
       if (response.type === "thread_created") {
         reconcileCreatedThread(key, tempId, response.thread_id, response.summary);
-      }
-      // The next new thread starts on this computer too (ADR-115), and so
-      // does this project's (ADR-134), however the draft was opened.
-      if (key !== null) {
-        if (choice > lastMenuChoice) writeLastNewThreadMachine(key);
-        const started: StartedThread = {
-          machine: key,
-          host: input.host,
-          workspace: input.workspacePath,
-          chat: input.chat === true,
-          ...(draftTarget?.project ? { project: draftTarget.project } : {}),
-        };
-        for (const listener of [...threadStartedListeners]) listener(started);
       }
       return done();
     } catch (error) {

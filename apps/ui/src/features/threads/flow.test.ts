@@ -162,7 +162,6 @@ describe("planForward", () => {
     expect(getState().ui.newThreadPreset).toEqual({
       host: "host_a",
       workspace: "/work/api",
-      placed: expect.any(Number),
     });
   });
 
@@ -229,7 +228,6 @@ describe("planForward", () => {
         expect(getState().ui.newThreadPreset).toEqual({
           host: "host_a",
           workspace: "/work/api",
-          placed: expect.any(Number),
         });
       } finally {
         if (getState().ui.layout.closedProjects[key]) toggleProject(key);

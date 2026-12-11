@@ -554,7 +554,6 @@ describe("new-thread draft starts", () => {
     expect(getState().ui.newThreadPreset).toEqual({
       host: "draft_host",
       chat: true,
-      placed: expect.any(Number),
     });
 
     // Going anywhere else leaves the draft.
@@ -612,7 +611,6 @@ describe("new-thread draft starts", () => {
     expect(getState().ui.newThreadPreset).toEqual({
       host: "draft_host",
       workspace: "/tmp/other",
-      placed: expect.any(Number),
     });
   });
 

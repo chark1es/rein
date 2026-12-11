@@ -657,7 +657,6 @@ describe("every computer at once (ADR-115)", () => {
       workspace: "/work/api",
       project: "repo:example.com/api",
       machine: LAPTOP,
-      placed: expect.any(Number),
     });
     expect(laptop.requests.slice(before).some((body) => body.type === "list_threads")).toBe(false);
   });
@@ -718,7 +717,6 @@ describe("every computer at once (ADR-115)", () => {
       host: "host_desk",
       workspace: "/home/desk/api",
       machine: "local",
-      placed: expect.any(Number),
     });
     expect(store.machineInUse(state)).toBe(LAPTOP);
     store.closeNewThread();
@@ -756,7 +754,6 @@ describe("every computer at once (ADR-115)", () => {
       workspace: "/Users/lap/api",
       carry: "hello",
       machine: LAPTOP,
-      placed: expect.any(Number),
     });
   });
 
@@ -810,7 +807,6 @@ describe("every computer at once (ADR-115)", () => {
       host: "host_laptop",
       workspace: "/Users/lap/new",
       machine: LAPTOP,
-      placed: expect.any(Number),
     });
   });
 
@@ -969,6 +965,30 @@ describe("every computer at once (ADR-115)", () => {
     await settle();
     // While the desktop's start runs, the hosts menu chooses the laptop.
     store.bringMachineToFront(LAPTOP);
+    expect(window.localStorage.getItem("rein.machines.new-thread")).toBe(LAPTOP);
+    answer({ type: "ok" });
+    await started;
+    expect(window.localStorage.getItem("rein.machines.new-thread")).toBe(LAPTOP);
+  });
+
+  it("keeps a draft placed on another computer for new chats over a start that answers after it (ADR-134)", async () => {
+    const local = clientNamed("local");
+    let answer: (value: unknown) => void = () => undefined;
+    const request = local.request as ReturnType<typeof vi.fn<(body: Body) => Promise<unknown>>>;
+    const usual = request.getMockImplementation();
+    request.mockImplementation(async (body: Body) => {
+      if (body.type !== "create_thread") return usual?.(body);
+      local.requests.push(body);
+      return new Promise((resolve) => {
+        answer = resolve;
+      });
+    });
+    store.openNewThread({ host: "host_desk", workspace: "/home/desk/api" });
+    const started = store.startThread(draftStart("host_desk", "/home/desk/api", "local"));
+    await settle();
+    // While the desktop's start runs, a laptop project's New thread places a
+    // draft there: the newest choice of computer.
+    expect(store.openNewThread({ host: "host_laptop", workspace: "/Users/lap/api" })).toBe(true);
     expect(window.localStorage.getItem("rein.machines.new-thread")).toBe(LAPTOP);
     answer({ type: "ok" });
     await started;
