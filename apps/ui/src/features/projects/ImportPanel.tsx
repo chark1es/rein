@@ -18,7 +18,6 @@ import {
   selectAllImportProjects,
   selectNoImportProjects,
   setReviewAll,
-  startImport,
   toggleImportProject,
   useImportState,
   visibleProjects,
@@ -224,9 +223,4 @@ export function ImportPanel({ machine }: { machine: MachineKey }) {
       ) : null}
     </div>
   );
-}
-
-/** Runs the checked imports on the computer the pane shows, the dialog's. */
-export async function submitImport(): Promise<void> {
-  await startImport();
 }

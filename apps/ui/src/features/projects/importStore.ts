@@ -44,9 +44,9 @@ export type ImportState = {
   starting: boolean;
   /**
    * The computer the scan, selection and progress above are (ADR-134): the
-   * Add project dialog's, captured when its scan starts. Every request and
-   * the list refresh after a run go to it; a scan of another computer
-   * replaces all of it, never mixes with it.
+   * Add project dialog's, captured when its scan starts. Every request goes
+   * to it; a scan of another computer replaces all of it, never mixes with
+   * it.
    */
   machine: MachineKey | null;
 };

@@ -150,18 +150,18 @@ vi.mock("./store", () => ({
   browseDirectories: projectsStore.browseDirectories,
 }));
 
+const imports = vi.hoisted(() => ({ startImport: vi.fn(async () => {}) }));
+
 vi.mock("./importStore", () => ({
   useImportState: (selector: (state: typeof importState) => unknown) => selector(importState),
   detachImport: vi.fn(),
+  startImport: imports.startImport,
 }));
-
-const importPanel = vi.hoisted(() => ({ submitImport: vi.fn(async () => {}) }));
 
 vi.mock("./ImportPanel", () => ({
   ImportPanel: ({ machine }: { machine: string }) => (
     <div data-testid="import-panel" data-machine={machine} />
   ),
-  submitImport: importPanel.submitImport,
 }));
 
 import {
@@ -207,18 +207,18 @@ describe("AddProjectDialog", () => {
       fireEvent.click(screen.getByRole("radio", { name: /Import/ }));
       expect(screen.getByTestId("import-panel").dataset.machine).toBe("mac");
       fireEvent.click(screen.getByRole("button", { name: "Import 1 project" }));
-      await waitFor(() => expect(importPanel.submitImport).toHaveBeenCalledTimes(1));
+      await waitFor(() => expect(imports.startImport).toHaveBeenCalledTimes(1));
 
       // The dialog moves to the Studio: its pane reads the Studio, and the
       // Mac's checked project is not the Studio's to import.
-      importPanel.submitImport.mockClear();
+      imports.startImport.mockClear();
       appState.focus = "studio";
       view.rerender(<AddProjectDialog />);
       expect(screen.getByTestId("import-panel").dataset.machine).toBe("studio");
       const button = screen.getByRole("button", { name: "Import" }) as HTMLButtonElement;
       expect(button.disabled).toBe(true);
       fireEvent.click(button);
-      expect(importPanel.submitImport).not.toHaveBeenCalled();
+      expect(imports.startImport).not.toHaveBeenCalled();
     } finally {
       Object.assign(importState, before);
       Object.assign(appState, beforeApp);

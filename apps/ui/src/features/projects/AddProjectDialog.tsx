@@ -50,8 +50,8 @@ import {
   startClone,
   useClones,
 } from "./cloneStore";
-import { ImportPanel, submitImport } from "./ImportPanel";
-import { detachImport, useImportState } from "./importStore";
+import { ImportPanel } from "./ImportPanel";
+import { detachImport, startImport, useImportState } from "./importStore";
 import { addProject, browseDirectories, shortPath, useProjects } from "./store";
 
 type Mode = "open" | "new" | "clone" | "import";
@@ -381,7 +381,7 @@ export function AddProjectDialog() {
   const submit = async () => {
     if (mode === "import") {
       if (!ready) return;
-      await submitImport();
+      await startImport();
       return;
     }
     if (mode === "clone") {
