@@ -366,12 +366,11 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - name: Read the pinned wasm-bindgen CLI version
-        id: wasm-version
-        run: echo "version=$(scripts/wasm.sh version)" >> "${GITHUB_OUTPUT}"
-      - uses: taiki-e/install-action@cfdb7ed4ccc7c7dce37759eae89dc5674b469b39 # v2.90.3
-        with:
-          tool: wasm-bindgen-cli@${{ steps.wasm-version.outputs.version }}
+      # Built from source on purpose: the prebuilt release binary of the same
+      # version emits different bytes, so the committed wasm would never match.
+      # rust-cache keeps ~/.cargo/bin, so a warm run skips the build.
+      - name: Install the pinned wasm-bindgen CLI
+        run: cargo install wasm-bindgen-cli --version "$(scripts/wasm.sh version)" --locked
       - run: scripts/wasm.sh check
 
   ui:
