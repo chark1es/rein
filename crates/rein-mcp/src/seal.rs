@@ -24,7 +24,7 @@
 //! which knows every public key, can neither read a packet nor forge one.
 //!
 //! The associated data binds the packet to the account, the server, the
-//! definition revision and version, the sender and the recipient. A packet
+//! definition revision, version and edit, the sender and the recipient. A packet
 //! moved to another server, another machine, another account or another
 //! revision fails to open; a revision older than the one a machine holds is
 //! refused by the caller ([`crate::sync`]), so an old packet cannot roll a
@@ -63,6 +63,8 @@ pub struct SealContext<'a> {
     pub revision: i64,
     /// The definition version the values belong to.
     pub version: &'a str,
+    /// The edit the values belong to (ADR-136 rule 2).
+    pub edit_id: &'a str,
     /// The sealing machine's connect device id.
     pub sender_device_id: &'a str,
     /// The opening machine's connect device id.
@@ -80,6 +82,7 @@ impl SealContext<'_> {
             self.server_id.as_bytes(),
             &self.revision.to_be_bytes(),
             self.version.as_bytes(),
+            self.edit_id.as_bytes(),
             self.sender_device_id.as_bytes(),
             self.recipient_device_id.as_bytes(),
         ] {
@@ -249,6 +252,7 @@ mod tests {
             server_id: "srv_1",
             revision,
             version: "v1",
+            edit_id: "edit-1",
             sender_device_id: "dev-a",
             recipient_device_id: recipient,
         }
@@ -345,6 +349,11 @@ mod tests {
         let mut version = context("dev-b", 3);
         version.version = "v2";
         assert!(open(&recipient, &sender_public, &version, &sealed).is_err());
+        // Another edit at the same revision and version (two machines that
+        // rotated one token): it does not pass as the stored one.
+        let mut edit = context("dev-b", 3);
+        edit.edit_id = "edit-2";
+        assert!(open(&recipient, &sender_public, &edit, &sealed).is_err());
         // A flipped ciphertext byte.
         let mut tampered = sealed.clone();
         let last = tampered.len() - 1;

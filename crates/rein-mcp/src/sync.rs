@@ -56,7 +56,7 @@ use crate::names;
 use crate::registry::{RegistryError, ServerRecord, SqliteRegistry, StoredSecret, StoredTransport};
 use crate::seal::{self, SealContext};
 use crate::secrets::{SecretError, secret_id};
-use crate::sync_store::{ConflictRow, Meta, SyncStore};
+use crate::sync_store::{ConflictRow, Meta, SyncStore, new_edit};
 
 /// How long after a change here the daemon waits before syncing, so a burst
 /// of changes goes out once.
@@ -167,6 +167,7 @@ pub trait McpSyncApi: Send + Sync {
 #[derive(Serialize, Deserialize)]
 struct PacketBody {
     version: String,
+    edit_id: String,
     values: BTreeMap<String, String>,
 }
 
@@ -277,6 +278,21 @@ fn rekeyed(record: &ServerRecord, server_id: &str, prefix: Option<&str>) -> Serv
         transport,
         ..record.clone()
     }
+}
+
+/// A packet opened for this machine: one server's values at one edit.
+struct Opened {
+    revision: i64,
+    version: String,
+    edit_id: String,
+    values: BTreeMap<String, String>,
+}
+
+/// The edit id an unsent change goes out as: the one recorded with the
+/// change, so a retried push is the same edit.
+fn edit_of(meta: Option<&Meta>) -> String {
+    meta.and_then(|meta| meta.local_edit.clone())
+        .unwrap_or_else(new_edit)
 }
 
 /// What a sync read before it went to the network.
@@ -774,8 +790,32 @@ impl McpSync {
         // sync row yet: it is new to the account, and goes out as such.
         let known = self.store.metas().await?;
         for record in &records {
-            if !known.contains_key(&record.id) {
-                self.store.mark_changed(&record.id, false).await?;
+            match known.get(&record.id) {
+                None => self.store.mark_changed(&record.id, false).await?,
+                // Due to go out without an edit id of its own yet: it gets
+                // one now, kept until the push is answered, so a retried
+                // push is the same edit.
+                Some(meta)
+                    if (meta.changed > 0 || meta.revision == 0) && meta.local_edit.is_none() =>
+                {
+                    self.store
+                        .put_meta(&Meta {
+                            local_edit: Some(new_edit()),
+                            ..meta.clone()
+                        })
+                        .await?;
+                }
+                Some(_) => {}
+            }
+        }
+        for meta in known.values() {
+            if meta.deleted && meta.changed > 0 && meta.local_edit.is_none() {
+                self.store
+                    .put_meta(&Meta {
+                        local_edit: Some(new_edit()),
+                        ..meta.clone()
+                    })
+                    .await?;
             }
         }
         let metas = self.store.metas().await?;
@@ -806,6 +846,7 @@ impl McpSync {
                 name: record.name.clone(),
                 revision,
                 version: version.clone(),
+                edit_id: edit_of(meta),
                 definition: Some(definition),
                 deleted: false,
                 updated_at: record.updated_at,
@@ -835,6 +876,7 @@ impl McpSync {
                 name: String::new(),
                 revision: meta.revision + 1,
                 version: version_of(&meta.server_id, None),
+                edit_id: edit_of(Some(meta)),
                 definition: None,
                 deleted: true,
                 updated_at: Utc::now(),
@@ -864,6 +906,7 @@ impl McpSync {
             };
             if meta.revision != need.revision
                 || meta.version != need.version
+                || meta.edit_id != need.edit_id
                 || meta.changed > 0
                 || meta.held
                 || meta.deleted
@@ -881,6 +924,7 @@ impl McpSync {
                 name: record.name.clone(),
                 revision: meta.revision,
                 version: meta.version.clone(),
+                edit_id: meta.edit_id.clone(),
                 definition: None,
                 deleted: false,
                 updated_at: record.updated_at,
@@ -908,6 +952,7 @@ impl McpSync {
     ) -> Result<McpSealedPacket, SyncError> {
         let body = serde_json::to_vec(&PacketBody {
             version: entry.version.clone(),
+            edit_id: entry.edit_id.clone(),
             values: values.clone(),
         })?;
         let context = SealContext {
@@ -915,6 +960,7 @@ impl McpSync {
             server_id: &entry.server_id,
             revision: entry.revision,
             version: &entry.version,
+            edit_id: &entry.edit_id,
             sender_device_id: &account.device_id,
             recipient_device_id: &device.device_id,
         };
@@ -924,6 +970,7 @@ impl McpSync {
             server_id: entry.server_id.clone(),
             revision: entry.revision,
             version: entry.version.clone(),
+            edit_id: entry.edit_id.clone(),
             recipient_device_id: device.device_id.clone(),
             sender_device_id: account.device_id.clone(),
             sealed: URL_SAFE_NO_PAD.encode(sealed),
@@ -937,34 +984,35 @@ impl McpSync {
         push: &McpSyncPushResponse,
     ) -> Result<(), SyncError> {
         for ack in &push.acks {
-            let Some(entry) = prepared
-                .entries
-                .iter()
-                .find(|entry| entry.server_id == ack.server_id && entry.revision == ack.revision)
-            else {
+            let Some(entry) = prepared.entries.iter().find(|entry| {
+                entry.server_id == ack.server_id
+                    && entry.revision == ack.revision
+                    && entry.edit_id == ack.edit_id
+            }) else {
                 continue;
             };
             let Some(meta) = self.store.meta(&entry.server_id).await? else {
                 continue;
             };
             let snapshot = prepared.changed.get(&entry.server_id).copied().unwrap_or(0);
-            // A change made here while the push was out still goes.
-            let changed = if meta.changed == snapshot {
-                0
+            // A change made here while the push was out still goes, as its
+            // own edit.
+            let (changed, local_edit) = if meta.changed == snapshot {
+                (0, None)
             } else {
-                meta.changed
+                (meta.changed, meta.local_edit.clone())
             };
             if ack.accepted {
-                // rein-connect already had this very definition (a machine
-                // signing in again): it says at which revision.
-                let revision = ack.stored_revision.unwrap_or(entry.revision);
+                // Stored, or this very edit was already (a retried push).
                 self.store
                     .put_meta(&Meta {
                         server_id: entry.server_id.clone(),
-                        revision,
+                        revision: entry.revision,
                         version: entry.version.clone(),
+                        edit_id: entry.edit_id.clone(),
                         deleted: entry.deleted,
                         changed,
+                        local_edit,
                         held: false,
                         from_device: Some(prepared.account.device_id.clone()),
                     })
@@ -982,6 +1030,7 @@ impl McpSync {
                     self.store
                         .put_meta(&Meta {
                             changed,
+                            local_edit,
                             deleted: false,
                             ..meta
                         })
@@ -1074,8 +1123,10 @@ impl McpSync {
                     server_id: other.clone(),
                     revision: ack.stored_revision.unwrap_or(1),
                     version: entry.version.clone(),
+                    edit_id: String::new(),
                     deleted: false,
                     changed: 0,
+                    local_edit: None,
                     held: false,
                     from_device: None,
                 })
@@ -1137,8 +1188,10 @@ impl McpSync {
                         server_id: entry.server_id.clone(),
                         revision: entry.revision,
                         version: entry.version.clone(),
+                        edit_id: entry.edit_id.clone(),
                         deleted: true,
                         changed: 0,
+                        local_edit: None,
                         held: false,
                         from_device: entry.updated_by.clone(),
                     })
@@ -1176,7 +1229,7 @@ impl McpSync {
         &self,
         prepared: &Prepared,
         packets: &[McpSealedPacket],
-    ) -> BTreeMap<String, (i64, String, BTreeMap<String, String>)> {
+    ) -> BTreeMap<String, Opened> {
         let mut opened = BTreeMap::new();
         for packet in packets {
             if packet.recipient_device_id != prepared.account.device_id {
@@ -1193,6 +1246,7 @@ impl McpSync {
                 server_id: &packet.server_id,
                 revision: packet.revision,
                 version: &packet.version,
+                edit_id: &packet.edit_id,
                 sender_device_id: &packet.sender_device_id,
                 recipient_device_id: &prepared.account.device_id,
             };
@@ -1205,16 +1259,21 @@ impl McpSync {
             let Ok(body) = serde_json::from_slice::<PacketBody>(&plaintext) else {
                 continue;
             };
-            if body.version != packet.version {
+            if body.version != packet.version || body.edit_id != packet.edit_id {
                 continue;
             }
             let newer = opened
                 .get(&packet.server_id)
-                .is_none_or(|(revision, _, _)| *revision < packet.revision);
+                .is_none_or(|held: &Opened| held.revision < packet.revision);
             if newer {
                 opened.insert(
                     packet.server_id.clone(),
-                    (packet.revision, packet.version.clone(), body.values),
+                    Opened {
+                        revision: packet.revision,
+                        version: packet.version.clone(),
+                        edit_id: packet.edit_id.clone(),
+                        values: body.values,
+                    },
                 );
             }
         }
@@ -1227,7 +1286,7 @@ impl McpSync {
     /// one in.
     async fn settle(
         &self,
-        opened: &BTreeMap<String, (i64, String, BTreeMap<String, String>)>,
+        opened: &BTreeMap<String, Opened>,
     ) -> Result<(), SyncError> {
         loop {
             let mut progress = false;
@@ -1259,12 +1318,18 @@ impl McpSync {
                 {
                     continue;
                 }
-                let Some((revision, version, values)) = opened.get(&server_id) else {
+                let Some(packet) = opened.get(&server_id) else {
                     continue;
                 };
-                if *revision != entry.revision || *version != entry.version {
+                // Exactly this revision, version and edit: an edit that lost
+                // (the same definition with another token) never applies.
+                if packet.revision != entry.revision
+                    || packet.version != entry.version
+                    || packet.edit_id != entry.edit_id
+                {
                     continue;
                 }
+                let values = &packet.values;
                 if version_of(&server_id, Some(definition)) != entry.version {
                     continue;
                 }
@@ -1282,8 +1347,10 @@ impl McpSync {
                         server_id: server_id.clone(),
                         revision: entry.revision,
                         version: entry.version.clone(),
+                        edit_id: entry.edit_id.clone(),
                         deleted: false,
                         changed: 0,
+                        local_edit: None,
                         held: false,
                         from_device: entry.updated_by.clone(),
                     })
@@ -1439,8 +1506,10 @@ impl McpSync {
                         server_id: other,
                         revision,
                         version: String::new(),
+                        edit_id: String::new(),
                         deleted: false,
                         changed: 1,
+                        local_edit: Some(new_edit()),
                         held: false,
                         from_device: None,
                     })
@@ -1468,8 +1537,10 @@ impl McpSync {
                         server_id: local,
                         revision: 0,
                         version: String::new(),
+                        edit_id: String::new(),
                         deleted: false,
                         changed: 1,
+                        local_edit: Some(new_edit()),
                         held: false,
                         from_device: None,
                     })
@@ -1521,8 +1592,13 @@ impl McpSync {
                         server_id: conflict.server_id.clone(),
                         revision,
                         version: String::new(),
+                        edit_id: meta
+                            .as_ref()
+                            .map(|meta| meta.edit_id.clone())
+                            .unwrap_or_default(),
                         deleted: false,
-                        changed: meta.map_or(1, |meta| meta.changed + 1),
+                        changed: meta.as_ref().map_or(1, |meta| meta.changed + 1),
+                        local_edit: Some(new_edit()),
                         held: false,
                         from_device: None,
                     })

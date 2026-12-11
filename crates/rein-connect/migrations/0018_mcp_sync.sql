@@ -8,7 +8,7 @@
 -- other machine's X25519 key, and connect holds no key that opens it.
 --
 -- Revisions grow by one with every change: connect stores a push only when
--- it is newer than what it has. One live name per account, so two machines
+-- it is newer than what it has, and each revision names the edit it is. One live name per account, so two machines
 -- that both had a server called `github` meet as a name conflict instead of
 -- two servers fighting over one tool namespace.
 
@@ -23,6 +23,9 @@ CREATE TABLE IF NOT EXISTS mcp_sync_entries (
     name              TEXT NOT NULL,
     revision          BIGINT NOT NULL,
     version           TEXT NOT NULL,
+    -- The edit this revision is (ADR-136 rule 2): two machines that make
+    -- the same definition (rotating one token) are still two edits.
+    edit_id           TEXT NOT NULL,
     deleted           BOOLEAN NOT NULL DEFAULT false,
     dek_nonce         BYTEA NOT NULL,
     wrapped_dek       BYTEA NOT NULL,
@@ -49,6 +52,7 @@ CREATE TABLE IF NOT EXISTS mcp_sync_packets (
     sender_device_id    UUID NOT NULL REFERENCES devices (id) ON DELETE CASCADE,
     revision            BIGINT NOT NULL,
     version             TEXT NOT NULL,
+    edit_id             TEXT NOT NULL,
     sealed              BYTEA NOT NULL,
     sync_seq            BIGINT NOT NULL,
     created_at          TIMESTAMPTZ NOT NULL DEFAULT now(),

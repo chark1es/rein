@@ -42,6 +42,7 @@ struct EntryRow {
     name: String,
     revision: i64,
     version: String,
+    edit_id: String,
     deleted: bool,
     dek_nonce: Vec<u8>,
     wrapped_dek: Vec<u8>,
@@ -59,6 +60,7 @@ struct PacketRow {
     sender_device_id: Uuid,
     revision: i64,
     version: String,
+    edit_id: String,
     sealed: Vec<u8>,
     sync_seq: i64,
 }
@@ -79,12 +81,23 @@ fn require_daemon(authed: &Authed) -> Result<()> {
     }
 }
 
+/// An edit id: 1-64 characters, no surrounding space.
+fn valid_edit(edit_id: &str) -> bool {
+    !edit_id.is_empty() && edit_id.len() <= 64 && edit_id.trim() == edit_id
+}
+
 fn validate(entry: &McpSyncEntry) -> Result<()> {
     let id = entry.server_id.trim();
     if id.is_empty() || id.len() > 128 || id != entry.server_id {
         return Err(AppError::bad_request(
             "mcp_server_id_invalid",
             "a server id must be 1-128 characters",
+        ));
+    }
+    if !valid_edit(&entry.edit_id) {
+        return Err(AppError::bad_request(
+            "mcp_edit_invalid",
+            "an edit id must be 1-64 characters",
         ));
     }
     if entry.revision < 1 {
@@ -268,6 +281,7 @@ async fn push_entry(
     let ack = |accepted: bool| McpSyncAck {
         server_id: entry.server_id.clone(),
         revision: entry.revision,
+        edit_id: entry.edit_id.clone(),
         accepted,
         refusal: None,
         stored_revision: None,
@@ -275,20 +289,22 @@ async fn push_entry(
         stored_version: None,
     };
     let stored = sqlx::query_as::<_, (i64, String)>(
-        "SELECT revision, version FROM mcp_sync_entries
+        "SELECT revision, edit_id FROM mcp_sync_entries
           WHERE user_id = $1 AND server_id = $2 FOR UPDATE",
     )
     .bind(user_id)
     .bind(&entry.server_id)
     .fetch_optional(&mut **tx)
     .await?;
-    if let Some((stored_revision, stored_version)) = stored
+    if let Some((stored_revision, stored_edit)) = stored
         && entry.revision <= stored_revision
     {
-        // The very same definition is already stored (a machine that signed
-        // in again pushes what it has): nothing to store, and the answer
-        // says at which revision. Anything else lost to a newer change.
-        let same = stored_version == entry.version;
+        // This very edit is already stored (a push whose answer was lost,
+        // sent again): nothing to store. Any other edit lost to a newer
+        // change, even one with the same definition: two machines rotating
+        // one token are two edits, and only one of them is the revision
+        // (ADR-136 rule 2).
+        let same = stored_revision == entry.revision && stored_edit == entry.edit_id;
         return Ok((
             McpSyncAck {
                 refusal: (!same).then_some(McpSyncRefusal::Stale),
@@ -325,11 +341,12 @@ async fn push_entry(
     sqlx::query(
         "INSERT INTO mcp_sync_entries
             (user_id, server_id, name, revision, version, deleted, dek_nonce, wrapped_dek,
-             nonce, ciphertext, updated_at, updated_by_device, sync_seq, server_updated_at)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13, now())
+             nonce, ciphertext, updated_at, updated_by_device, sync_seq, edit_id,
+             server_updated_at)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14, now())
          ON CONFLICT (user_id, server_id) DO UPDATE SET
             name = excluded.name, revision = excluded.revision, version = excluded.version,
-            deleted = excluded.deleted, dek_nonce = excluded.dek_nonce,
+            edit_id = excluded.edit_id, deleted = excluded.deleted, dek_nonce = excluded.dek_nonce,
             wrapped_dek = excluded.wrapped_dek, nonce = excluded.nonce,
             ciphertext = excluded.ciphertext, updated_at = excluded.updated_at,
             updated_by_device = excluded.updated_by_device, sync_seq = excluded.sync_seq,
@@ -348,6 +365,7 @@ async fn push_entry(
     .bind(entry.updated_at)
     .bind(device_id)
     .bind(seq)
+    .bind(&entry.edit_id)
     .execute(&mut **tx)
     .await?;
     // Packets of an older revision are of no use to anyone now.
@@ -388,13 +406,14 @@ async fn push_packet(
         "SELECT EXISTS (
             SELECT 1 FROM mcp_sync_entries
              WHERE user_id = $1 AND server_id = $2 AND revision = $3 AND version = $4
-               AND NOT deleted
+               AND edit_id = $5 AND NOT deleted
              FOR SHARE)",
     )
     .bind(user_id)
     .bind(&packet.server_id)
     .bind(packet.revision)
     .bind(&packet.version)
+    .bind(&packet.edit_id)
     .fetch_one(&mut **tx)
     .await?;
     let approved = sqlx::query_scalar::<_, bool>(
@@ -416,11 +435,11 @@ async fn push_packet(
     sqlx::query(
         "INSERT INTO mcp_sync_packets
             (user_id, server_id, recipient_device_id, sender_device_id, revision, version,
-             sealed, sync_seq)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8)
+             sealed, sync_seq, edit_id)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)
          ON CONFLICT (user_id, server_id, recipient_device_id) DO UPDATE SET
             sender_device_id = excluded.sender_device_id, revision = excluded.revision,
-            version = excluded.version, sealed = excluded.sealed,
+            version = excluded.version, edit_id = excluded.edit_id, sealed = excluded.sealed,
             sync_seq = excluded.sync_seq, created_at = now()",
     )
     .bind(user_id)
@@ -431,6 +450,7 @@ async fn push_packet(
     .bind(&packet.version)
     .bind(sealed)
     .bind(seq)
+    .bind(&packet.edit_id)
     .execute(&mut **tx)
     .await?;
     Ok(true)
@@ -474,8 +494,8 @@ pub(crate) async fn pull(
             .fetch_optional(&mut *tx)
             .await?;
     let rows = sqlx::query_as::<_, EntryRow>(
-        "SELECT server_id, name, revision, version, deleted, dek_nonce, wrapped_dek, nonce,
-                ciphertext, updated_at, updated_by_device, sync_seq
+        "SELECT server_id, name, revision, version, edit_id, deleted, dek_nonce, wrapped_dek,
+                nonce, ciphertext, updated_at, updated_by_device, sync_seq
            FROM mcp_sync_entries
           WHERE user_id = $1 AND ($2::bigint IS NULL OR sync_seq > $2)
           ORDER BY sync_seq",
@@ -486,11 +506,11 @@ pub(crate) async fn pull(
     .await?;
     let packets = sqlx::query_as::<_, PacketRow>(
         "SELECT p.server_id, p.recipient_device_id, p.sender_device_id, p.revision, p.version,
-                p.sealed, p.sync_seq
+                p.edit_id, p.sealed, p.sync_seq
            FROM mcp_sync_packets p
            JOIN mcp_sync_entries e ON e.user_id = p.user_id AND e.server_id = p.server_id
           WHERE p.user_id = $1 AND p.recipient_device_id = $2
-            AND p.revision = e.revision AND NOT e.deleted
+            AND p.revision = e.revision AND p.edit_id = e.edit_id AND NOT e.deleted
             AND ($3::bigint IS NULL OR p.sync_seq > $3 OR p.server_id = ANY($4))
           ORDER BY p.sync_seq",
     )
@@ -500,8 +520,8 @@ pub(crate) async fn pull(
     .bind(&waiting)
     .fetch_all(&mut *tx)
     .await?;
-    let needs = sqlx::query_as::<_, (String, i64, String, Uuid)>(
-        "SELECT e.server_id, e.revision, e.version, d.id
+    let needs = sqlx::query_as::<_, (String, i64, String, String, Uuid)>(
+        "SELECT e.server_id, e.revision, e.version, e.edit_id, d.id
            FROM mcp_sync_entries e
            JOIN devices d ON d.user_id = e.user_id AND d.kind = 'daemon'
                 AND d.revoked_at IS NULL AND d.noise_static_public_key IS NOT NULL
@@ -511,7 +531,8 @@ pub(crate) async fn pull(
             AND NOT EXISTS (
                 SELECT 1 FROM mcp_sync_packets p
                  WHERE p.user_id = e.user_id AND p.server_id = e.server_id
-                   AND p.recipient_device_id = d.id AND p.revision = e.revision)
+                   AND p.recipient_device_id = d.id AND p.revision = e.revision
+                   AND p.edit_id = e.edit_id)
           ORDER BY e.server_id, d.id",
     )
     .bind(user_id)
@@ -522,7 +543,7 @@ pub(crate) async fn pull(
     // missed a revision): tell the others, so one that holds them seals
     // them for it now rather than at its next timed sync.
     let own = authed.device.id;
-    if needs.iter().any(|(_, _, _, recipient)| *recipient == own) {
+    if needs.iter().any(|(_, _, _, _, recipient)| *recipient == own) {
         announce_library_change(&state, user_id, Some(own), LibrarySyncKind::Mcp, None, None);
     }
 
@@ -552,6 +573,7 @@ pub(crate) async fn pull(
             name: row.name,
             revision: row.revision,
             version: row.version,
+            edit_id: row.edit_id,
             definition: if row.deleted { None } else { definition },
             deleted: row.deleted,
             updated_at: row.updated_at,
@@ -566,6 +588,7 @@ pub(crate) async fn pull(
                 server_id: packet.server_id,
                 revision: packet.revision,
                 version: packet.version,
+                edit_id: packet.edit_id,
                 recipient_device_id: packet.recipient_device_id.to_string(),
                 sender_device_id: packet.sender_device_id.to_string(),
                 sealed: URL_SAFE_NO_PAD.encode(packet.sealed),
@@ -573,10 +596,11 @@ pub(crate) async fn pull(
             .collect(),
         needs: needs
             .into_iter()
-            .map(|(server_id, revision, version, recipient)| McpPacketNeed {
+            .map(|(server_id, revision, version, edit_id, recipient)| McpPacketNeed {
                 server_id,
                 revision,
                 version,
+                edit_id,
                 recipient_device_id: recipient.to_string(),
             })
             .collect(),

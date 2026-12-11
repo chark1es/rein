@@ -68,6 +68,12 @@ pub struct McpSyncEntry {
     pub revision: i64,
     /// BLAKE3 of the canonical definition (or of the tombstone).
     pub version: String,
+    /// The edit this revision is: an opaque id the writing machine makes for
+    /// every change it pushes, definition or secret values alike. Two edits
+    /// with the same definition (two machines rotating one token) are still
+    /// two edits, so rein-connect stores one and refuses the other as stale,
+    /// and packets and acks name the edit they belong to (ADR-136 rule 2).
+    pub edit_id: String,
     /// The definition; `None` for a tombstone.
     #[serde(default)]
     pub definition: Option<McpSyncDefinition>,
@@ -91,6 +97,8 @@ pub struct McpSealedPacket {
     pub revision: i64,
     /// The definition version the values belong to.
     pub version: String,
+    /// The edit the values belong to.
+    pub edit_id: String,
     /// Connect device id of the machine that can open it.
     pub recipient_device_id: String,
     /// Connect device id of the machine that sealed it. rein-connect sets it
@@ -117,8 +125,8 @@ pub struct McpSyncPush {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum McpSyncRefusal {
-    /// rein-connect already has this revision or a newer one, with other
-    /// content: another machine changed the server first.
+    /// rein-connect already has this revision or a newer one from another
+    /// edit: another machine changed the server first.
     Stale,
     /// Another synced server already has this name.
     NameTaken,
@@ -131,6 +139,8 @@ pub struct McpSyncAck {
     pub server_id: String,
     /// The pushed revision.
     pub revision: i64,
+    /// The pushed edit.
+    pub edit_id: String,
     /// Stored.
     pub accepted: bool,
     /// Why not, when refused.
@@ -183,6 +193,8 @@ pub struct McpPacketNeed {
     pub revision: i64,
     /// The server's current version.
     pub version: String,
+    /// The edit of the server's current revision.
+    pub edit_id: String,
     /// The machine (its daemon's connect device id) that lacks it.
     pub recipient_device_id: String,
 }

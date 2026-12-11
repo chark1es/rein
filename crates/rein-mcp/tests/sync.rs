@@ -55,10 +55,11 @@ impl Relay {
             if let Some(stored) = &stored
                 && entry.revision <= stored.revision
             {
-                let same = stored.version == entry.version;
+                let same = stored.revision == entry.revision && stored.edit_id == entry.edit_id;
                 acks.push(McpSyncAck {
                     server_id: entry.server_id.clone(),
                     revision: entry.revision,
+                    edit_id: entry.edit_id.clone(),
                     accepted: same,
                     refusal: (!same).then_some(McpSyncRefusal::Stale),
                     stored_revision: Some(stored.revision),
@@ -75,6 +76,7 @@ impl Relay {
                 acks.push(McpSyncAck {
                     server_id: entry.server_id.clone(),
                     revision: entry.revision,
+                    edit_id: entry.edit_id.clone(),
                     accepted: false,
                     refusal: Some(McpSyncRefusal::NameTaken),
                     stored_revision: Some(other.revision),
@@ -88,6 +90,7 @@ impl Relay {
             acks.push(McpSyncAck {
                 server_id: entry.server_id.clone(),
                 revision: entry.revision,
+                edit_id: entry.edit_id.clone(),
                 accepted: true,
                 refusal: None,
                 stored_revision: None,
@@ -108,6 +111,7 @@ impl Relay {
                 !entry.deleted
                     && entry.revision == packet.revision
                     && entry.version == packet.version
+                    && entry.edit_id == packet.edit_id
             });
             if !fits || !self.devices.contains_key(&packet.recipient_device_id) {
                 continue;
@@ -165,12 +169,15 @@ impl Relay {
                 let has = self
                     .packets
                     .get(&(entry.server_id.clone(), recipient.clone()))
-                    .is_some_and(|(packet, _)| packet.revision == entry.revision);
+                    .is_some_and(|(packet, _)| {
+                        packet.revision == entry.revision && packet.edit_id == entry.edit_id
+                    });
                 if !has {
                     needs.push(McpPacketNeed {
                         server_id: entry.server_id.clone(),
                         revision: entry.revision,
                         version: entry.version.clone(),
+                        edit_id: entry.edit_id.clone(),
                         recipient_device_id: recipient.clone(),
                     });
                 }
@@ -698,5 +705,64 @@ async fn servers_from_before_sync_go_out_once_and_settle() {
     assert_eq!(
         a.hub.registry().get("github").await.unwrap().unwrap().id,
         b.hub.registry().get("github").await.unwrap().unwrap().id
+    );
+}
+
+/// Rule 2 (ADR-136): two machines rotate one server's token at once. The
+/// definition is the same, so its version is too; they are still two edits.
+/// rein-connect stores the first as the revision and refuses the second as
+/// stale, the second machine keeps its token as a conflict, and every
+/// machine ends with the same token: the one that won.
+#[tokio::test]
+async fn two_token_only_edits_at_once_are_two_edits_and_one_wins_everywhere() {
+    let relay = relay();
+    let a = machine(&relay, "dev-a").await;
+    let b = machine(&relay, "dev-b").await;
+    let c = machine(&relay, "dev-c").await;
+    a.hub
+        .upsert(server("github", "npx", Some(token("one"))))
+        .await
+        .unwrap();
+    a.sync.sync_now().await;
+    b.sync.sync_now().await;
+    c.sync.sync_now().await;
+    assert_eq!(value_of(&b, "github").await, Some(token("one")));
+    assert_eq!(value_of(&c, "github").await, Some(token("one")));
+
+    // B and C both rotate the token, nothing else, before either syncs.
+    b.hub
+        .upsert(server("github", "npx", Some(token("b"))))
+        .await
+        .unwrap();
+    c.hub
+        .upsert(server("github", "npx", Some(token("c"))))
+        .await
+        .unwrap();
+    b.sync.sync_now().await;
+    let status = c.sync.sync_now().await;
+    // C lost: its token is kept for the person, B's is in use.
+    assert_eq!(status.conflicts.len(), 1, "{status:?}");
+    assert_eq!(
+        status.conflicts[0].kind,
+        McpSyncConflictKind::ChangedElsewhere
+    );
+    for _ in 0..2 {
+        a.sync.sync_now().await;
+        b.sync.sync_now().await;
+        c.sync.sync_now().await;
+    }
+    assert_eq!(value_of(&a, "github").await, Some(token("b")));
+    assert_eq!(value_of(&b, "github").await, Some(token("b")));
+    assert_eq!(value_of(&c, "github").await, Some(token("b")));
+    // rein-connect holds one edit for the revision, and every packet
+    // stored for it belongs to that edit.
+    let relay = relay.lock().unwrap();
+    let (entry, _) = relay.entries.values().next().unwrap();
+    assert_eq!(entry.revision, 2);
+    assert!(
+        relay
+            .packets
+            .values()
+            .all(|(packet, _)| packet.edit_id == entry.edit_id)
     );
 }

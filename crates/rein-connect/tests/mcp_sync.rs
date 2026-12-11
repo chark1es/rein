@@ -396,8 +396,8 @@ async fn values_reach_only_the_accounts_machines_and_only_as_ciphertext() {
     // machine is not stored.
     assert_eq!(stranger.sync.sync_now().await.waiting, 0);
     assert!(stranger.hub.registry().list().await.unwrap().is_empty());
-    let entry_revision: (i64, String, String) = sqlx::query_as(
-        "SELECT revision, version, server_id FROM mcp_sync_entries WHERE user_id = $1",
+    let entry_revision: (i64, String, String, String) = sqlx::query_as(
+        "SELECT revision, version, server_id, edit_id FROM mcp_sync_entries WHERE user_id = $1",
     )
     .bind(user)
     .fetch_one(&pool)
@@ -420,6 +420,7 @@ async fn values_reach_only_the_accounts_machines_and_only_as_ciphertext() {
                         server_id: entry_revision.2,
                         revision: entry_revision.0,
                         version: entry_revision.1,
+                        edit_id: entry_revision.3,
                         recipient_device_id: stranger.api.actor.device_id.to_string(),
                         sender_device_id: String::new(),
                         sealed: "AAAA".into(),
@@ -522,6 +523,7 @@ async fn a_push_needs_the_switch_revision_and_commits_whole() {
             name: server_id.to_owned(),
             revision: 1,
             version: rein_protocol::McpSyncDefinition::version_of(server_id, Some(&definition)),
+            edit_id: format!("edit-{server_id}"),
             definition: Some(definition),
             deleted: false,
             updated_at: Utc::now(),
@@ -538,6 +540,7 @@ async fn a_push_needs_the_switch_revision_and_commits_whole() {
                     server_id: entry.server_id.clone(),
                     revision: entry.revision,
                     version: entry.version.clone(),
+                    edit_id: entry.edit_id.clone(),
                     recipient_device_id: b.api.actor.device_id.to_string(),
                     sender_device_id: String::new(),
                     sealed: "AAAA".into(),
@@ -677,4 +680,56 @@ async fn revoking_a_sender_gets_its_recipients_values_from_another_holder() {
     let status = b.sync.sync_now().await;
     assert_eq!(status.waiting, 0, "{status:?}");
     assert_eq!(value_of(&b, "github").await, Some(token("a")));
+}
+
+/// Rule 2 (ADR-136) on the real relay: two machines rotate one token at
+/// once. Same definition, two edits: the relay stores one, refuses the other
+/// as stale and keeps only packets of the edit it stored, so all three
+/// machines end with the same token.
+#[tokio::test]
+#[ignore = "requires REIN_TEST_DATABASE_URL (use ./scripts/test-connect.sh)"]
+async fn two_token_only_edits_are_two_edits_on_the_relay() {
+    let state = test_state().await;
+    let subject = format!("mcp-{}", Uuid::now_v7());
+    let a = machine(&state, &subject, "desk").await;
+    let b = machine(&state, &subject, "laptop").await;
+    let c = machine(&state, &subject, "tower").await;
+    trust_all(&[&a, &b, &c]).await;
+    a.hub.upsert(server("github", token("one"))).await.unwrap();
+    a.sync.sync_now().await;
+    b.sync.sync_now().await;
+    c.sync.sync_now().await;
+    assert_eq!(value_of(&c, "github").await, Some(token("one")));
+
+    b.hub.upsert(server("github", token("b"))).await.unwrap();
+    c.hub.upsert(server("github", token("c"))).await.unwrap();
+    b.sync.sync_now().await;
+    let status = c.sync.sync_now().await;
+    assert_eq!(status.conflicts.len(), 1, "{status:?}");
+    for _ in 0..2 {
+        a.sync.sync_now().await;
+        b.sync.sync_now().await;
+        c.sync.sync_now().await;
+    }
+    for machine in [&a, &b, &c] {
+        assert_eq!(value_of(machine, "github").await, Some(token("b")));
+    }
+    let pool = pool().await;
+    let user = a.api.actor.user_id;
+    let edits: Vec<(String,)> = sqlx::query_as(
+        "SELECT DISTINCT p.edit_id FROM mcp_sync_packets p
+           JOIN mcp_sync_entries e USING (user_id, server_id)
+          WHERE p.user_id = $1 AND p.revision = e.revision",
+    )
+    .bind(user)
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    let stored: String =
+        sqlx::query_scalar("SELECT edit_id FROM mcp_sync_entries WHERE user_id = $1")
+            .bind(user)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(edits, vec![(stored,)]);
 }

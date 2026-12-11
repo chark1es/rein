@@ -34,11 +34,17 @@ pub struct Meta {
     pub revision: i64,
     /// The version at that revision.
     pub version: String,
+    /// The edit that revision is (ADR-136 rule 2); empty when never synced.
+    pub edit_id: String,
     /// Removed (a tombstone).
     pub deleted: bool,
     /// Bumped by every change the person makes here; 0 when nothing is
     /// waiting to go out.
     pub changed: i64,
+    /// The edit id the unsent change goes out as: a new one for every
+    /// change, so a retried push of the same change is the same edit and a
+    /// later change is another.
+    pub local_edit: Option<String>,
     /// Kept back from sync by a name conflict until the person settles it.
     pub held: bool,
     /// The connect device that wrote the revision held.
@@ -63,6 +69,12 @@ pub struct ConflictRow {
     pub created_at: DateTime<Utc>,
 }
 
+/// A fresh edit id (ADR-136 rule 2): opaque, unique, made by the machine
+/// whose change it is.
+pub fn new_edit() -> String {
+    uuid::Uuid::now_v7().simple().to_string()
+}
+
 /// MCP sync's tables.
 #[derive(Clone)]
 pub struct SyncStore {
@@ -70,19 +82,45 @@ pub struct SyncStore {
 }
 
 const OWNER: &str = "owner";
+const SCHEMA: &str = "schema";
+/// The shape of the tables below. State from another shape (a build of
+/// this feature before it was released) is dropped, never adopted.
+const SCHEMA_VERSION: &str = "2";
+const TABLES: [&str; 4] = [
+    "mcp_sync_meta",
+    "mcp_sync_pending",
+    "mcp_sync_conflicts",
+    "mcp_sync_state",
+];
 const CURSOR: &str = "cursor";
 const PINS: &str = "pins";
 
 impl SyncStore {
     /// Opens the tables in the registry's database.
     pub async fn open(pool: SqlitePool) -> Result<Self, RegistryError> {
+        let schema: Option<String> = sqlx::query_scalar(
+            "SELECT value FROM mcp_sync_state WHERE key = 'schema' \
+             AND EXISTS (SELECT 1 FROM sqlite_master WHERE name = 'mcp_sync_state')",
+        )
+        .fetch_optional(&pool)
+        .await
+        .unwrap_or(None);
+        if schema.as_deref() != Some(SCHEMA_VERSION) {
+            for table in TABLES {
+                sqlx::query(&format!("DROP TABLE IF EXISTS {table}"))
+                    .execute(&pool)
+                    .await?;
+            }
+        }
         for statement in [
             "CREATE TABLE IF NOT EXISTS mcp_sync_meta (\
                 server_id TEXT PRIMARY KEY NOT NULL,\
                 revision INTEGER NOT NULL DEFAULT 0,\
                 version TEXT NOT NULL DEFAULT '',\
+                edit_id TEXT NOT NULL DEFAULT '',\
                 deleted INTEGER NOT NULL DEFAULT 0,\
                 changed INTEGER NOT NULL DEFAULT 0,\
+                local_edit TEXT,\
                 held INTEGER NOT NULL DEFAULT 0,\
                 from_device TEXT\
             )",
@@ -105,6 +143,14 @@ impl SyncStore {
         ] {
             sqlx::query(statement).execute(&pool).await?;
         }
+        sqlx::query(
+            "INSERT INTO mcp_sync_state (key, value) VALUES (?, ?) \
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        )
+        .bind(SCHEMA)
+        .bind(SCHEMA_VERSION)
+        .execute(&pool)
+        .await?;
         Ok(Self { pool })
     }
 
@@ -155,7 +201,7 @@ impl SyncStore {
         sqlx::query("DELETE FROM mcp_sync_conflicts WHERE kind = 'same_name'")
             .execute(&mut *tx)
             .await?;
-        sqlx::query("DELETE FROM mcp_sync_state")
+        sqlx::query("DELETE FROM mcp_sync_state WHERE key <> 'schema'")
             .execute(&mut *tx)
             .await?;
         if let Some(session) = session {
@@ -198,8 +244,10 @@ impl SyncStore {
             server_id: row.try_get("server_id")?,
             revision: row.try_get("revision")?,
             version: row.try_get("version")?,
+            edit_id: row.try_get("edit_id")?,
             deleted: row.try_get::<i64, _>("deleted")? != 0,
             changed: row.try_get("changed")?,
+            local_edit: row.try_get("local_edit")?,
             held: row.try_get::<i64, _>("held")? != 0,
             from_device: row.try_get("from_device")?,
         })
@@ -228,18 +276,22 @@ impl SyncStore {
     pub async fn put_meta(&self, meta: &Meta) -> Result<(), RegistryError> {
         sqlx::query(
             "INSERT INTO mcp_sync_meta \
-                (server_id, revision, version, deleted, changed, held, from_device) \
-             VALUES (?, ?, ?, ?, ?, ?, ?) \
+                (server_id, revision, version, edit_id, deleted, changed, local_edit, held, \
+                 from_device) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) \
              ON CONFLICT(server_id) DO UPDATE SET revision = excluded.revision, \
-                version = excluded.version, deleted = excluded.deleted, \
-                changed = excluded.changed, held = excluded.held, \
+                version = excluded.version, edit_id = excluded.edit_id, \
+                deleted = excluded.deleted, changed = excluded.changed, \
+                local_edit = excluded.local_edit, held = excluded.held, \
                 from_device = excluded.from_device",
         )
         .bind(&meta.server_id)
         .bind(meta.revision)
         .bind(&meta.version)
+        .bind(&meta.edit_id)
         .bind(i64::from(meta.deleted))
         .bind(meta.changed)
+        .bind(&meta.local_edit)
         .bind(i64::from(meta.held))
         .bind(&meta.from_device)
         .execute(&self.pool)
@@ -268,8 +320,10 @@ impl SyncStore {
                     server_id: server_id.to_owned(),
                     revision: 0,
                     version: String::new(),
+                    edit_id: String::new(),
                     deleted: false,
                     changed: 1,
+                    local_edit: Some(new_edit()),
                     held: false,
                     from_device: None,
                 })
@@ -279,6 +333,7 @@ impl SyncStore {
                 self.put_meta(&Meta {
                     deleted: removed,
                     changed: meta.changed + 1,
+                    local_edit: Some(new_edit()),
                     ..meta
                 })
                 .await
