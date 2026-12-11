@@ -12,6 +12,7 @@ import { useTranslation } from "react-i18next";
 import { Popover } from "@/components/common/Popover";
 import { Button } from "@/components/ui/button";
 import type { McpServerView, McpSyncConflict } from "@/gen";
+import { useIsPhone } from "@/hooks/use-media-query";
 import { useNow } from "@/hooks/use-now";
 import { formatRelativeTime, i18n } from "@/lib/i18n";
 import { navigate, useApp } from "@/lib/store/appStore";
@@ -187,13 +188,14 @@ const NO_CONFLICTS: McpSyncConflict[] = [];
 /** Conflicts sync found, each with what to keep. */
 export function McpSyncConflicts() {
   const conflicts = useMcp((state) => state.sync?.conflicts ?? NO_CONFLICTS);
+  const isPhone = useIsPhone();
   const { t } = useTranslation(["library"]);
   if (conflicts.length === 0) return null;
   return (
     <div className="q-sec" style={{ marginTop: 0 }}>
       <div className="q-sec-h">
         <h2>{t("mcp.sync.conflictsTitle")}</h2>
-        <span className="aside">{t("mcp.sync.conflictsAside")}</span>
+        {isPhone ? null : <span className="aside">{t("mcp.sync.conflictsAside")}</span>}
       </div>
       <div className="grid gap-2">
         {conflicts.map((conflict) => (

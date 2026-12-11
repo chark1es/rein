@@ -160,12 +160,14 @@ function matrixRows(server: McpServerView): MatrixRow[] {
       target: "harness",
       delivery: deliveryLabel(harness),
       enabled,
-      note: enabled
-        ? server.tool_count > 0
-          ? i18n.t("library:mcp.tools", { count: server.tool_count })
-          : i18n.t("library:mcp.where.ready")
-        : i18n.t("common:off"),
-      tone: enabled ? "ok" : "off",
+      note: !enabled
+        ? i18n.t("common:off")
+        : server.status === "waiting"
+          ? i18n.t("library:mcp.status.waiting")
+          : server.tool_count > 0
+            ? i18n.t("library:mcp.tools", { count: server.tool_count })
+            : i18n.t("library:mcp.where.ready"),
+      tone: !enabled ? "off" : server.status === "waiting" ? "warn" : "ok",
       busy: false,
       onToggle: () => undefined,
     });
@@ -332,14 +334,18 @@ function CredentialField({ server }: { server: McpServerView }) {
     <div className="q-field">
       <div className="lab">
         <div className="t">{t("mcp.credential.title")}</div>
-        <div className="s">{t("mcp.credential.hint")}</div>
+        <div className="s">
+          {server.sync ? t("mcp.credential.syncedHint") : t("mcp.credential.hint")}
+        </div>
       </div>
       <div className="ctl">
         {keys.length > 0 ? (
           <>
             <span className="q-secret">
               <KeyRoundIcon className="q-icon s14" aria-hidden />{" "}
-              {t("mcp.credential.storedOn", { host: remoteHost ?? hostName })}
+              {server.sync?.waiting && server.status === "waiting"
+                ? t("mcp.credential.notHereYet")
+                : t("mcp.credential.storedOn", { host: remoteHost ?? hostName })}
             </span>
             <span className="q-faint ms-auto" style={{ fontSize: 12 }}>
               {t(env ? "mcp.credential.env" : "mcp.credential.headers", { count: keys.length })}

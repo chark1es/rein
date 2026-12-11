@@ -40,7 +40,9 @@
       "headers_other": "{{count, number}} 个请求头 · 值只能写入",
       "noEnv": "这个服务器没有存储环境变量。",
       "noHeaders": "这个服务器没有存储请求头。",
-      "sharedWith": "已与 {{hosts}} 共享"
+      "sharedWith": "已与 {{hosts}} 共享",
+      "syncedHint": "仅以加密形式发送到你其他已批准的电脑",
+      "notHereYet": "尚未到达这台电脑"
     },
     "where": {
       "title": "运行位置",

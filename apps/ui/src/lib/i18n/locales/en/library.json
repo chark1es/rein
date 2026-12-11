@@ -44,7 +44,9 @@
       "headers_other": "{{count, number}} headers · values are write-only",
       "noEnv": "No environment variables stored for this server.",
       "noHeaders": "No headers stored for this server.",
-      "sharedWith": "Shared with {{hosts}}"
+      "sharedWith": "Shared with {{hosts}}",
+      "syncedHint": "Leaves this computer only encrypted to your other approved computers",
+      "notHereYet": "Not on this computer yet"
     },
     "where": {
       "title": "Where it runs",

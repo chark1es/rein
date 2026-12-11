@@ -48,7 +48,9 @@
       "headers_other": "{{count, number}} cabeceras · los valores son de solo escritura",
       "noEnv": "Este servidor no tiene variables de entorno guardadas.",
       "noHeaders": "Este servidor no tiene cabeceras guardadas.",
-      "sharedWith": "Compartido con {{hosts}}"
+      "sharedWith": "Compartido con {{hosts}}",
+      "syncedHint": "Solo sale de este ordenador cifrado para tus otros ordenadores aprobados",
+      "notHereYet": "Todavía no está en este ordenador"
     },
     "where": {
       "title": "Dónde se ejecuta",

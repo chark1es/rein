@@ -40,7 +40,9 @@
       "headers_other": "ヘッダー {{count, number}} 件 · 値は書き込み専用",
       "noEnv": "このサーバーには環境変数が保存されていません。",
       "noHeaders": "このサーバーにはヘッダーが保存されていません。",
-      "sharedWith": "{{hosts}} と共有中"
+      "sharedWith": "{{hosts}} と共有中",
+      "syncedHint": "このコンピューターから出るのは、承認済みのほかのコンピューター宛てに暗号化されたときだけです",
+      "notHereYet": "まだこのコンピューターにはありません"
     },
     "where": {
       "title": "実行場所",

@@ -41,6 +41,8 @@ import type {
   McpRequest,
   McpServerInput,
   McpServerView,
+  McpSyncConflict,
+  McpSyncStatus,
   McpTestCallResult,
   McpToolInfo,
   McpTransportView,
@@ -1147,6 +1149,26 @@ function buildMcpServers(): McpServerView[] {
       runs_on: null,
       shared_to: [],
       imported_from: "user",
+      sync: { from_machine: "orion", waiting: false },
+    }),
+    // Synced from another computer; its secrets have not arrived yet
+    // (ADR-136), so it does not run here.
+    mcpServer({
+      name: "notion",
+      transport: {
+        type: "http",
+        url: "https://mcp.notion.test/mcp",
+        header_keys: ["Authorization"],
+      },
+      tags: ["docs"],
+      enabled: { by_harness: [], by_machine: [] },
+      status: "waiting",
+      tool_count: 0,
+      last_error: null,
+      runs_on: null,
+      shared_to: [],
+      imported_from: null,
+      sync: { from_machine: "orion", waiting: true },
     }),
     mcpServer({
       name: "postgres-dev",
@@ -4456,6 +4478,27 @@ class MockDaemon {
   // MCP
   // -------------------------------------------------------------------------
 
+  private mcpSyncConflicts: McpSyncConflict[] = [
+    {
+      id: "name_srv_sentry",
+      server: "sentry",
+      kind: "same_name",
+      mine: { type: "http", url: "http://127.0.0.1:8933/mcp", header_keys: [] },
+      theirs: { type: "http", url: "https://mcp.sentry.test/mcp", header_keys: ["Authorization"] },
+      at: iso(-HOUR),
+    },
+  ];
+
+  private mcpSyncStatus(): McpSyncStatus {
+    return {
+      state: "synced",
+      last_sync: iso(-120_000),
+      message: null,
+      waiting: this.mcpServers.filter((server) => server.sync?.waiting).length,
+      conflicts: this.mcpSyncConflicts,
+    };
+  }
+
   private sortedMcp(): McpServerView[] {
     return [...this.mcpServers].sort((left, right) => left.name.localeCompare(right.name));
   }
@@ -4484,6 +4527,17 @@ class MockDaemon {
     switch (request.type) {
       case "list_servers": {
         this.ok(id, { type: "mcp_servers", servers: this.sortedMcp() });
+        return;
+      }
+      case "sync_status": {
+        this.ok(id, { type: "mcp_sync_status", status: this.mcpSyncStatus() });
+        return;
+      }
+      case "resolve_sync": {
+        this.mcpSyncConflicts = this.mcpSyncConflicts.filter(
+          (conflict) => conflict.id !== request.conflict_id,
+        );
+        this.ok(id, { type: "mcp_sync_status", status: this.mcpSyncStatus() });
         return;
       }
       case "upsert": {
