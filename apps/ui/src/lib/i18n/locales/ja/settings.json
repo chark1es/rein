@@ -777,6 +777,12 @@
     "pairedMachinesHint": "rein-connect 経由で接続",
     "onlineOf_other": "{{count}} 台中 {{online}} 台がオンライン",
     "manageHosts": "ホストを管理",
+    "librarySync": {
+      "label": "スキルと MCP サーバーを同期",
+      "hint": "このアカウントのすべてのコンピューターをそろえます。1 台で追加・変更・削除・オフにすると、数秒で他のコンピューターにも反映されます。",
+      "needsRelay": "rein-connect の更新が必要です。それまでは、すべてのコンピューターで同期が続きます。",
+      "notConfirmed": "rein-connect が変更を確認しなかったため、何も変更されていません。"
+    },
     "account": "アカウント",
     "signedIn": "サインイン済み",
     "thisDevice": "このデバイス",

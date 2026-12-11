@@ -232,6 +232,8 @@ mod tests {
             ],
             waiting: Vec::new(),
             require_device_approval: false,
+            library_sync: Some(true),
+            library_sync_revision: Some(0),
         };
         let machines = vec![
             machine(
@@ -278,6 +280,8 @@ mod tests {
                 .collect(),
             waiting: Vec::new(),
             require_device_approval: false,
+            library_sync: Some(true),
+            library_sync_revision: Some(0),
         }
     }
 

@@ -11,7 +11,7 @@ use rein_protocol::{
     ConnectDevice, ConnectDeviceKind, ConnectSessionTokens, ConnectUser, CostSource, MachineHost,
     MachineHostKind, MachineSummary, PairScope, PairingState, PresenceUpdate, UsageBucket,
     UsageBucketPoint, UsageEvent, UsageGroup, UsageGroupBy, UsageProvenance, UsageReport,
-    UsageScope, UsageSyncResponse, UsageSyncRow, UsageTotals,
+    UsageScope, UsageSyncResponse, UsageSyncRow, UsageTotals, skills::SkillEnablement,
 };
 use sqlx::Row as _;
 use sqlx::postgres::PgPoolOptions;
@@ -46,6 +46,15 @@ pub struct UserRow {
     /// Populated by `authenticate` and `user`; queries that omit it get `false`.
     #[sqlx(default)]
     pub require_device_approval: bool,
+    /// The account's "Sync skills and MCP servers" switch (ADR-135).
+    /// Populated by `authenticate` and `user`; only those rows are read for
+    /// it, so the `false` a query that omits it gets is never acted on.
+    #[sqlx(default)]
+    pub library_sync: bool,
+    /// Grows with every write of that switch (ADR-135). Populated like
+    /// `library_sync`.
+    #[sqlx(default)]
+    pub library_sync_revision: i64,
 }
 
 /// An identity row.
@@ -772,7 +781,8 @@ impl Store {
     /// Finds a user.
     pub async fn user(&self, id: Uuid) -> Result<UserRow> {
         sqlx::query_as::<_, UserRow>(
-            "SELECT id, email, display_name, avatar_url, created_at, require_device_approval
+            "SELECT id, email, display_name, avatar_url, created_at, require_device_approval,
+                    library_sync, library_sync_revision
              FROM users WHERE id = $1",
         )
         .bind(id)
@@ -1223,6 +1233,60 @@ impl Store {
                 .fetch_one(&self.pool)
                 .await?,
         )
+    }
+
+    /// Turns the account's "Sync skills and MCP servers" switch on or off
+    /// (ADR-135), moving its revision on, and returns what is stored. The
+    /// row lock this takes waits for every skill write still checking the
+    /// switch ([`Self::library_sync_gate_in`]), and every one after it sees
+    /// the new revision: no skill write commits after an off is stored.
+    pub async fn set_library_sync(&self, user_id: Uuid, on: bool) -> Result<(bool, i64)> {
+        sqlx::query_as::<_, (bool, i64)>(
+            "UPDATE users
+                SET library_sync = $2, library_sync_revision = library_sync_revision + 1,
+                    updated_at = now()
+              WHERE id = $1
+          RETURNING library_sync, library_sync_revision",
+        )
+        .bind(user_id)
+        .bind(on)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(Into::into)
+    }
+
+    /// The account's sync switch and its revision as stored now (ADR-135).
+    pub async fn library_sync(&self, user_id: Uuid) -> Result<(bool, i64)> {
+        sqlx::query_as::<_, (bool, i64)>(
+            "SELECT library_sync, library_sync_revision FROM users WHERE id = $1",
+        )
+        .bind(user_id)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(Into::into)
+    }
+
+    /// Inside a skill write's transaction: refuses it unless the account's
+    /// sync switch is on, at `revision` when the daemon sent one (an older
+    /// daemon sends none, and only on/off counts). `FOR SHARE` holds the
+    /// user row until the write commits, so a switch write waits for it,
+    /// and one already committed is what this reads (ADR-135).
+    pub async fn library_sync_gate_in(
+        tx: &mut Transaction<'_, Postgres>,
+        user_id: Uuid,
+        revision: Option<i64>,
+    ) -> Result<()> {
+        let (on, stored) = sqlx::query_as::<_, (bool, i64)>(
+            "SELECT library_sync, library_sync_revision FROM users WHERE id = $1 FOR SHARE",
+        )
+        .bind(user_id)
+        .fetch_one(&mut **tx)
+        .await?;
+        if on && revision.is_none_or(|revision| revision == stored) {
+            Ok(())
+        } else {
+            Err(library_sync_refused())
+        }
     }
 
     /// Turns the account's approval setting on or off.
@@ -3223,6 +3287,8 @@ impl Store {
             u_avatar_url: Option<String>,
             u_created_at: DateTime<Utc>,
             u_require_device_approval: bool,
+            u_library_sync: bool,
+            u_library_sync_revision: i64,
             a_code: Option<String>,
             a_expires_at: Option<DateTime<Utc>>,
         }
@@ -3265,6 +3331,8 @@ impl Store {
                  u.avatar_url AS u_avatar_url,
                  u.created_at AS u_created_at,
                  u.require_device_approval AS u_require_device_approval,
+                 u.library_sync AS u_library_sync,
+                 u.library_sync_revision AS u_library_sync_revision,
                  a.code AS a_code,
                  a.expires_at AS a_expires_at
              FROM sessions s
@@ -3356,6 +3424,8 @@ impl Store {
             avatar_url: row.u_avatar_url,
             created_at: row.u_created_at,
             require_device_approval: row.u_require_device_approval,
+            library_sync: row.u_library_sync,
+            library_sync_revision: row.u_library_sync_revision,
         };
         Ok(Authenticated {
             user,
@@ -3954,9 +4024,24 @@ pub struct SkillEntryRow {
     pub server_updated_at: DateTime<Utc>,
     /// Commit-ordered per-user sequence, used as the pull cursor.
     pub sync_seq: i64,
+    /// The shared on/off choice (a JSON map of harness slug to bool), when
+    /// someone made one (ADR-135).
+    pub enablement_json: Option<String>,
+    /// When that choice was made.
+    pub enablement_at: Option<DateTime<Utc>>,
 }
 
-/// Input for [`Store::upsert_skill_entry`].
+/// What connect answers a library sync with while the account's sync
+/// switch is off, or moved since the daemon read it (ADR-135).
+pub fn library_sync_refused() -> AppError {
+    AppError::forbidden_hint(
+        rein_protocol::LIBRARY_SYNC_OFF,
+        "sync is off for this account, or was switched since this machine read it",
+        "Turn on Sync skills and MCP servers in Settings → Account",
+    )
+}
+
+/// Input for [`Store::upsert_skill_entry_in`].
 #[derive(Clone, Debug)]
 pub struct NewSkillEntry<'a> {
     /// Registry id.
@@ -3979,6 +4064,20 @@ pub struct NewSkillEntry<'a> {
     pub updated_at: DateTime<Utc>,
 }
 
+/// A skill pull as served (ADR-135): every part read in one transaction
+/// under the sync switch at `revision`.
+#[derive(Clone, Debug)]
+pub struct SkillPullServed {
+    /// The entries changed since the cursor.
+    pub rows: Vec<SkillEntryRow>,
+    /// The cursor to resume from.
+    pub cursor: Option<i64>,
+    /// The account's open conflicts.
+    pub conflicts: Vec<SkillConflictRow>,
+    /// The switch revision it was served under.
+    pub revision: i64,
+}
+
 /// One sync conflict row.
 #[derive(Clone, Debug, FromRow)]
 pub struct SkillConflictRow {
@@ -3997,21 +4096,36 @@ pub struct SkillConflictRow {
 }
 
 impl Store {
-    /// One stored skill entry.
-    pub async fn skill_entry(
+    /// Starts the transaction one pushed entry's content is decided and
+    /// written in (ADR-135): it holds the account's sync switch at
+    /// `revision` ([`Self::library_sync_gate_in`]) until it commits, so
+    /// the entry and any conflict it records are stored together, and only
+    /// while the switch is on at that revision.
+    pub async fn skill_write(
         &self,
+        user_id: Uuid,
+        revision: Option<i64>,
+    ) -> Result<Transaction<'_, Postgres>> {
+        let mut tx = self.pool.begin().await?;
+        Self::library_sync_gate_in(&mut tx, user_id, revision).await?;
+        Ok(tx)
+    }
+
+    /// One stored skill entry, read inside `tx`.
+    pub async fn skill_entry_in(
+        tx: &mut Transaction<'_, Postgres>,
         user_id: Uuid,
         skill_id: &str,
     ) -> Result<Option<SkillEntryRow>> {
         sqlx::query_as::<_, SkillEntryRow>(
             "SELECT user_id, skill_id, name, description, version, vector_json, etag,
                     deleted, dek_nonce, wrapped_dek, nonce, ciphertext, updated_at,
-                    server_updated_at, sync_seq
+                    server_updated_at, sync_seq, enablement_json, enablement_at
                FROM skill_sync_entries WHERE user_id = $1 AND skill_id = $2",
         )
         .bind(user_id)
         .bind(skill_id)
-        .fetch_optional(&self.pool)
+        .fetch_optional(&mut **tx)
         .await
         .map_err(Into::into)
     }
@@ -4023,32 +4137,31 @@ impl Store {
         user_id: Uuid,
         since: Option<i64>,
     ) -> Result<Vec<SkillEntryRow>> {
+        let mut tx = self.pool.begin().await?;
+        let rows = Self::skill_entries_since_in(&mut tx, user_id, since).await?;
+        tx.commit().await?;
+        Ok(rows)
+    }
+
+    /// [`Self::skill_entries_since`] inside `tx`.
+    async fn skill_entries_since_in(
+        tx: &mut Transaction<'_, Postgres>,
+        user_id: Uuid,
+        since: Option<i64>,
+    ) -> Result<Vec<SkillEntryRow>> {
         sqlx::query_as::<_, SkillEntryRow>(
             "SELECT user_id, skill_id, name, description, version, vector_json, etag,
                     deleted, dek_nonce, wrapped_dek, nonce, ciphertext, updated_at,
-                    server_updated_at, sync_seq
+                    server_updated_at, sync_seq, enablement_json, enablement_at
                FROM skill_sync_entries
               WHERE user_id = $1 AND ($2::bigint IS NULL OR sync_seq > $2)
               ORDER BY sync_seq",
         )
         .bind(user_id)
         .bind(since)
-        .fetch_all(&self.pool)
+        .fetch_all(&mut **tx)
         .await
         .map_err(Into::into)
-    }
-
-    /// Inserts or replaces one entry in its own transaction.
-    pub async fn upsert_skill_entry(
-        &self,
-        user_id: Uuid,
-        device_id: Option<Uuid>,
-        entry: &NewSkillEntry<'_>,
-    ) -> Result<()> {
-        let mut tx = self.pool.begin().await?;
-        Self::upsert_skill_entry_in(&mut tx, user_id, device_id, entry).await?;
-        tx.commit().await?;
-        Ok(())
     }
 
     /// Inserts or replaces one entry inside `tx`.
@@ -4115,8 +4228,88 @@ impl Store {
         Ok(())
     }
 
+    /// Merges a pushed on/off choice into the skill's, harness by harness
+    /// (ADR-135): for each harness the latest choice wins, a tie going to
+    /// the push ([`SkillEnablement::merge`]). When anything changed, the
+    /// entry moves to the end of the user's sequence so every other machine
+    /// pulls it. Only while the sync switch is on at `revision`
+    /// ([`Self::library_sync_gate_in`]). Returns whether anything changed. A
+    /// tombstone or an unknown skill takes no choice.
+    pub async fn set_skill_enablement(
+        &self,
+        user_id: Uuid,
+        skill_id: &str,
+        incoming: &SkillEnablement,
+        revision: Option<i64>,
+    ) -> Result<bool> {
+        let mut tx = self.pool.begin().await?;
+        Self::library_sync_gate_in(&mut tx, user_id, revision).await?;
+        // The clock first, as a content write takes it, so the two never
+        // wait on each other's locks in opposite order; the cursor stays
+        // commit-ordered.
+        let sync_seq = sqlx::query_scalar::<_, i64>(
+            "INSERT INTO skill_sync_clock (user_id, last_seq) VALUES ($1, 1)
+             ON CONFLICT (user_id) DO UPDATE SET last_seq = skill_sync_clock.last_seq + 1
+             RETURNING last_seq",
+        )
+        .bind(user_id)
+        .fetch_one(&mut *tx)
+        .await?;
+        let stored = sqlx::query_scalar::<_, Option<String>>(
+            "SELECT enablement_json FROM skill_sync_entries
+              WHERE user_id = $1 AND skill_id = $2 AND NOT deleted
+              FOR UPDATE",
+        )
+        .bind(user_id)
+        .bind(skill_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some(stored) = stored else {
+            // No such skill, or a tombstone: the clock goes back.
+            tx.rollback().await?;
+            return Ok(false);
+        };
+        let mut merged = SkillEnablement {
+            harnesses: stored
+                .and_then(|json| serde_json::from_str(&json).ok())
+                .unwrap_or_default(),
+        };
+        if !merged.merge(incoming) {
+            tx.rollback().await?;
+            return Ok(false);
+        }
+        let json = serde_json::to_string(&merged.harnesses)
+            .map_err(|_| AppError::internal("serialise skill enablement"))?;
+        sqlx::query(
+            "UPDATE skill_sync_entries
+                SET enablement_json = $3, enablement_at = $4, sync_seq = $5,
+                    server_updated_at = now()
+              WHERE user_id = $1 AND skill_id = $2",
+        )
+        .bind(user_id)
+        .bind(skill_id)
+        .bind(json)
+        .bind(merged.latest())
+        .bind(sync_seq)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(true)
+    }
+
     /// Unresolved conflicts for one user.
     pub async fn skill_conflicts(&self, user_id: Uuid) -> Result<Vec<SkillConflictRow>> {
+        let mut tx = self.pool.begin().await?;
+        let conflicts = Self::skill_conflicts_in(&mut tx, user_id).await?;
+        tx.commit().await?;
+        Ok(conflicts)
+    }
+
+    /// [`Self::skill_conflicts`] inside `tx`.
+    async fn skill_conflicts_in(
+        tx: &mut Transaction<'_, Postgres>,
+        user_id: Uuid,
+    ) -> Result<Vec<SkillConflictRow>> {
         sqlx::query_as::<_, SkillConflictRow>(
             "SELECT id, skill_id, local_version, remote_version, reason, created_at
                FROM skill_sync_conflicts
@@ -4124,14 +4317,16 @@ impl Store {
               ORDER BY created_at DESC, id DESC",
         )
         .bind(user_id)
-        .fetch_all(&self.pool)
+        .fetch_all(&mut **tx)
         .await
         .map_err(Into::into)
     }
 
-    /// Records one sync conflict.
-    pub async fn record_skill_conflict(
-        &self,
+    /// Records one sync conflict inside `tx`: the push's content
+    /// transaction ([`Self::skill_write`]), so a push whose switch revision
+    /// went stale records none.
+    pub async fn record_skill_conflict_in(
+        tx: &mut Transaction<'_, Postgres>,
         user_id: Uuid,
         skill_id: &str,
         local_version: Option<&str>,
@@ -4148,7 +4343,7 @@ impl Store {
         .bind(local_version)
         .bind(remote_version)
         .bind(reason)
-        .execute(&self.pool)
+        .execute(&mut **tx)
         .await?;
         Ok(())
     }
@@ -4165,9 +4360,41 @@ impl Store {
         user_id: Uuid,
         since: Option<i64>,
     ) -> Result<(Vec<SkillEntryRow>, Option<i64>)> {
-        let rows = self.skill_entries_since(user_id, since).await?;
+        let served = self.skill_pull_served(user_id, since).await?;
+        Ok((served.rows, served.cursor))
+    }
+
+    /// [`Self::skill_pull`] together with the open conflicts and the sync
+    /// switch revision it was served under (ADR-135). The switch is read
+    /// first, `FOR SHARE`, in the transaction that reads the entries and
+    /// the conflicts: a switch write waits until both are read, so all of
+    /// the answer belongs to exactly that revision. Refused while the
+    /// switch is off.
+    pub async fn skill_pull_served(
+        &self,
+        user_id: Uuid,
+        since: Option<i64>,
+    ) -> Result<SkillPullServed> {
+        let mut tx = self.pool.begin().await?;
+        let (on, revision) = sqlx::query_as::<_, (bool, i64)>(
+            "SELECT library_sync, library_sync_revision FROM users WHERE id = $1 FOR SHARE",
+        )
+        .bind(user_id)
+        .fetch_one(&mut *tx)
+        .await?;
+        if !on {
+            return Err(library_sync_refused());
+        }
+        let rows = Self::skill_entries_since_in(&mut tx, user_id, since).await?;
+        let conflicts = Self::skill_conflicts_in(&mut tx, user_id).await?;
+        tx.commit().await?;
         let cursor = rows.iter().map(|row| row.sync_seq).max().or(since);
-        Ok((rows, cursor))
+        Ok(SkillPullServed {
+            rows,
+            cursor,
+            conflicts,
+            revision,
+        })
     }
 
     /// The newest commit-ordered sequence, used as the pull cursor.

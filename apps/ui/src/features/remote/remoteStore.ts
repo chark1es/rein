@@ -22,6 +22,7 @@ import {
 import type {
   ConnectDevice,
   ConnectDeviceKind,
+  ConnectMeResponse,
   ConnectUser,
   DeviceApproval,
   DeviceRegistration,
@@ -190,6 +191,14 @@ export type RemoteState = {
   waiting: DeviceApproval[];
   /** The account asks for new devices to be approved (ADR-121). */
   requireDeviceApproval: boolean;
+  /** The account's "Sync skills and MCP servers" switch (ADR-135). */
+  librarySync: boolean;
+  /**
+   * Whether the relay has that switch: it says so in `/v1/me`. `null` until
+   * it was asked; a relay from before the switch always syncs and cannot
+   * store a change, so the switch is offered only when this is true.
+   */
+  librarySyncSupported: boolean | null;
   machines: MachineSummary[];
   /** The machines this device is linked to (or runs), for presence rows. */
   linkedMachines: MachineSummary[];
@@ -352,6 +361,8 @@ function createInitialState(): RemoteState {
     devices: [],
     waiting: [],
     requireDeviceApproval: false,
+    librarySync: true,
+    librarySyncSupported: null,
     machines: [],
     linkedMachines: [],
     linkedSupported: null,
@@ -651,6 +662,7 @@ export function initializeRemote(): void {
       machines: mockMachines("empty"),
       linkedMachines: mockMachines("empty"),
       linkedSupported: true,
+      librarySyncSupported: true,
       pairings: [],
       activeMachineId: MOCK_MACHINE_ID,
       lastSyncAt: Date.now(),
@@ -690,6 +702,7 @@ export function initializeRemote(): void {
         (machine) => account !== "three" || machine.id !== "mock-machine-orion",
       ),
       linkedSupported: true,
+      librarySyncSupported: true,
       pairings: [],
       // A phone picking its first computer has none in use yet.
       activeMachineId: account === null ? (readActiveRemote()?.machineId ?? MOCK_MACHINE_ID) : null,
@@ -1094,6 +1107,11 @@ export async function refresh(): Promise<boolean> {
     return true;
   }
   const read = startMachineRead();
+  // A switch write that starts or ends while this refresh is out makes its
+  // answer about the switch older than what is on screen; checked when the
+  // answer is put on screen, not when it arrives.
+  const syncSession = librarySyncSessionOf(client);
+  const syncRead = syncSession.generation;
   try {
     const mePromise = client.me();
     const rest = Promise.all([
@@ -1117,6 +1135,7 @@ export async function refresh(): Promise<boolean> {
       me.devices.find((candidate) => candidate.id === client.device.id) ?? client.device;
     const waiting = me.waiting ?? [];
     const requireDeviceApproval = me.require_device_approval === true;
+    const librarySync = () => librarySyncFromMe(syncSession, me, syncRead);
     if (waiting.some((entry) => entry.device_id === client.device.id)) {
       // This device waits for approval (ADR-121): the relay refuses
       // everything but `/v1/me` until another device lets it in.
@@ -1128,6 +1147,7 @@ export async function refresh(): Promise<boolean> {
         devices: me.devices,
         waiting,
         requireDeviceApproval,
+        ...librarySync(),
         lastSyncAt: Date.now(),
         error: null,
       });
@@ -1149,6 +1169,7 @@ export async function refresh(): Promise<boolean> {
       devices: me.devices,
       waiting,
       requireDeviceApproval,
+      ...librarySync(),
       ...(fresh ? machinesPatch(machines, linked, read) : {}),
       pairings,
       activeMachineId: remoteStore.getState().activeMachineId,
@@ -3112,6 +3133,157 @@ export async function approveWaitingDevice(id: string): Promise<boolean> {
     void refresh();
     return false;
   }
+}
+
+/**
+ * The switch's writes and reads for one signed-in session (one connect
+ * client). Writes queued in a session go only to that session's account: a
+ * new sign-in starts a new session, and what the old one still had queued is
+ * dropped, never sent to whoever is signed in now.
+ */
+type LibrarySyncSession = {
+  client: ConnectClient | null;
+  /** Writes, sent one at a time, in order. */
+  queue: Promise<unknown>;
+  /** Writes queued or out. */
+  pending: number;
+  /**
+   * Moves whenever a write starts or ends. A refresh that began before the
+   * latest move is older than what is on screen, so its value is not applied
+   * (it could undo a write that landed while it was out).
+   */
+  generation: number;
+  /** What rein-connect last said it has, shown again when a write fails. */
+  confirmed: boolean | null;
+  /**
+   * The newest switch revision rein-connect answered with: an answer with an
+   * older one (two refreshes out at once) is not applied.
+   */
+  revision: number | null;
+};
+
+function newLibrarySyncSession(client: ConnectClient | null): LibrarySyncSession {
+  return {
+    client,
+    queue: Promise.resolve(),
+    pending: 0,
+    generation: 0,
+    confirmed: null,
+    revision: null,
+  };
+}
+
+let librarySyncSession = newLibrarySyncSession(null);
+
+/** The switch session of `client`; a client signed in since starts afresh. */
+function librarySyncSessionOf(client: ConnectClient | null): LibrarySyncSession {
+  if (librarySyncSession.client !== client) librarySyncSession = newLibrarySyncSession(client);
+  return librarySyncSession;
+}
+
+/** Whether `session` is still the one signed in. */
+function librarySyncLive(session: LibrarySyncSession): boolean {
+  return librarySyncSession === session && currentConnectClient() === session.client;
+}
+
+/** Notes a revision rein-connect answered with; false when it is older than one seen. */
+function librarySyncRevisionIsNew(session: LibrarySyncSession, revision: unknown): boolean {
+  if (typeof revision !== "number") return true;
+  if (session.revision !== null && revision < session.revision) return false;
+  session.revision = revision;
+  return true;
+}
+
+/**
+ * The switch as `/v1/me` reports it, for a refresh that began at generation
+ * `read`, worked out at the moment it is put on screen. Absent, the relay
+ * predates the switch: it always syncs and offers no switch. Present, it is
+ * what rein-connect has, and it is shown, unless a write is waiting, one
+ * started or ended since the read began, or rein-connect already answered
+ * with a newer revision: then what is on screen is newer.
+ */
+function librarySyncFromMe(
+  session: LibrarySyncSession,
+  me: ConnectMeResponse,
+  read: number,
+): Pick<RemoteState, "librarySyncSupported"> & Partial<Pick<RemoteState, "librarySync">> {
+  const value = me.library_sync;
+  if (typeof value !== "boolean") {
+    if (session.pending > 0) return { librarySyncSupported: false };
+    session.confirmed = null;
+    return { librarySyncSupported: false, librarySync: true };
+  }
+  if (session.pending > 0 || read !== session.generation) {
+    return { librarySyncSupported: true };
+  }
+  if (!librarySyncRevisionIsNew(session, me.library_sync_revision)) {
+    return { librarySyncSupported: true };
+  }
+  session.confirmed = value;
+  return { librarySyncSupported: true, librarySync: value };
+}
+
+/**
+ * The account's "Sync skills and MCP servers" (ADR-135). Every machine
+ * follows it: rein-connect tells each one, and off stops their sync.
+ *
+ * Offered only where the relay has the switch. Quick flips are written one
+ * after another in the order they were made, so the last one the person
+ * made is the one rein-connect keeps. A write counts only when rein-connect
+ * answers with what it stored; once the last write in line is done, the
+ * switch shows that (or, after a failure, what it last confirmed). Writes
+ * belong to the session they were made in: after a sign-out or another
+ * sign-in, what is still queued is dropped.
+ */
+export function setLibrarySync(on: boolean): Promise<boolean> {
+  if (getRemoteState().librarySyncSupported !== true) return Promise.resolve(false);
+  const session = librarySyncSessionOf(currentConnectClient());
+  if (session.pending === 0 && session.confirmed === null) {
+    session.confirmed = getRemoteState().librarySync;
+  }
+  session.pending += 1;
+  session.generation += 1;
+  patch({ librarySync: on });
+  const write = session.queue
+    .then(() => writeLibrarySync(session, on))
+    .finally(() => {
+      session.pending -= 1;
+      session.generation += 1;
+    });
+  session.queue = write.catch(() => undefined);
+  return write;
+}
+
+async function writeLibrarySync(session: LibrarySyncSession, on: boolean): Promise<boolean> {
+  if (mockFixtures) return true;
+  // Signed out, or into another account, since this was queued.
+  const client = session.client;
+  if (!client || !librarySyncLive(session)) return false;
+  let failure: unknown = null;
+  try {
+    const stored = await client.setLibrarySync(on);
+    if (!librarySyncLive(session)) return false;
+    if (typeof stored?.library_sync !== "boolean") {
+      // Not a relay with the switch: nothing was stored.
+      throw new Error(i18n.t("settings:account.librarySync.notConfirmed"));
+    }
+    librarySyncRevisionIsNew(session, stored.revision);
+    session.confirmed = stored.library_sync;
+    if (session.pending === 1) patch({ librarySync: stored.library_sync });
+    return stored.library_sync === on;
+  } catch (error) {
+    failure = error;
+  }
+  if (!librarySyncLive(session)) return false;
+  if (session.pending === 1 && session.confirmed !== null) {
+    patch({ librarySync: session.confirmed });
+  }
+  pushToast({
+    variant: "error",
+    title: i18n.t("settings:devices.toasts.settingFailed"),
+    description: remoteErrorText(deviceActionError(failure)),
+  });
+  return false;
 }
 
 /** The account's "require approval for new devices" (ADR-121). */

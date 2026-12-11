@@ -239,14 +239,35 @@ fn walk(
     Ok(())
 }
 
+/// Whether this platform's files carry an executable bit. Where they do
+/// not (Windows), a folder read back has every file non-executable, so it
+/// is matched to a version with [`same_files_ignoring_exec`].
+pub const EXEC_BITS: bool = cfg!(unix);
+
+/// Whether two manifests hold the same files, the executable bit aside:
+/// on a platform without the bit, a folder holding a version with an
+/// executable file reads back as this, and is still that version.
+pub fn same_files_ignoring_exec(left: &SkillManifest, right: &SkillManifest) -> bool {
+    left.name == right.name
+        && left.description == right.description
+        && left.files.len() == right.files.len()
+        && left.files.iter().zip(&right.files).all(|(left, right)| {
+            left.path == right.path && left.size == right.size && left.blake3 == right.blake3
+        })
+}
+
+/// Whether a file is executable (always `false` where files carry no such
+/// bit).
 #[cfg(unix)]
-fn is_executable(metadata: &std::fs::Metadata) -> bool {
+pub(crate) fn is_executable(metadata: &std::fs::Metadata) -> bool {
     use std::os::unix::fs::PermissionsExt as _;
     metadata.permissions().mode() & 0o111 != 0
 }
 
+/// Whether a file is executable (always `false` where files carry no such
+/// bit).
 #[cfg(not(unix))]
-fn is_executable(_metadata: &std::fs::Metadata) -> bool {
+pub(crate) fn is_executable(_metadata: &std::fs::Metadata) -> bool {
     false
 }
 

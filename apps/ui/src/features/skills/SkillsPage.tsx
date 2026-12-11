@@ -1,5 +1,6 @@
 import {
   ChevronRightIcon,
+  CloudOffIcon,
   CopyIcon,
   DownloadIcon,
   LogInIcon,
@@ -30,7 +31,7 @@ import { useIsPhone } from "@/hooks/use-media-query";
 import { useNow } from "@/hooks/use-now";
 import { HARNESS_LABELS } from "@/lib/entities";
 import { formatList, formatRelativeTime } from "@/lib/i18n";
-import { useApp } from "@/lib/store/appStore";
+import { navigate, useApp } from "@/lib/store/appStore";
 import { cn } from "@/lib/utils";
 import { useRemote } from "../remote/remoteStore";
 import { homePath, placeLabel, rowSource, shortVersion } from "./labels";
@@ -50,7 +51,9 @@ import {
 /**
  * Sync runs by itself (ADR-130); this line only says where it stands. Skill
  * sync runs on the computer, under the daemon's own rein-connect session: the
- * app's sign-in does not carry over, and the line says so.
+ * app's sign-in does not carry over, and the line says so. Another machine's
+ * change arrives within seconds (ADR-135), and the line follows it. While the
+ * account's sync switch is off, the line says so and links to it.
  */
 function SyncStatusLine() {
   const sync = useSkills((state) => state.sync);
@@ -81,6 +84,53 @@ function SyncStatusLine() {
         />
       </>
     );
+  } else if (sync?.state === "off") {
+    icon = <CloudOffIcon className="q-icon s14" aria-hidden />;
+    text = (
+      <>
+        {t("skills.sync.off")}{" "}
+        <button
+          type="button"
+          className="q-link"
+          onClick={() =>
+            navigate({ kind: "placeholder", surface: "settings", path: "/settings/account" })
+          }
+        >
+          {t("skills.sync.openSettings")}
+        </button>
+      </>
+    );
+  } else if (sync?.state === "blocked" && sync.last_sync && (sync.blocked?.length ?? 0) > 1) {
+    // Everything else synced; several skills stayed here, each with what
+    // to fix (ADR-135).
+    const blocked = sync.blocked ?? [];
+    icon = <TriangleAlertIcon className="q-icon s14" aria-hidden />;
+    tone = "q-warn";
+    text = (
+      <>
+        {t("skills.sync.blockedSkills", {
+          when: formatRelativeTime(sync.last_sync, now),
+          count: blocked.length,
+        })}
+        <ul className="q-skill-sync-list">
+          {blocked.map((skill) => (
+            <li key={skill.name}>
+              <span className="q-mono">{skill.name}</span>
+              {skill.hint ? ` · ${skill.hint}` : null}
+            </li>
+          ))}
+        </ul>
+      </>
+    );
+  } else if (sync?.state === "blocked" && sync.last_sync) {
+    // Everything else synced; one skill stayed here (ADR-135).
+    icon = <TriangleAlertIcon className="q-icon s14" aria-hidden />;
+    tone = "q-warn";
+    text = t("skills.sync.blockedSkill", {
+      when: formatRelativeTime(sync.last_sync, now),
+      names: sync.message ?? "",
+      hint: sync.hint ?? "",
+    });
   } else if (sync?.state === "blocked") {
     icon = <TriangleAlertIcon className="q-icon s14" aria-hidden />;
     tone = "q-warn";
