@@ -172,7 +172,14 @@ impl SkillsService {
                         let mut version = bundle.version();
                         if let Some((records, seen)) = &known {
                             version = self
-                                .platform_version(&bundle, version, &path, records, seen, &placements)
+                                .platform_version(
+                                    &bundle,
+                                    version,
+                                    &path,
+                                    records,
+                                    seen,
+                                    &placements,
+                                )
                                 .await;
                         }
                         (bundle.manifest.name.clone(), Some(version))
@@ -387,11 +394,8 @@ impl SkillsService {
     /// come back as it was before it left. The first pass after an upgrade
     /// only records what is here.
     pub(crate) async fn follow_returned_harnesses_locked(&self) -> Result<(), SkillError> {
-        let detected: BTreeSet<&'static str> = self
-            .detected()
-            .into_iter()
-            .map(HarnessKind::slug)
-            .collect();
+        let detected: BTreeSet<&'static str> =
+            self.detected().into_iter().map(HarnessKind::slug).collect();
         let before: Option<BTreeSet<String>> = self
             .registry
             .state(DETECTED_HARNESSES_KEY)
@@ -430,7 +434,9 @@ impl SkillsService {
                 }
                 if turned_on {
                     for (name, path) in self.restore_hidden_locked(&skill_id).await? {
-                        let _ = self.notify.send(crate::SkillNotice::FolderKept { name, path });
+                        let _ = self
+                            .notify
+                            .send(crate::SkillNotice::FolderKept { name, path });
                     }
                 }
             }
@@ -3557,8 +3563,8 @@ printf '[\n {"name": "%s", "status": "installed", "path": "%s"}\n]\n' "$name" "$
         }
         {
             // Codex is gone; A switches it off meanwhile.
-            let b = machine_without(&relay, data_b.path(), home_b.path(), &[HarnessKind::Codex])
-                .await;
+            let b =
+                machine_without(&relay, data_b.path(), home_b.path(), &[HarnessKind::Codex]).await;
             b.rescan().await.unwrap();
             a.set_enabled(&record.id, HarnessKind::Codex, false)
                 .await
@@ -3615,8 +3621,9 @@ printf '[\n {"name": "%s", "status": "installed", "path": "%s"}\n]\n' "$name" "$
         );
         let pushed = api.last_push.lock().unwrap().clone();
         assert!(
-            pushed.iter().all(|(_, version)| *version == v2.version()
-                || *version == record.version),
+            pushed
+                .iter()
+                .all(|(_, version)| *version == v2.version() || *version == record.version),
             "no version without the bit is sent: {pushed:?}"
         );
         assert!(home.service.registry.conflicts().await.unwrap().is_empty());

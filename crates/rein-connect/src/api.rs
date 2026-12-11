@@ -1739,7 +1739,9 @@ async fn put_library_sync(
         )
         .await
         .ok();
-    Ok(Json(rein_protocol::LibrarySyncResponse { library_sync: on }))
+    Ok(Json(rein_protocol::LibrarySyncResponse {
+        library_sync: on,
+    }))
 }
 
 /// `DELETE /v1/me`: deletes the caller's account and everything Connect keeps

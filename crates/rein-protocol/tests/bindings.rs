@@ -12,11 +12,12 @@ use rein_protocol::connect::{
     ConnectErrorBody, ConnectMeResponse, ConnectSessionTokens, ConnectUser, DeviceApproval,
     DeviceGrantApproveRequest, DeviceGrantApproveResponse, DeviceGrantLookupRequest,
     DeviceGrantLookupResponse, DeviceGrantPollResponse, DeviceGrantStartResponse,
-    DeviceRenameRequest, LibrarySyncRequest, LibrarySyncResponse, LoginCompleteRequest, LoginCompleteResponse, LoginStartRequest,
-    LoginStartResponse, LogoutRequest, MachineHost, MachineHostEnabledUpdate, MachineHostInput,
-    MachineHostsUpdate, MachineSummary, PairingClaimRequest, PairingClaimResponse,
-    PairingCreateRequest, PairingCreateResponse, PairingInfo, PairingPayload, PresenceUpdate,
-    ProviderInfo, PushDeviceRegistration, RefreshRequest, RelayFrame, RelayServerEvent, UsageEvent,
+    DeviceRenameRequest, LibrarySyncRequest, LibrarySyncResponse, LoginCompleteRequest,
+    LoginCompleteResponse, LoginStartRequest, LoginStartResponse, LogoutRequest, MachineHost,
+    MachineHostEnabledUpdate, MachineHostInput, MachineHostsUpdate, MachineSummary,
+    PairingClaimRequest, PairingClaimResponse, PairingCreateRequest, PairingCreateResponse,
+    PairingInfo, PairingPayload, PresenceUpdate, ProviderInfo, PushDeviceRegistration,
+    RefreshRequest, RelayFrame, RelayServerEvent, UsageEvent,
 };
 use rein_protocol::skills::{
     SkillSyncAck, SkillSyncConflict, SkillSyncEntry, SkillSyncPull, SkillSyncPullResponse,

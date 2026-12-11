@@ -803,7 +803,10 @@ async fn a_push_is_announced_to_the_other_machines_and_on_off_syncs() {
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(body["library_sync"], false, "the answer carries what was stored");
+    assert_eq!(
+        body["library_sync"], false,
+        "the answer carries what was stored"
+    );
     for rx in [&mut a_rx, &mut b_rx] {
         assert!(matches!(
             notice(rx).await,
