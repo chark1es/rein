@@ -270,10 +270,10 @@ export function PhoneInbox() {
             afterActive={
               idle.length > 0 ? (
                 <section aria-label={t("projects.title")}>
-                  <div className="q-ph-shelf" role="heading" aria-level={2}>
+                  <h2 className="q-ph-shelf">
                     <span>{t("projects.title")}</span>
                     <span className="q-ph-shelf-fill" />
-                  </div>
+                  </h2>
                   {idle.map((group) => (
                     <PhoneFolder
                       key={group.key}
