@@ -1,0 +1,285 @@
+//! MCP servers synced between the account's machines (ADR-136).
+//!
+//! Two kinds of data travel, through rein-connect, between the daemons of
+//! one account:
+//!
+//! - **Definitions** ([`McpSyncEntry`]): a server's name, transport
+//!   (command, arguments, URL), the *names* of its environment variables and
+//!   headers, tags and on/off matrix. rein-connect stores them sealed with
+//!   its own key, as it does skill bundles, and reads them to decide.
+//! - **Secret packets** ([`McpSealedPacket`]): every value of one server at
+//!   one revision, sealed by the machine that holds them to one recipient
+//!   machine's key. rein-connect stores and forwards the ciphertext and
+//!   never holds a key that opens it. A machine runs a synced definition only
+//!   once it holds the packet for exactly that revision, so a definition
+//!   rein-connect changed on its own is never run.
+//!
+//! The wire types here are between a daemon and rein-connect; the UI sees
+//! [`McpSyncStatus`], [`McpServerSync`] and the conflicts.
+
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use ts_rs::TS;
+
+use crate::mcp::{McpEnabledMatrix, McpTransportView};
+
+/// One server's configuration as it syncs: no secret value, only names.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpSyncDefinition {
+    /// Unique name; the tool namespace.
+    pub name: String,
+    /// Transport with the names of its secret-valued variables and headers.
+    pub transport: McpTransportView,
+    /// Free-form tags.
+    #[serde(default)]
+    pub tags: Vec<String>,
+    /// The on/off matrix: by harness, and by machine where the person set
+    /// one.
+    #[serde(default)]
+    pub enabled: McpEnabledMatrix,
+}
+
+/// One server as a daemon pushes it, or rein-connect serves it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpSyncEntry {
+    /// Stable id (`srv_...`), the same on every machine.
+    pub server_id: String,
+    /// The server's name, for rein-connect's one-name-per-account rule.
+    pub name: String,
+    /// Grows by one with every change, whichever machine makes it.
+    /// rein-connect stores a push only when it is newer than what it has.
+    pub revision: i64,
+    /// BLAKE3 of the canonical definition (or of the tombstone).
+    pub version: String,
+    /// The definition; `None` for a tombstone.
+    #[serde(default)]
+    pub definition: Option<McpSyncDefinition>,
+    /// Removed everywhere.
+    #[serde(default)]
+    pub deleted: bool,
+    /// When the writing machine made the change.
+    pub updated_at: DateTime<Utc>,
+    /// The connect device that wrote this revision (set by rein-connect).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updated_by: Option<String>,
+}
+
+/// Every secret value of one server at one revision, sealed by one machine
+/// to one other machine (ADR-136).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpSealedPacket {
+    /// Server id.
+    pub server_id: String,
+    /// The definition revision the values belong to.
+    pub revision: i64,
+    /// The definition version the values belong to.
+    pub version: String,
+    /// Connect device id of the machine that can open it.
+    pub recipient_device_id: String,
+    /// Connect device id of the machine that sealed it. rein-connect sets it
+    /// to the pushing device; the recipient checks it against the seal.
+    #[serde(default)]
+    pub sender_device_id: String,
+    /// The sealed bytes, base64url without padding.
+    pub sealed: String,
+}
+
+/// A push: changed definitions, and packets for the account's machines.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpSyncPush {
+    /// Changed definitions and tombstones.
+    #[serde(default)]
+    pub entries: Vec<McpSyncEntry>,
+    /// Packets for definitions in this push, or re-sealed for a machine
+    /// that lacks the current one.
+    #[serde(default)]
+    pub packets: Vec<McpSealedPacket>,
+}
+
+/// Why rein-connect refused one pushed definition.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum McpSyncRefusal {
+    /// rein-connect already has this revision or a newer one, with other
+    /// content: another machine changed the server first.
+    Stale,
+    /// Another synced server already has this name.
+    NameTaken,
+}
+
+/// rein-connect's answer for one pushed definition.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpSyncAck {
+    /// Server id.
+    pub server_id: String,
+    /// The pushed revision.
+    pub revision: i64,
+    /// Stored.
+    pub accepted: bool,
+    /// Why not, when refused.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refusal: Option<McpSyncRefusal>,
+    /// The revision rein-connect has for this server, when refused as stale.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stored_revision: Option<i64>,
+    /// The synced server that has the name, when refused for it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stored_server_id: Option<String>,
+    /// The version that server has, when refused for its name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stored_version: Option<String>,
+}
+
+/// The answer to a push.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpSyncPushResponse {
+    /// One answer per pushed definition.
+    pub acks: Vec<McpSyncAck>,
+    /// How many packets were stored. A packet for a revision rein-connect
+    /// does not have, or for a machine that is not the account's approved
+    /// daemon, is dropped.
+    pub packets_stored: u32,
+    /// The account's MCP cursor after the push.
+    pub etag: Option<String>,
+    /// Server time.
+    pub server_time: DateTime<Utc>,
+}
+
+/// A pull: everything after a cursor.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpSyncPull {
+    /// Cursor from a previous answer; `None` asks for everything.
+    pub since: Option<String>,
+}
+
+/// An approved machine of the account that has no packet for a server's
+/// current revision yet: a machine holding the values seals one for it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpPacketNeed {
+    /// Server id.
+    pub server_id: String,
+    /// The server's current revision.
+    pub revision: i64,
+    /// The server's current version.
+    pub version: String,
+    /// The machine (its daemon's connect device id) that lacks it.
+    pub recipient_device_id: String,
+}
+
+/// The answer to a pull.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpSyncPullResponse {
+    /// Definitions changed since the cursor, in commit order.
+    pub entries: Vec<McpSyncEntry>,
+    /// Packets for the pulling machine stored since the cursor.
+    pub packets: Vec<McpSealedPacket>,
+    /// Every current revision some approved machine has no packet for.
+    pub needs: Vec<McpPacketNeed>,
+    /// Cursor for the next pull.
+    pub etag: Option<String>,
+    /// Server time.
+    pub server_time: DateTime<Utc>,
+    /// The account's sync switch this answer was served under, read in the
+    /// same transaction as everything above (ADR-135).
+    pub library_sync: Option<crate::connect::LibrarySyncResponse>,
+}
+
+/// Where MCP sync stands on this machine.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum McpSyncState {
+    /// Not synced yet.
+    Idle,
+    /// A sync is running.
+    Syncing,
+    /// The last sync finished.
+    Synced,
+    /// rein-connect could not be reached; retried with backoff.
+    Offline,
+    /// The account's "Sync skills and MCP servers" switch is off.
+    Off,
+    /// This computer's daemon is not signed in to rein-connect.
+    SignedOut,
+}
+
+/// What kind of conflict waits for the person.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum McpSyncConflictKind {
+    /// This computer changed a server another computer changed first. The
+    /// other computer's change is in use; this one's is kept here.
+    ChangedElsewhere,
+    /// This computer has a server with the name of a different synced one.
+    /// Both are kept: this computer runs its own until the person decides.
+    SameName,
+}
+
+/// One sync conflict, as the MCP page lists it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct McpSyncConflict {
+    /// Id to resolve it with.
+    pub id: String,
+    /// The server's name.
+    pub server: String,
+    /// What happened.
+    pub kind: McpSyncConflictKind,
+    /// This computer's version of the transport.
+    pub mine: McpTransportView,
+    /// The synced version of the transport, when this computer has it.
+    pub theirs: Option<McpTransportView>,
+    /// When it was found.
+    pub at: DateTime<Utc>,
+}
+
+/// How the person settles a conflict.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(tag = "action", rename_all = "snake_case")]
+pub enum McpSyncResolution {
+    /// Use this computer's version everywhere.
+    KeepMine,
+    /// Use the synced version here and drop this computer's.
+    UseSynced,
+    /// Keep both: this computer's goes out under another name.
+    KeepBoth {
+        /// The new name for this computer's server.
+        name: String,
+    },
+}
+
+/// MCP sync as the MCP page shows it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct McpSyncStatus {
+    /// Where it stands.
+    pub state: McpSyncState,
+    /// When the last sync finished.
+    pub last_sync: Option<DateTime<Utc>>,
+    /// What went wrong, redacted.
+    pub message: Option<String>,
+    /// Servers waiting for their secrets from another machine.
+    pub waiting: u32,
+    /// Conflicts waiting for the person.
+    pub conflicts: Vec<McpSyncConflict>,
+}
+
+impl McpSyncStatus {
+    /// Nothing synced yet.
+    pub fn idle() -> Self {
+        Self {
+            state: McpSyncState::Idle,
+            last_sync: None,
+            message: None,
+            waiting: 0,
+            conflicts: Vec::new(),
+        }
+    }
+}
+
+/// How one server on the MCP page relates to sync.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct McpServerSync {
+    /// The machine that made the change in use, when it was another one.
+    pub from_machine: Option<String>,
+    /// The synced definition is here, but its secrets have not arrived from
+    /// another machine yet: it does not run.
+    pub waiting: bool,
+}

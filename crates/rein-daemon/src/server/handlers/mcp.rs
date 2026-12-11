@@ -113,6 +113,7 @@ fn map_event(event: HubEvent, last: &AtomicU64) -> Option<ForwardFrame> {
             approval_id,
             decision,
         },
+        HubEvent::SyncChanged { status } => Event::McpSyncChanged { status },
         // Cache invalidation is internal; the UI learns the new list when it
         // asks for it.
         HubEvent::ToolsChanged { .. } => return None,

@@ -1051,6 +1051,7 @@ fn reply_to_protocol(reply: McpReply) -> ResponseBody {
         McpReply::Resolved(None) => ResponseBody::Ack,
         McpReply::Tools { server, tools } => ResponseBody::McpTools { server, tools },
         McpReply::Call(result) => ResponseBody::McpCall { result },
+        McpReply::SyncStatus(status) => ResponseBody::McpSyncStatus { status },
         McpReply::Ack => ResponseBody::Ack,
     }
 }

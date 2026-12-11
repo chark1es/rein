@@ -36,6 +36,7 @@ pub mod jsonrpc;
 pub mod names;
 pub mod provider;
 pub mod registry;
+pub mod seal;
 pub mod secrets;
 pub mod server;
 pub mod session;

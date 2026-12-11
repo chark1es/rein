@@ -217,6 +217,9 @@ pub enum McpServerStatusKind {
     /// The server runs on another machine and is reached through that
     /// machine's hub over the encrypted transport.
     Remote,
+    /// Synced from another machine, but its secrets have not arrived from
+    /// one yet (ADR-136): it does not run until they do.
+    Waiting,
 }
 
 /// Why a tool call was made, for the audit trail.
@@ -348,6 +351,11 @@ pub struct McpServerView {
     pub imported_from: Option<String>,
     /// Last configuration change.
     pub updated_at: DateTime<Utc>,
+    /// How the server relates to sync between the account's machines
+    /// (ADR-136); `None` when it does not sync.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub sync: Option<crate::mcp_sync::McpServerSync>,
 }
 
 /// Request body for adding or updating an MCP server.
@@ -672,6 +680,16 @@ pub enum McpRequest {
     },
     /// Read rein's own tool switches.
     AgentTools,
+    /// Where MCP sync between the account's machines stands, with its
+    /// conflicts (ADR-136).
+    SyncStatus,
+    /// Settle one sync conflict.
+    ResolveSync {
+        /// Id from [`crate::mcp_sync::McpSyncConflict::id`].
+        conflict_id: String,
+        /// What to keep.
+        resolution: crate::mcp_sync::McpSyncResolution,
+    },
     /// Turn rein's own tools on or off for one harness.
     SetAgentToolsEnabled {
         /// Harness whose sessions get the tools.

@@ -984,6 +984,11 @@ pub enum ResponseBody {
         /// Pending requests, oldest first.
         approvals: Vec<crate::mcp::McpShareApproval>,
     },
+    /// Where MCP sync stands (ADR-136).
+    McpSyncStatus {
+        /// Status and conflicts.
+        status: crate::mcp_sync::McpSyncStatus,
+    },
     /// Outside agents connected through OAuth, and the URL they use.
     OutsideAgents {
         /// Connected agents, newest first.
@@ -1863,6 +1868,14 @@ pub enum Event {
     McpShareApprovalRequested {
         /// What the owner is asked to approve.
         approval: crate::mcp::McpShareApproval,
+    },
+    /// MCP sync between the account's machines moved on (ADR-136): a sync
+    /// finished, a server arrived or is waiting for its secrets, or a
+    /// conflict was found or settled. Transient: a reconnecting client asks
+    /// [`crate::mcp::McpRequest::SyncStatus`] and lists the servers again.
+    McpSyncChanged {
+        /// The status now.
+        status: crate::mcp_sync::McpSyncStatus,
     },
     /// A pending shared MCP tool call was answered or expired.
     ///
