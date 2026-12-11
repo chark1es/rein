@@ -9141,20 +9141,28 @@ was already connected. The `~` home folder was read once and kept across compute
      reads its clone list and import status again (`onMachineReady`): work that ended meanwhile
      ends once; work a restarted daemon no longer has is dropped. Nothing depends on which pane
      or dialog is mounted.
-  3. **The Add project dialog belongs to one computer while its work is in flight.** While an
-     add, clone or import started from it is in flight its computer choice is locked, with a short
-     reason. Closing it (or sending a clone to the background) detaches the work, which rule 2
-     finishes; every opening starts empty and never takes up an earlier dialog's or another
-     computer's clone or import (`cloneDialogShown`, `detachImport`). Every request's busy state,
-     error and close belong to the opening that sent it (a number captured at submit); a reply
-     for a closed or earlier opening touches no later one and says how it went in a notice. A
-     computer that leaves takes its clones out of the dialog and the toasts; while the dialog's
-     computer is away, its work shows as interrupted and the choice of computer is free (also
-     beside a clone's progress). Choosing another computer then detaches the work like closing
-     does: a shown clone goes on in a progress toast and ends in one notice (`cloneStore` keeps a
-     shown clone only while its computer is in front), and the dialog goes on with the chosen
-     computer's form. An import's result is shown in the dialog only while its import pane is on
-     screen; a run the dialog started that ends while another mode is showing ends in a notice.
+  3. **The Add project dialog belongs to one computer while its work is in flight.** Closing it
+     (or sending its work to the background) detaches the work, which rule 2 finishes; every
+     opening starts empty and never takes up an earlier dialog's or another computer's clone or
+     import (`cloneDialogShown`, `detachImport`). Every request's busy state, error and close
+     belong to the opening that sent it (a number captured at submit); a reply for a closed or
+     earlier opening touches no later one and says how it went in a notice. A computer that
+     leaves takes its clones out of the dialog and the toasts.
+  4. **While the dialog's own work runs, the dialog shows only that work.** From the moment Add
+     folder, Create, Clone or Import is submitted (before any reply) until the work ends or is
+     detached, the dialog shows that work's view (the form it was sent from with its busy button,
+     the clone's progress, the import's progress); the ways to add (Open folder, New folder,
+     Clone, Import) and the computer choice are not offered, and the work's view is chosen before
+     any mode, so nothing can cover it. A clone's failure stays in that view until Close or Try
+     again. The only ways out: the work ends (its result in the dialog), Continue in background
+     or Close (both detach), or its computer goes away: the work shows as interrupted, with the
+     computer choice. Choosing another computer, or any other change of the computer in front
+     while the dialog is open, detaches the work whatever was showing (`detachClone`,
+     `detachImport`; a request still waiting for its reply answers into a notice), and the
+     dialog shows that computer's ordinary form. "Shown in the dialog" is the dialog's own state
+     (the run it holds, `progress`; the clone it watches, `watching`), so a run that ends while
+     it is not shown is always a notice; an import pane elsewhere (the Welcome page's) never
+     counts.
 - **Every selection consumer reads merged ids.** `ui.selectedThreadId` can be another computer's
   row (`thread@@machine`). What sends it to the front's daemon reads it through `frontThreadId`
   (the Issues page) or treats it as no thread of the front's (`activeThread`, for the IDE and the
@@ -9179,12 +9187,15 @@ was already connected. The `~` home folder was read once and kept across compute
   time a reply comes); a test fails if one does. A front swap that places a draft, and the
   navigation that opens another computer's thread, are one transition: the hosts menu's waiting
   choice is looked at only after it, never in between.
-- What the three rules removed: the ordered choice count (`machineChoices`, `lastMenuChoice`,
+- What the rules removed: the ordered choice count (`machineChoices`, `lastMenuChoice`,
   each draft's `placed`), the clone ending held for a start's reply (`startsInFlight`,
   `heldEndings`, `announced`, `cloneMachines`), the import status read when a dialog opens, the
   dialog adopting a watched clone when it reopens, and the import pane's own frame listener. A
   reopened dialog no longer shows a run an earlier one started; that run ends in a toast. A clone
-  or import another device started makes no toast here; its project still appears.
+  or import another device started makes no toast here; its project still appears. Rule 4 removed
+  switching modes or computers under running work and the cases that came with it: the locked
+  computer choice and its message (`computerLocked`), the import panes' "on screen" count
+  (`showImportPane`), and `cloneStore` watching the front to let go of a shown clone.
 - The project row is keyed by repository, so renaming or removing a grouped project applies to
   each computer it is registered on; Undo adds each back where it was.
 - Dragging folders orders them across computers by group. Dragging threads stays off while more

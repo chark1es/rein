@@ -95,16 +95,18 @@ a draft's **Computer** choice, or by pressing **Start** on the start screen's ow
 computer nobody chose) while it is online, else on this computer, else on one of your computers
 that is online. Only those choices change it, at the moment you make them; a thread's start
 answering later never does. **Add project** shows which computer it adds to and lets you
-choose another while more than one is connected; while a folder is being added, cloned or
-imported from it, it stays on that computer. Closing the dialog (or **Continue in background**
-for a clone) lets the work finish by itself: a message says when it is done, and the next Add
-project starts empty. Whatever an earlier opening of the dialog sent answers there, never in a
-later one. If a computer loses its connection while it clones or imports, the dialog says so and
-lets you choose another computer, also while it shows a clone's progress. Choosing one moves the
-dialog to that computer's form; the clone goes on in a progress message, like after **Continue in
-background**. When the first computer reconnects, rein asks it how the work went and says so once
-(or forgets work its restarted daemon no longer has). An import that ends while the dialog shows
-another way to add a project also ends in a message. When you chose **Add
+choose another while more than one is connected. From the moment you add, create, clone or
+import until that work ends, the dialog shows only that work, on that computer: the other ways
+to add a project and the computer choice come back when it is done (a failed clone first offers
+**Close** and **Try again**). Closing the dialog or **Continue in background** lets the work
+finish by itself: a message says when it is done, and the next Add project starts empty.
+Whatever an earlier opening of the dialog sent answers there, never in a later one. If the
+computer loses its connection while the work runs, the dialog says so and lets you choose
+another computer. Choosing one moves the dialog to that computer's ordinary form; the work goes
+on in a message, like after **Continue in background**, also if you come back to the first
+computer before it ends. When the first computer reconnects, rein asks it how the work went and
+says so once (or forgets work its restarted daemon no longer has). Work the dialog no longer
+shows always ends in a message, whatever else is on screen. When you chose **Add
 project…** in the new-thread chooser, the draft that follows opens on the computer the project
 was added on, whichever computer was in front before; so does **Start a thread** on a finished
 clone's toast. A clone or an import stays with the computer it was started on: its progress, the
