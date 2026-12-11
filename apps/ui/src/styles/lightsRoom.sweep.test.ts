@@ -35,7 +35,10 @@ function findChromium(): string | null {
       const candidates = build.startsWith("chromium_headless_shell-")
         ? [join(builds, build, "chrome-headless-shell-linux64", "chrome-headless-shell")]
         : build.startsWith("chromium-")
-          ? [join(builds, build, "chrome-linux64", "chrome"), join(builds, build, "chrome-linux", "chrome")]
+          ? [
+              join(builds, build, "chrome-linux64", "chrome"),
+              join(builds, build, "chrome-linux", "chrome"),
+            ]
           : [];
       const found = candidates.find((path) => existsSync(path));
       if (found) return found;
@@ -81,7 +84,12 @@ const SCREENS: Screen[] = [
   { name: "thread loading", path: "/t/thr_a?scenario=loading" },
   { name: "thread offline", path: "/t/thr_a?scenario=offline" },
   { name: "thread failed", path: "/t/thr_e?scenario=error" },
-  { name: "maximized right panel", path: "/t/thr_a", setup: "maximizePanel", shows: ".q-rp-max .q-rp-head" },
+  {
+    name: "maximized right panel",
+    path: "/t/thr_a",
+    setup: "maximizePanel",
+    shows: ".q-rp-max .q-rp-head",
+  },
   { name: "full preview", path: "/t/thr_a", setup: "fullPreview", shows: ".q-pv-full-bar" },
   { name: "IDE", path: "/ide" },
   { name: "Add a computer", path: "/add", shows: ".q-ph-nav" },
@@ -301,7 +309,9 @@ sweep("the macOS traffic lights' room", () => {
     const page = await context.newPage();
     // The mock signs in to its account on the first load; the notice shows from the next.
     await open(page, "/");
-    for (const screen of SCREENS.filter((s) => ["thread", "Add a computer", "usage"].includes(s.name))) {
+    for (const screen of SCREENS.filter((s) =>
+      ["thread", "Add a computer", "usage"].includes(s.name),
+    )) {
       await open(page, screen.path);
       await page.waitForSelector(".q-device-notice", { timeout: 15_000 });
       await measure(page, screen, found, "with a notice,");

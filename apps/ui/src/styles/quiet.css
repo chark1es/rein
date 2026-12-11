@@ -3920,6 +3920,13 @@ dl.q-tool-io-in {
   gap: 8px;
   height: var(--header-height);
   padding-inline: max(var(--page-gutter), calc((100% - var(--page-w)) / 2 + var(--page-gutter)));
+  /* On macOS with the sidebar collapsed, never under the traffic lights'
+     room (--q-lights-l, ADR-133). */
+  padding-left: max(
+    var(--q-lights-l, 0px),
+    var(--page-gutter),
+    calc((100% - var(--page-w)) / 2 + var(--page-gutter))
+  );
   border-bottom: 1px solid var(--line);
   flex: none;
 }
@@ -8056,13 +8063,14 @@ html.q-scanning #root {
 /* With the sidebar collapsed, the main column's first row reaches under the
    lights. Every row that can be first there (the thread and draft header,
    the full preview's bar, the maximized panel's header, a page header, the
-   phone-style top bar some pages keep on desktop) starts after the room, by
-   one value: --q-lights-l, how far the room reaches past the row's own left
+   phone-style top bar some pages keep on desktop) starts after the room by
+   one value, --q-lights-l: how far the room reaches past the row's own left
    edge. That is the whole room where the row starts at the window's edge
    (the header carries the show-sidebar button itself), and what the room
-   leaves beside the 48px rail otherwise. A headerless pane gets the top
-   strip below. lightsRoom.sweep.test.ts renders every screen in Chromium,
-   sidebar open and collapsed, and checks no control's box meets the room. */
+   leaves beside the 48px rail otherwise. A page header reads it in its own
+   rule; a headerless pane gets the top strip below. lightsRoom.sweep.test.ts
+   renders every screen in Chromium, sidebar open and collapsed, and checks
+   that no control's box meets the room. */
 [data-chrome="inset"]:not([data-fullscreen]) .q-app:not(:has(.q-side)) {
   --q-lights-l: var(--chrome-inset-w);
 }
@@ -8073,13 +8081,6 @@ html.q-scanning #root {
   .q-app:not(:has(.q-side))
   :is(.q-th-head, .q-pv-full-bar, .q-rp-max .q-rp-head, .q-ph-nav) {
   padding-left: var(--q-lights-l);
-}
-[data-chrome="inset"]:not([data-fullscreen]) .q-app:not(:has(.q-side)) .q-page-head {
-  padding-left: max(
-    var(--q-lights-l),
-    var(--page-gutter),
-    calc((100% - var(--page-w)) / 2 + var(--page-gutter))
-  );
 }
 /* The right panel open beside the thread starts with an empty strip as tall
    as the thread header, its hairline on the header's, so the top row reads
@@ -8205,8 +8206,7 @@ html.q-scanning #root {
 .q-pane-strip {
   display: none;
 }
-[data-chrome]
-  .q-main:has(> :is(.q-page, .q-center-empty, .q-home-empty):first-child)::before {
+[data-chrome] .q-main:has(> :is(.q-page, .q-center-empty, .q-home-empty):first-child)::before {
   content: "";
   flex: none;
   height: var(--chrome-strip-h);
