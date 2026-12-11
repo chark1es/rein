@@ -13,58 +13,17 @@
  * none it fails in CI and is skipped elsewhere.
  */
 
-import { existsSync, readdirSync } from "node:fs";
-import { createServer as createNetServer } from "node:net";
-import { homedir } from "node:os";
-import { join, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
-import { type Browser, type BrowserContext, chromium, type Page } from "playwright-core";
-import { createServer, type ViteDevServer } from "vite";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import type { BrowserContext, Page } from "playwright-core";
+import { afterAll, beforeAll, expect, it } from "vitest";
 
 import { NO_DRAG_LIST } from "@/lib/platform/windowChrome";
-
-const uiRoot = resolve(fileURLToPath(new URL(".", import.meta.url)), "..", "..");
-
-function findChromium(): string | null {
-  const fromEnv = process.env.REIN_CHROMIUM ?? process.env.CHROME_BIN;
-  if (fromEnv && existsSync(fromEnv)) return fromEnv;
-  const builds = join(homedir(), ".cache", "ms-playwright");
-  if (existsSync(builds)) {
-    for (const build of readdirSync(builds).sort().reverse()) {
-      const candidates = build.startsWith("chromium_headless_shell-")
-        ? [join(builds, build, "chrome-headless-shell-linux64", "chrome-headless-shell")]
-        : build.startsWith("chromium-")
-          ? [
-              join(builds, build, "chrome-linux64", "chrome"),
-              join(builds, build, "chrome-linux", "chrome"),
-            ]
-          : [];
-      const found = candidates.find((path) => existsSync(path));
-      if (found) return found;
-    }
-  }
-  const system = [
-    "/usr/bin/google-chrome",
-    "/usr/bin/google-chrome-stable",
-    "/usr/bin/chromium",
-    "/usr/bin/chromium-browser",
-    "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
-  ];
-  return system.find((path) => existsSync(path)) ?? null;
-}
-
-function freePort(): Promise<number> {
-  return new Promise((resolvePort, reject) => {
-    const server = createNetServer();
-    server.on("error", reject);
-    server.listen(0, "127.0.0.1", () => {
-      const address = server.address();
-      const port = typeof address === "object" && address ? address.port : 0;
-      server.close(() => resolvePort(port));
-    });
-  });
-}
+import {
+  inApp,
+  type SweepApp,
+  settle as settleOn,
+  startSweepApp,
+  sweepOrSkip,
+} from "@/test/chromiumSweep";
 
 type Setup = "maximizePanel" | "fullPreview";
 
@@ -148,32 +107,8 @@ function overlaps(
 }
 
 /** Waits until the app has rendered and stopped adding controls. */
-async function settle(page: Page): Promise<void> {
-  await page.waitForSelector(".q-app", { timeout: 30_000 });
-  let last = -1;
-  for (let stable = 0, tries = 0; stable < 2 && tries < 40; tries++) {
-    await page.waitForTimeout(120);
-    const count = await page.evaluate(
-      (selector) => document.querySelectorAll(selector).length,
-      INTERACTIVE,
-    );
-    stable = count === last ? stable + 1 : 0;
-    last = count;
-  }
-}
-
-/**
- * Runs `body` in the page with the app's own modules: Vite serves the page
- * one instance of each. A string, so Vitest's transform leaves its
- * `import()` alone.
- */
-function inApp<T>(page: Page, body: string): Promise<T> {
-  return page.evaluate(`(async () => {
-    const store = await import("/src/lib/store/appStore.ts");
-    const router = await import("/src/lib/router.ts");
-    const chrome = await import("/src/lib/platform/windowChrome.ts");
-    ${body}
-  })()`) as Promise<T>;
+function settle(page: Page): Promise<void> {
+  return settleOn(page, INTERACTIVE);
 }
 
 function run(page: Page, action: "sidebar" | Setup): Promise<void> {
@@ -202,36 +137,19 @@ async function dismissNotices(page: Page): Promise<void> {
   expect(await page.locator(".q-device-notice").count(), "no notice is left").toBe(0);
 }
 
-const executable = findChromium();
-const sweep = executable || process.env.CI ? describe : describe.skip;
-
-sweep("the macOS traffic lights' room", () => {
-  let server: ViteDevServer;
-  let browser: Browser;
-  let base: string;
+sweepOrSkip("the macOS traffic lights' room", () => {
+  let app: SweepApp;
 
   beforeAll(async () => {
-    if (!executable) throw new Error("no Chromium found: set REIN_CHROMIUM");
-    const port = await freePort();
-    server = await createServer({
-      root: uiRoot,
-      configFile: join(uiRoot, "vite.config.ts"),
-      mode: "development",
-      logLevel: "error",
-      server: { host: "127.0.0.1", port, strictPort: true, hmr: false },
-    });
-    await server.listen();
-    base = `http://127.0.0.1:${port}`;
-    browser = await chromium.launch({ executablePath: executable });
+    app = await startSweepApp();
   }, 120_000);
 
   afterAll(async () => {
-    await browser?.close();
-    await server?.close();
+    await app?.close();
   });
 
   function macWindow(size: { width: number; height: number }): Promise<BrowserContext> {
-    return browser.newContext({ viewport: size });
+    return app.browser.newContext({ viewport: size });
   }
 
   /**
@@ -242,7 +160,7 @@ sweep("the macOS traffic lights' room", () => {
     if (inPlace && !path.includes("?")) {
       await inApp(page, `store.navigate(router.parseRoute(${JSON.stringify(path)}));`);
     } else {
-      await page.goto(`${base}${path}${path.includes("?") ? "&" : "?"}mock=1`);
+      await page.goto(`${app.base}${path}${path.includes("?") ? "&" : "?"}mock=1`);
     }
     await settle(page);
     // What bootWindowChrome does in the macOS shell (here the page is not in it).

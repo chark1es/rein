@@ -8666,7 +8666,8 @@ for an add. A folder that could not go back is announced (`SkillFolderKept`).
 
 **Status:** Accepted. Amended by [ADR-133](#adr-133-macos-drags-from-a-remembered-mouse-down-and-measures-where-its-traffic-lights-go)
 for macOS dragging, the traffic lights' position and the room kept for them, and for the top
-banner as a drag region.
+banner as a drag region; by [ADR-137](#adr-137-windows-drags-its-title-bar-by-script-as-linux-does-and-no-css-app-region-is-used)
+for Windows dragging, which no longer uses `app-region`.
 
 The desktop app showed each platform's native title bar above its own header: on Windows a
 dark caption strip (icon, "rein", minimize, maximize, close), on macOS and Linux a title bar
@@ -8702,15 +8703,17 @@ the window.
   desktop shell on Windows and Linux, `"inset"` on macOS, and nothing in the browser, the hosted
   web app and the phone (whose Android user agent names Linux, but `secretShell()` calls it
   mobile first). `<html data-chrome>` carries it from before the first render, and
-  `data-drag="native"` marks Windows.
+  `data-drag="native"` marked Windows (dropped by ADR-137).
 - **Drag regions are one list.** `DRAG_REGION_LIST` in `windowChrome.ts`: the sidebar's top
   block, the collapsed rail, every pane header (thread, new-thread draft, IDE, pages, right
   panel, full preview, phone-style top bar), the right panel's top strip and the strip over a
   headerless pane. `NO_DRAG_LIST` is what a press inside them still reaches: links, buttons,
   fields, labels, focusable and draggable elements, interactive roles and `[data-no-drag]`.
-  quiet.css repeats both lists for Windows and a test holds them equal. Components carry no
+  quiet.css repeated both lists for Windows until ADR-137. Components carry no
   attribute, and Tauri's `data-tauri-drag-region` is not used.
-- **Windows drags natively.** wry 0.57 turns on WebView2's non-client region support, so the
+- **Windows drags natively** (superseded by ADR-137, and the rest of this bullet describes 2.5.0
+  only: it did not drag in 2.5.0, no `app-region` is used now, and Windows drags through the
+  shell's own commands; a finger is followed by the page and the shell, not by Windows). wry 0.57 turns on WebView2's non-client region support, so the
   regions are `app-region: drag` and Windows treats them as caption: it moves the window
   (mouse, touch and pen), maximizes on a double-click, snaps (Aero snap, shake) and opens the
   system menu on a right-click, with no script. As in T3 Code, a region's children reset to
@@ -8723,7 +8726,9 @@ the window.
   pane's top), so WebView2 has a box to mark. No rein code handles `contextmenu` on a header.
   There is no script drag listener on Windows.
 - **Linux and macOS drag through the shell.** WebKitGTK and WKWebView have no `app-region`, so one
-  `mousedown` listener on the document asks for `start_dragging` on a primary press in a region.
+  `mousedown` listener on the document asks for `start_dragging` on a primary press in a region
+  (macOS now asks the shell's `window_start_drag` instead, ADR-133; Windows joined this path with
+  its own command, ADR-137).
   On Linux a double-click toggles maximize. On macOS the second release of a double-click whose
   pointer did not move calls `window_title_double_click`, as Tauri's own drag script does, and
   the shell reads `AppleActionOnDoubleClick` (`Maximize`/`Fill` zoom, `Minimize`, `None`, or
@@ -8765,16 +8770,19 @@ the window.
   `is_fullscreen` and `start_dragging` are the window plugin's, invoked through `tauri.ts`; the
   view never imports `@tauri-apps/api`. The maximize glyph follows `tauri://resize`. The
   capability grants exactly the four window permissions the view needs beyond `core:default`
-  (start dragging for Linux and macOS, minimize, toggle maximize, close; a unit test holds it to
-  them). `window_snap_layouts` and `window_title_double_click` are the shell's own commands,
-  allowed like its others.
+  (start dragging, which only Linux still uses; minimize, toggle maximize, close; a unit test
+  holds it to them). `window_snap_layouts` and `window_title_double_click` are the shell's own
+  commands, allowed like its others, and so are the ones added later: `window_start_drag`
+  (macOS, ADR-133; Windows, ADR-137), and on Windows `window_press`, `window_touch_move` and
+  `window_system_menu` (ADR-137).
 
 ### Consequences
 
-- On Windows the OS does the dragging, double-click, snapping and system menu; only the
-  snap-layout flyout is simulated (Win+Z), so it opens where Windows puts it for the focused
-  window rather than as the maximize button's own flyout, and a keyboard layout or policy that
-  disables Win+Z disables it.
+- On Windows the OS did the dragging, double-click, snapping and system menu in this design.
+  Since ADR-137 the page asks for each of them (the drag still runs Windows' own move loop, so
+  snapping and shake stay the OS's; a finger drag is the app's own). The snap-layout flyout is
+  simulated (Win+Z), so it opens where Windows puts it for the focused window rather than as the
+  maximize button's own flyout, and a keyboard layout or policy that disables Win+Z disables it.
 - Linux has no OS shadow around the frameless window, and how snapping, edge tiling and the
   double-click behave there depends on the window manager. Resizing is from a 5 px inset inside
   the window rather than a border outside it.
@@ -8879,8 +8887,9 @@ neither moved the window nor lined up with the sidebar's top row.
   shown) becomes the current press (`title_bar::Presses`), kept on the monotonic clock (its
   `NSEvent.timestamp`, seconds of `systemUptime`) with the wall clock's offset from that clock
   when it was recorded (`title_bar::press_time`); mouse-up forgets it. A
-  press may drag only if it is a single click on the view (not a traffic light) outside
-  fullscreen.
+  press may drag only if it is on the view (not a traffic light), outside fullscreen, and not
+  the second press of a double-click (a triple-click's third press drags like a first one,
+  ADR-137).
   In the page, a capture-phase `mousedown` listener decides each primary press as it is
   dispatched, from the element it landed on (`inDragRegion`, the one list), and only for an empty
   part of a drag region makes one call, `window_start_drag(pressedAt)`. `pressedAt` is when the
@@ -8993,7 +9002,7 @@ neither moved the window nor lined up with the sidebar's top row.
   and a banner that is a direct child of the main column (`.q-banner:where(...)`, so the Windows
   rules keep one class's specificity and the no-drag rules still win). Its buttons stay
   clickable and the connection details it can open are `data-no-drag`, so their text stays
-  selectable; on Windows the same lists become `app-region` rules. Whatever banner comes first
+  selectable; on Windows the same lists became `app-region` rules (until ADR-137). Whatever banner comes first
   in the main column (a new-device notice, the demo banner, the connection or saved-threads
   banner) takes the header row's place on every desktop: it is as tall as the row and its line
   shares the centre of "rein", the sidebar's buttons and the window buttons. A plain banner
@@ -9439,3 +9448,257 @@ updated." It did not, quickly or completely:
 - A push still sends every skill's bundle when anything changed; sending only what changed is
   left for later.
 - The relay change needs a prod deploy after the release.
+
+## ADR-137: Windows drags its title bar by script, as Linux does, and no CSS `app-region` is used
+
+**Status:** Accepted (2026-12-11). Amends ADR-131.
+
+**Problem.** In rein 2.5.0 the Windows window could not be dragged by its title bar. ADR-131 left
+Windows dragging entirely to WebView2: quiet.css marked the drag regions `app-region: drag`, wry
+0.57.2 turns on `ICoreWebView2Settings9::IsNonClientRegionSupportEnabled`, and no script ran on a
+press. What was found:
+
+1. **The CSS was written for rules WebView2 does not follow.** Every region's children were reset
+   to `app-region: initial` on the assumption that `initial` means "no rectangle of its own", as
+   upstream Chromium's `none` does. WebView2's spec for the setting
+   ([IsNonClientRegionSupportEnabled.md](https://github.com/MicrosoftEdge/WebView2Feedback/blob/main/specs/IsNonClientRegionSupportEnabled.md),
+   "Declaring Non-client App Regions") says "The app-region CSS property inherits. The initial
+   value is no-drag." So in WebView2 every direct child of every drag region was a `no-drag`
+   hole. A Chromium sweep of the real app shows how much that covers: on the thread screen the
+   sidebar's top row is about 90% `.q-side-top`, a direct child of `.q-side-hd`, so the row with
+   "rein" on it could not drag at all; the same goes for a new-device notice's text and for
+   whatever a header holds in a child element.
+2. **The native path changes under the app.** WebView2 is the evergreen runtime the person has
+   installed, not something rein ships. Runtime 152 changed how `app-region` inherits
+   ([WebView2Feedback #5696](https://github.com/MicrosoftEdge/WebView2Feedback/issues/5696)), and
+   the Chromium in the sweep (159) computes these values differently again. A press that WebView2
+   takes as caption never reaches the page, so nothing in the page can notice or recover, and no
+   test on Linux or in CI can see what a given runtime does.
+3. **The page side was sound.** `dragRegions.sweep.test.ts` renders every screen in Chromium as
+   the Windows and Linux shell lays it out and asks `elementFromPoint` along the top row: every
+   point lands on an empty part of a drag region (`inDragRegion`) or on a control. No overlay,
+   no full-width window-controls layer and no stale class blocks the row, so the script path
+   that Linux uses works from every point.
+
+Whether the bare parts of the thread header (which were still `drag` under WebView2's rules)
+also failed for the reporter cannot be checked without a Windows machine; the fix does not
+depend on it.
+
+### Decision
+
+- **Windows drags through the shell, like Linux.** `bootWindowChrome` installs the same
+  `installWindowDrag` listener on Windows as on Linux: a primary press on an empty part of a drag
+  region asks the shell once to drag, and the second press of a double-click calls
+  `toggle_maximize` (any other press drags, a triple-click's third one included, as on a native
+  title bar). On Windows that request is the shell's own `window_start_drag`, not the
+  window plugin's `start_dragging`: tao 0.37.2's Windows `drag_window` (`window.rs:493`) posts
+  `WM_NCLBUTTONDOWN` with the *address* of a local `POINTS` as its `LPARAM` (Win32 expects the
+  packed screen position) and never checks that the press is still held, so a late request could
+  start a move after the button was up. The shell's command reads the primary button with
+  `GetAsyncKeyState` (`VK_RBUTTON` when `SM_SWAPBUTTON` swaps the buttons) and does nothing if it
+  is up; otherwise it posts the main window a private message and returns. The window's subclass
+  (`SetWindowSubclass`, installed in setup) handles that message from its own message loop, after
+  WebView2's IPC callback has returned: it checks the button again, reads the pointer in screen
+  coordinates, releases the capture and sends `WM_NCLBUTTONDOWN` with `HTCAPTION` and the
+  position packed as `MAKELPARAM` does, signed 16-bit (`title_bar::point_lparam`, unit-tested
+  with negative coordinates for a monitor left of or above the primary one). So the system's own
+  caption move runs: Aero snap to the edges and corners, shake, and dragging a maximized window
+  out of maximize all behave as on a native title bar, and its modal loop never starts inside an
+  IPC callback. tao's own `dragging` flag stays false; tao uses it only to post its window a
+  `WM_LBUTTONUP` when the move ends, for a press that window counted, and this press went down on
+  the webview, so tao counted none and nothing is left pending.
+- **The request names its press (review round 2).** The button check says only that *some*
+  primary press is held, not which. If the UI thread is busy, a quick click on a header can be
+  released and a button pressed before the posted message runs, and the click's request would
+  start a caption move during the button's press. What identifies a press on Windows was
+  weighed:
+  - *A native record matched by time, as macOS does (ADR-133).* The presses go to WebView2's
+    input window, whose messages another process handles (windowed hosting) or which does not
+    exist (visual hosting), so the main window's thread never sees them. `WM_PARENTNOTIFY` would
+    reach it only if no window in that chain, which the runtime owns and may change, sets
+    `WS_EX_NOPARENTNOTIFY`; it reports only presses, never releases, and it arrives on the same
+    thread whose stall is the problem. A low-level mouse hook runs on its thread's message loop:
+    on the UI thread Windows skips it once it overruns `LowLevelHooksTimeout`, exactly during a
+    stall, and may remove it; on a thread of its own it puts every mouse event on the desktop
+    through rein. Raw input (`WM_INPUT` on a thread of its own) avoids that cost, but either way
+    the native press has to be matched to the page's by time across two processes and two
+    timestamp sources (the hook's or raw input's, and Chromium's input time in the browser
+    process), with tolerances only a device could calibrate, and touch and pen presses may never
+    reach it as mouse input. None of it can be tested off a Windows machine.
+  - *Chosen: the page numbers its presses.* A capture-phase listener counts every primary
+    `pointerdown` (pointer events, so a press whose `pointerdown` a handler cancelled, which
+    suppresses its compatibility mouse events, still counts). Only the primary pointer counts
+    (`isPrimary`, followed by its `pointerId`; review round 3): a second finger never bumps the
+    count, and its lift never reads as the first finger's release. A primary button let go while
+    another mouse button stays down (a chorded `pointermove`) is that press's release. A mousedown
+    takes a press's number only if it is that press's own compatibility mousedown: Chromium
+    dispatches it straight after the `pointerdown`, same button, same spot. Every mousedown, of any
+    button, uses up the pairing in the capture phase, and so does any chorded change of the
+    pointer's buttons first. So a header mousedown can never take an earlier press's number (left
+    on a control, hold right, let left go, left on the header while right is held: that last
+    mousedown has no `pointerdown` of its own and asks nothing; review round 3). The request
+    (`window_start_drag(pressedAt, page, seq)`) names its press: `page` is a random id drawn
+    when the page loads, so a reloaded page's numbers never mix with the old one's, and `seq` is
+    the count. For `PRESS_REPORT_MS` (1 s) after it, by the events' own time stamps, every
+    primary press and release or cancel goes to the shell (`window_press`); outside that window
+    presses cost no IPC. A mousedown with no `pointerdown` of its own (the primary button pressed
+    while another is held) is not numbered and never asks. The shell
+    (`title_bar::PagePresses`, unit-tested) keeps the newest press it has heard of and whether
+    it was released; reports may arrive in any order (each is its own IPC request), so a higher
+    `seq`, and for one press its release, always wins, and the request counts as its press's
+    own report. The window drags, once, only if the named press is still the newest, not
+    released, under `PAGE_PRESS_MAX_AGE_MS` (500 ms) old by the wall clock, the window's loop got
+    to it within `PAGE_DISPATCH_MAX_MS` (100 ms, monotonic) of the request, and the primary
+    button is down, checked both when the request arrives and when the loop runs it.
+  - *Why the dispatch bound.* Reports the page sends while the UI thread is stalled between the
+    request and the posted message queue behind that message, so the numbers cannot cover that
+    stall; refusing a drag the loop reached late does. It narrows the race but does not close it
+    (review round 3): if, within those 100 ms, the person lets go of the header and presses a
+    control right beside it, and the reports of that release and press are still waiting behind
+    the drag message when it runs, the shell still takes the header press as the newest and held,
+    and the window moves from the control's press. That takes a release and a new press on a
+    neighbouring control inside 100 ms of the request reaching the shell, while the loop is late
+    by about as much; normally the loop reaches the message within a millisecond, before any
+    hand can move.
+  - *What is left.* The page tells the shell of a release or a newer press only once its own
+    main thread dispatches them. If the page's main thread (or the IPC between the processes)
+    stalls right after the request leaves, for longer than it takes the person to release, move
+    to a control and press it, and all within 500 ms of the first press, the request arrives
+    with the shell still taking the old press as the newest and held, and the window moves from
+    the control's press. That needs a stall of a few hundred ms in the page at that moment; a
+    native press record (raw input on its own thread) would close it, and is the next step if a
+    device test shows it matters.
+- **A finger moves the window, followed by the page and the shell (review round 3).** 2.5.0's
+  native caption moved the window with a finger. Chromium sends no mousedown while a finger is
+  down (a tap's compatibility mouse events come only after it lifts, and a drag's never), so the
+  mousedown path never asks for a finger. What is known:
+  - The caption move does not follow a finger started this way. tao's `drag_window` does what the
+    first suggestion would (release the capture and post `WM_NCLBUTTONDOWN` with `HTCAPTION`, no
+    button check), and Tauri's drag regions have not moved a window by touch on Windows since 2022
+    ([tauri#4746](https://github.com/tauri-apps/tauri/issues/4746), upstream
+    [tao#525](https://github.com/tauri-apps/tao/issues/525), duplicates #11719 and #13762, all
+    still open). A Tauri app with the same problem
+    ([VRCS #27](https://github.com/Dreaminko/VRCS/issues/27)) found that the move loop runs on the
+    mouse's left button and follows no `WM_POINTER` contact, and fixed it by moving the window
+    itself, with one reported device test.
+  - Why, as far as public documentation goes: Windows turns an unhandled `WM_POINTER` message into
+    mouse messages in the `DefWindowProc` of the window that got it. Chromium handles its input
+    window's pointer messages itself, so a finger on the webview is never promoted to the left
+    button. Then `GetAsyncKeyState(VK_LBUTTON)` (the shell's held check) reads it as up, and the
+    move loop gets no mouse movement to follow. This is inferred, not observed on a device.
+  - Not known without a touch screen: whether some runtime or driver promotes the contact anyway,
+    how far the window trails the finger, and how `screenX` behaves across monitors with
+    different scales.
+  - Chosen: the primary touch's numbered `pointerdown` on an empty part of a drag region asks once
+    (`window_start_drag` with `touch: true`, the same `page`, `seq` and `pressedAt`). The shell
+    reads the window's top-left corner (`GetWindowRect`), checks no button, and starts following
+    that touch if it is the newest press, not released, never dragged and under 500 ms old
+    (`PagePresses::touch_start`). Past 4 CSS px of movement (`TOUCH_SLOP_PX`, so a tap never
+    nudges the window), the page sends the finger's offset from where it went down in physical
+    pixels, one call at a time with only the newest waiting (`window_touch_move`). The offset
+    adds up each `pointermove`'s own `(screenX, screenY)` distance times the `devicePixelRatio`
+    at that move (review round 4), so when the window crosses onto a monitor with another scale
+    the moves made on the old one keep their old scale and the window neither leads nor lags the
+    finger. The shell puts the window at its corner plus that offset inside that same command
+    (`SetWindowPos`, size, z-order and activation kept; it runs no modal loop, so unlike the caption
+    move and the system menu it needs no posted message), while that touch is the newest press and
+    not ended. Because the target depends on the finger alone, IPC lag can delay the window but
+    never adds up into drift.
+  - A finger's drag ends exactly once, by these rules (review round 5 simplified it; nothing is
+    queued for the window's loop any more, so no move can land after the end):
+    1. Every move moves the window inside its own `window_touch_move` call, and only while that
+       finger's drag is the open one. The shell keeps no target between calls.
+    2. A lift and a cancel are two different ends, each one call (`window_touch_move` with
+       `end: "lift"` or `"cancel"`). A lift carries the finger's final offset, which moves the
+       window in that same call; a cancel, or a tap that never left the slop, moves nothing.
+       After either the shell has closed the drag (the press counts as released), and any later
+       move or start for that finger does nothing. The lift goes as soon as the finger's request
+       has resolved and does not wait for a move still on its way; a cancel goes at once.
+    3. A newer primary press (the mouse, a pen, a new first finger) ends the drag first, lifted or
+       not. The page always reports the press that comes after a finger to the shell, whatever its
+       age and outside the 1 s reporting window, and the shell's drag is over the moment it hears
+       of any newer press (its report, a mouse request, another finger's start). The page sends
+       nothing more of that finger, so a lift still waiting for its request never goes.
+    So, in whatever order the IPC calls arrive, the shell acts on a finger's calls only until the
+    first of its end or a newer press. Each finger is one gesture object on the page, owning its
+    request, its one move in flight and its newest waiting offset, so one finger's late call
+    never sends another's.
+  - Chromium's `screenX` stays in step with the window's moves, because wry calls
+    `NotifyParentWindowPositionChanged` on every `WM_MOVE`. Drag regions take no browser panning on Windows (`touch-action: none`,
+    from a style built from `DRAG_REGIONS` at boot, `addTouchDragStyle`), or the browser would
+    cancel the touch to scroll. A double tap still toggles maximize through the tap's
+    compatibility mousedown (`detail === 2`).
+  - What it loses next to the native caption: no snap or shake by finger, and a maximized window
+    stays put (a double tap restores it, then a finger moves it).
+  - Pen: Chromium sends a pen's compatibility mouse events at once, so a pen press goes through
+    the mousedown path and the caption move, one request per press, never two (the touch path is
+    `pointerType === "touch"` only). Whether `GetAsyncKeyState` reads a pen tip as the left button
+    (Windows promotes pen input to the mouse by default) is not verified; if it does not, a pen
+    press on the top row does nothing, and the device test below says so.
+- **Only the main window's presses.** `window_press`, `window_touch_move` (moves and ends) and the Windows
+  `window_start_drag` act only when the calling window is `main`, as the macOS command does. The
+  shell keeps one record of presses, and it is the main window's.
+- **No `app-region` anywhere.** quiet.css drops every `app-region` rule and `data-drag="native"`
+  is gone, so WebView2 has no non-client region to take a press from the page, whatever its
+  version. A unit test fails if any stylesheet anywhere under `apps/ui/src` sets `app-region`.
+  `DRAG_REGION_LIST`, `NO_DRAG_LIST` and the new `OVERLAY_LIST` in `windowChrome.ts` are the only
+  description of the regions.
+- **Overlays keep their presses on every platform.** The overlay list quiet.css used to mark
+  `no-drag` for Windows (UI SDK popups, rein's scrims and floating panels, the window buttons) is
+  now `OVERLAY_LIST`, and `inDragRegion` treats it like `NO_DRAG_LIST`, so a popup opened inside a
+  header never drags the window from its empty parts, on Windows, Linux or macOS.
+- **The system menu on a right-click.** A right-click (`button === 2`; a context menu asked for
+  from the keyboard, Shift+F10 or the menu key, has no spot and stays the page's) on an empty
+  part of a drag region on Windows calls the shell's `window_system_menu` with where it landed (CSS pixels times
+  `devicePixelRatio`: physical pixels from the view's corner, zoom included) instead of opening
+  the webview's menu. The command only turns that spot into screen coordinates (`ClientToScreen`;
+  a spot that makes no sense, `title_bar::client_point`, falls back to the pointer's position)
+  and posts it to the window: `TrackPopupMenu` runs a modal loop, which must not start inside
+  WebView2's synchronous IPC callback (and `run_on_main_thread` would run it inline there, since
+  the callback is already on the main thread). The window's subclass then takes the window's own
+  system menu (`GetSystemMenu`), turns its items on and off as Windows does for a native caption
+  (`title_bar::system_menu_items`: a maximized window can be restored but not moved, sized or
+  maximized; unit-tested), shows it at that spot, and posts the picked `WM_SYSCOMMAND`. Close
+  goes through `WM_CLOSE`, so the tray still hides the window. Alt+Space is unchanged.
+- **Linux is unchanged.** tao's GTK `drag_window` sends `WindowRequest::DragWindow` to the main
+  thread, which calls `begin_move_drag(1, x, y, 0)` with the seat's pointer position; it does
+  not need the current event, so the IPC request works while the button is held.
+
+### Consequences
+
+- Windows dragging now waits for the page's `mousedown`, one IPC hop and one posted message. If
+  the page's main thread is busy, the press does nothing until it is free, and a press that is
+  more than 500 ms old by then, or that the window's loop gets to more than 100 ms after the
+  request, does not drag: press again. A quick click whose button is up, or that the page has
+  reported released or followed by a newer press, by the time the shell checks it (when the
+  request arrives, and again when the posted message runs) moves nothing at all: no move loop
+  starts, so the window never follows the pointer after the click. Press and hold to drag.
+- After a mouse or pen drag request the page sends the shell one small IPC per primary press and
+  release for a second, plus the one press that comes after a finger whatever its age, and none
+  otherwise.
+- A finger drag is the app's own: it moves the window at the page's event rate, with no snap or
+  shake, and never out of maximize. A pen relies on the left button reading as held. Both need a
+  touch-screen test.
+- A modal dialog's backdrop still covers the headers, so the window does not drag while one is
+  open.
+- The CSS/list equality test is replaced by the no-`app-region` guard; the Chromium sweep checks
+  the top row on every screen, sidebar open and collapsed, under a notice, and at the smallest
+  window for the screens that change shape there, sampling each top row every 4 px across and
+  down its whole height. The desktop crate is linted for macOS and Windows from Linux, and the
+  pure parts of the Windows handoff (the packed position, the button check, the right-click's
+  position, the press numbering) are unit-tested; the system menu and the drag itself need a
+  Windows device test: a quick click on the top row (nothing moves, and the window does not
+  follow the pointer afterwards), a quick click on the top row then at once a press held on a
+  header button (the button gets its press, the window stays put), dragging a maximized window out of maximize on a second monitor left of the
+  primary one (the window comes out under the pointer), a right-click menu on the top row
+  while a thread streams (it opens where clicked, and the stream keeps rendering after it
+  closes), a finger drag on the top row (the window follows, a tap does not nudge it, a double
+  tap maximizes and restores, and the header's buttons still take a tap), a two-finger gesture
+  on the top row (the second finger neither moves the window nor ends the first finger's drag),
+  a quick finger flick on the top row (the window ends where the finger lifted), a finger drag
+  across two monitors with different scales (the window stays under the finger), a mouse click
+  while a finger holds the top row (the finger no longer moves the window), a finger drag lifted
+  and a header button tapped at once (the window ends where the finger lifted or a moment short
+  of it, and never moves while the button is held), a finger drag the system cancels, such as
+  an edge swipe (the window stays where the finger last moved it), and a pen drag on the top
+  row (the window moves, once per press).
