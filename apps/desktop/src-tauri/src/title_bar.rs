@@ -37,6 +37,18 @@ pub fn traffic_light_y(centre: f64, button: ButtonMetrics) -> Option<f64> {
     sane.then_some(y)
 }
 
+/// How far the bottom of a rect (`y`, `height`, in a view's own coordinates)
+/// sits above the bottom of that view's bounds (`origin`, `extent` on the
+/// y axis), whichever way the view's y axis runs (`flipped`: down from the
+/// top; otherwise up from the bottom, AppKit's default).
+pub fn bottom_offset(flipped: bool, origin: f64, extent: f64, y: f64, height: f64) -> f64 {
+    if flipped {
+        origin + extent - (y + height)
+    } else {
+        y - origin
+    }
+}
+
 /// Where the lights' centre lands for a tao inset `y`: the inverse of
 /// `traffic_light_y`, for the diagnostics log.
 pub fn traffic_light_centre(y: f64, button: ButtonMetrics) -> f64 {
@@ -62,112 +74,69 @@ pub struct Size {
     pub height: f64,
 }
 
-/// The press the view asks the shell to drag from, as the page saw it: its
-/// `clientX`/`clientY` and the page's `innerWidth`/`innerHeight`, in CSS px.
-/// Sizes are passed so the shell can scale its points to CSS px whatever the
-/// page's zoom.
-#[derive(Debug, Clone, Copy, PartialEq, serde::Deserialize)]
-pub struct ViewPress {
-    pub x: f64,
-    pub y: f64,
-    pub width: f64,
-    pub height: f64,
-}
+/// One native left mouse-down on the main window, as the shell numbered it.
+/// Ids only ever grow, so two presses never share one, even at the same spot.
+pub type PressId = u64;
 
-/// How far, in CSS px, the view's press may sit from the shell's and still
-/// be the same one (the page rounds its coordinates).
-pub const PRESS_SLOP: f64 = 2.0;
-
-/// How far, in points, an inactive window's first press must move while
-/// held before the shell asks the view whether it can drag the window
-/// (AppKit's own drag threshold is about this).
-pub const DRAG_THRESHOLD: f64 = 3.0;
-
-impl ViewPress {
-    /// Whether this is the press at `at` in a view `view` points large.
-    pub fn is_at(&self, at: Point, view: Size) -> bool {
-        let sane = [self.x, self.y, self.width, self.height]
-            .iter()
-            .all(|value| value.is_finite())
-            && self.width > 0.0
-            && self.height > 0.0
-            && view.width > 0.0
-            && view.height > 0.0;
-        if !sane {
-            return false;
-        }
-        let x = at.x * self.width / view.width;
-        let y = at.y * self.height / view.height;
-        (x - self.x).abs() <= PRESS_SLOP && (y - self.y).abs() <= PRESS_SLOP
-    }
+/// Whether the shell asks the view about a left mouse-down: a single click
+/// (a double-click's second press is the view's, for `titleDoubleClick`) on
+/// the view itself, not a traffic light, and not in fullscreen, where there
+/// is no window to move.
+pub fn asks_the_view(click_count: isize, on_view: bool, fullscreen: bool) -> bool {
+    click_count == 1 && on_view && !fullscreen
 }
 
 struct Press<E> {
+    id: PressId,
     event: E,
-    at: Point,
-    view: Size,
-    /// An inactive window's first press, not yet put to the view.
-    probe: bool,
 }
 
 /// The main window's current left press, from its mouse-down to its
 /// mouse-up, as the shell's event monitor saw it. `E` is the native event.
 ///
-/// The view's drag request arrives over IPC some time after the press, and
-/// by then another press may have replaced it (a quick click on a header,
-/// then a held press on a banner's button). So a request names its press by
-/// where the page saw it (`ViewPress`), and only a press still current at
-/// that spot is dragged from (`matching`); a stale request drags nothing.
+/// At each mouse-down the shell numbers the press and asks the view, right
+/// then, whether that spot is an empty part of a drag region (so the answer
+/// is the layout under the press, active window or not). The view's yes
+/// comes back over IPC naming the press by its id, some time later; by then
+/// the press may be released, or another press may have replaced it (a
+/// quick click on a header, then a held press on a banner's button one
+/// pixel away, or on the same pixel). Only the press with that id, still
+/// current, is dragged from (`held`); any other answer drags nothing.
 pub struct Presses<E> {
     current: Option<Press<E>>,
+    last: PressId,
 }
 
 impl<E> Presses<E> {
     pub const fn new() -> Self {
-        Self { current: None }
+        Self {
+            current: None,
+            last: 0,
+        }
     }
 
-    /// A left mouse-down on the main window, `at` in a view `view` large.
-    /// `probe` marks an inactive window's first press on the view: AppKit
-    /// does not hand it to the page (WKWebView declines the first mouse), so
-    /// the shell asks the view about it once it moves (`moved`).
-    pub fn down(&mut self, event: E, at: Point, view: Size, probe: bool) {
+    /// A left mouse-down on the main window: it becomes the current press,
+    /// under a new id.
+    pub fn down(&mut self, event: E) -> PressId {
+        self.last += 1;
         self.current = Some(Press {
+            id: self.last,
             event,
-            at,
-            view,
-            probe,
         });
+        self.last
     }
 
-    /// The left mouse-up: no press is current any more.
+    /// The left mouse-up (or a press elsewhere): no press is current any more.
     pub fn up(&mut self) {
         self.current = None;
     }
 
-    /// The held press was dragged to `to`. Once per press, when an inactive
-    /// window's first press has moved past `DRAG_THRESHOLD`, returns where
-    /// it started and the view's size, for the shell to ask the view whether
-    /// that spot is an empty part of a drag region. A still click never gets
-    /// here, so it only activates the window, as on any Mac window, and a
-    /// press on a control never moves the window: the view says no.
-    pub fn moved(&mut self, to: Point) -> Option<(Point, Size)> {
-        let press = self.current.as_mut()?;
-        if !press.probe {
-            return None;
-        }
-        let distance = (to.x - press.at.x).hypot(to.y - press.at.y);
-        if distance.is_nan() || distance < DRAG_THRESHOLD {
-            return None;
-        }
-        press.probe = false;
-        Some((press.at, press.view))
-    }
-
-    /// The current press, if it is the one the view's request names.
-    pub fn matching(&self, request: &ViewPress) -> Option<&E> {
-        let press = self.current.as_ref()?;
-        request.is_at(press.at, press.view).then_some(&press.event)
+    /// The current press, if it is the one with `id`.
+    pub fn held(&self, id: PressId) -> Option<&E> {
+        self.current
+            .as_ref()
+            .filter(|press| press.id == id)
+            .map(|press| &press.event)
     }
 }
 
@@ -219,6 +188,26 @@ mod tests {
         assert_eq!(bad(14.0, 80.0), None);
     }
 
+    /// DeepSeek round 2: the offset is measured in the view tao resizes
+    /// (the close button's superview's superview), so a view between them
+    /// that does not start at the container's bottom is counted, and the
+    /// container's y axis may run either way.
+    #[test]
+    fn the_close_button_offset_is_from_the_containers_bottom_either_way_up() {
+        // A 28 pt container; the button 14 pt tall, its bottom 7 pt up.
+        assert_eq!(bottom_offset(false, 0.0, 28.0, 7.0, 14.0), 7.0);
+        assert_eq!(bottom_offset(true, 0.0, 28.0, 7.0, 14.0), 7.0);
+        // The same button 3 pt higher in a flipped container: its top is
+        // 4 pt down, so its bottom is 10 pt up.
+        assert_eq!(bottom_offset(true, 0.0, 28.0, 4.0, 14.0), 10.0);
+        // An intermediate view 3 pt up, converted into the container: the
+        // button sits at 10 there, and that is the offset tao keeps.
+        assert_eq!(bottom_offset(false, 0.0, 28.0, 7.0 + 3.0, 14.0), 10.0);
+        // Bounds that do not start at zero.
+        assert_eq!(bottom_offset(false, 5.0, 28.0, 12.0, 14.0), 7.0);
+        assert_eq!(bottom_offset(true, 5.0, 28.0, 12.0, 14.0), 7.0);
+    }
+
     #[test]
     fn a_drag_needs_the_primary_button_still_held() {
         assert!(!primary_held(0));
@@ -229,92 +218,83 @@ mod tests {
         assert!(!primary_held(4));
     }
 
-    const VIEW: Size = Size {
-        width: 1000.0,
-        height: 700.0,
-    };
-
-    fn at(x: f64, y: f64) -> Point {
-        Point { x, y }
-    }
-
-    fn seen(x: f64, y: f64) -> ViewPress {
-        ViewPress {
-            x,
-            y,
-            width: VIEW.width,
-            height: VIEW.height,
-        }
-    }
-
-    /// GPT round 1: a quick click on a header, then a held press on a
-    /// banner's button before the click's request reached the main thread.
-    /// The click's request (and its retry) must not drag from the button.
     #[test]
-    fn a_drag_request_only_ever_drags_from_its_own_press() {
+    fn every_press_gets_a_new_id() {
         let mut presses = Presses::new();
-        presses.down("click on the header", at(300.0, 20.0), VIEW, false);
-        let click = seen(300.0, 20.0);
-        assert_eq!(presses.matching(&click), Some(&"click on the header"));
+        let first = presses.down("first");
         presses.up();
-        // Released: nothing to drag from.
-        assert_eq!(presses.matching(&click), None);
-        presses.down("held on a button", at(900.0, 30.0), VIEW, false);
-        // The click's late request, and its retry, find another press.
-        assert_eq!(presses.matching(&click), None);
-        assert_eq!(presses.matching(&click), None);
-        // The button's press sends no request of its own, but a request for
-        // that spot would be its own.
-        assert_eq!(
-            presses.matching(&seen(901.0, 29.0)),
-            Some(&"held on a button")
-        );
-    }
-
-    #[test]
-    fn a_press_is_matched_in_css_px_whatever_the_page_zoom() {
-        let mut presses = Presses::new();
-        presses.down("press", at(300.0, 20.0), VIEW, false);
-        // The page zoomed to 125%: 1000 pt show 800 CSS px.
-        let zoomed = ViewPress {
-            x: 240.0,
-            y: 16.0,
-            width: 800.0,
-            height: 560.0,
-        };
-        assert_eq!(presses.matching(&zoomed), Some(&"press"));
-        // Just inside and just outside the slop.
-        assert!(seen(302.0, 18.0).is_at(at(300.0, 20.0), VIEW));
-        assert!(!seen(302.5, 20.0).is_at(at(300.0, 20.0), VIEW));
-        // Nonsense from the page never matches.
-        assert!(!seen(f64::NAN, 20.0).is_at(at(300.0, 20.0), VIEW));
-        let empty = ViewPress {
-            width: 0.0,
-            ..seen(300.0, 20.0)
-        };
-        assert!(!empty.is_at(at(300.0, 20.0), VIEW));
-    }
-
-    #[test]
-    fn an_inactive_first_press_asks_the_view_once_it_moves_past_the_threshold() {
-        let mut presses = Presses::new();
-        presses.down("first press", at(300.0, 20.0), VIEW, true);
-        // A still press, or a jitter, asks nothing: it only activates.
-        assert_eq!(presses.moved(at(300.0, 20.0)), None);
-        assert_eq!(presses.moved(at(302.0, 21.0)), None);
-        assert_eq!(
-            presses.moved(at(303.0, 20.0)),
-            Some((at(300.0, 20.0), VIEW))
-        );
-        // Once per press.
-        assert_eq!(presses.moved(at(340.0, 60.0)), None);
-        // The view's answer names the press, so it drags from it.
-        assert_eq!(presses.matching(&seen(300.0, 20.0)), Some(&"first press"));
+        let second = presses.down("second");
+        let third = presses.down("third, with no mouse-up seen in between");
+        assert!(first < second && second < third);
+        assert_eq!(presses.held(third), Some(&"third, with no mouse-up seen in between"));
+        assert_eq!(presses.held(second), None);
         presses.up();
-        assert_eq!(presses.moved(at(340.0, 60.0)), None);
-        // A press in an active window reaches the page, which asks itself.
-        presses.down("active", at(300.0, 20.0), VIEW, false);
-        assert_eq!(presses.moved(at(340.0, 60.0)), None);
+        assert_eq!(presses.held(third), None);
+    }
+
+    /// The view's layout in these tests: which spots are an empty part of a
+    /// drag region. The view answers a press there with its id.
+    fn answer(press: PressId, drags: bool) -> Option<PressId> {
+        drags.then_some(press)
+    }
+
+    /// GPT round 2: a quick click on the header at x = 300, then a held press
+    /// on a banner's button at x = 301 before the click's answer reached the
+    /// main thread. The click's late answer (and its retry) must not drag
+    /// from the button, however close the two presses are.
+    #[test]
+    fn a_late_answer_never_drags_from_a_newer_press_one_pixel_away() {
+        let header = |x: f64| x < 301.0;
+        let mut presses = Presses::new();
+        let click = presses.down("click on the header at 300");
+        let late = answer(click, header(300.0));
+        presses.up();
+        let held = presses.down("held on a button at 301");
+        assert_eq!(answer(held, header(301.0)), None);
+        let late = late.expect("the header drags");
+        assert_eq!(presses.held(late), None);
+        assert_eq!(presses.held(late), None, "nor its retry");
+        // Only an answer naming the held press could drag it, and the view
+        // gave none for a button.
+        assert_eq!(presses.held(held), Some(&"held on a button at 301"));
+    }
+
+    /// The same, with both presses on the same pixel: a banner appeared
+    /// between them, so the spot that was the header is now its button.
+    #[test]
+    fn a_late_answer_never_drags_from_a_newer_press_on_the_same_spot() {
+        let mut presses = Presses::new();
+        let click = presses.down("click on the header");
+        let late = answer(click, true).expect("the header drags");
+        presses.up();
+        let held = presses.down("held on the banner's button, same spot");
+        assert_eq!(answer(held, false), None);
+        assert_eq!(presses.held(late), None);
+        // Without the mouse-up (the monitor missed it), still no match.
+        let mut presses = Presses::new();
+        let click = presses.down("click");
+        let held = presses.down("held");
+        assert_ne!(click, held);
+        assert_eq!(presses.held(click), None);
+    }
+
+    #[test]
+    fn a_released_press_is_never_dragged() {
+        let mut presses = Presses::new();
+        let click = presses.down("click");
+        presses.up();
+        assert_eq!(presses.held(click), None);
+    }
+
+    #[test]
+    fn the_view_is_asked_about_single_presses_on_it_outside_fullscreen() {
+        assert!(asks_the_view(1, true, false));
+        // A double-click's second press is the view's (titleDoubleClick).
+        assert!(!asks_the_view(2, true, false));
+        assert!(!asks_the_view(3, true, false));
+        // A traffic light, or fullscreen.
+        assert!(!asks_the_view(1, false, false));
+        assert!(!asks_the_view(1, true, true));
     }
 
     /// The shell centres the lights on the view's header row, so the two

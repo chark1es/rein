@@ -17,13 +17,13 @@
  *   them except in fullscreen (`data-fullscreen`). A press drags through the
  *   shell's own command (`startDrag`, ADR-133): the window plugin's
  *   `start_dragging` needs AppKit's current event to be the press, and by the
- *   time an IPC call arrives it no longer is, so the shell drags with the
- *   mouse-down it remembered, and only if it is the press the request names
- *   (`DragPress`). An inactive window's first press never reaches the page;
- *   once it moves, the shell asks the page whether it started on an empty
- *   part of a drag region (`answerDragProbe`). A double-click does what the
- *   person's System Settings say (`titleDoubleClick`), on mouseup, as AppKit
- *   does.
+ *   time an IPC call arrives it no longer is. So the shell numbers each
+ *   mouse-down and, as it goes down, asks the page whether that spot is an
+ *   empty part of a drag region (`__reinWindowDragProbe`); the page's yes
+ *   names the press by its id, and the shell drags only that press, if still
+ *   held. The same question covers an inactive window's first press, which
+ *   never reaches the page. A double-click does what the person's System
+ *   Settings say (`titleDoubleClick`), on mouseup, as AppKit does.
  *
  * The phone, the hosted web app and the browser build have no window to
  * manage: no attribute, no listener. The view never imports
@@ -78,14 +78,6 @@ export function chromeKind(env: ChromeEnvironment = currentEnvironment()): Chrom
   return platform === "macos" ? "inset" : "controls";
 }
 
-/**
- * The press a macOS drag request is for, where the page saw it: the shell
- * drags only from that press, so a late request never moves the window from
- * a newer press elsewhere. CSS px, with the page's size so the shell can
- * scale its points whatever the zoom.
- */
-export type DragPress = { x: number; y: number; width: number; height: number };
-
 /** The main window, as the controls and drag regions need it. */
 export type WindowBridge = {
   minimize(): Promise<void>;
@@ -96,8 +88,8 @@ export type WindowBridge = {
   isFullscreen(): Promise<boolean>;
   /** Linux: the window plugin's drag, from the press being handled. */
   startDragging(): Promise<void>;
-  /** macOS: the shell drags from the mouse-down at `press`, if still held. */
-  startDrag(press: DragPress): Promise<void>;
+  /** macOS: the shell drags from its press number `press`, if it is still the one held. */
+  startDrag(press: number): Promise<void>;
   /** Windows: opens the snap-layout menu (the shell sends Win+Z). */
   snapLayouts(): Promise<void>;
   /** macOS: zoom, minimize or nothing, as System Settings say a title double-click does. */
@@ -231,10 +223,14 @@ export type DoubleClickStyle = "maximize" | "macos";
  * what the platform's title bar does. Windows uses `app-region` instead and
  * never installs this. Returns the uninstaller.
  *
- * On macOS a moving native drag takes the pointer from the page, so a
- * `mousemove` with the primary button still down means the first request
- * did not take (it can race the press); the shell is asked once more then,
- * for the same press.
+ * On macOS the page never asks to drag from its own mousedown: the shell
+ * asks it about each press as the press goes down (`answerProbe`), with an
+ * id only that press carries, so a late answer can never move the window
+ * from a newer press, however close, and the answer is the layout under the
+ * press when it went down, never a later one. A moving native drag takes the
+ * pointer from the page, so a `mousemove` with the primary button still down
+ * means the drag did not take; the shell is asked once more then, for the
+ * same press id.
  */
 export function installWindowDrag(
   bridge: WindowBridge,
@@ -244,19 +240,11 @@ export function installWindowDrag(
   const macos = doubleClick === "macos";
   const view = doc.defaultView;
   let secondPress: { x: number; y: number } | null = null;
-  let retry: DragPress | null = null;
-  const pressAt = (x: number, y: number): DragPress => ({
-    x,
-    y,
-    width: view?.innerWidth ?? 0,
-    height: view?.innerHeight ?? 0,
-  });
-  const drag = (press: DragPress) => {
-    const started = macos ? bridge.startDrag(press) : bridge.startDragging();
-    void started.catch(() => undefined);
+  let retry: number | null = null;
+  const drag = (press: number) => {
+    void bridge.startDrag(press).catch(() => undefined);
   };
   const onMouseDown = (event: MouseEvent) => {
-    retry = null;
     if (event.button !== 0 || event.defaultPrevented) return;
     if (event.detail > 2) return;
     if (!inDragRegion(event.target)) return;
@@ -270,13 +258,12 @@ export function installWindowDrag(
       void bridge.toggleMaximize().catch(() => undefined);
       return;
     }
-    const press = pressAt(event.clientX, event.clientY);
-    drag(press);
-    if (macos) retry = press;
+    // macOS: the shell already asked about this press (`answerProbe`).
+    if (!macos) void bridge.startDragging().catch(() => undefined);
   };
   const onMouseMove = (event: MouseEvent) => {
     const press = retry;
-    if (!press) return;
+    if (press === null) return;
     retry = null;
     if ((event.buttons & 1) === 0) return;
     drag(press);
@@ -291,18 +278,22 @@ export function installWindowDrag(
     void bridge.titleDoubleClick().catch(() => undefined);
   };
   /*
-   * macOS, an inactive window: its first press activates the window and
-   * never reaches the page (WKWebView declines the first mouse), so the shell
-   * watches it and, once it has moved a few points while held, asks here
-   * whether it started on an empty part of a drag region. Only then does the
-   * shell drag; a still click just activates the window, and a press on a
-   * control neither drags nor half-clicks it.
+   * macOS: the shell's question at a single left press on the view, in an
+   * active or inactive window (whose first press never reaches the page:
+   * WKWebView declines the first mouse). `id` is the shell's number for that
+   * press, and `x`, `y` where it went down, in points of a view `width` by
+   * `height` points (scaled to CSS px whatever the page's zoom). The answer
+   * is decided now, from the layout under the press: an empty part of a drag
+   * region drags (in one press, even in an inactive window); a control, or
+   * a spot that becomes a control while the button is held, never does.
    */
-  const answerProbe = (x: number, y: number, width: number, height: number) => {
-    if (!view || !(width > 0) || !(height > 0)) return;
-    const press = pressAt((x * view.innerWidth) / width, (y * view.innerHeight) / height);
-    if (!inDragRegion(doc.elementFromPoint(press.x, press.y))) return;
-    drag(press);
+  const answerProbe = (id: number, x: number, y: number, width: number, height: number) => {
+    retry = null;
+    if (!view || !Number.isSafeInteger(id) || !(width > 0) || !(height > 0)) return;
+    const at = doc.elementFromPoint((x * view.innerWidth) / width, (y * view.innerHeight) / height);
+    if (!inDragRegion(at)) return;
+    drag(id);
+    retry = id;
   };
   doc.addEventListener("mousedown", onMouseDown);
   if (macos) {
@@ -320,8 +311,14 @@ export function installWindowDrag(
 
 declare global {
   interface Window {
-    /** The macOS shell's question about an inactive window's first press (`installWindowDrag`). */
-    __reinWindowDragProbe?: (x: number, y: number, width: number, height: number) => void;
+    /** The macOS shell's question about a press as it goes down (`installWindowDrag`). */
+    __reinWindowDragProbe?: (
+      id: number,
+      x: number,
+      y: number,
+      width: number,
+      height: number,
+    ) => void;
   }
 }
 

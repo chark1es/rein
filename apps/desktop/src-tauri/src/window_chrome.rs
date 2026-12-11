@@ -24,14 +24,13 @@
 //! maximize button's hover flyout) by sending Win+Z, as `tauri-plugin-decorum`
 //! does; `window_title_double_click` does what the person's macOS setting
 //! says a title-bar double-click does; and `window_start_drag` moves the
-//! window on macOS from the press the shell saw (see `window_start_drag`).
+//! window on macOS from a press the shell numbered (see `window_start_drag`).
 
 use tauri::{Runtime, WebviewWindow};
 use tauri_plugin_window_state::StateFlags;
 
 use crate::title_bar::{
-    ButtonMetrics, HEADER_HEIGHT, TRAFFIC_LIGHTS_X, ViewPress, traffic_light_centre,
-    traffic_light_y,
+    ButtonMetrics, HEADER_HEIGHT, PressId, TRAFFIC_LIGHTS_X, traffic_light_centre, traffic_light_y,
 };
 
 /// Whether this platform draws its own window controls instead of a native frame.
@@ -283,13 +282,13 @@ pub fn build_macos_main_window<R: Runtime>(
     Ok((window, note))
 }
 
-/// What the shell runs in the page to ask whether an inactive window's first
-/// press (which the page never saw) started on an empty part of a drag
-/// region: the page answers with `window_start_drag` if so
-/// (`windowChrome.ts`, `installWindowDrag`).
+/// What the shell runs in the page at a left mouse-down to ask whether the
+/// spot under press `id` (in points, in a view `width` by `height` points) is
+/// an empty part of a drag region: the page answers with
+/// `window_start_drag(id)` if so (`windowChrome.ts`, `installWindowDrag`).
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-pub fn drag_probe_script(x: f64, y: f64, width: f64, height: f64) -> String {
-    format!("window.__reinWindowDragProbe?.({x}, {y}, {width}, {height});")
+pub fn drag_probe_script(id: PressId, x: f64, y: f64, width: f64, height: f64) -> String {
+    format!("window.__reinWindowDragProbe?.({id}, {x}, {y}, {width}, {height});")
 }
 
 /// Starts watching the main window's presses for `window_start_drag`. Runs
@@ -299,8 +298,8 @@ pub fn install_drag_monitor<R: Runtime>(window: &WebviewWindow<R>) -> Result<(),
     {
         let ns_window = window.ns_window().map_err(|error| error.to_string())?;
         let page = window.clone();
-        let probe = move |at: crate::title_bar::Point, view: crate::title_bar::Size| {
-            let script = drag_probe_script(at.x, at.y, view.width, view.height);
+        let probe = move |id: PressId, at: crate::title_bar::Point, view: crate::title_bar::Size| {
+            let script = drag_probe_script(id, at.x, at.y, view.width, view.height);
             if let Err(error) = page.eval(script) {
                 crate::diagnostics::warn(&format!("could not ask the view about a drag: {error}"));
             }
@@ -320,21 +319,21 @@ pub fn install_drag_monitor<R: Runtime>(window: &WebviewWindow<R>) -> Result<(),
 }
 
 /// Moves the window from a press on an empty part of one of the view's drag
-/// regions; `press` is where the page saw it.
+/// regions; `press` is the id the shell gave that press (macOS only).
 ///
 /// On macOS the view's request arrives over IPC after AppKit has finished
 /// with the mouse-down, so `NSApp.currentEvent` is nil or an unrelated
 /// event, and tao's `drag_window` (what `start_dragging` runs) gives up on
-/// it. The shell remembers the main window's current press instead
-/// (`install_drag_monitor`, `title_bar::Presses`) and drags with it only if
-/// it is the press the request names, it is still held, and it was on this
-/// window; otherwise (a click already released, or a newer press elsewhere)
-/// it does nothing. Elsewhere it is `start_dragging`, which drags from the
-/// press being handled.
+/// it. So the shell numbers each mouse-down on the main window, keeps the
+/// current one (`install_drag_monitor`, `title_bar::Presses`), and asks the
+/// page about it at once with its id. The page's yes names that id, and the
+/// shell drags only if it is still the current press, held, on this window;
+/// otherwise (a click already released, or any newer press) it does nothing.
+/// Elsewhere it is `start_dragging`, which drags from the press being handled.
 #[tauri::command]
 pub fn window_start_drag<R: Runtime>(
     window: WebviewWindow<R>,
-    press: ViewPress,
+    press: PressId,
 ) -> Result<(), String> {
     #[cfg(target_os = "macos")]
     {
@@ -347,7 +346,7 @@ pub fn window_start_drag<R: Runtime>(
                 if let Ok(ns_window) = target.ns_window() {
                     // SAFETY: as above; this closure runs on the main thread.
                     let ns_window = unsafe { &*ns_window.cast::<objc2_app_kit::NSWindow>() };
-                    macos::start_drag(ns_window, mtm, &press);
+                    macos::start_drag(ns_window, mtm, press);
                 }
             })
             .map_err(|error| error.to_string())
@@ -374,13 +373,15 @@ mod macos {
     };
     use objc2_foundation::{NSPoint, NSRect, NSSize};
 
-    use crate::title_bar::{ButtonMetrics, Point, Presses, Size, ViewPress, primary_held};
+    use crate::title_bar::{
+        ButtonMetrics, Point, PressId, Presses, Size, asks_the_view, primary_held,
+    };
 
-    /// Asks the page about an inactive window's first press.
-    pub type Probe = Box<dyn Fn(Point, Size)>;
+    /// Asks the page whether a press may move the window.
+    pub type Probe = Box<dyn Fn(PressId, Point, Size)>;
 
     thread_local! {
-        /// The main window's current left press, until its mouse-up.
+        /// The main window's current left press and its id, until its mouse-up.
         static PRESSES: RefCell<Presses<Retained<NSEvent>>> = const { RefCell::new(Presses::new()) };
         /// The local event monitor, kept for the app's lifetime.
         static MONITOR: RefCell<Option<Retained<AnyObject>>> = const { RefCell::new(None) };
@@ -446,8 +447,12 @@ mod macos {
         let metrics = probe
             .standardWindowButton(NSWindowButton::CloseButton)
             .and_then(|close| {
+                // tao resizes the view two levels up (the title bar's
+                // container) and keeps the buttons where they sit in it, so
+                // the offset is measured in that view, whatever lies between.
                 // SAFETY: AppKit view tree reads on the main thread.
-                let parent = unsafe { close.superview() }?;
+                let container = unsafe { close.superview() }
+                    .and_then(|parent| unsafe { parent.superview() })?;
                 // A deferred window that was never shown may not have laid
                 // out its title bar yet: lay out the whole frame (the title
                 // bar's container sits above the content view) before
@@ -459,16 +464,18 @@ mod macos {
                 if let Some(frame_view) = frame_view {
                     frame_view.layoutSubtreeIfNeeded();
                 }
-                parent.layoutSubtreeIfNeeded();
-                let frame = close.frame();
-                let bottom = if parent.isFlipped() {
-                    parent.frame().size.height - frame.origin.y - frame.size.height
-                } else {
-                    frame.origin.y
-                };
+                container.layoutSubtreeIfNeeded();
+                let frame = container.convertRect_fromView(close.bounds(), Some(&close));
+                let bounds = container.bounds();
                 Some(ButtonMetrics {
                     height: frame.size.height,
-                    bottom,
+                    bottom: crate::title_bar::bottom_offset(
+                        container.isFlipped(),
+                        bounds.origin.y,
+                        bounds.size.height,
+                        frame.origin.y,
+                        frame.size.height,
+                    ),
                 })
             });
         probe.close();
@@ -485,18 +492,17 @@ mod macos {
             // SAFETY: AppKit hands the monitor a live event.
             let seen = unsafe { event.as_ref() };
             match seen.r#type() {
-                NSEventType::LeftMouseDown => match in_main_window(seen, mtm) {
-                    Some(window) => press_down(&window, seen),
-                    None => PRESSES.with_borrow_mut(Presses::up),
-                },
-                NSEventType::LeftMouseDragged => {
-                    if let Some(window) = in_main_window(seen, mtm) {
-                        let to = in_view(&window, seen).map(|(to, _)| to);
-                        // The borrow ends before the page is asked.
-                        let ask = to.and_then(|to| PRESSES.with_borrow_mut(|p| p.moved(to)));
-                        if let Some((at, view)) = ask {
-                            probe(at, view);
+                NSEventType::LeftMouseDown => {
+                    let ask = match in_main_window(seen, mtm) {
+                        Some(window) => press_down(&window, seen),
+                        None => {
+                            PRESSES.with_borrow_mut(Presses::up);
+                            None
                         }
+                    };
+                    // The borrow has ended before the page is asked.
+                    if let Some((id, at, view)) = ask {
+                        probe(id, at, view);
                     }
                 }
                 NSEventType::LeftMouseUp => PRESSES.with_borrow_mut(Presses::up),
@@ -504,8 +510,7 @@ mod macos {
             }
             event.as_ptr()
         });
-        let mask =
-            NSEventMask::LeftMouseDown | NSEventMask::LeftMouseDragged | NSEventMask::LeftMouseUp;
+        let mask = NSEventMask::LeftMouseDown | NSEventMask::LeftMouseUp;
         // SAFETY: the handler returns the event it was given, never a dangling
         // pointer.
         let monitor =
@@ -515,21 +520,21 @@ mod macos {
         Ok(())
     }
 
-    /// A left mouse-down on the main window. The monitor sees it before the
-    /// window does, so an inactive window is not key yet: that first press
-    /// never reaches the page (WKWebView declines the first mouse), so it is
-    /// marked for the shell to ask the page about once it moves
-    /// (`Presses::moved`). Never in fullscreen (no window to move) or on a
-    /// traffic light (its own press).
-    fn press_down(window: &NSWindow, press: &NSEvent) {
-        let Some((at, view)) = in_view(window, press) else {
-            PRESSES.with_borrow_mut(Presses::up);
-            return;
-        };
-        let probe = !window.isKeyWindow()
-            && !window.styleMask().contains(NSWindowStyleMask::FullScreen)
-            && on_view(window, press);
-        PRESSES.with_borrow_mut(|presses| presses.down(press.retain(), at, view, probe));
+    /// A left mouse-down on the main window: it becomes the current press
+    /// under a new id, and, for a single press on the view outside
+    /// fullscreen, returns what to ask the page right now, so the answer is
+    /// the layout under the press as it went down (`title_bar::Presses`).
+    /// The monitor sees the press before the window does, so this holds for
+    /// an inactive window's first press too, which never reaches the page
+    /// (WKWebView declines the first mouse): a press on an empty part of a
+    /// drag region drags it in one go, a press on a control is never dragged
+    /// and never half-clicked, and a still click only activates the window.
+    fn press_down(window: &NSWindow, press: &NSEvent) -> Option<(PressId, Point, Size)> {
+        let id = PRESSES.with_borrow_mut(|presses| presses.down(press.retain()));
+        let (at, view) = in_view(window, press)?;
+        let fullscreen = window.styleMask().contains(NSWindowStyleMask::FullScreen);
+        asks_the_view(press.clickCount(), on_view(window, press), fullscreen)
+            .then_some((id, at, view))
     }
 
     /// Whether `press` landed on the view rather than the window's own
@@ -546,12 +551,12 @@ mod macos {
             .unwrap_or(false)
     }
 
-    /// Drags `window` with the press the page named, if it is still the
-    /// current one, held, and on this window.
-    pub fn start_drag(window: &NSWindow, mtm: MainThreadMarker, request: &ViewPress) {
+    /// Drags `window` with press `id`, if it is still the current one, held,
+    /// and on this window.
+    pub fn start_drag(window: &NSWindow, mtm: MainThreadMarker, id: PressId) {
         // Cloned out first: the drag runs AppKit's loop, whose mouse-up
         // clears the press through the monitor.
-        let Some(press) = PRESSES.with_borrow(|presses| presses.matching(request).cloned()) else {
+        let Some(press) = PRESSES.with_borrow(|presses| presses.held(id).cloned()) else {
             return;
         };
         if !primary_held(NSEvent::pressedMouseButtons()) {
@@ -739,8 +744,8 @@ mod tests {
     #[test]
     fn the_drag_probe_asks_the_page_with_plain_numbers() {
         assert_eq!(
-            drag_probe_script(300.5, 20.0, 1440.0, 900.0),
-            "window.__reinWindowDragProbe?.(300.5, 20, 1440, 900);"
+            drag_probe_script(7, 300.5, 20.0, 1440.0, 900.0),
+            "window.__reinWindowDragProbe?.(7, 300.5, 20, 1440, 900);"
         );
     }
 }
