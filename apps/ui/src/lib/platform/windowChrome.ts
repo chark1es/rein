@@ -325,36 +325,57 @@ function pageId(view: Window | null): number {
 /**
  * Windows: numbers the page's primary presses (ADR-137). Every primary
  * pointer-down counts, in the capture phase, before anything in the page
- * can stop it. After a press the page asks to drag from, every primary
- * press and release (or cancel) within `PRESS_REPORT_MS` of it goes to the
- * shell, by the events' own time stamps, so one the page dispatches late
- * still goes. The shell drags only if the named press is still the newest
- * it has heard of, not released.
+ * can stop it: only the primary pointer's (`isPrimary`, the first finger of
+ * a touch), tracked by its `pointerId`, so a second finger never bumps the
+ * count and its lift never reads as the first finger's release. After a
+ * press the page asks to drag from, every primary press and release (or
+ * cancel) within `PRESS_REPORT_MS` of it goes to the shell, by the events'
+ * own time stamps, so one the page dispatches late still goes. The shell
+ * drags only if the named press is still the newest it has heard of, not
+ * released.
  */
 function numberPresses(bridge: WindowBridge, doc: Document): PressLog {
   const page = pageId(doc.defaultView);
   let seq = 0;
+  /** The pointer whose press `seq` is, and whether that press is still down. */
+  let pointer: number | null = null;
+  let held = false;
   let unclaimed = false;
   let reportUntil = Number.NEGATIVE_INFINITY;
   const report = (event: Event, down: boolean) => {
     if (event.timeStamp > reportUntil) return;
     void bridge.reportPress({ page, seq }, down).catch(() => undefined);
   };
+  const release = (event: Event) => {
+    unclaimed = false;
+    if (!held) return;
+    held = false;
+    report(event, false);
+  };
   const onDown = (event: PointerEvent) => {
-    if (event.button !== 0) return;
+    if (!event.isPrimary || event.button !== 0) return;
     seq += 1;
+    pointer = event.pointerId;
+    held = true;
     unclaimed = true;
     report(event, true);
   };
   const onUp = (event: PointerEvent) => {
-    // A cancel ends the press whatever its button reads.
-    if (event.type === "pointerup" && event.button !== 0) return;
-    unclaimed = false;
-    report(event, false);
+    // Up or cancel ends the pointer's press whatever its button reads (a
+    // mouse's pointerup comes with its last button).
+    if (event.pointerId !== pointer) return;
+    release(event);
+  };
+  const onMove = (event: PointerEvent) => {
+    // The primary button let go while another mouse button stays down: a
+    // chorded pointermove, the press's real release.
+    if (event.pointerId !== pointer || event.button !== 0 || event.buttons & 1) return;
+    release(event);
   };
   doc.addEventListener("pointerdown", onDown, true);
   doc.addEventListener("pointerup", onUp, true);
   doc.addEventListener("pointercancel", onUp, true);
+  doc.addEventListener("pointermove", onMove, true);
   return {
     claim() {
       if (!unclaimed) return null;
@@ -368,6 +389,7 @@ function numberPresses(bridge: WindowBridge, doc: Document): PressLog {
       doc.removeEventListener("pointerdown", onDown, true);
       doc.removeEventListener("pointerup", onUp, true);
       doc.removeEventListener("pointercancel", onUp, true);
+      doc.removeEventListener("pointermove", onMove, true);
     },
   };
 }

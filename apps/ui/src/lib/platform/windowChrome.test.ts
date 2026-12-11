@@ -489,16 +489,18 @@ describe("installWindowDrag", () => {
     Object.defineProperty(event, "timeStamp", { value: at });
     return event;
   };
+  /** The mouse's pointer, as Chromium reports it. */
+  const MOUSE = { pointerId: 1, pointerType: "mouse", isPrimary: true } as const;
   /** A primary press as Chromium dispatches it: pointerdown, then mousedown, both stamped `at`. */
   const winDown = (target: HTMLElement, at: number, init: MouseEventInit = {}) => {
     const pointer = { bubbles: true, cancelable: true, button: 0, ...init };
-    target.dispatchEvent(stamped(new PointerEvent("pointerdown", pointer), at));
+    target.dispatchEvent(stamped(new PointerEvent("pointerdown", { ...MOUSE, ...pointer }), at));
     const down = stamped(new MouseEvent("mousedown", { detail: 1, ...pointer }), at);
     target.dispatchEvent(down);
     return down;
   };
   const winUp = (target: HTMLElement, at: number, type = "pointerup") =>
-    target.dispatchEvent(stamped(new PointerEvent(type, { bubbles: true, button: 0 }), at));
+    target.dispatchEvent(stamped(new PointerEvent(type, { ...MOUSE, bubbles: true, button: 0 }), at));
 
   it("names the press it asks to drag from, and reports presses only after one (Windows)", () => {
     freezeClocks();
@@ -593,10 +595,68 @@ describe("installWindowDrag", () => {
     expect(bridge.dragPress).not.toHaveBeenCalled();
     // The secondary button's pointer-down is not a press of its own.
     el("title").dispatchEvent(
-      stamped(new PointerEvent("pointerdown", { bubbles: true, button: 2 }), 49_997),
+      stamped(new PointerEvent("pointerdown", { ...MOUSE, bubbles: true, button: 2 }), 49_997),
     );
     winDown(el("title"), 49_998);
     expect(bridge.dragPress.mock.calls.map(([press]) => press.seq)).toEqual([2]);
+    stop();
+  });
+
+  // DeepSeek round 3: only the primary pointer is numbered and reported.
+  it("numbers only the primary pointer: a second finger never bumps the count or ends the press (Windows)", () => {
+    freezeClocks();
+    const el = renderShell();
+    const bridge = fakeBridge();
+    const stop = installWindowDrag(bridge, "windows");
+    winDown(el("title"), 49_990);
+    const page = bridge.dragPress.mock.calls[0]?.[0].page;
+    const finger = (type: string, pointerId: number, isPrimary: boolean, at: number) =>
+      el("stream").dispatchEvent(
+        stamped(
+          new PointerEvent(type, {
+            bubbles: true,
+            button: 0,
+            pointerId,
+            pointerType: "touch",
+            isPrimary,
+          }),
+          at,
+        ),
+      );
+    // A finger down and up beside the held press: not primary, so nothing.
+    finger("pointerdown", 7, false, 49_992);
+    finger("pointerup", 7, false, 49_993);
+    finger("pointercancel", 7, false, 49_994);
+    expect(bridge.reportPress).not.toHaveBeenCalled();
+    // The held press's own release is press 1's, and is told once.
+    winUp(el("title"), 49_995);
+    winUp(el("title"), 49_996, "pointercancel");
+    expect(bridge.reportPress.mock.calls).toEqual([[{ page, seq: 1 }, false]]);
+    // The next primary press is 2, not 3.
+    winDown(el("title"), 49_997);
+    expect(bridge.dragPress.mock.calls.map(([press]) => press.seq)).toEqual([1, 2]);
+    stop();
+  });
+
+  it("hears a primary button let go while another stays down as the press's release (Windows)", () => {
+    freezeClocks();
+    const el = renderShell();
+    const bridge = fakeBridge();
+    const stop = installWindowDrag(bridge, "windows");
+    winDown(el("title"), 49_990);
+    const page = bridge.dragPress.mock.calls[0]?.[0].page;
+    const move = (button: number, buttons: number, at: number) =>
+      el("title").dispatchEvent(
+        stamped(new PointerEvent("pointermove", { ...MOUSE, bubbles: true, button, buttons }), at),
+      );
+    move(-1, 1, 49_991); // plain motion, still held
+    move(2, 3, 49_992); // the right button joins
+    expect(bridge.reportPress).not.toHaveBeenCalled();
+    move(0, 2, 49_993); // the left one lets go, the right stays
+    expect(bridge.reportPress.mock.calls).toEqual([[{ page, seq: 1 }, false]]);
+    // The pointerup with the right button's release tells nothing more.
+    winUp(el("title"), 49_994);
+    expect(bridge.reportPress).toHaveBeenCalledTimes(1);
     stop();
   });
 
@@ -839,7 +899,12 @@ describe("bootWindowChrome", () => {
     /** Chromium's pointerdown then mousedown for one primary press, 4 ms ago. */
     const press = (target: HTMLElement, detail = 1) => {
       const init = { bubbles: true, cancelable: true, button: 0, detail };
-      const pointer = new PointerEvent("pointerdown", init);
+      const pointer = new PointerEvent("pointerdown", {
+        ...init,
+        pointerId: 1,
+        pointerType: "mouse",
+        isPrimary: true,
+      });
       Object.defineProperty(pointer, "timeStamp", { value: 49_996 });
       target.dispatchEvent(pointer);
       const down = new MouseEvent("mousedown", init);
