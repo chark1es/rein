@@ -8864,64 +8864,109 @@ updated." It did not, quickly or completely:
 
 **Decision.**
 
-- **One account switch.** "Sync skills and MCP servers" (Settings → Account) is a column on the
-  account's `users` row on rein-connect, on by default, so every machine, the phone and the web
-  app read one value (`ConnectMeResponse.library_sync`). Off: connect
-  refuses skill pushes and pulls with `library_sync_off`, announces nothing, and each daemon
-  shows `SkillSyncState::Off`; what every machine already has stays. MCP sync (ADR-136) uses the
-  same switch. Off means nothing leaves the machine, so the daemon does not lean on connect's
-  refusal: it keeps what it last learned of the switch (from `GET /v1/me`, a refusal, or the
-  switch notice, which carries the new value as `library_sync`), and unless it knows the switch
-  is on it asks `/v1/me` before reading a single bundle. Before every push, which carries
-  bundles, it asks again even when it last knew the switch on, in case it missed the notice
-  while offline. Every switch notice (and refusal) moves a switch epoch; a sync takes it when it
-  starts and checks it right before each request, after the folder lock and its preparation with
-  nothing awaited in between, so an off notice that lands while a sync prepares stops it before
-  anything leaves. A `/v1/me` answer that crossed a notice is not kept. Off, it builds and sends
-  nothing; connect's refusal stays as the backstop.
+- **One account switch, decided by rein-connect.** "Sync skills and MCP servers" (Settings →
+  Account) is a column on the account's `users` row on rein-connect, on by default, so every
+  machine, the phone and the web app read one value (`ConnectMeResponse.library_sync`), with a
+  revision beside it (`library_sync_revision`) that grows with every write of the switch. Off:
+  connect refuses skill pushes and pulls with `library_sync_off`, announces nothing, and each
+  daemon shows `SkillSyncState::Off`; what every machine already has stays. MCP sync (ADR-136)
+  uses the same switch. rein-connect is the authority, not the notices:
+  - Right before every push, after the folder lock and all of the preparing (bundles read and
+    scanned), the daemon reads the switch from connect (`GET /v1/me/library-sync`, which answers
+    `LibrarySyncResponse { library_sync, revision }`). Off, nothing is sent. On, the push goes out
+    with nothing awaited in between but the request, carrying the revision it read
+    (`x-rein-library-sync-revision`). A daemon that does not know the switch is on also reads it
+    before anything else, pull included.
+  - Connect checks that header against the user row it authenticated the request with, before
+    reading the body, and refuses with `library_sync_off` unless the switch is on at exactly that
+    revision. Every write of the push (each entry's content, each on/off choice) then checks the
+    switch again inside its own transaction (`SELECT … FOR SHARE` on the user row), and a switch
+    write (`UPDATE users`) waits for those transactions; so no skill write commits after an off
+    commits. An older daemon sends no revision; for it only on/off counts.
+  - Notices are an accelerator. Each switch notice carries the new value and revision; a daemon
+    (and the app) ignores one older than the revision it already knows, so two notices that
+    overtake each other cannot leave a machine on the older value. A daemon keeps what it knows
+    (on/off, revision) and an epoch that moves whenever that changes; a sync checks the epoch
+    right before each request, so an off notice stops a sync early, but nothing relies on one
+    arriving.
+  - A refusal (`library_sync_off`, now kept as connect's code rather than read as "offline")
+    makes the daemon read the switch once more: off, the status says so; on at a newer revision
+    (an off and on again), a new sync starts.
+
+  What this guarantees, precisely: once rein-connect has stored the switch as off, it stores
+  nothing more from any push, and a push whose request reaches it after that is refused before its
+  body is read. The daemon sends a bundle body only after a read of the switch, made after its
+  preparation and folder wait, answered on. So the only bundle bytes that can leave a machine
+  after the off is stored belong to a push whose read answered on before the off was stored: at
+  most one request per machine, sent within one round trip of that read, refused by connect at the
+  headers and never read or stored. This holds whether or not the machine's relay socket is
+  connected. (Holding the body back until connect confirms the headers would need HTTP
+  `Expect: 100-continue`, which the daemon's HTTP client does not do.) A pull already answered
+  when the switch moves is not applied (below).
+- **A pull is applied only while the switch has not moved.** After a pull answers, the daemon
+  takes the folder lock and checks that the switch is still on at the epoch the sync read; if it
+  moved, nothing pulled is applied and the cursor stays, so the next sync (if the switch is on)
+  pulls it again. The status a sync ends with says Off when the switch went off while it ran,
+  instead of "Synced".
 - **The switch writes only itself.** `PUT /v1/me/library-sync` (`LibrarySyncRequest`) writes the
-  one column and answers `LibrarySyncResponse` with what it stored; `PUT /v1/account/settings`
-  keeps its ADR-121 shape and never carries the switch. (Sending both in one body let an app with
-  a stale view of device approval turn approval off by flipping sync.) The relay advertises the
-  switch by including `library_sync` in `/v1/me`; one from before it leaves it out, always syncs,
-  and cannot store a change. The app offers the switch only when it is advertised (otherwise a
-  note that it needs the rein-connect update), counts a write only when the answer carries the
-  stored value, writes flips one at a time in order, and never applies a `/v1/me` read that began
-  before a write started or finished (a generation counter); with no write waiting, a read
-  updates both the switch and the value a failed write falls back to.
+  one column, moves the revision on, and answers `LibrarySyncResponse` with what it stored and the
+  new revision; `PUT /v1/account/settings` keeps its ADR-121 shape and never carries the switch.
+  (Sending both in one body let an app with a stale view of device approval turn approval off by
+  flipping sync.) The relay advertises the switch by including `library_sync` in `/v1/me`; one
+  from before it leaves it out, always syncs, and cannot store a change. The app offers the
+  switch only when it is advertised (otherwise a note that it needs the rein-connect update),
+  counts a write only when the answer carries the stored value, and writes flips one at a time in
+  order. Writes belong to the signed-in session (the connect client) they were made in: after a
+  sign-out or a sign-in to another account, what is still queued is dropped, never sent to the
+  account signed in now, and its answer changes nothing on screen. A refresh decides what it
+  shows of the switch at the moment it paints, not when `/v1/me` answered (it may still wait for
+  the machine list): it applies the value only if no write is waiting, no write started or ended
+  since the refresh began (a generation counter), and the revision is not older than one the app
+  already saw.
 - **Connect announces changes.** When a push writes a version or an on/off choice, connect sends
   `RelayServerEvent::SyncChanged { kind, seq }` over the relay socket each daemon already holds,
   to the same account's other daemons only: never the pusher, never an app, never a machine whose
-  host is switched off (ADR-057). Moving the account switch announces every kind to every daemon.
-  The payload is generic (`kind: skills | mcp`, `seq` the account's cursor) so MCP sync reuses it.
-  On a notice the daemon pulls at once, without the two-second debounce; a notice for a cursor it
-  already has pulls nothing, and notices during a sync become one more sync after it (one
-  `Notify` permit, the existing sync gate). The five-minute timer stays as the fallback, for
-  older relays and missed notices; older daemons ignore the event.
+  host is switched off (ADR-057). Moving the account switch announces every kind to every daemon,
+  with `library_sync` and `revision`. The payload is generic (`kind: skills | mcp`, `seq` the
+  account's cursor) so MCP sync reuses it. On a notice the daemon pulls at once, without the
+  two-second debounce; a notice for a cursor it already has pulls nothing, and notices during a
+  sync become one more sync after it (one `Notify` permit, the existing sync gate). The
+  five-minute timer stays as the fallback, for older relays and missed notices; older daemons
+  ignore the event.
 - **The folders are watched.** The daemon watches every folder a detected harness reads (links
   not followed) and rescans about 750 ms after the last change (at most five seconds into a
   stream of them). Reads are not changes: inotify reports opens, and every scan reads every
   folder. The 30-second scan stays as the fallback.
-- **On/off is shared.** A sync entry carries an optional `SkillEnablement`: a map of harness slug
-  (not machine) to on/off, and when it was made. Only the person's switches write it (`SkillsSetOn`
-  sets every harness rein knows, `SkillsSetEnabled` that one harness, even when no choice existed
-  yet); rows rein makes by itself (an import, a newly detected harness, a harness this machine
-  lacks reading as off) never seed it. Connect stores it beside the content (`enablement_json`,
-  `enablement_at`), decides it on its own (the latest wins, as content does on a tie) and moves
-  the entry to the end of the account's sequence so others pull it. An entry without one (an older
-  daemon) leaves it as it is. A machine applies a newer choice to the harnesses it has; one it
-  does not have is remembered there and placed if it is detected later. rein records the harnesses
-  it detected at the last pass (`detected_harnesses`); one that was gone and is back takes the
-  shared choices instead of its old rows. A harness the choice does not name keeps that machine's
-  default. A relay that stores choices says so in each push and pull answer (`enablement`); choices
-  pushed to one that drops them stay unsent (only content is recorded as sent, and only content
-  changes are pushed while it answers so), and go out once a relay that stores them answers. Times are kept to the microsecond, as Postgres keeps
-  them, so every machine holds the same value. What a daemon records as sent tracks content and
-  the choice apart (`sync::pushed_fingerprint`): a pull that brings one of them never marks the
-  other as sent, so a switch made during a content pull, or an edit made during a choice pull,
-  goes out with the next sync; an entry that brings only a choice is never a content conflict.
-  A daemon from before on/off sync pulled past choices without reading them, so the first sync
-  after the upgrade reads every entry once more for its choice only (`sync_enablement_read`).
+- **On/off is shared, harness by harness.** A sync entry carries an optional `SkillEnablement`: a
+  map of harness slug (not machine) to `SkillHarnessChoice { on, updated_at }`. Only the person's
+  switches write it (`SkillsSetOn` sets every harness rein knows, `SkillsSetEnabled` that one
+  harness, even when no choice existed yet), and only the harnesses switched get the new time;
+  rows rein makes by itself (an import, a newly detected harness, a harness this machine lacks
+  reading as off) never seed it. Connect stores it beside the content (`enablement_json`, with
+  `enablement_at` the latest time) and merges a pushed choice into the stored one harness by
+  harness (`SkillEnablement::merge`): for each harness the later choice wins, and a tie goes to
+  the incoming side, the way content does (the relay takes the push, a daemon takes the pull), so
+  every copy ends with the relay's choice. Two machines that switch different harnesses of one
+  skill at once both keep their change. When the merge changes anything, connect moves the entry
+  to the end of the account's sequence so others pull it. An entry without a choice (an older
+  daemon) leaves it as it is. A machine applies the merged choice to the harnesses it has; one it
+  does not have is remembered there and placed if it is detected later. rein records the
+  harnesses it detected at the last pass (`detected_harnesses`); one that was gone and is back
+  takes the shared choices instead of its old rows. A harness the choice does not name keeps that
+  machine's default. A relay that stores choices says so in each push and pull answer
+  (`enablement`); choices pushed to one that drops them stay unsent (only content is recorded as
+  sent, and only content changes are pushed while it answers so), and go out once a relay that
+  stores them answers. Times are kept to the microsecond, as Postgres keeps them, so every
+  machine holds the same value. What a daemon records as sent tracks content and the choice apart
+  (`sync::pushed_fingerprint`): a pulled choice counts as sent only when, after the merge, the
+  machine's choice is exactly the relay's; content counts from the registry as it was right after
+  the pull was applied, before anything was placed. So a switch made during a content pull, an
+  edit made during a choice pull, or a hand edit that placing a pull picked up, goes out with the
+  next sync; an entry that brings only a choice is never a content conflict. After every sync the
+  daemon compares the registry with what it recorded as sent, and when they differ it wakes a
+  sync at once, rather than leaving the change to the five-minute timer. A daemon from before
+  on/off sync pulled past choices without reading them, so the first sync after the upgrade reads
+  every entry once more for its choice only (`sync_enablement_read`).
 - **A secret holds back one skill.** The scanner's finding keeps that skill off the push; every
   other skill pushes and everything pulls. The status stays `Blocked`, now with `last_sync` set,
   the skill's name in `message` and the file and line in `hint` (for older apps), every held-back

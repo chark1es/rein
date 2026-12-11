@@ -13,16 +13,20 @@ All notable changes to rein are recorded here. The format follows
   later instead of within 30 seconds. With both computers online, a change usually shows on the
   other one in about two seconds, and its Skills page says "Synced just now".
 - **On and off sync too.** Turning a skill off on one computer turns it off on the others, and a
-  skill you turned off is not installed on a computer that gets it for the first time. The latest
-  choice wins. Switching one harness shares that harness only, so a computer without Codex never
-  turns Codex off elsewhere. A harness a computer does not have is remembered there, and if you
+  skill you turned off is not installed on a computer that gets it for the first time. For each
+  harness the latest choice wins, so two computers switching different harnesses of one skill at
+  the same moment both keep their change. Switching one harness shares that harness only, so a
+  computer without Codex never turns Codex off elsewhere. A harness a computer does not have is remembered there, and if you
   reinstall it, it follows the choices made while it was gone.
 - **One switch for it all.** Settings → Account → **Sync skills and MCP servers** turns sync on
-  or off for your whole account (on by default). While it is off nothing is sent or fetched (each
-  computer checks the switch before it reads a skill to send, and again right before each
-  request, so turning it off while a sync is getting ready stops that sync too), and each
-  computer keeps the skills it has. The switch saves on its own and never touches "Require
-  approval for new devices". Until rein-connect is updated, Settings says the switch needs that
+  or off for your whole account (on by default). While it is off nothing is sent or fetched, and
+  rein-connect decides it, not a notice that might not arrive: each computer asks right before
+  every upload, the upload carries the answer, and rein-connect refuses one that was answered
+  before the switch went off and stores nothing more. A download that was on its way when the
+  switch went off is not applied, and the status says sync is off. Each computer keeps the
+  skills it has. The switch saves on its own and never touches "Require approval for new
+  devices"; a change still waiting when you sign out or into another account is dropped, never
+  sent to that account. Until rein-connect is updated, Settings says the switch needs that
   update instead of offering one that would not stick.
 
 ### Changed

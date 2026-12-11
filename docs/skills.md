@@ -275,28 +275,43 @@ are online.
 
 **Settings → Account → Sync skills and MCP servers** turns it on or off for
 the whole account (ADR-135). It is on by default. It is stored on rein-connect
-(`users.library_sync`), so every computer, the phone and the web app read the
-same value (`GET /v1/me` → `library_sync`). It has its own endpoint,
-`PUT /v1/me/library-sync`, which writes that one column and answers with what
-it stored; no other account setting is ever sent with it. A relay that has the
+(`users.library_sync`), with a revision that grows every time it is written
+(`users.library_sync_revision`), so every computer, the phone and the web app
+read the same value (`GET /v1/me` → `library_sync`, `library_sync_revision`).
+It has its own endpoint, `PUT /v1/me/library-sync`, which writes that one
+column, moves the revision on, and answers with what it stored and the new
+revision; no other account setting is ever sent with it. A relay that has the
 switch includes `library_sync` in `/v1/me`; one from before it leaves it out
 and always syncs. The app offers the switch only when the relay has it (until
 then Settings says it needs the rein-connect update) and counts a change only
 when the relay answers with the stored value. Flips go out one at a time, in
-order, and a `/v1/me` read that began before a flip started or finished never
-puts the older value back.
+order, and belong to the account they were made in: after a sign-out or a
+sign-in to another account, a flip still waiting is dropped, never sent to the
+new account. A refresh decides what it shows of the switch when it paints (not
+when `/v1/me` answered), and never puts back an older value: not while a flip
+is waiting or after one started or finished during the refresh, and not with a
+revision older than one the app already saw.
 
-While it is off, nothing leaves a computer. Each daemon knows the switch: it
-asks `/v1/me` before it reads a skill to send, and again before every push,
-and the notice that the switch moved carries its new value. Every notice moves
-a switch epoch; a sync takes the epoch when it starts and checks it right
-before each request (after the folder lock and its preparation, with nothing
-awaited in between), so an off notice that lands while a sync prepares stops it
-before anything goes out. rein-connect also refuses skill pushes and pulls
-(`library_sync_off`) as a backstop, tells no computer anything, and each Skills
-page says sync is off with a link to the switch. What each computer already has
-stays as it is. Turning it on syncs every computer at once. MCP server sync uses
-the same switch.
+While it is off, nothing more is sent, and rein-connect, not a notice, decides
+that. Right before every push, after the folder lock and all of the preparing,
+the daemon reads the switch (`GET /v1/me/library-sync`); off, it sends nothing.
+On, the push goes out at once carrying the revision it read
+(`x-rein-library-sync-revision`). rein-connect refuses a push whose revision is
+not the current one before reading its body (`library_sync_off`), and every
+write a push makes checks the switch again in its own transaction, so nothing
+is stored after the switch is off. The only bytes that can still leave a
+computer after the switch went off belong to a push whose read answered on just
+before: at most one request, sent within one round trip, refused unread. This
+holds even when the computer missed the notice (its relay socket was down).
+
+The notice that the switch moved carries its value and revision, and stops a
+sync early; a notice older than what a computer already knows (notices can
+overtake each other) changes nothing. A pull that was out when the switch
+moved is not applied, and the sync ends saying sync is off rather than
+"Synced". rein-connect also refuses pulls while the switch is off, tells no
+computer anything, and each Skills page says sync is off with a link to the
+switch. What each computer already has stays as it is. Turning it on syncs
+every computer at once. MCP server sync uses the same switch.
 
 ### How a change travels
 
@@ -359,7 +374,7 @@ advance past an entry that is still uncommitted. The cursor is persisted in
 
 Each entry carries the skill's on/off choice when someone has made one
 (`SkillEnablement`): which harnesses it is on for, by harness (`claude-code`,
-`codex`, `opencode`, `antigravity`), not by computer, and when the choice was
+`codex`, `opencode`, `antigravity`), not by computer, each with when it was
 made. Only your switches write it, and only what you switched: turning a skill
 on or off writes every harness; turning one harness writes that harness alone,
 even the first time. What rein decides by itself (a skill found in a folder
@@ -367,8 +382,12 @@ starts on for the harnesses that already see it, a newly installed harness
 starts as it sees the skill, a harness this computer lacks reads as off here)
 stays on that computer.
 
-- The latest choice wins, whichever computer made it. It is decided apart from
-  the content, so switching a skill never makes a new version or a conflict.
+- For each harness the latest choice wins, whichever computer made it. Two
+  computers that switch different harnesses of one skill at the same time both
+  keep their change; rein-connect merges them harness by harness. On a tie
+  (the same microsecond) rein-connect's choice wins, the way content does, so
+  every computer ends up the same. It is decided apart from the content, so
+  switching a skill never makes a new version or a conflict.
 - A computer applies a choice to the harnesses it has. A harness it does not
   have is remembered and followed if it is installed later. That includes a
   harness that comes back: rein remembers which harnesses it found last time
@@ -377,8 +396,8 @@ stays on that computer.
   name keeps that computer's own default.
 - A skill that arrives on a computer for the first time starts as the choice
   says: a skill you turned off is not placed anywhere there.
-- rein-connect keeps the choice beside the entry (`enablement_json`,
-  `enablement_at`). A push from an older rein, which does not know about it,
+- rein-connect keeps the choice beside the entry (`enablement_json`, every
+  harness with its time; `enablement_at`, the latest). A push from an older rein, which does not know about it,
   leaves it as it is; an older rein pulling ignores it.
 - A relay that stores choices says so in every push and pull answer
   (`enablement`). Choices pushed to an older relay, which drops them, are not
@@ -431,11 +450,15 @@ A sync runs in three steps: under the folder lock it takes one snapshot of the
 registry (exactly what it pushes); without any lock it pushes and pulls; under
 the lock again it records rejected pushes, applies what it pulled (content and
 on/off) and places it. What it records as pushed is what the relay now holds,
-with content and on/off tracked apart: for each skill, the part the pull
-replaced as it is now, every other part as the snapshot had it. So a switch
-made during a content pull, or an edit made during an on/off pull, still goes
-out with the next sync, and an entry that brings only an on/off choice is no
-content conflict. The first sync after upgrading from a daemon that did not
+with content and on/off tracked apart: for each skill, content the pull
+replaced as it was right after the pull (before placing), an on/off choice as
+it is when it now matches rein-connect's exactly, every other part as the
+snapshot had it. So a switch made during a content pull, an edit made during an
+on/off pull, or a hand edit that placing a pull picked up still goes out, and
+an entry that brings only an on/off choice is no content conflict. After each
+sync the daemon compares the registry with what it recorded as sent; when they
+differ, it starts the next sync at once instead of waiting for the five-minute
+timer. The first sync after upgrading from a daemon that did not
 know on/off reads every entry on the relay once more, for its on/off choice
 only, since the older daemon pulled past them. A registry update is a compare-and-set on the revision its caller read,
 and a pulled version for a skill that changed here during the sync is kept as a
