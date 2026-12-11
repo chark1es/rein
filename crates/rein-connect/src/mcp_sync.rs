@@ -368,25 +368,23 @@ async fn push_entry(
     .bind(&entry.edit_id)
     .execute(&mut **tx)
     .await?;
-    // Packets of an older revision are of no use to anyone now.
+    // Packets of an older revision are of no use to anyone now. A removal
+    // travels with packets of its own (ADR-136 rule 3), like a definition.
     sqlx::query(
         "DELETE FROM mcp_sync_packets
           WHERE user_id = $1 AND server_id = $2 AND revision < $3",
     )
     .bind(user_id)
     .bind(&entry.server_id)
-    .bind(if entry.deleted {
-        i64::MAX
-    } else {
-        entry.revision
-    })
+    .bind(entry.revision)
     .execute(&mut **tx)
     .await?;
     Ok((ack(true), true))
 }
 
 /// Stores one packet inside the push's transaction, when it is for the
-/// server's current revision and version and its recipient is an approved,
+/// server's current revision, version and edit (a removal's too: it is
+/// authenticated the same way) and its recipient is an approved,
 /// unrevoked daemon of the same account other than the pusher. Returns
 /// whether it was stored.
 async fn push_packet(
@@ -406,7 +404,7 @@ async fn push_packet(
         "SELECT EXISTS (
             SELECT 1 FROM mcp_sync_entries
              WHERE user_id = $1 AND server_id = $2 AND revision = $3 AND version = $4
-               AND edit_id = $5 AND NOT deleted
+               AND edit_id = $5
              FOR SHARE)",
     )
     .bind(user_id)
@@ -510,7 +508,7 @@ pub(crate) async fn pull(
            FROM mcp_sync_packets p
            JOIN mcp_sync_entries e ON e.user_id = p.user_id AND e.server_id = p.server_id
           WHERE p.user_id = $1 AND p.recipient_device_id = $2
-            AND p.revision = e.revision AND p.edit_id = e.edit_id AND NOT e.deleted
+            AND p.revision = e.revision AND p.edit_id = e.edit_id
             AND ($3::bigint IS NULL OR p.sync_seq > $3 OR p.server_id = ANY($4))
           ORDER BY p.sync_seq",
     )
@@ -525,7 +523,7 @@ pub(crate) async fn pull(
            FROM mcp_sync_entries e
            JOIN devices d ON d.user_id = e.user_id AND d.kind = 'daemon'
                 AND d.revoked_at IS NULL AND d.noise_static_public_key IS NOT NULL
-          WHERE e.user_id = $1 AND NOT e.deleted
+          WHERE e.user_id = $1
             AND d.id IS DISTINCT FROM e.updated_by_device
             AND NOT EXISTS (SELECT 1 FROM device_approvals a WHERE a.device_id = d.id)
             AND NOT EXISTS (

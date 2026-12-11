@@ -732,4 +732,23 @@ async fn two_token_only_edits_are_two_edits_on_the_relay() {
             .await
             .unwrap();
     assert_eq!(edits, vec![(stored,)]);
+
+    // A removal travels sealed like a definition (rule 3): the relay keeps a
+    // packet for it per machine, and each machine removes the server.
+    a.hub.remove("github").await.unwrap();
+    a.sync.sync_now().await;
+    let tombstone_packets: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM mcp_sync_packets p
+           JOIN mcp_sync_entries e USING (user_id, server_id)
+          WHERE p.user_id = $1 AND e.deleted AND p.revision = e.revision",
+    )
+    .bind(user)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(tombstone_packets, 2);
+    b.sync.sync_now().await;
+    c.sync.sync_now().await;
+    assert!(b.hub.registry().get("github").await.unwrap().is_none());
+    assert!(c.hub.registry().get("github").await.unwrap().is_none());
 }

@@ -879,7 +879,7 @@ impl McpSync {
                 continue;
             }
             changed.insert(meta.server_id.clone(), meta.changed);
-            entries.push(McpSyncEntry {
+            let entry = McpSyncEntry {
                 server_id: meta.server_id.clone(),
                 name: String::new(),
                 revision: meta.revision + 1,
@@ -889,7 +889,14 @@ impl McpSync {
                 deleted: true,
                 updated_at: Utc::now(),
                 updated_by: None,
-            });
+            };
+            // A removal is sealed like a definition, with no values: only a
+            // machine of the account can remove a server elsewhere
+            // (ADR-136 rule 3).
+            for device in &recipients {
+                packets.push(self.seal_for(&account, device, &entry, &BTreeMap::new())?);
+            }
+            entries.push(entry);
         }
         // Machines that lack a revision this machine holds unchanged.
         let needs = std::mem::take(
@@ -917,25 +924,31 @@ impl McpSync {
                 || meta.edit_id != need.edit_id
                 || meta.changed > 0
                 || meta.held
-                || meta.deleted
             {
                 continue;
             }
-            let Some(record) = records.iter().find(|record| record.id == need.server_id) else {
-                continue;
-            };
-            let Some(values) = self.hub.secret_values(record)? else {
-                continue;
+            // A removal this machine holds is sealed with no values.
+            let (name, values) = if meta.deleted {
+                (String::new(), BTreeMap::new())
+            } else {
+                let Some(record) = records.iter().find(|record| record.id == need.server_id)
+                else {
+                    continue;
+                };
+                let Some(values) = self.hub.secret_values(record)? else {
+                    continue;
+                };
+                (record.name.clone(), values)
             };
             let entry = McpSyncEntry {
-                server_id: record.id.clone(),
-                name: record.name.clone(),
+                server_id: need.server_id.clone(),
+                name,
                 revision: meta.revision,
                 version: meta.version.clone(),
                 edit_id: meta.edit_id.clone(),
                 definition: None,
-                deleted: false,
-                updated_at: record.updated_at,
+                deleted: meta.deleted,
+                updated_at: Utc::now(),
                 updated_by: None,
             };
             packets.push(self.seal_for(&account, device, &entry, &values)?);
@@ -1306,6 +1319,24 @@ impl McpSync {
                     continue;
                 }
                 if entry.deleted {
+                    let here = records.iter().any(|record| record.id == server_id);
+                    if !here && meta.is_none() {
+                        // Nothing of it here: nothing to remove or record.
+                        self.store.remove_pending(&server_id).await?;
+                        continue;
+                    }
+                    // A removal deletes nothing until a machine of the
+                    // account sealed it for this one (ADR-136 rule 3): one
+                    // rein-connect wrote on its own stays pending, and the
+                    // server keeps running.
+                    let authentic = opened.get(&server_id).is_some_and(|packet| {
+                        packet.revision == entry.revision
+                            && packet.version == entry.version
+                            && packet.edit_id == entry.edit_id
+                    });
+                    if !authentic || entry.version != version_of(&server_id, None) {
+                        continue;
+                    }
                     self.hub.remove_synced(&server_id).await?;
                     self.store
                         .put_meta(&Meta {

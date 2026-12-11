@@ -108,8 +108,7 @@ impl Relay {
         for mut packet in request.packets {
             let current = self.entries.get(&packet.server_id).map(|(entry, _)| entry);
             let fits = current.is_some_and(|entry| {
-                !entry.deleted
-                    && entry.revision == packet.revision
+                entry.revision == packet.revision
                     && entry.version == packet.version
                     && entry.edit_id == packet.edit_id
             });
@@ -159,9 +158,6 @@ impl Relay {
         packets.append(&mut self.replay_packets);
         let mut needs = Vec::new();
         for (entry, _) in self.entries.values() {
-            if entry.deleted {
-                continue;
-            }
             for recipient in self.devices.keys() {
                 if entry.updated_by.as_deref() == Some(recipient.as_str()) {
                     continue;
@@ -900,4 +896,57 @@ async fn a_removal_pulled_during_an_unsent_change_applies_once_it_settles() {
         status.conflicts[0].kind,
         McpSyncConflictKind::ChangedElsewhere
     );
+}
+
+/// Rule 3 (ADR-136): a removal rein-connect writes on its own deletes
+/// nothing. Without a packet sealed by one of the account's machines for
+/// exactly that removal (or with an old packet relabelled for it), the
+/// server and its only local copy of the secret stay, and it keeps running.
+#[tokio::test]
+async fn a_removal_rein_connect_forged_deletes_nothing() {
+    let relay = relay();
+    let a = machine(&relay, "dev-a").await;
+    let b = machine(&relay, "dev-b").await;
+    a.hub
+        .upsert(server("github", "npx", Some(token("one"))))
+        .await
+        .unwrap();
+    a.sync.sync_now().await;
+    b.sync.sync_now().await;
+    assert_eq!(value_of(&b, "github").await, Some(token("one")));
+    let old_packet = relay
+        .lock()
+        .unwrap()
+        .packets
+        .values()
+        .find(|(packet, _)| packet.recipient_device_id == "dev-b")
+        .unwrap()
+        .0
+        .clone();
+
+    // rein-connect turns the server into a removal at a newer revision, and
+    // serves an old packet relabelled for it.
+    {
+        let mut relay = relay.lock().unwrap();
+        let (mut tombstone, _) = relay.entries.values().next().unwrap().clone();
+        tombstone.revision += 1;
+        tombstone.definition = None;
+        tombstone.deleted = true;
+        tombstone.edit_id = "forged".into();
+        tombstone.version = rein_mcp::sync::version_of(&tombstone.server_id, None);
+        relay.seq += 1;
+        let seq = relay.seq;
+        relay
+            .entries
+            .insert(tombstone.server_id.clone(), (tombstone.clone(), seq));
+        let mut relabelled = old_packet;
+        relabelled.revision = tombstone.revision;
+        relabelled.version = tombstone.version.clone();
+        relabelled.edit_id = tombstone.edit_id.clone();
+        relay.replay_packets.push(relabelled);
+    }
+    b.sync.sync_now().await;
+    b.sync.sync_now().await;
+    assert_eq!(command_of(&b, "github").await.as_deref(), Some("npx"));
+    assert_eq!(value_of(&b, "github").await, Some(token("one")));
 }
