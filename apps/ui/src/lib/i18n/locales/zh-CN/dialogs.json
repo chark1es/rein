@@ -396,6 +396,7 @@
       "failed": "无法克隆 {{name}}",
       "failedBody": "git 在克隆完成前停止了。",
       "cancelFailed": "无法取消克隆",
+      "unconfirmed": "无法确认克隆是否已开始。",
       "reusedBody": "{{path}} 中已有这个仓库，因此直接添加了它。",
       "startThread": "开始对话"
     },

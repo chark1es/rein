@@ -144,6 +144,7 @@
   },
   "projectImport": {
     "startFailed": "No se pudo iniciar la importación.",
+    "unconfirmed": "No se pudo confirmar que la importación empezara.",
     "chooseFirst": "Elige primero un proyecto.",
     "checkOne": "Marca al menos un proyecto para importar."
   },

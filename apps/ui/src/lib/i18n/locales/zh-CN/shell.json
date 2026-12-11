@@ -142,6 +142,7 @@
   },
   "projectImport": {
     "startFailed": "无法开始导入。",
+    "unconfirmed": "无法确认导入是否已开始。",
     "chooseFirst": "请先选择一个项目。",
     "checkOne": "请至少勾选一个要导入的项目。"
   },

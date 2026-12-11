@@ -406,6 +406,7 @@
       "failed": "No se pudo clonar {{name}}",
       "failedBody": "git se detuvo antes de terminar la clonación.",
       "cancelFailed": "No se pudo cancelar la clonación",
+      "unconfirmed": "No se pudo confirmar que la clonación empezara.",
       "reusedBody": "{{path}} ya contenía este repositorio, así que se añadió tal cual.",
       "startThread": "Iniciar un hilo"
     },

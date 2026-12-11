@@ -401,6 +401,7 @@
       "failed": "Could not clone {{name}}",
       "failedBody": "git stopped before the clone finished.",
       "cancelFailed": "Could not cancel the clone",
+      "unconfirmed": "Couldn't confirm that the clone started.",
       "reusedBody": "{{path}} already held this repository, so it was added as it is.",
       "startThread": "Start a thread"
     },

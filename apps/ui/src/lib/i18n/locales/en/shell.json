@@ -143,6 +143,7 @@
   },
   "projectImport": {
     "startFailed": "Couldn't start the import.",
+    "unconfirmed": "Couldn't confirm that the import started.",
     "chooseFirst": "Choose a project first.",
     "checkOne": "Check at least one project to import."
   },

@@ -33,7 +33,7 @@ vi.mock("@/lib/store/appStore", () => ({
 
 vi.mock("./store", () => ({ loadProjects }));
 
-import { clientProto } from "@/lib/client/errors";
+import { clientProto, ReinRequestError } from "@/lib/client/errors";
 import { emitImportFrame, setFrameFront, setFrameMachine } from "@/lib/client/frames";
 import { setLocalePreference } from "@/lib/i18n";
 
@@ -513,5 +513,114 @@ describe("an import's end, on every computer (ADR-134)", () => {
     );
     expect(loadProjects).toHaveBeenCalledTimes(1);
     expect(loadProjects).toHaveBeenCalledWith("mac", { force: true });
+  });
+});
+
+describe("a start whose reply never came (ADR-134 rule 2)", () => {
+  // The connection closed after the start was written; the daemon took it.
+  const dropped = () => new ReinRequestError(clientProto("internal", "closed"));
+  // While the Studio is away, its status can't be asked.
+  const away = () => new ReinRequestError(clientProto("internal", "notConnected"));
+
+  it("takes the run its computer reports on reconnecting, and ends it in one notice", async () => {
+    const studio = vi.fn();
+    clients.studio = { request: studio };
+    resetImportStoreForTests({ machine: "studio", scan: scan(), selected: ["path:/home/me/api"] });
+    studio.mockRejectedValueOnce(dropped()).mockRejectedValueOnce(away());
+    const started = startImport();
+    await vi.waitFor(() => expect(studio).toHaveBeenCalledTimes(2));
+    // Nothing is said yet: the start may be running there.
+    expect(pushToast).not.toHaveBeenCalled();
+    expect(getImportState().starting).toBe(true);
+    // The person sends the dialog to the background.
+    detachImport();
+
+    studio.mockResolvedValueOnce({
+      type: "session_import_status",
+      progress: run({ import_id: "imp_studio" }),
+    });
+    handshake("studio");
+    await started;
+    expect(pushToast).not.toHaveBeenCalled();
+    applyImportEvent(run({ import_id: "imp_studio", conversations_done: 2 }), "studio");
+    applyImportEvent(ended({ import_id: "imp_studio" }), "studio");
+    applyImportEvent(ended({ import_id: "imp_studio" }), "studio");
+    expect(pushToast).toHaveBeenCalledTimes(1);
+    expect(pushToast).toHaveBeenCalledWith(
+      expect.objectContaining({ title: "Imported 4 conversations.", variant: "success" }),
+    );
+    expect(loadProjects).toHaveBeenCalledTimes(1);
+    expect(loadProjects).toHaveBeenCalledWith("studio", { force: true });
+    // Taken once: the next handshake follows nothing there.
+    studio.mockClear();
+    handshake("studio");
+    expect(studio).not.toHaveBeenCalled();
+  });
+
+  it("shows the taken run in the dialog that sent it", async () => {
+    resetImportStoreForTests({ machine: "local", scan: scan(), selected: ["path:/home/me/api"] });
+    request
+      .mockRejectedValueOnce(dropped())
+      .mockResolvedValueOnce({ type: "session_import_status", progress: run() });
+    await startImport();
+    expect(getImportState().starting).toBe(false);
+    expect(getImportState().progress?.import_id).toBe("imp_1");
+    expect(pushToast).not.toHaveBeenCalled();
+  });
+
+  it("says it could not confirm the start when its computer runs nothing", async () => {
+    resetImportStoreForTests({ machine: "local", scan: scan(), selected: ["path:/home/me/api"] });
+    request
+      .mockRejectedValueOnce(dropped())
+      .mockResolvedValueOnce({ type: "session_import_status", progress: null });
+    await startImport();
+    expect(getImportState().starting).toBe(false);
+    expect(getImportState().progress).toBeNull();
+    expect(pushToast).toHaveBeenCalledTimes(1);
+    expect(pushToast).toHaveBeenCalledWith(
+      expect.objectContaining({
+        title: "Couldn't confirm that the import started.",
+        variant: "error",
+      }),
+    );
+  });
+
+  it("never takes a run this view already follows: that start was refused", async () => {
+    resetImportStoreForTests({ machine: "local", scan: scan(), selected: ["path:/home/me/api"] });
+    request.mockResolvedValueOnce({ type: "session_import_status", progress: run() });
+    await startImport();
+    detachImport();
+    request
+      .mockRejectedValueOnce(dropped())
+      .mockResolvedValueOnce({ type: "session_import_status", progress: run() });
+    await startImport();
+    expect(pushToast).toHaveBeenCalledWith(
+      expect.objectContaining({ title: "Couldn't confirm that the import started." }),
+    );
+    // The first run still ends once.
+    applyImportEvent(ended(), "local");
+    expect(pushToast).toHaveBeenCalledTimes(2);
+  });
+
+  it("shows a daemon's refusal at once and asks nothing more", async () => {
+    resetImportStoreForTests({ machine: "local", scan: scan(), selected: ["path:/home/me/api"] });
+    request.mockRejectedValueOnce(
+      new ReinRequestError({
+        code: "conflict",
+        message: "An import is already running.",
+        hint: null,
+      }),
+    );
+    await startImport();
+    expect(request).toHaveBeenCalledTimes(1);
+    expect(getImportState().starting).toBe(false);
+    expect(pushToast).toHaveBeenCalledWith(
+      expect.objectContaining({
+        title: "Couldn't start the import.",
+        description: "An import is already running.",
+      }),
+    );
+    handshake("local");
+    expect(request).toHaveBeenCalledTimes(1);
   });
 });

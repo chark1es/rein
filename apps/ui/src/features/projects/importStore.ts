@@ -13,11 +13,15 @@
  * computer detaches the run, and no later dialog takes it up again. Frames
  * sent while a computer was away are lost, so each (re)connect of a computer
  * with a run this view follows reads that run again: one that ended
- * meanwhile ends here once, and one its daemon no longer has is dropped.
+ * meanwhile ends here once, and one its daemon no longer has is dropped. A
+ * start whose reply never came (the connection dropped after it was sent)
+ * is followed the same way: its computer's next status read adopts the run
+ * it reports as running, once.
  */
 import { useSyncExternalStore } from "react";
 
 import type { ClientRequest, ImportProgress, ImportScan, ProtoError, ResponseBody } from "@/gen";
+import { neverDispatched, outcomeUnknown } from "@/lib/client/client";
 import { clientProto, errorWords, toProtoError } from "@/lib/client/errors";
 import { frameMachine, onImportFrame } from "@/lib/client/frames";
 import { i18n } from "@/lib/i18n";
@@ -100,6 +104,20 @@ const mine = new Map<string, MachineKey>();
 const ends = new Map<string, ImportProgress>();
 
 /**
+ * Starts sent whose reply never came: the connection dropped, or the request
+ * timed out, after it was written, so the daemon may have taken it (ADR-134
+ * rule 2). One per computer, since its daemon runs one import at a time, by
+ * the number the start got before it was sent. That computer's next status
+ * read settles it once: with the run it reports as running, which the start
+ * then follows as if its reply had named it, or with null.
+ */
+const unanswered = new Map<
+  MachineKey,
+  { start: number; settle: (run: ImportProgress | null) => void }
+>();
+let starts = 0;
+
+/**
  * Captures computer `key` (the one in front when absent) for an import
  * request, with its daemon's own host there.
  */
@@ -147,6 +165,8 @@ export function resetImportStoreForTests(patch: Partial<ImportState> = {}): void
   };
   mine.clear();
   ends.clear();
+  unanswered.clear();
+  starts = 0;
   scanRequest = 0;
   session = 0;
   for (const listener of listeners) listener();
@@ -283,7 +303,10 @@ export async function startImport(): Promise<void> {
   }
   const { ref, host } = target;
   const own = session;
+  // This start's identity, before it is sent: its computer and its number.
+  const start = ++starts;
   set({ starting: true });
+  let run: ImportProgress;
   try {
     const response = (await ref.client.request({
       type: "import_sessions",
@@ -294,18 +317,42 @@ export async function startImport(): Promise<void> {
       // i18n-ignore-next-line: a reply of the wrong type is a bug, not a state
       throw new Error(`Unexpected answer \`${response.type}\`.`);
     }
-    const progress = ends.get(response.progress.import_id) ?? response.progress;
-    if (own === session) set({ progress, starting: false });
-    mine.set(progress.import_id, ref.machine);
-    if (!progress.running) applyImportEvent(progress, ref.machine);
+    run = response.progress;
   } catch (error) {
-    if (own === session) set({ starting: false });
-    pushToast({
-      title: i18n.t("shell:projectImport.startFailed"),
-      description: importErrorText(toProtoError(error)),
-      variant: "error",
+    const proto = toProtoError(error);
+    // A daemon's refusal, or a request that never left: it did not start.
+    if (!outcomeUnknown(error) || neverDispatched(error)) {
+      if (own === session) set({ starting: false });
+      pushToast({
+        title: i18n.t("shell:projectImport.startFailed"),
+        description: importErrorText(proto),
+        variant: "error",
+      });
+      return;
+    }
+    // Sent, but no reply: the daemon may be running it. The dialog keeps
+    // showing it (interrupted while its computer is away) until that
+    // computer says what it runs.
+    const adopted = await new Promise<ImportProgress | null>((settle) => {
+      unanswered.get(ref.machine)?.settle(null);
+      unanswered.set(ref.machine, { start, settle });
+      void reconcileImports(ref.machine);
     });
+    if (adopted === null) {
+      if (own === session) set({ starting: false });
+      pushToast({
+        title: i18n.t("shell:projectImport.unconfirmed"),
+        description: importErrorText(proto),
+        variant: "error",
+      });
+      return;
+    }
+    run = adopted;
   }
+  const progress = ends.get(run.import_id) ?? run;
+  if (own === session) set({ progress, starting: false });
+  mine.set(progress.import_id, ref.machine);
+  if (!progress.running) applyImportEvent(progress, ref.machine);
 }
 
 /**
@@ -347,11 +394,14 @@ export function applyImportEvent(progress: ImportProgress, from: MachineKey): vo
  * Computer `machine` (re)connected (ADR-134): the frames it sent while away
  * are lost, so each run this view follows there is read again. One it says
  * has ended ends here once; one it no longer has (its daemon restarted) is
- * dropped, out of the dialog too.
+ * dropped, out of the dialog too. A start there that never had its reply
+ * takes the run the daemon reports as running, once; with none, it did not
+ * start (or ended unheard, and only its computer's projects are read again).
  */
 export async function reconcileImports(machine: MachineKey): Promise<void> {
   const asked = [...mine].filter(([, on]) => on === machine).map(([id]) => id);
-  const target = asked.length > 0 ? importTarget(machine) : null;
+  const waiting = unanswered.get(machine);
+  const target = asked.length > 0 || waiting ? importTarget(machine) : null;
   if (!target) return;
   let now: ImportProgress | null;
   try {
@@ -364,6 +414,15 @@ export async function reconcileImports(machine: MachineKey): Promise<void> {
   } catch {
     // The next connection asks again.
     return;
+  }
+  // Settled once: a status read that answered first already did.
+  if (waiting && unanswered.get(machine) === waiting) {
+    unanswered.delete(machine);
+    const taken =
+      now?.running === true && !mine.has(now.import_id) && !ends.has(now.import_id) ? now : null;
+    // A run that ended unheard may be this start's: its projects are read.
+    if (taken === null && now && !now.running) applyImportEvent(now, machine);
+    waiting.settle(taken);
   }
   for (const id of asked) {
     // A frame may have ended it while the status was read.
