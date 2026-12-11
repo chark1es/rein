@@ -3082,11 +3082,13 @@ printf '[\n {"name": "%s", "status": "installed", "path": "%s"}\n]\n' "$name" "$
 
         b.sync_now().await.unwrap();
         a.sync_now().await.unwrap();
+        let choice = a.registry.enablement(&record.id).await.unwrap();
         assert!(
-            rows_of(&a, &record.id).await.values().all(|on| !*on),
-            "A follows B's switch: {:?}",
-            rows_of(&a, &record.id).await
+            choice.is_some_and(|choice| choice.harnesses.values().all(|on| !*on)),
+            "A follows B's switch"
         );
+        let rows = rows_of(&a, &record.id).await;
+        assert!(!rows.is_empty() && rows.values().all(|on| !*on), "{rows:?}");
     }
 
     // An on/off choice arrives while the person edits the skill here: the
