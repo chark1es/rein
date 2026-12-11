@@ -44,6 +44,10 @@ env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1
   IMAGE: ghcr.io/${{ github.repository_owner }}/rein-connect
+  # CI's `ui` job already typechecks apps/ui; skip repeating ~55-85s of
+  # `tsc --noEmit` in every desktop, mobile and OTA bundle build. Not a
+  # CARGO*/CC*/RUST* variable, so Swatinem/rust-cache keys stay unchanged.
+  REIN_SKIP_TYPECHECK: "1"
 
 # Rust caches: GitHub lets a tag restore only its own caches and the default
 # branch's, so every release used to compile from nothing. release-cache.yml
@@ -479,6 +483,17 @@ jobs:
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version: 1.4.4
+      # Reuse main's Gradle wrapper distribution and Maven module cache from
+      # ci.yml (read-only so tags never churn the 10 GB cache budget).
+      - name: Restore Gradle cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.gradle/wrapper/dists
+            ~/.gradle/caches/modules-2
+          key: gradle-android-${{ runner.os }}-${{ hashFiles('apps/mobile/native/android/**', 'apps/mobile/src-tauri/Cargo.lock') }}
+          restore-keys: |
+            gradle-android-${{ runner.os }}-
       - name: Install Android SDK packages
         run: |
           yes | sdkmanager --licenses >/dev/null
@@ -631,7 +646,13 @@ jobs:
         run: scripts/mobile-ios-notifications.sh
       - name: Use the rein app icon
         run: scripts/mobile-ios-icons.sh
+      # When signing secrets are absent (dry runs or unsigned releases), build
+      # the simulator target so Swift/Rust compilation is still verified. Signed
+      # releases go straight to the `aarch64` TestFlight archive below, which
+      # compiles the same Swift Keychain plugin, extensions and Rust crate
+      # (and ci.yml's `mobile-ios` already verifies the simulator on main).
       - name: Compile for the simulator (also verifies the Swift Keychain plugin)
+        if: env.REIN_HAS_APPLE_SIGNING != 'true'
         run: bun run --cwd apps/mobile tauri ios build --debug --ci --target aarch64-sim
       # Tauri reads APPLE_API_KEY as the key id and APPLE_API_KEY_PATH as the
       # .p8 file; fastlane reads the same file for the TestFlight upload.
