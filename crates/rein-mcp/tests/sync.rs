@@ -197,10 +197,27 @@ impl Relay {
     }
 }
 
+type Hook = Box<dyn FnOnce() -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> + Send>;
+
 struct Api {
     relay: Arc<Mutex<Relay>>,
     device: String,
     session: Mutex<Option<String>>,
+    /// Runs once while this machine's next push is out, after the relay
+    /// took it and before the answer arrives.
+    during_push: Mutex<Option<Hook>>,
+    /// Runs once while this machine's next pull is out.
+    during_pull: Mutex<Option<Hook>>,
+}
+
+impl Api {
+    fn during_push(&self, hook: Hook) {
+        *self.during_push.lock().unwrap() = Some(hook);
+    }
+
+    fn during_pull(&self, hook: Hook) {
+        *self.during_pull.lock().unwrap() = Some(hook);
+    }
 }
 
 #[async_trait]
@@ -245,11 +262,18 @@ impl McpSyncApi for Api {
         request: McpSyncPush,
         revision: Option<i64>,
     ) -> Result<McpSyncPushResponse, SyncError> {
-        let mut relay = self.relay.lock().unwrap();
-        if !relay.on || revision != Some(relay.revision) {
-            return Err(SyncError::Off);
+        let answer = {
+            let mut relay = self.relay.lock().unwrap();
+            if !relay.on || revision != Some(relay.revision) {
+                return Err(SyncError::Off);
+            }
+            relay.push(&self.device, request)
+        };
+        let hook = self.during_push.lock().unwrap().take();
+        if let Some(hook) = hook {
+            hook().await;
         }
-        Ok(relay.push(&self.device, request))
+        Ok(answer)
     }
 
     async fn pull(
@@ -257,6 +281,10 @@ impl McpSyncApi for Api {
         _session: &str,
         request: McpSyncPull,
     ) -> Result<McpSyncPullResponse, SyncError> {
+        let hook = self.during_pull.lock().unwrap().take();
+        if let Some(hook) = hook {
+            hook().await;
+        }
         let mut relay = self.relay.lock().unwrap();
         if !relay.on {
             return Err(SyncError::Off);
@@ -321,6 +349,8 @@ async fn machine_with(
         relay: Arc::clone(relay),
         device: device.to_owned(),
         session: Mutex::new(Some(format!("session {device}"))),
+        during_push: Mutex::new(None),
+        during_pull: Mutex::new(None),
     });
     let sync = McpSync::open(
         Arc::clone(&hub),
@@ -764,5 +794,110 @@ async fn two_token_only_edits_at_once_are_two_edits_and_one_wins_everywhere() {
             .packets
             .values()
             .all(|(packet, _)| packet.edit_id == entry.edit_id)
+    );
+}
+
+/// Rule 5 (ADR-136): a server removed while its push is out stays removed.
+/// The push is taken, its answer finds the removal, and a removal follows,
+/// both for a server never synced before (its first push) and for one that
+/// was.
+#[tokio::test]
+async fn a_removal_made_while_the_push_is_out_still_reaches_the_others() {
+    let relay = relay();
+    let a = machine(&relay, "dev-a").await;
+    let b = machine(&relay, "dev-b").await;
+
+    // First push of a new server; removed while it is out.
+    a.hub
+        .upsert(server("github", "npx", Some(token("a"))))
+        .await
+        .unwrap();
+    let hub = Arc::clone(&a.hub);
+    a.api.during_push(Box::new(move || {
+        Box::pin(async move { hub.remove("github").await.unwrap() })
+    }));
+    a.sync.sync_now().await;
+    a.sync.sync_now().await;
+    b.sync.sync_now().await;
+    assert!(
+        b.hub.registry().get("github").await.unwrap().is_none(),
+        "the removal followed the first push"
+    );
+    assert!(
+        relay
+            .lock()
+            .unwrap()
+            .entries
+            .values()
+            .all(|(entry, _)| entry.deleted)
+    );
+
+    // A synced server changed, then removed while that change is out.
+    a.hub
+        .upsert(server("linear", "npx", Some(token("one"))))
+        .await
+        .unwrap();
+    a.sync.sync_now().await;
+    b.sync.sync_now().await;
+    assert_eq!(value_of(&b, "linear").await, Some(token("one")));
+    a.hub
+        .upsert(server("linear", "npx", Some(token("two"))))
+        .await
+        .unwrap();
+    let hub = Arc::clone(&a.hub);
+    a.api.during_push(Box::new(move || {
+        Box::pin(async move { hub.remove("linear").await.unwrap() })
+    }));
+    a.sync.sync_now().await;
+    a.sync.sync_now().await;
+    b.sync.sync_now().await;
+    assert!(b.hub.registry().get("linear").await.unwrap().is_none());
+    // Nothing is left to send, so nothing keeps waking.
+    let pushes = relay.lock().unwrap().pushes;
+    a.sync.sync_now().await;
+    assert_eq!(relay.lock().unwrap().pushes, pushes);
+}
+
+/// Rule 5 (ADR-136): a removal pulled while a change of this machine's is
+/// still unsent is kept, not dropped as the cursor moves past it: once that
+/// change is answered (refused as stale, and kept as a conflict) the removal
+/// applies here too.
+#[tokio::test]
+async fn a_removal_pulled_during_an_unsent_change_applies_once_it_settles() {
+    let relay = relay();
+    let a = machine(&relay, "dev-a").await;
+    let b = machine(&relay, "dev-b").await;
+    a.hub
+        .upsert(server("github", "npx", Some(token("one"))))
+        .await
+        .unwrap();
+    a.sync.sync_now().await;
+    b.sync.sync_now().await;
+    assert!(b.hub.registry().get("github").await.unwrap().is_some());
+
+    // A removes it everywhere.
+    a.hub.remove("github").await.unwrap();
+    a.sync.sync_now().await;
+    // B changes it while its pull (which carries the removal) is out.
+    let hub = Arc::clone(&b.hub);
+    b.api.during_pull(Box::new(move || {
+        Box::pin(async move {
+            hub.upsert(server("github", "npx-b", Some(token("b"))))
+                .await
+                .unwrap();
+        })
+    }));
+    b.sync.sync_now().await;
+    // B's change goes out, loses to the removal, and is kept for the
+    // person; the removal applies.
+    let status = b.sync.sync_now().await;
+    assert!(
+        b.hub.registry().get("github").await.unwrap().is_none(),
+        "{status:?}"
+    );
+    assert_eq!(status.conflicts.len(), 1, "{status:?}");
+    assert_eq!(
+        status.conflicts[0].kind,
+        McpSyncConflictKind::ChangedElsewhere
     );
 }

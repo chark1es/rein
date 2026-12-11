@@ -699,7 +699,7 @@ impl McpSync {
             state: McpSyncState::Synced,
             last_sync: Some(Utc::now()),
             message: None,
-            waiting: self.store.pending().await?.len() as u32,
+            waiting: waiting_count(&self.store.pending().await?),
             conflicts: self.conflict_views().await?,
         };
         let on = self.view().on == Some(true);
@@ -788,6 +788,14 @@ impl McpSync {
         let records = self.hub.registry().list().await?;
         // A server from before sync (or from before this session) has no
         // sync row yet: it is new to the account, and goes out as such.
+        let known = self.store.metas().await?;
+        // Removed here before any push of it was taken: nothing to tell
+        // anyone. No push is out while a sync prepares (the gate).
+        for meta in known.values() {
+            if meta.deleted && meta.revision == 0 {
+                self.store.remove_meta(&meta.server_id).await?;
+            }
+        }
         let known = self.store.metas().await?;
         for record in &records {
             match known.get(&record.id) {
@@ -996,11 +1004,14 @@ impl McpSync {
             };
             let snapshot = prepared.changed.get(&entry.server_id).copied().unwrap_or(0);
             // A change made here while the push was out still goes, as its
-            // own edit.
-            let (changed, local_edit) = if meta.changed == snapshot {
-                (0, None)
+            // own edit, and a removal made meanwhile stays a removal: the
+            // row keeps what the person did since, not what was pushed
+            // (ADR-136 rule 5).
+            let moved_on = meta.changed != snapshot;
+            let (changed, local_edit, deleted) = if moved_on {
+                (meta.changed, meta.local_edit.clone(), meta.deleted)
             } else {
-                (meta.changed, meta.local_edit.clone())
+                (0, None, entry.deleted)
             };
             if ack.accepted {
                 // Stored, or this very edit was already (a retried push).
@@ -1010,7 +1021,7 @@ impl McpSync {
                         revision: entry.revision,
                         version: entry.version.clone(),
                         edit_id: entry.edit_id.clone(),
-                        deleted: entry.deleted,
+                        deleted,
                         changed,
                         local_edit,
                         held: false,
@@ -1019,18 +1030,25 @@ impl McpSync {
                     .await?;
                 continue;
             }
+            if moved_on {
+                // Refused, and the person changed (or removed) it since: the
+                // next push carries that, and is decided then. Nothing is
+                // joined, held or kept as a conflict for a server that is no
+                // longer what was pushed.
+                continue;
+            }
             match ack.refusal {
                 Some(McpSyncRefusal::NameTaken) => self.name_taken(entry, ack, &meta).await?,
                 // Another machine changed it first: theirs is in use, this
                 // machine's change is kept for the person to restore.
                 _ => {
-                    if !entry.deleted && changed == 0 {
+                    if !entry.deleted {
                         self.keep_as_conflict(&entry.server_id).await?;
                     }
                     self.store
                         .put_meta(&Meta {
-                            changed,
-                            local_edit,
+                            changed: 0,
+                            local_edit: None,
                             deleted: false,
                             ..meta
                         })
@@ -1176,30 +1194,11 @@ impl McpSync {
             {
                 continue;
             }
-            if entry.deleted {
-                if meta.as_ref().is_some_and(|meta| meta.changed > 0) {
-                    // Changed here: that change goes out, and is kept as a
-                    // conflict when rein-connect refuses it.
-                    continue;
-                }
-                self.hub.remove_synced(&entry.server_id).await?;
-                self.store
-                    .put_meta(&Meta {
-                        server_id: entry.server_id.clone(),
-                        revision: entry.revision,
-                        version: entry.version.clone(),
-                        edit_id: entry.edit_id.clone(),
-                        deleted: true,
-                        changed: 0,
-                        local_edit: None,
-                        held: false,
-                        from_device: entry.updated_by.clone(),
-                    })
-                    .await?;
-                self.store.remove_pending(&entry.server_id).await?;
-                continue;
-            }
-            if entry.definition.is_none() {
+            // A removal is kept like a definition until it can be applied
+            // (a change of this machine's to the server is still out): the
+            // cursor moves past it, so dropping it would lose it for good
+            // (ADR-136 rule 5).
+            if !entry.deleted && entry.definition.is_none() {
                 continue;
             }
             let pending = self.store.pending().await?;
@@ -1304,6 +1303,25 @@ impl McpSync {
                     .as_ref()
                     .is_some_and(|meta| meta.changed > 0 || meta.held)
                 {
+                    continue;
+                }
+                if entry.deleted {
+                    self.hub.remove_synced(&server_id).await?;
+                    self.store
+                        .put_meta(&Meta {
+                            server_id: server_id.clone(),
+                            revision: entry.revision,
+                            version: entry.version.clone(),
+                            edit_id: entry.edit_id.clone(),
+                            deleted: true,
+                            changed: 0,
+                            local_edit: None,
+                            held: false,
+                            from_device: entry.updated_by.clone(),
+                        })
+                        .await?;
+                    self.store.remove_pending(&server_id).await?;
+                    progress = true;
                     continue;
                 }
                 let Some(definition) = &entry.definition else {
@@ -1425,7 +1443,7 @@ impl McpSync {
             status.conflicts = conflicts;
         }
         if let Ok(pending) = self.store.pending().await {
-            status.waiting = pending.len() as u32;
+            status.waiting = waiting_count(&pending);
         }
         self.set_status(status);
     }
@@ -1666,7 +1684,9 @@ impl SyncHook for McpSync {
         };
         for view in views.iter_mut() {
             let meta = metas.get(&view.id);
-            let waiting = pending.contains_key(&view.id);
+            let waiting = pending
+                .get(&view.id)
+                .is_some_and(|entry| !entry.deleted);
             if meta.is_none() && !waiting {
                 continue;
             }
@@ -1798,6 +1818,12 @@ async fn exchange(
         }),
         Err(stopped) => Err(stopped),
     }
+}
+
+/// How many synced servers wait for their secrets: pending definitions, not
+/// pending removals.
+fn waiting_count(pending: &BTreeMap<String, McpSyncEntry>) -> u32 {
+    pending.values().filter(|entry| !entry.deleted).count() as u32
 }
 
 fn off(before: &McpSyncStatus) -> McpSyncStatus {

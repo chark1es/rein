@@ -309,12 +309,15 @@ impl SyncStore {
     }
 
     /// The person changed this server here: it goes out with the next
-    /// sync. A server never synced and now removed leaves nothing behind.
+    /// sync. A removal keeps the row, even for a server never synced: its
+    /// first push may be out right now, and when rein-connect takes it the
+    /// answer must find the removal to send after it (ADR-136 rule 5). A
+    /// removed row that never reached rein-connect is dropped by the next
+    /// sync's preparing, when no push is out.
     pub async fn mark_changed(&self, server_id: &str, removed: bool) -> Result<(), RegistryError> {
         let meta = self.meta(server_id).await?;
         match meta {
             None if removed => Ok(()),
-            Some(meta) if removed && meta.revision == 0 => self.remove_meta(server_id).await,
             None => {
                 self.put_meta(&Meta {
                     server_id: server_id.to_owned(),
