@@ -81,10 +81,11 @@ let session = 0;
 /** Runs this view started that have not ended yet, by import id; only these end in a toast. */
 const mine = new Set<string>();
 /**
- * The last run each computer said had ended: the daemon can send a run's
- * end before the reply to its start, which then still says "starting".
+ * Runs whose end was handled (their computer's projects refreshed once), by
+ * import id. The daemon can send a run's end before the reply to its start,
+ * which then still says "starting": the reply takes the end from here.
  */
-const lastEnd = new Map<MachineKey, ImportProgress>();
+const ends = new Map<string, ImportProgress>();
 
 /**
  * Captures computer `key` (the one in front when absent) for an import
@@ -133,7 +134,7 @@ export function resetImportStoreForTests(patch: Partial<ImportState> = {}): void
     ...patch,
   };
   mine.clear();
-  lastEnd.clear();
+  ends.clear();
   scanRequest = 0;
   session = 0;
   for (const listener of listeners) listener();
@@ -280,8 +281,7 @@ export async function startImport(): Promise<void> {
       // i18n-ignore-next-line: a reply of the wrong type is a bug, not a state
       throw new Error(`Unexpected answer \`${response.type}\`.`);
     }
-    const ended = lastEnd.get(ref.machine);
-    const progress = ended?.import_id === response.progress.import_id ? ended : response.progress;
+    const progress = ends.get(response.progress.import_id) ?? response.progress;
     if (own === session) set({ progress, starting: false });
     mine.add(progress.import_id);
     if (!progress.running) applyImportEvent(progress, ref.machine);
@@ -305,13 +305,18 @@ export function applyImportEvent(progress: ImportProgress, from: MachineKey): vo
   const shown = state.machine === from && state.progress?.import_id === progress.import_id;
   if (shown) set({ progress });
   if (progress.running) return;
-  lastEnd.set(from, progress);
-  // The imported threads arrived as ordinary journal events; register the
-  // newly added projects. A list asked before the import ended would miss
-  // them: this one supersedes it.
-  void loadProjects(from, { force: true });
-  if (shown) void loadImportScan(from);
-  if (!mine.delete(progress.import_id) || shown) return;
+  if (!ends.has(progress.import_id)) {
+    ends.set(progress.import_id, progress);
+    // The imported threads arrived as ordinary journal events; register the
+    // newly added projects, once per run. A list asked before the import
+    // ended would miss them: this one supersedes it.
+    void loadProjects(from, { force: true });
+  }
+  if (!mine.delete(progress.import_id)) return;
+  if (shown) {
+    void loadImportScan(from);
+    return;
+  }
   pushToast({
     title:
       progress.imported > 0

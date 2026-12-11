@@ -113,6 +113,14 @@ const ended = (patch: Partial<ImportProgress> = {}) =>
     ...patch,
   });
 
+function later<T>() {
+  let resolve: (value: T) => void = () => undefined;
+  const promise = new Promise<T>((done) => {
+    resolve = done;
+  });
+  return { promise, resolve };
+}
+
 beforeEach(() => {
   resetImportStoreForTests();
   request.mockReset();
@@ -411,5 +419,24 @@ describe("an import's end, on every computer (ADR-134)", () => {
     expect(pushToast).toHaveBeenCalledWith(
       expect.objectContaining({ title: "Imported 4 conversations." }),
     );
+    // Its computer's projects are read again once for the run.
+    expect(loadProjects).toHaveBeenCalledTimes(1);
+  });
+
+  it("refreshes projects once when a run's end beats its start's reply in an open dialog", async () => {
+    resetImportStoreForTests({ machine: "local", scan: scan(), selected: ["path:/home/me/api"] });
+    const reply = later<unknown>();
+    request.mockReturnValueOnce(reply.promise);
+    const started = startImport();
+    applyImportEvent(ended(), "local");
+    request.mockResolvedValueOnce({ type: "session_imports", scan: scan() });
+    reply.resolve({ type: "session_import_status", progress: run() });
+    await started;
+    expect(getImportState().progress?.running).toBe(false);
+    expect(loadProjects).toHaveBeenCalledTimes(1);
+    // A repeated end frame changes nothing.
+    applyImportEvent(ended(), "local");
+    expect(loadProjects).toHaveBeenCalledTimes(1);
+    expect(pushToast).not.toHaveBeenCalled();
   });
 });
