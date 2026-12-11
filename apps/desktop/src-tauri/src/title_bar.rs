@@ -431,9 +431,13 @@ pub const PAGE_CLOCK_SLACK_MS: f64 = 50.0;
 /// monotonic clock, before it no longer drags from it. The page's reports
 /// of a release or a newer press that arrive while the loop is stalled queue
 /// behind the posted drag, so the shell cannot hear of them in time; it
-/// drags only if no such stall happened. A person cannot release a press,
-/// move to a control and press it within this, and the loop normally gets
-/// there within a millisecond.
+/// drags only if no long stall happened. The loop normally gets there
+/// within a millisecond.
+///
+/// This narrows the race and does not close it (ADR-137): a person who lets
+/// go of the header and presses a control right beside it within this
+/// bound, while the loop is that late and those reports still wait behind
+/// the drag message, gets the window moved from the control's press.
 #[cfg_attr(not(windows), allow(dead_code))]
 pub const PAGE_DISPATCH_MAX_MS: f64 = 100.0;
 

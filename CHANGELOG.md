@@ -17,10 +17,13 @@ All notable changes to rein are recorded here. The format follows
   for it, while it is still held, so a quick click on the top row never leaves the window
   following the pointer, and never moves the window from a button you press right after it, even
   when the app is busy. The third press of a triple-click drags like the first (on macOS and
-  Linux too). A right-click on the top row opens the window's menu (Restore, Move, Size,
-  Minimize, Maximize, Close) where you clicked; a keyboard context menu (Shift+F10) no longer
-  opens it in the window's corner. A menu or tooltip opened over the top row keeps its clicks on every
-  platform (ADR-137).
+  Linux too). A finger on the top row moves the window too: the app follows the finger itself,
+  because Windows' own window move follows only the mouse and a pen. A finger drag does not snap
+  to the edges or drag a maximized window out of maximize (a double tap restores it), and it is
+  untested on a touch screen so far. A right-click on the top row opens the window's menu
+  (Restore, Move, Size, Minimize, Maximize, Close) where you clicked; a keyboard context menu
+  (Shift+F10) stays the app's own. A menu or tooltip opened over the top row keeps its clicks on
+  every platform (ADR-137).
 - **The macOS window drags again.** rein 2.5.0 could not be moved by its header on macOS: the
   request reached the app after the click had been handled, and the window system ignored it.
   The app now remembers each click itself, the page decides from what was under the click as it

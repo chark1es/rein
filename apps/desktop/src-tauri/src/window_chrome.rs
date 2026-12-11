@@ -19,7 +19,7 @@
 //!   stores as the window's inset, so fullscreen exit and title changes
 //!   re-apply the measured position too.
 //!
-//! Five commands finish the native behaviour the view cannot reach itself:
+//! Six commands finish the native behaviour the view cannot reach itself:
 //! `window_snap_layouts` opens Windows 11's snap-layout menu (the native
 //! maximize button's hover flyout) by sending Win+Z, as `tauri-plugin-decorum`
 //! does; `window_system_menu` opens the window's system menu where a
@@ -30,7 +30,10 @@
 //! page names, if it is still held, to the system's own caption move, so
 //! snap and shake work as on a native title bar (see `window_start_drag`,
 //! ADR-137); `window_press` is how the Windows page tells the shell of its
-//! presses meanwhile. Linux drags with the
+//! presses meanwhile. A finger on Windows is not handed to the caption move,
+//! which follows no finger: `window_start_drag` with `touch` starts it and
+//! `window_touch_move` moves the window with the page's offsets for it.
+//! Linux drags with the
 //! window plugin's `start_dragging`. On Windows the drag and the system menu
 //! each run a modal loop, so both run from the window's own message loop,
 //! never inside the page's request (`windows`).
