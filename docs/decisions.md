@@ -9082,7 +9082,7 @@ depend on it.
   the webview, so tao counted none and nothing is left pending.
 - **No `app-region` anywhere.** quiet.css drops every `app-region` rule and `data-drag="native"`
   is gone, so WebView2 has no non-client region to take a press from the page, whatever its
-  version. A unit test fails if any stylesheet in `src/styles` sets `app-region`.
+  version. A unit test fails if any stylesheet anywhere under `apps/ui/src` sets `app-region`.
   `DRAG_REGION_LIST`, `NO_DRAG_LIST` and the new `OVERLAY_LIST` in `windowChrome.ts` are the only
   description of the regions.
 - **Overlays keep their presses on every platform.** The overlay list quiet.css used to mark

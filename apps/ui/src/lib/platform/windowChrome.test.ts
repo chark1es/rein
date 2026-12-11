@@ -248,9 +248,9 @@ describe("drag regions", () => {
   });
 });
 
-/** Every stylesheet the app ships, as text. */
+/** Every stylesheet in the app's source (`apps/ui/src`, any folder), as text. */
 function stylesheets(): { file: string; css: string }[] {
-  const dir = resolve(__dirname, "../../styles");
+  const dir = resolve(__dirname, "../..");
   return readdirSync(dir, { recursive: true })
     .map(String)
     .filter((file) => file.endsWith(".css"))
@@ -264,7 +264,10 @@ describe("the stylesheets", () => {
   // DRAG_REGION_LIST, moved by script on every platform.
   it("never mark an app-region, so WebView2 never takes a press from the page", () => {
     const sheets = stylesheets();
-    expect(sheets.map(({ file }) => file)).toContain("quiet.css");
+    const files = sheets.map(({ file }) => file.replaceAll("\\", "/"));
+    // DeepSeek round 1: every stylesheet the app ships, not only src/styles.
+    expect(files).toContain("styles/quiet.css");
+    expect(files).toContain("features/terminal/terminal.css");
     for (const { file, css } of sheets) {
       expect(css, file).not.toMatch(/app-region\s*:/);
     }
