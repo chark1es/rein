@@ -17,8 +17,10 @@ All notable changes to rein are recorded here. The format follows
   you last chose, and a thread that finishes starting later never changes that. Add project
   stays on its computer while it adds, clones or imports; close it and the work finishes by
   itself with a message, on the computer it was started on, also when that computer's
-  connection dropped or its daemon restarted meanwhile (the message comes once it is back). See
-  [docs/computers.md](docs/computers.md) (ADR-134).
+  connection dropped or its daemon restarted meanwhile (the message comes once it is back).
+  While that computer is away, Add project lets you choose another one, also beside a clone's
+  progress, and an import that ends while the dialog shows another way to add a project ends in a
+  message too. See [docs/computers.md](docs/computers.md) (ADR-134).
 - **Switching computers is instant.** Choosing a computer that is already connected brings it
   forward at once, without asking rein-connect again or reading its projects again, and the
   sidebar selection stays where it was.

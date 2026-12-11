@@ -47,6 +47,7 @@ import {
   selectAllImportProjects,
   selectNoImportProjects,
   setReviewAll,
+  showImportPane,
   startImport,
   toggleImportProject,
   visibleProjects,
@@ -256,6 +257,7 @@ describe("import progress", () => {
 
   it("refreshes the list when a run finishes", async () => {
     resetImportStoreForTests({ machine: "local", progress: run() });
+    showImportPane("local");
     request.mockResolvedValue({ type: "session_imports", scan: scan() });
     applyImportEvent(run(), "local");
     applyImportEvent(ended({ imported: 1 }), "local");
@@ -470,6 +472,7 @@ describe("an import's end, on every computer (ADR-134)", () => {
 
   it("refreshes projects once when a run's end beats its start's reply in an open dialog", async () => {
     resetImportStoreForTests({ machine: "local", scan: scan(), selected: ["path:/home/me/api"] });
+    showImportPane("local");
     const reply = later<unknown>();
     request.mockReturnValueOnce(reply.promise);
     const started = startImport();
@@ -483,5 +486,30 @@ describe("an import's end, on every computer (ADR-134)", () => {
     applyImportEvent(ended(), "local");
     expect(loadProjects).toHaveBeenCalledTimes(1);
     expect(pushToast).not.toHaveBeenCalled();
+  });
+
+  it("ends a run in a toast when the dialog that owns it shows another mode", async () => {
+    resetImportStoreForTests({ machine: "local", scan: scan(), selected: ["path:/home/me/api"] });
+    const leave = showImportPane("local");
+    request.mockResolvedValueOnce({ type: "session_import_status", progress: run() });
+    await startImport();
+    applyImportEvent(run({ conversations_done: 2 }), "local");
+    expect(getImportState().progress?.conversations_done).toBe(2);
+    // The dialog switches to Open folder: it still owns the run, but no
+    // pane shows its result.
+    leave();
+    expect(getImportState().progress?.import_id).toBe("imp_1");
+    applyImportEvent(ended(), "local");
+    expect(pushToast).toHaveBeenCalledTimes(1);
+    expect(pushToast).toHaveBeenCalledWith(
+      expect.objectContaining({ title: "Imported 4 conversations.", variant: "success" }),
+    );
+    expect(loadProjects).toHaveBeenCalledTimes(1);
+    expect(loadProjects).toHaveBeenCalledWith("local", { force: true });
+    // Said in the toast: the pane shown again starts from the scan.
+    expect(getImportState().progress).toBeNull();
+    applyImportEvent(ended(), "local");
+    expect(pushToast).toHaveBeenCalledTimes(1);
+    expect(loadProjects).toHaveBeenCalledTimes(1);
   });
 });

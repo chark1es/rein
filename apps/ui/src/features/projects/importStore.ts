@@ -6,8 +6,8 @@
  * run keeps going if the dialog is closed.
  *
  * A run's end is handled here, once, for every connected computer (ADR-134):
- * it refreshes that computer's projects, and a run started here that no
- * dialog shows any more ends in a toast. The dialog shows only the run it
+ * it refreshes that computer's projects, and a run started here whose
+ * result no import pane shows right now ends in a toast. The dialog shows only the run it
  * started itself, on its own computer: closing it, or a scan of another
  * computer, detaches the run, and no later dialog takes it up again. Frames
  * sent while a computer was away are lost, so each (re)connect of a computer
@@ -42,7 +42,10 @@ export type ImportState = {
   selected: string[];
   /** Whether every found project is listed, not only the recommended ones. */
   reviewAll: boolean;
-  /** The run this dialog started, while it shows it. */
+  /**
+   * The run this dialog started, while the dialog owns it (open, on its
+   * computer). Its result is shown only while an import pane is on screen.
+   */
   progress: ImportProgress | null;
   /** A start that the daemon refused. */
   starting: boolean;
@@ -95,6 +98,26 @@ const mine = new Map<string, MachineKey>();
 const ends = new Map<string, ImportProgress>();
 
 /**
+ * Import panes on screen, by computer. The dialog can own a run (`progress`)
+ * while another of its modes is showing; the run's result is visible only
+ * while a pane is mounted, otherwise its end is a toast.
+ */
+const panes = new Map<MachineKey, number>();
+
+/**
+ * An import pane for computer `machine` is on screen; the returned function
+ * says it left (ImportPanel's effect).
+ */
+export function showImportPane(machine: MachineKey): () => void {
+  panes.set(machine, (panes.get(machine) ?? 0) + 1);
+  return () => {
+    const left = (panes.get(machine) ?? 1) - 1;
+    if (left > 0) panes.set(machine, left);
+    else panes.delete(machine);
+  };
+}
+
+/**
  * Captures computer `key` (the one in front when absent) for an import
  * request, with its daemon's own host there.
  */
@@ -142,6 +165,7 @@ export function resetImportStoreForTests(patch: Partial<ImportState> = {}): void
   };
   mine.clear();
   ends.clear();
+  panes.clear();
   scanRequest = 0;
   session = 0;
   for (const listener of listeners) listener();
@@ -304,13 +328,14 @@ export async function startImport(): Promise<void> {
 
 /**
  * Applies one progress snapshot from computer `from`. The dialog follows it
- * only when it is the run it started; any run's end refreshes `from`'s
- * projects, and one started here that the dialog no longer shows says how
- * it went in a toast.
+ * only when it is the run it started (`owned`); any run's end refreshes
+ * `from`'s projects, and one started here whose result no pane shows right
+ * now (the dialog closed, or shows another mode) says how it went in a
+ * toast.
  */
 export function applyImportEvent(progress: ImportProgress, from: MachineKey): void {
-  const shown = state.machine === from && state.progress?.import_id === progress.import_id;
-  if (shown) set({ progress });
+  const owned = state.machine === from && state.progress?.import_id === progress.import_id;
+  if (owned) set({ progress });
   if (progress.running) return;
   if (!ends.has(progress.import_id)) {
     ends.set(progress.import_id, progress);
@@ -320,10 +345,12 @@ export function applyImportEvent(progress: ImportProgress, from: MachineKey): vo
     void loadProjects(from, { force: true });
   }
   if (!mine.delete(progress.import_id)) return;
-  if (shown) {
+  if (owned && panes.has(from)) {
     void loadImportScan(from);
     return;
   }
+  // Said in the toast; a pane shown later reads its scan afresh.
+  if (owned) set({ progress: null });
   pushToast({
     title:
       progress.imported > 0

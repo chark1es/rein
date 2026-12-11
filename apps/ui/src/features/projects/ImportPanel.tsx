@@ -18,6 +18,7 @@ import {
   selectAllImportProjects,
   selectNoImportProjects,
   setReviewAll,
+  showImportPane,
   toggleImportProject,
   useImportState,
   visibleProjects,
@@ -44,6 +45,8 @@ export function ImportPanel({ machine }: { machine: MachineKey }) {
   useEffect(() => {
     void loadImportScan(machine);
   }, [machine]);
+  // The run's result shows here only while this pane is on screen (ADR-134).
+  useEffect(() => showImportPane(machine), [machine]);
 
   const projects = visibleProjects(scan, reviewAll);
   const groups = [

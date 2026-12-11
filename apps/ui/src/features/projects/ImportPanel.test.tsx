@@ -27,7 +27,8 @@ const mock = vi.hoisted(() => {
     progress: null,
     starting: false,
   };
-  return { state, loadImportScan: vi.fn() };
+  const leave = vi.fn();
+  return { state, loadImportScan: vi.fn(), leave, showImportPane: vi.fn(() => leave) };
 });
 
 vi.mock("@/lib/client/frames", () => ({ onImportFrame: () => () => {} }));
@@ -44,6 +45,7 @@ vi.mock("./importStore", () => ({
   selectAllImportProjects: vi.fn(),
   selectNoImportProjects: vi.fn(),
   setReviewAll: vi.fn(),
+  showImportPane: mock.showImportPane,
   startImport: vi.fn(),
   toggleImportProject: vi.fn(),
   visibleProjects: (scan: ImportScan | null) => scan?.projects ?? [],
@@ -54,6 +56,16 @@ import { ImportPanel } from "./ImportPanel";
 afterEach(cleanup);
 
 describe("ImportPanel", () => {
+  it("counts as showing its computer's run only while it is on screen (ADR-134)", () => {
+    // Switching the dialog to another mode unmounts the pane: a run that
+    // ends then is a toast (importStore test).
+    const view = render(<ImportPanel machine="mac" />);
+    expect(mock.showImportPane).toHaveBeenCalledWith("mac");
+    expect(mock.leave).not.toHaveBeenCalled();
+    view.unmount();
+    expect(mock.leave).toHaveBeenCalledTimes(1);
+  });
+
   it("shows the limits a scan hit and the projects it found", () => {
     mock.state.scan = {
       projects: [
