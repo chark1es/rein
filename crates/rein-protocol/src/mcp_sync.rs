@@ -39,6 +39,23 @@ pub struct McpSyncDefinition {
     pub enabled: McpEnabledMatrix,
 }
 
+impl McpSyncDefinition {
+    /// The version of a definition: BLAKE3 of its JSON, which serde writes
+    /// in field order, so every machine and rein-connect compute the same
+    /// one. A tombstone (`None`) has a version naming its server.
+    pub fn version_of(server_id: &str, definition: Option<&Self>) -> String {
+        match definition {
+            Some(definition) => {
+                let json = serde_json::to_vec(definition).unwrap_or_default();
+                blake3::hash(&json).to_hex().to_string()
+            }
+            None => blake3::hash(format!("deleted\0{server_id}").as_bytes())
+                .to_hex()
+                .to_string(),
+        }
+    }
+}
+
 /// One server as a daemon pushes it, or rein-connect serves it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct McpSyncEntry {

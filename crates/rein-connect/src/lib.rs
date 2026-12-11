@@ -28,6 +28,7 @@ pub mod crypto;
 pub mod dpop;
 pub mod error;
 pub mod jwt;
+pub mod mcp_sync;
 pub mod oidc;
 pub mod pairing;
 pub mod push;

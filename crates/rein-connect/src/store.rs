@@ -643,7 +643,7 @@ const SWEEP_BATCH: i64 = 5_000;
 /// The relay's Postgres handle.
 #[derive(Clone, Debug)]
 pub struct Store {
-    pool: PgPool,
+    pub(crate) pool: PgPool,
     relinked: std::sync::Arc<Relinked>,
     new_sign_ins: std::sync::Arc<NewSignIns>,
 }
@@ -4637,6 +4637,12 @@ async fn revoke_device_in(
     sqlx::query("DELETE FROM push_devices WHERE user_id = $1 AND device_id = $2")
         .bind(user_id)
         .bind(device_id.to_string())
+        .execute(&mut **tx)
+        .await?;
+    // MCP secret values sealed to this machine go in the same transaction
+    // (ADR-136): a revoked machine is never served another packet.
+    sqlx::query("DELETE FROM mcp_sync_packets WHERE recipient_device_id = $1")
+        .bind(device_id)
         .execute(&mut **tx)
         .await?;
     sqlx::query(

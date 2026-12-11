@@ -188,6 +188,8 @@ pub fn router(state: AppState) -> Router {
             Router::new()
                 .route("/v1/skills/sync/push", post(skills_push))
                 .route("/v1/skills/sync/pull", post(skills_pull))
+                .route("/v1/mcp/sync/push", post(crate::mcp_sync::push))
+                .route("/v1/mcp/sync/pull", post(crate::mcp_sync::pull))
                 // A bundle is documents and scripts, not media. 16 MiB leaves
                 // room for a large reference tree while bounding a bad client.
                 .layer(DefaultBodyLimit::max(16 * 1024 * 1024)),
@@ -2321,7 +2323,7 @@ async fn set_host_enabled(
 ///
 /// A disabled machine takes no part in cross-machine work: it neither sends
 /// nor receives synced skills.
-async fn require_enabled_daemon(state: &AppState, authed: &Authed) -> Result<()> {
+pub(crate) async fn require_enabled_daemon(state: &AppState, authed: &Authed) -> Result<()> {
     if authed.device.kind != "daemon" {
         return Ok(());
     }
@@ -2577,7 +2579,7 @@ struct SkillPayload {
 /// switch is off (ADR-135), or, when the daemon says which revision it read
 /// as on, once the switch has moved past it. Read from the user row this
 /// request authenticated with, before any body is read.
-fn require_library_sync(authed: &Authed, revision: Option<i64>) -> Result<()> {
+pub(crate) fn require_library_sync(authed: &Authed, revision: Option<i64>) -> Result<()> {
     let user = &authed.user;
     if user.library_sync && revision.is_none_or(|revision| revision == user.library_sync_revision) {
         Ok(())
@@ -2589,7 +2591,7 @@ fn require_library_sync(authed: &Authed, revision: Option<i64>) -> Result<()> {
 /// The switch revision a daemon's push carries
 /// ([`rein_protocol::LIBRARY_SYNC_REVISION_HEADER`]); an older daemon sends
 /// none.
-fn library_sync_revision(headers: &axum::http::HeaderMap) -> Result<Option<i64>> {
+pub(crate) fn library_sync_revision(headers: &axum::http::HeaderMap) -> Result<Option<i64>> {
     headers
         .get(rein_protocol::LIBRARY_SYNC_REVISION_HEADER)
         .map(|value| {
@@ -2612,7 +2614,7 @@ fn library_sync_revision(headers: &axum::http::HeaderMap) -> Result<Option<i64>>
 /// get it, never `except` (the device that made the change), and never a
 /// machine whose host is switched off (ADR-057): it takes no part in sync.
 /// Runs on its own task, so the push that caused it answers at once.
-fn announce_library_change(
+pub(crate) fn announce_library_change(
     state: &AppState,
     user_id: Uuid,
     except: Option<Uuid>,

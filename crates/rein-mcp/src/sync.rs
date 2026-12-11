@@ -180,18 +180,9 @@ pub fn definition_of(record: &ServerRecord) -> McpSyncDefinition {
     }
 }
 
-/// The version of a definition: BLAKE3 of its canonical JSON. A tombstone's
-/// version names its server.
+/// The version of a definition ([`McpSyncDefinition::version_of`]).
 pub fn version_of(server_id: &str, definition: Option<&McpSyncDefinition>) -> String {
-    match definition {
-        Some(definition) => {
-            let json = serde_json::to_vec(definition).unwrap_or_default();
-            blake3::hash(&json).to_hex().to_string()
-        }
-        None => blake3::hash(format!("deleted\0{server_id}").as_bytes())
-            .to_hex()
-            .to_string(),
-    }
+    McpSyncDefinition::version_of(server_id, definition)
 }
 
 /// The record a synced definition becomes on this machine: secret ids are
