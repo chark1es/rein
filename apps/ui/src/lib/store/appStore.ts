@@ -937,7 +937,22 @@ export type NewThreadTarget = (
 ) & {
   /** The start screen opened it by itself; the person did not choose it. */
   auto?: true;
+  /**
+   * Every computer this project (or chat) can start on (ADR-134), for the
+   * draft's computer choice. Absent: only the computer in front.
+   */
+  places?: NewThreadPlace[];
+  /** The project's key across computers (`SidebarProject.key`), to remember the choice by. */
+  project?: string;
+  /** Text typed in the draft before it moved here, shown when this slot is empty. */
+  carry?: string;
 };
+
+/**
+ * One computer a new thread can start on, and its folder there (ADR-134):
+ * `host` is that computer's daemon host id; no `workspace` is a chat.
+ */
+export type NewThreadPlace = { machine: MachineKey; host: string; workspace?: string };
 
 /** Whether two new-thread drafts are for the same host and project (or both chats). */
 function sameNewThreadTarget(a: NewThreadTarget | null, b: NewThreadTarget | null): boolean {
@@ -954,19 +969,9 @@ function sameNewThreadTarget(a: NewThreadTarget | null, b: NewThreadTarget | nul
  */
 export function openNewThread(preset?: NewThreadTarget): void {
   if (!preset) {
-    // A new thread starts on the computer the last one started on while it
-    // is online, else on this device's own daemon, else on one that is
-    // online (ADR-115). From an open thread it starts
-    // beside it, on that thread's computer, so nothing on screen goes away.
-    const state = getState();
-    if (state.ui.route.kind !== "thread") {
-      const preferred = defaultNewThreadMachine(
-        connectedMachines(state),
-        state.focus,
-        (key) => sliceFor(key, state)?.connection.status === "online",
-      );
-      if (preferred !== null && preferred !== state.focus) focusMachine(preferred);
-    }
+    // The chooser lists every connected computer's projects (ADR-134): the
+    // computer is chosen with the project, so nothing moves to the front
+    // before the person picks one.
     setUi({ newThreadChooserOpen: true, paletteOpen: false });
     return;
   }
@@ -976,6 +981,59 @@ export function openNewThread(preset?: NewThreadTarget): void {
     paletteOpen: false,
     newThreadPreset: preset,
   });
+}
+
+/**
+ * Opens a new-thread draft on `place`'s computer (ADR-134). A computer that
+ * is connected comes to the front at once, reading nothing again, and is
+ * remembered as the one new threads start on. False when it is no longer
+ * connected.
+ */
+export function openNewThreadOn(
+  place: NewThreadPlace,
+  extra: Pick<NewThreadTarget, "places" | "project" | "carry"> = {},
+): boolean {
+  if (getState().focus !== null && !chooseNewThreadMachine(place.machine)) return false;
+  const rest = {
+    ...(extra.places && extra.places.length > 0 ? { places: extra.places } : {}),
+    ...(extra.project ? { project: extra.project } : {}),
+    ...(extra.carry ? { carry: extra.carry } : {}),
+  };
+  openNewThread(
+    place.workspace === undefined
+      ? { host: place.host, chat: true, ...rest }
+      : { host: place.host, workspace: place.workspace, ...rest },
+  );
+  return true;
+}
+
+/**
+ * Every connected computer a chat can start on now, by its daemon's host,
+ * the one in front first.
+ */
+export function chatPlaces(state: AppState = getState()): NewThreadPlace[] {
+  return connectedMachines(state).flatMap((machine) => {
+    const host = sliceFor(machine, state)?.localHostId;
+    return host ? [{ machine, host }] : [];
+  });
+}
+
+/**
+ * Starts a new chat on the computer new threads start on (the last one used
+ * while it is online, ADR-115), with every other connected computer offered
+ * in the draft.
+ */
+export function openNewChat(): boolean {
+  const state = getState();
+  const places = chatPlaces(state);
+  const preferred = defaultNewThreadMachine(
+    places.map((place) => place.machine),
+    state.focus,
+    (key) => sliceFor(key, state)?.connection.status === "online",
+  );
+  const place = places.find((candidate) => candidate.machine === preferred) ?? places[0];
+  if (!place) return false;
+  return openNewThreadOn(place, { places });
 }
 
 export function closeNewThreadChooser(): void {
@@ -2390,9 +2448,9 @@ export function focusMachine(key: MachineKey): boolean {
   client = entry.client;
   frontReady = entry.ready;
   entry.client.setBackground(false);
-  // A thread id held for the computer that left names nothing here (ids are
-  // per daemon): the selection, a queued edit, a preview and an unpin
-  // question go with it. Opening a thread selects it again.
+  // Thread ids are per daemon: a queued edit, a preview and an unpin
+  // question held for the open thread go with it. The selection stays on
+  // the same row, which the merged list now names the other way (ADR-134).
   setState({
     ...state,
     ...incoming,
@@ -2401,7 +2459,7 @@ export function focusMachine(key: MachineKey): boolean {
     noComputer: false,
     ui: {
       ...state.ui,
-      selectedThreadId: null,
+      selectedThreadId: rescopeThreadId(state.ui.selectedThreadId, previousKey, key),
       unpinConfirm: null,
       queuedEdit: null,
       preview: null,
@@ -2427,6 +2485,21 @@ export function focusMachine(key: MachineKey): boolean {
     if (getState().logs[threadId]) void loadThread(threadId, 0, { fresh: true });
   }
   return true;
+}
+
+/**
+ * A merged-list id as it reads once `next` is in front instead of `previous`:
+ * the old front's plain id gets its scope, the new front's loses it.
+ */
+export function rescopeThreadId(
+  id: string | null,
+  previous: MachineKey | null,
+  next: MachineKey,
+): string | null {
+  if (id === null) return null;
+  const { machine, threadId } = splitThreadId(id);
+  if (machine === null) return previous === null ? null : scopedThreadId(previous, threadId);
+  return machine === next ? threadId : id;
 }
 
 /** True while `focusMachine` replays a kept connection's hello. */
@@ -2490,16 +2563,26 @@ export function everyThread(state: AppState): ThreadSummary[] {
 }
 
 /**
+ * Brings a connected computer to the front (ADR-115) for whatever starts on
+ * it next: nothing is read again. A thread open on the computer that leaves
+ * is not this one's (the thread view shows the front's threads), so the list
+ * takes its place; an open draft stays. False when `key` is not connected.
+ */
+export function bringMachineToFront(key: MachineKey): boolean {
+  const before = getState();
+  if (before.focus === key) return true;
+  if (!focusMachine(key)) return false;
+  if (before.ui.route.kind === "thread") navigate({ kind: "inbox" }, { keepNewThread: true });
+  return true;
+}
+
+/**
  * Starts the next new thread on `key` (ADR-115): it comes to the front, and
  * is remembered as the computer new threads start on. A thread open on
  * another computer gives way to the list, since it is not this one's.
  */
 export function chooseNewThreadMachine(key: MachineKey): boolean {
-  if (key !== getState().focus) {
-    const route = getState().ui.route;
-    if (!focusMachine(key)) return false;
-    if (route.kind === "thread") navigate({ kind: "inbox" }, { keepNewThread: true });
-  }
+  if (!bringMachineToFront(key)) return false;
   writeLastNewThreadMachine(key);
   return true;
 }
