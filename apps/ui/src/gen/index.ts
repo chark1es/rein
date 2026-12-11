@@ -372,6 +372,7 @@ export type * from "./SkillFileChange";
 export type * from "./SkillForeignEntry";
 export type * from "./SkillForeignKind";
 export type * from "./SkillHarnessAvailability";
+export type * from "./SkillHarnessChoice";
 export type * from "./SkillImportCandidate";
 export type * from "./SkillImportPreview";
 export type * from "./SkillInstallState";

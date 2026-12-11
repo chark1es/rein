@@ -55,7 +55,13 @@ seq?: string,
  * notice is about it moving. Off, the daemon builds and sends
  * nothing from then on; on, it pulls at once.
  */
-library_sync?: boolean, } | { "type": "error", 
+library_sync?: boolean, 
+/**
+ * The switch's revision with `library_sync`: it grows with every
+ * write of the switch, so a notice older than what a daemon already
+ * knows (two notices can arrive out of order) is ignored.
+ */
+revision?: number, } | { "type": "error", 
 /**
  * Session the error refers to, when applicable.
  */

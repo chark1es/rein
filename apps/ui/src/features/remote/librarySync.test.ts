@@ -23,11 +23,15 @@ type Answer = {
   reject: (error: Error) => void;
 };
 
+/** The switch revision rein-connect is at, shared by every test relay. */
+let relayRevision = 0;
+
 /** A relay whose answers the test hands out one at a time. */
 function heldClient() {
   const calls: boolean[] = [];
   const answers: Answer[] = [];
   const reads: ((me: ConnectMeResponse) => void)[] = [];
+  const machineReads: ((machines: []) => void)[] = [];
   let open = 0;
   let mostOpen = 0;
   const client = {
@@ -40,8 +44,8 @@ function heldClient() {
           open += 1;
           mostOpen = Math.max(mostOpen, open);
           answers.push({
-            // As rein-connect answers: what it stored.
-            resolve: (stored = { library_sync: on }) => {
+            // As rein-connect answers: what it stored, at a new revision.
+            resolve: (stored = { library_sync: on, revision: (relayRevision += 1) }) => {
               open -= 1;
               resolve(stored);
             },
@@ -52,10 +56,16 @@ function heldClient() {
           });
         }),
     ),
-    // Read alongside `/v1/me`, but never awaited for a device that waits.
-    machines: vi.fn(() => new Promise(() => undefined)),
-    linkedMachines: vi.fn(() => new Promise(() => undefined)),
-    listPairings: vi.fn(() => new Promise(() => undefined)),
+    // Read alongside `/v1/me`, and awaited only for a device that does not
+    // wait for approval; the machine list is held until the test answers.
+    machines: vi.fn(
+      () =>
+        new Promise<[]>((resolve) => {
+          machineReads.push(resolve);
+        }),
+    ),
+    linkedMachines: vi.fn(async () => null),
+    listPairings: vi.fn(async () => []),
     // `/v1/me`, held until the test answers. The device still waits for
     // approval, so the refresh reads nothing else.
     me: vi.fn(
@@ -65,22 +75,37 @@ function heldClient() {
         }),
     ),
   };
-  return { client, calls, answers, reads, mostOpen: () => mostOpen };
+  return { client, calls, answers, reads, machineReads, mostOpen: () => mostOpen };
 }
 
-/** What `/v1/me` says, the switch as given (absent: an older relay). */
-function me(librarySync: boolean | undefined): ConnectMeResponse {
+/**
+ * What `/v1/me` says, the switch as given (absent: an older relay), at
+ * rein-connect's current revision unless one is given. By default this
+ * device still waits for approval, so a refresh reads nothing else.
+ */
+function me(
+  librarySync: boolean | undefined,
+  options: { revision?: number; waiting?: boolean } = {},
+): ConnectMeResponse {
   return {
     user: { id: "u", email: "a@example.com", display_name: null, avatar_url: null },
     devices: [],
-    waiting: [
-      {
-        device_id: "desktop",
-        code: "123456",
-        expires_at: new Date(Date.now() + 60_000).toISOString(),
-      },
-    ],
-    ...(librarySync === undefined ? {} : { library_sync: librarySync }),
+    waiting:
+      options.waiting === false
+        ? []
+        : [
+            {
+              device_id: "desktop",
+              code: "123456",
+              expires_at: new Date(Date.now() + 60_000).toISOString(),
+            },
+          ],
+    ...(librarySync === undefined
+      ? {}
+      : {
+          library_sync: librarySync,
+          library_sync_revision: options.revision ?? relayRevision,
+        }),
   } as ConnectMeResponse;
 }
 
@@ -215,6 +240,70 @@ describe("the account's sync switch (ADR-135)", () => {
     await settle();
     relay.answers[0]?.reject(new Error("offline"));
     await expect(on).resolves.toBe(false);
+    expect(getRemoteState().librarySync).toBe(false);
+  });
+
+  // GPT round 3 P0: a write still queued when the person signs in to
+  // another account is dropped, never sent to that account.
+  it("drops writes queued in a session that ended", async () => {
+    const first = heldClient();
+    setConnectClient(first.client as never);
+    const off = setLibrarySync(false);
+    const on = setLibrarySync(true);
+    await settle();
+    expect(first.calls).toEqual([false]);
+
+    // Another account signs in while the first write is out.
+    const second = heldClient();
+    setConnectClient(second.client as never);
+    first.answers[0]?.resolve();
+    await expect(off).resolves.toBe(false);
+    await expect(on).resolves.toBe(false);
+    expect(first.calls).toEqual([false]);
+    expect(second.calls).toEqual([]);
+    expect(host.toasts).toHaveLength(0);
+
+    // The new session reads its own account's switch.
+    const read = refresh();
+    await settle();
+    second.reads[0]?.(me(true));
+    await read;
+    expect(getRemoteState().librarySync).toBe(true);
+  });
+
+  // GPT round 3 P1: the refresh read `/v1/me` (on), then waited for the
+  // machine list; the person turned sync off meanwhile. The refresh puts
+  // its answer on screen after the write, so it must not show on.
+  it("a refresh that waited for the machine list cannot put back the older value", async () => {
+    const relay = heldClient();
+    setConnectClient(relay.client as never);
+    const read = refresh();
+    await settle();
+    relay.reads[0]?.(me(true, { waiting: false }));
+    await settle();
+    const off = setLibrarySync(false);
+    await settle();
+    relay.answers[0]?.resolve();
+    await expect(off).resolves.toBe(true);
+    expect(getRemoteState().librarySync).toBe(false);
+    relay.machineReads[0]?.([]);
+    await expect(read).resolves.toBe(true);
+    expect(getRemoteState().librarySync).toBe(false);
+  });
+
+  // GPT round 3 P1: two refreshes out at once can answer out of order. The
+  // answer with the older switch revision is not shown.
+  it("an answer with an older switch revision is not shown", async () => {
+    const relay = heldClient();
+    setConnectClient(relay.client as never);
+    const older = refresh();
+    const newer = refresh();
+    await settle();
+    relay.reads[1]?.(me(false, { revision: 7 }));
+    await newer;
+    expect(getRemoteState().librarySync).toBe(false);
+    relay.reads[0]?.(me(true, { revision: 6 }));
+    await older;
     expect(getRemoteState().librarySync).toBe(false);
   });
 });

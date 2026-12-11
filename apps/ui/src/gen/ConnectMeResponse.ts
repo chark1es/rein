@@ -33,4 +33,9 @@ require_device_approval?: boolean,
  * that predates it leaves it out, always syncs, and cannot store a
  * change, so an app offers the switch only when it is here.
  */
-library_sync?: boolean, };
+library_sync?: boolean, 
+/**
+ * The switch's revision: it grows with every write, so an app that
+ * already saw a newer one ignores this answer (ADR-135).
+ */
+library_sync_revision?: number, };
