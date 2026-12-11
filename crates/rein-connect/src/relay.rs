@@ -1600,6 +1600,15 @@ impl RelayHub {
         }
     }
 
+    /// Every daemon socket of one account, newest per daemon.
+    pub fn daemons_of_user(&self, user_id: Uuid) -> Vec<Peer> {
+        read_lock(&self.peers)
+            .of_user(user_id)
+            .filter(|peer| peer.is_daemon())
+            .cloned()
+            .collect()
+    }
+
     /// Broadcasts presence for a machine to the owner's devices.
     pub async fn broadcast_presence(&self, user_id: Uuid, update: PresenceUpdate) {
         self.broadcast_user(user_id, RelayServerEvent::Presence { presence: update })
@@ -3112,6 +3121,7 @@ mod tests {
             avatar_url: None,
             created_at: Utc::now(),
             require_device_approval: false,
+            library_sync: true,
         };
         let device = DeviceRow {
             id: Uuid::now_v7(),

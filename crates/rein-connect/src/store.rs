@@ -46,6 +46,11 @@ pub struct UserRow {
     /// Populated by `authenticate` and `user`; queries that omit it get `false`.
     #[sqlx(default)]
     pub require_device_approval: bool,
+    /// The account's "Sync skills and MCP servers" switch (ADR-135).
+    /// Populated by `authenticate` and `user`; only those rows are read for
+    /// it, so the `false` a query that omits it gets is never acted on.
+    #[sqlx(default)]
+    pub library_sync: bool,
 }
 
 /// An identity row.
@@ -772,7 +777,8 @@ impl Store {
     /// Finds a user.
     pub async fn user(&self, id: Uuid) -> Result<UserRow> {
         sqlx::query_as::<_, UserRow>(
-            "SELECT id, email, display_name, avatar_url, created_at, require_device_approval
+            "SELECT id, email, display_name, avatar_url, created_at, require_device_approval,
+                    library_sync
              FROM users WHERE id = $1",
         )
         .bind(id)
@@ -1223,6 +1229,17 @@ impl Store {
                 .fetch_one(&self.pool)
                 .await?,
         )
+    }
+
+    /// Turns the account's "Sync skills and MCP servers" switch on or off
+    /// (ADR-135).
+    pub async fn set_library_sync(&self, user_id: Uuid, on: bool) -> Result<()> {
+        sqlx::query("UPDATE users SET library_sync = $2, updated_at = now() WHERE id = $1")
+            .bind(user_id)
+            .bind(on)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
     }
 
     /// Turns the account's approval setting on or off.
@@ -3223,6 +3240,7 @@ impl Store {
             u_avatar_url: Option<String>,
             u_created_at: DateTime<Utc>,
             u_require_device_approval: bool,
+            u_library_sync: bool,
             a_code: Option<String>,
             a_expires_at: Option<DateTime<Utc>>,
         }
@@ -3265,6 +3283,7 @@ impl Store {
                  u.avatar_url AS u_avatar_url,
                  u.created_at AS u_created_at,
                  u.require_device_approval AS u_require_device_approval,
+                 u.library_sync AS u_library_sync,
                  a.code AS a_code,
                  a.expires_at AS a_expires_at
              FROM sessions s
@@ -3356,6 +3375,7 @@ impl Store {
             avatar_url: row.u_avatar_url,
             created_at: row.u_created_at,
             require_device_approval: row.u_require_device_approval,
+            library_sync: row.u_library_sync,
         };
         Ok(Authenticated {
             user,
@@ -3954,6 +3974,11 @@ pub struct SkillEntryRow {
     pub server_updated_at: DateTime<Utc>,
     /// Commit-ordered per-user sequence, used as the pull cursor.
     pub sync_seq: i64,
+    /// The shared on/off choice (a JSON map of harness slug to bool), when
+    /// someone made one (ADR-135).
+    pub enablement_json: Option<String>,
+    /// When that choice was made.
+    pub enablement_at: Option<DateTime<Utc>>,
 }
 
 /// Input for [`Store::upsert_skill_entry`].
@@ -4006,7 +4031,7 @@ impl Store {
         sqlx::query_as::<_, SkillEntryRow>(
             "SELECT user_id, skill_id, name, description, version, vector_json, etag,
                     deleted, dek_nonce, wrapped_dek, nonce, ciphertext, updated_at,
-                    server_updated_at, sync_seq
+                    server_updated_at, sync_seq, enablement_json, enablement_at
                FROM skill_sync_entries WHERE user_id = $1 AND skill_id = $2",
         )
         .bind(user_id)
@@ -4026,7 +4051,7 @@ impl Store {
         sqlx::query_as::<_, SkillEntryRow>(
             "SELECT user_id, skill_id, name, description, version, vector_json, etag,
                     deleted, dek_nonce, wrapped_dek, nonce, ciphertext, updated_at,
-                    server_updated_at, sync_seq
+                    server_updated_at, sync_seq, enablement_json, enablement_at
                FROM skill_sync_entries
               WHERE user_id = $1 AND ($2::bigint IS NULL OR sync_seq > $2)
               ORDER BY sync_seq",
@@ -4113,6 +4138,50 @@ impl Store {
         .execute(&mut **tx)
         .await?;
         Ok(())
+    }
+
+    /// Records a skill's shared on/off choice when it is newer than the one
+    /// stored (ADR-135), and moves the entry to the end of the user's
+    /// sequence so every other machine pulls it. Returns whether it was
+    /// recorded. A tombstone or an unknown skill takes no choice.
+    pub async fn set_skill_enablement(
+        &self,
+        user_id: Uuid,
+        skill_id: &str,
+        enablement_json: &str,
+        enablement_at: DateTime<Utc>,
+    ) -> Result<bool> {
+        let mut tx = self.pool.begin().await?;
+        // Same clock as a content write, so the cursor stays commit-ordered.
+        let sync_seq = sqlx::query_scalar::<_, i64>(
+            "INSERT INTO skill_sync_clock (user_id, last_seq) VALUES ($1, 1)
+             ON CONFLICT (user_id) DO UPDATE SET last_seq = skill_sync_clock.last_seq + 1
+             RETURNING last_seq",
+        )
+        .bind(user_id)
+        .fetch_one(&mut *tx)
+        .await?;
+        let written = sqlx::query(
+            "UPDATE skill_sync_entries
+                SET enablement_json = $3, enablement_at = $4, sync_seq = $5,
+                    server_updated_at = now()
+              WHERE user_id = $1 AND skill_id = $2 AND NOT deleted
+                AND (enablement_at IS NULL OR enablement_at < $4)",
+        )
+        .bind(user_id)
+        .bind(skill_id)
+        .bind(enablement_json)
+        .bind(enablement_at)
+        .bind(sync_seq)
+        .execute(&mut *tx)
+        .await?;
+        if written.rows_affected() == 0 {
+            // Nothing newer: the clock goes back with the rollback.
+            tx.rollback().await?;
+            return Ok(false);
+        }
+        tx.commit().await?;
+        Ok(true)
     }
 
     /// Unresolved conflicts for one user.

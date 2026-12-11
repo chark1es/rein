@@ -15,7 +15,7 @@ use axum::http::{Method, Request, StatusCode};
 use chrono::Utc;
 use ed25519_dalek::{Signer as _, SigningKey};
 use http_body_util::BodyExt;
-use rein_protocol::ConnectDeviceKind;
+use rein_protocol::{ConnectDeviceKind, LibrarySyncKind, RelayServerEvent};
 use rein_protocol::skills::{
     SkillManifest, SkillSyncPull, SkillSyncPullResponse, SkillSyncPush, SkillSyncPushResponse,
     SkillVersionVector,
@@ -53,6 +53,8 @@ async fn test_state() -> AppState {
 
 struct Actor {
     user_id: Uuid,
+    device_id: Uuid,
+    machine_id: Option<Uuid>,
     seed: [u8; 32],
     access: String,
 }
@@ -77,6 +79,15 @@ impl Actor {
 }
 
 async fn actor(state: &AppState, subject: &str) -> Actor {
+    actor_as(state, subject, ConnectDeviceKind::Daemon, "skill-host").await
+}
+
+async fn actor_as(
+    state: &AppState,
+    subject: &str,
+    kind: ConnectDeviceKind,
+    machine_name: &str,
+) -> Actor {
     let seed_bytes = random_bytes(32);
     let seed: [u8; 32] = seed_bytes.as_slice().try_into().unwrap();
     let signing = SigningKey::from_bytes(&seed);
@@ -94,12 +105,13 @@ async fn actor(state: &AppState, subject: &str) -> Actor {
             None,
             serde_json::json!({"sub": subject}),
             rein_connect::store::NewDevice {
-                kind: ConnectDeviceKind::Daemon,
-                name: "skill daemon".to_string(),
+                kind,
+                name: format!("skill {}", kind.as_str()),
                 proof_public_key: proof,
                 noise_static_public_key: Some(noise),
                 platform: Some("linux".to_string()),
-                machine_name: Some("skill-host".to_string()),
+                machine_name: (kind == ConnectDeviceKind::Daemon)
+                    .then(|| machine_name.to_string()),
             },
         )
         .await
@@ -118,6 +130,8 @@ async fn actor(state: &AppState, subject: &str) -> Actor {
         .expect("issue session");
     Actor {
         user_id: user.id,
+        device_id: device.id,
+        machine_id: device.machine_id,
         seed,
         access: issued.tokens.access_token,
     }
@@ -367,6 +381,7 @@ async fn a_bundle_that_does_not_match_its_version_is_rejected() {
             updated_at: Utc::now(),
             deleted: false,
             expected_etag: None,
+            enabled: None,
         }],
     };
     let value = serde_json::to_value(&request).unwrap();
@@ -543,4 +558,242 @@ async fn concurrent_pushes_are_sequenced_in_commit_order() {
         .unwrap();
     assert_eq!(after_first.len(), 1);
     assert_eq!(after_first[0].skill_id, "second");
+}
+
+/// Registers `actor`'s socket on the relay, as a connected daemon or app.
+async fn connect_socket(
+    state: &AppState,
+    actor: &Actor,
+    kind: &str,
+) -> rein_connect::relay::outbox::Outbox {
+    let (tx, rx) = rein_connect::relay::outbox(1 << 20, 64);
+    state
+        .relay
+        .register(rein_connect::relay::Peer {
+            device_id: actor.device_id,
+            connection_id: Uuid::now_v7(),
+            announces_hello: false,
+            user_id: actor.user_id,
+            machine_id: actor.machine_id,
+            kind: kind.to_string(),
+            tx,
+            connected_at: Utc::now(),
+        })
+        .await;
+    rx
+}
+
+/// The next sync notice on a socket, waiting briefly for the relay's task.
+async fn notice(rx: &mut rein_connect::relay::outbox::Outbox) -> Option<RelayServerEvent> {
+    tokio::time::timeout(std::time::Duration::from_secs(3), rx.recv())
+        .await
+        .ok()
+        .flatten()
+}
+
+/// Nothing arrives on a socket for a short while.
+async fn quiet(rx: &mut rein_connect::relay::outbox::Outbox) -> bool {
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    rx.try_recv().is_err()
+}
+
+// ADR-135: a push is announced at once to the same account's other daemons,
+// never to the pusher, an app, another account, or a machine switched off;
+// the account switch stops sync and is announced to every daemon; the on/off
+// choice travels with the entry and an older daemon's push does not wipe it.
+#[tokio::test]
+#[ignore = "requires REIN_TEST_DATABASE_URL (use ./scripts/test-connect.sh)"]
+async fn a_push_is_announced_to_the_other_machines_and_on_off_syncs() {
+    let state = test_state().await;
+    let subject = format!("skills-notify-{}", Uuid::now_v7());
+    let a = TestApi {
+        state: state.clone(),
+        actor: actor_as(&state, &subject, ConnectDeviceKind::Daemon, "laptop").await,
+    };
+    let b = TestApi {
+        state: state.clone(),
+        actor: actor_as(&state, &subject, ConnectDeviceKind::Daemon, "desktop").await,
+    };
+    let app = actor_as(&state, &subject, ConnectDeviceKind::Desktop, "").await;
+    let stranger = actor(&state, &format!("skills-other-{}", Uuid::now_v7())).await;
+    let mut a_rx = connect_socket(&state, &a.actor, "daemon").await;
+    let mut b_rx = connect_socket(&state, &b.actor, "daemon").await;
+    let mut app_rx = connect_socket(&state, &app, "desktop").await;
+    let mut stranger_rx = connect_socket(&state, &stranger, "daemon").await;
+
+    let (_dir_a, registry_a) = registry().await;
+    let (_dir_b, registry_b) = registry().await;
+    let machine_a = registry_a.machine_id().await.unwrap();
+    let machine_b = registry_b.machine_id().await.unwrap();
+    let source = tempfile::tempdir().unwrap();
+    let bundle = make_skill(source.path(), "lint", "one");
+    let record = registry_a
+        .insert(
+            &bundle,
+            &rein_protocol::SkillSource::LocalFolder {
+                path: "/skills/lint".into(),
+            },
+            Utc::now(),
+        )
+        .await
+        .unwrap();
+
+    // 1. A pushes: B hears it, nobody else does.
+    let pushed = rein_skills::sync::sync_now(&registry_a, &a, &machine_a, None, true)
+        .await
+        .unwrap();
+    match notice(&mut b_rx).await {
+        Some(RelayServerEvent::SyncChanged { kind, seq }) => {
+            assert_eq!(kind, LibrarySyncKind::Skills);
+            assert_eq!(seq, pushed.status.etag);
+        }
+        other => panic!("B was not told: {other:?}"),
+    }
+    assert!(quiet(&mut a_rx).await, "the pusher is not told");
+    assert!(quiet(&mut app_rx).await, "apps are not told");
+    assert!(quiet(&mut stranger_rx).await, "another account is not told");
+
+    // 2. A switches the skill off; B pulls the choice with the skill.
+    let off = rein_protocol::SkillEnablement {
+        harnesses: [("claude-code".to_owned(), false), ("codex".to_owned(), false)]
+            .into_iter()
+            .collect(),
+        updated_at: Utc::now(),
+    };
+    registry_a.set_enablement(&record.id, &off).await.unwrap();
+    let cursor_a = pushed.status.etag.clone();
+    rein_skills::sync::sync_now(&registry_a, &a, &machine_a, cursor_a.clone(), true)
+        .await
+        .unwrap();
+    assert!(matches!(
+        notice(&mut b_rx).await,
+        Some(RelayServerEvent::SyncChanged { .. })
+    ));
+    let pulled = rein_skills::sync::sync_now(&registry_b, &b, &machine_b, None, false)
+        .await
+        .unwrap();
+    assert_eq!(pulled.switched, vec![record.id.clone()]);
+    assert_eq!(registry_b.enablement(&record.id).await.unwrap(), Some(off.clone()));
+
+    // 3. An older daemon pushes the entry without a choice: it stays.
+    let mut vector = SkillVersionVector::default();
+    vector.clocks.insert(machine_a.clone(), record.revision);
+    let old_daemon = SkillSyncPush {
+        entries: vec![rein_protocol::SkillSyncEntry {
+            skill_id: record.id.clone(),
+            name: record.name.clone(),
+            description: record.description.clone(),
+            version: record.version.clone(),
+            manifest: bundle.manifest.clone(),
+            files: bundle.wire_files(),
+            vector,
+            updated_at: record.updated_at,
+            deleted: false,
+            expected_etag: None,
+            enabled: None,
+        }],
+    };
+    let _: SkillSyncPushResponse = a.post("/v1/skills/sync/push", &old_daemon).await;
+    let (rows, _) = state
+        .store
+        .skill_pull(a.actor.user_id, None)
+        .await
+        .unwrap();
+    assert!(rows[0].enablement_json.is_some(), "the choice is kept");
+    // A stale choice does not win either.
+    let stale = rein_protocol::SkillEnablement {
+        updated_at: off.updated_at - chrono::Duration::minutes(1),
+        ..rein_protocol::SkillEnablement::default()
+    };
+    assert!(
+        !state
+            .store
+            .set_skill_enablement(a.actor.user_id, &record.id, "{}", stale.updated_at)
+            .await
+            .unwrap()
+    );
+    while b_rx.try_recv().is_ok() {}
+
+    // 4. B's machine is switched off (ADR-057): it is not told any more.
+    let machine = b.actor.machine_id.expect("B's machine");
+    let hosts = state
+        .store
+        .replace_hosts(
+            machine,
+            &[("desktop".to_owned(), rein_protocol::MachineHostKind::Host, None)],
+        )
+        .await
+        .unwrap();
+    state
+        .store
+        .set_host_enabled(machine, hosts[0].id, false)
+        .await
+        .unwrap();
+    registry_a
+        .set_enablement(
+            &record.id,
+            &rein_protocol::SkillEnablement {
+                updated_at: Utc::now(),
+                ..off.clone()
+            },
+        )
+        .await
+        .unwrap();
+    rein_skills::sync::sync_now(&registry_a, &a, &machine_a, cursor_a, true)
+        .await
+        .unwrap();
+    assert!(quiet(&mut b_rx).await, "a switched-off machine is not told");
+    state
+        .store
+        .set_host_enabled(machine, hosts[0].id, true)
+        .await
+        .unwrap();
+
+    // 5. The account switch: off is announced to every daemon, and sync is
+    // refused until it is on again.
+    let (status, _) = send(
+        &state,
+        request_with(
+            Method::PUT,
+            "/v1/account/settings",
+            &app,
+            serde_json::json!({"library_sync": false}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    for rx in [&mut a_rx, &mut b_rx] {
+        assert!(matches!(
+            notice(rx).await,
+            Some(RelayServerEvent::SyncChanged { .. })
+        ));
+    }
+    let (status, body) = send(
+        &state,
+        request_with(
+            Method::POST,
+            "/v1/skills/sync/pull",
+            &b.actor,
+            serde_json::json!({"since": null}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(body["code"], rein_protocol::LIBRARY_SYNC_OFF);
+    let (_, me) = send(&state, request(Method::GET, "/v1/me", &app, None)).await;
+    assert_eq!(me["library_sync"], false);
+    let (status, _) = send(
+        &state,
+        request_with(
+            Method::PUT,
+            "/v1/account/settings",
+            &app,
+            serde_json::json!({"library_sync": true}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (_, me) = send(&state, request(Method::GET, "/v1/me", &app, None)).await;
+    assert_eq!(me["library_sync"], true);
+    assert_eq!(me["require_device_approval"], serde_json::Value::Null);
 }
