@@ -212,34 +212,37 @@ jobs:
       - run: cargo clippy --workspace --all-targets -- -D warnings
 
   # nextest runs every test binary's tests in one parallel pool instead of one
-  # binary after another. It runs the same unit and integration tests as
-  # `cargo test --workspace` (and skips the same `#[ignore]`d ones), but not
-  # doctests, so those run with `cargo test --doc` after it. Its `ci` profile
-  # (.config/nextest.toml) kills a test that hangs. The suite also regenerates
-  # the TypeScript bindings, so this job checks them too; the `bindings` gate
-  # covers every Rust change plus hand edits under apps/ui/src/gen.
-  rust-test:
-    name: Rust test and bindings
+  # binary after another. Split into three parallel jobs so the ~215k-LOC
+  # `rein-daemon` crate does not sit on the critical path behind every other
+  # crate and behind its own 28 integration test binaries:
+  #   1. `rust-test-crates`             all non-daemon workspace crates, doctests
+  #                                     and generated TypeScript bindings
+  #   2. `rust-test-daemon-unit`        rein-daemon lib/bin unit tests and doctests
+  #                                     (saves `shared-key: debug` on main: its
+  #                                     deps + dev-deps cover the whole workspace)
+  #   3. `rust-test-daemon-integration` rein-daemon integration tests, with
+  #                                     `agy-fixture` prebuilt once instead of
+  #                                     rebuilt per nextest process
+  rust-test-crates:
+    name: Rust crates and bindings
     needs: changes
     if: ${{ !cancelled() && needs.changes.outputs.bindings != 'false' }}
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
       - uses: actions-rust-lang/setup-rust-toolchain@v1
         with:
           cache: false
-      # Saved from main under `debug`; connect-postgres builds a subset of the
-      # same debug test build and restores this entry.
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: debug
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          save-if: false
       - uses: taiki-e/install-action@cfdb7ed4ccc7c7dce37759eae89dc5674b469b39 # v2.90.3
         with:
           tool: cargo-nextest@0.9.151
-      - run: cargo nextest run --workspace --locked --profile ci
-      - run: cargo test --workspace --locked --doc
+      - run: cargo nextest run --workspace --exclude rein-daemon --locked --profile ci
+      - run: cargo test --workspace --exclude rein-daemon --locked --doc
       # rein-protocol's `bindings` test, which nextest just ran, regenerates
       # apps/ui/src/gen. Any change it left behind means the committed
       # bindings are stale (what scripts/check-bindings.sh checks locally).
@@ -251,6 +254,58 @@ jobs:
             echo "::error::Generated TypeScript bindings are out of date. Run 'cargo test -p rein-protocol' and commit the result."
             exit 1
           fi
+
+  rust-test-daemon-unit:
+    name: Rust daemon unit tests
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.rust != 'false' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions-rust-lang/setup-rust-toolchain@v1
+        with:
+          cache: false
+      # Saved from main under `debug`; rust-test-crates,
+      # rust-test-daemon-integration and connect-postgres restore this entry.
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: debug
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - uses: taiki-e/install-action@cfdb7ed4ccc7c7dce37759eae89dc5674b469b39 # v2.90.3
+        with:
+          tool: cargo-nextest@0.9.151
+      - run: cargo nextest run -p rein-daemon --lib --bins --locked --profile ci
+      - run: cargo test -p rein-daemon --locked --doc
+
+  rust-test-daemon-integration:
+    name: Rust daemon integration tests
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.rust != 'false' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions-rust-lang/setup-rust-toolchain@v1
+        with:
+          cache: false
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: debug
+          save-if: false
+      - uses: taiki-e/install-action@cfdb7ed4ccc7c7dce37759eae89dc5674b469b39 # v2.90.3
+        with:
+          tool: cargo-nextest@0.9.151
+      # nextest runs each test in its own process, so without a prebuilt path
+      # all 27 ACP fixture tests each invoke `cargo build` and contend on its
+      # lock. Build the fixture once here and pass it via REIN_AGY_FIXTURE.
+      - name: Build ACP test fixture once
+        run: |
+          cargo build --locked -p rein-test-fixtures --bin agy-fixture
+          bin="${GITHUB_WORKSPACE}/target/debug/agy-fixture"
+          [[ -x "${bin}" ]] || { echo "missing agy-fixture at ${bin}" >&2; exit 1; }
+          echo "REIN_AGY_FIXTURE=${bin}" >> "${GITHUB_ENV}"
+      - run: cargo nextest run -p rein-daemon --tests --locked --profile ci
 
   # The close path's Windows fallback (a cloned console handle) and the `.cmd`
   # shim spawns only run on Windows, so their unit tests get their own job
@@ -634,7 +689,9 @@ jobs:
       - changes
       - rust-fmt
       - rust-clippy
-      - rust-test
+      - rust-test-crates
+      - rust-test-daemon-unit
+      - rust-test-daemon-integration
       - rust-windows-terminal
       - wasm
       - ui
@@ -661,7 +718,9 @@ jobs:
             | {
                 "rust-fmt": "rust",
                 "rust-clippy": "rust",
-                "rust-test": "bindings",
+                "rust-test-crates": "bindings",
+                "rust-test-daemon-unit": "rust",
+                "rust-test-daemon-integration": "rust",
                 "rust-windows-terminal": "rust",
                 "connect-postgres": "rust",
                 "wasm": "wasm",
