@@ -35,9 +35,13 @@ remote groups with the folder at the same place under home on another computer (
 on both), unless different repositories are registered at that place, in which case it stays a
 folder of its own. The folder's header names the computers it is on while more than one is connected, and
 each thread in it names its own. Renaming or removing such a project does it on every computer
-it is registered on. "No projects yet" shows only when no connected computer has a thread or a
+it is registered on. With "Group by project" off, the list shows every thread by itself and, under
+the Active threads, a Projects section with each project that has no thread yet on any computer,
+so a project you added is never missing. "No projects yet" shows only when no connected computer has a thread or a
 project, and only after every one of them has answered with its threads and its projects. Each
-computer's projects are read once each time it connects.
+computer's projects are read once each time it connects. A repository on a server with a port
+other than the usual one (`git.example.com:8443`) is a different repository from the same path
+on another port. On Windows the home folder matches with either slash and in any case.
 
 Dragging folders to reorder them works across computers. Dragging threads to reorder them is off
 while threads from more than one computer are listed. The row menu's **Move up** / **Move down**
@@ -48,10 +52,12 @@ moved up or down yet.
 
 The hosts menu at the bottom of the sidebar and Settings → Hosts show each computer's own
 connection: how it is reached (Direct, Tailscale, Relay), its round trip, and whether it is
-online. Choosing a connected computer in the hosts menu brings it to the front at once, with
-nothing read again: new chats start on it and Add project adds to it. A thread or a draft you have
-open on another computer stays open, and the hosts menu marks the computer you chose; it comes to
-the front as soon as you leave that thread or draft.
+online. Choosing a connected computer in the hosts menu makes it the one in use at once, with
+nothing read again: the hosts menu marks it, new chats start on it and Add project adds to it. A
+thread or a draft you have open on another computer stays open and keeps working on its own
+computer; the computer you chose takes over the rest of the app (settings, the start screen) as
+soon as you leave that thread or draft. Add project opened meanwhile shows the chosen computer's
+folders, and the thread or draft you had open comes back when the dialog closes.
 
 **Asleep.** Each computer keeps a record of when it is running. One that is usually off for part
 of the day (a laptop that sleeps) says so, and while another of your computers is up it reads
@@ -72,7 +78,8 @@ connected, each row names its computer, and the one you pick is where the thread
 
 **New thread** in a project folder starts on the computer you last started a thread on for that
 project while it is online, else on the only one of its computers that is online, else on the one
-already in use, else on the one used most recently. The draft has a **Computer** choice while
+already in use, else on the one used most recently. A draft is always for one computer: its
+folder and its host are that computer's, and opening it brings that computer forward. The draft has a **Computer** choice while
 more than one computer is connected: it lists the project's computers (every computer for a
 chat). Choosing another moves the draft there at once, into that computer's folder of the same
 project, and brings what you typed along when nothing is waiting there. A draft only moves this
@@ -81,12 +88,16 @@ remembered for its project on this device, however you opened the draft.
 
 A new chat starts on the computer your last new thread started on while it is online, else on
 this computer, else on one of your computers that is online. **Add project** shows which computer
-it adds to and lets you choose another while more than one is connected.
+it adds to and lets you choose another while more than one is connected. When you chose **Add
+project…** in the new-thread chooser, the draft that follows opens on the computer the project
+was added on, whichever computer was in front before; so does **Start a thread** on a finished
+clone's toast.
 
 ## Cost
 
-Each computer's project list is read once when it connects, and never again on a switch or a
-quick reconnect.
+Each computer's project list is read once per connection (each time it connects or reconnects);
+bringing a computer forward reads nothing. A list is asked again when this device adds, clones or
+imports a project while an earlier list is still on its way, so the late answer never hides it.
 
 Computers in the background check their connection once a minute instead of every 10 seconds, so
 each one costs a sixth of the idle traffic of the computer in front. Each computer sends this

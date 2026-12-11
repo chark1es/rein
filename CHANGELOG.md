@@ -24,8 +24,20 @@ All notable changes to rein are recorded here. The format follows
 - A `~` path typed while adding a project expands with that computer's home folder, not the first
   computer's.
 - Choosing a computer in the hosts menu no longer closes the thread you are reading, and never
-  moves an open draft to another computer's daemon with the first computer's folder: the thread or
-  draft stays open and the chosen computer takes over when you leave it.
+  moves an open draft to another computer's daemon with the first computer's folder. The chosen
+  computer is in use at once (new chats and Add project use it) while the thread or draft stays
+  open on its own computer.
+- Adding a project from the new-thread chooser on another computer opens the draft on that
+  computer, not on the one whose thread was open before; so does a finished clone's "Start a
+  thread".
+- With "Group by project" off, a project with no threads yet still shows in the sidebar and the
+  phone's inbox.
+- A project list that was on its way while you added, cloned or imported a project no longer
+  hides the new project.
+- Two repositories at the same path on one server name but different ports stay two projects,
+  and a Windows folder groups with the same place under home on another computer.
+- The Issues page and the IDE no longer treat another computer's selected thread as one of the
+  front computer's.
 - Add project lists the chosen computer's folders only, even if another computer answers late,
   and adds the folder to the computer it was listed on.
 - A computer's projects are read again each time it reconnects, and again shortly after a failed

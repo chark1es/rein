@@ -8864,16 +8864,22 @@ was already connected. The `~` home folder was read once and kept across compute
   list that changed while the computer was away is read again; a failed list is asked again twice
   (after 2 s and 10 s) and on the next connection. It forgets a computer that is no longer
   connected. Each request carries a generation: a later one (another connection, a change the
-  daemon just made, the computer leaving) drops the answer of the one before. Bringing a computer
+  daemon just made, the computer leaving) drops the answer of the one before. A change this
+  device applies to a list (an add, a finished clone, a rename, a removal) while a list request
+  is in flight supersedes that request and asks again, and the end of an import forces a new
+  list, so a snapshot taken before the change never erases it. Bringing a computer
   to the front reads nothing: the store's front fields (`projects`, `home`, ...) are a view of the front's entry, so
   every screen that reads them follows at once. The home folder is per computer and host.
 - **Grouped by repository, like T3 Code.** Each listed project now says which repository it is a
   checkout of: the daemon reads the folder's git config (`origin`, else its only remote; a linked
-  worktree reads its main repository's) and sends `repo` as `host/owner/repo` in lower case. No
+  worktree reads its main repository's) and sends `repo` as `host/owner/repo` in lower case, with
+  `host:port` when the URL names a port other than its scheme's usual one (two servers on one
+  name are two forges). No
   `git` process runs; an older daemon sends none. Every project the daemon returns carries it (an
   add, a rename, a finished clone and a clone that reopened a folder), so a new checkout joins its
   group without a list. The sidebar groups folders by `repo:<repo>`, and
-  a folder with none by its path under home (`path:~/code/notes`), so the same repository on two
+  a folder with none by its path under home (`path:~/code/notes`; a Windows path matches its home
+  with either separator and in any case), so the same repository on two
   computers is one folder and two unrelated folders with the same name are not. A folder with no
   repository known to the client (only a thread's, or no remote) joins the repository registered
   at the same place under home only when exactly one repository is registered there on any
@@ -8899,15 +8905,41 @@ was already connected. The `~` home folder was read once and kept across compute
   forward with no call to rein-connect: its connection already passed the checks. Only a computer
   not yet connected is checked and dialed. `focusMachine` keeps the selection on the same row
   (re-scoped) instead of clearing it.
-- **What is open holds the front.** The thread view and the draft read the front's data (its
-  threads, logs, hosts and harnesses), so a draft is bound to the computer it was opened on and an
-  open thread to its own. A hosts-menu choice while a thread or a draft the person opened is on
-  screen leaves it open and waits (`pendingFront`, marked in the hosts menu as the computer in
-  use; new chats start on it); the chosen computer comes to the front once the thread or draft is
-  left. Any other move of the front closes an open draft (its text stays saved), so a draft never
-  keeps one daemon's folder on another daemon. Only the draft's own Computer choice reopens it on
-  another computer. Add project's computer choice needs that computer at once: a thread open
-  underneath closes and opens again when the dialog closes.
+- **A draft is bound to one computer, in one place.** `openNewThread(target)` is the only way a
+  draft opens, and it alone binds it: it resolves the target's computer (the one it names, else
+  the one a merged-list host `host@@machine` names, else the connected computer whose daemon has
+  that host), brings that computer to the front first when it is not there, and stores the draft
+  with that computer's own host id and `machine`. A target whose computer is not connected is
+  refused with a toast, never opened on whatever is in front. Every caller goes through it: the
+  chooser and a folder's New thread (`openNewThreadOn`), the draft's Computer choice, the chooser's
+  continue-after-add (now in `closeAddProject`, with the computer the project was added on), a
+  finished clone's "Start a thread" toast (with the computer the clone ran on), the start screen
+  and the composer's commands. Any move of the front closes an open draft (its text stays saved),
+  so a draft never keeps one daemon's folder on another daemon.
+- **The hosts menu's choice is in use at once; what is open stays on its own computer.** A
+  hosts-menu choice while a thread or a draft the person opened is on screen sets `chosenMachine`
+  (`machineInUse`): the hosts menu marks it, new chats start on it, and Add project adds to it
+  (`openAddProject` brings it forward for the dialog, parks the open thread or draft, and opens it
+  again, on its own computer, when the dialog closes, keeping the chosen computer in use). The open
+  thread or draft stays open and working with its own computer in front, and the chosen computer
+  takes the front once it is left. Placing a new thread on a computer is a choice too and clears
+  `chosenMachine`.
+  - Why not read the open thread from its own computer's slice: the thread view is not one
+    component reading `threads`/`logs`. The composer, harness and model pickers, attachments,
+    subagents, the right panel's changes, the IDE, git actions, the forge badges and about twenty
+    feature stores (around 200 `getClient()` calls) read the front's connection and fields, and
+    their frames are delivered for the front only (`frames.ts`). Scoping all of them by machine is
+    the T3 model and the right end state, but it is a rewrite of the thread surface, not a fix to
+    this change; until then the open thread keeps its computer in front, and everything that
+    chooses a computer (new chats, Add project, the chooser, the hosts menu) uses the chosen one.
+- **Every selection consumer reads merged ids.** `ui.selectedThreadId` can be another computer's
+  row (`thread@@machine`). What sends it to the front's daemon reads it through `frontThreadId`
+  (the Issues page) or treats it as no thread of the front's (`activeThread`, for the IDE and the
+  right panel), never as a front id or a reason to pick another thread.
+- **The ungrouped list shows thread-less projects.** With "Group by project" off, threads are
+  listed by themselves and a registered project with no thread on any computer would have no row;
+  such projects (`idleProjects`) are listed as folders under the Active threads, on the desktop
+  and the phone.
 
 ### Consequences
 
