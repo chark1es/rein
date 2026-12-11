@@ -6,7 +6,8 @@
  * name, a "date added" and a sidebar row before the first thread exists.
  * Sorting and the manual order are a per-device preference, like T3 Code's.
  */
-import { useSyncExternalStore } from "react";
+import { useMemo, useSyncExternalStore } from "react";
+import { useTranslation } from "react-i18next";
 
 import type { ReinClient } from "@/lib/client/client";
 
@@ -24,13 +25,18 @@ import { type ProjectGroup, projectKey, projectName } from "@/lib/grouping";
 import { i18n } from "@/lib/i18n";
 import { shelfRows } from "@/lib/inbox";
 import {
+  type AppState,
   store as appStore,
   clientFor,
   getClient,
   getState,
   type NewThreadPlace,
   type NewThreadTarget,
+  openNewChat,
+  openNewThreadOn,
   pushToast,
+  sliceFor,
+  useApp,
 } from "@/lib/store/appStore";
 import { LOCAL_MACHINE, type MachineKey, scopedHostId, splitThreadId } from "@/lib/store/machines";
 
@@ -264,11 +270,17 @@ const loading = new Map<MachineKey, { host: HostId; done: Promise<void> }>();
  * Quiet on failure: threads still group. One request per computer and host
  * is in flight at a time.
  */
-export function loadProjects(key: MachineKey = frontKey()): Promise<void> {
+export function loadProjects(
+  key: MachineKey = frontKey(),
+  { force = false }: { force?: boolean } = {},
+): Promise<void> {
   const host = projectHost(key);
   if (!host) return Promise.resolve();
   const running = loading.get(key);
-  if (running?.host === host) return running.done;
+  if (running?.host === host) {
+    // A change the daemon just made may be newer than the answer in flight.
+    return force ? running.done.then(() => loadProjects(key)) : running.done;
+  }
   const done = readProjects(key, host).finally(() => {
     if (loading.get(key)?.done === done) loading.delete(key);
   });
@@ -913,4 +925,130 @@ export function newThreadTargetOf(group: SidebarProject): NewThreadTarget {
   const member = group.members[0];
   const host = member?.ownHost ?? group.host;
   return group.chat ? { host, chat: true } : { host, workspace: folderOf(group) };
+}
+
+// ---------------------------------------------------------------------------
+// The groups on screen
+// ---------------------------------------------------------------------------
+
+/** Every computer whose projects count now, the one in front first. */
+export function projectMachines(state: Pick<AppState, "focus" | "elsewhere">): MachineKey[] {
+  const front = state.focus ?? LOCAL_MACHINE;
+  return [front, ...Object.keys(state.elsewhere).filter((key) => key !== front)];
+}
+
+/** The folders for `visible` and `all` (merged-list rows) from the stores as they stand. */
+export function projectGroupsFor(
+  state: Pick<AppState, "focus" | "elsewhere">,
+  visible: ThreadSummary[],
+  all: ThreadSummary[],
+): SidebarProject[] {
+  const projects = view();
+  return sidebarProjects({
+    visible,
+    all,
+    placed: placedProjects(projects.byMachine, projectMachines(state)),
+    front: state.focus,
+    prefs: projects.prefs,
+  });
+}
+
+/**
+ * The sidebar's folders across every connected computer (ADR-134), rebuilt
+ * only when a list, the order or the computers change. Off (`enabled`
+ * false) it builds nothing.
+ */
+export function useProjectGroups(
+  visible: ThreadSummary[],
+  all: ThreadSummary[],
+  enabled: boolean,
+): SidebarProject[] {
+  const { i18n: translation } = useTranslation();
+  const lists = useProjects((value) => value.byMachine);
+  const order = useProjects((value) => value.prefs);
+  const focus = useApp((state) => state.focus);
+  const machines = useApp((state) => projectMachines(state).join("\u0000"));
+  // The Chats group's name is translated when the groups are built, so a
+  // language switch builds them again.
+  const language = translation.language;
+  return useMemo(
+    () =>
+      enabled && language
+        ? sidebarProjects({
+            visible,
+            all,
+            placed: placedProjects(lists, machines.split("\u0000")),
+            front: focus,
+            prefs: order,
+          })
+        : [],
+    [enabled, language, visible, all, lists, machines, focus, order],
+  );
+}
+
+/** Whether any connected computer has a registered project. */
+export function useAnyProject(): boolean {
+  const lists = useProjects((value) => value.byMachine);
+  const machines = useApp((state) => projectMachines(state).join("\u0000"));
+  return useMemo(
+    () => machines.split("\u0000").some((key) => (lists[key]?.projects.length ?? 0) > 0),
+    [lists, machines],
+  );
+}
+
+/**
+ * Starts a new thread in a project, on the computer it belongs on
+ * (`newThreadMember`): that computer comes to the front at once and the
+ * draft offers the project's other computers. A chats folder starts a chat.
+ */
+export function startNewThreadIn(group: SidebarProject): void {
+  if (group.chat) {
+    openNewChat();
+    return;
+  }
+  const state = getState();
+  const member = newThreadMember(
+    group,
+    (machine) => sliceFor(machine, state)?.connection.status === "online",
+    state.focus,
+  );
+  if (!member) return;
+  openNewThreadOn(
+    { machine: member.machine, host: member.ownHost, workspace: member.path },
+    { places: placesOf(group), project: group.key },
+  );
+}
+
+/**
+ * Every connected computer's saved project names by merged-list host and
+ * folder (`host\u0000path`), for a row's project label outside its folder.
+ */
+export function useProjectNames(): Map<string, string> {
+  const lists = useProjects((value) => value.byMachine);
+  const focus = useApp((state) => state.focus);
+  const machines = useApp((state) => projectMachines(state).join("\u0000"));
+  return useMemo(() => {
+    const front = focus ?? LOCAL_MACHINE;
+    const names = new Map<string, string>();
+    for (const machine of machines.split("\u0000")) {
+      for (const project of lists[machine]?.projects ?? []) {
+        const host = machine === front ? project.host : scopedHostId(machine, project.host);
+        names.set(`${host}\u0000${project.path}`, project.name);
+      }
+    }
+    return names;
+  }, [lists, focus, machines]);
+}
+
+/** Whether one computer's threads run on more than one of its hosts. */
+export function manyHostsOnOneMachine(threads: readonly ThreadSummary[]): boolean {
+  const hosts = new Map<string, string>();
+  for (const thread of threads) {
+    const { machine, threadId: host } = splitThreadId(thread.host);
+    const key = machine ?? "";
+    const seen = hosts.get(key);
+    if (seen === undefined) hosts.set(key, host);
+    else if (seen !== host) return true;
+  }
+  return false;
 }

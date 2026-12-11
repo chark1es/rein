@@ -165,9 +165,9 @@ export async function turnChatIntoProject(threadId: ThreadId): Promise<boolean> 
     });
     if (response.type === "thread_moved") upsert(key, response.summary);
     // The daemon registered the folder as a project; list it at once instead
-    // of waiting for the next time the projects are read. The project list is
-    // the computer in front's; another computer's is read when it is.
-    if (key === getState().focus) await loadProjects();
+    // of waiting for the next time the projects are read, on its own
+    // computer's list (ADR-134).
+    await loadProjects(key ?? undefined, { force: true });
     pushToast({ variant: "success", title: i18n.t("sidebar:extras.turnedIntoProject") });
     return true;
   } catch (error) {

@@ -40,7 +40,7 @@ import { NewThreadView } from "@/features/newThread/NewThreadView";
 import { useUnreadTabTitle } from "@/features/notifications/tabTitle";
 import { PreviewPanel } from "@/features/preview/PreviewPanel";
 import { AddProjectDialog } from "@/features/projects/AddProjectDialog";
-import { loadProjects } from "@/features/projects/store";
+import { ensureProjectSync } from "@/features/projects/store";
 import { AddComputerPage } from "@/features/remote/AddComputerPage";
 import { ApproveComputerPage } from "@/features/remote/ApproveComputerPage";
 import { NewDeviceNotice, useOwnWait, WaitingForApproval } from "@/features/remote/DeviceApprovals";
@@ -154,12 +154,12 @@ function ShellLayout() {
     // Labs → Memory is on; the settings read after each handshake says both.
     ensureMemoryEvents();
   }, []);
-  // The thread header names a saved project, so the registry loads even while
-  // the sidebar (which reloads it when it opens) is closed.
-  const localHostId = useApp((state) => state.localHostId);
+  // Every connected computer's projects load as it connects and stay loaded
+  // (ADR-134), whether or not the sidebar is open: the thread header and the
+  // new-thread chooser name them too.
   useEffect(() => {
-    if (localHostId) void loadProjects();
-  }, [localHostId]);
+    ensureProjectSync();
+  }, []);
   const isThread = route.kind === "thread";
   // Pushed screens with their own back button: no tab bar under them.
   const pairing =
