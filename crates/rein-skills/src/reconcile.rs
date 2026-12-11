@@ -2687,8 +2687,7 @@ printf '[\n {"name": "%s", "status": "installed", "path": "%s"}\n]\n' "$name" "$
             &self,
             request: rein_protocol::SkillSyncPull,
         ) -> Result<rein_protocol::SkillSyncPullResponse, SkillError> {
-            self.pulls
-                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.pulls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             if self
                 .pause_pull
                 .swap(false, std::sync::atomic::Ordering::SeqCst)
@@ -2981,7 +2980,10 @@ printf '[\n {"name": "%s", "status": "installed", "path": "%s"}\n]\n' "$name" "$
         assert_eq!(MemoryRelay::count(&relay.pushes), 0);
         relay.set_off(false);
         service.library_sync_changed(true);
-        assert_eq!(service.sync_now().await.unwrap().state, SkillSyncState::Synced);
+        assert_eq!(
+            service.sync_now().await.unwrap().state,
+            SkillSyncState::Synced
+        );
         assert_eq!(MemoryRelay::count(&relay.pushes), 1);
     }
 
@@ -3069,7 +3071,13 @@ printf '[\n {"name": "%s", "status": "installed", "path": "%s"}\n]\n' "$name" "$
         let v2 = bundle_with("lint", "v2 from A");
         let current = a.registry.get(&record.id).await.unwrap();
         a.registry
-            .update(&record.id, current.revision, &v2, &current.source, Utc::now())
+            .update(
+                &record.id,
+                current.revision,
+                &v2,
+                &current.source,
+                Utc::now(),
+            )
             .await
             .unwrap();
         a.sync_now().await.unwrap();
@@ -3078,7 +3086,10 @@ printf '[\n {"name": "%s", "status": "installed", "path": "%s"}\n]\n' "$name" "$
             b.set_on(&record.id, false).await.unwrap();
         })
         .await;
-        assert_eq!(b.registry.get(&record.id).await.unwrap().version, v2.version());
+        assert_eq!(
+            b.registry.get(&record.id).await.unwrap().version,
+            v2.version()
+        );
 
         b.sync_now().await.unwrap();
         a.sync_now().await.unwrap();
@@ -3104,7 +3115,13 @@ printf '[\n {"name": "%s", "status": "installed", "path": "%s"}\n]\n' "$name" "$
         sync_with_paused_pull(&relay, &a, async {
             let current = a.registry.get(&record.id).await.unwrap();
             a.registry
-                .update(&record.id, current.revision, &v2, &current.source, Utc::now())
+                .update(
+                    &record.id,
+                    current.revision,
+                    &v2,
+                    &current.source,
+                    Utc::now(),
+                )
                 .await
                 .unwrap();
         })
@@ -3114,7 +3131,10 @@ printf '[\n {"name": "%s", "status": "installed", "path": "%s"}\n]\n' "$name" "$
 
         a.sync_now().await.unwrap();
         b.sync_now().await.unwrap();
-        assert_eq!(b.registry.get(&record.id).await.unwrap().version, v2.version());
+        assert_eq!(
+            b.registry.get(&record.id).await.unwrap().version,
+            v2.version()
+        );
     }
 
     // A daemon from before on/off sync pulled past A's switch without
@@ -3127,7 +3147,10 @@ printf '[\n {"name": "%s", "status": "installed", "path": "%s"}\n]\n' "$name" "$
         a.sync_now().await.unwrap();
         // The old daemon: at the relay's cursor, never read the choice.
         let seq = relay.seq.load(std::sync::atomic::Ordering::SeqCst);
-        b.registry.set_state("sync_etag", &seq.to_string()).await.unwrap();
+        b.registry
+            .set_state("sync_etag", &seq.to_string())
+            .await
+            .unwrap();
         b.registry
             .remove_state(crate::sync::ENABLEMENT_READ_KEY)
             .await

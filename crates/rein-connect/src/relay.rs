@@ -3240,7 +3240,8 @@ mod tests {
         hub.register(other).await;
         let (app, _app_rx) = peer(Uuid::now_v7(), user, None, 8);
         hub.register(app).await;
-        let (stranger, _stranger_rx) = peer(Uuid::now_v7(), Uuid::now_v7(), Some(Uuid::now_v7()), 8);
+        let (stranger, _stranger_rx) =
+            peer(Uuid::now_v7(), Uuid::now_v7(), Some(Uuid::now_v7()), 8);
         hub.register(stranger).await;
 
         let mut listed: Vec<Uuid> = hub

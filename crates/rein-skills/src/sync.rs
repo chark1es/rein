@@ -279,11 +279,7 @@ pub fn pushed_fingerprint(
     for id in ids {
         let before = prepared.stamps.get(id);
         let after = now.get(id);
-        let content = if applied.contains(id) {
-            after
-        } else {
-            before
-        };
+        let content = if applied.contains(id) { after } else { before };
         let Some(content) = content else { continue };
         let enabled_at = if switched.contains(id) {
             after.and_then(|stamp| stamp.enabled_at.clone())
@@ -411,9 +407,10 @@ pub async fn finish(
         // An entry whose content is what this registry held at the
         // snapshot brings only an on/off choice: an edit made here since
         // is not "another version arriving", so it is no conflict.
-        let same_content = prepared.stamps.get(&entry.skill_id).is_some_and(|stamp| {
-            stamp.version == entry.version && stamp.deleted == entry.deleted
-        });
+        let same_content = prepared
+            .stamps
+            .get(&entry.skill_id)
+            .is_some_and(|stamp| stamp.version == entry.version && stamp.deleted == entry.deleted);
         if !same_content
             && apply_entry_since(registry, entry, machine_id, Some(&prepared.revisions)).await?
         {
