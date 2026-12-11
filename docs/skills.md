@@ -318,8 +318,9 @@ not. One thing it cannot take back: an answer served while the switch was
 still on, when the off lands after it and no notice reaches the computer in
 time, is applied; that computer shows off at its next sync.
 
-Skill sync belongs to one rein-connect session: this computer signed in to
-one account. Three rules keep accounts apart:
+Skill sync belongs to one rein-connect session: one sign-in of this computer
+to one account. Signing in again, even to the same account, is a new session;
+a token refresh is not. Three rules keep sessions apart:
 
 1. **A sync belongs to one session, start to finish.** Every request a sync
    makes (reading the switch, pushing, pulling) goes out as the session the
@@ -327,8 +328,8 @@ one account. Three rules keep accounts apart:
    ends or changes while the sync runs, the next request is not sent (not
    even a token refresh or a retry after the token was refused), the sync
    stops, and an answer that still arrives is not applied.
-2. **Changing accounts starts skill sync over.** Signing out, or into another
-   account, stops the sync loop, waits for a sync still running to stop, and
+2. **Changing accounts starts skill sync over.** Signing out, signing into
+   another account, or signing in again, stops the sync loop, waits for a sync still running to stop, and
    forgets everything kept for the old session: the pull cursor, what was
    sent, what the relay stores, and the switch and its revision. Signed in
    again, the computer syncs from the beginning at once: everything it has is

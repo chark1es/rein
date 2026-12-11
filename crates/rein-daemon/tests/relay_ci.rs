@@ -166,6 +166,7 @@ async fn mint_login(
         .await
         .expect("issue session");
     let credentials = Credentials {
+        sign_in_id: "sign-in-1".into(),
         connect_url: relay.base_url.clone(),
         user_id: user.id.to_string(),
         device_id: device.id.to_string(),
@@ -1407,6 +1408,7 @@ async fn a_daemon_says_which_guest_protocol_it_speaks_before_anything_else() {
     let identity = load_or_create(&FileKeyStore::new(dir.path().join("transport-identity")))
         .expect("daemon identity");
     Credentials {
+        sign_in_id: "sign-in-1".into(),
         connect_url: format!("http://{addr}"),
         user_id: uuid::Uuid::now_v7().to_string(),
         device_id: uuid::Uuid::now_v7().to_string(),

@@ -2047,6 +2047,7 @@ mod tests {
 
     fn account(user: &str) -> SessionIdentity {
         SessionIdentity {
+            sign_in_id: "sign-in-1".into(),
             connect_url: "https://connect.invalid".into(),
             user_id: user.into(),
             device_id: format!("device-{user}"),

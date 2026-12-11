@@ -3624,6 +3624,7 @@ mod tests {
     fn session(dir: &std::path::Path, generation: u32) -> Credentials {
         let token = |kind: &str| format!("{kind}-{}-{generation}", uuid::Uuid::now_v7());
         Credentials {
+            sign_in_id: "sign-in-1".into(),
             connect_url: "https://connect.invalid".to_owned(),
             user_id: "user-1".to_owned(),
             device_id: "device-1".to_owned(),
@@ -4601,6 +4602,7 @@ mod tests {
     /// The session [`CountingSkillSync`] is signed in with.
     fn notice_session(user_id: &str) -> SessionIdentity {
         SessionIdentity {
+            sign_in_id: "sign-in-1".into(),
             connect_url: "https://connect.test".to_owned(),
             user_id: user_id.to_owned(),
             device_id: "device-1".to_owned(),

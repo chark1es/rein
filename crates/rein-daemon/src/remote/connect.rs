@@ -903,6 +903,7 @@ impl ConnectClient {
                         refresh_token: tokens.refresh_token.clone(),
                         expires_at: Utc::now().timestamp() + tokens.expires_in,
                         token_type: tokens.token_type.clone(),
+                        sign_in_id: Credentials::new_sign_in_id(),
                     };
                     return Ok(ApprovedGrant {
                         credentials,
@@ -1683,6 +1684,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let token = |label: &str| format!("{label}-{}", uuid::Uuid::now_v7().simple());
         Credentials {
+            sign_in_id: "sign-in-1".into(),
             connect_url: url,
             user_id: "user-1".into(),
             device_id: "device-1".into(),
@@ -1785,6 +1787,38 @@ mod tests {
     // refreshed or sent as B.
     #[tokio::test]
     async fn a_push_for_one_account_is_never_retried_as_another() {
+        a_push_is_never_retried_after(|current| Credentials {
+            user_id: "user-2".into(),
+            device_id: "device-2".into(),
+            access_token: ["access", "b"].join("-"),
+            refresh_token: ["refresh", "b"].join("-"),
+            sign_in_id: Credentials::new_sign_in_id(),
+            ..current
+        })
+        .await;
+    }
+
+    // GPT round 6 P1 (ADR-135 rule 1): signing in again to the same
+    // account keeps this computer's device id (rein-connect reuses the
+    // device for its proof key), so a session named by device and account
+    // let a push from the old sign-in retry with the new sign-in's token
+    // and keep the old sign-in's sync state. Each approved grant now has
+    // its own sign-in id, and the old sign-in's push ends there.
+    #[tokio::test]
+    async fn a_push_is_never_retried_with_a_new_sign_in_to_the_same_account() {
+        a_push_is_never_retried_after(|current| Credentials {
+            access_token: ["access", "again"].join("-"),
+            refresh_token: ["refresh", "again"].join("-"),
+            sign_in_id: Credentials::new_sign_in_id(),
+            ..current
+        })
+        .await;
+    }
+
+    /// A push goes out for the stored session; while it is out the daemon
+    /// loads `next(stored)` (a `reind login` in another process) and the
+    /// push gets a 401. Nothing is refreshed or sent as the new session.
+    async fn a_push_is_never_retried_after(next: fn(Credentials) -> Credentials) {
         use rein_skills::SkillSyncApi as _;
         let held: std::sync::Arc<std::sync::OnceLock<(PathBuf, std::sync::Arc<ConnectClient>)>> =
             std::sync::Arc::default();
@@ -1803,20 +1837,11 @@ mod tests {
                             .unwrap_or_default()
                             .to_owned();
                         pushes.lock().unwrap().push(bearer);
-                        // While A's push is out, the daemon loads B's session
-                        // (`reind login` in another process), and A's token
-                        // is refused.
+                        // While A's push is out, the daemon loads the next
+                        // session, and A's token is refused.
                         let (dir, client) = held.get().expect("client");
                         let current = client.credentials().expect("signed in");
-                        Credentials {
-                            user_id: "user-2".into(),
-                            device_id: "device-2".into(),
-                            access_token: ["access", "b"].join("-"),
-                            refresh_token: ["refresh", "b"].join("-"),
-                            ..current
-                        }
-                        .save(dir)
-                        .unwrap();
+                        next(current).save(dir).unwrap();
                         assert!(client.reload_credentials());
                         axum::http::StatusCode::UNAUTHORIZED
                     }
@@ -1910,6 +1935,7 @@ mod tests {
         // What `reind login` writes from its own process.
         let token = |label: &str| format!("{label}-{}", uuid::Uuid::now_v7().simple());
         Credentials {
+            sign_in_id: "sign-in-1".into(),
             connect_url: "https://connect.example.com".into(),
             user_id: "user-1".into(),
             device_id: "device-1".into(),
@@ -1959,6 +1985,7 @@ mod tests {
         assert_ne!(rotated, old_key);
         let token = |label: &str| format!("{label}-{}", uuid::Uuid::now_v7().simple());
         Credentials {
+            sign_in_id: "sign-in-1".into(),
             connect_url: "https://connect.example.com".into(),
             user_id: "user-1".into(),
             device_id: "device-2".into(),
@@ -2124,6 +2151,7 @@ mod tests {
     /// A client signed in to `server` as machine `m-1`.
     fn signed_in_client(dir: &Path, server: &str) -> ConnectClient {
         Credentials {
+            sign_in_id: "sign-in-1".into(),
             connect_url: server.to_owned(),
             user_id: "u-1".into(),
             device_id: "d-1".into(),
@@ -2340,13 +2368,12 @@ mod tests {
         let first = first.expect("first refresh");
         let second = second.expect("the second shares the first's tokens");
         assert_eq!(first.refresh_token, second.refresh_token);
-        assert_eq!(
-            Credentials::load(dir.path())
-                .expect("read")
-                .expect("stored")
-                .refresh_token,
-            first.refresh_token
-        );
+        let stored = Credentials::load(dir.path())
+            .expect("read")
+            .expect("stored");
+        assert_eq!(stored.refresh_token, first.refresh_token);
+        // A refresh keeps the sign-in, so skill sync keeps its session.
+        assert_eq!(stored.sign_in_id, "sign-in-1");
         server.verify().await;
     }
 

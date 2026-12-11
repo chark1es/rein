@@ -9113,9 +9113,16 @@ updated." It did not, quickly or completely:
   its outcome under the same status lock after reading the switch, so whichever comes last, Off
   stays.
 - **Skill sync belongs to one Connect session (round 5).** Three rules, so nothing one account
-  said or left behind can count for another. The session is this device signed in to one
+  said or left behind can count for another. The session is one sign-in of this device to one
   account on one rein-connect (`SkillSyncApi::session`, the daemon's
-  `SessionIdentity::sync_session`); a token refresh keeps it.
+  `SessionIdentity::sync_session`); a token refresh keeps it. Every approved grant (`reind login`,
+  a sign-in from the app) gets a new `Credentials::sign_in_id`, kept by refreshes, because signing
+  in again to the same account keeps the device id (rein-connect reuses the device for its proof
+  key): without it a push from the old sign-in could retry with the new sign-in's token and keep
+  the old sign-in's cursor (round 6). The id is part of `SessionIdentity`, so a new sign-in of the
+  same account is also a new owner for the relay link and the connect grants (ADR-090, ADR-097),
+  which those ADRs already count as "a new enrolment". A session saved before the id existed reads
+  it as empty, which stays stable until the next sign-in.
   1. *A sync belongs to one session, start to finish.* A sync takes the session signed in when it
      starts, and every request it makes (the switch read, the push, the pull) names it. The
      daemon's connect client sends a request only while that session is the one stored, with that
@@ -9125,7 +9132,7 @@ updated." It did not, quickly or completely:
      refreshed or retried as the new session. One check remains after the network, under the
      folder lock: an answer that arrives once the session changed is not applied.
   2. *A session change is a hard reset of skill sync.* A sign-out, a sign-in to another account
-     or another sign-in of this computer wakes the sync loop the moment the connect client stores
+     or another sign-in of this computer (to the same account too) wakes the sync loop the moment the connect client stores
      it (an identity observer; the maintenance tick re-reads the session too). The loop takes the
      sync gate, so no sync is in flight (one that was ends at its next request, by rule 1), then
      clears all per-session state: in the registry the pull cursor `sync_etag`, `sync_last`, what
