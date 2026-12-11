@@ -106,7 +106,7 @@ pub fn press_wall_ms(now_ms: f64, uptime: f64, event: f64) -> Option<f64> {
 /// (a mouse-down, its mouse-up, another mouse-down) are far further apart.
 pub const SAME_PRESS_MS: f64 = 16.0;
 
-/// One native left mouse-down on the main window, as the shell numbered it.
+/// One native left mouse-down on the main window, as the shell numbers it.
 /// Ids only ever grow, so two presses never share one.
 pub type PressId = u64;
 
