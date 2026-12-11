@@ -1109,11 +1109,11 @@ Installs are copies, not symlinks, because the `.rein-managed` marker must trave
 
 **Status:** Accepted
 
-Skill sync reuses rein-connect as a per-user mailbox, not as an authority. Each push carries the full bundle and a Lamport-style version vector keyed by the registry's stable machine id. The registry's monotonic `revision` is that machine's clock, so two machines cannot silently reuse a counter. Bundles are validated (`SkillBundle::from_wire`) and must hash to the advertised version before the relay stores anything; the relay never decrypts them.
+Skill sync reuses rein-connect as a per-user mailbox, not as an authority. Each push carries the full bundle and a Lamport-style version vector keyed by the registry's stable machine id. The registry's monotonic `revision` is that machine's clock, so two machines cannot silently reuse a counter. Bundles are validated (`SkillBundle::from_wire`) and must hash to the advertised version before the relay stores anything. The relay seals each bundle with its own key and opens it again to answer a pull, so rein-connect can read skill contents; the encryption protects a database dump, not the bundle from the relay. (Corrected by ADR-135: this paragraph used to say the relay never decrypts bundles. MCP secrets, which need more, sync end to end under ADR-136.)
 
 Rows are envelope-encrypted at rest with the connect KEK and an AAD binding `user_id`, `skill_id` and `version`. Metadata (name, description, version, vector, ETag) stays plaintext so the relay can compare causality without reading skill contents. A push uses the server's stored vector: a dominating incoming vector wins, a dominated incoming vector is rejected with a conflict row, and concurrent vectors use `updated_at` as last-writer-wins while recording a conflict on the relay. A daemon whose push is rejected also records a local conflict pointing at its still-stored losing bundle, so the user can restore it; the winner has no equivalent local candidate and keeps the relay-side conflict row. The server returns an opaque cursor derived from a per-user sequence assigned at commit under a clock-row lock; a pull returns rows after that cursor, including tombstones. The sequence cannot be overtaken by a concurrent push that started earlier but commits later, so a pull never resumes past an entry it has not seen. Conflicts are visible until the user resolves one by keeping local, keeping remote or keeping both (the last renames the candidate).
 
-Before the first byte leaves the machine the daemon scans the exact bundle for private keys, cloud and provider tokens, JWTs and credential assignments. A finding blocks the sync with `Blocked` state and a file/line hint; it is a successful, visible refusal rather than a transport error. The tradeoff is a deliberately noisy scanner and a relay that stores opaque bytes, which is the correct bias for a feature whose whole purpose is moving text between machines.
+Before the first byte leaves the machine the daemon scans the exact bundle for private keys, cloud and provider tokens, JWTs and credential assignments. A finding keeps that skill on the machine with `Blocked` state and a file/line hint; it is a successful, visible refusal rather than a transport error. (Since ADR-135 a finding holds back only the skill it is in; the rest still push and pull.) The tradeoff is a deliberately noisy scanner and a relay that stores opaque bytes, which is the correct bias for a feature whose whole purpose is moving text between machines.
 
 ## ADR-036: MCP is implemented in-tree, with `server__tool` names and deterministic collisions
 
@@ -8641,7 +8641,8 @@ ran only from a button.
 - A skill whose shared folder the skills CLI owns can be older than the registry after another
   computer pushed a newer version: rein does not write into that folder, the row shows the older
   version as needing attention, and `npx skills update` (or keeping rein's version in a
-  duplicate) settles it.
+  duplicate) settles it. (Changed by ADR-135: a folder nobody changed since rein last saw it
+  agree with the registry is now brought to the synced version.)
 - Managed mode (ADR-076) stays Labs-only and unchanged in scope; its sweep reads ownership from
   the placements and treats a link into the shared folder of a registry skill as rein's.
 
@@ -9020,3 +9021,225 @@ neither moved the window nor lined up with the sidebar's top row.
   was released, nothing drags (press again). If a future WebKit stopped stamping events with the
   native time, requests would stop matching and the window would not drag; it would never drag
   the wrong press. An inactive window drags in one press only from the lights' room.
+
+## ADR-135: Skills sync reaches every machine within seconds, on/off included, behind one account switch
+
+**Status:** Accepted (2026-12-10). Amends ADR-035 (the relay reads bundles; a secret holds back
+one skill, not the sync) and ADR-130 (on/off is shared; rein updates someone else's folder when
+nobody changed it).
+
+**Problem.** "If I update on one machine, the other machine should have it automatically
+updated." It did not, quickly or completely:
+
+- rein-connect never told a daemon that another machine had pushed. Machine B saw A's change on
+  its next five-minute pull, so up to about five and a half minutes later.
+- On A, a hand edit or `npx skills update` waited for the 30-second folder scan.
+- On/off was per machine. Turning a skill off on A left it on at B, and a skill new to B started
+  on everywhere.
+- One secret-scanner finding blocked the whole sync, pull included, until something changed.
+- A skill whose folder was the skills CLI's (`~/.agents/skills`) or the person's never got the
+  synced version: rein rewrote only its own copies, so the harness kept reading the old one.
+- Nothing let the person turn sync off.
+
+**Decision.**
+
+- **One account switch, decided by rein-connect.** "Sync skills and MCP servers" (Settings →
+  Account) is a column on the account's `users` row on rein-connect, on by default, so every
+  machine, the phone and the web app read one value (`ConnectMeResponse.library_sync`), with a
+  revision beside it (`library_sync_revision`) that grows with every write of the switch. Off:
+  connect refuses skill pushes and pulls with `library_sync_off`, announces nothing, and each
+  daemon shows `SkillSyncState::Off`; what every machine already has stays. MCP sync (ADR-136)
+  uses the same switch. rein-connect is the authority, not the notices:
+  - One rule for every request a sync makes: the sync reads the switch from connect once, after
+    the folder lock and all of the preparing (bundles read and scanned), with `GET
+    /v1/me/library-sync` (`LibrarySyncResponse { library_sync, revision }`), and runs at the
+    revision it read as on. Off, nothing is sent. On, the push (if any) goes out with nothing
+    awaited in between but the request, carrying that revision (`x-rein-library-sync-revision`),
+    and every pull answer must have been served under that same revision (below). A sync that
+    only pulls reads it too (round 4). A daemon that does not know the switch is on also reads it
+    before anything else, so nothing is even prepared while it is off.
+  - Connect checks that header against the user row it authenticated the request with, before
+    reading the body, and refuses with `library_sync_off` unless the switch is on at exactly that
+    revision. Every write of the push then checks the switch again inside its own transaction
+    (`SELECT … FOR SHARE` on the user row), and a switch write (`UPDATE users`) waits for those
+    transactions; so no skill write commits after an off commits. An entry's content is decided in
+    one such transaction: the stored entry is read, any conflict the decision records is inserted,
+    and the new version is written, all after the switch check, so a push whose revision went stale
+    stores neither a version nor a conflict (round 4). Each on/off choice is its own such
+    transaction. An older daemon sends no revision; for it only on/off counts.
+  - Notices are an accelerator. Each switch notice carries the new value and revision; a daemon
+    (and the app) ignores one older than the revision it already knows, so two notices that
+    overtake each other cannot leave a machine on the older value. A daemon keeps what it knows
+    (on/off, revision) and an epoch that moves whenever that changes; a sync checks the epoch
+    right before each request, so an off notice stops a sync early, but nothing relies on one
+    arriving.
+  - A refusal (`library_sync_off`, now kept as connect's code rather than read as "offline")
+    makes the daemon read the switch once more: off, the status says so; on at a newer revision
+    (an off and on again), a new sync starts.
+
+  What this guarantees, precisely: once rein-connect has stored the switch as off, it stores
+  nothing more from any push, and a push whose request reaches it after that is refused before its
+  body is read. The daemon sends a bundle body only after a read of the switch, made after its
+  preparation and folder wait, answered on. So the only bundle bytes that can leave a machine
+  after the off is stored belong to a push whose read answered on before the off was stored: at
+  most one request per machine, sent within one round trip of that read, refused by connect at the
+  headers and never read or stored. This holds whether or not the machine's relay socket is
+  connected. (Holding the body back until connect confirms the headers would need HTTP
+  `Expect: 100-continue`, which the daemon's HTTP client does not do.) Pulls have their own rule,
+  and their own limit (below).
+- **A pull is applied only at the revision the sync read.** rein-connect reads the switch and the
+  entries of a pull in one transaction, the switch first with `SELECT … FOR SHARE`, so a switch
+  write waits until the entries are read; off, it refuses (`library_sync_off`). The open
+  conflicts the answer lists are read in that same transaction (round 5), so the whole answer
+  belongs to one revision, which it names (`SkillSyncPullResponse.library_sync`). After the
+  answer arrives, the daemon takes the folder lock and applies it only if it was served on at
+  exactly the revision this sync read, and the daemon has learned nothing newer since (a notice
+  moves its epoch). Otherwise nothing pulled is applied, the cursor stays, and the sync ends as
+  the newest switch it knows says: Off shows Off; on at a newer revision (an off and on again)
+  syncs again at once; an answer older than what the daemon knows changes nothing. A push made
+  in the same sync was stored at the revision the sync read, so it is still recorded as sent
+  (round 5), whatever stopped the pull: an answer from another revision, a notice before the
+  pull went out or while it was out, rein-connect refusing the pull as off, or the network
+  (round 6: `sync::exchange` returns an accepted push with `pull_stopped`, and every such path
+  records it under the folder lock without moving the cursor). An answer that names no switch, from a relay the daemon read one from, is an error
+  and is not applied.
+
+  What this guarantees for pulls, precisely: whatever a daemon applies was read by rein-connect
+  while the switch was on, at the revision the daemon read for that sync, with no switch write in
+  between; nothing read after an off is stored is ever applied, with or without a notice. What it
+  does not do is take back an answer rein-connect served before the off was stored: if the off
+  commits after the pull's transaction and no notice reaches the machine before it takes the folder
+  lock, that answer (served while on) is applied, and the machine learns of the off at its next
+  read of the switch (its next sync, at most five minutes later, or the notice). No later check
+  could close that: the off could always land right after it. The status a sync ends with says Off when the switch went off while it ran,
+  instead of "Synced": an Off notice shows Off at once, even mid-sync, and the sync publishes
+  its outcome under the same status lock after reading the switch, so whichever comes last, Off
+  stays.
+- **Skill sync belongs to one Connect session (round 5).** Three rules, so nothing one account
+  said or left behind can count for another. The session is one sign-in of this device to one
+  account on one rein-connect (`SkillSyncApi::session`, the daemon's
+  `SessionIdentity::sync_session`); a token refresh keeps it. Every approved grant (`reind login`,
+  a sign-in from the app) gets a new `Credentials::sign_in_id`, kept by refreshes, because signing
+  in again to the same account keeps the device id (rein-connect reuses the device for its proof
+  key): without it a push from the old sign-in could retry with the new sign-in's token and keep
+  the old sign-in's cursor (round 6). The id is part of `SessionIdentity`, so a new sign-in of the
+  same account is also a new owner for the relay link and the connect grants (ADR-090, ADR-097),
+  which those ADRs already count as "a new enrolment". A session saved before the id existed reads
+  it as empty, which stays stable until the next sign-in.
+  1. *A sync belongs to one session, start to finish.* A sync takes the session signed in when it
+     starts, and every request it makes (the switch read, the push, the pull) names it. The
+     daemon's connect client sends a request only while that session is the one stored, with that
+     session's token, to that session's rein-connect, and refreshes the token and retries after a
+     401 only as that session. Once another session is stored (or none), the request fails with
+     `SkillError::SessionChanged`, the sync ends with the status it had, and nothing is ever sent,
+     refreshed or retried as the new session. One check remains after the network, under the
+     folder lock: an answer that arrives once the session changed is not applied.
+  2. *A session change is a hard reset of skill sync.* A sign-out, a sign-in to another account
+     or another sign-in of this computer (to the same account too) wakes the sync loop the moment the connect client stores
+     it (an identity observer; the maintenance tick re-reads the session too). The loop takes the
+     sync gate, so no sync is in flight (one that was ends at its next request, by rule 1), then
+     clears all per-session state: in the registry the pull cursor `sync_etag`, `sync_last`, what
+     was pushed (`sync_pushed_fingerprint`), whether the relay stores choices, and the owner
+     `sync_session`; in memory the switch, its revision and the epoch. The status starts fresh.
+     Signed in, the new session syncs at once, from its beginning: it pulls everything and is sent
+     everything here. A switch or change notice counts only when it came over a socket of the
+     session sync belongs to now. A switch notice checks that, takes the revision and publishes Off
+     under one hold of the view lock, and the reset changes the view and publishes the fresh status
+     under that lock too, so a notice is wholly the old session's or wholly ignored (round 6; locks
+     go view, then status, everywhere). No request or check compares accounts any more; the reset makes
+     that unnecessary.
+  3. *An update starts over once.* Sync state that names no session (kept by a daemon from before
+     sessions were recorded) is never adopted by whichever account is signed in: the first run of
+     the new version clears it, so every machine pulls everything once after the update, on/off
+     choices included. This replaces the one-time replay of choices (`sync_enablement_read`) that
+     earlier rounds needed.
+
+  The library itself is not per account: skills on this machine stay after a sign-in to another
+  account, and that account's first sync sends them to it.
+- **The switch writes only itself.** `PUT /v1/me/library-sync` (`LibrarySyncRequest`) writes the
+  one column, moves the revision on, and answers `LibrarySyncResponse` with what it stored and the
+  new revision; `PUT /v1/account/settings` keeps its ADR-121 shape and never carries the switch.
+  (Sending both in one body let an app with a stale view of device approval turn approval off by
+  flipping sync.) The relay advertises the switch by including `library_sync` in `/v1/me`; one
+  from before it leaves it out, always syncs, and cannot store a change. The app offers the
+  switch only when it is advertised (otherwise a note that it needs the rein-connect update),
+  counts a write only when the answer carries the stored value, and writes flips one at a time in
+  order. Writes belong to the signed-in session (the connect client) they were made in: after a
+  sign-out or a sign-in to another account, what is still queued is dropped, never sent to the
+  account signed in now, and its answer changes nothing on screen. A refresh decides what it
+  shows of the switch at the moment it paints, not when `/v1/me` answered (it may still wait for
+  the machine list): it applies the value only if no write is waiting, no write started or ended
+  since the refresh began (a generation counter), and the revision is not older than one the app
+  already saw.
+- **Connect announces changes.** When a push writes a version or an on/off choice, connect sends
+  `RelayServerEvent::SyncChanged { kind, seq }` over the relay socket each daemon already holds,
+  to the same account's other daemons only: never the pusher, never an app, never a machine whose
+  host is switched off (ADR-057). Moving the account switch announces every kind to every daemon,
+  with `library_sync` and `revision`. The payload is generic (`kind: skills | mcp`, `seq` the
+  account's cursor) so MCP sync reuses it. On a notice the daemon pulls at once, without the
+  two-second debounce; a notice for a cursor it already has pulls nothing, and notices during a
+  sync become one more sync after it (one `Notify` permit, the existing sync gate). The
+  five-minute timer stays as the fallback, for older relays and missed notices; older daemons
+  ignore the event.
+- **The folders are watched.** The daemon watches every folder a detected harness reads (links
+  not followed) and rescans about 750 ms after the last change (at most five seconds into a
+  stream of them). Reads are not changes: inotify reports opens, and every scan reads every
+  folder. The 30-second scan stays as the fallback.
+- **On/off is shared, harness by harness.** A sync entry carries an optional `SkillEnablement`: a
+  map of harness slug (not machine) to `SkillHarnessChoice { on, updated_at }`. Only the person's
+  switches write it (`SkillsSetOn` sets every harness rein knows, `SkillsSetEnabled` that one
+  harness, even when no choice existed yet), and only the harnesses switched get the new time;
+  rows rein makes by itself (an import, a newly detected harness, a harness this machine lacks
+  reading as off) never seed it. Connect stores it beside the content (`enablement_json`, with
+  `enablement_at` the latest time) and merges a pushed choice into the stored one harness by
+  harness (`SkillEnablement::merge`): for each harness the later choice wins, and a tie goes to
+  the incoming side, the way content does (the relay takes the push, a daemon takes the pull), so
+  every copy ends with the relay's choice. Two machines that switch different harnesses of one
+  skill at once both keep their change. When the merge changes anything, connect moves the entry
+  to the end of the account's sequence so others pull it. An entry without a choice (an older
+  daemon) leaves it as it is. A machine applies the merged choice to the harnesses it has; one it
+  does not have is remembered there and placed if it is detected later. rein records the
+  harnesses it detected at the last pass (`detected_harnesses`); one that was gone and is back
+  takes the shared choices instead of its old rows. A harness the choice does not name keeps that
+  machine's default. A relay that stores choices says so in each push and pull answer
+  (`enablement`); choices pushed to one that drops them stay unsent (only content is recorded as
+  sent, and only content changes are pushed while it answers so), and go out once a relay that
+  stores them answers. Times are kept to the microsecond, as Postgres keeps them, so every
+  machine holds the same value. What a daemon records as sent tracks content and the choice apart
+  (`sync::pushed_fingerprint`): a pulled choice counts as sent only when, after the merge, the
+  machine's choice is exactly the relay's; content counts from the registry as it was right after
+  the pull was applied, before anything was placed. So a switch made during a content pull, an
+  edit made during a choice pull, or a hand edit that placing a pull picked up, goes out with the
+  next sync; an entry that brings only a choice is never a content conflict. After every sync the
+  daemon compares the registry with what it recorded as sent, and when they differ it wakes a
+  sync at once, rather than leaving the change to the five-minute timer. A daemon from before
+  on/off sync pulled past choices without reading them; its sync state names no session, so the
+  update clears it and the first sync reads every choice (rule 3 above).
+- **A secret holds back one skill.** The scanner's finding keeps that skill off the push; every
+  other skill pushes and everything pulls. The status stays `Blocked`, now with `last_sync` set,
+  the skill's name in `message` and the file and line in `hint` (for older apps), every held-back
+  skill with its own hint in `blocked`, and a sync that only pulls still says so. Bundles are read and scanned only when a push is due.
+- **Someone else's folder gets the synced version when nobody changed it.** rein records the
+  version it last saw in each folder it did not place while that folder agreed with the registry
+  (`skill_folder_seen`). When the registry moves on (a pull, or an update in rein) and the folder
+  still holds exactly that version, its files and nothing else (executable bits included, where
+  the system has them), rein rewrites it in place the way it rewrites its own copies, and records
+  the folder at the new version only after reading it back as that version. Where files carry no
+  executable bit (Windows), a folder is matched to a version with the bit aside: a folder that
+  holds the registry's version, rein's placed version or the version rein last saw there, apart
+  from the bit, is that version. So rein's own rewrite, and rein's own copies, never read back as
+  a local edit to import and send back without the bit. A folder that changed here (a hand edit becomes the new version, as
+  before), holds anything more (a `.git`), is a link, or was never seen agreeing is left alone.
+  rein still never removes or moves someone else's folder except to hide a skill that is off.
+
+**Consequences.**
+
+- A change on one machine reaches the others in a second or two when both are online: the push
+  after the two-second debounce, the notice, one pull.
+- The Labs switch "Manage skill folders with rein" keeps its meaning: it decides which folders
+  rein moves aside. Updating a folder nobody changed is not managing it.
+- Bundles stay sealed with the relay's key; this ADR only corrects ADR-035's claim that the relay
+  never decrypts them.
+- A push still sends every skill's bundle when anything changed; sending only what changed is
+  left for later.
+- The relay change needs a prod deploy after the release.

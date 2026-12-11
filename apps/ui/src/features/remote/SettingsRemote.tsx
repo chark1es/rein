@@ -85,6 +85,7 @@ import {
   renameDevice,
   revokeDevice,
   setHostEnabled,
+  setLibrarySync,
   setRequireDeviceApproval,
   shellKind,
   useRemote,
@@ -1431,6 +1432,37 @@ function RequireApprovalField() {
   );
 }
 
+/** The account's "Sync skills and MCP servers" (ADR-135). */
+function LibrarySyncField() {
+  const { t } = useTranslation(["settings", "common"]);
+  const on = useRemote((state) => state.librarySync);
+  // Offered only where the relay has the switch: an older one always syncs
+  // and would drop the change (ADR-135).
+  const supported = useRemote((state) => state.librarySyncSupported);
+  return (
+    <div className="q-field" id="library-sync">
+      <div className="lab">
+        <div className="t">{t("account.librarySync.label")}</div>
+        <div className="s">
+          {supported === false
+            ? t("account.librarySync.needsRelay")
+            : t("account.librarySync.hint")}
+        </div>
+      </div>
+      {supported === false ? null : (
+        <div className="ctl">
+          <Switch
+            checked={on}
+            disabled={supported !== true}
+            aria-label={t("account.librarySync.label")}
+            onCheckedChange={(next) => void setLibrarySync(next)}
+          />
+        </div>
+      )}
+    </div>
+  );
+}
+
 export function LiveAccountForm() {
   const user = useRemote((state) => state.user);
   const device = useRemote((state) => state.device);
@@ -1562,6 +1594,7 @@ export function LiveAccountForm() {
                 </button>
               </div>
             </div>
+            <LibrarySyncField />
             <RequireApprovalField />
             <div className="q-field">
               <div className="lab">

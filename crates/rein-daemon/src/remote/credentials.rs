@@ -40,6 +40,23 @@ pub struct SessionIdentity {
     pub device_id: String,
     /// This daemon's machine.
     pub machine_id: String,
+    /// The sign-in (approved grant) this session came from; see
+    /// [`Credentials::sign_in_id`].
+    pub sign_in_id: String,
+}
+
+impl SessionIdentity {
+    /// The Connect session library sync belongs to (ADR-135): one sign-in
+    /// of this device to this account on this rein-connect. A token refresh
+    /// keeps it; a sign-out, another account, or signing in again (even to
+    /// the same account, which keeps the device) is another session, and
+    /// skill sync starts over for it.
+    pub fn sync_session(&self) -> String {
+        format!(
+            "{} user:{} device:{} sign-in:{}",
+            self.connect_url, self.user_id, self.device_id, self.sign_in_id
+        )
+    }
 }
 
 /// Holds the credentials lock until dropped (or the process exits).
@@ -133,9 +150,22 @@ pub struct Credentials {
     pub expires_at: i64,
     /// Token type, normally `Bearer`.
     pub token_type: String,
+    /// Names the sign-in this session came from: new for every approved
+    /// grant (`reind login`, a sign-in from the app), kept by every token
+    /// refresh. Signing in again to the same account keeps the device id,
+    /// so this is what tells the two sign-ins apart (ADR-135). Sessions
+    /// saved before it existed read as empty, which stays stable until the
+    /// next sign-in.
+    #[serde(default)]
+    pub sign_in_id: String,
 }
 
 impl Credentials {
+    /// A new id for a sign-in that was just approved.
+    pub fn new_sign_in_id() -> String {
+        uuid::Uuid::now_v7().simple().to_string()
+    }
+
     /// Reads credentials from `data_dir`, returning `None` when signed out.
     pub fn load(data_dir: &Path) -> Result<Option<Self>> {
         let path = data_dir.join(CREDENTIALS_FILE);
@@ -187,6 +217,7 @@ impl Credentials {
             user_id: self.user_id.clone(),
             device_id: self.device_id.clone(),
             machine_id: self.machine_id.clone(),
+            sign_in_id: self.sign_in_id.clone(),
         }
     }
 
@@ -224,6 +255,7 @@ mod tests {
 
     fn credentials() -> Credentials {
         Credentials {
+            sign_in_id: "sign-in-1".into(),
             connect_url: "https://connect.example.com".into(),
             user_id: "user-1".into(),
             device_id: "device-1".into(),
@@ -310,5 +342,44 @@ mod tests {
         credentials.expires_at = Utc::now().timestamp() + 10;
         assert!(credentials.expires_within(60));
         assert!(!credentials.expires_within(1));
+    }
+
+    // ADR-135: all of library sync belongs to one Connect session. A token
+    // refresh keeps it; another user, another rein-connect, another device
+    // or another sign-in to the same account is another session.
+    #[test]
+    fn the_sync_session_is_this_device_signed_in_to_one_account() {
+        let first = credentials();
+        let mut refreshed = credentials();
+        refreshed.access_token = "access-2".into();
+        refreshed.refresh_token = "refresh-2".into();
+        assert_eq!(
+            first.identity().sync_session(),
+            refreshed.identity().sync_session()
+        );
+        for other in [
+            Credentials {
+                user_id: "user-2".into(),
+                ..credentials()
+            },
+            Credentials {
+                connect_url: "https://other.example.com".into(),
+                ..credentials()
+            },
+            Credentials {
+                device_id: "device-2".into(),
+                ..credentials()
+            },
+            // Signed in again to the same account: same device, new grant.
+            Credentials {
+                sign_in_id: Credentials::new_sign_in_id(),
+                ..credentials()
+            },
+        ] {
+            assert_ne!(
+                first.identity().sync_session(),
+                other.identity().sync_session()
+            );
+        }
     }
 }

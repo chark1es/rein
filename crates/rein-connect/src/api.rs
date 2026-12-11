@@ -20,8 +20,9 @@ use axum::routing::{delete, get, patch, post, put};
 use axum::{Json, Router};
 use chrono::Utc;
 use rein_protocol::skills::{
-    SkillBundleFile, SkillManifest, SkillSyncAck, SkillSyncConflict, SkillSyncEntry, SkillSyncPull,
-    SkillSyncPullResponse, SkillSyncPush, SkillSyncPushResponse, SkillVersionVector,
+    SkillBundleFile, SkillEnablement, SkillManifest, SkillSyncAck, SkillSyncConflict,
+    SkillSyncEntry, SkillSyncPull, SkillSyncPullResponse, SkillSyncPush, SkillSyncPushResponse,
+    SkillVersionVector,
 };
 use rein_protocol::{
     ACCOUNT_DELETE_CONFIRMATION, AccountDeleteRequest, AuditEntry, AuditIngestRequest, AuditPage,
@@ -29,13 +30,13 @@ use rein_protocol::{
     DeviceGrantApproveRequest, DeviceGrantApproveResponse, DeviceGrantLookupRequest,
     DeviceGrantLookupResponse, DeviceGrantPollRequest, DeviceGrantPollResponse,
     DeviceGrantStartRequest, DeviceGrantStartResponse, DeviceGrantStatus, DeviceRegistration,
-    DeviceRenameRequest, GuestHttpRequest, LoginCompleteRequest, LoginCompleteResponse,
-    LoginStartRequest, LoginStartResponse, LogoutRequest, MachineAddressesUpdate, MachineHost,
-    MachineHostEnabledUpdate, MachineHostsUpdate, MachineSummary, PairScope,
-    PairingClaimCodeRequest, PairingClaimRequest, PairingClaimResponse, PairingCreateRequest,
-    PairingCreateResponse, PairingInfo, ProviderInfo, PushDeviceRegistration, RefreshRequest,
-    RelayFrame, RelayFrameKind, RelayServerEvent, UsageBucket, UsageGroupBy, UsageReport,
-    UsageScope, UsageSyncRequest, UsageSyncResponse,
+    DeviceRenameRequest, GuestHttpRequest, LibrarySyncKind, LoginCompleteRequest,
+    LoginCompleteResponse, LoginStartRequest, LoginStartResponse, LogoutRequest,
+    MachineAddressesUpdate, MachineHost, MachineHostEnabledUpdate, MachineHostsUpdate,
+    MachineSummary, PairScope, PairingClaimCodeRequest, PairingClaimRequest, PairingClaimResponse,
+    PairingCreateRequest, PairingCreateResponse, PairingInfo, ProviderInfo, PushDeviceRegistration,
+    RefreshRequest, RelayFrame, RelayFrameKind, RelayServerEvent, UsageBucket, UsageGroupBy,
+    UsageReport, UsageScope, UsageSyncRequest, UsageSyncResponse,
 };
 use rein_skills::SkillBundle;
 use tower_http::cors::{Any, CorsLayer};
@@ -158,6 +159,10 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/devices/{id}", delete(revoke_device))
         .route("/v1/devices/{id}/approve", post(approve_waiting_device))
         .route("/v1/account/settings", put(put_account_settings))
+        .route(
+            "/v1/me/library-sync",
+            get(get_library_sync).put(put_library_sync),
+        )
         .route("/v1/push/devices", put(register_push_device))
         .route("/v1/push/devices/{id}", delete(deregister_push_device))
         .route("/v1/push/status", get(push_status))
@@ -1648,6 +1653,8 @@ async fn me(State(state): State<AppState>, authed: Authed) -> Result<Json<Connec
         devices,
         waiting,
         require_device_approval: state.store.require_device_approval(authed.user.id).await?,
+        library_sync: Some(authed.user.library_sync),
+        library_sync_revision: Some(authed.user.library_sync_revision),
     }))
 }
 
@@ -1699,11 +1706,72 @@ async fn put_account_settings(
             "account.settings",
             None,
             None,
-            serde_json::json!({"require_device_approval": request.require_device_approval}),
+            serde_json::to_value(&request).unwrap_or_default(),
         )
         .await
         .ok();
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// `PUT /v1/me/library-sync`: the account's "Sync skills and MCP servers"
+/// switch (ADR-135). Its own endpoint, writing only that column, so an app
+/// with a stale view of another setting can never change it by flipping
+/// this one. The answer carries the stored value: an app treats the write
+/// as done only when it reads it back.
+async fn put_library_sync(
+    State(state): State<AppState>,
+    authed: Authed,
+    Json(request): Json<rein_protocol::LibrarySyncRequest>,
+) -> Result<Json<rein_protocol::LibrarySyncResponse>> {
+    require_app_device(&authed)?;
+    let (on, revision) = state
+        .store
+        .set_library_sync(authed.user.id, request.library_sync)
+        .await?;
+    // Every machine hears it now: on, they catch up at once; off, they stop
+    // before their next request and their status says sync is off. Each
+    // notice carries the revision, so one overtaken by a later write's
+    // notice is ignored where it lands.
+    for kind in LibrarySyncKind::ALL {
+        announce_library_change(
+            &state,
+            authed.user.id,
+            None,
+            kind,
+            None,
+            Some((on, revision)),
+        );
+    }
+    state
+        .store
+        .audit(
+            Some(authed.user.id),
+            Some(authed.device.id),
+            "account.library_sync",
+            None,
+            None,
+            serde_json::json!({ "library_sync": on }),
+        )
+        .await
+        .ok();
+    Ok(Json(rein_protocol::LibrarySyncResponse {
+        library_sync: on,
+        revision,
+    }))
+}
+
+/// `GET /v1/me/library-sync`: the account's sync switch and its revision,
+/// read now (ADR-135). A daemon asks right before every push and sends the
+/// revision with it; a relay without this route predates the switch.
+async fn get_library_sync(
+    State(state): State<AppState>,
+    authed: Authed,
+) -> Result<Json<rein_protocol::LibrarySyncResponse>> {
+    let (library_sync, revision) = state.store.library_sync(authed.user.id).await?;
+    Ok(Json(rein_protocol::LibrarySyncResponse {
+        library_sync,
+        revision,
+    }))
 }
 
 /// `DELETE /v1/me`: deletes the caller's account and everything Connect keeps
@@ -2505,198 +2573,339 @@ struct SkillPayload {
     files: Vec<SkillBundleFile>,
 }
 
+/// Refuses a library sync while the account's "Sync skills and MCP servers"
+/// switch is off (ADR-135), or, when the daemon says which revision it read
+/// as on, once the switch has moved past it. Read from the user row this
+/// request authenticated with, before any body is read.
+fn require_library_sync(authed: &Authed, revision: Option<i64>) -> Result<()> {
+    let user = &authed.user;
+    if user.library_sync && revision.is_none_or(|revision| revision == user.library_sync_revision) {
+        Ok(())
+    } else {
+        Err(crate::store::library_sync_refused())
+    }
+}
+
+/// The switch revision a daemon's push carries
+/// ([`rein_protocol::LIBRARY_SYNC_REVISION_HEADER`]); an older daemon sends
+/// none.
+fn library_sync_revision(headers: &axum::http::HeaderMap) -> Result<Option<i64>> {
+    headers
+        .get(rein_protocol::LIBRARY_SYNC_REVISION_HEADER)
+        .map(|value| {
+            value
+                .to_str()
+                .ok()
+                .and_then(|value| value.parse::<i64>().ok())
+                .ok_or_else(|| {
+                    AppError::bad_request(
+                        "library_sync_revision_invalid",
+                        "the sync switch revision must be a number",
+                    )
+                })
+        })
+        .transpose()
+}
+
+/// Tells the account's other daemons that something it syncs changed
+/// (ADR-135), so they pull now instead of on their next timer. Only daemons
+/// get it, never `except` (the device that made the change), and never a
+/// machine whose host is switched off (ADR-057): it takes no part in sync.
+/// Runs on its own task, so the push that caused it answers at once.
+fn announce_library_change(
+    state: &AppState,
+    user_id: Uuid,
+    except: Option<Uuid>,
+    kind: LibrarySyncKind,
+    seq: Option<String>,
+    switch: Option<(bool, i64)>,
+) {
+    let state = state.clone();
+    tokio::spawn(async move {
+        for peer in state.relay.daemons_of_user(user_id) {
+            if Some(peer.device_id) == except {
+                continue;
+            }
+            if let Some(machine_id) = peer.machine_id
+                && !state
+                    .store
+                    .machine_enabled(machine_id)
+                    .await
+                    .unwrap_or(true)
+            {
+                continue;
+            }
+            let _ = state
+                .relay
+                .send_to(
+                    peer.connection_id,
+                    RelayServerEvent::SyncChanged {
+                        kind,
+                        seq: seq.clone(),
+                        library_sync: switch.map(|(on, _)| on),
+                        revision: switch.map(|(_, revision)| revision),
+                    },
+                )
+                .await;
+        }
+    });
+}
+
 /// Publishes local skill versions and reads back the server's decisions.
+///
+/// The account's sync switch is checked before the body is read: against
+/// the revision the daemon read as on, when it sent one. Every write then
+/// checks it again inside its own transaction, so once an off is stored
+/// nothing more from this push is (ADR-135).
 async fn skills_push(
     State(state): State<AppState>,
     authed: Authed,
-    Json(request): Json<SkillSyncPush>,
+    headers: axum::http::HeaderMap,
+    body: axum::extract::Request,
 ) -> Result<Json<SkillSyncPushResponse>> {
     require_enabled_daemon(&state, &authed).await?;
+    let revision = library_sync_revision(&headers)?;
+    require_library_sync(&authed, revision)?;
+    let Json(request) =
+        <Json<SkillSyncPush> as axum::extract::FromRequest<AppState>>::from_request(body, &state)
+            .await
+            .map_err(|rejection| {
+                AppError::bad_request("skill_push_invalid", rejection.body_text())
+            })?;
     let mut accepted = Vec::new();
     let mut rejected = Vec::new();
+    // Whether anything another machine should pull was written.
+    let mut changed = false;
 
     for entry in request.entries {
         validate_skill_entry(&entry)?;
-        let payload = if entry.deleted {
-            SkillPayload {
-                manifest: entry.manifest.clone(),
-                files: Vec::new(),
-            }
+        let (ack, wrote) = push_skill_content(&state, &authed, &entry, revision).await?;
+        changed |= wrote;
+        if ack.accepted {
+            accepted.push(ack);
         } else {
-            let bundle = SkillBundle::from_wire(entry.manifest.clone(), entry.files.clone())
-                .map_err(|error| {
-                    AppError::bad_request("skill_bundle_invalid", error.to_string())
-                })?;
-            if bundle.version() != entry.version {
-                return Err(AppError::bad_request(
-                    "skill_version_mismatch",
-                    format!(
-                        "the bundle hashes to {}, not {}",
-                        bundle.version(),
-                        entry.version
-                    ),
-                ));
-            }
-            SkillPayload {
-                manifest: bundle.manifest.clone(),
-                files: bundle.wire_files(),
-            }
-        };
-
-        if entry.name != payload.manifest.name || entry.description != payload.manifest.description
+            rejected.push(ack);
+        }
+        // The on/off choice is decided on its own, whatever happened to the
+        // content: the latest switch wins. An entry without one (an older
+        // daemon) leaves the stored choice as it is.
+        if let Some(enablement) = &entry.enabled
+            && !entry.deleted
         {
+            changed |= state
+                .store
+                .set_skill_enablement(authed.user.id, &entry.skill_id, enablement, revision)
+                .await?;
+        }
+    }
+
+    let etag = cursor(&state, authed.user.id).await?;
+    if changed {
+        announce_library_change(
+            &state,
+            authed.user.id,
+            Some(authed.device.id),
+            LibrarySyncKind::Skills,
+            etag.clone(),
+            None,
+        );
+    }
+    let response = SkillSyncPushResponse {
+        accepted,
+        rejected,
+        conflicts: user_conflicts(&state, authed.user.id).await?,
+        etag,
+        server_time: Utc::now(),
+        // Every entry's on/off choice was decided above.
+        enablement: true,
+    };
+    Ok(Json(response))
+}
+
+/// Decides one pushed entry's content against the stored one (ADR-035).
+/// Returns the acknowledgement and whether a new version was written.
+///
+/// The decision, any conflict it records and the new version are one
+/// transaction holding the account's sync switch at `revision`
+/// ([`crate::store::Store::skill_write`], ADR-135): once the switch has
+/// moved, the push stores neither an entry nor a conflict.
+async fn push_skill_content(
+    state: &AppState,
+    authed: &Authed,
+    entry: &SkillSyncEntry,
+    revision: Option<i64>,
+) -> Result<(SkillSyncAck, bool)> {
+    let payload = if entry.deleted {
+        SkillPayload {
+            manifest: entry.manifest.clone(),
+            files: Vec::new(),
+        }
+    } else {
+        let bundle = SkillBundle::from_wire(entry.manifest.clone(), entry.files.clone())
+            .map_err(|error| AppError::bad_request("skill_bundle_invalid", error.to_string()))?;
+        if bundle.version() != entry.version {
             return Err(AppError::bad_request(
-                "skill_metadata_mismatch",
-                "the entry metadata does not match the signed manifest",
+                "skill_version_mismatch",
+                format!(
+                    "the bundle hashes to {}, not {}",
+                    bundle.version(),
+                    entry.version
+                ),
             ));
         }
+        SkillPayload {
+            manifest: bundle.manifest.clone(),
+            files: bundle.wire_files(),
+        }
+    };
 
-        let vector_json = serde_json::to_string(&entry.vector)
-            .map_err(|_| AppError::internal("serialise skill vector"))?;
-        let etag = skill_etag(
-            &entry.skill_id,
-            &entry.version,
-            &vector_json,
-            entry.updated_at,
-        );
-        let existing = state
-            .store
-            .skill_entry(authed.user.id, &entry.skill_id)
+    if entry.name != payload.manifest.name || entry.description != payload.manifest.description {
+        return Err(AppError::bad_request(
+            "skill_metadata_mismatch",
+            "the entry metadata does not match the signed manifest",
+        ));
+    }
+
+    let vector_json = serde_json::to_string(&entry.vector)
+        .map_err(|_| AppError::internal("serialise skill vector"))?;
+    let etag = skill_etag(
+        &entry.skill_id,
+        &entry.version,
+        &vector_json,
+        entry.updated_at,
+    );
+    // Sealed before the transaction: no row is held while the bundle is
+    // encrypted.
+    let plaintext = serde_json::to_vec(&payload)
+        .map_err(|error| AppError::internal(format!("serialise skill payload: {error}")))?;
+    let aad = skill_aad(authed.user.id, &entry.skill_id, &entry.version);
+    let sealed = state.envelope.seal(&plaintext, &aad)?;
+
+    let mut tx = state.store.skill_write(authed.user.id, revision).await?;
+    let existing = Store::skill_entry_in(&mut tx, authed.user.id, &entry.skill_id).await?;
+    let refused = |row: &crate::store::SkillEntryRow, reason: &str| SkillSyncAck {
+        skill_id: entry.skill_id.clone(),
+        version: entry.version.clone(),
+        etag: Some(row.etag.clone()),
+        accepted: false,
+        reason: Some(reason.into()),
+    };
+
+    if let Some(row) = &existing {
+        let existing_vector: SkillVersionVector =
+            serde_json::from_str(&row.vector_json).unwrap_or_default();
+        let same_content = row.version == entry.version && row.deleted == entry.deleted;
+        let etag_mismatch = entry
+            .expected_etag
+            .as_deref()
+            .is_some_and(|expected| expected != row.etag);
+        let stale = existing_vector.dominates(&entry.vector);
+        let concurrent = existing_vector.concurrent(&entry.vector);
+
+        if etag_mismatch {
+            Store::record_skill_conflict_in(
+                &mut tx,
+                authed.user.id,
+                &entry.skill_id,
+                Some(&row.version),
+                &entry.version,
+                "the client updated a version the server has already replaced",
+            )
             .await?;
-
-        if let Some(row) = &existing {
-            let existing_vector: SkillVersionVector =
-                serde_json::from_str(&row.vector_json).unwrap_or_default();
-            let same_content = row.version == entry.version && row.deleted == entry.deleted;
-            let etag_mismatch = entry
-                .expected_etag
-                .as_deref()
-                .is_some_and(|expected| expected != row.etag);
-            let stale = existing_vector.dominates(&entry.vector);
-            let concurrent = existing_vector.concurrent(&entry.vector);
-
-            if etag_mismatch {
-                state
-                    .store
-                    .record_skill_conflict(
-                        authed.user.id,
-                        &entry.skill_id,
-                        Some(&row.version),
-                        &entry.version,
-                        "the client updated a version the server has already replaced",
-                    )
-                    .await?;
-                rejected.push(SkillSyncAck {
-                    skill_id: entry.skill_id.clone(),
-                    version: entry.version.clone(),
-                    etag: Some(row.etag.clone()),
-                    accepted: false,
-                    reason: Some("etag mismatch".into()),
-                });
-                continue;
-            }
-            if same_content && !entry.vector.dominates(&existing_vector) {
-                accepted.push(SkillSyncAck {
+            tx.commit().await?;
+            return Ok((refused(row, "etag mismatch"), false));
+        }
+        if same_content && !entry.vector.dominates(&existing_vector) {
+            tx.commit().await?;
+            return Ok((
+                SkillSyncAck {
                     skill_id: entry.skill_id.clone(),
                     version: row.version.clone(),
                     etag: Some(row.etag.clone()),
                     accepted: true,
                     reason: None,
-                });
-                continue;
-            }
-            if stale {
-                state
-                    .store
-                    .record_skill_conflict(
-                        authed.user.id,
-                        &entry.skill_id,
-                        Some(&row.version),
-                        &entry.version,
-                        "the server already has a newer version",
-                    )
-                    .await?;
-                rejected.push(SkillSyncAck {
-                    skill_id: entry.skill_id.clone(),
-                    version: entry.version.clone(),
-                    etag: Some(row.etag.clone()),
-                    accepted: false,
-                    reason: Some("the remote vector dominates this version".into()),
-                });
-                continue;
-            }
-            if concurrent {
-                state
-                    .store
-                    .record_skill_conflict(
-                        authed.user.id,
-                        &entry.skill_id,
-                        Some(&row.version),
-                        &entry.version,
-                        "both machines changed the skill at the same time",
-                    )
-                    .await?;
-                if entry.updated_at < row.updated_at {
-                    rejected.push(SkillSyncAck {
-                        skill_id: entry.skill_id.clone(),
-                        version: entry.version.clone(),
-                        etag: Some(row.etag.clone()),
-                        accepted: false,
-                        reason: Some("a concurrent version has a newer timestamp".into()),
-                    });
-                    continue;
-                }
-            }
-        }
-
-        let plaintext = serde_json::to_vec(&payload)
-            .map_err(|error| AppError::internal(format!("serialise skill payload: {error}")))?;
-        let aad = skill_aad(authed.user.id, &entry.skill_id, &entry.version);
-        let sealed = state.envelope.seal(&plaintext, &aad)?;
-        state
-            .store
-            .upsert_skill_entry(
-                authed.user.id,
-                Some(authed.device.id),
-                &NewSkillEntry {
-                    skill_id: &entry.skill_id,
-                    name: &entry.name,
-                    description: &entry.description,
-                    version: &entry.version,
-                    vector_json: &vector_json,
-                    etag: &etag,
-                    deleted: entry.deleted,
-                    sealed,
-                    updated_at: entry.updated_at,
                 },
+                false,
+            ));
+        }
+        if stale {
+            Store::record_skill_conflict_in(
+                &mut tx,
+                authed.user.id,
+                &entry.skill_id,
+                Some(&row.version),
+                &entry.version,
+                "the server already has a newer version",
             )
             .await?;
-        accepted.push(SkillSyncAck {
-            skill_id: entry.skill_id,
-            version: entry.version,
+            tx.commit().await?;
+            return Ok((
+                refused(row, "the remote vector dominates this version"),
+                false,
+            ));
+        }
+        if concurrent {
+            Store::record_skill_conflict_in(
+                &mut tx,
+                authed.user.id,
+                &entry.skill_id,
+                Some(&row.version),
+                &entry.version,
+                "both machines changed the skill at the same time",
+            )
+            .await?;
+            if entry.updated_at < row.updated_at {
+                tx.commit().await?;
+                return Ok((
+                    refused(row, "a concurrent version has a newer timestamp"),
+                    false,
+                ));
+            }
+        }
+    }
+
+    Store::upsert_skill_entry_in(
+        &mut tx,
+        authed.user.id,
+        Some(authed.device.id),
+        &NewSkillEntry {
+            skill_id: &entry.skill_id,
+            name: &entry.name,
+            description: &entry.description,
+            version: &entry.version,
+            vector_json: &vector_json,
+            etag: &etag,
+            deleted: entry.deleted,
+            sealed,
+            updated_at: entry.updated_at,
+        },
+    )
+    .await?;
+    tx.commit().await?;
+    Ok((
+        SkillSyncAck {
+            skill_id: entry.skill_id.clone(),
+            version: entry.version.clone(),
             etag: Some(etag),
             accepted: true,
             reason: None,
-        });
-    }
-
-    let response = SkillSyncPushResponse {
-        accepted,
-        rejected,
-        conflicts: user_conflicts(&state, authed.user.id).await?,
-        etag: cursor(&state, authed.user.id).await?,
-        server_time: Utc::now(),
-    };
-    Ok(Json(response))
+        },
+        true,
+    ))
 }
 
-/// Reads entries changed since a cursor.
+/// Reads entries changed since a cursor, and says which revision of the
+/// account's sync switch they were served under (ADR-135): the switch is
+/// read with the entries and held still until they are read, so a daemon
+/// can tell an answer that belongs to the switch it read from one served
+/// after the switch moved.
 async fn skills_pull(
     State(state): State<AppState>,
     authed: Authed,
     Json(request): Json<SkillSyncPull>,
 ) -> Result<Json<SkillSyncPullResponse>> {
     require_enabled_daemon(&state, &authed).await?;
+    require_library_sync(&authed, None)?;
     // The cursor is an opaque per-user sequence. A client that still holds an
     // RFC 3339 cursor from before the sequence existed cannot be mapped onto
     // the new order, so treat anything non-numeric as "no cursor" and replay
@@ -2705,9 +2914,11 @@ async fn skills_pull(
         None | Some("") => None,
         Some(value) => value.parse::<i64>().ok(),
     };
-    let (rows, pull_cursor) = state.store.skill_pull(authed.user.id, since).await?;
-    let mut entries = Vec::with_capacity(rows.len());
-    for row in rows {
+    // Entries, conflicts and the switch revision come from one transaction
+    // holding the switch: the whole answer belongs to that revision.
+    let served = state.store.skill_pull_served(authed.user.id, since).await?;
+    let mut entries = Vec::with_capacity(served.rows.len());
+    for row in served.rows {
         let aad = skill_aad(row.user_id, &row.skill_id, &row.version);
         let sealed = SealedSecret {
             dek_nonce: row.dek_nonce,
@@ -2719,6 +2930,13 @@ async fn skills_pull(
         let payload: SkillPayload = serde_json::from_slice(&plaintext)
             .map_err(|error| AppError::internal(format!("decode skill payload: {error}")))?;
         let vector: SkillVersionVector = serde_json::from_str(&row.vector_json).unwrap_or_default();
+        let enabled = match &row.enablement_json {
+            Some(json) if !row.deleted => serde_json::from_str(json)
+                .ok()
+                .map(|harnesses| SkillEnablement { harnesses })
+                .filter(|choice: &SkillEnablement| !choice.harnesses.is_empty()),
+            _ => None,
+        };
         entries.push(SkillSyncEntry {
             skill_id: row.skill_id,
             name: row.name,
@@ -2734,14 +2952,21 @@ async fn skills_pull(
             updated_at: row.updated_at,
             deleted: row.deleted,
             expected_etag: Some(row.etag),
+            enabled,
         });
     }
 
     let response = SkillSyncPullResponse {
         entries,
-        conflicts: user_conflicts(&state, authed.user.id).await?,
-        etag: pull_cursor.map(|seq| seq.to_string()),
+        conflicts: served.conflicts.into_iter().map(conflict_of).collect(),
+        etag: served.cursor.map(|seq| seq.to_string()),
         server_time: Utc::now(),
+        enablement: true,
+        // Served only while on: an off switch was refused above.
+        library_sync: Some(rein_protocol::LibrarySyncResponse {
+            library_sync: true,
+            revision: served.revision,
+        }),
     };
     Ok(Json(response))
 }
@@ -2765,6 +2990,18 @@ fn validate_skill_entry(entry: &SkillSyncEntry) -> Result<()> {
         return Err(AppError::bad_request(
             "skill_version_invalid",
             "a skill version must be a BLAKE3 hex digest",
+        ));
+    }
+    if let Some(enablement) = &entry.enabled
+        && (enablement.harnesses.len() > 32
+            || enablement
+                .harnesses
+                .keys()
+                .any(|harness| harness.is_empty() || harness.len() > 64))
+    {
+        return Err(AppError::bad_request(
+            "skill_enablement_invalid",
+            "an on/off choice names at most 32 harnesses of 1-64 characters",
         ));
     }
     Ok(())
@@ -2801,14 +3038,18 @@ async fn user_conflicts(state: &AppState, user_id: Uuid) -> Result<Vec<SkillSync
         .skill_conflicts(user_id)
         .await?
         .into_iter()
-        .map(|row| SkillSyncConflict {
-            skill_id: row.skill_id,
-            local_version: row.local_version,
-            remote_version: row.remote_version,
-            reason: row.reason,
-            at: row.created_at,
-        })
+        .map(conflict_of)
         .collect())
+}
+
+fn conflict_of(row: crate::store::SkillConflictRow) -> SkillSyncConflict {
+    SkillSyncConflict {
+        skill_id: row.skill_id,
+        local_version: row.local_version,
+        remote_version: row.remote_version,
+        reason: row.reason,
+        at: row.created_at,
+    }
 }
 
 async fn cursor(state: &AppState, user_id: Uuid) -> Result<Option<String>> {

@@ -153,7 +153,11 @@
       "synced": "{{when}}已同步",
       "waiting": "等待首次同步",
       "offline": "无法连接 rein-connect。rein 会自动重试；技能在这里照常可用。",
-      "blocked": "同步已暂停：{{hint}}"
+      "blocked": "同步已暂停：{{hint}}",
+      "blockedSkill": "已于{{when}}同步。{{names}} 保留在这台电脑上：{{hint}}",
+      "blockedSkills_other": "已于{{when}}同步。{{count, number}} 个技能保留在这台电脑上：",
+      "off": "你的账号已关闭同步。这里的技能保持不变。",
+      "openSettings": "在设置中开启"
     },
     "conflicts": {
       "resolutionFor": "{{name}} 的处理方式",

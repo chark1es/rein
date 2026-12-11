@@ -572,6 +572,9 @@ pub enum SkillSyncState {
     /// This computer's daemon has no rein-connect session, so nothing syncs.
     /// Signing in to the app does not sign the daemon in.
     SignedOut,
+    /// The account's "Sync skills and MCP servers" switch is off (ADR-135):
+    /// nothing is pushed or pulled, and the copies already here stay.
+    Off,
 }
 
 /// Result of the latest sync, also emitted as a transient event.
@@ -595,6 +598,21 @@ pub struct SkillSyncStatus {
     /// What happened, for the UI.
     pub message: Option<String>,
     /// What to do about it.
+    pub hint: Option<String>,
+    /// Every skill the secret scanner kept on this machine, each with what
+    /// to fix (ADR-135). `message` and `hint` name the first one only, for
+    /// older apps.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[ts(as = "Option<Vec<SkillSyncBlocked>>", optional)]
+    pub blocked: Vec<SkillSyncBlocked>,
+}
+
+/// One skill the secret scanner kept on this machine (ADR-135).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct SkillSyncBlocked {
+    /// The skill's name.
+    pub name: String,
+    /// The file and line to fix.
     pub hint: Option<String>,
 }
 
@@ -653,6 +671,73 @@ pub struct SkillSyncEntry {
     pub deleted: bool,
     /// ETag the sender believes is current, when updating.
     pub expected_etag: Option<String>,
+    /// The skill's on/off choice, shared by every machine (ADR-135). Absent
+    /// when nobody has switched the skill yet, and from older daemons and
+    /// relays; a relay keeps the choice it has when an entry without one
+    /// arrives, so an older daemon never wipes it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub enabled: Option<SkillEnablement>,
+}
+
+/// Which harnesses one skill is on for, across every machine (ADR-135).
+///
+/// Keyed by harness slug ([`crate::HarnessKind::slug`]), not by machine, so a
+/// choice made on one computer applies on the others. A harness a machine
+/// does not have is remembered there and not placed; a harness missing from
+/// the map keeps that machine's own default. Strings rather than the enum,
+/// so a harness a newer rein adds does not make an older one drop the entry.
+///
+/// Each harness carries its own time and is decided on its own
+/// ([`Self::merge`]): two machines switching different harnesses of one
+/// skill at once both keep their change.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct SkillEnablement {
+    /// Each harness slug's choice and when it was made.
+    pub harnesses: BTreeMap<String, SkillHarnessChoice>,
+}
+
+/// One harness's on/off choice for one skill (ADR-135).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct SkillHarnessChoice {
+    /// On or off.
+    pub on: bool,
+    /// When the person made it; the latest choice wins.
+    pub updated_at: DateTime<Utc>,
+}
+
+impl SkillEnablement {
+    /// The choice for one harness slug, when someone made one.
+    pub fn on_for(&self, slug: &str) -> Option<bool> {
+        self.harnesses.get(slug).map(|choice| choice.on)
+    }
+
+    /// When the latest of the choices was made.
+    pub fn latest(&self) -> Option<DateTime<Utc>> {
+        self.harnesses
+            .values()
+            .map(|choice| choice.updated_at)
+            .max()
+    }
+
+    /// Takes `incoming`'s choice for every harness where it is at least as
+    /// new as the one here, and keeps the rest. A tie goes to `incoming`, the
+    /// way content does (the relay takes the push, a daemon takes the pull),
+    /// so every copy ends up with the relay's choice. Returns whether
+    /// anything here changed.
+    pub fn merge(&mut self, incoming: &Self) -> bool {
+        let mut changed = false;
+        for (slug, theirs) in &incoming.harnesses {
+            match self.harnesses.get(slug) {
+                Some(ours) if ours.updated_at > theirs.updated_at || ours == theirs => {}
+                _ => {
+                    self.harnesses.insert(slug.clone(), *theirs);
+                    changed = true;
+                }
+            }
+        }
+        changed
+    }
 }
 
 /// Push request body.
@@ -690,6 +775,13 @@ pub struct SkillSyncPushResponse {
     pub etag: Option<String>,
     /// Server time, so clients can spot a badly skewed clock.
     pub server_time: DateTime<Utc>,
+    /// Whether this relay stores on/off choices (ADR-135). A relay from
+    /// before them leaves it out and drops every entry's `enabled`, so a
+    /// daemon keeps its choices waiting to be sent until a relay that says
+    /// so has them.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[ts(as = "Option<bool>", optional)]
+    pub enablement: bool,
 }
 
 /// Pull request body.
@@ -725,6 +817,22 @@ pub struct SkillSyncPullResponse {
     pub etag: Option<String>,
     /// Server time.
     pub server_time: DateTime<Utc>,
+    /// Whether this relay stores on/off choices (ADR-135). A relay from
+    /// before them leaves it out and drops every entry's `enabled`, so a
+    /// daemon keeps its choices waiting to be sent until a relay that says
+    /// so has them.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[ts(as = "Option<bool>", optional)]
+    pub enablement: bool,
+    /// The account's sync switch this answer was served under (ADR-135):
+    /// read together with the entries, holding the switch still until they
+    /// are read, so it is exactly the switch these entries belong to. A
+    /// daemon applies the answer only when it is on at the revision the
+    /// daemon read for this sync. A relay from before the switch leaves it
+    /// out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub library_sync: Option<crate::connect::LibrarySyncResponse>,
 }
 
 #[cfg(test)]

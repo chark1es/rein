@@ -557,6 +557,9 @@ pub fn remove_marker(directory: &Path) -> Result<(), SkillError> {
 /// Whether `directory` holds exactly the files of `manifest` (plus rein's
 /// marker) and nothing else: no extra file, folder or link. Only such a copy
 /// can be rebuilt from the registry, so only such a copy is ever deleted.
+/// The executable bit counts, as it does in the version: a copy differing
+/// only in it is not that version. Where files carry no such bit (Windows)
+/// it is not compared.
 pub fn is_pristine(directory: &Path, manifest: &SkillManifest) -> bool {
     if is_link(directory) {
         return false;
@@ -568,10 +571,19 @@ pub fn is_pristine(directory: &Path, manifest: &SkillManifest) -> bool {
     for marker in [MARKER_FILE, rein_protocol::legacy::LEGACY_SKILL_MARKER_FILE] {
         found.remove(marker);
     }
-    let expected: std::collections::BTreeMap<String, (u64, String)> = manifest
+    let expected: std::collections::BTreeMap<String, (u64, String, bool)> = manifest
         .files
         .iter()
-        .map(|file| (file.path.clone(), (file.size, file.blake3.clone())))
+        .map(|file| {
+            (
+                file.path.clone(),
+                (
+                    file.size,
+                    file.blake3.clone(),
+                    cfg!(unix) && file.executable,
+                ),
+            )
+        })
         .collect();
     found == expected
 }
@@ -579,7 +591,7 @@ pub fn is_pristine(directory: &Path, manifest: &SkillManifest) -> bool {
 fn collect_files(
     path: &Path,
     relative: &Path,
-    out: &mut std::collections::BTreeMap<String, (u64, String)>,
+    out: &mut std::collections::BTreeMap<String, (u64, String, bool)>,
 ) -> std::io::Result<()> {
     let mut empty = true;
     for entry in std::fs::read_dir(path)? {
@@ -601,6 +613,7 @@ fn collect_files(
                 (
                     bytes.len() as u64,
                     blake3::hash(&bytes).to_hex().to_string(),
+                    crate::model::is_executable(&entry.metadata()?),
                 ),
             );
         } else {
@@ -772,6 +785,31 @@ mod tests {
         assert!(is_pristine(&path, &bundle.manifest));
         remove_marker(&path).unwrap();
         assert!(read_marker(&path).is_none());
+    }
+
+    // The executable bit is part of the version, so a copy differing only
+    // in it is not that version: rewriting it must not be skipped.
+    #[cfg(unix)]
+    #[test]
+    fn the_executable_bit_counts_for_a_pristine_copy() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let source = tempfile::tempdir().unwrap();
+        let bundle = make_bundle(source.path(), "demo", "one");
+        let root = source.path().join("source-one");
+        std::fs::set_permissions(
+            root.join(SKILL_FILE),
+            std::fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
+        let executable = read_bundle(&root).unwrap();
+        assert_ne!(executable.version(), bundle.version());
+        let copy = tempfile::tempdir().unwrap();
+        let path = copy.path().join("demo");
+        crate::model::write_bundle(&path, &bundle).unwrap();
+        assert!(is_pristine(&path, &bundle.manifest));
+        assert!(!is_pristine(&path, &executable.manifest));
+        rewrite_copy(&path, &executable, Some(&bundle.manifest)).unwrap();
+        assert_eq!(read_bundle(&path).unwrap().version(), executable.version());
     }
 
     #[cfg(unix)]

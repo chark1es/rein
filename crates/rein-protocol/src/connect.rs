@@ -384,6 +384,32 @@ pub enum RelayServerEvent {
         /// Every live paired device.
         devices: Vec<ConnectDevice>,
     },
+    /// Something the account syncs between machines changed on rein-connect
+    /// (ADR-135): another machine pushed, or the account's sync switch
+    /// moved. Sent only to the owner's daemons, never to the one that made
+    /// the change. The daemon pulls at once; older daemons ignore it and
+    /// still pull on their own timer.
+    SyncChanged {
+        /// What changed.
+        kind: LibrarySyncKind,
+        /// The account's cursor for that kind after the change, when there
+        /// is one. A daemon already at or past it has nothing to pull.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        seq: Option<String>,
+        /// The account's "Sync skills and MCP servers" switch, when this
+        /// notice is about it moving. Off, the daemon builds and sends
+        /// nothing from then on; on, it pulls at once.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        library_sync: Option<bool>,
+        /// The switch's revision with `library_sync`: it grows with every
+        /// write of the switch, so a notice older than what a daemon already
+        /// knows (two notices can arrive out of order) is ignored.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional, type = "number")]
+        revision: Option<i64>,
+    },
     /// A relay-level error, scoped to a session when `conn_id` is present.
     ///
     /// An error with a `conn_id` ends that session; one without is
@@ -396,6 +422,32 @@ pub enum RelayServerEvent {
         error: ConnectErrorBody,
     },
 }
+
+/// What a [`RelayServerEvent::SyncChanged`] is about: one library the
+/// account's "Sync skills and MCP servers" switch covers (ADR-135).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum LibrarySyncKind {
+    /// The skills registry.
+    Skills,
+    /// MCP servers.
+    Mcp,
+}
+
+impl LibrarySyncKind {
+    /// Every kind, for a change that touches all of them (the switch).
+    pub const ALL: [Self; 2] = [Self::Skills, Self::Mcp];
+}
+
+/// The error code connect answers a library sync with while the account's
+/// sync switch is off, or moved since the daemon read it (ADR-135).
+pub const LIBRARY_SYNC_OFF: &str = "library_sync_off";
+
+/// The header a daemon's skill push carries: the switch revision it read
+/// as on right before sending (ADR-135). rein-connect refuses the push
+/// before reading its body unless the switch is on at exactly that
+/// revision, and stores nothing from it once the switch moved.
+pub const LIBRARY_SYNC_REVISION_HEADER: &str = "x-rein-library-sync-revision";
 
 /// The fixed error envelope every connect endpoint returns.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -559,6 +611,18 @@ pub struct ConnectMeResponse {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     #[ts(as = "Option<bool>", optional)]
     pub require_device_approval: bool,
+    /// The account's "Sync skills and MCP servers" switch (ADR-135), on by
+    /// default. Its presence is how a relay says it has the switch: one
+    /// that predates it leaves it out, always syncs, and cannot store a
+    /// change, so an app offers the switch only when it is here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub library_sync: Option<bool>,
+    /// The switch's revision: it grows with every write, so an app that
+    /// already saw a newer one ignores this answer (ADR-135).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, type = "number")]
+    pub library_sync_revision: Option<i64>,
 }
 
 /// A device waiting for another device of the account to approve it
@@ -580,6 +644,33 @@ pub struct DeviceApproval {
 pub struct AccountSettingsRequest {
     /// Ask for new devices to be approved by an existing one.
     pub require_device_approval: bool,
+}
+
+/// `PUT /v1/me/library-sync` (ADR-135): the account's "Sync skills and MCP
+/// servers" switch, on its own, so writing it can never touch another
+/// account setting.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct LibrarySyncRequest {
+    /// Sync skills and MCP servers between the account's machines.
+    pub library_sync: bool,
+}
+
+/// The switch as rein-connect has it: what `PUT /v1/me/library-sync`
+/// stored, or what `GET /v1/me/library-sync` reads (a daemon asks right
+/// before every push). Only a relay that has the switch answers with this
+/// body, so the app treats a write as confirmed only when it reads it back
+/// here. A skill pull answer names the switch it was served under in the
+/// same shape ([`crate::SkillSyncPullResponse::library_sync`]).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct LibrarySyncResponse {
+    /// The switch as rein-connect now has it.
+    pub library_sync: bool,
+    /// Grows with every write of the switch (ADR-135). A daemon's push
+    /// carries it ([`LIBRARY_SYNC_REVISION_HEADER`]); an app ignores an
+    /// answer older than one it already has.
+    #[serde(default)]
+    #[ts(type = "number")]
+    pub revision: i64,
 }
 
 /// Whether a machine host is the primary OS or a WSL distribution.

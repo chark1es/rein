@@ -167,6 +167,7 @@ async fn a_refused_upgrade_is_reported_with_its_reason_and_status() {
     // What `reind login` leaves behind, built at runtime.
     let secret = |kind: &str| format!("{kind}-{}", uuid::Uuid::now_v7());
     Credentials {
+        sign_in_id: "sign-in-1".into(),
         connect_url: format!("http://127.0.0.1:{port}"),
         user_id: "user-1".to_owned(),
         device_id: "device-1".to_owned(),
