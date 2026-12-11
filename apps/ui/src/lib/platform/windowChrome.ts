@@ -342,20 +342,19 @@ type PressLog = {
    * whose pointer-down never fires).
    */
   claim(event: MouseEvent): PressNumber | null;
-  /**
-   * The number of the touch whose pointer-down `event` is, while it is the
-   * newest primary press and down; `null` otherwise.
-   */
-  touch(event: PointerEvent): PressNumber | null;
   /** The page asked to drag from the press of `event`: report for `PRESS_REPORT_MS` from it. */
   requested(event: Event): void;
   /**
-   * Hands the end of the held touch `press` to `onEnd`, once: its pointer-up
-   * (`lift`), or `null` for a cancel or a newer primary press. The page then
-   * leaves that release to `onEnd`'s owner to tell the shell, whenever it
-   * comes (a finger may drag for longer than `PRESS_REPORT_MS`).
+   * The number of the touch whose pointer-down `event` is, while it is the
+   * newest primary press and down (`null` otherwise), and from then on its
+   * end goes to `onEnd`, once: its pointer-up (`lift`) or a cancel (`null`),
+   * however long it is held; the page reports no release for it. The next
+   * primary press goes to the shell whatever its age, which ends the
+   * finger's drag there.
    */
-  follow(press: PressNumber, onEnd: (lift: PointerEvent | null) => void): void;
+  follow(event: PointerEvent, onEnd: (lift: PointerEvent | null) => void): PressNumber | null;
+  /** Whether `press` is still the newest primary press. */
+  current(press: PressNumber): boolean;
   stop(): void;
 };
 
@@ -388,11 +387,8 @@ function numberPresses(bridge: WindowBridge, doc: Document): PressLog {
   let lastDown: PointerEvent | null = null;
   /** Who tells the shell of the held press's end instead (a finger moving the window). */
   let follower: ((lift: PointerEvent | null) => void) | null = null;
-  const endFollower = (lift: PointerEvent | null) => {
-    const onEnd = follower;
-    follower = null;
-    onEnd?.(lift);
-  };
+  /** The newest press is a finger the page followed: the next press always goes to the shell. */
+  let followed = false;
   /**
    * The newest primary pointer-down, waiting for its compatibility
    * mousedown, which Chromium dispatches right after it from the same input
@@ -404,35 +400,37 @@ function numberPresses(bridge: WindowBridge, doc: Document): PressLog {
   /** The last mousedown and the press it was paired with, for `claim`. */
   let paired: { event: MouseEvent; press: PressNumber | null } | null = null;
   let reportUntil = Number.NEGATIVE_INFINITY;
-  const report = (event: Event, down: boolean) => {
-    if (event.timeStamp > reportUntil) return;
+  const report = (event: Event, down: boolean, always = false) => {
+    if (!always && event.timeStamp > reportUntil) return;
     void bridge.reportPress({ page, seq }, down).catch(() => undefined);
   };
   const release = (event: Event, lift: PointerEvent | null) => {
     pairing = null;
     if (!held) return;
     held = false;
-    if (follower) {
-      endFollower(lift);
-      return;
-    }
-    report(event, false);
+    const onEnd = follower;
+    follower = null;
+    if (onEnd) onEnd(lift);
+    else report(event, false);
   };
   const onDown = (event: PointerEvent) => {
     if (!event.isPrimary) return;
     pairing = null;
     if (event.button !== 0) return;
-    // A newer primary press, a mouse's or another touch's, ends a finger
-    // still moving the window, and the shell hears that it ended, so the
-    // finger can no longer move it.
-    endFollower(null);
+    // A newer primary press, a mouse's, a pen's or another touch's, ends a
+    // finger's drag, lifted or not: the shell hears of this press however
+    // late it comes, and from then on ignores everything of that finger's
+    // (`current` turns false, so the page sends nothing more of it either).
+    const afterFinger = followed;
+    followed = false;
+    follower = null;
     seq += 1;
     pointer = event.pointerId;
     held = true;
     lastDown = event;
     // A touch's mousedown, if any, comes only after it lifts.
     if (event.pointerType !== "touch") pairing = { seq, x: event.clientX, y: event.clientY };
-    report(event, true);
+    report(event, true, afterFinger);
   };
   const onUp = (event: PointerEvent) => {
     // Up or cancel ends the pointer's press whatever its button reads (a
@@ -472,15 +470,17 @@ function numberPresses(bridge: WindowBridge, doc: Document): PressLog {
       paired = null;
       return press;
     },
-    touch(event) {
-      return event === lastDown && held && event.pointerType === "touch" ? { page, seq } : null;
-    },
     requested(event) {
       reportUntil = Math.max(reportUntil, event.timeStamp + PRESS_REPORT_MS);
     },
-    follow(press, onEnd) {
-      if (held && press.page === page && press.seq === seq) follower = onEnd;
-      else onEnd(null);
+    follow(event, onEnd) {
+      if (event !== lastDown || !held || event.pointerType !== "touch") return null;
+      follower = onEnd;
+      followed = true;
+      return { page, seq };
+    },
+    current(press) {
+      return press.page === page && press.seq === seq;
     },
     stop() {
       doc.removeEventListener("pointerdown", onDown, true);
@@ -509,10 +509,13 @@ export const TOUCH_SLOP_PX = 4;
  * crosses onto a monitor with another scale. The shell moves the window by
  * it, inside that call, from where it was when the finger went down.
  *
- * Each finger is one gesture, and it ends once (`touchEnd`): a lift sends
- * its last offset with the end, as soon as the request has resolved,
- * without waiting for a move still on its way; a cancel ends it at once and
- * moves nothing. The shell ignores anything for a finger after its end.
+ * Each finger is one gesture, and the shell hears it end exactly once: a
+ * lift sends its last offset with the end (`touchEnd`), as soon as the
+ * request has resolved, without waiting for a move still on its way; a
+ * cancel ends it at once and moves nothing; a newer primary press ends it
+ * first, lifted or not, because the page reports that press whatever its
+ * age (`PressLog.follow`) and then sends nothing more of the finger. The
+ * shell ignores anything of a finger after its end.
  * Drag regions take no browser panning (`touch-action: none`,
  * `addTouchDragStyle`), or the browser would cancel the touch to scroll.
  * Returns the uninstaller.
@@ -547,6 +550,11 @@ function followTouch(bridge: WindowBridge, doc: Document, presses: PressLog): ()
   /** Sends the gesture's next call, if it may go now. */
   const pump = (gesture: Gesture) => {
     if (gesture.closed) return;
+    // A newer press has ended it, in the shell too.
+    if (!presses.current(gesture.press)) {
+      gesture.closed = true;
+      return;
+    }
     if (gesture.end === "cancel" || (gesture.end === "lift" && gesture.ready)) {
       gesture.closed = true;
       const last = gesture.end === "lift" && gesture.moving ? { x: gesture.x, y: gesture.y } : null;
@@ -591,10 +599,10 @@ function followTouch(bridge: WindowBridge, doc: Document, presses: PressLog): ()
   const onDown = (event: PointerEvent) => {
     if (event.pointerType !== "touch" || event.button !== 0 || event.defaultPrevented) return;
     if (!inDragRegion(event.target)) return;
-    const press = presses.touch(event);
     const at = pressedAt(event, view);
-    if (!press || at === null) return;
-    presses.requested(event);
+    if (at === null) return;
+    const press = presses.follow(event, (lift) => end(gesture, lift));
+    if (!press) return;
     const gesture: Gesture = {
       press,
       pointerId: event.pointerId,
@@ -612,7 +620,6 @@ function followTouch(bridge: WindowBridge, doc: Document, presses: PressLog): ()
       closed: false,
     };
     active = gesture;
-    presses.follow(press, (lift) => end(gesture, lift));
     void bridge
       .touchDrag({ ...press, pressedAt: at })
       .catch(() => undefined)

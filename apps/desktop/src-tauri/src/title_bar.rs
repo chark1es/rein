@@ -593,7 +593,11 @@ impl PagePresses {
     /// down: where to put the window's top-left corner now, in the same
     /// command (moving a window runs no modal loop, so nothing waits for the
     /// window's loop). `None` unless that touch is the one moving the window,
-    /// still the newest press and not lifted, and the offset makes sense.
+    /// still the newest press and not ended, and the offset makes sense. So
+    /// the drag is over the moment the shell hears of any newer press (its
+    /// report, a mouse request, another finger's start): `latest` only ever
+    /// moves on, and the page reports the press after a finger whatever its
+    /// age.
     pub fn touch_move(&self, press: PagePress, x: f64, y: f64) -> Option<(i32, i32)> {
         let touch = self.touch.filter(|touch| touch.press == press)?;
         if self.latest != Some((press, false)) {
@@ -1308,6 +1312,10 @@ mod tests {
         assert_eq!(presses.touch_move(page_press(2), 10.0, 0.0), Some((10, 0)));
     }
 
+    /// GPT rounds 4 and 5: any newer press the shell hears of ends a
+    /// finger's drag first, however it comes (its report, a mouse request,
+    /// another finger's start), so nothing of the finger's that reaches the
+    /// shell after it moves the window: not a move, not its lift.
     #[test]
     fn a_newer_press_ends_a_finger_drag() {
         let mut presses = PagePresses::new();
@@ -1315,9 +1323,26 @@ mod tests {
         assert_eq!(presses.touch_move(page_press(1), 4.0, 0.0), Some((4, 0)));
         presses.report(page_press(2), true);
         assert_eq!(presses.touch_move(page_press(1), 8.0, 0.0), None);
+        assert_eq!(presses.touch_end(page_press(1), Some((9.0, 0.0))), None);
         // A mouse request for the newer press waits as before.
         assert!(presses.request(page_press(2), PRESSED + 50.0, shell_at(PRESSED + 60.0)));
         assert!(presses.take(shell_at(PRESSED + 61.0)));
+
+        // The newer press is a mouse request, or another finger's start.
+        let mut presses = PagePresses::new();
+        assert!(presses.touch_start(page_press(1), PRESSED, shell_at(PRESSED + 3.0), (0, 0)));
+        presses.request(page_press(2), PRESSED + 50.0, shell_at(PRESSED + 60.0));
+        assert_eq!(presses.touch_end(page_press(1), Some((9.0, 0.0))), None);
+        let mut presses = PagePresses::new();
+        assert!(presses.touch_start(page_press(1), PRESSED, shell_at(PRESSED + 3.0), (0, 0)));
+        assert!(presses.touch_start(
+            page_press(2),
+            PRESSED + 50.0,
+            shell_at(PRESSED + 60.0),
+            (5, 5)
+        ));
+        assert_eq!(presses.touch_move(page_press(1), 9.0, 0.0), None);
+        assert_eq!(presses.touch_move(page_press(2), 1.0, 0.0), Some((6, 5)));
     }
 
     #[test]

@@ -975,17 +975,64 @@ describe("installWindowDrag", () => {
     finger(el("title"), "pointermove", 49_001, { screenX: 30, screenY: 0 });
     await shell.flush();
     expect(shell.window).toEqual({ x: 30, y: 0 });
-    // Over a second later, the mouse presses a header control.
+    // Over a second later, the mouse presses a header control: the shell
+    // hears of that press, however late, and it ends the finger's drag.
     winDown(el("action"), 50_500);
     const page = bridge.touchDrag.mock.calls[0]?.[0].page;
-    expect(bridge.touchEnd.mock.calls).toEqual([[{ page, seq: 1 }, null]]);
+    expect(bridge.reportPress.mock.calls).toEqual([[{ page, seq: 2 }, true]]);
     // The finger still on the glass can no longer move the window.
     finger(el("title"), "pointermove", 50_501, { screenX: 80, screenY: 0 });
     finger(el("title"), "pointerup", 50_502, { screenX: 80, screenY: 0 });
     await shell.flush();
     expect(shell.window).toEqual({ x: 30, y: 0 });
     expect(bridge.touchMove).toHaveBeenCalledTimes(1);
+    expect(bridge.touchEnd).not.toHaveBeenCalled();
+    // Only the press right after a finger goes whatever its age.
+    winUp(el("action"), 50_600);
+    winDown(el("action"), 50_700);
+    expect(bridge.reportPress).toHaveBeenCalledTimes(1);
+    stop();
+  });
+
+  /*
+   * GPT round 5: a finger drags for over a second and lifts with a move
+   * still on its way, then a header control is pressed after the page's
+   * reporting window. The shell hears of that press, and nothing of the
+   * finger's lands after it, in whatever order the calls reach the shell.
+   */
+  it("lets nothing of a lifted finger land after a newer press, past the reporting window (Windows)", async () => {
+    freezeClocks();
+    const el = renderShell();
+    const bridge = fakeBridge();
+    const shell = touchShell(bridge);
+    const stop = installWindowDrag(bridge, "windows");
+    finger(el("title"), "pointerdown", 49_000, { screenX: 0, screenY: 0 });
+    await shell.let("start");
+    finger(el("title"), "pointermove", 49_200, { screenX: 30, screenY: 0 });
+    finger(el("title"), "pointerup", 50_500, { screenX: 45, screenY: 0 });
+    winDown(el("action"), 50_600);
+    const page = bridge.touchDrag.mock.calls[0]?.[0].page;
+    expect(bridge.reportPress.mock.calls).toEqual([[{ page, seq: 2 }, true]]);
+    // The newer press reaches the shell first; the finger's lift and its
+    // last move come after it and move nothing.
+    await shell.let("press");
+    await shell.let("end");
+    await shell.let("move");
+    expect(shell.window).toEqual({ x: 0, y: 0 });
+
+    // Lifted while its request is still on its way, then the control: the
+    // lift that was waiting for the request never goes.
+    freezeClocks(1_000_000, 50_800);
+    finger(el("title"), "pointerdown", 50_700, { screenX: 0, screenY: 0 });
+    finger(el("title"), "pointermove", 50_710, { screenX: 30, screenY: 0 });
+    finger(el("title"), "pointerup", 50_720, { screenX: 30, screenY: 0 });
+    winDown(el("action"), 50_730);
+    expect(bridge.touchDrag).toHaveBeenCalledTimes(2);
+    expect(bridge.reportPress.mock.calls.at(-1)).toEqual([{ page, seq: 4 }, true]);
+    await shell.flush();
     expect(bridge.touchEnd).toHaveBeenCalledTimes(1);
+    expect(bridge.touchMove).toHaveBeenCalledTimes(1);
+    expect(shell.window).toEqual({ x: 0, y: 0 });
     stop();
   });
 
