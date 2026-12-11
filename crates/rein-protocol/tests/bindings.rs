@@ -12,7 +12,7 @@ use rein_protocol::connect::{
     ConnectErrorBody, ConnectMeResponse, ConnectSessionTokens, ConnectUser, DeviceApproval,
     DeviceGrantApproveRequest, DeviceGrantApproveResponse, DeviceGrantLookupRequest,
     DeviceGrantLookupResponse, DeviceGrantPollResponse, DeviceGrantStartResponse,
-    DeviceRenameRequest, LoginCompleteRequest, LoginCompleteResponse, LoginStartRequest,
+    DeviceRenameRequest, LibrarySyncRequest, LibrarySyncResponse, LoginCompleteRequest, LoginCompleteResponse, LoginStartRequest,
     LoginStartResponse, LogoutRequest, MachineHost, MachineHostEnabledUpdate, MachineHostInput,
     MachineHostsUpdate, MachineSummary, PairingClaimRequest, PairingClaimResponse,
     PairingCreateRequest, PairingCreateResponse, PairingInfo, PairingPayload, PresenceUpdate,
@@ -94,6 +94,8 @@ fn export_typescript_bindings() {
     DeviceGrantLookupResponse::export_all_to(&dir).expect("export device grant lookup response");
     DeviceApproval::export_all_to(&dir).expect("export device approval");
     AccountSettingsRequest::export_all_to(&dir).expect("export account settings request");
+    LibrarySyncRequest::export_all_to(&dir).expect("export library sync request");
+    LibrarySyncResponse::export_all_to(&dir).expect("export library sync response");
     DeviceGrantApproveResponse::export_all_to(&dir).expect("export device grant approve");
     DeviceGrantPollResponse::export_all_to(&dir).expect("export device grant poll");
     DeviceGrantStartResponse::export_all_to(&dir).expect("export device grant start");

@@ -715,6 +715,13 @@ pub struct SkillSyncPushResponse {
     pub etag: Option<String>,
     /// Server time, so clients can spot a badly skewed clock.
     pub server_time: DateTime<Utc>,
+    /// Whether this relay stores on/off choices (ADR-135). A relay from
+    /// before them leaves it out and drops every entry's `enabled`, so a
+    /// daemon keeps its choices waiting to be sent until a relay that says
+    /// so has them.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[ts(as = "Option<bool>", optional)]
+    pub enablement: bool,
 }
 
 /// Pull request body.
@@ -750,6 +757,13 @@ pub struct SkillSyncPullResponse {
     pub etag: Option<String>,
     /// Server time.
     pub server_time: DateTime<Utc>,
+    /// Whether this relay stores on/off choices (ADR-135). A relay from
+    /// before them leaves it out and drops every entry's `enabled`, so a
+    /// daemon keeps its choices waiting to be sent until a relay that says
+    /// so has them.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[ts(as = "Option<bool>", optional)]
+    pub enablement: bool,
 }
 
 #[cfg(test)]

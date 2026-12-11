@@ -159,6 +159,7 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/devices/{id}", delete(revoke_device))
         .route("/v1/devices/{id}/approve", post(approve_waiting_device))
         .route("/v1/account/settings", put(put_account_settings))
+        .route("/v1/me/library-sync", put(put_library_sync))
         .route("/v1/push/devices", put(register_push_device))
         .route("/v1/push/devices/{id}", delete(deregister_push_device))
         .route("/v1/push/status", get(push_status))
@@ -1649,7 +1650,7 @@ async fn me(State(state): State<AppState>, authed: Authed) -> Result<Json<Connec
         devices,
         waiting,
         require_device_approval: state.store.require_device_approval(authed.user.id).await?,
-        library_sync: authed.user.library_sync,
+        library_sync: Some(authed.user.library_sync),
     }))
 }
 
@@ -1689,20 +1690,10 @@ async fn put_account_settings(
     Json(request): Json<rein_protocol::AccountSettingsRequest>,
 ) -> Result<StatusCode> {
     require_app_device(&authed)?;
-    if let Some(on) = request.require_device_approval {
-        state
-            .store
-            .set_require_device_approval(authed.user.id, on)
-            .await?;
-    }
-    if let Some(on) = request.library_sync {
-        state.store.set_library_sync(authed.user.id, on).await?;
-        // Every machine re-syncs now: on, they catch up at once; off, their
-        // next pull is refused and their status says sync is off.
-        for kind in LibrarySyncKind::ALL {
-            announce_library_change(&state, authed.user.id, None, kind, None, Some(on));
-        }
-    }
+    state
+        .store
+        .set_require_device_approval(authed.user.id, request.require_device_approval)
+        .await?;
     state
         .store
         .audit(
@@ -1716,6 +1707,39 @@ async fn put_account_settings(
         .await
         .ok();
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// `PUT /v1/me/library-sync`: the account's "Sync skills and MCP servers"
+/// switch (ADR-135). Its own endpoint, writing only that column, so an app
+/// with a stale view of another setting can never change it by flipping
+/// this one. The answer carries the stored value: an app treats the write
+/// as done only when it reads it back.
+async fn put_library_sync(
+    State(state): State<AppState>,
+    authed: Authed,
+    Json(request): Json<rein_protocol::LibrarySyncRequest>,
+) -> Result<Json<rein_protocol::LibrarySyncResponse>> {
+    require_app_device(&authed)?;
+    let on = request.library_sync;
+    state.store.set_library_sync(authed.user.id, on).await?;
+    // Every machine hears it now: on, they catch up at once; off, they stop
+    // before their next request and their status says sync is off.
+    for kind in LibrarySyncKind::ALL {
+        announce_library_change(&state, authed.user.id, None, kind, None, Some(on));
+    }
+    state
+        .store
+        .audit(
+            Some(authed.user.id),
+            Some(authed.device.id),
+            "account.library_sync",
+            None,
+            None,
+            serde_json::json!({ "library_sync": on }),
+        )
+        .await
+        .ok();
+    Ok(Json(rein_protocol::LibrarySyncResponse { library_sync: on }))
 }
 
 /// `DELETE /v1/me`: deletes the caller's account and everything Connect keeps
@@ -2633,6 +2657,8 @@ async fn skills_push(
         conflicts: user_conflicts(&state, authed.user.id).await?,
         etag,
         server_time: Utc::now(),
+        // Every entry's on/off choice was decided above.
+        enablement: true,
     };
     Ok(Json(response))
 }
@@ -2865,6 +2891,7 @@ async fn skills_pull(
         conflicts: user_conflicts(&state, authed.user.id).await?,
         etag: pull_cursor.map(|seq| seq.to_string()),
         server_time: Utc::now(),
+        enablement: true,
     };
     Ok(Json(response))
 }

@@ -600,14 +600,12 @@ pub struct ConnectMeResponse {
     #[ts(as = "Option<bool>", optional)]
     pub require_device_approval: bool,
     /// The account's "Sync skills and MCP servers" switch (ADR-135), on by
-    /// default. Absent from older relays, which always sync.
-    #[serde(default = "library_sync_default")]
-    #[ts(as = "Option<bool>", optional)]
-    pub library_sync: bool,
-}
-
-fn library_sync_default() -> bool {
-    true
+    /// default. Its presence is how a relay says it has the switch: one
+    /// that predates it leaves it out, always syncs, and cannot store a
+    /// change, so an app offers the switch only when it is here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub library_sync: Option<bool>,
 }
 
 /// A device waiting for another device of the account to approve it
@@ -624,18 +622,29 @@ pub struct DeviceApproval {
     pub expires_at: DateTime<Utc>,
 }
 
-/// `PUT /v1/account/settings` (ADR-121, ADR-135). Each field is changed
-/// only when present.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+/// `PUT /v1/account/settings` (ADR-121).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct AccountSettingsRequest {
     /// Ask for new devices to be approved by an existing one.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub require_device_approval: Option<bool>,
+    pub require_device_approval: bool,
+}
+
+/// `PUT /v1/me/library-sync` (ADR-135): the account's "Sync skills and MCP
+/// servers" switch, on its own, so writing it can never touch another
+/// account setting.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct LibrarySyncRequest {
     /// Sync skills and MCP servers between the account's machines.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub library_sync: Option<bool>,
+    pub library_sync: bool,
+}
+
+/// What `PUT /v1/me/library-sync` stored. Only a relay that has the switch
+/// answers with this body, so the app treats a write as confirmed only
+/// when it reads it back here.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct LibrarySyncResponse {
+    /// The switch as rein-connect now has it.
+    pub library_sync: bool,
 }
 
 /// Whether a machine host is the primary OS or a WSL distribution.

@@ -704,7 +704,11 @@ async fn a_push_is_announced_to_the_other_machines_and_on_off_syncs() {
             enabled: None,
         }],
     };
-    let _: SkillSyncPushResponse = a.post("/v1/skills/sync/push", &old_daemon).await;
+    let answer: SkillSyncPushResponse = a.post("/v1/skills/sync/push", &old_daemon).await;
+    assert!(
+        answer.enablement,
+        "the relay says it stores on/off choices, so a daemon may stop sending them"
+    );
     let (rows, _) = state.store.skill_pull(a.actor.user_id, None).await.unwrap();
     assert!(rows[0].enablement_json.is_some(), "the choice is kept");
     // A stale choice does not win either.
@@ -760,19 +764,46 @@ async fn a_push_is_announced_to_the_other_machines_and_on_off_syncs() {
         .await
         .unwrap();
 
-    // 5. The account switch: off is announced to every daemon, and sync is
-    // refused until it is on again.
+    // 5. The account switch, on its own endpoint: off is announced to every
+    // daemon, and sync is refused until it is on again. It never touches
+    // the approval setting, whatever the app last read of it.
     let (status, _) = send(
         &state,
         request_with(
             Method::PUT,
             "/v1/account/settings",
             &app,
-            serde_json::json!({"library_sync": false}),
+            serde_json::json!({"require_device_approval": true}),
         ),
     )
     .await;
     assert_eq!(status, StatusCode::NO_CONTENT);
+    let (_, me) = send(&state, request(Method::GET, "/v1/me", &app, None)).await;
+    assert_eq!(me["library_sync"], true, "the relay says it has the switch");
+    // A daemon cannot move it.
+    let (status, _) = send(
+        &state,
+        request_with(
+            Method::PUT,
+            "/v1/me/library-sync",
+            &b.actor,
+            serde_json::json!({"library_sync": false}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, body) = send(
+        &state,
+        request_with(
+            Method::PUT,
+            "/v1/me/library-sync",
+            &app,
+            serde_json::json!({"library_sync": false}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["library_sync"], false, "the answer carries what was stored");
     for rx in [&mut a_rx, &mut b_rx] {
         assert!(matches!(
             notice(rx).await,
@@ -796,20 +827,39 @@ async fn a_push_is_announced_to_the_other_machines_and_on_off_syncs() {
     assert_eq!(body["code"], rein_protocol::LIBRARY_SYNC_OFF);
     let (_, me) = send(&state, request(Method::GET, "/v1/me", &app, None)).await;
     assert_eq!(me["library_sync"], false);
+    assert_eq!(
+        me["require_device_approval"], true,
+        "the switch never changes device approval"
+    );
+    // The account settings body has no switch: a write there cannot carry
+    // one, and one that tries is refused rather than half applied.
     let (status, _) = send(
         &state,
         request_with(
             Method::PUT,
             "/v1/account/settings",
             &app,
-            // As the app sends it: the approval setting rides along, so
-            // a relay from before this switch still takes the request.
-            serde_json::json!({"library_sync": true, "require_device_approval": false}),
+            serde_json::json!({"library_sync": true}),
         ),
     )
     .await;
-    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert!(status.is_client_error(), "got {status}");
+    let (_, me) = send(&state, request(Method::GET, "/v1/me", &app, None)).await;
+    assert_eq!(me["library_sync"], false);
+    assert_eq!(me["require_device_approval"], true);
+    let (status, body) = send(
+        &state,
+        request_with(
+            Method::PUT,
+            "/v1/me/library-sync",
+            &app,
+            serde_json::json!({"library_sync": true}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["library_sync"], true);
     let (_, me) = send(&state, request(Method::GET, "/v1/me", &app, None)).await;
     assert_eq!(me["library_sync"], true);
-    assert_eq!(me["require_device_approval"], serde_json::Value::Null);
+    assert_eq!(me["require_device_approval"], true);
 }

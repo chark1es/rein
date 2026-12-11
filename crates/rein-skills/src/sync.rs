@@ -43,6 +43,16 @@ const BLOCKED_KEY: &str = "sync_blocked";
 /// forever, so the first sync after the upgrade reads them all once more.
 pub const ENABLEMENT_READ_KEY: &str = "sync_enablement_read";
 
+/// The `skill_state` key set while the relay says it does not store on/off
+/// choices (a relay from before ADR-135). Choices made meanwhile wait here:
+/// they are not marked sent, and go out once a relay that stores them
+/// answers.
+pub const RELAY_WITHOUT_ENABLEMENT_KEY: &str = "sync_relay_without_enablement";
+
+/// Prefix of a pushed fingerprint that covers content only: the relay that
+/// took the push dropped the on/off choices ([`pushed_fingerprint`]).
+const CONTENT_ONLY: &str = "content:";
+
 /// The small API the daemon implements on top of its connect client.
 #[async_trait]
 pub trait SkillSyncApi: Send + Sync {
@@ -80,6 +90,13 @@ pub struct SyncReport {
     pub applied: Vec<String>,
     /// Skill ids whose on/off choice came from another machine.
     pub switched: Vec<String>,
+    /// Whether the relay holds this machine's on/off choices after the
+    /// sync: it stored the ones just pushed, or already had them. False
+    /// while every relay answering said it drops them.
+    pub choices_on_relay: bool,
+    /// The relay now stores on/off choices where it did not before: the
+    /// choices that waited go out with the next sync, which should run now.
+    pub resend_choices: bool,
 }
 
 /// A skill the secret scanner kept on this machine.
@@ -185,6 +202,12 @@ pub struct Prepared {
     /// Read every on/off choice on the relay once more, from the start
     /// (see [`ENABLEMENT_READ_KEY`]).
     pub replay_enablement: bool,
+    /// The last relay answer said it drops on/off choices
+    /// ([`RELAY_WITHOUT_ENABLEMENT_KEY`]).
+    pub relay_without_enablement: bool,
+    /// Whether the relay had this machine's choices before this sync (the
+    /// recorded push covered them).
+    pub choices_were_on_relay: bool,
 }
 
 /// A digest of what a push of these rows carries: id, local revision,
@@ -218,10 +241,29 @@ pub async fn prepare(
 ) -> Result<Prepared, SkillError> {
     let stamps = registry.sync_stamps().await?;
     let fingerprint = fingerprint_of(&stamps);
-    let push = match push {
-        Push::Always => true,
-        Push::Never => false,
-        Push::IfChangedFrom(pushed) => pushed.as_deref() != Some(fingerprint.as_str()),
+    let relay_without_enablement = registry
+        .state(RELAY_WITHOUT_ENABLEMENT_KEY)
+        .await?
+        .is_some();
+    let (push, choices_were_on_relay) = match push {
+        Push::Always => (true, true),
+        Push::Never => (false, true),
+        Push::IfChangedFrom(pushed) => {
+            let choices_were_on_relay = !pushed
+                .as_deref()
+                .is_some_and(|pushed| pushed.starts_with(CONTENT_ONLY));
+            // A relay that drops choices is sent content changes only, so a
+            // switch does not send every bundle again to be dropped again.
+            let current = if relay_without_enablement {
+                content_only_fingerprint(&stamps)
+            } else {
+                fingerprint.clone()
+            };
+            (
+                pushed.as_deref() != Some(current.as_str()),
+                choices_were_on_relay,
+            )
+        }
     };
     let (entries, blocked) = if push {
         let built = build_entries(registry, machine_id).await?;
@@ -254,7 +296,27 @@ pub async fn prepare(
         cursor,
         blocked,
         replay_enablement,
+        relay_without_enablement,
+        choices_were_on_relay,
     })
+}
+
+/// [`fingerprint_of`] without the on/off choices, marked as such: what a
+/// relay that drops them holds.
+fn content_only_fingerprint(stamps: &BTreeMap<String, SyncStamp>) -> String {
+    let content: BTreeMap<String, SyncStamp> = stamps
+        .iter()
+        .map(|(id, stamp)| {
+            (
+                id.clone(),
+                SyncStamp {
+                    enabled_at: None,
+                    ..stamp.clone()
+                },
+            )
+        })
+        .collect();
+    format!("{CONTENT_ONLY}{}", fingerprint_of(&content))
 }
 
 /// What the relay holds of this registry after a sync, as the fingerprint
@@ -267,11 +329,16 @@ pub async fn prepare(
 /// network call was out is neither, so the fingerprint differs from the
 /// registry's and the next sync pushes it: a switch made during a content
 /// pull, or an edit made during an on/off pull, is never marked as sent.
+///
+/// When the relay does not hold the choices (`choices_on_relay` false: it
+/// dropped them, or never had them), only content is recorded, so every
+/// choice is still unsent once a relay that stores them answers.
 pub fn pushed_fingerprint(
     prepared: &Prepared,
     now: &BTreeMap<String, SyncStamp>,
     applied: &[String],
     switched: &[String],
+    choices_on_relay: bool,
 ) -> String {
     let ids: std::collections::BTreeSet<&String> =
         prepared.stamps.keys().chain(now.keys()).collect();
@@ -294,7 +361,11 @@ pub fn pushed_fingerprint(
             },
         );
     }
-    fingerprint_of(&known)
+    if choices_on_relay {
+        fingerprint_of(&known)
+    } else {
+        content_only_fingerprint(&known)
+    }
 }
 
 /// What the relay answered.
@@ -313,11 +384,24 @@ pub struct Exchanged {
 
 /// Step 2, without any lock: only network I/O. Pushes the snapshot when it
 /// says so, then pulls.
+///
+/// `still_on` is asked right before each request, with nothing awaited in
+/// between: the account's sync switch going off while the sync prepared
+/// (ADR-135) ends it as [`SkillError::SyncOff`] before anything leaves.
 pub async fn exchange(
     api: &dyn SkillSyncApi,
     prepared: &Prepared,
+    still_on: &(dyn Fn() -> bool + Sync),
 ) -> Result<Exchanged, SkillError> {
+    let go = || {
+        if still_on() {
+            Ok(())
+        } else {
+            Err(SkillError::SyncOff)
+        }
+    };
     let answer = if prepared.push {
+        go()?;
         api.push(SkillSyncPush {
             entries: prepared.entries.clone(),
         })
@@ -329,14 +413,17 @@ pub async fn exchange(
             conflicts: Vec::new(),
             etag: None,
             server_time: Utc::now(),
+            enablement: false,
         }
     };
+    go()?;
     let pull = api
         .pull(SkillSyncPull {
             since: prepared.cursor.clone(),
         })
         .await?;
     let replay = if prepared.replay_enablement {
+        go()?;
         Some(api.pull(SkillSyncPull { since: None }).await?)
     } else {
         None
@@ -361,8 +448,27 @@ pub async fn finish(
     exchanged: Exchanged,
 ) -> Result<SyncReport, SkillError> {
     let Exchanged {
-        push, pull, replay, ..
+        push,
+        pull,
+        replay,
+        pushed,
     } = exchanged;
+    // What the relay does with on/off choices, as it said this time. The
+    // pull always runs, so it always says.
+    let relay_stores_choices = pull.enablement || (pushed && push.enablement);
+    let choices_on_relay = if pushed {
+        push.enablement
+    } else {
+        prepared.choices_were_on_relay
+    };
+    if relay_stores_choices {
+        registry.remove_state(RELAY_WITHOUT_ENABLEMENT_KEY).await?;
+    } else {
+        registry
+            .set_state(RELAY_WITHOUT_ENABLEMENT_KEY, "1")
+            .await?;
+    }
+    let resend_choices = relay_stores_choices && !choices_on_relay;
     let accepted = push.accepted.len() as u32;
     let rejected = push.rejected.len() as u32;
 
@@ -479,6 +585,8 @@ pub async fn finish(
         },
         applied,
         switched,
+        choices_on_relay,
+        resend_choices,
     })
 }
 
@@ -498,7 +606,7 @@ pub async fn sync_now(
         if push { Push::Always } else { Push::Never },
     )
     .await?;
-    let exchanged = exchange(api, &prepared).await?;
+    let exchanged = exchange(api, &prepared, &|| true).await?;
     finish(registry, machine_id, &prepared, exchanged).await
 }
 
@@ -691,6 +799,7 @@ mod tests {
                 .collect();
             pushed.extend(request.entries);
             Ok(SkillSyncPushResponse {
+                enablement: true,
                 accepted,
                 rejected: Vec::new(),
                 conflicts: Vec::new(),
@@ -723,6 +832,7 @@ mod tests {
 
     fn empty_pull() -> SkillSyncPullResponse {
         SkillSyncPullResponse {
+            enablement: true,
             entries: Vec::new(),
             conflicts: Vec::new(),
             etag: Some("etag-1".into()),

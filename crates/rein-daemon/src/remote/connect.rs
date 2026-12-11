@@ -1466,7 +1466,7 @@ impl rein_skills::SkillSyncApi for ConnectClient {
     async fn library_sync(&self) -> std::result::Result<bool, rein_skills::SkillError> {
         self.me()
             .await
-            .map(|me| me.library_sync)
+            .map(|me| me.library_sync.unwrap_or(true))
             .map_err(|error| skill_sync_error(&error))
     }
 

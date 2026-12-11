@@ -73,6 +73,11 @@ impl Disk {
     }
 }
 
+/// The `skill_state` key holding the harnesses detected at the last pass,
+/// so a harness that comes back is noticed
+/// ([`SkillsService::follow_returned_harnesses_locked`]).
+const DETECTED_HARNESSES_KEY: &str = "detected_harnesses";
+
 fn path_key(path: &Path) -> String {
     path.display().to_string()
 }
@@ -124,6 +129,23 @@ impl SkillsService {
     /// Reads every root, rein's placements and the skills.sh lock file.
     pub(crate) async fn disk(&self) -> Result<Disk, SkillError> {
         let mut entries = Vec::new();
+        let placements: HashMap<String, PlacementRow> = self
+            .registry
+            .placements(&self.machine_id)
+            .await?
+            .into_iter()
+            .map(|row| (row.path.clone(), row))
+            .collect();
+        // Without the executable bit, what a folder is compared with: the
+        // registry's skills and what rein put or saw in each folder.
+        let known = if self.exec_bits {
+            None
+        } else {
+            Some((
+                self.registry.list().await?,
+                self.registry.folders_seen(&self.machine_id).await?,
+            ))
+        };
         for root in self.roots() {
             let Ok(read) = std::fs::read_dir(&root.path) else {
                 continue;
@@ -146,7 +168,15 @@ impl SkillsService {
                     continue;
                 };
                 let (name, version) = match model::read_bundle(&path) {
-                    Ok(bundle) => (bundle.manifest.name.clone(), Some(bundle.version())),
+                    Ok(bundle) => {
+                        let mut version = bundle.version();
+                        if let Some((records, seen)) = &known {
+                            version = self
+                                .platform_version(&bundle, version, &path, records, seen, &placements)
+                                .await;
+                        }
+                        (bundle.manifest.name.clone(), Some(version))
+                    }
                     Err(error) => {
                         tracing::debug!(path = %path.display(), %error, "could not read a skill folder");
                         (dir.clone(), None)
@@ -170,13 +200,6 @@ impl SkillsService {
                 });
             }
         }
-        let placements = self
-            .registry
-            .placements(&self.machine_id)
-            .await?
-            .into_iter()
-            .map(|row| (row.path.clone(), row))
-            .collect();
         let lock = self
             .skills_sh_lock
             .as_deref()
@@ -187,6 +210,56 @@ impl SkillsService {
             placements,
             lock,
         })
+    }
+
+    /// The version a folder holds on a platform without the executable bit
+    /// (Windows): every file reads back non-executable, so a folder holding
+    /// a version with an executable file would read as a version nobody
+    /// made, and be picked up as a local edit and sent back without the
+    /// bit. Instead it is the version it matches with the bit aside, among
+    /// the registry's for that name and what rein placed or saw there.
+    async fn platform_version(
+        &self,
+        bundle: &SkillBundle,
+        read: String,
+        path: &Path,
+        records: &[SkillRecord],
+        seen: &HashMap<String, (String, String)>,
+        placements: &HashMap<String, PlacementRow>,
+    ) -> String {
+        let key = path_key(path);
+        let record = records
+            .iter()
+            .find(|record| record.name == bundle.manifest.name);
+        let mut candidates: Vec<&String> = Vec::new();
+        candidates.extend(record.map(|record| &record.version));
+        candidates.extend(placements.get(&key).map(|row| &row.version));
+        candidates.extend(seen.get(&key).map(|(_, version)| version));
+        for candidate in candidates {
+            if *candidate == read {
+                return read;
+            }
+            let matches = match record.filter(|record| record.version == *candidate) {
+                Some(record) => model::same_files_ignoring_exec(&record.manifest, &bundle.manifest),
+                None => self.registry.bundle(candidate).await.is_ok_and(|known| {
+                    model::same_files_ignoring_exec(&known.manifest, &bundle.manifest)
+                }),
+            };
+            if matches {
+                return candidate.clone();
+            }
+        }
+        read
+    }
+
+    /// Whether a folder rein just wrote reads back as `version`, the
+    /// executable bit aside where the platform has none.
+    fn reads_back_as(&self, path: &Path, version: &SkillBundle) -> bool {
+        match model::read_bundle(path) {
+            Ok(read) if self.exec_bits => read.version() == version.version(),
+            Ok(read) => model::same_files_ignoring_exec(&read.manifest, &version.manifest),
+            Err(_) => false,
+        }
     }
 
     /// The canonical path of a skill's folder in the shared root.
@@ -290,6 +363,7 @@ impl SkillsService {
     /// The caller holds the folder lock.
     pub(crate) async fn reconcile_all_locked(&self) -> Result<bool, SkillError> {
         let mut changed = false;
+        self.follow_returned_harnesses_locked().await?;
         let disk = self.disk().await?;
         changed |= self.migrate_locked(&disk).await?;
         if !self.managed().await? {
@@ -304,6 +378,71 @@ impl SkillsService {
             }
         }
         Ok(changed)
+    }
+
+    /// A harness that is back (reinstalled since the last pass) takes the
+    /// shared on/off choices (ADR-135). While it was gone, choices other
+    /// machines made for it were remembered but not applied to its rows, and
+    /// an existing row is never re-initialised, so without this it would
+    /// come back as it was before it left. The first pass after an upgrade
+    /// only records what is here.
+    pub(crate) async fn follow_returned_harnesses_locked(&self) -> Result<(), SkillError> {
+        let detected: BTreeSet<&'static str> = self
+            .detected()
+            .into_iter()
+            .map(HarnessKind::slug)
+            .collect();
+        let before: Option<BTreeSet<String>> = self
+            .registry
+            .state(DETECTED_HARNESSES_KEY)
+            .await?
+            .and_then(|json| serde_json::from_str(&json).ok());
+        let returned: Vec<HarnessKind> = match &before {
+            Some(before) => self
+                .detected()
+                .into_iter()
+                .filter(|harness| !before.contains(harness.slug()))
+                .collect(),
+            None => Vec::new(),
+        };
+        if !returned.is_empty() {
+            let installs = self.registry.installs(&self.machine_id).await?;
+            let now = Utc::now();
+            for (skill_id, choice) in self.registry.enablements().await? {
+                let mut turned_on = false;
+                for harness in &returned {
+                    let Some(on) = choice.harnesses.get(harness.slug()).copied() else {
+                        continue;
+                    };
+                    let current = installs
+                        .iter()
+                        .find(|row| row.skill_id == skill_id && row.harness == *harness)
+                        .map(|row| row.enabled);
+                    // No row yet: the row's first pass starts it as the
+                    // choice says.
+                    if current.is_none() || current == Some(on) {
+                        continue;
+                    }
+                    turned_on |= on;
+                    self.registry
+                        .set_install(&skill_id, *harness, &self.machine_id, "", on, now)
+                        .await?;
+                }
+                if turned_on {
+                    for (name, path) in self.restore_hidden_locked(&skill_id).await? {
+                        let _ = self.notify.send(crate::SkillNotice::FolderKept { name, path });
+                    }
+                }
+            }
+        }
+        if before.as_ref().is_none_or(|before| {
+            before.len() != detected.len() || detected.iter().any(|slug| !before.contains(*slug))
+        }) {
+            self.registry
+                .set_state(DETECTED_HARNESSES_KEY, &serde_json::to_string(&detected)?)
+                .await?;
+        }
+        Ok(())
     }
 
     /// Records copies an older rein marked, and takes stale markers out of
@@ -513,8 +652,7 @@ impl SkillsService {
                     // Recorded only when the folder now really is that
                     // version: a record ahead of the folder would let the
                     // next update write over whatever it holds.
-                    let now = model::read_bundle(&entry.path).map(|bundle| bundle.version());
-                    if now.as_ref().ok() != Some(&record.version) {
+                    if !self.reads_back_as(&entry.path, next) {
                         tracing::warn!(skill = %record.name, path = %entry.path.display(), "a skill folder did not take the synced version");
                         continue;
                     }
@@ -1913,6 +2051,7 @@ printf '[\n {"name": "%s", "status": "installed", "path": "%s"}\n]\n' "$name" "$
                 .map(|entry| (entry.skill_id.clone(), entry.version.clone()))
                 .collect();
             Ok(rein_protocol::SkillSyncPushResponse {
+                enablement: true,
                 accepted: request
                     .entries
                     .iter()
@@ -1936,6 +2075,7 @@ printf '[\n {"name": "%s", "status": "installed", "path": "%s"}\n]\n' "$name" "$
         ) -> Result<rein_protocol::SkillSyncPullResponse, SkillError> {
             self.pulls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             Ok(rein_protocol::SkillSyncPullResponse {
+                enablement: true,
                 entries: std::mem::take(&mut *self.to_pull.lock().unwrap()),
                 conflicts: Vec::new(),
                 etag: Some("e1".into()),
@@ -2675,6 +2815,7 @@ printf '[\n {"name": "%s", "status": "installed", "path": "%s"}\n]\n' "$name" "$
                 });
             }
             Ok(rein_protocol::SkillSyncPushResponse {
+                enablement: true,
                 accepted,
                 rejected: Vec::new(),
                 conflicts: Vec::new(),
@@ -2702,6 +2843,7 @@ printf '[\n {"name": "%s", "status": "installed", "path": "%s"}\n]\n' "$name" "$
                 .unwrap_or(0);
             let rows = self.rows.lock().unwrap();
             Ok(rein_protocol::SkillSyncPullResponse {
+                enablement: true,
                 entries: rows
                     .values()
                     .filter(|(_, seq)| *seq > since)
