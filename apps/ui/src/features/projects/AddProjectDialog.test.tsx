@@ -1,6 +1,14 @@
 // @vitest-environment jsdom
 
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import {
+  act,
+  cleanup,
+  fireEvent,
+  render,
+  renderHook,
+  screen,
+  waitFor,
+} from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ProjectClone } from "@/gen";
 // Starts i18n with the English catalogue, as main.tsx does in the app.
@@ -99,6 +107,15 @@ vi.mock("@/lib/store/appStore", () => ({
 
 const projectsStore = vi.hoisted(() => ({
   addProject: vi.fn(async (_source: unknown) => ({ error: "nope" }) as unknown),
+  browseDirectories: vi.fn(async (_path: string | null, _machine?: string): Promise<unknown> => ({
+    listing: {
+      path: "/code",
+      parent: null,
+      home: "/home/me",
+      entries: [],
+      git: false,
+    },
+  })),
 }));
 
 vi.mock("./store", () => ({
@@ -108,15 +125,7 @@ vi.mock("./store", () => ({
   getProjectsState: () => ({ home: "/home/me" }),
   rememberProject: vi.fn(),
   addProject: projectsStore.addProject,
-  browseDirectories: vi.fn(async () => ({
-    listing: {
-      path: "/code",
-      parent: null,
-      home: "/home/me",
-      entries: [],
-      git: false,
-    },
-  })),
+  browseDirectories: projectsStore.browseDirectories,
 }));
 
 vi.mock("./importStore", () => ({
@@ -133,7 +142,7 @@ import {
   clearPendingAdd,
   pendingAdd,
 } from "@/features/newThread/continueAfterAdd";
-import { AddProjectDialog, joinPath } from "./AddProjectDialog";
+import { AddProjectDialog, joinPath, useFolderBrowser } from "./AddProjectDialog";
 
 afterEach(() => {
   cleanup();
@@ -271,5 +280,58 @@ describe("joinPath", () => {
     expect(joinPath("C:\\Users\\me\\Github", "kubeify")).toBe("C:\\Users\\me\\Github\\kubeify");
     expect(joinPath("C:\\", "kubeify")).toBe("C:\\kubeify");
     expect(joinPath("\\\\server\\share", "repo")).toBe("\\\\server\\share\\repo");
+  });
+});
+
+describe("each computer's folders (ADR-134)", () => {
+  const listing = (path: string) => ({
+    listing: { path, parent: null, home: "/home/me", entries: [], git: false },
+  });
+  afterEach(() => {
+    projectsStore.browseDirectories.mockImplementation(async () => listing("/code"));
+  });
+
+  it("lists the chosen computer's folders, never a slower answer from the one before", async () => {
+    const answers: Record<string, (value: unknown) => void> = {};
+    projectsStore.browseDirectories.mockImplementation(
+      (path, machine) =>
+        new Promise((resolve) => {
+          answers[`${machine}\u0000${path}`] = resolve;
+        }),
+    );
+    const { result, rerender } = renderHook(
+      ({ machine }: { machine: string }) => useFolderBrowser(true, machine),
+      { initialProps: { machine: "local" } },
+    );
+    expect(projectsStore.browseDirectories).toHaveBeenLastCalledWith("~/code", "local");
+    // Another computer is chosen before the first one answered.
+    rerender({ machine: "machine:studio" });
+    expect(projectsStore.browseDirectories).toHaveBeenLastCalledWith("~/code", "machine:studio");
+    await act(async () => {
+      answers["machine:studio\u0000~/code"]?.(listing("/studio/code"));
+    });
+    expect(result.current.listing?.path).toBe("/studio/code");
+    // The first computer's late answer shows nowhere.
+    await act(async () => {
+      answers["local\u0000~/code"]?.(listing("/mac/code"));
+    });
+    expect(result.current.listing?.path).toBe("/studio/code");
+    // And a superseded answer never falls back to its home folder.
+    expect(projectsStore.browseDirectories).toHaveBeenCalledTimes(2);
+  });
+
+  it("shows no folders of the computer before while the chosen one is answering", async () => {
+    projectsStore.browseDirectories.mockImplementation(async (path, machine) =>
+      machine === "local" ? listing("/mac/code") : new Promise(() => undefined),
+    );
+    const { result, rerender } = renderHook(
+      ({ machine }: { machine: string }) => useFolderBrowser(true, machine),
+      { initialProps: { machine: "local" } },
+    );
+    await waitFor(() => expect(result.current.listing?.path).toBe("/mac/code"));
+    rerender({ machine: "machine:studio" });
+    // Nothing to add from until the studio answers, so Add cannot send a
+    // Mac folder to the studio.
+    expect(result.current.listing).toBeNull();
   });
 });
