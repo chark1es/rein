@@ -182,11 +182,14 @@ describe("AddProjectDialog clone", () => {
     fireEvent.click(screen.getByRole("button", { name: "Clone" }));
 
     await waitFor(() =>
-      expect(clones.startClone).toHaveBeenCalledWith({
-        url: "torvalds/linux",
-        parent: null,
-        folder: null,
-      }),
+      expect(clones.startClone).toHaveBeenCalledWith(
+        {
+          url: "torvalds/linux",
+          parent: null,
+          folder: null,
+        },
+        null,
+      ),
     );
     expect(await screen.findByRole("alert")).toBeDefined();
   });
@@ -206,11 +209,14 @@ describe("AddProjectDialog clone", () => {
     fireEvent.click(screen.getByRole("button", { name: "Clone" }));
 
     await waitFor(() =>
-      expect(clones.startClone).toHaveBeenCalledWith({
-        url: "acme/api",
-        parent: "/code",
-        folder: "api-copy",
-      }),
+      expect(clones.startClone).toHaveBeenCalledWith(
+        {
+          url: "acme/api",
+          parent: "/code",
+          folder: "api-copy",
+        },
+        null,
+      ),
     );
   });
 

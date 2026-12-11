@@ -32,6 +32,7 @@ import { machineName } from "@/hooks/use-inbox-input";
 import {
   closeAddProject,
   connectedMachines,
+  getState,
   moveFrontNow,
   pushToast,
   sliceFor,
@@ -292,7 +293,7 @@ export function AddProjectDialog() {
     setAdvanced(false);
     setBusy(false);
     setProblem(null);
-    void loadProjectSettings();
+    void loadProjectSettings(getState().focus);
   }, [open]);
 
   useEffect(() => {
@@ -301,7 +302,7 @@ export function AddProjectDialog() {
 
   // Clones keep going across reconnects; pick up where they are.
   useEffect(() => {
-    if (connection === "online" && localHostId) void loadClones();
+    if (connection === "online" && localHostId) void loadClones(getState().focus);
   }, [connection, localHostId]);
 
   // Another computer chosen while the dialog is open has its own clone folder.
@@ -309,7 +310,7 @@ export function AddProjectDialog() {
   useEffect(() => {
     if (!open || settingsHost.current === localHostId) return;
     settingsHost.current = localHostId;
-    void loadProjectSettings();
+    void loadProjectSettings(getState().focus);
   }, [open, localHostId]);
 
   // A finished clone closes the dialog (a toast says where it went); a
@@ -381,11 +382,16 @@ export function AddProjectDialog() {
       if (!ready) return;
       setBusy(true);
       setProblem(null);
-      const started = await startClone({
-        url,
-        parent: advanced && listing ? listing.path : null,
-        folder: advanced ? folderName : null,
-      });
+      // Cloned on the computer whose folders the dialog shows, captured now:
+      // its reply and its end stay that computer's (ADR-134).
+      const started = await startClone(
+        {
+          url,
+          parent: advanced && listing ? listing.path : null,
+          folder: advanced ? folderName : null,
+        },
+        focus,
+      );
       setBusy(false);
       if ("error" in started) setProblem(started.error);
       return;

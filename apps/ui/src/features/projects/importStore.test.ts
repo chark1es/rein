@@ -7,8 +7,9 @@ const { loadProjects } = vi.hoisted(() => ({ loadProjects: vi.fn() }));
 const local = vi.hoisted(() => ({ host: "host_local" as string | null }));
 
 vi.mock("@/lib/store/appStore", () => ({
-  getClient: () => ({ request }),
+  machineRef: (key?: string | null) => ({ machine: key ?? "local", client: { request } }),
   getState: () => ({ localHostId: local.host }),
+  sliceFor: () => ({ localHostId: local.host }),
   pushToast: vi.fn(),
 }));
 

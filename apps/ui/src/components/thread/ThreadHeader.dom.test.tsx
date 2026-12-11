@@ -14,6 +14,7 @@ vi.mock("@/lib/store/appStore", async (importOriginal) => {
 
 import { rememberProject } from "@/features/projects/store";
 import { forkThread, getState, store } from "@/lib/store/appStore";
+import { LOCAL_MACHINE } from "@/lib/store/machines";
 import { ThreadContextBar } from "./ThreadContextBar";
 import { ThreadHeader, ViewCluster } from "./ThreadHeader";
 
@@ -182,14 +183,17 @@ describe("ThreadHeader breadcrumb", () => {
   });
 
   it("names the project as the sidebar does, and a chat as Chats", () => {
-    rememberProject({
-      id: "project_1",
-      host: "host_1",
-      path: "/src/rein",
-      name: "Harness",
-      created_at: "2026-01-01T00:00:00Z",
-      git: true,
-    });
+    rememberProject(
+      {
+        id: "project_1",
+        host: "host_1",
+        path: "/src/rein",
+        name: "Harness",
+        created_at: "2026-01-01T00:00:00Z",
+        git: true,
+      },
+      LOCAL_MACHINE,
+    );
     renderHeader([turn()], { ...summary, workspace_path: "/src/rein" });
     expect(shown(".q-th-crumb .proj")).toEqual(["Harness"]);
     cleanup();

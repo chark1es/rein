@@ -17,7 +17,6 @@ import type {
   ResponseBody,
   ThreadSummary,
 } from "@/gen";
-import type { ReinClient } from "@/lib/client/client";
 import { toProtoError } from "@/lib/client/errors";
 import { type ProjectGroup, projectKey, projectName } from "@/lib/grouping";
 import { i18n } from "@/lib/i18n";
@@ -25,9 +24,8 @@ import { shelfRows } from "@/lib/inbox";
 import {
   type AppState,
   store as appStore,
-  clientFor,
-  getClient,
   getState,
+  machineRef,
   type NewThreadPlace,
   onMachineReady,
   onThreadStarted,
@@ -248,20 +246,19 @@ type ProjectRequest = Extract<
   }
 >;
 
-/** The connection of computer `key`: the front's own client, or its kept one. */
-function clientOf(key: MachineKey): ReinClient | null {
-  return key === frontKey() ? getClient() : clientFor(key);
-}
-
-async function send(request: ProjectRequest, key: MachineKey = frontKey()): Promise<ResponseBody> {
-  const client = clientOf(key);
+/**
+ * Sends a request to computer `key`, which every caller captured when its
+ * action started (ADR-134), on that computer's own client.
+ */
+async function send(request: ProjectRequest, key: MachineKey): Promise<ResponseBody> {
+  const ref = machineRef(key);
   // i18n-ignore-next-line: only reached for a computer that left between the click and the send
-  if (!client) throw new Error("That computer is no longer connected.");
-  return (await client.request(request as never)) as unknown as ResponseBody;
+  if (!ref) throw new Error("That computer is no longer connected.");
+  return (await ref.client.request(request as never)) as unknown as ResponseBody;
 }
 
 /** The daemon's own host on computer `key`, once it said hello. */
-function projectHost(key: MachineKey = frontKey()): HostId | null {
+function projectHost(key: MachineKey): HostId | null {
   const state = getState();
   if (key === frontKey()) return state.localHostId;
   return state.elsewhere[key]?.localHostId ?? null;
@@ -464,25 +461,11 @@ function syncProjects(): void {
 }
 
 /**
- * The computer whose daemon has host `host`: the one in front when it is
- * its own, else the connected one that is, else the one in front.
+ * Puts a project the daemon just registered (an add, a finished clone) in
+ * its own computer's list: `key`, the computer the add or clone ran on,
+ * never whichever is in front when it ends (ADR-134).
  */
-function machineOfOwnHost(host: HostId): MachineKey {
-  const state = getState();
-  const front = frontKey();
-  if (state.localHostId === host) return front;
-  const other = Object.entries(state.elsewhere).find(([, slice]) => slice.localHostId === host);
-  return other?.[0] ?? front;
-}
-
-/**
- * Puts a project the daemon just registered (a finished clone) in its own
- * computer's list: the one whose daemon has the project's host.
- */
-export function rememberProject(
-  project: Project,
-  key: MachineKey = machineOfOwnHost(project.host),
-): void {
+export function rememberProject(project: Project, key: MachineKey): void {
   changeProjects(key, (list) => [...list.filter((entry) => entry.id !== project.id), project]);
 }
 

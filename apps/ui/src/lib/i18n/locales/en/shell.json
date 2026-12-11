@@ -181,6 +181,10 @@
       "message": "The daemon is not connected.",
       "hint": "Wait until the status bar says online, then try again."
     },
+    "draftMoved": {
+      "message": "This draft moved to another computer.",
+      "hint": "Check which computer it starts on, then press Start again."
+    },
     "stopped": {
       "message": "The client stopped.",
       "hint": "Start it again to reconnect."

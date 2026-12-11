@@ -12,7 +12,8 @@ import type { ClientRequest, ImportProgress, ImportScan, ProtoError, ResponseBod
 import { clientProto, errorWords, toProtoError } from "@/lib/client/errors";
 import { i18n } from "@/lib/i18n";
 import { joinSentences } from "@/lib/i18n/sentences";
-import { getClient, getState, pushToast } from "@/lib/store/appStore";
+import { getState, type MachineRef, machineRef, pushToast, sliceFor } from "@/lib/store/appStore";
+import type { MachineKey } from "@/lib/store/machines";
 import { loadProjects } from "./store";
 
 export type ImportState = {
@@ -41,6 +42,25 @@ let state: ImportState = {
 };
 
 const listeners = new Set<() => void>();
+
+/**
+ * The computer the scan and its run are on (ADR-134): the Add project
+ * dialog's, captured when the scan starts. Every request and the list
+ * refresh after a run go to it, whichever computer is in front later.
+ */
+let importMachine: MachineKey | null = null;
+
+/**
+ * Captures computer `key` (the one in front when absent) for an import
+ * request, with its daemon's own host there.
+ */
+function importTarget(key: MachineKey | null | undefined): { ref: MachineRef; host: string } | null {
+  const ref = machineRef(key);
+  if (ref === null) return null;
+  importMachine = ref.machine;
+  const host = sliceFor(ref.machine)?.localHostId ?? getState().localHostId;
+  return host ? { ref, host } : null;
+}
 
 function set(patch: Partial<ImportState>): void {
   state = { ...state, ...patch };
@@ -75,6 +95,7 @@ export function resetImportStoreForTests(patch: Partial<ImportState> = {}): void
     ...patch,
   };
   wasRunning = false;
+  importMachine = null;
   for (const listener of listeners) listener();
 }
 
@@ -91,15 +112,16 @@ export function importErrorText(error: ProtoError): string {
 }
 
 /** Loads the scan and checks the projects the daemon recommends. */
-export async function loadImportScan(): Promise<void> {
-  const host = getState().localHostId;
-  if (!host) {
+export async function loadImportScan(machine?: MachineKey): Promise<void> {
+  const target = importTarget(machine);
+  if (!target) {
     set({ error: clientProto("unsupported", "noHost") });
     return;
   }
+  const { ref, host } = target;
   set({ loading: true, error: null });
   try {
-    const response = (await getClient().request({
+    const response = (await ref.client.request({
       type: "scan_session_imports",
       host,
     } as ClientRequest)) as ResponseBody;
@@ -133,10 +155,11 @@ export async function loadImportScan(): Promise<void> {
 }
 
 async function refreshStatus(): Promise<void> {
-  const host = getState().localHostId;
-  if (!host) return;
+  const target = importTarget(importMachine);
+  if (!target) return;
+  const { ref, host } = target;
   try {
-    const response = (await getClient().request({
+    const response = (await ref.client.request({
       type: "session_import_status",
       host,
     } as ClientRequest)) as ResponseBody;
@@ -179,8 +202,8 @@ function importableByKey(key: string): number {
 
 /** Starts importing the checked projects. */
 export async function startImport(): Promise<void> {
-  const host = getState().localHostId;
-  if (!host) {
+  const target = importTarget(importMachine);
+  if (!target) {
     pushToast({
       title: i18n.t("shell:projectImport.startFailed"),
       description: i18n.t("shell:errors.noHost.message"),
@@ -196,9 +219,10 @@ export async function startImport(): Promise<void> {
     });
     return;
   }
+  const { ref, host } = target;
   set({ starting: true });
   try {
-    const response = (await getClient().request({
+    const response = (await ref.client.request({
       type: "import_sessions",
       host,
       projects: state.selected,
@@ -230,7 +254,7 @@ export function applyImportEvent(progress: ImportProgress): void {
     // The imported threads arrived as ordinary journal events; refresh what
     // the dialog shows and register the newly added projects. A list asked
     // before the import ended would miss them: this one supersedes it.
-    void loadProjects(undefined, { force: true });
-    void loadImportScan();
+    void loadProjects(importMachine ?? undefined, { force: true });
+    void loadImportScan(importMachine ?? undefined);
   }
 }

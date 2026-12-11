@@ -6,11 +6,19 @@ import "@/lib/i18n";
 
 const appState = { localHostId: "host_box", ui: { addProjectOpen: false } };
 const request = vi.fn();
+/** A second computer's own connection, kept in the background. */
+const studioRequest = vi.fn();
+const front = { key: "local" };
 const openNewThread = vi.hoisted(() => vi.fn());
 
 vi.mock("@/lib/store/appStore", () => ({
   getState: () => appState,
-  getClient: () => ({ request }),
+  machineRef: (key?: string | null) => {
+    const machine = key ?? front.key;
+    return { machine, client: { request: machine === "studio" ? studioRequest : request } };
+  },
+  frontMachine: () => front.key,
+  sliceFor: (key: string) => (key === "studio" ? { localHostId: "host_studio" } : appState),
   openNewThread,
 }));
 
@@ -24,11 +32,15 @@ vi.mock("@/lib/toast", () => toasts);
 const projects = vi.hoisted(() => ({ rememberProject: vi.fn() }));
 vi.mock("./store", () => ({
   rememberProject: projects.rememberProject,
-  getProjectsState: () => ({ home: "/home/me" }),
+  getProjectsState: () => ({
+    home: "/home/me",
+    byMachine: { local: { home: "/home/me" }, studio: { home: "/Users/me" } },
+  }),
   shortPath: (path: string, home?: string | null) =>
     home && path.startsWith(`${home}/`) ? `~${path.slice(home.length)}` : path,
 }));
 
+import { emitProjectCloneFrame, setFrameMachine } from "@/lib/client/frames";
 import { beginAddThenThread, clearPendingAdd, pendingAdd } from "../newThread/continueAfterAdd";
 import {
   applyClone,
@@ -76,6 +88,8 @@ const project = {
 
 beforeEach(() => {
   vi.clearAllMocks();
+  front.key = "local";
+  setFrameMachine(null);
   appState.ui.addProjectOpen = false;
   resetCloneStoreForTests();
   clearPendingAdd();
@@ -121,6 +135,94 @@ describe("clone progress words", () => {
         }),
       ),
     ).toBe("Receiving objects · 150 MB received · No data for a while");
+  });
+});
+
+describe("a clone's computer (ADR-134)", () => {
+  const studioProject = { ...project, host: "host_studio", path: "/Users/me/rein/api" };
+
+  it("keeps a clone on the computer it was started on, whatever is in front when it answers", async () => {
+    // Add project on the Studio, then the Mac comes to the front before the
+    // daemon answers that it reused a checkout already there.
+    beginAddThenThread();
+    appState.ui.addProjectOpen = true;
+    let answer: (value: unknown) => void = () => undefined;
+    studioRequest.mockReturnValueOnce(
+      new Promise((resolve) => {
+        answer = resolve;
+      }),
+    );
+    const started = startClone({ url: "acme/api", parent: null, folder: null }, "studio");
+    front.key = "local";
+    answer({
+      type: "project_clone",
+      clone: clone({
+        host: "host_studio",
+        state: "done",
+        percent: 100,
+        reused: true,
+        project: studioProject,
+      }),
+    });
+    await started;
+    expect(studioRequest).toHaveBeenCalledWith(
+      expect.objectContaining({ type: "start_project_clone", host: "host_studio" }),
+    );
+    expect(request).not.toHaveBeenCalled();
+    // The Studio's list, never the Mac's.
+    expect(projects.rememberProject).toHaveBeenCalledWith(studioProject, "studio");
+    // The dialog shows the Mac now: no draft opens under it; the toast offers
+    // the thread on the Studio.
+    expect(getCloneState().watching).toBeNull();
+    expect(pendingAdd()?.added).toBeNull();
+    const [input] = toasts.pushToast.mock.calls.at(-1) ?? [];
+    expect(input.description).toBe(
+      "~/rein/api already held this repository, so it was added as it is.",
+    );
+    input.action.onClick();
+    expect(openNewThread).toHaveBeenCalledWith({
+      host: "host_studio",
+      workspace: studioProject.path,
+      machine: "studio",
+    });
+  });
+
+  it("hears a clone end on a computer in the background, and updates that computer", () => {
+    const studioClient = {};
+    setFrameMachine((source) => (source === studioClient ? "studio" : "local"));
+    emitProjectCloneFrame(studioClient, { clone: clone({ host: "host_studio" }) });
+    expect(toasts.progressToast).toHaveBeenCalled();
+    emitProjectCloneFrame(studioClient, {
+      clone: clone({ host: "host_studio", state: "done", percent: 100, project: studioProject }),
+    });
+    expect(projects.rememberProject).toHaveBeenCalledWith(studioProject, "studio");
+    expect(toasts.pushToast).toHaveBeenCalledWith(
+      expect.objectContaining({ title: "Added api.", variant: "success" }),
+    );
+  });
+
+  it("cancels a clone on its own computer", async () => {
+    const studioClient = {};
+    setFrameMachine(() => "studio");
+    emitProjectCloneFrame(studioClient, { clone: clone({ host: "host_studio" }) });
+    studioRequest.mockResolvedValueOnce({
+      type: "project_clone",
+      clone: clone({ host: "host_studio", state: "cancelled" }),
+    });
+    await cancelClone("cln_1");
+    expect(studioRequest).toHaveBeenCalledWith({
+      type: "cancel_project_clone",
+      host: "host_studio",
+      clone_id: "cln_1",
+    });
+    expect(request).not.toHaveBeenCalled();
+  });
+
+  it("drops a frame from a computer that is no longer connected", () => {
+    setFrameMachine(() => null);
+    emitProjectCloneFrame({}, { clone: clone({ state: "done", project }) });
+    expect(projects.rememberProject).not.toHaveBeenCalled();
+    expect(getCloneState().clones).toEqual({});
   });
 });
 
@@ -188,7 +290,7 @@ describe("background clones", () => {
   it("registers the project and says where it went once", () => {
     applyClone(clone({ state: "done", percent: 100, project }));
     applyClone(clone({ state: "done", percent: 100, project }));
-    expect(projects.rememberProject).toHaveBeenCalledWith(project);
+    expect(projects.rememberProject).toHaveBeenCalledWith(project, "local");
     expect(toasts.pushToast).toHaveBeenCalledTimes(1);
     expect(toasts.pushToast).toHaveBeenCalledWith(
       expect.objectContaining({
@@ -213,7 +315,11 @@ describe("background clones", () => {
     expect(input.action.label).toBe("Start a thread");
     expect(openNewThread).not.toHaveBeenCalled();
     input.action.onClick();
-    expect(openNewThread).toHaveBeenCalledWith({ host: "host_box", workspace: project.path });
+    expect(openNewThread).toHaveBeenCalledWith({
+      host: "host_box",
+      workspace: project.path,
+      machine: "local",
+    });
   });
 
   it("offers nothing extra when the dialog still shows the finished clone", async () => {

@@ -7,15 +7,28 @@
  * reconnecting view asks for the current list. While the Add project dialog
  * is not showing a clone, its progress lives in a toast with Cancel, the way
  * T3 Code shows clones.
+ *
+ * Every clone belongs to the computer it was started on (ADR-134), captured
+ * when the request is sent: its reply, its progress frames (delivered from
+ * every connected computer, frames.ts), the finished project, the list it
+ * joins and its toast all name that computer, never whichever is in front.
  */
 import { useSyncExternalStore } from "react";
 
 import type { ClientRequest, ProjectClone, ProjectSettings, ProtoError, ResponseBody } from "@/gen";
 import { errorWords, toProtoError } from "@/lib/client/errors";
-import { onProjectCloneFrame } from "@/lib/client/frames";
+import { frameMachine, onProjectCloneFrame } from "@/lib/client/frames";
 import { i18n } from "@/lib/i18n";
 import { joinSentences } from "@/lib/i18n/sentences";
-import { getClient, getState, openNewThread } from "@/lib/store/appStore";
+import {
+  frontMachine,
+  getState,
+  type MachineRef,
+  machineRef,
+  openNewThread,
+  sliceFor,
+} from "@/lib/store/appStore";
+import type { MachineKey } from "@/lib/store/machines";
 import { dismissToast, progressToast, pushToast } from "@/lib/toast";
 import { markAdded, pendingAdd } from "../newThread/continueAfterAdd";
 import { getProjectsState, rememberProject, shortPath } from "./store";
@@ -52,6 +65,8 @@ const announced = new Set<string>();
  * thread" in its completion toast instead of opening a draft unasked.
  */
 const forNewThread = new Set<string>();
+/** The computer each clone runs on, from its request or its first frame. */
+const cloneMachines = new Map<string, MachineKey>();
 
 function set(patch: Partial<CloneState>): void {
   state = { ...state, ...patch };
@@ -78,11 +93,28 @@ export function resetCloneStoreForTests(patch: Partial<CloneState> = {}): void {
   state = { ...INITIAL, ...patch };
   announced.clear();
   forNewThread.clear();
+  cloneMachines.clear();
   for (const listener of listeners) listener();
 }
 
-async function send(request: ClientRequest): Promise<ResponseBody> {
-  return (await getClient().request(request as never)) as unknown as ResponseBody;
+async function send(ref: MachineRef, request: ClientRequest): Promise<ResponseBody> {
+  return (await ref.client.request(request as never)) as unknown as ResponseBody;
+}
+
+/**
+ * Captures computer `key` (the one in front when absent) for a request now,
+ * with its daemon's own host there.
+ */
+function target(key?: MachineKey | null): { ref: MachineRef; host: string } | null {
+  const ref = machineRef(key);
+  if (ref === null) return null;
+  const host = sliceFor(ref.machine)?.localHostId ?? null;
+  return host ? { ref, host } : null;
+}
+
+/** The computer a clone runs on, as far as this view knows. */
+export function cloneMachine(cloneId: string): MachineKey | null {
+  return cloneMachines.get(cloneId) ?? null;
 }
 
 /** A clone failure in the active language: what happened, then what to do. */
@@ -146,17 +178,25 @@ export function cloneProgressText(clone: ProjectClone, overall = false): string 
   return parts.join(" · ");
 }
 
-/** Starts a clone; resolves with its first snapshot or the reason it could not start. */
-export async function startClone(input: {
-  url: string;
-  /** Another folder to clone into; null uses the managed folder. */
-  parent: string | null;
-  folder: string | null;
-}): Promise<{ clone: ProjectClone } | { error: string }> {
-  const host = getState().localHostId;
-  if (!host) return { error: i18n.t("sidebar:projects.noHost") };
+/**
+ * Starts a clone on computer `machine` (the Add project dialog's; the one in
+ * front when absent); resolves with its first snapshot or the reason it
+ * could not start.
+ */
+export async function startClone(
+  input: {
+    url: string;
+    /** Another folder to clone into; null uses the managed folder. */
+    parent: string | null;
+    folder: string | null;
+  },
+  machine?: MachineKey | null,
+): Promise<{ clone: ProjectClone } | { error: string }> {
+  const on = target(machine);
+  if (!on) return { error: i18n.t("sidebar:projects.noHost") };
+  const { ref, host } = on;
   try {
-    const response = await send({
+    const response = await send(ref, {
       type: "start_project_clone",
       host,
       url: input.url.trim(),
@@ -168,9 +208,13 @@ export async function startClone(input: {
       // i18n-ignore-next-line: a reply of the wrong type is a daemon bug, not a state to word
       throw new Error(`Unexpected answer \`${response.type}\`.`);
     }
-    set({ watching: response.clone.clone_id });
-    if (pendingAdd()) forNewThread.add(response.clone.clone_id);
-    applyClone(response.clone);
+    const id = response.clone.clone_id;
+    cloneMachines.set(id, ref.machine);
+    // The dialog shows the clone only while it is still on the computer the
+    // clone runs on; one that moved on hears of it in a toast instead.
+    if (frontMachine() === ref.machine) set({ watching: id });
+    if (pendingAdd()) forNewThread.add(id);
+    applyClone(response.clone, ref.machine);
     return { clone: response.clone };
   } catch (error) {
     return { error: cloneErrorText(toProtoError(error)) };
@@ -179,11 +223,12 @@ export async function startClone(input: {
 
 /** Stops a clone; the daemon removes its partial folder. */
 export async function cancelClone(cloneId: string): Promise<void> {
-  const host = getState().localHostId;
-  if (!host) return;
+  const on = target(cloneMachines.get(cloneId));
+  if (!on) return;
+  const { ref, host } = on;
   try {
-    const response = await send({ type: "cancel_project_clone", host, clone_id: cloneId });
-    if (response.type === "project_clone") applyClone(response.clone);
+    const response = await send(ref, { type: "cancel_project_clone", host, clone_id: cloneId });
+    if (response.type === "project_clone") applyClone(response.clone, ref.machine);
   } catch (error) {
     pushToast({
       title: i18n.t("dialogs:addProject.clone.cancelFailed"),
@@ -193,19 +238,20 @@ export async function cancelClone(cloneId: string): Promise<void> {
   }
 }
 
-/** Reads the clones the daemon is running, after a (re)connect. */
-export async function loadClones(): Promise<void> {
-  const host = getState().localHostId;
-  if (!host) return;
+/** Reads the clones computer `machine`'s daemon is running, after a (re)connect. */
+export async function loadClones(machine?: MachineKey | null): Promise<void> {
+  const on = target(machine);
+  if (!on) return;
+  const { ref, host } = on;
   try {
-    const response = await send({ type: "list_project_clones", host });
+    const response = await send(ref, { type: "list_project_clones", host });
     if (response.type !== "project_clones") return;
     for (const clone of response.clones) {
       // Ended before this view connected: nothing to announce.
       if (clone.state !== "running" && !state.clones[clone.clone_id]) {
         announced.add(clone.clone_id);
       }
-      applyClone(clone);
+      applyClone(clone, ref.machine);
     }
   } catch {
     // Progress is informational; the next frame or reconnect fills it in.
@@ -249,8 +295,14 @@ function syncToast(clone: ProjectClone): void {
   });
 }
 
-/** Folds one snapshot in: progress, the finished project, and what to say. */
-export function applyClone(clone: ProjectClone): void {
+/**
+ * Folds one snapshot in: progress, the finished project, and what to say.
+ * `from` is the computer it came from (a reply's or a frame's); absent, the
+ * one the clone was started on.
+ */
+export function applyClone(clone: ProjectClone, from?: MachineKey): void {
+  const machine = from ?? cloneMachines.get(clone.clone_id) ?? frontMachine();
+  cloneMachines.set(clone.clone_id, machine);
   const previous = state.clones[clone.clone_id];
   // Frames can cross a request's answer; never step back from an ending.
   if (previous && previous.state !== "running" && clone.state === "running") return;
@@ -263,10 +315,9 @@ export function applyClone(clone: ProjectClone): void {
     forNewThread.has(clone.clone_id) &&
     dialogShows(clone.clone_id)
   ) {
-    // Clone frames come from the computer in front only (frames.ts).
-    markAdded(clone.project, getState().focus);
+    markAdded(clone.project, machine);
   }
-  if (clone.project) rememberProject(clone.project);
+  if (clone.project) rememberProject(clone.project, machine);
   if (clone.state === "running") {
     syncToast(clone);
     return;
@@ -277,15 +328,14 @@ export function applyClone(clone: ProjectClone): void {
   const shown = dialogShows(clone.clone_id);
   const startsThread = forNewThread.delete(clone.clone_id);
   if (clone.state === "done" && clone.project) {
-    const home = getProjectsState().home;
+    const home = getProjectsState().byMachine[machine]?.home ?? null;
     const project = clone.project;
     // The dialog closes itself on success; the toast says where it went. A
     // clone meant for a new thread that finished in the background offers
     // to start it rather than opening the draft under whatever is on screen.
     const offer = startsThread && !shown;
-    // The clone ran on the computer in front (its frames come from no
-    // other): the draft opens there, whatever is in front by the click.
-    const machine = getState().focus;
+    // The draft opens on the computer the clone ran on, whatever is in
+    // front by the click.
     pushToast({
       title: i18n.t("dialogs:addProject.added", { name: project.name }),
       description: i18n.t(
@@ -298,11 +348,7 @@ export function applyClone(clone: ProjectClone): void {
             action: {
               label: i18n.t("dialogs:addProject.clone.startThread"),
               onClick: () =>
-                openNewThread({
-                  host: project.host,
-                  workspace: project.path,
-                  ...(machine !== null ? { machine } : {}),
-                }),
+                openNewThread({ host: project.host, workspace: project.path, machine }),
             },
           }
         : {}),
@@ -323,35 +369,52 @@ export function applyClone(clone: ProjectClone): void {
   }
 }
 
-onProjectCloneFrame((event) => applyClone(event.clone));
+// Frames come from every connected computer, each naming its own; one from
+// a computer no longer connected is dropped.
+onProjectCloneFrame((event, source) => {
+  const machine = frameMachine(source, frontMachine());
+  if (machine !== null) applyClone(event.clone, machine);
+});
 
 // ---------------------------------------------------------------------------
 // The managed folder
 // ---------------------------------------------------------------------------
 
-export async function loadProjectSettings(): Promise<void> {
-  const host = getState().localHostId;
-  if (!host) return;
+export async function loadProjectSettings(machine?: MachineKey | null): Promise<void> {
+  const on = target(machine);
+  if (!on) return;
+  const { ref, host } = on;
+  // A slower answer for a computer the dialog has since left shows nowhere.
+  const read = ++settingsReads;
   set({ settingsLoading: true, settingsError: null });
   try {
-    const response = await send({ type: "get_project_settings", host });
+    const response = await send(ref, { type: "get_project_settings", host });
+    if (read !== settingsReads) return;
     if (response.type !== "project_settings") {
       // i18n-ignore-next-line: a reply of the wrong type is a daemon bug, not a state to word
       throw new Error(`Unexpected answer \`${response.type}\`.`);
     }
     set({ settings: response.settings, settingsLoading: false });
   } catch (error) {
+    if (read !== settingsReads) return;
     set({ settingsLoading: false, settingsError: toProtoError(error) });
   }
 }
 
+/** Settings reads so far; only the latest one's answer is shown. */
+let settingsReads = 0;
+
 /** Saves the managed folder; null or empty goes back to `~/rein`. */
-export async function saveManagedRoot(root: string | null): Promise<boolean> {
-  const host = getState().localHostId;
-  if (!host) return false;
+export async function saveManagedRoot(
+  root: string | null,
+  machine?: MachineKey | null,
+): Promise<boolean> {
+  const on = target(machine);
+  if (!on) return false;
+  const { ref, host } = on;
   set({ settingsSaving: true, settingsError: null });
   try {
-    const response = await send({
+    const response = await send(ref, {
       type: "set_project_settings",
       host,
       managed_root: root?.trim() ? root.trim() : null,

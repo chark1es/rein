@@ -39,8 +39,8 @@ import { isTurnRunning } from "@/lib/agent";
 import type { ReinClient } from "@/lib/client/client";
 import { neverDispatched, outcomeUnknown } from "@/lib/client/client";
 import { createClientFromEnv, readBootConfig } from "@/lib/client/config";
-import { clientSource, toProtoError } from "@/lib/client/errors";
-import { setFrameFront } from "@/lib/client/frames";
+import { clientProto, clientSource, toProtoError } from "@/lib/client/errors";
+import { setFrameFront, setFrameMachine } from "@/lib/client/frames";
 import { pinnedDaemonKey } from "@/lib/client/secure";
 import type {
   ConnectionSnapshot,
@@ -683,9 +683,14 @@ export function openThread(threadId: ThreadId): void {
   // (ADR-115): its list and connection are already here, so the thread opens
   // with nothing dropped and nothing read again but its own log.
   const { machine, threadId: own } = splitThreadId(threadId);
-  if (machine !== null && !focusMachine(machine)) return;
-  navigate({ kind: "thread", threadId: own });
-  visitThread(own);
+  // The swap and the navigation are one move: the hosts menu's waiting
+  // choice never takes the front in between, under the thread (ADR-134).
+  const opened = asOneFrontMove(() => {
+    if (machine !== null && !focusMachine(machine)) return false;
+    navigate({ kind: "thread", threadId: own });
+    return true;
+  });
+  if (opened) visitThread(own);
 }
 
 /**
@@ -999,21 +1004,30 @@ export function openNewThread(preset?: NewThreadTarget): boolean {
   }
   const state = getState();
   let target: NewThreadTarget = preset;
+  const open = {
+    newThreadOpen: true,
+    newThreadChooserOpen: false,
+    paletteOpen: false,
+  } as const;
   if (state.focus !== null) {
     const place = draftPlaceOf(preset, state);
     if (place === null) {
       pushToast({ variant: "error", title: i18n.t("sidebar:hosts.toasts.machineGone") });
       return false;
     }
-    if (place.machine !== state.focus && !chooseNewThreadMachine(place.machine)) return false;
     target = { ...preset, host: place.host, machine: place.machine };
+    if (place.machine !== state.focus) {
+      // One transition: the computer comes to the front with the draft
+      // already bound to it and the hosts menu's choice settled (placing a
+      // new thread is a choice of computer too), so nothing in between can
+      // move the front again under the draft (ADR-134).
+      if (!moveFrontNow(place.machine, { ui: { ...open, newThreadPreset: target } })) return false;
+      writeLastNewThreadMachine(place.machine);
+      noteMachineChoice();
+      return true;
+    }
   }
-  setUi({
-    newThreadOpen: true,
-    newThreadChooserOpen: false,
-    paletteOpen: false,
-    newThreadPreset: target,
-  });
+  setUi({ ...open, newThreadPreset: target });
   return true;
 }
 
@@ -1457,6 +1471,8 @@ let started = false;
 // the computer in front; one kept in the background is read when it comes
 // to the front instead (ADR-115).
 setFrameFront((source) => source === client);
+// A frame delivered from every computer names the one it came from (ADR-134).
+setFrameMachine((source) => machineOfClient(source as ReinClient));
 let windowHooked = false;
 const clientListeners = new Set<(client: ReinClient) => void>();
 
@@ -1841,6 +1857,42 @@ export function startConnection(): void {
 
 /** Each client's computer. */
 const clientKeys = new WeakMap<ReinClient, MachineKey>();
+
+/**
+ * The connected computer `app` is the client of, or null when it is no
+ * longer one (a removed computer's late frame).
+ */
+function machineOfClient(app: ReinClient): MachineKey | null {
+  if (app === client) return getState().focus ?? clientKeys.get(app) ?? LOCAL_MACHINE;
+  const key = clientKeys.get(app);
+  return key !== undefined && background.get(key)?.client === app ? key : null;
+}
+
+/**
+ * One computer an action is about, captured when the action starts
+ * (ADR-134): its key and its own client. Everything the action sends, and
+ * everything its replies change, goes through this, never through whichever
+ * computer is in front by the time a reply comes (`getClient()`).
+ */
+export type MachineRef = { readonly machine: MachineKey; readonly client: ReinClient };
+
+/**
+ * Captures computer `key` (the one in front by default, or this device's
+ * own before any is) for an action starting now. Null when it is not
+ * connected.
+ */
+export function machineRef(key?: MachineKey | null): MachineRef | null {
+  const focus = getState().focus;
+  const machine = key ?? focus ?? LOCAL_MACHINE;
+  if (machine === (focus ?? LOCAL_MACHINE)) return { machine, client: getClient() };
+  const kept = background.get(machine)?.client;
+  return kept ? { machine, client: kept } : null;
+}
+
+/** The computer the store's own fields are now: the one in front, else this device's own. */
+export function frontMachine(state: AppState = getState()): MachineKey {
+  return state.focus ?? LOCAL_MACHINE;
+}
 const anyEventListeners = new Set<(envelope: EventEnvelope, key: MachineKey) => void>();
 
 /**
@@ -2546,9 +2598,15 @@ function settleLoadingLogs(slice: MachineSlice): MachineSlice {
  * once. False when `key` is not connected.
  *
  * The caller decides what to show: opening one of its threads navigates
- * after this returns.
+ * after this returns. `with` is applied in the same store update as the
+ * swap (ADR-134), so nothing that listens to the store ever sees the new
+ * computer in front without it (a draft bound to it, the hosts menu's
+ * choice settled).
  */
-export function focusMachine(key: MachineKey): boolean {
+export function focusMachine(
+  key: MachineKey,
+  with_: { ui?: Partial<UiState>; chosenMachine?: MachineKey | null } = {},
+): boolean {
   if (getState().focus === key) return true;
   const entry = background.get(key);
   if (!entry) return false;
@@ -2598,7 +2656,12 @@ export function focusMachine(key: MachineKey): boolean {
     elsewhere,
     focus: key,
     noComputer: false,
-    chosenMachine: state.chosenMachine === key ? null : (state.chosenMachine ?? null),
+    chosenMachine:
+      with_.chosenMachine !== undefined
+        ? with_.chosenMachine
+        : state.chosenMachine === key
+          ? null
+          : (state.chosenMachine ?? null),
     ui: {
       ...state.ui,
       selectedThreadId: rescopeThreadId(state.ui.selectedThreadId, previousKey, key),
@@ -2607,6 +2670,7 @@ export function focusMachine(key: MachineKey): boolean {
       preview: null,
       previewExpanded: false,
       newThreadOpen: false,
+      ...with_.ui,
     },
   });
   frontSettled ||= incoming.connection.status === "online";
@@ -2740,6 +2804,7 @@ export function bringMachineToFront(key: MachineKey): boolean {
   const before = getState();
   if (before.focus !== key && !background.has(key)) return false;
   writeLastNewThreadMachine(key);
+  noteMachineChoice();
   if (before.focus === key) {
     if (before.chosenMachine != null) setState({ ...before, chosenMachine: null });
     return true;
@@ -2770,7 +2835,7 @@ function settleChosenMachine(): void {
     setState({ ...state, chosenMachine: null });
     return;
   }
-  if (screenHoldsFront(state) || state.ui.addProjectOpen) return;
+  if (frontMoves > 0 || screenHoldsFront(state) || state.ui.addProjectOpen) return;
   focusMachine(chosen);
 }
 
@@ -2782,10 +2847,40 @@ function settleChosenMachine(): void {
  * computer closes with its text saved; `park` keeps either for
  * `returnToParked`. False when `key` is not connected.
  */
-export function moveFrontNow(key: MachineKey, { park = false } = {}): boolean {
+export function moveFrontNow(
+  key: MachineKey,
+  { park = false, ui }: { park?: boolean; ui?: Partial<UiState> } = {},
+): boolean {
   const before = getState();
   if (before.focus === key) return true;
-  if (!focusMachine(key)) return false;
+  // The move is one transition: the hosts menu's waiting choice is settled
+  // in it (a draft placed here is the newer choice) and does not run while
+  // the screen is still being put back.
+  return asOneFrontMove(() => {
+    if (!focusMachine(key, { ...(ui ? { ui } : {}), ...(ui ? { chosenMachine: null } : {}) })) {
+      return false;
+    }
+    afterFrontMove(before, key, park);
+    return true;
+  });
+}
+
+/**
+ * Runs a front move and what it puts on screen as one step: the hosts
+ * menu's waiting choice is looked at once, after it, never in between.
+ */
+function asOneFrontMove<T>(move: () => T): T {
+  frontMoves += 1;
+  try {
+    return move();
+  } finally {
+    frontMoves -= 1;
+    if (frontMoves === 0 && getState().chosenMachine != null) settleChosenMachine();
+  }
+}
+
+/** What a front move closes and parks: the thread on screen, a draft of the old front. */
+function afterFrontMove(before: AppState, key: MachineKey, park: boolean): void {
   // A second move while a dialog is open (its own computer choice) keeps
   // what the first one parked; only something newly closed replaces it.
   const { route, newThreadOpen, newThreadPreset, selectedThreadId } = before.ui;
@@ -2806,8 +2901,10 @@ export function moveFrontNow(key: MachineKey, { park = false } = {}): boolean {
   ) {
     parked = { draft: { ...newThreadPreset, machine: newThreadPreset.machine ?? before.focus } };
   }
-  return true;
 }
+
+/** Front moves in progress; the hosts menu's choice waits for them to end. */
+let frontMoves = 0;
 
 /** What `moveFrontNow` closed for a dialog, to open again after it. */
 let parked: { thread: string } | { draft: NewThreadTarget } | null = null;
@@ -2821,7 +2918,10 @@ export function returnToParked(): void {
   const held = parked;
   parked = null;
   const state = getState();
-  if (held === null || state.ui.route.kind !== "inbox" || state.ui.newThreadOpen) return;
+  // The start screen's own draft (opened by itself under the dialog) does
+  // not hold the screen: what was parked takes its place.
+  const drafting = state.ui.newThreadOpen && state.ui.newThreadPreset?.auto !== true;
+  if (held === null || state.ui.route.kind !== "inbox" || drafting) return;
   const inUse = state.focus;
   if ("thread" in held) {
     if (summaryOf(held.thread) === undefined) return;
@@ -2845,12 +2945,28 @@ function forgetParked(): void {
  * once, and is remembered as the computer new threads start on.
  */
 export function chooseNewThreadMachine(key: MachineKey): boolean {
-  if (!moveFrontNow(key)) return false;
-  writeLastNewThreadMachine(key);
-  // Placing a new thread is a choice of computer too: it is the one in use.
+  // Placing a new thread is a choice of computer too: it is the one in use,
+  // settled in the same transition as the move.
   const state = getState();
-  if (state.chosenMachine != null) setState({ ...state, chosenMachine: null });
+  if (state.focus === key) {
+    if (state.chosenMachine != null) setState({ ...state, chosenMachine: null });
+  } else if (!moveFrontNow(key, { ui: {} })) {
+    return false;
+  }
+  writeLastNewThreadMachine(key);
+  noteMachineChoice();
   return true;
+}
+
+/**
+ * Counts the person's explicit choices of computer (hosts menu, a draft's
+ * computer), so a thread start answering later does not override a newer
+ * one as the computer new threads start on (ADR-134).
+ */
+let machineChoices = 0;
+
+function noteMachineChoice(): void {
+  machineChoices += 1;
 }
 
 /** Test hook: every background computer goes, and the bookkeeping starts over. */
@@ -5985,6 +6101,18 @@ export type CreateThreadInput = {
   /** A chat: no project; the daemon makes its folder and ignores `workspacePath`. */
   chat?: boolean;
   /**
+   * The computer the start is for (ADR-134): a draft's own, captured with
+   * its text. `create_thread` is sent on that computer's client, never on
+   * whichever is in front; absent (a start saved before it was recorded),
+   * the one in front.
+   */
+  machine?: MachineKey;
+  /**
+   * The agent runs in a folder of its own (an ACP agent's fixed directory),
+   * so `workspacePath` is not the draft's project folder.
+   */
+  fixedWorkspace?: boolean;
+  /**
    * Leave the new-thread draft on screen until the start succeeds, and let
    * the caller handle a refusal it can recover from in place.
    */
@@ -6216,19 +6344,76 @@ export function startThread(input: CreateThreadInput): Promise<StartThreadResult
   return run;
 }
 
+/**
+ * Where a start goes (ADR-134): its draft's computer and that computer's own
+ * client, checked against the draft on screen before anything is sent. A
+ * start from a draft is refused, not sent, when that draft is no longer
+ * bound to the same computer, host and folder (it moved meanwhile), or when
+ * its computer is no longer connected. `machine` is null only while no
+ * computer is in front (a single connection), where the store's own fields
+ * are the start's.
+ */
+export function startRoute(
+  input: CreateThreadInput,
+  draft: NewThreadTarget | null,
+  state: AppState = getState(),
+): { machine: MachineKey | null; client: ReinClient } | { error: ProtoError } {
+  const moved = () => ({
+    error: clientProto("conflict", "draftMoved") as ProtoError,
+  });
+  if (state.focus === null) {
+    return { machine: null, client: getClient() };
+  }
+  const machine = input.machine ?? draft?.machine ?? state.focus;
+  // The draft view reads the front's hosts, folders and harnesses, and the
+  // start's row is put in the front's list: a start for a computer that is
+  // not in front was typed for one that has since moved away.
+  if (machine !== state.focus) return moved();
+  if (input.fromDraft && draft !== null) {
+    if ((draft.machine ?? state.focus) !== machine) return moved();
+    if (
+      !input.chat &&
+      !input.fixedWorkspace &&
+      draft.workspace !== undefined &&
+      draft.workspace !== input.workspacePath
+    ) {
+      return moved();
+    }
+  }
+  const slice = sliceFor(machine, state);
+  const ref = machineRef(machine);
+  if (!slice || ref === null) return { error: clientProto("internal", "notConnected") };
+  const ownsHost =
+    slice.localHostId === input.host ||
+    input.host in slice.hosts ||
+    slice.daemonHosts.some((entry) => entry.host_id === input.host);
+  if (!ownsHost) return moved();
+  return { machine, client: ref.client };
+}
+
 async function runStart(
   input: CreateThreadInput,
   startId: string | undefined,
 ): Promise<StartThreadResult> {
   const state = getState();
-  // A start belongs to the computer in front when it is made (ADR-115): it
-  // is asked, asked again and settled there even if another comes to the
-  // front meanwhile.
-  const key = state.focus;
-  const app = getClient();
   const keep = { keepNewThread: input.fromDraft === true };
   // The draft this start came from; another one opened meanwhile stays open.
   const draftTarget = input.fromDraft ? state.ui.newThreadPreset : null;
+  // A start belongs to its draft's computer, captured when it is made
+  // (ADR-115, ADR-134): it is asked, asked again and settled there even if
+  // another comes to the front meanwhile.
+  const route = startRoute(input, draftTarget, state);
+  if ("error" in route) {
+    pushToast({
+      variant: "error",
+      title: route.error.message,
+      ...(route.error.hint ? { description: route.error.hint } : {}),
+    });
+    return { ok: false, error: route.error };
+  }
+  const { machine: key, client: app } = route;
+  // A hosts-menu choice made while this runs is newer than this start.
+  const choicesAtStart = machineChoices;
   const tempId = `local-thread-${++localCounter}`;
   // Shown until the daemon names the thread; the prompt's own words win.
   const title = input.prompt.split("\n")[0]?.slice(0, 56) || i18n.t("sidebar:untitledThread");
@@ -6345,7 +6530,7 @@ async function runStart(
       // The next new thread starts on this computer too (ADR-115), and so
       // does this project's (ADR-134), however the draft was opened.
       if (key !== null) {
-        writeLastNewThreadMachine(key);
+        if (machineChoices === choicesAtStart) writeLastNewThreadMachine(key);
         const started: StartedThread = {
           machine: key,
           host: input.host,
