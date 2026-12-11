@@ -670,8 +670,18 @@ async fn nothing_is_sent_while_the_switch_is_off_and_another_account_starts_over
 #[tokio::test]
 async fn servers_from_before_sync_go_out_once_and_settle() {
     let relay = relay();
-    let a = machine_with(&relay, "dev-a", vec![server("github", "npx", Some(token("a")))]).await;
-    let b = machine_with(&relay, "dev-b", vec![server("github", "npx", Some(token("b")))]).await;
+    let a = machine_with(
+        &relay,
+        "dev-a",
+        vec![server("github", "npx", Some(token("a")))],
+    )
+    .await;
+    let b = machine_with(
+        &relay,
+        "dev-b",
+        vec![server("github", "npx", Some(token("b")))],
+    )
+    .await;
     a.sync.sync_now().await;
     let status = b.sync.sync_now().await;
     assert!(status.conflicts.is_empty(), "{status:?}");
@@ -681,7 +691,10 @@ async fn servers_from_before_sync_go_out_once_and_settle() {
     a.sync.sync_now().await;
     let after = relay.lock().unwrap().pushes;
     // At most one more push: A sealing B's packet for the joined server.
-    assert!(after <= pushes + 1, "{pushes} then {after}: something keeps going out");
+    assert!(
+        after <= pushes + 1,
+        "{pushes} then {after}: something keeps going out"
+    );
     assert_eq!(
         a.hub.registry().get("github").await.unwrap().unwrap().id,
         b.hub.registry().get("github").await.unwrap().unwrap().id
