@@ -16,6 +16,7 @@ const host = vi.hoisted(() => ({
 
 vi.mock("@/lib/store/appStore", () => ({
   keepMachine: () => undefined,
+  bringMachineToFront: () => false,
   focusMachine: () => false,
   releaseMachine: () => undefined,
   pushToast: (toast: { title?: string }) => host.toasts.push(toast),
@@ -24,7 +25,12 @@ vi.mock("@/lib/store/appStore", () => ({
   },
   navigate: vi.fn(),
   onConnectionReady: () => () => undefined,
-  getState: () => ({ connection: { status: "offline" }, ui: { route: { kind: "inbox" } } }),
+  getState: () => ({
+    focus: null,
+    elsewhere: {},
+    connection: { status: "offline" },
+    ui: { route: { kind: "inbox" } },
+  }),
 }));
 
 import type { MachineSummary, PairingInfo } from "@/gen";

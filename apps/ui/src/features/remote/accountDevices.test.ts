@@ -11,6 +11,7 @@ const host = vi.hoisted(() => ({
 
 vi.mock("@/lib/store/appStore", () => ({
   keepMachine: () => undefined,
+  bringMachineToFront: () => false,
   focusMachine: () => false,
   releaseMachine: () => undefined,
   pushToast: (toast: { title?: string; description?: string; variant?: string }) =>
@@ -18,7 +19,12 @@ vi.mock("@/lib/store/appStore", () => ({
   restartConnection: () => undefined,
   navigate: vi.fn(),
   onConnectionReady: () => () => undefined,
-  getState: () => ({ connection: { status: "offline" }, ui: { route: { kind: "inbox" } } }),
+  getState: () => ({
+    focus: null,
+    elsewhere: {},
+    connection: { status: "offline" },
+    ui: { route: { kind: "inbox" } },
+  }),
 }));
 
 import type { ConnectDevice } from "@/gen";

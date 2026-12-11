@@ -25,6 +25,7 @@ vi.mock("@/features/harnesses/harnessStore", async (importOriginal) => {
   return { ...actual, useHarnessVersions: () => undefined, useHarnesses: () => 0 };
 });
 
+import { loadProjects, resetProjectsForTests } from "@/features/projects/store";
 import { reloadThreadSettings, setGroupByProject } from "@/features/threads/settings";
 import type { ThreadSummary } from "@/gen";
 import { projectKey } from "@/lib/grouping";
@@ -260,6 +261,8 @@ describe("the phone inbox's sections", () => {
     ];
     seed(EVERY_SECTION);
     store.setState({ ...getState(), localHostId: "host_a" });
+    // The shell keeps every computer's projects loaded (ADR-134).
+    await loadProjects();
     setGroupByProject(true);
     render(<PhoneInbox />);
     const docs = await screen.findByRole("region", { name: /^docs/ });
@@ -268,8 +271,14 @@ describe("the phone inbox's sections", () => {
       fireEvent.click(start);
     });
     expect(getState().ui.newThreadOpen).toBe(true);
-    expect(getState().ui.newThreadPreset).toEqual({ host: "host_a", workspace: "/work/docs" });
+    expect(getState().ui.newThreadPreset).toEqual({
+      host: "host_a",
+      workspace: "/work/docs",
+      places: [{ machine: "local", host: "host_a", workspace: "/work/docs" }],
+      project: "path:/work/docs",
+    });
     daemon.projects = [];
+    resetProjectsForTests();
   });
 });
 

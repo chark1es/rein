@@ -101,6 +101,11 @@ vi.mock("@/features/projects/store", async (importOriginal) => ({
     selector({ projects: mock.projects, home: mock.home }),
 }));
 
+// The computer chip has its own test; with one computer it is the host chip.
+vi.mock("./DraftMachineChip", () => ({
+  DraftMachineChip: ({ fallback }: { fallback: unknown }) => fallback,
+}));
+
 vi.mock("@/lib/store/appStore", () => ({
   getClient: () => ({ request: mock.request }),
   getState: () => mock.state,

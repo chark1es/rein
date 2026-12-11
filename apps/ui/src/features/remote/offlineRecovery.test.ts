@@ -6,6 +6,7 @@ const host = vi.hoisted(() => ({
 
 vi.mock("@/lib/store/appStore", () => ({
   keepMachine: () => undefined,
+  bringMachineToFront: () => false,
   focusMachine: () => false,
   // With nothing else connected, the computer in front going restarts on
   // this device's own way in (ADR-115).
@@ -14,7 +15,7 @@ vi.mock("@/lib/store/appStore", () => ({
   },
   pushToast: vi.fn(),
   navigate: vi.fn(),
-  getState: () => ({ connection: { status: "offline" } }),
+  getState: () => ({ focus: null, elsewhere: {}, connection: { status: "offline" } }),
   restartConnection: () => {
     host.restarts += 1;
   },
