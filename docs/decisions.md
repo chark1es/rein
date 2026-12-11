@@ -8872,27 +8872,40 @@ neither moved the window nor lined up with the sidebar's top row.
 ### Decision
 
 - **The shell remembers the press.** In setup, on the main thread, the desktop shell installs
-  one `NSEvent` local monitor for left mouse-down and mouse-up (objc2 / objc2-app-kit, already in
-  the tree through tao). It keeps the last mouse-down on the main window, matched by identity
-  (a window number may not exist before the window is first shown), and forgets it on
-  mouse-up. A new command, `window_start_drag`, runs on the main thread and calls
-  `performWindowDragWithEvent:` with that event if the primary button is still held
+  one `NSEvent` local monitor for left mouse-down, mouse-dragged and mouse-up (objc2 /
+  objc2-app-kit, already in the tree through tao). It keeps the main window's current press
+  (`title_bar::Presses`): the mouse-down, where it landed in the view and the view's size,
+  matched to the window by identity (a window number may not exist before the window is first
+  shown), and forgets it on mouse-up. A new command, `window_start_drag`, takes the press the
+  page saw (`clientX`/`clientY` and the page's size, so the shell can scale its points whatever
+  the zoom), runs on the main thread and calls `performWindowDragWithEvent:` with the remembered
+  event only if it is that press (within 2 CSS px), the primary button is still held
   (`NSEvent.pressedMouseButtons & 1`) and the press was on the calling window; otherwise, as
-  after a quick click, it does nothing. This is the approach tinyjsapp took for the same
+  after a quick click, it does nothing. Naming the press matters: the request arrives some time
+  after it, and by then a newer press may be current (a quick click on a header, then a held
+  press on a banner's button); a request, or its retry, never drags from a press it was not
+  sent for. This is the approach tinyjsapp took for the same
   WKWebView race (tarwin/tinyjsapp #92). On Windows and Linux the command is `start_dragging`;
   the view keeps calling `start_dragging` itself on Linux, and the capability is unchanged.
 - **The view asks once more.** On macOS, if a `mousemove` with the primary button down reaches
   the page after the first request, the native drag did not take (a moving native drag takes the
-  pointer from the page), so the view asks once more, once per press. A second request during a
-  drag that did start is harmless.
-- **An inactive window drags in one press.** WKWebView does not accept the first mouse, so a
-  press on an inactive rein window only activates it and never reaches the page. The monitor sees
-  it anyway: a press on an inactive window within the top 60 pt, on the view rather than a
-  traffic light, outside fullscreen, drags the window right there, while it is the current event.
-  A press that does not move only activates the window, as before; a header button under it is
-  not clicked either way (it never was). Below the header row nothing changes. The whole window
-  does not accept first mouse, because then every first click on an inactive window would press
-  whatever it landed on, such as a banner's **Remove**.
+  pointer from the page), so the view asks once more, once per press, for the same press. A
+  second request during a drag that did start is harmless.
+- **An inactive window drags in one press, from its drag regions only.** WKWebView does not
+  accept the first mouse, so a press on an inactive rein window only activates it and never
+  reaches the page. The shell cannot see the page's elements, so it does not guess from a
+  strip of points: the monitor marks such a press (on the view rather than a traffic light,
+  outside fullscreen) and, once it has moved 3 pt while held, asks the page about its starting
+  point (`window.__reinWindowDragProbe`, run with `eval`). The page answers with the same
+  `window_start_drag` request only if that point is an empty part of a drag region
+  (`inDragRegion` on `elementFromPoint`), so the one list of drag regions decides for both
+  paths. A still click only activates the window, as on any Mac window; a press on a button
+  never drags and is never half-clicked, because the drag never starts from inside the
+  monitor and the press is never handed to the page. The whole window does not accept first
+  mouse, because then every first click on an inactive window would press whatever it landed
+  on, such as a banner's **Remove**. (Round 1 of the review dragged from anywhere in the top
+  60 pt from inside the monitor, which could drag from a button and leave the page a mouse-down
+  with no mouse-up.)
 - **The traffic lights' inset is measured.** Tauri 2.12.5 sets the lights' position only when a
   window is built (`WebviewWindowBuilder::traffic_light_position`; the run-time setter exists in
   the runtime but not on `WebviewWindow`). So the macOS window entry is `create: false`, and
@@ -8900,8 +8913,13 @@ neither moved the window nor lined up with the sidebar's top row.
   styled the same way (overlay title bar, hidden title) that is never shown: its height and its
   bottom offset in the view that holds it. `title_bar::traffic_light_y` turns them into the y
   that puts the lights' centre on the header row's centre (30 pt), and refuses metrics that make
-  no sense. tao stores that inset and re-applies it after fullscreen and title changes, as
-  before. The diagnostics log names the measured metrics and the resulting centre. The static
+  no sense. The probe lays out its frame view before reading the button, since a deferred,
+  never-shown window may not have yet. The measured inset goes into a copy of the window entry
+  (`window_chrome::main_window_config`) that the builder is made from, not only into the
+  builder's setter, which reaches just the webview's copy: Tauri hands the entry's
+  `trafficLightPosition` to tao, and that is the inset tao stores and re-applies after
+  fullscreen exit and title changes. `HEADER_HEIGHT` is tested equal to `--header-height` in
+  tokens.css. The diagnostics log names the measured metrics and the resulting centre. The static
   `trafficLightPosition` stays as the fallback, now y 33.5 (what macOS 26's metrics need), in
   case measuring fails.
 - **90 px of room, as in T3 Code.** `--chrome-inset-w` is 90 px (T3 Code's
@@ -8911,16 +8929,21 @@ neither moved the window nor lined up with the sidebar's top row.
   and a banner that is a direct child of the main column (`.q-banner:where(...)`, so the Windows
   rules keep one class's specificity and the no-drag rules still win). Its buttons stay
   clickable and the connection details it can open are `data-no-drag`, so their text stays
-  selectable; on Windows the same lists become `app-region` rules. A new-device notice at the top
-  of the main column is as tall as the header row on every desktop, so its line shares the
-  centre of "rein", the sidebar's buttons and the window buttons. With the sidebar closed, the
-  top banner starts after the lights, as the header does.
+  selectable; on Windows the same lists become `app-region` rules. Whatever banner comes first
+  in the main column (a new-device notice, the demo banner, the connection or saved-threads
+  banner) takes the header row's place on every desktop: it is as tall as the row and its line
+  shares the centre of "rein", the sidebar's buttons and the window buttons. A plain banner
+  keeps its 32 px pill, drawn behind it, inside a row that runs to the window controls, so the
+  strip around the pill drags too. With the sidebar closed, its content starts after the
+  lights, as the header does.
 
 ### Consequences
 
 - Dragging, the inactive-window press and the lights' position can only be checked on a Mac; the
-  pure parts (the inset maths, the held-button and header-strip rules) are unit-tested, the
-  view's retry is tested in jsdom, and the desktop crate is linted for macOS from Linux.
+  pure parts (the inset maths, the held-button rule, matching a request to its press, the
+  inactive press's move threshold) are unit-tested, as is the window entry the builder gets;
+  the view's requests, retry and probe answer are tested in jsdom, and the desktop crate is
+  linted for macOS from Linux.
 - The macOS main window is built in setup rather than from config, so anything that looks it up
   must run after the first lines of setup (everything does).
 - If the drag still fails on some macOS release, the log line and the device steps in the PR
