@@ -383,6 +383,7 @@
     },
     "added": "Se añadió {{name}}.",
     "addedBody": "{{path}} está en la barra lateral, listo para su primer hilo.",
+    "addFailed": "No se pudo añadir el proyecto",
     "clone": {
       "advanced": "Avanzado",
       "background": "Seguir en segundo plano",

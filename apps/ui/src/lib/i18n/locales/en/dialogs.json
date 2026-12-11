@@ -378,6 +378,7 @@
     },
     "added": "Added {{name}}.",
     "addedBody": "{{path}} is in the sidebar, ready for its first thread.",
+    "addFailed": "Could not add the project",
     "clone": {
       "advanced": "Advanced",
       "background": "Continue in background",

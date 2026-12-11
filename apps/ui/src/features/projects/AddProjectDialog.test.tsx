@@ -283,6 +283,108 @@ describe("the dialog's computer while work is in flight (ADR-134)", () => {
   });
 });
 
+describe("each opening's own requests (ADR-134)", () => {
+  function later<T>() {
+    let resolve: (value: T) => void = () => undefined;
+    const promise = new Promise<T>((done) => {
+      resolve = done;
+    });
+    return { promise, resolve };
+  }
+  const picker = () =>
+    document.querySelector<HTMLButtonElement>('[data-picker="computer"]') as HTMLButtonElement;
+  const cloneFrom = (url: string) => {
+    fireEvent.click(screen.getByRole("radio", { name: /Clone repository/ }));
+    fireEvent.change(screen.getByRole("textbox", { name: "Repository" }), {
+      target: { value: url },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Clone" }));
+  };
+
+  it("keeps a clone reply for a closed opening on the Mac out of the next opening on the Studio", async () => {
+    const before = { ...importState };
+    const beforeApp = { ...appState, ui: { ...appState.ui } };
+    Object.assign(appState, {
+      focus: "mac",
+      elsewhere: { studio: {} },
+      machines: { mac: { name: "Mac" }, studio: { name: "Studio" } },
+    });
+    Object.assign(importState, { machine: "mac", starting: false, progress: null });
+    const mac = later<{ error: string }>();
+    const studio = later<{ error: string }>();
+    clones.startClone.mockReturnValueOnce(mac.promise).mockReturnValueOnce(studio.promise);
+    const { closeAddProject, pushToast } = await import("@/lib/store/appStore");
+    try {
+      const view = render(<AddProjectDialog />);
+      cloneFrom("acme/api");
+      await waitFor(() => expect(clones.startClone).toHaveBeenCalledTimes(1));
+      // Closed before the Mac answers, then opened again on the Studio,
+      // where another clone is sent.
+      appState.ui.addProjectOpen = false;
+      view.rerender(<AddProjectDialog />);
+      Object.assign(appState, { focus: "studio", elsewhere: { mac: {} } });
+      appState.ui.addProjectOpen = true;
+      view.rerender(<AddProjectDialog />);
+      cloneFrom("acme/web");
+      await waitFor(() => expect(picker().disabled).toBe(true));
+
+      // The Mac's refusal is a notice; the Studio's opening stays busy and
+      // shows no Mac error.
+      await act(async () => mac.resolve({ error: "mac refused" }));
+      expect(picker().disabled).toBe(true);
+      expect(screen.queryByRole("alert")).toBeNull();
+      expect(pushToast).toHaveBeenCalledWith(
+        expect.objectContaining({ title: "Could not clone api", description: "mac refused" }),
+      );
+
+      await act(async () => studio.resolve({ error: "studio refused" }));
+      expect(picker().disabled).toBe(false);
+      expect(screen.getByRole("alert").textContent).toContain("studio refused");
+      expect(closeAddProject).not.toHaveBeenCalled();
+    } finally {
+      Object.assign(importState, before);
+      Object.assign(appState, beforeApp);
+    }
+  });
+
+  it("never lets an Open folder reply for a closed opening close or fill the next one", async () => {
+    const beforeApp = { ...appState, ui: { ...appState.ui } };
+    const project = {
+      id: "prj_code",
+      host: "host_box",
+      path: "/code",
+      name: "code",
+      created_at: "2026-12-01T00:00:00Z",
+      git: false,
+    };
+    const first = later<unknown>();
+    projectsStore.addProject.mockReturnValueOnce(first.promise);
+    const { closeAddProject, pushToast } = await import("@/lib/store/appStore");
+    try {
+      const view = render(<AddProjectDialog />);
+      const add = await screen.findByRole("button", { name: /^Add/ });
+      await waitFor(() => expect((add as HTMLButtonElement).disabled).toBe(false));
+      fireEvent.click(add);
+      await waitFor(() => expect(projectsStore.addProject).toHaveBeenCalledTimes(1));
+      appState.ui.addProjectOpen = false;
+      view.rerender(<AddProjectDialog />);
+      // The next opening waits on a new thread of its own.
+      appState.ui.addProjectOpen = true;
+      beginAddThenThread();
+      view.rerender(<AddProjectDialog />);
+
+      await act(async () => first.resolve({ project }));
+      expect(closeAddProject).not.toHaveBeenCalled();
+      expect(pendingAdd()?.added).toBeNull();
+      expect(pushToast).toHaveBeenCalledWith(expect.objectContaining({ title: "Added code." }));
+      const again = screen.getByRole("button", { name: /^Add/ }) as HTMLButtonElement;
+      expect(again.disabled).toBe(false);
+    } finally {
+      Object.assign(appState, beforeApp);
+    }
+  });
+});
+
 describe("AddProjectDialog clone", () => {
   it("clones into the managed folder without asking where", async () => {
     render(<AddProjectDialog />);

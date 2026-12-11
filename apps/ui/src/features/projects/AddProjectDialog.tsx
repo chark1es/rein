@@ -284,8 +284,13 @@ export function AddProjectDialog() {
     state.watching ? (state.clones[state.watching] ?? null) : null,
   );
   const knownHome = useProjects((state) => state.home);
+  // One number per opening (ADR-134). A request's busy, error and close
+  // belong to the opening that sent it; a reply for a closed or earlier
+  // opening never touches a later one.
+  const opening = useRef(0);
 
   useEffect(() => {
+    opening.current += 1;
     if (!open) return;
     // Every opening starts empty (ADR-134): a clone or import an earlier
     // one started goes on without it and ends in a toast.
@@ -386,6 +391,8 @@ export function AddProjectDialog() {
     }
     if (mode === "clone") {
       if (!ready) return;
+      const sent = opening.current;
+      const repo = cloneName;
       setBusy(true);
       setProblem(null);
       // Cloned on the computer whose folders the dialog shows, captured now:
@@ -398,6 +405,17 @@ export function AddProjectDialog() {
         },
         focus,
       );
+      if (sent !== opening.current) {
+        // Its opening is gone: a refusal is a notice, never a later form's.
+        if ("error" in started) {
+          pushToast({
+            title: t("addProject.clone.failed", { name: repo }),
+            description: started.error,
+            variant: "error",
+          });
+        }
+        return;
+      }
       setBusy(false);
       if ("error" in started) setProblem(started.error);
       return;
@@ -414,21 +432,33 @@ export function AddProjectDialog() {
               parent: listing.path,
               name: folderName.trim() || null,
             };
+    const sent = opening.current;
     setBusy(true);
     setProblem(null);
     // Added on the computer whose folders were listed, never another one
     // brought to the front since.
     const result = await addProject(source, undefined, focus ?? undefined);
-    setBusy(false);
+    // A reply for a closed or earlier opening says how it went in a notice
+    // and leaves the dialog on screen alone.
+    const same = sent === opening.current;
+    if (same) setBusy(false);
     if ("error" in result) {
-      setProblem(result.error);
+      if (same) setProblem(result.error);
+      else
+        pushToast({
+          title: t("addProject.addFailed"),
+          description: result.error,
+          variant: "error",
+        });
       return;
     }
     const project = result.project;
-    // A new thread waiting on this add continues in the project the daemon
-    // returned, never in whatever the list shows last.
-    markAdded(project, focus);
-    closeAddProject();
+    if (same) {
+      // A new thread waiting on this add continues in the project the daemon
+      // returned, never in whatever the list shows last.
+      markAdded(project, focus);
+      closeAddProject();
+    }
     pushToast({
       title: t("addProject.added", { name: project.name }),
       description: t("addProject.addedBody", { path: shortPath(project.path, home) }),

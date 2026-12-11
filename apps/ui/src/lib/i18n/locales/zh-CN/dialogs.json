@@ -373,6 +373,7 @@
     },
     "added": "已添加 {{name}}。",
     "addedBody": "{{path}} 已在侧边栏中，可以开始第一个对话了。",
+    "addFailed": "无法添加项目",
     "clone": {
       "advanced": "高级",
       "background": "在后台继续",
