@@ -411,6 +411,10 @@ function numberPresses(bridge: WindowBridge, doc: Document): PressLog {
     if (!event.isPrimary) return;
     pairing = null;
     if (event.button !== 0) return;
+    // A newer primary press, a mouse's or another touch's, ends a finger
+    // still moving the window, and the shell hears that it ended, so the
+    // finger can no longer move it.
+    endFollower(null);
     seq += 1;
     pointer = event.pointerId;
     held = true;

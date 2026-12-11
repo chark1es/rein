@@ -915,6 +915,31 @@ describe("installWindowDrag", () => {
     stop();
   });
 
+  // GPT round 4: a newer press ends a finger held past the reporting window.
+  it("ends a held finger's drag when a newer press goes down, and tells the shell (Windows)", async () => {
+    freezeClocks();
+    const el = renderShell();
+    const bridge = fakeBridge();
+    const shell = touchShell(bridge);
+    const stop = installWindowDrag(bridge, "windows");
+    finger(el("title"), "pointerdown", 49_000, { screenX: 0, screenY: 0 });
+    finger(el("title"), "pointermove", 49_001, { screenX: 30, screenY: 0 });
+    await shell.flush();
+    expect(shell.window).toEqual({ x: 30, y: 0 });
+    // Over a second later, the mouse presses a header control.
+    winDown(el("action"), 50_500);
+    const page = bridge.touchDrag.mock.calls[0]?.[0].page;
+    expect(bridge.reportPress.mock.calls).toEqual([[{ page, seq: 1 }, false]]);
+    // The finger still on the glass can no longer move the window.
+    finger(el("title"), "pointermove", 50_501, { screenX: 80, screenY: 0 });
+    finger(el("title"), "pointerup", 50_502, { screenX: 80, screenY: 0 });
+    await shell.flush();
+    expect(shell.window).toEqual({ x: 30, y: 0 });
+    expect(bridge.touchMove).toHaveBeenCalledTimes(1);
+    expect(bridge.reportPress).toHaveBeenCalledTimes(1);
+    stop();
+  });
+
   // DeepSeek round 4: each move counts at the scale it happened at.
   it("adds each move at the pixel ratio of its own monitor (Windows)", async () => {
     freezeClocks();
