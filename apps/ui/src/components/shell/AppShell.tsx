@@ -117,6 +117,9 @@ function PhoneIdeNotice() {
 /**
  * One toaster outside the layout switch, so toasts on screen stay put when
  * the window crosses the phone breakpoint; it moves itself between corners.
+ * Add project is one dialog there too (ADR-134 rule 4): its own work (a
+ * request waiting for its reply, a clone or an import it shows) belongs to
+ * the opening that sent it, so a layout change must never mount it again.
  */
 export function AppShell() {
   // Closing the desktop window only hides or minimizes it; Ctrl+Q quits on
@@ -128,6 +131,7 @@ export function AppShell() {
   return (
     <>
       <ShellLayout />
+      <AddProjectDialog />
       <Toaster />
     </>
   );
@@ -214,7 +218,6 @@ function ShellLayout() {
         {isThread || ide || pairing || drafting ? null : <PhoneNav />}
 
         <NewThreadDialog />
-        <AddProjectDialog />
         <GuestShareDialog />
         <CommandPalette />
         <HarnessSwitchCommand />
@@ -315,7 +318,6 @@ function ShellLayout() {
       </ShellSplit>
 
       <NewThreadDialog />
-      <AddProjectDialog />
       <GuestShareDialog />
       <CommandPalette />
       <HarnessSwitchCommand />
