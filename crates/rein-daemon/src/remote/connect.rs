@@ -1541,6 +1541,13 @@ impl rein_skills::SkillSyncApi for ConnectClient {
         self.reload_credentials();
         self.is_logged_in()
     }
+
+    /// The signed-in session's account (ADR-135); as of the last re-read
+    /// of the stored session ([`Self::signed_in`] re-reads it).
+    fn account(&self) -> Option<String> {
+        self.credentials()
+            .map(|credentials| credentials.identity().sync_account())
+    }
 }
 
 async fn decode<T: DeserializeOwned>(response: reqwest::Response, what: &str) -> Result<T> {

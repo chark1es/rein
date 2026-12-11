@@ -3191,7 +3191,7 @@ printf '[\n {"name": "%s", "status": "installed", "path": "%s"}\n]\n' "$name" "$
         service.sync_now().await.unwrap();
         assert_eq!(MemoryRelay::count(&relay.pushes), 0);
         let revision = relay.set_off(false);
-        service.library_sync_changed(true, revision);
+        service.library_sync_changed("", true, revision);
         assert_eq!(
             service.sync_now().await.unwrap().state,
             SkillSyncState::Synced
@@ -3233,7 +3233,7 @@ printf '[\n {"name": "%s", "status": "installed", "path": "%s"}\n]\n' "$name" "$
         service.sync_now().await.unwrap();
         let pushes = MemoryRelay::count(&relay.pushes);
         let revision = relay.set_off(true);
-        service.library_sync_changed(false, revision);
+        service.library_sync_changed("", false, revision);
         assert_eq!(service.sync_status().state, SkillSyncState::Off);
         add_folder(&service, "lint", "v1").await;
         service.sync_now().await.unwrap();
@@ -3486,7 +3486,7 @@ printf '[\n {"name": "%s", "status": "installed", "path": "%s"}\n]\n' "$name" "$
         until(|| MemoryRelay::count(&relay.checks) == 1).await;
         // The notice of an off connect does not answer yet (its reads
         // still say on, at the older revision).
-        service.library_sync_changed(false, Some(relay.current_revision() + 1));
+        service.library_sync_changed("", false, Some(relay.current_revision() + 1));
         drop(folders);
         let status = syncing.await.unwrap().unwrap();
         assert_eq!(status.state, SkillSyncState::Off);
@@ -3516,7 +3516,7 @@ printf '[\n {"name": "%s", "status": "installed", "path": "%s"}\n]\n' "$name" "$
             async move { service.sync_now().await }
         });
         until(|| service.sync_status().state == SkillSyncState::Syncing).await;
-        service.library_sync_changed(false, Some(relay.current_revision() + 1));
+        service.library_sync_changed("", false, Some(relay.current_revision() + 1));
         drop(folders);
         let status = syncing.await.unwrap().unwrap();
         assert_eq!(status.state, SkillSyncState::Off);
@@ -3593,15 +3593,15 @@ printf '[\n {"name": "%s", "status": "installed", "path": "%s"}\n]\n' "$name" "$
         let relay = Arc::new(MemoryRelay::default());
         let (_data, _home, service) =
             synced_service(Arc::clone(&relay) as Arc<dyn crate::SkillSyncApi>).await;
-        service.library_sync_changed(true, Some(3));
-        service.library_sync_changed(false, Some(2));
+        service.library_sync_changed("", true, Some(3));
+        service.library_sync_changed("", false, Some(2));
         assert_eq!(service.library_sync_cached(), Some(true));
         assert_ne!(service.sync_status().state, SkillSyncState::Off);
-        service.library_sync_changed(false, Some(4));
+        service.library_sync_changed("", false, Some(4));
         assert_eq!(service.library_sync_cached(), Some(false));
         assert_eq!(service.sync_status().state, SkillSyncState::Off);
         // A read connect answered before that write does not undo it.
-        service.library_sync_view().accept(crate::LibrarySwitch {
+        service.library_sync_view().accept("", crate::LibrarySwitch {
             on: true,
             revision: Some(3),
         });
@@ -3627,7 +3627,7 @@ printf '[\n {"name": "%s", "status": "installed", "path": "%s"}\n]\n' "$name" "$
         relay.entered.notified().await;
         // Stored and announced while the pull's answer is on its way.
         let revision = relay.set_off(true);
-        b.library_sync_changed(false, revision);
+        b.library_sync_changed("", false, revision);
         relay.set_off(false);
         relay.off.store(false, std::sync::atomic::Ordering::SeqCst);
         relay.release.notify_one();
@@ -3706,6 +3706,161 @@ printf '[\n {"name": "%s", "status": "installed", "path": "%s"}\n]\n' "$name" "$
         assert!(rows_of(&b, &record.id).await.values().all(|on| !*on));
     }
 
+    /// One machine's Connect session that signs out of one account and into
+    /// another while the service runs (`reind logout`, `reind login`). Each
+    /// account has its own relay.
+    struct TwoAccounts {
+        a: Arc<MemoryRelay>,
+        b: Arc<MemoryRelay>,
+        on_b: std::sync::atomic::AtomicBool,
+    }
+
+    impl TwoAccounts {
+        fn new(a: &Arc<MemoryRelay>, b: &Arc<MemoryRelay>) -> Arc<Self> {
+            Arc::new(Self {
+                a: Arc::clone(a),
+                b: Arc::clone(b),
+                on_b: std::sync::atomic::AtomicBool::new(false),
+            })
+        }
+        fn sign_in_to_b(&self) {
+            self.on_b.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+        fn relay(&self) -> &MemoryRelay {
+            if self.on_b.load(std::sync::atomic::Ordering::SeqCst) {
+                &self.b
+            } else {
+                &self.a
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl crate::SkillSyncApi for TwoAccounts {
+        async fn push(
+            &self,
+            request: rein_protocol::SkillSyncPush,
+        ) -> Result<rein_protocol::SkillSyncPushResponse, SkillError> {
+            self.relay().push(request).await
+        }
+        async fn push_gated(
+            &self,
+            request: rein_protocol::SkillSyncPush,
+            revision: Option<i64>,
+        ) -> Result<rein_protocol::SkillSyncPushResponse, SkillError> {
+            self.relay().push_gated(request, revision).await
+        }
+        async fn pull(
+            &self,
+            request: rein_protocol::SkillSyncPull,
+        ) -> Result<rein_protocol::SkillSyncPullResponse, SkillError> {
+            self.relay().pull(request).await
+        }
+        async fn library_sync(&self) -> Result<crate::LibrarySwitch, SkillError> {
+            self.relay().library_sync().await
+        }
+        fn account(&self) -> Option<String> {
+            Some(if self.on_b.load(std::sync::atomic::Ordering::SeqCst) {
+                "user-b".to_owned()
+            } else {
+                "user-a".to_owned()
+            })
+        }
+    }
+
+    // GPT + DeepSeek round 4 P1 (and DeepSeek's PRE-EXISTING cursor note):
+    // account A is off at revision 7; the machine signs out and into
+    // account B, on at revision 0. B's answers are not hidden behind A's
+    // revision, and B is synced from its own beginning: everything here is
+    // pushed to it, and everything it has is pulled, whatever A's cursor
+    // was.
+    #[tokio::test]
+    async fn another_account_syncs_from_its_own_beginning() {
+        use crate::SkillSyncApi as _;
+        let a = Arc::new(MemoryRelay::default());
+        let b = Arc::new(MemoryRelay::default());
+        // B already holds a skill from another machine of that account.
+        let (_do, _ho, other) =
+            synced_service(Arc::clone(&b) as Arc<dyn crate::SkillSyncApi>).await;
+        add_folder(&other, "fmt", "v1").await;
+        other.sync_now().await.unwrap();
+
+        let api = TwoAccounts::new(&a, &b);
+        let (_data, _home, service) =
+            synced_service(Arc::clone(&api) as Arc<dyn crate::SkillSyncApi>).await;
+        let lint = add_folder(&service, "lint", "v1").await;
+        add_folder(&service, "deploy", "v1").await;
+        assert_eq!(
+            service.sync_now().await.unwrap().state,
+            SkillSyncState::Synced
+        );
+        assert!(
+            service
+                .registry
+                .state("sync_etag")
+                .await
+                .unwrap()
+                .is_some_and(|cursor| cursor.parse::<i64>().unwrap() > 1),
+            "A's cursor is past B's only entry"
+        );
+        for _ in 0..6 {
+            a.set_off(false);
+        }
+        let revision = a.set_off(true);
+        assert_eq!(revision, Some(7));
+        service.library_sync_changed("user-a", false, revision);
+        assert_eq!(service.sync_status().state, SkillSyncState::Off);
+
+        api.sign_in_to_b();
+        assert_eq!(b.library_sync().await.unwrap().revision, Some(0));
+        let status = service.sync_now().await.unwrap();
+        assert_eq!(status.state, SkillSyncState::Synced);
+        assert_eq!(service.library_sync_cached(), Some(true));
+        assert!(
+            b.rows.lock().unwrap().contains_key(&lint.id),
+            "this machine's skills went out to B"
+        );
+        assert!(
+            service.registry.find_by_name("fmt").await.unwrap().is_some(),
+            "B was pulled from its beginning"
+        );
+    }
+
+    // GPT + DeepSeek round 4 P1: a pull from account A is out when the
+    // machine signs in to account B. A's answer is not applied, the cursor
+    // stays, and the status does not say Off (B's switch is not known yet).
+    #[tokio::test]
+    async fn an_answer_for_an_account_signed_out_of_is_not_applied() {
+        let a = Arc::new(MemoryRelay::default());
+        let b = Arc::new(MemoryRelay::default());
+        let api = TwoAccounts::new(&a, &b);
+        let (_data, _home, service) =
+            synced_service(Arc::clone(&api) as Arc<dyn crate::SkillSyncApi>).await;
+        service.sync_now().await.unwrap();
+        let cursor = service.registry.state("sync_etag").await.unwrap();
+        let (_do, _ho, other) =
+            synced_service(Arc::clone(&a) as Arc<dyn crate::SkillSyncApi>).await;
+        add_folder(&other, "fmt", "v1").await;
+        other.sync_now().await.unwrap();
+
+        a.pause_pull
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let syncing = tokio::spawn({
+            let service = Arc::clone(&service);
+            async move { service.sync_now().await }
+        });
+        a.entered.notified().await;
+        api.sign_in_to_b();
+        a.release.notify_one();
+        let status = syncing.await.unwrap().unwrap();
+        assert_ne!(status.state, SkillSyncState::Off);
+        assert!(
+            service.registry.find_by_name("fmt").await.unwrap().is_none(),
+            "A's answer is not applied once B is signed in"
+        );
+        assert_eq!(service.registry.state("sync_etag").await.unwrap(), cursor);
+    }
+
     // DeepSeek round 3 P2: the Off notice lands after the sync's last look
     // at the switch, while it still says Syncing. Off shows at once, and
     // the "Synced" the sync then publishes does not replace it.
@@ -3722,7 +3877,7 @@ printf '[\n {"name": "%s", "status": "installed", "path": "%s"}\n]\n' "$name" "$
             ..synced.clone()
         });
         let revision = relay.set_off(true);
-        service.library_sync_changed(false, revision);
+        service.library_sync_changed("", false, revision);
         assert_eq!(service.sync_status().state, SkillSyncState::Off);
         // The cycle ended Synced before the notice: what it publishes now.
         let published = service.publish_sync_outcome(synced);

@@ -315,6 +315,12 @@ not. One thing it cannot take back: an answer served while the switch was
 still on, when the off lands after it and no notice reaches the computer in
 time, is applied; that computer shows off at its next sync.
 
+All of this belongs to the account the computer is signed in to. Signing out
+of one account and into another forgets what the computer knew of the old
+account's switch, drops anything a sync was still bringing from it, and starts
+the new account from its beginning: everything here is sent to it, and
+everything it has is pulled.
+
 The notice that the switch moved carries its value and revision, and stops a
 sync early; a notice older than what a computer already knows (notices can
 overtake each other) changes nothing. A pull that was out when a notice moved

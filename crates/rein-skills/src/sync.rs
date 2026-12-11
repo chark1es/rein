@@ -102,6 +102,15 @@ pub trait SkillSyncApi: Send + Sync {
         true
     }
 
+    /// The Connect session identity syncing now: the account (and the
+    /// rein-connect it is on) whose switch, revision and pull cursor the
+    /// daemon keeps (ADR-135). Signing in to another account starts all of
+    /// that over, and an answer for the old one is never applied. `None`
+    /// when the API has no accounts to tell apart.
+    fn account(&self) -> Option<String> {
+        None
+    }
+
     /// The account's "Sync skills and MCP servers" switch as rein-connect
     /// has it right now (ADR-135). Asked before anything is built or sent
     /// while the daemon does not know the switch is on, and right before

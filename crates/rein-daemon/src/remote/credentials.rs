@@ -42,6 +42,19 @@ pub struct SessionIdentity {
     pub machine_id: String,
 }
 
+impl SessionIdentity {
+    /// The account library sync keeps its state for (ADR-135): the
+    /// rein-connect and the user on it. A session saved before user ids
+    /// were kept is told apart by its device instead.
+    pub fn sync_account(&self) -> String {
+        if self.user_id.is_empty() {
+            format!("{} device:{}", self.connect_url, self.device_id)
+        } else {
+            format!("{} user:{}", self.connect_url, self.user_id)
+        }
+    }
+}
+
 /// Holds the credentials lock until dropped (or the process exits).
 struct CredentialsLock {
     _file: std::fs::File,
@@ -310,5 +323,35 @@ mod tests {
         credentials.expires_at = Utc::now().timestamp() + 10;
         assert!(credentials.expires_within(60));
         assert!(!credentials.expires_within(1));
+    }
+
+    // ADR-135 round 4: library sync keeps its switch and cursor per
+    // account. Token rotation keeps the account; another user, or the same
+    // user on another rein-connect, is another one.
+    #[test]
+    fn the_sync_account_is_the_user_on_one_connect() {
+        let first = credentials();
+        let mut rotated = credentials();
+        rotated.access_token = "access-2".into();
+        rotated.device_id = "device-2".into();
+        assert_eq!(
+            first.identity().sync_account(),
+            rotated.identity().sync_account()
+        );
+        let mut other_user = credentials();
+        other_user.user_id = "user-2".into();
+        assert_ne!(
+            first.identity().sync_account(),
+            other_user.identity().sync_account()
+        );
+        let mut other_connect = credentials();
+        other_connect.connect_url = "https://other.example.com".into();
+        assert_ne!(
+            first.identity().sync_account(),
+            other_connect.identity().sync_account()
+        );
+        let mut legacy = credentials();
+        legacy.user_id.clear();
+        assert!(legacy.identity().sync_account().contains("device:device-1"));
     }
 }

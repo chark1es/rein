@@ -9106,6 +9106,18 @@ updated." It did not, quickly or completely:
   instead of "Synced": an Off notice shows Off at once, even mid-sync, and the sync publishes
   its outcome under the same status lock after reading the switch, so whichever comes last, Off
   stays.
+- **What a daemon knows and keeps belongs to one account.** The switch, its revision and the epoch
+  are kept for the Connect session identity sync runs for (the rein-connect URL and the user id,
+  `SkillSyncApi::account`; a session saved before user ids were kept counts by its device). Another
+  account's answer starts that over instead of being compared with the old revision, so signing
+  out of an account at revision 7 and into one at revision 0 syncs the new one. A notice is kept as
+  the session of the socket it came over; one from a session that is over changes nothing. A sync
+  applies nothing once the account it ran for is no longer the one signed in (checked under the
+  folder lock, after re-reading the stored session). The registry's per-account sync state (the
+  pull cursor `sync_etag`, `sync_last`, what was pushed, whether the relay stores on/off choices,
+  the one-time replay of choices) is kept for the account named in `sync_account`; another
+  account starts without it, so it is pulled from its beginning and sent everything here. State
+  from before it was kept per account belongs to the first account that syncs after the update.
 - **The switch writes only itself.** `PUT /v1/me/library-sync` (`LibrarySyncRequest`) writes the
   one column, moves the revision on, and answers `LibrarySyncResponse` with what it stored and the
   new revision; `PUT /v1/account/settings` keeps its ADR-121 shape and never carries the switch.

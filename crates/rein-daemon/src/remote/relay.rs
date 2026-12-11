@@ -1670,6 +1670,25 @@ async fn serve_socket(
                                 }
                                 continue;
                             }
+                            // Kept as this socket's session's: a notice
+                            // from a session that is over (another account
+                            // signed in meanwhile) changes nothing (ADR-135).
+                            RelayServerEvent::SyncChanged {
+                                kind,
+                                seq,
+                                library_sync,
+                                revision,
+                            } => {
+                                sync_notice(
+                                    &state.skills,
+                                    &session,
+                                    kind,
+                                    seq,
+                                    library_sync,
+                                    revision,
+                                );
+                                continue;
+                            }
                             event => event,
                         };
                         if let Err(error) = handle_event(
@@ -1871,14 +1890,9 @@ async fn handle_event(
         event @ (RelayServerEvent::Snapshot { .. }
         | RelayServerEvent::DevicePaired { .. }
         | RelayServerEvent::DeviceRevoked { .. }) => apply_device_event(service, registry, event),
-        RelayServerEvent::SyncChanged {
-            kind,
-            seq,
-            library_sync,
-            revision,
-        } => {
-            sync_notice(&state.skills, kind, seq, library_sync, revision);
-        }
+        // Handled in the socket loop, which knows the session it came over
+        // ([`sync_notice`]).
+        RelayServerEvent::SyncChanged { .. } => {}
         RelayServerEvent::Presence { presence } => {
             registry.topology().notify_one();
             tracing::debug!(
@@ -1927,6 +1941,7 @@ async fn handle_event(
 /// sync from ADR-136 on; until then their notice has nothing to wake.
 fn sync_notice(
     skills: &Arc<rein_skills::SkillsService>,
+    session: &SessionIdentity,
     kind: rein_protocol::LibrarySyncKind,
     seq: Option<String>,
     library_sync: Option<bool>,
@@ -1934,7 +1949,11 @@ fn sync_notice(
 ) {
     match kind {
         rein_protocol::LibrarySyncKind::Skills if library_sync.is_some() => {
-            skills.library_sync_changed(library_sync == Some(true), revision);
+            skills.library_sync_changed(
+                &session.sync_account(),
+                library_sync == Some(true),
+                revision,
+            );
         }
         rein_protocol::LibrarySyncKind::Skills => {
             let skills = Arc::clone(skills);
@@ -4578,6 +4597,16 @@ mod tests {
         pulls: std::sync::atomic::AtomicUsize,
     }
 
+    /// The session [`CountingSkillSync`] is signed in with.
+    fn notice_session(user_id: &str) -> SessionIdentity {
+        SessionIdentity {
+            connect_url: "https://connect.test".to_owned(),
+            user_id: user_id.to_owned(),
+            device_id: "device-1".to_owned(),
+            machine_id: "machine-1".to_owned(),
+        }
+    }
+
     #[async_trait::async_trait]
     impl rein_skills::SkillSyncApi for CountingSkillSync {
         async fn push(
@@ -4608,6 +4637,10 @@ mod tests {
                 library_sync: None,
             })
         }
+
+        fn account(&self) -> Option<String> {
+            Some(notice_session("user-1").sync_account())
+        }
     }
 
     // ADR-135: rein-connect's "another machine changed your skills" makes
@@ -4630,9 +4663,11 @@ mod tests {
         );
         let task = tokio::spawn(Arc::clone(&skills).run_sync());
         let pulls = || api.pulls.load(std::sync::atomic::Ordering::SeqCst);
+        let session = notice_session("user-1");
 
         sync_notice(
             &skills,
+            &session,
             rein_protocol::LibrarySyncKind::Skills,
             None,
             None,
@@ -4650,6 +4685,7 @@ mod tests {
         assert_eq!(pulls(), 1);
         sync_notice(
             &skills,
+            &session,
             rein_protocol::LibrarySyncKind::Mcp,
             None,
             None,
@@ -4657,6 +4693,7 @@ mod tests {
         );
         sync_notice(
             &skills,
+            &session,
             rein_protocol::LibrarySyncKind::Skills,
             Some("7".into()),
             None,
@@ -4669,6 +4706,7 @@ mod tests {
         // nothing is pulled; on again, it pulls at once.
         sync_notice(
             &skills,
+            &session,
             rein_protocol::LibrarySyncKind::Skills,
             None,
             Some(false),
@@ -4683,6 +4721,7 @@ mod tests {
         assert_eq!(pulls(), 1, "off pulls nothing");
         sync_notice(
             &skills,
+            &session,
             rein_protocol::LibrarySyncKind::Skills,
             None,
             Some(true),
@@ -4695,6 +4734,22 @@ mod tests {
         })
         .await
         .expect("on again did not pull");
+
+        // Round 4: a notice that came over another account's session (a
+        // socket still open across a sign-in) changes nothing here.
+        sync_notice(
+            &skills,
+            &notice_session("user-2"),
+            rein_protocol::LibrarySyncKind::Skills,
+            None,
+            Some(false),
+            Some(9),
+        );
+        assert_eq!(skills.library_sync_cached(), Some(true));
+        assert_ne!(
+            skills.sync_status().state,
+            rein_protocol::SkillSyncState::Off
+        );
         task.abort();
     }
 }
