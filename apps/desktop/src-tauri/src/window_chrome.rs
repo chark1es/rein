@@ -32,7 +32,8 @@
 //! ADR-137); `window_press` is how the Windows page tells the shell of its
 //! presses meanwhile. A finger on Windows is not handed to the caption move,
 //! which follows no finger: `window_start_drag` with `touch` starts it and
-//! `window_touch_move` moves the window with the page's offsets for it.
+//! `window_touch_move` moves the window with the page's offsets for it, in
+//! the same command, until the finger's lift or cancel (or a newer press).
 //! Linux drags with the
 //! window plugin's `start_dragging`. On Windows the drag and the system menu
 //! each run a modal loop, so both run from the window's own message loop,

@@ -21,8 +21,9 @@ All notable changes to rein are recorded here. The format follows
   button's press (ADR-137 says when). The third press of a triple-click drags like the first (on macOS and
   Linux too). A finger on the top row moves the window too: the app follows the finger itself,
   because Windows' own window move follows only the mouse and a pen. The window ends where the
-  finger lifts, keeps up when it crosses onto a monitor with another scale, and stops following
-  the finger as soon as you press with the mouse or a pen. A finger drag does not snap
+  finger lifts (or where it last moved, if Windows cancels the touch), keeps up when it crosses
+  onto a monitor with another scale, and stops following the finger as soon as you press
+  anything else with the mouse, a pen or another tap, however long the finger was held. A finger drag does not snap
   to the edges or drag a maximized window out of maximize (a double tap restores it), and it is
   untested on a touch screen so far. A right-click on the top row opens the window's menu
   (Restore, Move, Size, Minimize, Maximize, Close) where you clicked; a keyboard context menu

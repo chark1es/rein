@@ -9180,22 +9180,32 @@ depend on it.
     adds up each `pointermove`'s own `(screenX, screenY)` distance times the `devicePixelRatio`
     at that move (review round 4), so when the window crosses onto a monitor with another scale
     the moves made on the old one keep their old scale and the window neither leads nor lags the
-    finger. The shell puts the window at its corner plus that offset from its own loop
-    (`SetWindowPos`, size, z-order and activation kept, newest spot only), while that touch is
-    the newest press. Because the target depends on the finger alone, IPC lag can delay the
-    window but never adds up into drift.
-  - One finger is one gesture on the page (review round 4): it owns its request, its one call in
-    flight, its waiting offset and its end, so a call of one gesture coming back never sends or
-    drops another's offset (the second finger's first move waits for the second finger's own
-    request). A lift sends the last offset, after the request if that is still on its way, and
-    only then tells the shell the finger is up; the shell's loop still applies that touch's last
-    spot once if the lift's report beats it there (`take_touch_target`), and drops it if a newer
-    press came. A cancel drops what was waiting and tells the shell at once. So does a newer
-    primary press (the mouse, a pen, a new first finger): it ends the finger's drag and the shell
-    hears it, however long the finger was down. The lift, cancel or end goes to the shell
-    outside the 1 s reporting window too. Chromium's `screenX`
-    stays in step with the window's moves, because wry calls `NotifyParentWindowPositionChanged`
-    on every `WM_MOVE`. Drag regions take no browser panning on Windows (`touch-action: none`,
+    finger. The shell puts the window at its corner plus that offset inside that same command
+    (`SetWindowPos`, size, z-order and activation kept; it runs no modal loop, so unlike the caption
+    move and the system menu it needs no posted message), while that touch is the newest press and
+    not ended. Because the target depends on the finger alone, IPC lag can delay the window but
+    never adds up into drift.
+  - A finger's drag ends exactly once, by these rules (review round 5 simplified it; nothing is
+    queued for the window's loop any more, so no move can land after the end):
+    1. Every move moves the window inside its own `window_touch_move` call, and only while that
+       finger's drag is the open one. The shell keeps no target between calls.
+    2. A lift and a cancel are two different ends, each one call (`window_touch_move` with
+       `end: "lift"` or `"cancel"`). A lift carries the finger's final offset, which moves the
+       window in that same call; a cancel, or a tap that never left the slop, moves nothing.
+       After either the shell has closed the drag (the press counts as released), and any later
+       move or start for that finger does nothing. The lift goes as soon as the finger's request
+       has resolved and does not wait for a move still on its way; a cancel goes at once.
+    3. A newer primary press (the mouse, a pen, a new first finger) ends the drag first, lifted or
+       not. The page always reports the press that comes after a finger to the shell, whatever its
+       age and outside the 1 s reporting window, and the shell's drag is over the moment it hears
+       of any newer press (its report, a mouse request, another finger's start). The page sends
+       nothing more of that finger, so a lift still waiting for its request never goes.
+    So, in whatever order the IPC calls arrive, the shell acts on a finger's calls only until the
+    first of its end or a newer press. Each finger is one gesture object on the page, owning its
+    request, its one move in flight and its newest waiting offset, so one finger's late call
+    never sends another's.
+  - Chromium's `screenX` stays in step with the window's moves, because wry calls
+    `NotifyParentWindowPositionChanged` on every `WM_MOVE`. Drag regions take no browser panning on Windows (`touch-action: none`,
     from a style built from `DRAG_REGIONS` at boot, `addTouchDragStyle`), or the browser would
     cancel the touch to scroll. A double tap still toggles maximize through the tap's
     compatibility mousedown (`detail === 2`).
@@ -9206,7 +9216,7 @@ depend on it.
     `pointerType === "touch"` only). Whether `GetAsyncKeyState` reads a pen tip as the left button
     (Windows promotes pen input to the mouse by default) is not verified; if it does not, a pen
     press on the top row does nothing, and the device test below says so.
-- **Only the main window's presses.** `window_press`, `window_touch_move` and the Windows
+- **Only the main window's presses.** `window_press`, `window_touch_move` (moves and ends) and the Windows
   `window_start_drag` act only when the calling window is `main`, as the macOS command does. The
   shell keeps one record of presses, and it is the main window's.
 - **No `app-region` anywhere.** quiet.css drops every `app-region` rule and `data-drag="native"`
@@ -9267,5 +9277,8 @@ depend on it.
   on the top row (the second finger neither moves the window nor ends the first finger's drag),
   a quick finger flick on the top row (the window ends where the finger lifted), a finger drag
   across two monitors with different scales (the window stays under the finger), a mouse click
-  while a finger holds the top row (the finger no longer moves the window), and a pen drag on
-  the top row (the window moves, once per press).
+  while a finger holds the top row (the finger no longer moves the window), a finger drag lifted
+  and a header button tapped at once (the window ends where the finger lifted or a moment short
+  of it, and never moves while the button is held), a finger drag the system cancels, such as
+  an edge swipe (the window stays where the finger last moved it), and a pen drag on the top
+  row (the window moves, once per press).
