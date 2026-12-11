@@ -18,8 +18,8 @@ a second time through the relay.
 ## One inbox
 
 The sidebar, and the phone's inbox, show every connected computer's threads and projects
-together (ADR-134). While more
-than one computer is connected, each row's second line starts with the computer's face and name.
+together (ADR-134). While more than one computer is connected, each row's second line starts with
+the computer's face and name.
 Open any thread and it is there: its computer's connection is already up and its list is already
 loaded, so only that thread's messages are read, once. Settle, pin, snooze and wake work on any
 row, whichever computer it is on, and so do Regenerate title, Move to project, Turn into project
