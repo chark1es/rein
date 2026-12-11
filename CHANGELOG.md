@@ -3,7 +3,13 @@
 All notable changes to rein are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses semantic versioning.
 
-## Unreleased
+## 2.5.0 — 2026-12-10
+
+The desktop app loses its separate title bar and looks and moves like T3 Code. Agents can show
+images in their replies, any image opens in a preview, and file paths in a reply open in rein.
+Skills get one switch each, sync on their own and can be added from skills.sh. The phone now stays
+signed in to rein-connect across restarts, threads routed through CLIProxyAPI keep rein's tools,
+and the relay does less work per request.
 
 ### Added
 
@@ -20,6 +26,13 @@ All notable changes to rein are recorded here. The format follows
   thread's workspace copies its path instead. Every agent is now told how to do both, in Claude
   Code's system prompt and in the rein MCP hub's instructions. See
   [docs/thread-media.md](docs/thread-media.md) (ADR-128).
+- **Add skills from skills.sh.** The Add dialog's first source takes `owner/repo`,
+  `owner/repo@skill`, a GitHub link or a command copied from skills.sh, and runs the real
+  `npx skills add` for you (or downloads with git when Node.js is missing).
+- **Skills appear on their own.** A skill you install in a terminal, and a new version from
+  `npx skills update` or a hand edit, are picked up within a minute and synced.
+- **Duplicates.** The page names a skill a harness loads from more than one folder, shows each
+  folder with its version, and keeps the one you choose; the others are set aside, never deleted.
 
 ### Changed
 
@@ -49,37 +62,27 @@ All notable changes to rein are recorded here. The format follows
 - **No header on each turn.** Replies in a thread no longer start with a "Claude Code on
   <computer> · 19:48" line. Fork from here moved next to Copy under the reply. While the agent works,
   the line under the reply just says what it is doing ("Thinking"), without the dot and "live".
-
 - **rein-connect does less work per message and per request.** Signing in on each request takes
   one database query instead of four to six, and the machine list three instead of one plus four
   per machine. A web app connection left quiet sleeps until it has something to do instead of
   waking four times a second (ADR-132).
 
-### Added
-
-- **Add skills from skills.sh.** The Add dialog's first source takes `owner/repo`,
-  `owner/repo@skill`, a GitHub link or a command copied from skills.sh, and runs the real
-  `npx skills add` for you (or downloads with git when Node.js is missing).
-- **Skills appear on their own.** A skill you install in a terminal, and a new version from
-  `npx skills update` or a hand edit, are picked up within a minute and synced.
-- **Duplicates.** The page names a skill a harness loads from more than one folder, shows each
-  folder with its version, and keeps the one you choose; the others are set aside, never deleted.
-
 ### Fixed
 
+- **Settings search works, and names replace ids.** Settings search filters sections, MCP servers
+  and skills as you type. Changes, Subagents, the IDE, Terminal and Usage show host names instead
+  of ids, truncated rows show their full text on hover, and on the phone the Changes turn picker
+  works and tapping a file previews its diff in place.
 - **Several refreshes of the same sign-in at once can no longer tie up every database connection
   on the relay** until they all time out.
-
 - **The phone stays signed in to rein-connect, as the same device.** The Android and iOS apps
   saved your session and device key but never read them back, so every cold start signed you out,
   and signing in again added the same phone to Devices a second time. They now read what they
   saved (ADR-100).
-
 - **Threads routed through a CLIProxyAPI profile have rein's tools again.** The session was started
   without its MCP token, so Claude Code reported "Dynamic Client Registration rejected" and Codex,
   OpenCode and ACP agents quietly lost rein's tools. The proxy's settings are now added beside the
   token instead of replacing it, and Claude Code's log warns if a session ever starts without one.
-
 - Turning a harness off for a skill installed with `npx skills` did nothing, and turning it back
   on failed.
 - rein wrote its marker through Claude Code's link into the `npx skills` folder.
