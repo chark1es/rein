@@ -1,5 +1,6 @@
 import { useSyncExternalStore } from "react";
 import { isDemoMode } from "@/features/demo/demoMode";
+import { clearPendingAdd, pendingAdd } from "@/features/newThread/continueAfterAdd";
 import { isPlacementMove, noteManualPlacement } from "@/features/notifications/placement";
 import {
   clearActiveRemote,
@@ -288,12 +289,13 @@ export type AppState = {
    */
   noComputer: boolean;
   /**
-   * A computer chosen in the hosts menu while a thread or draft of the one in
-   * front was open (ADR-134). What is open stays open (its view reads the
-   * front's data), and the chosen computer comes to the front once it is
-   * left. The hosts menu marks it as the one in use meanwhile.
+   * The computer in use (ADR-134) when it is not the one in front: chosen in
+   * the hosts menu while a thread or draft of the front computer was open.
+   * New chats and Add project use it at once; what is open stays open on its
+   * own computer (its view reads the front's data), and the chosen computer
+   * comes to the front once that is left. Null: the one in front is in use.
    */
-  pendingFront?: MachineKey | null;
+  chosenMachine?: MachineKey | null;
   /**
    * The hosts to offer: the daemon's list with Connect's switches applied
    * (ADR-057), so a host switched off anywhere drops out of every picker at
@@ -953,6 +955,11 @@ export type NewThreadTarget = (
   project?: string;
   /** Text typed in the draft before it moved here, shown when this slot is empty. */
   carry?: string;
+  /**
+   * The computer the draft is for (ADR-134). `openNewThread` always sets it
+   * on the draft it opens; a caller may leave it out and let the host say.
+   */
+  machine?: MachineKey;
 };
 
 /**
@@ -973,45 +980,98 @@ function sameNewThreadTarget(a: NewThreadTarget | null, b: NewThreadTarget | nul
  * Starts a new thread, like T3 Code's "New thread". With a target (a
  * project's own "New thread" action) the draft opens straight away; without
  * one the project chooser asks where first.
+ *
+ * Every draft goes through here, and here alone binds it (ADR-134): a draft
+ * is always for one computer's daemon host and that same computer's folder,
+ * with that computer in front (the draft reads the front's hosts and
+ * harnesses). A target on another computer brings that computer to the
+ * front first, at once and reading nothing again; one whose computer is no
+ * longer connected is refused (false), never opened on whichever computer
+ * happens to be in front.
  */
-export function openNewThread(preset?: NewThreadTarget): void {
+export function openNewThread(preset?: NewThreadTarget): boolean {
   if (!preset) {
     // The chooser lists every connected computer's projects (ADR-134): the
     // computer is chosen with the project, so nothing moves to the front
     // before the person picks one.
     setUi({ newThreadChooserOpen: true, paletteOpen: false });
-    return;
+    return true;
+  }
+  const state = getState();
+  let target: NewThreadTarget = preset;
+  if (state.focus !== null) {
+    const place = draftPlaceOf(preset, state);
+    if (place === null) {
+      pushToast({ variant: "error", title: i18n.t("sidebar:hosts.toasts.machineGone") });
+      return false;
+    }
+    if (place.machine !== state.focus && !chooseNewThreadMachine(place.machine)) return false;
+    target = { ...preset, host: place.host, machine: place.machine };
   }
   setUi({
     newThreadOpen: true,
     newThreadChooserOpen: false,
     paletteOpen: false,
-    newThreadPreset: preset,
+    newThreadPreset: target,
   });
+  return true;
 }
 
 /**
- * Opens a new-thread draft on `place`'s computer (ADR-134). A computer that
- * is connected comes to the front at once, reading nothing again, and is
- * remembered as the one new threads start on. False when it is no longer
- * connected.
+ * The computer and own daemon host a draft target is for (ADR-134): the
+ * computer it names, else the one a merged-list host (`host@@machine`)
+ * names, else the connected computer whose daemon has that host. Null when
+ * no connected computer has it, or the named one is no longer connected.
+ */
+export function draftPlaceOf(
+  target: Pick<NewThreadTarget, "host" | "machine">,
+  state: AppState = getState(),
+): { machine: MachineKey; host: string } | null {
+  const front = state.focus;
+  const connected = front === null ? [] : connectedMachines(state);
+  const { machine: scoped, threadId: host } = splitThreadId(target.host);
+  const named = target.machine ?? scoped;
+  if (named !== undefined && named !== null) {
+    return connected.includes(named) ? { machine: named, host } : null;
+  }
+  const owns = (key: MachineKey) => {
+    const slice = sliceFor(key, state);
+    return (
+      slice !== undefined &&
+      (slice.localHostId === host ||
+        host in slice.hosts ||
+        slice.daemonHosts.some((entry) => entry.host_id === host))
+    );
+  };
+  const owner = connected.find(owns);
+  if (owner !== undefined) return { machine: owner, host };
+  // One computer only (or its hello is not in yet): its own target.
+  if (front !== null && connected.length <= 1) return { machine: front, host };
+  return null;
+}
+
+/**
+ * Opens a new-thread draft on `place`'s computer (ADR-134), through
+ * `openNewThread`, and remembers that computer as the one new threads start
+ * on. False when it is no longer connected.
  */
 export function openNewThreadOn(
   place: NewThreadPlace,
   extra: Pick<NewThreadTarget, "places" | "project" | "carry"> = {},
 ): boolean {
-  if (getState().focus !== null && !chooseNewThreadMachine(place.machine)) return false;
   const rest = {
+    machine: place.machine,
     ...(extra.places && extra.places.length > 0 ? { places: extra.places } : {}),
     ...(extra.project ? { project: extra.project } : {}),
     ...(extra.carry ? { carry: extra.carry } : {}),
   };
-  openNewThread(
+  const opened = openNewThread(
     place.workspace === undefined
       ? { host: place.host, chat: true, ...rest }
       : { host: place.host, workspace: place.workspace, ...rest },
   );
-  return true;
+  if (opened && getState().focus !== null) writeLastNewThreadMachine(place.machine);
+  return opened;
 }
 
 /**
@@ -1060,14 +1120,41 @@ export function closeLinkPullRequest(): void {
   setUi({ linkPrOpen: false });
 }
 
+/**
+ * Opens Add project on the computer in use (ADR-134): one chosen in the
+ * hosts menu behind an open thread or draft comes to the front for the
+ * dialog (it lists that computer's folders and runs its clones), and what
+ * it closed underneath opens again when the dialog closes.
+ */
 export function openAddProject(): void {
+  const state = getState();
+  const inUse = machineInUse(state);
+  if (inUse !== null && inUse !== state.focus) moveFrontNow(inUse, { park: true });
   setUi({ addProjectOpen: true, paletteOpen: false });
 }
 
+/**
+ * Closes Add project. An add made to start a thread ("Add project…" in the
+ * chooser) continues into its draft on the computer it was added on, through
+ * `openNewThread`; otherwise what the dialog's computer choice closed
+ * underneath opens again.
+ */
 export function closeAddProject(): void {
   setUi({ addProjectOpen: false });
-  // A thread its computer choice closed underneath opens again.
-  returnToParkedThread();
+  const waiting = pendingAdd();
+  if (waiting) {
+    clearPendingAdd(waiting);
+    if (waiting.added) {
+      forgetParked();
+      openNewThread({
+        host: waiting.added.host,
+        workspace: waiting.added.path,
+        ...(waiting.machine ? { machine: waiting.machine } : {}),
+      });
+      return;
+    }
+  }
+  returnToParked();
 }
 
 export function closeNewThread(): void {
@@ -2503,16 +2590,15 @@ export function focusMachine(key: MachineKey): boolean {
   // the same row, which the merged list now names the other way (ADR-134).
   // An open draft is the computer that leaves's (its host, folder and
   // harnesses are that daemon's), so it closes with its text saved; only
-  // the draft's own Computer choice reopens it here (`openNewThreadOn`),
-  // in this computer's folder of the same project. Coming to the front
-  // settles any computer the hosts menu had waiting.
+  // a draft opened for this computer (`openNewThread`) is shown here. The
+  // computer in use stays chosen until it is the one in front.
   setState({
     ...state,
     ...incoming,
     elsewhere,
     focus: key,
     noComputer: false,
-    pendingFront: null,
+    chosenMachine: state.chosenMachine === key ? null : (state.chosenMachine ?? null),
     ui: {
       ...state.ui,
       selectedThreadId: rescopeThreadId(state.ui.selectedThreadId, previousKey, key),
@@ -2632,10 +2718,22 @@ export function screenHoldsFront(state: AppState = getState()): boolean {
 }
 
 /**
- * Chooses a connected computer for the front, the way the hosts menu does
- * (ADR-134): it comes to the front at once, with nothing read again, and new
- * chats start on it. A thread or draft open on the computer in front stays
- * open and the chosen one waits (`pendingFront`) until it is left. False
+ * The computer in use (ADR-134): the one the hosts menu chose, else the one
+ * in front. New chats and Add project use it; the hosts menu marks it.
+ */
+export function machineInUse(state: AppState = getState()): MachineKey | null {
+  const chosen = state.chosenMachine ?? null;
+  return chosen !== null && (chosen === state.focus || chosen in state.elsewhere)
+    ? chosen
+    : state.focus;
+}
+
+/**
+ * Chooses a connected computer, the way the hosts menu does (ADR-134). It is
+ * in use at once: new chats start on it and Add project adds to it. With
+ * nothing open it comes to the front now, reading nothing again; a thread or
+ * draft open on the computer in front stays open and working on its own
+ * computer, and the chosen one comes to the front once that is left. False
  * when `key` is not connected.
  */
 export function bringMachineToFront(key: MachineKey): boolean {
@@ -2643,75 +2741,103 @@ export function bringMachineToFront(key: MachineKey): boolean {
   if (before.focus !== key && !background.has(key)) return false;
   writeLastNewThreadMachine(key);
   if (before.focus === key) {
-    if (before.pendingFront != null) setState({ ...before, pendingFront: null });
+    if (before.chosenMachine != null) setState({ ...before, chosenMachine: null });
     return true;
   }
   if (screenHoldsFront(before)) {
-    setState({ ...before, pendingFront: key });
-    watchPendingFront();
+    chooseMachine(key);
     return true;
   }
   return focusMachine(key);
 }
 
-let pendingWatch: (() => void) | null = null;
-
-/** Brings the waiting computer to the front once nothing on screen holds it. */
-function watchPendingFront(): void {
-  if (pendingWatch) return;
-  pendingWatch = store.subscribe(settlePendingFront);
+/** Marks `key` in use behind what is open, to come to the front once it is left. */
+function chooseMachine(key: MachineKey): void {
+  const state = getState();
+  if (state.chosenMachine !== key) setState({ ...state, chosenMachine: key });
+  if (!chosenWatch) chosenWatch = store.subscribe(settleChosenMachine);
 }
 
-function settlePendingFront(): void {
+let chosenWatch: (() => void) | null = null;
+
+/** Brings the chosen computer to the front once nothing on screen holds the front. */
+function settleChosenMachine(): void {
   const state = getState();
-  const pending = state.pendingFront;
-  if (pending == null) return;
+  const chosen = state.chosenMachine;
+  if (chosen == null) return;
   // It left meanwhile, or is in front already: nothing waits any more.
-  if (pending === state.focus || !background.has(pending)) {
-    setState({ ...state, pendingFront: null });
+  if (chosen === state.focus || !background.has(chosen)) {
+    setState({ ...state, chosenMachine: null });
     return;
   }
-  if (screenHoldsFront(state)) return;
-  focusMachine(pending);
+  if (screenHoldsFront(state) || state.ui.addProjectOpen) return;
+  focusMachine(chosen);
 }
 
 /**
  * Moves the front to `key` now, for something that needs that computer at
- * once (a draft moving there, Add project's computer choice). A thread open
- * on the computer that leaves is not this one's (the thread view shows the
- * front's threads), so the list takes its place; `parkThread` keeps its
- * merged-list id for `returnToParkedThread`. False when `key` is not
- * connected.
+ * once (a draft opening there, Add project adding to it). A thread open on
+ * the computer that leaves is not this one's (the thread view shows the
+ * front's threads), so the list takes its place, and a draft of that
+ * computer closes with its text saved; `park` keeps either for
+ * `returnToParked`. False when `key` is not connected.
  */
-export function moveFrontNow(key: MachineKey, { parkThread = false } = {}): boolean {
+export function moveFrontNow(key: MachineKey, { park = false } = {}): boolean {
   const before = getState();
   if (before.focus === key) return true;
   if (!focusMachine(key)) return false;
-  const route = before.ui.route;
+  // A second move while a dialog is open (its own computer choice) keeps
+  // what the first one parked; only something newly closed replaces it.
+  const { route, newThreadOpen, newThreadPreset, selectedThreadId } = before.ui;
   if (route.kind === "thread" || route.kind === "ide") {
-    const open = route.kind === "thread" ? route.threadId : before.ui.selectedThreadId;
-    parkedThread =
-      parkThread && open !== null && before.focus !== null
-        ? rescopeThreadId(open, before.focus, key)
-        : null;
+    const open = route.kind === "thread" ? route.threadId : selectedThreadId;
+    if (park && open !== null && before.focus !== null) {
+      parked = { thread: rescopeThreadId(open, before.focus, key) ?? open };
+    }
     navigate({ kind: "inbox" }, { keepNewThread: true });
+  }
+  if (
+    park &&
+    parked === null &&
+    newThreadOpen &&
+    newThreadPreset !== null &&
+    newThreadPreset.auto !== true &&
+    before.focus !== null
+  ) {
+    parked = { draft: { ...newThreadPreset, machine: newThreadPreset.machine ?? before.focus } };
   }
   return true;
 }
 
-/** The thread `moveFrontNow` closed for a dialog, to open again after it. */
-let parkedThread: string | null = null;
+/** What `moveFrontNow` closed for a dialog, to open again after it. */
+let parked: { thread: string } | { draft: NewThreadTarget } | null = null;
 
 /**
- * Opens the thread `moveFrontNow` closed again, on its own computer, when
- * nothing else has been opened since (the list is still on screen).
+ * Opens what `moveFrontNow` closed again, on its own computer, when nothing
+ * else has been opened since (the list is still on screen, no draft open).
+ * The computer the dialog used stays the one in use.
  */
-export function returnToParkedThread(): void {
-  const parked = parkedThread;
-  parkedThread = null;
-  if (parked === null || getState().ui.route.kind !== "inbox") return;
-  if (summaryOf(parked) === undefined) return;
-  openThread(parked);
+export function returnToParked(): void {
+  const held = parked;
+  parked = null;
+  const state = getState();
+  if (held === null || state.ui.route.kind !== "inbox" || state.ui.newThreadOpen) return;
+  const inUse = state.focus;
+  if ("thread" in held) {
+    if (summaryOf(held.thread) === undefined) return;
+    openThread(held.thread);
+  } else if (!openNewThread(held.draft)) {
+    return;
+  }
+  if (inUse !== null && getState().focus !== inUse) {
+    chooseMachine(inUse);
+    writeLastNewThreadMachine(inUse);
+  }
+}
+
+/** Forgets what was parked (something else opens in its place). */
+function forgetParked(): void {
+  parked = null;
 }
 
 /**
@@ -2721,6 +2847,9 @@ export function returnToParkedThread(): void {
 export function chooseNewThreadMachine(key: MachineKey): boolean {
   if (!moveFrontNow(key)) return false;
   writeLastNewThreadMachine(key);
+  // Placing a new thread is a choice of computer too: it is the one in use.
+  const state = getState();
+  if (state.chosenMachine != null) setState({ ...state, chosenMachine: null });
   return true;
 }
 

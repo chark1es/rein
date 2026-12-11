@@ -104,6 +104,7 @@ import { SETTINGS_SECTIONS, type SettingsGroup, settingsPath } from "@/lib/setti
 import {
   getState,
   loadThreads,
+  machineInUse,
   navigate,
   openAddProject,
   openNewThread,
@@ -219,7 +220,7 @@ function useHostRows(): HostRow[] {
   // event elsewhere does not redraw the footer.
   const signature = useMachineStateSignature();
   // The computer in use: the one in front, or one chosen to follow it.
-  const chosen = useApp((state) => state.pendingFront ?? state.focus);
+  const chosen = useApp(machineInUse);
   return useMemo(() => {
     void signature;
     void chosen;
@@ -243,7 +244,7 @@ function useHostRows(): HostRow[] {
         );
         // A computer chosen while a thread of another one stays open is the
         // one in use already (ADR-134).
-        const active = key === (app.pendingFront ?? app.focus);
+        const active = key === machineInUse(app);
         const machineOnline = own ? own.status === "online" : machine.online;
         const asleep =
           presence === "asleep" ||

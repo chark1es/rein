@@ -129,6 +129,7 @@ import {
   LOCAL_MACHINE,
   mergedRows,
   mergeMachineRows,
+  scopedHostId,
   scopedThreadId,
   splitThreadId,
 } from "./machines";
@@ -654,6 +655,7 @@ describe("every computer at once (ADR-115)", () => {
       host: "host_laptop",
       workspace: "/work/api",
       project: "repo:example.com/api",
+      machine: LAPTOP,
     });
     expect(laptop.requests.slice(before).some((body) => body.type === "list_threads")).toBe(false);
   });
@@ -669,21 +671,38 @@ describe("every computer at once (ADR-115)", () => {
     expect(store.getState().ui.selectedThreadId).toBe("t_1");
   });
 
-  it("keeps a thread open when the hosts menu chooses another computer, which follows it (ADR-134)", () => {
+  it("uses a computer chosen in the hosts menu at once, with the open thread kept on its own (ADR-134)", () => {
     store.openThread("t_1");
     expect(store.bringMachineToFront(LAPTOP)).toBe(true);
-    // The desktop's thread stays open, with the desktop in front for it.
+    // The desktop's thread stays open and working, with its computer in
+    // front for it; the laptop is the one in use already.
     let state = store.getState();
     expect(state.ui.route).toEqual({ kind: "thread", threadId: "t_1" });
     expect(state.focus).toBe("local");
-    expect(state.pendingFront).toBe(LAPTOP);
-    // New chats start on the chosen computer meanwhile.
+    expect(store.machineInUse(state)).toBe(LAPTOP);
+    // New chats start on it.
     expect(window.localStorage.getItem("rein.machines.new-thread")).toBe(LAPTOP);
-    // Leaving the thread brings the chosen computer to the front.
+    // Leaving the thread brings it to the front.
     store.navigate({ kind: "inbox" });
     state = store.getState();
     expect(state.focus).toBe(LAPTOP);
-    expect(state.pendingFront).toBeNull();
+    expect(state.chosenMachine).toBeNull();
+  });
+
+  it("opens Add project on the computer the hosts menu chose behind an open thread, then the thread again", () => {
+    store.openThread("t_1");
+    store.bringMachineToFront(LAPTOP);
+    store.openAddProject();
+    // The dialog lists and adds on the laptop now.
+    expect(store.getState().focus).toBe(LAPTOP);
+    expect(store.getState().ui.addProjectOpen).toBe(true);
+    store.closeAddProject();
+    const state = store.getState();
+    expect(state.focus).toBe("local");
+    expect(state.ui.route).toEqual({ kind: "thread", threadId: "t_1" });
+    // The laptop is still the one in use.
+    expect(store.machineInUse(state)).toBe(LAPTOP);
+    expect(window.localStorage.getItem("rein.machines.new-thread")).toBe(LAPTOP);
   });
 
   it("keeps a draft open on its own computer when the hosts menu chooses another (ADR-134)", () => {
@@ -693,7 +712,12 @@ describe("every computer at once (ADR-115)", () => {
     // Never moved to the laptop's daemon with the desktop's folder.
     expect(state.focus).toBe("local");
     expect(state.ui.newThreadOpen).toBe(true);
-    expect(state.ui.newThreadPreset).toEqual({ host: "host_desk", workspace: "/home/desk/api" });
+    expect(state.ui.newThreadPreset).toEqual({
+      host: "host_desk",
+      workspace: "/home/desk/api",
+      machine: "local",
+    });
+    expect(store.machineInUse(state)).toBe(LAPTOP);
     store.closeNewThread();
     state = store.getState();
     expect(state.focus).toBe(LAPTOP);
@@ -728,18 +752,117 @@ describe("every computer at once (ADR-115)", () => {
       host: "host_laptop",
       workspace: "/Users/lap/api",
       carry: "hello",
+      machine: LAPTOP,
     });
+  });
+
+  it("binds every draft to the computer whose host it names, whatever is in front (ADR-134)", () => {
+    // A plain host of a computer in the back brings that computer forward.
+    expect(store.openNewThread({ host: "host_laptop", workspace: "/Users/lap/new" })).toBe(true);
+    let state = store.getState();
+    expect(state.focus).toBe(LAPTOP);
+    expect(state.ui.newThreadPreset).toMatchObject({ host: "host_laptop", machine: LAPTOP });
+    // A merged-list host (scoped to its computer) loses its scope.
+    store.closeNewThread();
+    store.focusMachine("local");
+    expect(
+      store.openNewThread({ host: scopedHostId(LAPTOP, "host_laptop"), workspace: "/Users/lap/x" }),
+    ).toBe(true);
+    state = store.getState();
+    expect(state.focus).toBe(LAPTOP);
+    expect(state.ui.newThreadPreset).toMatchObject({ host: "host_laptop", machine: LAPTOP });
+    // A host no connected computer has is refused, never opened on the front.
+    store.closeNewThread();
+    expect(store.openNewThread({ host: "host_gone", workspace: "/x" })).toBe(false);
+    expect(store.getState().ui.newThreadOpen).toBe(false);
+  });
+
+  it("continues Add project into a draft on the computer it added on, after a switch (ADR-134)", async () => {
+    const { beginAddThenThread, markAdded } = await import("@/features/newThread/continueAfterAdd");
+    // A desktop thread is open; New thread → Add project… → the laptop.
+    store.openThread("t_1");
+    beginAddThenThread();
+    store.openAddProject();
+    expect(store.moveFrontNow(LAPTOP, { park: true })).toBe(true);
+    markAdded(
+      {
+        id: "p_new",
+        host: "host_laptop",
+        path: "/Users/lap/new",
+        name: "new",
+        created_at: "2026-01-01T00:00:00Z",
+        git: true,
+      } as never,
+      LAPTOP,
+    );
+    store.closeAddProject();
+    const state = store.getState();
+    // The draft is the laptop's, with the laptop in front; the desktop's
+    // thread does not come back over it.
+    expect(state.focus).toBe(LAPTOP);
+    expect(state.ui.route.kind).toBe("inbox");
+    expect(state.ui.newThreadOpen).toBe(true);
+    expect(state.ui.newThreadPreset).toEqual({
+      host: "host_laptop",
+      workspace: "/Users/lap/new",
+      machine: LAPTOP,
+    });
+  });
+
+  it("continues Add project on its computer even with another in front by then", async () => {
+    const { beginAddThenThread, markAdded } = await import("@/features/newThread/continueAfterAdd");
+    beginAddThenThread();
+    store.openAddProject();
+    // Added on the laptop (a clone it finished, say) while the desktop is in front.
+    markAdded(
+      {
+        id: "p_new",
+        host: "host_laptop",
+        path: "/Users/lap/new",
+        name: "new",
+        created_at: "2026-01-01T00:00:00Z",
+        git: true,
+      } as never,
+      LAPTOP,
+    );
+    store.closeAddProject();
+    const state = store.getState();
+    expect(state.focus).toBe(LAPTOP);
+    expect(state.ui.newThreadPreset).toMatchObject({ host: "host_laptop", machine: LAPTOP });
+  });
+
+  it("opens nothing when Add project closes without an add", async () => {
+    const { beginAddThenThread, pendingAdd } = await import(
+      "@/features/newThread/continueAfterAdd"
+    );
+    beginAddThenThread();
+    store.openAddProject();
+    store.closeAddProject();
+    expect(store.getState().ui.newThreadOpen).toBe(false);
+    expect(pendingAdd()).toBeNull();
   });
 
   it("reopens a thread Add project's computer choice closed underneath", () => {
     store.openThread("t_1");
     store.openAddProject();
-    expect(store.moveFrontNow(LAPTOP, { parkThread: true })).toBe(true);
+    expect(store.moveFrontNow(LAPTOP, { park: true })).toBe(true);
     expect(store.getState().focus).toBe(LAPTOP);
     store.closeAddProject();
     const state = store.getState();
     expect(state.focus).toBe("local");
     expect(state.ui.route).toEqual({ kind: "thread", threadId: "t_1" });
+  });
+
+  it("reopens a draft Add project's computer choice closed underneath, on its own computer", () => {
+    store.openNewThread({ host: "host_desk", workspace: "/home/desk/api" });
+    store.openAddProject();
+    expect(store.moveFrontNow(LAPTOP, { park: true })).toBe(true);
+    expect(store.getState().ui.newThreadOpen).toBe(false);
+    store.closeAddProject();
+    const state = store.getState();
+    expect(state.focus).toBe("local");
+    expect(state.ui.newThreadPreset).toMatchObject({ host: "host_desk", machine: "local" });
+    expect(store.machineInUse(state)).toBe(LAPTOP);
   });
 
   it("splits merged ids back into computer and thread", () => {

@@ -93,7 +93,7 @@ vi.mock("@/features/projects/store", async (importOriginal) => {
   };
 });
 
-import { clearPendingAdd, markAdded, pendingAdd } from "./continueAfterAdd";
+import { clearPendingAdd, pendingAdd } from "./continueAfterAdd";
 import { ProjectChooser } from "./ProjectChooser";
 
 function host(hostId: string, name: string): HostSummary {
@@ -237,41 +237,16 @@ describe("new thread chooser", () => {
     expect(mock.closeNewThreadChooser).toHaveBeenCalled();
   });
 
-  it("continues into a new thread once Add project adds one", () => {
-    const view = render(<ProjectChooser />);
+  it("waits for Add project to add one before a new thread (closeAddProject continues it)", () => {
+    render(<ProjectChooser />);
     fireEvent.click(screen.getByText("Add project…"));
     expect(mock.closeNewThreadChooser).toHaveBeenCalled();
     expect(mock.openAddProject).toHaveBeenCalled();
-
-    mock.state.ui.newThreadChooserOpen = false;
-    mock.state.ui.addProjectOpen = true;
-    view.rerender(<ProjectChooser />);
+    // Nothing opens from here: the add's own computer and project are
+    // carried to `closeAddProject`, tested with the store (ADR-134).
+    expect(pendingAdd()).toEqual({ added: null });
     expect(mock.openNewThread).not.toHaveBeenCalled();
-
-    // The add names its project (the clone it finished, or the folder the
-    // daemon returned), and the dialog closes.
-    const added = project("p_new", "/home/me/rein/widget");
-    markAdded(added);
-    mock.state.ui.addProjectOpen = false;
-    view.rerender(<ProjectChooser />);
-    expect(mock.openNewThread).toHaveBeenCalledWith({
-      host: "host_local",
-      workspace: "/home/me/rein/widget",
-    });
-    expect(pendingAdd()).toBeNull();
-  });
-
-  it("never opens a project another device added while Add project was open", () => {
-    const view = render(<ProjectChooser />);
-    fireEvent.click(screen.getByText("Add project…"));
-    mock.state.ui.addProjectOpen = true;
-    view.rerender(<ProjectChooser />);
-    // Another device adds a project; the list gains it, last.
-    mock.projects = [...mock.projects, project("p_other", "/home/me/elsewhere")];
-    view.rerender(<ProjectChooser />);
-    mock.state.ui.addProjectOpen = false;
-    view.rerender(<ProjectChooser />);
-    expect(mock.openNewThread).not.toHaveBeenCalled();
-    expect(pendingAdd()).toBeNull();
+    expect(mock.openNewThreadOn).not.toHaveBeenCalled();
+    clearPendingAdd();
   });
 });

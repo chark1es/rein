@@ -21,14 +21,13 @@ import {
   connectedMachines,
   openAddProject,
   openNewChat,
-  openNewThread,
   openNewThreadOn,
   sliceFor,
   useApp,
 } from "@/lib/store/appStore";
 import { LOCAL_MACHINE, scopedHostId, splitThreadId } from "@/lib/store/machines";
 import { type ChooserRow, chooserProjects, chooserRows } from "./chooser";
-import { beginAddThenThread, clearPendingAdd, pendingAdd } from "./continueAfterAdd";
+import { beginAddThenThread } from "./continueAfterAdd";
 
 /**
  * "New thread in…": the first step of a new thread, like T3 Code's command
@@ -41,7 +40,6 @@ import { beginAddThenThread, clearPendingAdd, pendingAdd } from "./continueAfter
 export function ProjectChooser() {
   const { t } = useTranslation(["dialogs", "commands"]);
   const open = useApp((state) => state.ui.newThreadChooserOpen);
-  const addProjectOpen = useApp((state) => state.ui.addProjectOpen);
   const route = useApp((state) => state.ui.route);
   const focus = useApp((state) => state.focus);
   const machines = useApp((state) => state.machines);
@@ -100,18 +98,10 @@ export function ProjectChooser() {
 
   // "Add project…" (here or on the inbox start screen) continues into a new
   // thread when the Add project dialog closes, in the project that add named
-  // (`markAdded`). Closed without one, or sent to the background, the wait
-  // ends: a background clone's toast offers "Start a thread" instead of
-  // opening a draft minutes later.
-  useEffect(() => {
-    if (addProjectOpen) return;
-    const waiting = pendingAdd();
-    if (!waiting) return;
-    clearPendingAdd(waiting);
-    if (waiting.added) {
-      openNewThread({ host: waiting.added.host, workspace: waiting.added.path });
-    }
-  }, [addProjectOpen]);
+  // (`markAdded`) and on the computer it was added on: `closeAddProject`
+  // opens it through `openNewThread`, which binds the draft to that
+  // computer (ADR-134). A background clone's toast offers "Start a thread"
+  // instead of opening a draft minutes later.
 
   const choose = (row: ChooserRow) => {
     switch (row.kind) {

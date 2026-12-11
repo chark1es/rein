@@ -263,7 +263,8 @@ export function applyClone(clone: ProjectClone): void {
     forNewThread.has(clone.clone_id) &&
     dialogShows(clone.clone_id)
   ) {
-    markAdded(clone.project);
+    // Clone frames come from the computer in front only (frames.ts).
+    markAdded(clone.project, getState().focus);
   }
   if (clone.project) rememberProject(clone.project);
   if (clone.state === "running") {
@@ -282,6 +283,9 @@ export function applyClone(clone: ProjectClone): void {
     // clone meant for a new thread that finished in the background offers
     // to start it rather than opening the draft under whatever is on screen.
     const offer = startsThread && !shown;
+    // The clone ran on the computer in front (its frames come from no
+    // other): the draft opens there, whatever is in front by the click.
+    const machine = getState().focus;
     pushToast({
       title: i18n.t("dialogs:addProject.added", { name: project.name }),
       description: i18n.t(
@@ -293,7 +297,12 @@ export function applyClone(clone: ProjectClone): void {
         ? {
             action: {
               label: i18n.t("dialogs:addProject.clone.startThread"),
-              onClick: () => openNewThread({ host: project.host, workspace: project.path }),
+              onClick: () =>
+                openNewThread({
+                  host: project.host,
+                  workspace: project.path,
+                  ...(machine !== null ? { machine } : {}),
+                }),
             },
           }
         : {}),

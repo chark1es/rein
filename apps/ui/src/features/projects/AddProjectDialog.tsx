@@ -415,7 +415,7 @@ export function AddProjectDialog() {
     const project = result.project;
     // A new thread waiting on this add continues in the project the daemon
     // returned, never in whatever the list shows last.
-    markAdded(project);
+    markAdded(project, focus);
     closeAddProject();
     pushToast({
       title: t("addProject.added", { name: project.name }),
@@ -700,7 +700,7 @@ function AddProjectMachine() {
         onChange={(value) => {
           // The dialog needs that computer's folders now; a thread open
           // underneath opens again when the dialog closes.
-          if (value !== "" && value !== focus) moveFrontNow(value, { parkThread: true });
+          if (value !== "" && value !== focus) moveFrontNow(value, { park: true });
         }}
       />
     </div>
