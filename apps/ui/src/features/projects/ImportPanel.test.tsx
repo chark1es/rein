@@ -9,6 +9,7 @@ import type { ImportProgress, ImportScan } from "@/gen";
 
 const mock = vi.hoisted(() => {
   const state: {
+    machine: string | null;
     scan: ImportScan | null;
     loading: boolean;
     error: string | null;
@@ -17,6 +18,7 @@ const mock = vi.hoisted(() => {
     progress: ImportProgress | null;
     starting: boolean;
   } = {
+    machine: "local",
     scan: null,
     loading: false,
     error: null,
@@ -25,7 +27,7 @@ const mock = vi.hoisted(() => {
     progress: null,
     starting: false,
   };
-  return { state };
+  return { state, loadImportScan: vi.fn() };
 });
 
 vi.mock("@/lib/client/frames", () => ({ onImportFrame: () => () => {} }));
@@ -37,7 +39,7 @@ vi.mock("./store", () => ({
 
 vi.mock("./importStore", () => ({
   useImportState: (selector: (value: typeof mock.state) => unknown) => selector(mock.state),
-  loadImportScan: vi.fn(),
+  loadImportScan: mock.loadImportScan,
   applyImportEvent: vi.fn(),
   selectAllImportProjects: vi.fn(),
   selectNoImportProjects: vi.fn(),
@@ -70,7 +72,7 @@ describe("ImportPanel", () => {
       scanned_at: "2026-11-20T10:00:00Z",
     };
 
-    render(<ImportPanel />);
+    render(<ImportPanel machine="local" />);
 
     expect(screen.getByText("api")).toBeDefined();
     expect(screen.getByText(/api holds more than 4 GiB of transcripts/)).toBeDefined();
@@ -108,8 +110,41 @@ describe("ImportPanel", () => {
       finished_at: null,
     };
 
-    render(<ImportPanel />);
+    render(<ImportPanel machine="local" />);
 
     expect(screen.getByText("Importing 37 of 60…")).toBeDefined();
+  });
+
+  it("reads the scan of the computer the dialog moves to, never showing the previous one's under it", () => {
+    mock.loadImportScan.mockClear();
+    mock.state.machine = "mac";
+    mock.state.progress = null;
+    mock.state.scan = {
+      projects: [
+        {
+          key: "path:/Users/me/mac-only",
+          path: "/Users/me/mac-only",
+          name: "mac-only",
+          git: true,
+          last_active: "2026-11-20T10:00:00Z",
+          conversations: 3,
+          importable: 3,
+          recommended: true,
+        },
+      ],
+      warnings: [],
+      scanned_at: "2026-11-20T10:00:00Z",
+    };
+
+    const view = render(<ImportPanel machine="mac" />);
+    expect(mock.loadImportScan).toHaveBeenLastCalledWith("mac");
+    expect(screen.getByText("mac-only")).toBeDefined();
+
+    view.rerender(<ImportPanel machine="studio" />);
+    expect(mock.loadImportScan).toHaveBeenLastCalledWith("studio");
+    expect(mock.loadImportScan).toHaveBeenCalledTimes(2);
+    // The store still holds the Mac's scan until the Studio answers.
+    expect(screen.queryByText("mac-only")).toBeNull();
+    mock.state.machine = "local";
   });
 });

@@ -51,6 +51,7 @@
   "newThread": {
     "title": "新しいスレッド",
     "hostLocalOnly": "未対応：新しいスレッドはこのホストで実行されます",
+    "notOnComputer": "このプロジェクトはそのコンピューターにありません",
     "noHarness": "harness が検出されません",
     "detectingHarnesses": "harness を検出しています…",
     "installHarnessFirst": "スレッドを開始するには harness をインストールしてください。",
@@ -326,6 +327,9 @@
     "title": "プロジェクトを追加",
     "description": "プロジェクトは {{host}} 上のフォルダーです。そこで開始したスレッドはその下に表示されます。",
     "descriptionNoHost": "プロジェクトはホスト上のフォルダーです。そこで開始したスレッドはその下に表示されます。",
+    "computerOffline": "現在オフライン",
+    "background": "バックグラウンドで続行",
+    "interrupted": "{{host}} に接続していません。そこで始めた処理は続いており、再接続したら結果をお知らせします。",
     "howTo": "プロジェクトの追加方法",
     "modes": {
       "open": {
@@ -370,9 +374,9 @@
     },
     "added": "{{name}} を追加しました。",
     "addedBody": "{{path}} がサイドバーに表示され、最初のスレッドを開始できます。",
+    "addFailed": "プロジェクトを追加できませんでした",
     "clone": {
       "advanced": "詳細設定",
-      "background": "バックグラウンドで続行",
       "cancel": "クローンをキャンセル",
       "retry": "再試行",
       "barLabel": "{{name}} をクローン中",
@@ -392,6 +396,7 @@
       "failed": "{{name}} をクローンできませんでした",
       "failedBody": "クローンが終わる前に git が停止しました。",
       "cancelFailed": "クローンをキャンセルできませんでした",
+      "unconfirmed": "クローンが開始されたか確認できませんでした。",
       "reusedBody": "{{path}} にはすでにこのリポジトリがあったため、そのまま追加しました。",
       "startThread": "スレッドを開始"
     },

@@ -128,6 +128,7 @@ import {
   threadModeChoices,
 } from "@/lib/threadControls";
 import { cn } from "@/lib/utils";
+import { DraftMachineChip } from "./DraftMachineChip";
 import {
   CHAT_DRAFT_SLOT,
   readStartFromOrigin,
@@ -438,6 +439,12 @@ export function NewThreadView() {
         ? session.showWorkspace(CHAT_DRAFT_SLOT)
         : session.commitWorkspace(preset.workspace ?? ""),
     );
+    // Moved here from another computer's draft (ADR-134): what was typed
+    // comes along when nothing is waiting in this one.
+    if (preset.carry && session.snapshot().text === "") {
+      session.setText(preset.carry);
+      showText(preset.carry);
+    }
     // The start screen reopens on the last project (or chat) the person chose
     // here; its own fallback never overwrites that.
     if (!preset.auto) {
@@ -449,7 +456,7 @@ export function NewThreadView() {
     setWorktreeBranch("");
     setOriginError(null);
     textareaRef.current?.focus();
-  }, [open, preset, chat, hosts, draftSession, showDraft]);
+  }, [open, preset, chat, hosts, draftSession, showDraft, showText]);
 
   const selectedHost = boundHost ? hosts[boundHost] : undefined;
   const harnessChoices = detectedHarnesses(HARNESSES, installed, selectedHost?.harnesses);
@@ -950,6 +957,10 @@ export function NewThreadView() {
       // Files/Changes must name where the agent really runs. A chat's folder
       // is made by the daemon.
       workspacePath: chat ? "" : (fixedWorkspace ?? draft.workspace),
+      ...(fixedWorkspace ? { fixedWorkspace: true } : {}),
+      // The computer this draft is bound to (ADR-134): the start goes to its
+      // client, and is refused if the draft moved since the press.
+      ...(preset.machine ? { machine: preset.machine } : {}),
       // Only what the person picked is sent; an untouched form leaves the
       // model and level to the harness's own configuration (see
       // `modelToSend`), as does an agent that names no models.
@@ -1712,7 +1723,7 @@ export function NewThreadView() {
             </fieldset>
 
             <div className="flex min-h-7 min-w-0 flex-wrap items-center gap-x-3 gap-y-2 px-1">
-              {hostChip}
+              <DraftMachineChip preset={preset} text={prompt} fallback={hostChip} />
               {branchToolbar}
               {note ? (
                 <span

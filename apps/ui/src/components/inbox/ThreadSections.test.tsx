@@ -9,13 +9,19 @@ const daemon = vi.hoisted(() => ({ projects: [] as unknown[] }));
 
 vi.mock("@/lib/store/appStore", async (importOriginal) => {
   const actual = await importOriginal<typeof import("@/lib/store/appStore")>();
+  const client = {
+    request: async (request: { type: string }) =>
+      request.type === "list_projects"
+        ? { type: "projects", projects: daemon.projects }
+        : { type: "directories", listing: { home: null } },
+  };
   return {
     ...actual,
-    getClient: () => ({
-      request: async (request: { type: string }) =>
-        request.type === "list_projects"
-          ? { type: "projects", projects: daemon.projects }
-          : { type: "directories", listing: { home: null } },
+    getClient: () => client,
+    // Every project request names its computer (ADR-134).
+    machineRef: (key?: string | null) => ({
+      machine: key ?? actual.getState().focus ?? "local",
+      client,
     }),
   };
 });
@@ -25,10 +31,11 @@ vi.mock("@/features/harnesses/harnessStore", async (importOriginal) => {
   return { ...actual, useHarnessVersions: () => undefined, useHarnesses: () => 0 };
 });
 
+import { loadProjects, rememberProject, resetProjectsForTests } from "@/features/projects/store";
 import { reloadThreadSettings, setGroupByProject } from "@/features/threads/settings";
 import type { ThreadSummary } from "@/gen";
 import { projectKey } from "@/lib/grouping";
-import { getState, navigate, openThread, store } from "@/lib/store/appStore";
+import { emptySlice, getState, navigate, openThread, store } from "@/lib/store/appStore";
 import { Sidebar } from "../shell/Sidebar";
 import { PhoneInbox } from "./PhoneInbox";
 
@@ -260,6 +267,8 @@ describe("the phone inbox's sections", () => {
     ];
     seed(EVERY_SECTION);
     store.setState({ ...getState(), localHostId: "host_a" });
+    // The shell keeps every computer's projects loaded (ADR-134).
+    await loadProjects();
     setGroupByProject(true);
     render(<PhoneInbox />);
     const docs = await screen.findByRole("region", { name: /^docs/ });
@@ -268,8 +277,15 @@ describe("the phone inbox's sections", () => {
       fireEvent.click(start);
     });
     expect(getState().ui.newThreadOpen).toBe(true);
-    expect(getState().ui.newThreadPreset).toEqual({ host: "host_a", workspace: "/work/docs" });
+    expect(getState().ui.newThreadPreset).toEqual({
+      host: "host_a",
+      workspace: "/work/docs",
+      places: [{ machine: "local", host: "host_a", workspace: "/work/docs" }],
+      project: "path:/work/docs",
+      machine: "local",
+    });
     daemon.projects = [];
+    resetProjectsForTests();
   });
 });
 
@@ -294,6 +310,119 @@ describe("the desktop sidebar's sections", () => {
     act(() => navigate({ kind: "inbox" }));
     expect(getState().ui.selectedThreadId).toBe("t_old");
     expect(screen.queryByRole("option", { name: /Settled work/ })).toBeNull();
+  });
+
+  it("lists another computer's threads while the one in front has none (ADR-134)", () => {
+    seed([]);
+    const laptop = "machine:m_laptop";
+    store.setState({
+      ...getState(),
+      focus: "local",
+      machines: {
+        local: { key: "local", name: "Mac", kind: "local", machineId: null, alwaysOn: null },
+        [laptop]: {
+          key: laptop,
+          name: "Studio",
+          kind: "account",
+          machineId: "m_laptop",
+          alwaysOn: null,
+        },
+      },
+      elsewhere: {
+        [laptop]: {
+          ...emptySlice(),
+          loadingThreads: false,
+          threads: { t_far: thread("t_far", "Work on the studio") },
+        },
+      },
+    });
+    for (const groupByProject of [false, true]) {
+      setGroupByProject(groupByProject);
+      render(<Sidebar />);
+      expect(screen.queryByText("No projects yet")).toBeNull();
+      expect(screen.getByRole("option", { name: /Work on the studio/ })).toBeTruthy();
+      cleanup();
+    }
+  });
+
+  it("shows a registered project no computer has a thread in, with every thread list empty (ADR-134)", async () => {
+    seed([]);
+    resetProjectsForTests();
+    const laptop = "machine:m_laptop";
+    store.setState({
+      ...getState(),
+      focus: "local",
+      localHostId: "host_a",
+      machines: {
+        local: { key: "local", name: "Mac", kind: "local", machineId: null, alwaysOn: null },
+        [laptop]: {
+          key: laptop,
+          name: "Studio",
+          kind: "account",
+          machineId: "m_laptop",
+          alwaysOn: null,
+        },
+      },
+      elsewhere: { [laptop]: { ...emptySlice(), loadingThreads: false } },
+    });
+    // The Mac has no projects; the studio has one and no threads.
+    daemon.projects = [];
+    await loadProjects();
+    rememberProject(
+      {
+        id: "p_far",
+        host: "host_far",
+        path: "/Users/studio/far",
+        name: "far",
+        created_at: "2026-01-01T00:00:00Z",
+        git: true,
+      } as never,
+      laptop,
+    );
+    // Grouping is off by default: the project still has its row, on both
+    // the desktop and the phone, and no empty state stands in for it.
+    for (const view of ["side", "phone"] as const) {
+      render(view === "side" ? <Sidebar /> : <PhoneInbox />);
+      expect(screen.queryByText("No projects yet")).toBeNull();
+      const region = screen.getByRole("region", { name: /^far/ });
+      expect(region).toBeTruthy();
+      // Its toggle uses the stored collapse state, like every other folder.
+      const toggle = within(region).getAllByRole("button", { expanded: true })[0];
+      if (!toggle) throw new Error("no folder toggle");
+      fireEvent.click(toggle);
+      expect(toggle.getAttribute("aria-expanded")).toBe("false");
+      fireEvent.click(toggle);
+      expect(toggle.getAttribute("aria-expanded")).toBe("true");
+      cleanup();
+    }
+    resetProjectsForTests();
+  });
+
+  it("waits for every computer before saying there are no projects", async () => {
+    seed([]);
+    resetProjectsForTests();
+    const laptop = "machine:m_laptop";
+    store.setState({
+      ...getState(),
+      focus: "local",
+      localHostId: "host_a",
+      elsewhere: { [laptop]: { ...emptySlice(), loadingThreads: true } },
+    });
+    render(<Sidebar />);
+    expect(screen.queryByText("No projects yet")).toBeNull();
+    cleanup();
+    store.setState({
+      ...getState(),
+      elsewhere: { [laptop]: { ...emptySlice(), loadingThreads: false } },
+    });
+    // Every thread list is in, but this computer's project list is not.
+    render(<Sidebar />);
+    expect(screen.queryByText("No projects yet")).toBeNull();
+    await act(async () => {
+      await loadProjects();
+    });
+    expect(screen.getByText("No projects yet")).toBeTruthy();
+    resetProjectsForTests();
   });
 
   it("shows project folders and the Projects heading when grouping is on", () => {

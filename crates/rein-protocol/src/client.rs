@@ -2480,6 +2480,13 @@ pub enum ClientRequest {
         /// Display name; defaults to the folder name.
         #[serde(default)]
         name: Option<String>,
+        /// A random id the client makes for this one start, so it can find
+        /// its own clone if the reply is lost: the daemon stores it with the
+        /// clone and echoes it in [`crate::projects::ProjectClone::submission_id`].
+        /// At most 128 characters. Older clients send none.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        submission_id: Option<String>,
     },
     /// Stop a running clone and remove its partial folder.
     CancelProjectClone {
@@ -2572,6 +2579,13 @@ pub enum ClientRequest {
         /// `ImportProject::key` values the person checked.
         #[serde(default)]
         projects: Vec<String>,
+        /// A random id the client makes for this one start, so it can find
+        /// its own run if the reply is lost: the daemon stores it with the run
+        /// and echoes it in [`crate::import::ImportProgress::submission_id`].
+        /// At most 128 characters. Older clients send none.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        submission_id: Option<String>,
     },
     /// The current or most recent import run, so a client that reconnects can
     /// show its progress.

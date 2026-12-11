@@ -551,7 +551,10 @@ describe("new-thread draft starts", () => {
     openNewThread({ host: "draft_host", chat: true });
     expect(getState().ui.newThreadChooserOpen).toBe(false);
     expect(getState().ui.newThreadOpen).toBe(true);
-    expect(getState().ui.newThreadPreset).toEqual({ host: "draft_host", chat: true });
+    expect(getState().ui.newThreadPreset).toEqual({
+      host: "draft_host",
+      chat: true,
+    });
 
     // Going anywhere else leaves the draft.
     navigate({ kind: "inbox" });
@@ -605,7 +608,10 @@ describe("new-thread draft starts", () => {
     });
     expect(await started).toEqual({ ok: true });
     expect(getState().ui.newThreadOpen).toBe(true);
-    expect(getState().ui.newThreadPreset).toEqual({ host: "draft_host", workspace: "/tmp/other" });
+    expect(getState().ui.newThreadPreset).toEqual({
+      host: "draft_host",
+      workspace: "/tmp/other",
+    });
   });
 
   it("sends a chat and start-from-origin only when asked", async () => {

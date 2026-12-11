@@ -1,4 +1,5 @@
 import type { Project } from "@/gen";
+import type { MachineKey } from "@/lib/store/machines";
 
 /**
  * "Add project…" in the new-thread chooser opens the ordinary Add project
@@ -11,11 +12,15 @@ import type { Project } from "@/gen";
  * project another device adds meanwhile is never opened. When the dialog
  * closes, the chooser continues into the named project, or, with none,
  * gives up; "Continue in background" gives up at once (the clone's toast
- * offers "Start a thread" instead).
+ * offers "Start a thread" instead). The draft opens on the computer the
+ * project was added on (ADR-134), whatever is in front once the dialog
+ * closes; `closeAddProject` continues it.
  */
 export type PendingAdd = {
   /** The project this add finished with, while the dialog showed it. */
   added: Project | null;
+  /** The computer it was added on, when the adder knew it. */
+  machine?: MachineKey | null;
 };
 
 /**
@@ -36,9 +41,11 @@ export function pendingAdd(): PendingAdd | null {
   return pending;
 }
 
-/** The pending add finished with `project` while the dialog showed it. */
-export function markAdded(project: Project): void {
-  if (pending) pending.added = project;
+/** The pending add finished with `project` on `machine` while the dialog showed it. */
+export function markAdded(project: Project, machine: MachineKey | null = null): void {
+  if (!pending) return;
+  pending.added = project;
+  pending.machine = machine;
 }
 
 /** Ends the wait (it continued, was given up, or `which` is no longer current). */

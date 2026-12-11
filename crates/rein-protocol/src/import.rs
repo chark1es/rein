@@ -124,11 +124,22 @@ pub struct ImportProgress {
     /// When the run finished; absent while it is still running.
     #[serde(default)]
     pub finished_at: Option<DateTime<Utc>>,
+    /// The id the client sent with `ImportSessions`, echoed so the client that
+    /// started the run can tell it from anyone else's. Absent when none was
+    /// sent, and from older daemons.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub submission_id: Option<String>,
 }
 
 impl ImportProgress {
     /// A fresh run with nothing done yet.
-    pub fn starting(import_id: String, projects_total: u32, conversations_total: u32) -> Self {
+    pub fn starting(
+        import_id: String,
+        projects_total: u32,
+        conversations_total: u32,
+        submission_id: Option<String>,
+    ) -> Self {
         Self {
             import_id,
             running: true,
@@ -142,6 +153,7 @@ impl ImportProgress {
             current_project: None,
             warnings: Vec::new(),
             finished_at: None,
+            submission_id,
         }
     }
 }

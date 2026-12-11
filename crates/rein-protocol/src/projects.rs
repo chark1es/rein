@@ -28,6 +28,15 @@ pub struct Project {
     pub created_at: DateTime<Utc>,
     /// Whether the folder is a git work tree.
     pub git: bool,
+    /// The repository the folder is a checkout of, as `host/owner/repo`
+    /// (`github.com/acme/api`; the host in lower case, the path too only on
+    /// a forge that ignores its case), read from its `origin` remote (or
+    /// its only remote) each time projects are listed. Clients group the
+    /// same repository on several computers into one project by it
+    /// (ADR-134). Absent for a folder with no remote, and from older daemons.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub repo: Option<String>,
 }
 
 /// How to add a project.
@@ -163,6 +172,12 @@ pub struct ProjectClone {
     /// When it ended.
     #[serde(default)]
     pub finished_at: Option<DateTime<Utc>>,
+    /// The id the client sent with `StartProjectClone`, echoed so the client
+    /// that started it can tell its own clone from anyone else's. Absent when
+    /// none was sent, and from older daemons.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub submission_id: Option<String>,
 }
 
 /// A transient clone progress frame.

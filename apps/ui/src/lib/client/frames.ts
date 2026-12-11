@@ -21,6 +21,11 @@ import type {
  * before any listener sees it. That computer's stores read again when it
  * comes to the front. The source is a required argument of every `emit`, so
  * a new kind of frame cannot leak another computer's data by forgetting it.
+ *
+ * A few frames are about one computer's own work that the person started
+ * there and must hear the end of wherever it is now (a clone, an import): those are
+ * delivered from every connected computer, and their listeners resolve the
+ * computer with [`frameMachine`] (ADR-134).
  */
 
 /** The client a frame arrived on. */
@@ -41,9 +46,26 @@ export function isFrontSource(source: FrameSource): boolean {
   return frontTest === null || frontTest(source);
 }
 
+let machineOf: ((source: FrameSource) => string | null) | null = null;
+
+/** Names how a frame's client maps to its computer. The app store sets it once. */
+export function setFrameMachine(resolve: ((source: FrameSource) => string | null) | null): void {
+  machineOf = resolve;
+}
+
+/**
+ * The computer a frame came from, or null when it is no longer connected.
+ * With no resolver set (a client used on its own, as in tests) it is
+ * `fallback`, the caller's idea of the computer in front.
+ */
+export function frameMachine(source: FrameSource, fallback: string): string | null {
+  return machineOf === null ? fallback : machineOf(source);
+}
+
 type FrameListener<T> = (value: T, source: FrameSource) => void;
 
-function frameChannel<T>() {
+/** A frame kind; `everyComputer` delivers it from background computers too. */
+function frameChannel<T>({ everyComputer = false }: { everyComputer?: boolean } = {}) {
   const listeners = new Set<FrameListener<T>>();
   return {
     on(listener: FrameListener<T>): () => void {
@@ -53,7 +75,7 @@ function frameChannel<T>() {
       };
     },
     emit(source: FrameSource, value: T): void {
-      if (!isFrontSource(source)) return;
+      if (!everyComputer && !isFrontSource(source)) return;
       for (const listener of [...listeners]) listener(value, source);
     },
   };
@@ -65,8 +87,10 @@ const proxy = frameChannel<ProxyEvent>();
 const harness = frameChannel<HarnessUpdateEvent>();
 const harnessSetup = frameChannel<HarnessSetupEvent>();
 const schedule = frameChannel<ScheduleEvent>();
-const importRun = frameChannel<ImportEvent>();
-const projectClone = frameChannel<ProjectCloneEvent>();
+// An import or a clone ends on the computer it ran on, in front or not: its
+// projects join that computer's list and its toast names it (ADR-134).
+const importRun = frameChannel<ImportEvent>({ everyComputer: true });
+const projectClone = frameChannel<ProjectCloneEvent>({ everyComputer: true });
 const harnessModels = frameChannel<HarnessModelCatalog>();
 
 export const onUsageFrame = usage.on;

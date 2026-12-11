@@ -9,6 +9,7 @@ const host = vi.hoisted(() => ({
 
 vi.mock("@/lib/store/appStore", () => ({
   keepMachine: () => undefined,
+  bringMachineToFront: () => false,
   focusMachine: () => false,
   releaseMachine: () => undefined,
   pushToast: (toast: { title?: string; description?: string }) => host.toasts.push(toast),
@@ -22,7 +23,12 @@ vi.mock("@/lib/store/appStore", () => ({
     host.ready.add(listener);
     return () => host.ready.delete(listener);
   },
-  getState: () => ({ connection: { status: host.status }, ui: { route: { kind: "inbox" } } }),
+  getState: () => ({
+    focus: null,
+    elsewhere: {},
+    connection: { status: host.status },
+    ui: { route: { kind: "inbox" } },
+  }),
 }));
 
 import type { MachineSummary, PairingInfo } from "@/gen";

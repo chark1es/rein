@@ -51,6 +51,7 @@
   "newThread": {
     "title": "新对话",
     "hostLocalOnly": "暂不支持：新对话只在这台主机上运行",
+    "notOnComputer": "这个项目不在那台电脑上",
     "noHarness": "未检测到 harness",
     "detectingHarnesses": "正在检测 harness…",
     "installHarnessFirst": "请先安装一个 harness 再开始对话。",
@@ -326,6 +327,9 @@
     "title": "添加项目",
     "description": "项目是 {{host}} 上的一个文件夹。在那里开始的对话会列在它下面。",
     "descriptionNoHost": "项目是主机上的一个文件夹。在那里开始的对话会列在它下面。",
+    "computerOffline": "目前离线",
+    "background": "在后台继续",
+    "interrupted": "{{host}} 未连接。在那里开始的操作仍在继续，重新连接后会通知结果。",
     "howTo": "如何添加项目",
     "modes": {
       "open": {
@@ -370,9 +374,9 @@
     },
     "added": "已添加 {{name}}。",
     "addedBody": "{{path}} 已在侧边栏中，可以开始第一个对话了。",
+    "addFailed": "无法添加项目",
     "clone": {
       "advanced": "高级",
-      "background": "在后台继续",
       "cancel": "取消克隆",
       "retry": "重试",
       "barLabel": "正在克隆 {{name}}",
@@ -392,6 +396,7 @@
       "failed": "无法克隆 {{name}}",
       "failedBody": "git 在克隆完成前停止了。",
       "cancelFailed": "无法取消克隆",
+      "unconfirmed": "无法确认克隆是否已开始。",
       "reusedBody": "{{path}} 中已有这个仓库，因此直接添加了它。",
       "startThread": "开始对话"
     },

@@ -2845,6 +2845,7 @@ mod tests {
             name: "widget".into(),
             created_at: Utc::now(),
             git: true,
+            repo: None,
         }];
         let repo = |owner: &str| ForgeRepoRef {
             forge: ForgeKind::GitHub,

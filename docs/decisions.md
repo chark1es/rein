@@ -9031,6 +9031,211 @@ neither moved the window nor lined up with the sidebar's top row.
   native time, requests would stop matching and the window would not drag; it would never drag
   the wrong press. An inactive window drags in one press only from the lights' room.
 
+## ADR-134: Every computer's projects in one sidebar, grouped by repository
+
+**Status:** Accepted (2026-12-10). Amends ADR-115.
+
+**Problem.** ADR-115 merged every connected computer's threads into one list, but projects stayed
+the computer in front's. `features/projects/store.ts` held one list, read for the front's host
+only and read again over the network after every switch, while the old list stayed on screen.
+The sidebar decided "No projects yet" and its skeleton from the front's threads and projects
+alone, so a Mac whose own daemon had nothing showed an empty sidebar while another connected
+computer had projects and threads (reported 2026-12-10). The new-thread chooser listed only the
+front's projects, its Computer picker and `openNewThread()` moved the whole app to another
+computer, and `pickMachine` asked rein-connect (`me()`) before bringing forward a computer that
+was already connected. The `~` home folder was read once and kept across computers.
+
+**Decision.**
+
+- **One list per computer, kept while it is connected.** The projects store keeps
+  `byMachine[machineKey]` (projects, loaded, failed, host, home). `ensureProjectSync` (started by
+  the shell) reads a computer's list once per connection (each handshake, `onMachineReady`), so a
+  list that changed while the computer was away is read again; a failed list is asked again twice
+  (after 2 s and 10 s) and on the next connection. It forgets a computer that is no longer
+  connected. Each request carries a generation: a later one (another connection, a change the
+  daemon just made, the computer leaving) drops the answer of the one before. A change this
+  device applies to a list (an add, a finished clone, a rename, a removal) while a list request
+  is in flight supersedes that request and asks again, and the end of an import forces a new
+  list, so a snapshot taken before the change never erases it. Bringing a computer
+  to the front reads nothing: the store's front fields (`projects`, `home`, ...) are a view of the front's entry, so
+  every screen that reads them follows at once. The home folder is per computer and host.
+- **Grouped by repository, like T3 Code.** Each listed project now says which repository it is a
+  checkout of: the daemon reads the folder's git config (`origin`, else its only remote; a linked
+  worktree reads its main repository's) and sends `repo` as `host/owner/repo`, with
+  `host:port` when the URL names a port other than its scheme's usual one (two servers on one
+  name are two forges). The host is always lower case; the path is lower-cased only on the
+  hosted forges known to ignore its case (github.com, gitlab.com, bitbucket.org, codeberg.org),
+  since a self-hosted server may serve `Team/API` and `team/api` as two repositories. No
+  `git` process runs; an older daemon sends none. Every project the daemon returns carries it (an
+  add, a rename, a finished clone and a clone that reopened a folder), so a new checkout joins its
+  group without a list. The sidebar groups folders by `repo:<repo>`, and
+  a folder with none by its path under home (`path:~/code/notes`; a Windows path matches its home
+  with either separator and in any case), so the same repository on two
+  computers is one folder and two unrelated folders with the same name are not. A folder with no
+  repository known to the client (only a thread's, or no remote) joins the repository registered
+  at the same place under home only when exactly one repository is registered there on any
+  computer; where checkouts of different repositories share that place it stays its own folder.
+  The grouping is the same whatever order the computers' lists arrive in. Every
+  computer's chats share one Chats folder. A folder keeps its members, one per computer and path,
+  most recently used first; its name comes from a registered member.
+- **Old keys keep working.** Closed folders and the manual order were kept by host and folder. A
+  group lists those keys (`legacyKeys`), and closed state and manual rank fall back to them, so
+  nothing the person arranged before is lost; a new toggle or move writes the group key.
+- **No global front for browsing.** The sidebar, the phone inbox, the keyboard's next and previous
+  thread and the chooser read every connected computer. "New thread" in a folder starts on the
+  computer the project's last new thread started on while it is online, else the only member
+  online, else the front, else the most recently used one online (`newThreadMember`). The chooser
+  lists every computer's places, naming the computer while several are connected, and opening it
+  moves nothing. The draft shows a Computer choice (the project's computers, or every one for a
+  chat); choosing another brings it forward at once, carries what was typed into that computer's
+  empty draft, in that computer's folder of the same project. A project remembers the computer a
+  thread last started on in it, however its draft was opened (`onThreadStarted`). The Add project
+  dialog names and chooses its computer the same way; each folder listing it shows is bound to the
+  computer and request it was read for, and Add sends the folder to that computer.
+- **Switching is a swap, not a round trip.** `pickMachine` brings an already-connected computer
+  forward with no call to rein-connect: its connection already passed the checks. Only a computer
+  not yet connected is checked and dialed. `focusMachine` keeps the selection on the same row
+  (re-scoped) instead of clearing it.
+- **A draft is bound to one computer, in one place.** `openNewThread(target)` is the only way a
+  draft opens, and it alone binds it: it resolves the target's computer (the one it names, else
+  the one a merged-list host `host@@machine` names, else the connected computer whose daemon has
+  that host), brings that computer to the front first when it is not there, and stores the draft
+  with that computer's own host id and `machine`. A target whose computer is not connected is
+  refused with a toast, never opened on whatever is in front. Every caller goes through it: the
+  chooser and a folder's New thread (`openNewThreadOn`), the draft's Computer choice, the chooser's
+  continue-after-add (now in `closeAddProject`, with the computer the project was added on), a
+  finished clone's "Start a thread" toast (with the computer the clone ran on), the start screen
+  and the composer's commands. Any move of the front closes an open draft (its text stays saved),
+  so a draft never keeps one daemon's folder on another daemon.
+- **The hosts menu's choice is in use at once; what is open stays on its own computer.** A
+  hosts-menu choice while a thread or a draft the person opened is on screen sets `chosenMachine`
+  (`machineInUse`): the hosts menu marks it, new chats start on it, and Add project adds to it
+  (`openAddProject` brings it forward for the dialog, parks the open thread or draft, and opens it
+  again, on its own computer, when the dialog closes, keeping the chosen computer in use). The open
+  thread or draft stays open and working with its own computer in front, and the chosen computer
+  takes the front once it is left. Placing a new thread on a computer is a choice too and clears
+  `chosenMachine`, in the same store update as the swap (or, on the computer already in front,
+  as the draft opens). Where new chats start is written only by those choices, when they are
+  made (rule 1 below). The start screen's own draft (opened by
+  itself under Add project) never holds the screen: the parked thread or draft replaces it when
+  the dialog closes. Start sends `create_thread` on the draft's own computer's client and is
+  refused, with nothing sent, when the draft on screen is no longer bound to that computer, host
+  and folder.
+  - Why not read the open thread from its own computer's slice: the thread view is not one
+    component reading `threads`/`logs`. The composer, harness and model pickers, attachments,
+    subagents, the right panel's changes, the IDE, git actions, the forge badges and about twenty
+    feature stores (around 200 `getClient()` calls) read the front's connection and fields, and
+    their frames are delivered for the front only (`frames.ts`). Scoping all of them by machine is
+    the T3 model and the right end state, but it is a rewrite of the thread surface, not a fix to
+    this change; until then the open thread keeps its computer in front, and everything that
+    chooses a computer (new chats, Add project, the chooser, the hosts menu) uses the chosen one.
+- **Three rules make a late reply unable to act on a later choice of computer.** Rounds of review
+  kept finding one more case of "a slow reply lands after a computer switch" (a start, an import,
+  a clone); each had its own guard. They are now ruled out by design instead:
+  1. **A late Start reply never changes where new chats go.** Only explicit choices do, recorded
+     when they are made: a hosts-menu pick, placing a draft on a computer, the computer picked in a
+     draft. Pressing Start counts only for the start screen's own draft (whose computer nobody
+     chose), and is recorded at the press; a project's remembered computer is also recorded at the
+     press (`onThreadStarted`). No reply writes either, so there is no ordering to get wrong.
+  2. **Import and clone completions are handled once, in their stores, for every connected
+     computer.** Import and clone frames come from every computer (`everyComputer`). An import's
+     end refreshes its own computer's projects, whoever started it; a run started here that no
+     dialog shows ends in a toast. A clone's project joins its own computer's list; a clone this
+     view started (or found running after a reconnect) gets its toast, with "Start a thread" when
+     it was submitted for one. An ending that beats its start's reply is announced when the reply
+     names it (the stored snapshot never steps back from an ending). Each end is handled exactly
+     once: ended clones and imports are kept apart from the work still followed, so a late list
+     or a repeated frame never takes one up or announces it again, and an import refreshes its
+     computer's projects once per run. Frames sent while a computer was away are lost, so each
+     handshake of a computer this view follows work on (and of the one in front, for clones)
+     reads its clone list and import status again (`onMachineReady`): work that ended meanwhile
+     ends once; work a restarted daemon no longer has is dropped. Nothing depends on which pane
+     or dialog is mounted. This covers a start whose reply never came, by identity, not by
+     guessing: before it is sent, each start knows its computer and makes a random submission
+     id (`submission_id` on `StartProjectClone` and `ImportSessions`, optional on the wire). The
+     daemon stores it with the clone or run and echoes it in the start reply, every
+     `ProjectClone` (`ListProjectClones`, clone frames) and every `ImportProgress`
+     (`SessionImportStatus`, import frames). A daemon's refusal, or a request that never left
+     (`neverDispatched`), fails at once as before. One whose outcome is unknown
+     (`outcomeUnknown`: the connection dropped or the request timed out after it was written)
+     waits, its view still shown (interrupted while its computer is away), for that computer's
+     next status read or clone list, asked at once and again on each handshake. The first answer
+     settles it once: it takes only the clone or run whose echoed id is its own, running or
+     already ended, and goes on exactly as if its reply had named it (shown in the dialog that
+     sent it while that opening lasts, else a notice; a clone for a new thread still offers it).
+     Nothing is matched by repository name or by "the import that is running": an earlier
+     round did, and took another device's clone of a same-named repository (`team-a/api` for a
+     lost `team-b/api`) or another device's import after this start's "already running"
+     refusal was lost. With no match, including every answer from an older daemon that echoes
+     no id, it says it couldn't confirm the work started; whatever that work added still
+     reaches the sidebar (an import's end refreshes its computer's projects whoever started it,
+     a finished clone's project joins its computer's list).
+  3. **The Add project dialog belongs to one computer while its work is in flight.** Closing it
+     (or sending its work to the background) detaches the work, which rule 2 finishes; every
+     opening starts empty and never takes up an earlier dialog's or another computer's clone or
+     import (`cloneDialogShown`, `detachImport`). Every request's busy state, error and close
+     belong to the opening that sent it (a number captured at submit); a reply for a closed or
+     earlier opening touches no later one and says how it went in a notice. A computer that
+     leaves takes its clones out of the dialog and the toasts.
+  4. **While the dialog's own work runs, the dialog shows only that work.** There is one
+     dialog for the whole app, mounted beside the toaster outside the phone and desktop
+     layouts, so crossing the phone breakpoint never mounts it again: its mode, its busy state
+     and the opening a pending reply answers into live in that one instance. From the moment Add
+     folder, Create, Clone or Import is submitted (before any reply) until the work ends or is
+     detached, the dialog shows that work's view (the form it was sent from with its busy button,
+     the clone's progress, the import's progress); the ways to add (Open folder, New folder,
+     Clone, Import) and the computer choice are not offered, and the work's view is chosen before
+     any mode, so nothing can cover it. A clone's failure stays in that view until Close or Try
+     again. The only ways out: the work ends (its result in the dialog), Continue in background
+     or Close (both detach), or its computer goes away: the work shows as interrupted, with the
+     computer choice. Choosing another computer, or any other change of the computer in front
+     while the dialog is open, detaches the work whatever was showing (`detachClone`,
+     `detachImport`; a request still waiting for its reply answers into a notice), and the
+     dialog shows that computer's ordinary form. "Shown in the dialog" is the dialog's own state
+     (the run it holds, `progress`; the clone it watches, `watching`), so a run that ends while
+     it is not shown is always a notice; an import pane elsewhere (the Welcome page's) never
+     counts.
+- **Every selection consumer reads merged ids.** `ui.selectedThreadId` can be another computer's
+  row (`thread@@machine`). What sends it to the front's daemon reads it through `frontThreadId`
+  (the Issues page) or treats it as no thread of the front's (`activeThread`, for the IDE and the
+  right panel), never as a front id or a reason to pick another thread.
+- **The ungrouped list shows thread-less projects.** With "Group by project" off, threads are
+  listed by themselves and a registered project with no thread on any computer would have no row;
+  such projects (`idleProjects`) are listed as folders under the Active threads, on the desktop
+  and the phone.
+
+### Consequences
+
+- A background computer costs one `list_projects` per connection (each handshake, a warm
+  reconnect included), plus one home-folder read while its home is unknown, and a list asked
+  again only when an add, clone or import races it or a list failed. Bringing a computer to the
+  front reads nothing. No polling was added.
+- Every machine-specific action captures its computer when it starts (`machineRef`: the key and
+  that computer's own client) and carries it to completion: a draft and its Start, a clone's
+  request, reply, frames, list update and toast, Add project's browse and add, an import (its
+  scan and selection belong to the dialog's computer and are read again, never mixed, when the
+  dialog moves to another), each list load. Whether a clone continues into a new thread is
+  decided when it is submitted. Nothing in these paths asks `getClient()` (whichever computer is in front by the
+  time a reply comes); a test fails if one does. A front swap that places a draft, and the
+  navigation that opens another computer's thread, are one transition: the hosts menu's waiting
+  choice is looked at only after it, never in between.
+- What the rules removed: the ordered choice count (`machineChoices`, `lastMenuChoice`,
+  each draft's `placed`), the clone ending held for a start's reply (`startsInFlight`,
+  `heldEndings`, `announced`, `cloneMachines`), the import status read when a dialog opens, the
+  dialog adopting a watched clone when it reopens, and the import pane's own frame listener. A
+  reopened dialog no longer shows a run an earlier one started; that run ends in a toast. A clone
+  or import another device started makes no toast here; its project still appears. Rule 4 removed
+  switching modes or computers under running work and the cases that came with it: the locked
+  computer choice and its message (`computerLocked`), the import panes' "on screen" count
+  (`showImportPane`), and `cloneStore` watching the front to let go of a shown clone.
+- The project row is keyed by repository, so renaming or removing a grouped project applies to
+  each computer it is registered on; Undo adds each back where it was.
+- Dragging folders orders them across computers by group. Dragging threads stays off while more
+  than one computer's threads are listed (ADR-115).
+- Opening a thread on another computer still brings that computer forward (the thread view and
+  the composer read the front's fields). Making the thread view machine-scoped would remove the
+  last visible front, and is left for later.
+
 ## ADR-135: Skills sync reaches every machine within seconds, on/off included, behind one account switch
 
 **Status:** Accepted (2026-12-10). Amends ADR-035 (the relay reads bundles; a secret holds back

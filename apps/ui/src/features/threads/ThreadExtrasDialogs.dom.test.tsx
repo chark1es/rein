@@ -14,7 +14,9 @@ const mock = vi.hoisted(() => ({
 vi.mock("@/features/projects/store", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/features/projects/store")>()),
   loadProjects: vi.fn(async () => {}),
-  useProjects: (selector: (value: unknown) => unknown) => selector({ projects: mock.projects }),
+  // Each computer's list is kept by its key; no computer is in front here.
+  useProjects: (selector: (value: unknown) => unknown) =>
+    selector({ projects: mock.projects, byMachine: { local: { projects: mock.projects } } }),
 }));
 
 vi.mock("./extras", async (importOriginal) => ({

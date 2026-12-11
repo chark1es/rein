@@ -63,7 +63,7 @@ import {
 import { listenOnShell } from "@/lib/platform/tauri";
 import { AUTH_CALLBACK_ROUTE, isAuthCallbackPath, safeReturnTo, withBase } from "@/lib/router";
 import {
-  focusMachine,
+  bringMachineToFront,
   getState as getAppState,
   keepMachine,
   navigate,
@@ -86,6 +86,7 @@ import {
   pathsFor,
   readActiveRemote,
   rememberRemote,
+  remoteDescriptor,
   writeActiveRemote,
 } from "./active";
 import {
@@ -2251,8 +2252,24 @@ export async function pickMachine(
     if (link === "unknown") return "unconfirmed";
     // Picked again after it was removed here: it comes back (ADR-115).
     addMachineBack(machineId);
-    focusMachine(machineKeyFor(machineId));
-    patch({ activeMachineId: machineId });
+    bringMachineToFront(machineKeyFor(machineId));
+    if (inFront(machineId)) patch({ activeMachineId: machineId });
+    return "connected";
+  }
+  // Already connected (in front or kept in the background): it comes to the
+  // front as it is, at once. Its connection already passed every check
+  // below, so nothing is asked of rein-connect again (ADR-134).
+  const kept = keptMachine(machineId);
+  if (kept) {
+    addMachineBack(machineId);
+    if (!bringMachineToFront(machineKeyFor(machineId))) return "failed";
+    // While a thread or draft holds the front, the chosen computer waits;
+    // the record of the one in use follows when it comes (`writeFrontRecord`).
+    patch(
+      inFront(machineId)
+        ? { active: kept, activeMachineId: machineId, busy: null, error: null }
+        : { busy: null, error: null },
+    );
     return "connected";
   }
   const client = await loadConnectClient();
@@ -2317,11 +2334,16 @@ export async function pickMachine(
     // with no new handshake. Otherwise it is connected now and brought there.
     const key = machineKeyFor(machineId);
     keepMachine(key, { name: machine.name }, () => createMachineClient(machineId));
-    if (!focusMachine(key)) {
+    const brought = bringMachineToFront(key);
+    if (!brought) {
       writeActiveRemote(active);
       restartConnection();
     }
-    patch({ active, activeMachineId: machineId, busy: null, error: null });
+    patch(
+      !brought || inFront(machineId)
+        ? { active, activeMachineId: machineId, busy: null, error: null }
+        : { busy: null, error: null },
+    );
     return "connected";
   } catch (error) {
     patch({ busy: null, error: describe(error) });
@@ -2332,6 +2354,22 @@ export async function pickMachine(
     });
     return "failed";
   }
+}
+
+/** Whether rein-connect machine `machineId` is the computer in front now. */
+function inFront(machineId: string): boolean {
+  return getAppState().focus === machineKeyFor(machineId);
+}
+
+/**
+ * The way in of a computer this device keeps connected now, or null when it
+ * is not connected (or nothing says how it is reached).
+ */
+function keptMachine(machineId: string): ActiveRemote | null {
+  const key = machineKeyFor(machineId);
+  const app = getAppState();
+  if (app.focus !== key && !(key in app.elsewhere)) return null;
+  return remoteDescriptorFor(machineId) ?? remoteDescriptor(machineId);
 }
 
 function notPairedToast(name: string): void {
@@ -2394,7 +2432,7 @@ export function restartOnOwnWayIn(): void {
 
 /** Brings this device's own daemon to the front (the desktop's "Use this computer"). */
 export function bringThisComputerToFront(): void {
-  if (focusMachine(LOCAL_MACHINE)) return;
+  if (bringMachineToFront(LOCAL_MACHINE)) return;
   clearActiveRemote();
   patch({ active: null, activeMachineId: null });
   restartConnection();

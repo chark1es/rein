@@ -25,29 +25,25 @@ import {
 } from "@/components/ui/menu";
 import { Tip } from "@/components/ui/tooltip";
 import type { HostSummary } from "@/gen";
+import { machineName } from "@/hooks/use-inbox-input";
 import { monogram } from "@/lib/grouping";
-import { formatNumber } from "@/lib/i18n";
+import { formatList, formatNumber } from "@/lib/i18n";
 import { needsAttention, shelfRows } from "@/lib/inbox";
-import {
-  openAddProject,
-  openNewThread,
-  pushToast,
-  toggleProject,
-  useApp,
-} from "@/lib/store/appStore";
+import { openAddProject, pushToast, sliceFor, toggleProject, useApp } from "@/lib/store/appStore";
 import { cn } from "@/lib/utils";
 import {
   addProject,
   folderOf,
   moveProject,
-  newThreadTargetOf,
   PROJECT_SORTS,
   type ProjectSort,
-  removeProject,
-  renameProject,
+  removeGroup,
+  renameGroup,
+  restoreMembers,
   type SidebarProject,
   setProjectSort,
   setThreadSort,
+  startNewThreadIn,
   THREAD_SORTS,
   type ThreadSort,
   useProjects,
@@ -144,11 +140,15 @@ export function ProjectGroupSection({
   const [dropBefore, setDropBefore] = useState(false);
   const you = group.threads.some((thread) => needsAttention(thread, now));
   const active = group.threads.some((thread) => thread.thread_id === selectedId);
-  const hostName = hosts[group.host]?.name ?? group.host;
+  const hostName = useGroupPlace(group, hosts);
   const folder = folderOf(group);
-  const newThreadHere = () => openNewThread(newThreadTargetOf(group));
-  // Projects are registered with this daemon, so only its own folders can be kept.
-  const localHost = useApp((state) => state.localHostId === group.host);
+  const newThreadHere = () => startNewThreadIn(group);
+  // A folder is registered with its own computer's daemon, so only a folder
+  // on that daemon's own host can be kept.
+  const lead = group.members[0];
+  const localHost = useApp((state) =>
+    lead ? sliceFor(lead.machine, state)?.localHostId === lead.ownHost : false,
+  );
 
   return (
     <section
@@ -188,7 +188,7 @@ export function ProjectGroupSection({
             onDone={async (name) => {
               setRenaming(false);
               if (group.project && name && name !== group.name) {
-                await renameProject(group.project.id, name);
+                await renameGroup(group, name);
               }
             }}
           />
@@ -246,7 +246,11 @@ export function ProjectGroupSection({
                   <MenuItem
                     icon={<PinIcon />}
                     onSelect={() =>
-                      void addProject({ type: "existing", path: folder }).then((result) => {
+                      void addProject(
+                        { type: "existing", path: folder },
+                        undefined,
+                        lead?.machine,
+                      ).then((result) => {
                         if ("error" in result) {
                           pushToast({
                             title: t("projects.toasts.keepFailed"),
@@ -283,8 +287,8 @@ export function ProjectGroupSection({
                       onSelect={() => {
                         const project = group.project;
                         if (!project) return;
-                        void removeProject(project.id).then((ok) => {
-                          if (ok) {
+                        void removeGroup(group).then((removed) => {
+                          if (removed.length > 0) {
                             pushToast({
                               title: t("projects.toasts.removed", { name: project.name }),
                               description:
@@ -294,12 +298,7 @@ export function ProjectGroupSection({
                               variant: "info",
                               action: {
                                 label: t("extras.undo"),
-                                onClick: () => {
-                                  void addProject(
-                                    { type: "existing", path: project.path },
-                                    project.name,
-                                  );
-                                },
+                                onClick: () => restoreMembers(removed),
                               },
                             });
                           }
@@ -441,4 +440,24 @@ function RenameField({
 
 export function useProjectDrag(): [string | null, (key: string | null) => void] {
   return useState<string | null>(null);
+}
+
+/**
+ * Where a folder is, as its header says it: with one computer connected, the
+ * host as before; with more, the computers the project is on (ADR-134), so
+ * the same repository on two computers reads "Mac and Studio".
+ */
+export function useGroupPlace(
+  group: Pick<SidebarProject, "host" | "members">,
+  hosts: Record<string, HostSummary>,
+): string {
+  const machines = useApp((state) => state.machines);
+  const many = useApp((state) => Object.keys(state.elsewhere).length > 0);
+  if (!many) return hosts[group.host]?.name ?? group.host;
+  const names: string[] = [];
+  for (const member of group.members) {
+    const name = machineName(member.machine, machines[member.machine]?.name);
+    if (!names.includes(name)) names.push(name);
+  }
+  return names.length > 0 ? formatList(names) : (hosts[group.host]?.name ?? group.host);
 }

@@ -7,6 +7,7 @@ const host = vi.hoisted(() => ({
 
 vi.mock("@/lib/store/appStore", () => ({
   keepMachine: () => undefined,
+  bringMachineToFront: () => false,
   focusMachine: () => false,
   releaseMachine: () => undefined,
   pushToast: (toast: { title?: string; description?: string }) => host.toasts.push(toast),
@@ -14,7 +15,7 @@ vi.mock("@/lib/store/appStore", () => ({
     host.restarts += 1;
   },
   navigate: vi.fn(),
-  getState: () => ({ connection: { status: "online" } }),
+  getState: () => ({ focus: null, elsewhere: {}, connection: { status: "online" } }),
 }));
 
 import type { MachineHost, MachineSummary } from "@/gen";

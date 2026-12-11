@@ -11,6 +11,7 @@ const restarts = vi.hoisted(() => ({ count: 0 }));
 
 vi.mock("@/lib/store/appStore", () => ({
   keepMachine: () => undefined,
+  bringMachineToFront: () => false,
   focusMachine: () => false,
   releaseMachine: () => undefined,
   pushToast: vi.fn(),
@@ -19,7 +20,12 @@ vi.mock("@/lib/store/appStore", () => ({
   },
   navigate: vi.fn(),
   onConnectionReady: () => () => undefined,
-  getState: () => ({ connection: { status: "online" }, ui: { route: { kind: "inbox" } } }),
+  getState: () => ({
+    focus: null,
+    elsewhere: {},
+    connection: { status: "online" },
+    ui: { route: { kind: "inbox" } },
+  }),
 }));
 
 const secrets = vi.hoisted(() => new Map<string, string>());

@@ -142,6 +142,7 @@
   },
   "projectImport": {
     "startFailed": "无法开始导入。",
+    "unconfirmed": "无法确认导入是否已开始。",
     "chooseFirst": "请先选择一个项目。",
     "checkOne": "请至少勾选一个要导入的项目。"
   },
@@ -177,6 +178,10 @@
     "notConnected": {
       "message": "守护进程未连接。",
       "hint": "等状态栏显示在线后再试。"
+    },
+    "draftMoved": {
+      "message": "这个草稿已移到另一台电脑。",
+      "hint": "确认它在哪台电脑上开始，然后再按“开始”。"
     },
     "stopped": {
       "message": "客户端已停止。",

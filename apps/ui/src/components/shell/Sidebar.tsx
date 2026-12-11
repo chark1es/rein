@@ -62,7 +62,15 @@ import {
   ProjectsTail,
   useProjectDrag,
 } from "@/features/projects/SidebarProjects";
-import { loadProjects, sidebarProjects, useProjects } from "@/features/projects/store";
+import {
+  idleProjects,
+  isFolderClosed,
+  manyHostsOnOneMachine,
+  useAnyProject,
+  useProjectGroups,
+  useProjectListsLoading,
+  useProjectNames,
+} from "@/features/projects/store";
 import { accountDeviceCount } from "@/features/remote/deviceGroups";
 import { UseThisMachineButton } from "@/features/remote/LocalMachineAction";
 import {
@@ -97,6 +105,7 @@ import { SETTINGS_SECTIONS, type SettingsGroup, settingsPath } from "@/lib/setti
 import {
   getState,
   loadThreads,
+  machineInUse,
   navigate,
   openAddProject,
   openNewThread,
@@ -211,8 +220,11 @@ function useHostRows(): HostRow[] {
   // Every connected computer's own state (ADR-115), by signature so a thread
   // event elsewhere does not redraw the footer.
   const signature = useMachineStateSignature();
+  // The computer in use: the one in front, or one chosen to follow it.
+  const chosen = useApp(machineInUse);
   return useMemo(() => {
     void signature;
+    void chosen;
     const app = getState();
     if (signedIn && machines.length > 0) {
       // A connect machine is addressable per host: a Windows box and each of
@@ -231,7 +243,9 @@ function useHostRows(): HostRow[] {
         const byName = new Map(
           Object.values(ownHosts).map((host) => [host.name.toLowerCase(), host]),
         );
-        const active = key === app.focus;
+        // A computer chosen while a thread of another one stays open is the
+        // one in use already (ADR-134).
+        const active = key === machineInUse(app);
         const machineOnline = own ? own.status === "online" : machine.online;
         const asleep =
           presence === "asleep" ||
@@ -308,7 +322,7 @@ function useHostRows(): HostRow[] {
       if (!rows.some((row) => row.id === child.host_id)) push(child, true);
     }
     return rows;
-  }, [hosts, machines, signedIn, connection, signature]);
+  }, [hosts, machines, signedIn, connection, signature, chosen]);
 }
 
 function HostsMenuContent({
@@ -684,12 +698,11 @@ function useNeedsYouCount(): number {
 }
 
 function ThreadsSidebar() {
-  const { t, i18n } = useTranslation(["sidebar", "common"]);
+  const { t } = useTranslation(["sidebar", "common"]);
   const route = useApp((state) => state.ui.route);
-  const threads = useApp((state) => state.threads);
   const hosts = useApp((state) => state.hosts);
   const query = useApp((state) => state.ui.query);
-  const loading = useApp((state) => state.loadingThreads);
+  const frontLoading = useApp((state) => state.loadingThreads);
   const error = useApp((state) => state.threadsError);
   const selectedId = useApp((state) => state.ui.selectedThreadId);
   const layout = useApp((state) => state.ui.layout);
@@ -702,8 +715,10 @@ function ThreadsSidebar() {
   // Every connected computer's hosts, for the rows (ADR-115).
   const rowHosts = inboxInput.hosts;
   const settings = useThreadSettings();
+  // Every connected computer's threads, one list (ADR-134).
+  const mergedList = useMemo(() => Object.values(inboxInput.threads), [inboxInput.threads]);
   // Advances the moment a snooze wakes, so the thread leaves Snoozed on time.
-  const now = useInboxNow(Object.values(threads));
+  const now = useInboxNow(mergedList);
   const rows = useHostRows();
   const stored = useRemote((state) => state.active);
   // A computer that is often offline is not warned about while another one
@@ -720,38 +735,31 @@ function ThreadsSidebar() {
       }),
     [inboxInput, now, settings.workingSection, grouped],
   );
-  const projects = useProjects((value) => value.projects);
-  const prefs = useProjects((value) => value.prefs);
-  const localHostId = useApp((value) => value.localHostId);
   const [dragging, setDragging] = useProjectDrag();
-  useEffect(() => {
-    if (localHostId) void loadProjects();
-  }, [localHostId]);
-  // The Chats group's name is translated when the groups are built, so a
-  // language switch builds them again.
-  const language = i18n.language;
-  const groups = useMemo(
-    () =>
-      grouped && language
-        ? sidebarProjects({ visible: parts.active, all: Object.values(threads), projects, prefs })
-        : [],
-    [grouped, parts.active, threads, projects, prefs, language],
-  );
+  // Built in either view: the ungrouped list shows the registered projects
+  // no computer has a thread in yet as folders of their own (ADR-134).
+  const groups = useProjectGroups(parts.active, mergedList, true);
+  const idle = useMemo(() => (grouped ? [] : idleProjects(groups)), [grouped, groups]);
+  const anyProject = useAnyProject();
   const groupKeys = useMemo(() => groups.map((group) => group.key), [groups]);
-  const projectNames = useMemo(
-    () =>
-      new Map(
-        projects.map((project) => [`${project.host}\u0000${project.path}`, project.name] as const),
-      ),
-    [projects],
-  );
-  const showHost = useMemo(
-    () => new Set(Object.values(threads).map((thread) => thread.host)).size > 1,
-    [threads],
-  );
+  // Saved project names, for a row's project label outside its folder.
+  const projectNames = useProjectNames();
+  // A host is named on a row only while one computer runs threads on more
+  // than one; the computer itself is named by the row already (ADR-115).
+  const showHost = useMemo(() => manyHostsOnOneMachine(mergedList), [mergedList]);
   const revealId = routeThreadId(route, selectedId);
   const listed = inboxOrder(parts).length;
-  const allEmpty = Object.keys(threads).length === 0 && projects.length === 0 && !loading;
+  // Keyed on every computer: an empty computer in front never hides another
+  // one's threads, and none shows "No projects" while one is still loading.
+  const threadsLoading = useApp(
+    (state) =>
+      state.loadingThreads || Object.values(state.elsewhere).some((slice) => slice.loadingThreads),
+  );
+  // A project list still on its way keeps the skeleton only while nothing
+  // else is known; an empty list shows nothing until every one answered.
+  const projectsLoading = useProjectListsLoading();
+  const anyLoading = threadsLoading || (projectsLoading && !anyProject && mergedList.length === 0);
+  const allEmpty = mergedList.length === 0 && !anyProject && !threadsLoading && !projectsLoading;
   const destination: Destination | null =
     route.kind === "placeholder"
       ? route.surface === "pulls"
@@ -842,7 +850,7 @@ function ThreadsSidebar() {
         {noComputer ? // The main pane says "No computer connected" and offers Add a computer,
         // and the footer names the state; projects and threads live on a
         // computer, so there is nothing to list or add here yet.
-        null : loading && Object.keys(threads).length === 0 ? (
+        null : anyLoading && mergedList.length === 0 ? (
           <FilterGroupSkeleton />
         ) : allEmpty ? (
           <div className="q-empty q-side-empty">
@@ -885,11 +893,32 @@ function ThreadsSidebar() {
                       hosts={rowHosts}
                       selectedId={selectedId}
                       revealId={revealId}
-                      closed={layout.closedProjects[group.key] === true}
+                      closed={isFolderClosed(layout.closedProjects, group)}
                       now={now}
                     />
                   ))}
                   <ProjectsTail order={groupKeys} dragging={dragging} onDragging={setDragging} />
+                </>
+              ) : undefined
+            }
+            afterActive={
+              !query && idle.length > 0 ? (
+                <>
+                  <ProjectsHeader />
+                  {idle.map((group) => (
+                    <ProjectGroupSection
+                      key={group.key}
+                      group={group}
+                      order={groupKeys}
+                      dragging={dragging}
+                      onDragging={setDragging}
+                      hosts={rowHosts}
+                      selectedId={selectedId}
+                      revealId={revealId}
+                      closed={isFolderClosed(layout.closedProjects, group)}
+                      now={now}
+                    />
+                  ))}
                 </>
               ) : undefined
             }
@@ -901,7 +930,7 @@ function ThreadsSidebar() {
 
       <SidebarFooter
         destination={destination}
-        loading={loading}
+        loading={frontLoading}
         offline={connection.status === "offline" && !anyOnline}
         rows={rows}
         connection={connection}

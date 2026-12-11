@@ -35,16 +35,20 @@ pub(super) async fn handle(
                 scan: import.scan().await,
             })
         }
-        ClientRequest::ImportSessions { host, projects } => {
+        ClientRequest::ImportSessions {
+            host,
+            projects,
+            submission_id,
+        } => {
             if let Some(error) = conn.local_host_error(&host) {
                 return Err(error);
             }
-            import
-                .start(projects)
-                .await
-                .map(|progress| ResponseBody::SessionImportStatus {
+            let submission_id = super::submission_id(submission_id)?;
+            import.start(projects, submission_id).await.map(|progress| {
+                ResponseBody::SessionImportStatus {
                     progress: Some(progress),
-                })
+                }
+            })
         }
         ClientRequest::SessionImportStatus { host } => {
             if let Some(error) = conn.local_host_error(&host) {

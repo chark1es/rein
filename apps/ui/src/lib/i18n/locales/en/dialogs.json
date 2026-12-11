@@ -52,6 +52,7 @@
   "newThread": {
     "title": "New thread",
     "hostLocalOnly": "Not yet: new threads run on this host",
+    "notOnComputer": "This project isn’t on that computer",
     "noHarness": "No harness detected",
     "detectingHarnesses": "Detecting harnesses…",
     "installHarnessFirst": "Install a harness to start a thread.",
@@ -331,6 +332,9 @@
     "title": "Add project",
     "description": "A project is a folder on {{host}}. Threads you start there are listed under it.",
     "descriptionNoHost": "A project is a folder on a host. Threads you start there are listed under it.",
+    "computerOffline": "Offline right now",
+    "background": "Continue in background",
+    "interrupted": "{{host}} is not connected. What was started there goes on, and a notice says how it ended once it is back.",
     "howTo": "How to add the project",
     "modes": {
       "open": {
@@ -375,9 +379,9 @@
     },
     "added": "Added {{name}}.",
     "addedBody": "{{path}} is in the sidebar, ready for its first thread.",
+    "addFailed": "Could not add the project",
     "clone": {
       "advanced": "Advanced",
-      "background": "Continue in background",
       "cancel": "Cancel clone",
       "retry": "Try again",
       "barLabel": "Cloning {{name}}",
@@ -397,6 +401,7 @@
       "failed": "Could not clone {{name}}",
       "failedBody": "git stopped before the clone finished.",
       "cancelFailed": "Could not cancel the clone",
+      "unconfirmed": "Couldn't confirm that the clone started.",
       "reusedBody": "{{path}} already held this repository, so it was added as it is.",
       "startThread": "Start a thread"
     },

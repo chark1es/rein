@@ -128,3 +128,52 @@ pub(super) fn spawn_forwarders(conn: &Connection) -> Vec<JoinHandle<()>> {
         .map(|service| service.spawn(conn))
         .collect()
 }
+
+/// Longest submission id a start may carry.
+const SUBMISSION_ID_MAX: usize = 128;
+
+/// The client's id for one clone or import start, stored with the work and
+/// echoed back so the client can find its own work after a lost reply.
+///
+/// Blank counts as none; a longer id than [`SUBMISSION_ID_MAX`] or one with
+/// control characters is refused rather than cut, since a cut id would never
+/// match the one the client kept.
+pub(super) fn submission_id(id: Option<String>) -> Result<Option<String>, ProtoError> {
+    let Some(id) = id.filter(|id| !id.trim().is_empty()) else {
+        return Ok(None);
+    };
+    // Characters, as the protocol says, not bytes (at most four bytes each).
+    if id.chars().count() > SUBMISSION_ID_MAX || id.chars().any(char::is_control) {
+        return Err(ProtoError::new(
+            rein_protocol::ProtoErrorCode::InvalidRequest,
+            "the submission id is too long or has control characters",
+            "Send at most 128 printable characters.",
+        ));
+    }
+    Ok(Some(id))
+}
+
+#[cfg(test)]
+mod submission_tests {
+    use super::submission_id;
+
+    #[test]
+    fn keeps_an_id_and_treats_blank_as_none() {
+        assert_eq!(
+            submission_id(Some("sub_1".into())).unwrap().as_deref(),
+            Some("sub_1")
+        );
+        assert_eq!(submission_id(Some("  ".into())).unwrap(), None);
+        assert_eq!(submission_id(None).unwrap(), None);
+    }
+
+    #[test]
+    fn refuses_an_id_it_would_have_to_cut_or_clean() {
+        assert!(submission_id(Some("x".repeat(129))).is_err());
+        assert!(submission_id(Some("a\nb".into())).is_err());
+        assert!(submission_id(Some("x".repeat(128))).is_ok());
+        // The limit counts characters, not bytes.
+        assert!(submission_id(Some("é".repeat(128))).is_ok());
+        assert!(submission_id(Some("é".repeat(129))).is_err());
+    }
+}

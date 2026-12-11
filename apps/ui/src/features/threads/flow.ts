@@ -10,7 +10,7 @@
  * the same project, so the inbox never strands them on a thread they are done
  * with.
  */
-import { folderRows, getProjectsState, sidebarProjects } from "@/features/projects/store";
+import { folderRows, projectGroupsFor } from "@/features/projects/store";
 import { getThreadSettings } from "@/features/threads/settings";
 import { getSettledTailCount } from "@/features/threads/settledTail";
 import type { ThreadSummary } from "@/gen";
@@ -39,18 +39,13 @@ export function renderedThreadOrder(state: State, now: number = Date.now()): Thr
     workingSection: settings.workingSection,
     groupByProject: settings.groupByProject,
   });
-  const projects = getProjectsState();
   // Only the thread on screen is revealed in a closed section or folder, as
   // the list renders it; the remembered selection alone reveals nothing.
   const revealId = routeThreadId(state.ui.route, state.ui.selectedThreadId);
+  // Every connected computer's folders, as the sidebar builds them (ADR-134).
   const folders = settings.groupByProject
     ? folderRows(
-        sidebarProjects({
-          visible: parts.active,
-          all: Object.values(merged.threads),
-          projects: projects.projects,
-          prefs: projects.prefs,
-        }),
+        projectGroupsFor(state, parts.active, Object.values(merged.threads)),
         state.ui.layout.closedProjects,
         revealId,
       )

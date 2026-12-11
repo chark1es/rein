@@ -13,11 +13,12 @@ const relay = vi.hoisted(() => ({
 
 vi.mock("@/lib/store/appStore", () => ({
   keepMachine: () => undefined,
+  bringMachineToFront: () => false,
   focusMachine: () => false,
   releaseMachine: () => undefined,
   pushToast: vi.fn(),
   navigate: vi.fn(),
-  getState: () => ({ connection: { status: "offline" } }),
+  getState: () => ({ focus: null, elsewhere: {}, connection: { status: "offline" } }),
   restartConnection: vi.fn(),
 }));
 

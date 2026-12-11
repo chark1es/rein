@@ -41,9 +41,22 @@ pub(super) async fn handle(
             if let Some(error) = conn.local_host_error(&host) {
                 return Err(error);
             }
-            Ok(ResponseBody::Projects {
-                projects: projects.list().await,
+            // Each names its repository, so a client can group the same
+            // repository on several computers (ADR-134).
+            let list = projects.list().await;
+            let projects = tokio::task::spawn_blocking(move || {
+                list.into_iter()
+                    .map(crate::projects::repo::described)
+                    .collect::<Vec<_>>()
             })
+            .await
+            .map_err(|error| {
+                ProtoError::plain(
+                    rein_protocol::ProtoErrorCode::Internal,
+                    format!("could not list projects: {error}"),
+                )
+            })?;
+            Ok(ResponseBody::Projects { projects })
         }
         ClientRequest::AddProject { host, source, name } => {
             if let Some(error) = conn.local_host_error(&host) {
@@ -90,12 +103,20 @@ pub(super) async fn handle(
             parent,
             folder,
             name,
+            submission_id,
         } => {
             if let Some(error) = conn.local_host_error(&host) {
                 return Err(error);
             }
+            let submission_id = super::submission_id(submission_id)?;
             projects
-                .start_clone(&url, parent.as_deref(), folder.as_deref(), name)
+                .start_clone(
+                    &url,
+                    parent.as_deref(),
+                    folder.as_deref(),
+                    name,
+                    submission_id,
+                )
                 .await
                 .map(|clone| ResponseBody::ProjectClone { clone })
         }
