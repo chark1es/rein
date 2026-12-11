@@ -9104,9 +9104,11 @@ was already connected. The `~` home folder was read once and kept across compute
   again, on its own computer, when the dialog closes, keeping the chosen computer in use). The open
   thread or draft stays open and working with its own computer in front, and the chosen computer
   takes the front once it is left. Placing a new thread on a computer is a choice too and clears
-  `chosenMachine`, in the same store update as the swap. The latest explicit choice (hosts menu
-  or a draft's computer) is the computer new chats start on: a thread start that answers after a
-  newer choice does not record its own computer over it. The start screen's own draft (opened by
+  `chosenMachine`, in the same store update as the swap (or, on the computer already in front,
+  as the draft opens). The newest explicit choice is the computer new chats start on, whatever
+  order replies come in: hosts-menu picks, draft placements and starts with no placed draft share
+  one ordered count, each draft carries its placement's number (`placed`), and a start records
+  its computer only when its draft was placed after the last hosts-menu pick. The start screen's own draft (opened by
   itself under Add project) never holds the screen: the parked thread or draft replaces it when
   the dialog closes. Start sends `create_thread` on the draft's own computer's client and is
   refused, with nothing sent, when the draft on screen is no longer bound to that computer, host
@@ -9136,8 +9138,11 @@ was already connected. The `~` home folder was read once and kept across compute
   front reads nothing. No polling was added.
 - Every machine-specific action captures its computer when it starts (`machineRef`: the key and
   that computer's own client) and carries it to completion: a draft and its Start, a clone's
-  request, reply, frames, list update and toast, Add project's browse and add, an import, each
-  list load. Nothing in these paths asks `getClient()` (whichever computer is in front by the
+  request, reply, frames, list update and toast, Add project's browse and add, an import (its
+  scan, selection and progress belong to the dialog's computer and are read again, never mixed,
+  when the dialog moves to another), each list load. Whether a clone continues into a new thread
+  is decided when it is submitted; an ending frame that arrives before the start's reply is held
+  until the replies on that computer say whose clone it is. Nothing in these paths asks `getClient()` (whichever computer is in front by the
   time a reply comes); a test fails if one does. A front swap that places a draft, and the
   navigation that opens another computer's thread, are one transition: the hosts menu's waiting
   choice is looked at only after it, never in between.
