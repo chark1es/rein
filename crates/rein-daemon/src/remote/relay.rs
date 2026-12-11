@@ -1670,6 +1670,25 @@ async fn serve_socket(
                                 }
                                 continue;
                             }
+                            // Kept as this socket's session's: a notice
+                            // from a session that is over (another account
+                            // signed in meanwhile) changes nothing (ADR-135).
+                            RelayServerEvent::SyncChanged {
+                                kind,
+                                seq,
+                                library_sync,
+                                revision,
+                            } => {
+                                sync_notice(
+                                    &state.skills,
+                                    &session,
+                                    kind,
+                                    seq,
+                                    library_sync,
+                                    revision,
+                                );
+                                continue;
+                            }
                             event => event,
                         };
                         if let Err(error) = handle_event(
@@ -1871,6 +1890,9 @@ async fn handle_event(
         event @ (RelayServerEvent::Snapshot { .. }
         | RelayServerEvent::DevicePaired { .. }
         | RelayServerEvent::DeviceRevoked { .. }) => apply_device_event(service, registry, event),
+        // Handled in the socket loop, which knows the session it came over
+        // ([`sync_notice`]).
+        RelayServerEvent::SyncChanged { .. } => {}
         RelayServerEvent::Presence { presence } => {
             registry.topology().notify_one();
             tracing::debug!(
@@ -1909,6 +1931,39 @@ async fn handle_event(
         }
     }
     Ok(())
+}
+
+/// Another machine changed something the account syncs (ADR-135): pull it
+/// now rather than on the next timer. Runs on its own task, so the socket
+/// loop never waits on the registry. A notice that the account's sync
+/// switch moved is remembered at once, unless one with a newer revision
+/// already was: off, nothing is built or sent from then on. MCP servers
+/// sync from ADR-136 on; until then their notice has nothing to wake.
+fn sync_notice(
+    skills: &Arc<rein_skills::SkillsService>,
+    session: &SessionIdentity,
+    kind: rein_protocol::LibrarySyncKind,
+    seq: Option<String>,
+    library_sync: Option<bool>,
+    revision: Option<i64>,
+) {
+    match kind {
+        rein_protocol::LibrarySyncKind::Skills if library_sync.is_some() => {
+            skills.library_sync_changed(
+                &session.sync_session(),
+                library_sync == Some(true),
+                revision,
+            );
+        }
+        rein_protocol::LibrarySyncKind::Skills => {
+            let skills = Arc::clone(skills);
+            let session = session.sync_session();
+            tokio::spawn(async move { skills.remote_changed(&session, seq.as_deref()).await });
+        }
+        rein_protocol::LibrarySyncKind::Mcp => {
+            tracing::debug!("rein-connect announced an MCP server change");
+        }
+    }
 }
 
 /// Applies a change to the devices that may reach this machine: a snapshot,
@@ -3569,6 +3624,7 @@ mod tests {
     fn session(dir: &std::path::Path, generation: u32) -> Credentials {
         let token = |kind: &str| format!("{kind}-{}-{generation}", uuid::Uuid::now_v7());
         Credentials {
+            sign_in_id: "sign-in-1".into(),
             connect_url: "https://connect.invalid".to_owned(),
             user_id: "user-1".to_owned(),
             device_id: "device-1".to_owned(),
@@ -4534,6 +4590,172 @@ mod tests {
         Credentials::remove(harness.dir.path()).expect("sign out");
         tokio::time::sleep(CREDENTIALS_POLL * 2).await;
         assert_eq!(harness.status().state, RelayLinkState::NotSignedIn);
+        task.abort();
+    }
+
+    /// Counts the skill pulls a daemon makes.
+    #[derive(Default)]
+    struct CountingSkillSync {
+        pulls: std::sync::atomic::AtomicUsize,
+    }
+
+    /// The session [`CountingSkillSync`] is signed in with.
+    fn notice_session(user_id: &str) -> SessionIdentity {
+        SessionIdentity {
+            sign_in_id: "sign-in-1".into(),
+            connect_url: "https://connect.test".to_owned(),
+            user_id: user_id.to_owned(),
+            device_id: "device-1".to_owned(),
+            machine_id: "machine-1".to_owned(),
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl rein_skills::SkillSyncApi for CountingSkillSync {
+        async fn push(
+            &self,
+            _session: &str,
+            _request: rein_protocol::SkillSyncPush,
+            _revision: Option<i64>,
+        ) -> Result<rein_protocol::SkillSyncPushResponse, rein_skills::SkillError> {
+            Ok(rein_protocol::SkillSyncPushResponse {
+                enablement: true,
+                accepted: Vec::new(),
+                rejected: Vec::new(),
+                conflicts: Vec::new(),
+                etag: None,
+                server_time: chrono::Utc::now(),
+            })
+        }
+
+        async fn pull(
+            &self,
+            _session: &str,
+            _request: rein_protocol::SkillSyncPull,
+        ) -> Result<rein_protocol::SkillSyncPullResponse, rein_skills::SkillError> {
+            self.pulls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(rein_protocol::SkillSyncPullResponse {
+                enablement: true,
+                entries: Vec::new(),
+                conflicts: Vec::new(),
+                etag: Some("7".into()),
+                server_time: chrono::Utc::now(),
+                library_sync: None,
+            })
+        }
+
+        fn session(&self) -> Option<String> {
+            Some(notice_session("user-1").sync_session())
+        }
+    }
+
+    // ADR-135: rein-connect's "another machine changed your skills" makes
+    // the daemon pull once, at once (well before its own first sync, which
+    // waits for the debounce); an MCP notice has nothing to wake yet, and a
+    // notice for a change this daemon already pulled pulls nothing.
+    #[tokio::test]
+    async fn a_sync_notice_pulls_once_at_once() {
+        let data = tempfile::tempdir().expect("data dir");
+        let api = Arc::new(CountingSkillSync::default());
+        let skills = Arc::new(
+            rein_skills::SkillsService::with_layouts(
+                data.path(),
+                rein_protocol::HostId::new("host_test"),
+                Vec::new(),
+                Some(Arc::clone(&api) as Arc<dyn rein_skills::SkillSyncApi>),
+            )
+            .await
+            .expect("skills"),
+        );
+        let task = tokio::spawn(Arc::clone(&skills).run_sync());
+        let pulls = || api.pulls.load(std::sync::atomic::Ordering::SeqCst);
+        let session = notice_session("user-1");
+
+        sync_notice(
+            &skills,
+            &session,
+            rein_protocol::LibrarySyncKind::Skills,
+            None,
+            None,
+            None,
+        );
+        // Until that sync is done (its cursor recorded), not just until its
+        // pull went out: a notice before then is one more pull, by design.
+        tokio::time::timeout(Duration::from_millis(1500), async {
+            while skills.sync_status().state != rein_protocol::SkillSyncState::Synced {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the notice did not pull before the timer would have");
+        assert_eq!(pulls(), 1);
+        sync_notice(
+            &skills,
+            &session,
+            rein_protocol::LibrarySyncKind::Mcp,
+            None,
+            None,
+            None,
+        );
+        sync_notice(
+            &skills,
+            &session,
+            rein_protocol::LibrarySyncKind::Skills,
+            Some("7".into()),
+            None,
+            None,
+        );
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(pulls(), 1, "one notice, one pull");
+
+        // The account's switch goes off: the status says so at once and
+        // nothing is pulled; on again, it pulls at once.
+        sync_notice(
+            &skills,
+            &session,
+            rein_protocol::LibrarySyncKind::Skills,
+            None,
+            Some(false),
+            Some(1),
+        );
+        assert_eq!(
+            skills.sync_status().state,
+            rein_protocol::SkillSyncState::Off
+        );
+        assert_eq!(skills.library_sync_cached(), Some(false));
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(pulls(), 1, "off pulls nothing");
+        sync_notice(
+            &skills,
+            &session,
+            rein_protocol::LibrarySyncKind::Skills,
+            None,
+            Some(true),
+            Some(2),
+        );
+        tokio::time::timeout(Duration::from_millis(1500), async {
+            while pulls() < 2 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("on again did not pull");
+
+        // Round 4: a notice that came over another account's session (a
+        // socket still open across a sign-in) changes nothing here.
+        sync_notice(
+            &skills,
+            &notice_session("user-2"),
+            rein_protocol::LibrarySyncKind::Skills,
+            None,
+            Some(false),
+            Some(9),
+        );
+        assert_eq!(skills.library_sync_cached(), Some(true));
+        assert_ne!(
+            skills.sync_status().state,
+            rein_protocol::SkillSyncState::Off
+        );
         task.abort();
     }
 }

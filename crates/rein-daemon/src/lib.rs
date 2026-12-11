@@ -607,6 +607,7 @@ mod tests {
                 .collect::<String>()
         };
         Credentials {
+            sign_in_id: "sign-in-1".into(),
             connect_url: connect.to_owned(),
             user_id: "user-1".to_owned(),
             device_id: "device-1".to_owned(),

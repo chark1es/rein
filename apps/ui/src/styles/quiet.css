@@ -6071,6 +6071,13 @@ dl.q-tool-io-in {
 .q-skill-sync > .inline-flex {
   margin-top: 2px;
 }
+/* Several skills held back: one line each, name and what to fix. */
+.q-skill-sync-list {
+  margin: 2px 0 0;
+  padding: 0;
+  list-style: none;
+  overflow-wrap: anywhere;
+}
 /* A duplicated skill: the folders a harness loads it from, one to keep. */
 .q-skill-dup {
   align-items: flex-start;

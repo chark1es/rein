@@ -66,6 +66,14 @@ pub enum SkillError {
     /// Connect was not available or the daemon is signed out.
     #[error("{0}")]
     Sync(String),
+    /// The account's "Sync skills and MCP servers" switch is off (ADR-135).
+    #[error("sync is off for this account")]
+    SyncOff,
+    /// The Connect session a sync started with is no longer the one signed
+    /// in (a sign-out, another account): the sync ends, and nothing of it
+    /// is sent as the new session (ADR-135).
+    #[error("the rein-connect session changed while skills were syncing")]
+    SessionChanged,
     /// A git command failed.
     #[error("git: {0}")]
     Git(String),
@@ -89,6 +97,13 @@ impl SkillError {
             Self::Sync(_) => Some(
                 "Sign the daemon in to connect, or retry when the relay is reachable".to_owned(),
             ),
+            Self::SessionChanged => {
+                Some("Skills sync again for the account signed in now".to_owned())
+            }
+            Self::SyncOff => Some(
+                "Turn on Sync skills and MCP servers in Settings → Account; skills still work here"
+                    .to_owned(),
+            ),
             Self::TooLarge(_) => {
                 Some("Remove large assets from the skill directory and try again".to_owned())
             }
@@ -106,11 +121,11 @@ impl SkillError {
             | Self::Stale(_)
             | Self::Blocked { .. }
             | Self::Retire { .. } => ProtoErrorCode::Conflict,
-            Self::Secrets(_) => ProtoErrorCode::Forbidden,
+            Self::Secrets(_) | Self::SyncOff => ProtoErrorCode::Forbidden,
             Self::InvalidSkill { .. } | Self::InvalidSource(_) | Self::TooLarge(_) => {
                 ProtoErrorCode::InvalidRequest
             }
-            Self::Sync(_) => ProtoErrorCode::Internal,
+            Self::Sync(_) | Self::SessionChanged => ProtoErrorCode::Internal,
             Self::Io(_) | Self::Database(_) | Self::Serialisation(_) | Self::Git(_) => {
                 ProtoErrorCode::Internal
             }

@@ -681,6 +681,7 @@ mod tests {
 
     fn signed_in(dir: &std::path::Path, connect_url: &str, user_id: &str) {
         Credentials {
+            sign_in_id: "sign-in-1".into(),
             connect_url: connect_url.to_owned(),
             user_id: user_id.to_owned(),
             device_id: "device-old".to_owned(),
@@ -821,6 +822,8 @@ mod tests {
         assert_eq!(saved.connect_url, server.uri());
         assert_eq!(saved.user_id, "user-1");
         assert_eq!(saved.machine_id, "machine-new");
+        // Every approved grant is its own sign-in (ADR-135).
+        assert_eq!(saved.sign_in_id.len(), 32, "{}", saved.sign_in_id);
         assert!(fixture.client.is_logged_in());
 
         // The registration is the daemon's, as `reind login` sends it.

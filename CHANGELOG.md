@@ -5,6 +5,40 @@ All notable changes to rein are recorded here. The format follows
 
 ## Unreleased
 
+### Added
+
+- **Skills reach your other computers within seconds.** rein-connect now tells your other
+  computers the moment one of them pushes a skill change, and they fetch it at once instead of
+  on their next five-minute check. A hand edit or `npx skills update` is noticed about a second
+  later instead of within 30 seconds. With both computers online, a change usually shows on the
+  other one in about two seconds, and its Skills page says "Synced just now".
+- **On and off sync too.** Turning a skill off on one computer turns it off on the others, and a
+  skill you turned off is not installed on a computer that gets it for the first time. For each
+  harness the latest choice wins, so two computers switching different harnesses of one skill at
+  the same moment both keep their change. Switching one harness shares that harness only, so a
+  computer without Codex never turns Codex off elsewhere. A harness a computer does not have is remembered there, and if you
+  reinstall it, it follows the choices made while it was gone.
+- **One switch for it all.** Settings → Account → **Sync skills and MCP servers** turns sync on
+  or off for your whole account (on by default). While it is off nothing is sent or fetched, and
+  rein-connect decides it, not a notice that might not arrive: each sync asks once, the upload
+  carries the answer, and rein-connect refuses one that was answered before the switch went off
+  and stores nothing more from it, not even a conflict. Every download says which answer it
+  belongs to and is used only if that is the one the computer got, so nothing rein-connect read
+  after the switch went off is ever applied, and the status says sync is off. Each computer keeps
+  the skills it has. The switch saves on its own and never touches "Require approval for new
+  devices"; a change still waiting when you sign out or into another account is dropped, never
+  sent to that account. Each sync runs as the rein-connect session it started with: if you sign
+  out or into another account while it runs, it stops, and nothing it was sending goes to the new
+  account, not even on a retry. Signing out, into another account, or in again starts skill sync
+  over: the new sign-in syncs from its beginning, whatever the last one's switch said. Turning
+  sync off and on again in the middle of a sync no longer sends its skills a second time. Until rein-connect is
+  updated, Settings says the switch needs that update instead of offering one that would not
+  stick.
+- **One full re-sync after this update.** The first time each computer runs this version, it
+  forgets where its skill sync had got to and syncs everything once more with the account
+  signed in (it fetches every skill and sends what it has). Nothing is lost or duplicated; it
+  only makes sure no computer carries over a place in another account's history.
+
 ### Changed
 
 - **Every computer's projects in one sidebar, like T3 Code.** With several computers connected,
@@ -24,6 +58,13 @@ All notable changes to rein are recorded here. The format follows
 - **Switching computers is instant.** Choosing a computer that is already connected brings it
   forward at once, without asking rein-connect again or reading its projects again, and the
   sidebar selection stays where it was.
+- **A secret in one skill no longer stops sync.** That skill stays on the computer it is on, the
+  status line names it and the file and line to fix (each one, when several are held back), and
+  every other skill still syncs both ways.
+- **The skills CLI's folder gets the synced version.** A skill folder rein did not make (the one
+  `npx skills add` keeps in `~/.agents/skills`, or your own) is brought up to the version another
+  computer synced, as long as nobody changed it on this computer. A folder you edited, or one
+  with more in it (a `.git`), is left alone. See [docs/skills.md](docs/skills.md) (ADR-135).
 
 ### Fixed
 
@@ -81,6 +122,18 @@ All notable changes to rein are recorded here. The format follows
 - Closing Add project brings back the thread it closed, even when the start screen had opened a
   draft underneath.
 - A project with no threads yet can be collapsed in the sidebar and on the phone like any other.
+- **The docs said rein-connect never decrypts skills.** It stores them encrypted at rest but opens
+  them to hand them to your other computers; ADR-035 now says so.
+- **On Windows, rein no longer mistakes its own copy of a skill with a script for your edit.**
+  Windows files carry no executable bit, so such a folder read back as a new version that rein
+  imported and sent to your other computers without the bit. rein now matches the folder to the
+  version it holds, the bit aside.
+
+### Needs
+
+- The relay change needs the next release deployed to rein-connect before computers get the
+  instant notices and the switch. Until then they sync every five minutes, as before, and on/off
+  choices wait on each computer and go out once the updated relay answers.
 
 ## 2.5.0 — 2026-12-10
 

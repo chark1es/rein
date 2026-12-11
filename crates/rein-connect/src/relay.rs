@@ -1600,6 +1600,26 @@ impl RelayHub {
         }
     }
 
+    /// The account's daemons, one socket each (ADR-135): a daemon's newest
+    /// socket replaces its older ones when it registers
+    /// ([`PeerTable::insert`]), and should two ever be listed for one
+    /// device, only the newest is kept, so each daemon is told once.
+    pub fn daemons_of_user(&self, user_id: Uuid) -> Vec<Peer> {
+        let mut newest: HashMap<Uuid, Peer> = HashMap::new();
+        for peer in read_lock(&self.peers)
+            .of_user(user_id)
+            .filter(|peer| peer.is_daemon())
+        {
+            match newest.get(&peer.device_id) {
+                Some(kept) if kept.connected_at >= peer.connected_at => {}
+                _ => {
+                    newest.insert(peer.device_id, peer.clone());
+                }
+            }
+        }
+        newest.into_values().collect()
+    }
+
     /// Broadcasts presence for a machine to the owner's devices.
     pub async fn broadcast_presence(&self, user_id: Uuid, update: PresenceUpdate) {
         self.broadcast_user(user_id, RelayServerEvent::Presence { presence: update })
@@ -3112,6 +3132,8 @@ mod tests {
             avatar_url: None,
             created_at: Utc::now(),
             require_device_approval: false,
+            library_sync: true,
+            library_sync_revision: 0,
         };
         let device = DeviceRow {
             id: Uuid::now_v7(),
@@ -3198,6 +3220,40 @@ mod tests {
             },
             rx,
         )
+    }
+
+    // ADR-135: a sync notice reaches each daemon of the account once, on
+    // its newest socket, and never an app or another account.
+    #[tokio::test]
+    async fn daemons_of_user_lists_each_daemon_once_on_its_newest_socket() {
+        let hub = RelayHub::new();
+        let user = Uuid::now_v7();
+        let daemon = Uuid::now_v7();
+        let machine = Uuid::now_v7();
+        let (old, _old_rx) = peer(daemon, user, Some(machine), 8);
+        let (mut new, _new_rx) = peer(daemon, user, Some(machine), 8);
+        new.connected_at = old.connected_at + chrono::Duration::seconds(1);
+        let newest = new.connection_id;
+        hub.register(old).await;
+        hub.register(new).await;
+        let (other, _other_rx) = peer(Uuid::now_v7(), user, Some(Uuid::now_v7()), 8);
+        let other_connection = other.connection_id;
+        hub.register(other).await;
+        let (app, _app_rx) = peer(Uuid::now_v7(), user, None, 8);
+        hub.register(app).await;
+        let (stranger, _stranger_rx) =
+            peer(Uuid::now_v7(), Uuid::now_v7(), Some(Uuid::now_v7()), 8);
+        hub.register(stranger).await;
+
+        let mut listed: Vec<Uuid> = hub
+            .daemons_of_user(user)
+            .into_iter()
+            .map(|peer| peer.connection_id)
+            .collect();
+        listed.sort();
+        let mut want = vec![newest, other_connection];
+        want.sort();
+        assert_eq!(listed, want);
     }
 
     #[tokio::test]
