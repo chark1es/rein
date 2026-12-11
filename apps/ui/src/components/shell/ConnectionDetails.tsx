@@ -88,6 +88,9 @@ export function ConnectionDetails({
       id={id}
       className={cn("q-conn-details", className)}
       aria-label={t("connection.detailsLabel")}
+      // Inside a banner that drags the window (windowChrome.ts): its text
+      // stays selectable.
+      data-no-drag
     >
       <ul className="q-conn-steps">
         {steps.map((step) => (

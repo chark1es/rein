@@ -16,9 +16,8 @@ export function DemoBanner() {
   return (
     <div
       role="status"
-      className="q-banner"
+      className="q-banner q-banner-top"
       data-testid="demo-banner"
-      style={{ flex: "none", marginTop: 8 }}
       title={t("demo.detail")}
     >
       <span className="ic">

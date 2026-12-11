@@ -4,6 +4,7 @@ import { resolve } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import {
+  addLightsRoom,
   bootWindowChrome,
   chromeKind,
   createSnapHover,
@@ -114,6 +115,7 @@ describe("windowBridge", () => {
     await bridge.toggleMaximize();
     await bridge.close();
     await bridge.startDragging();
+    await bridge.startDrag(1_000_000.5);
     await bridge.snapLayouts();
     await bridge.titleDoubleClick();
     expect(await bridge.isMaximized()).toBe(true);
@@ -125,6 +127,7 @@ describe("windowBridge", () => {
       ["plugin:window|toggle_maximize", undefined],
       ["plugin:window|close", undefined],
       ["plugin:window|start_dragging", undefined],
+      ["window_start_drag", { pressedAt: 1_000_000.5 }],
       ["window_snap_layouts", undefined],
       ["window_title_double_click", undefined],
       ["plugin:window|is_maximized", undefined],
@@ -145,6 +148,19 @@ describe("windowBridge", () => {
 function renderShell() {
   document.body.innerHTML = `
     <div class="q-app">
+      <div data-slot="resizable-panel" id="column">
+        <section class="q-device-notice" id="notice">
+          <div class="q-device-notice-row" id="notice-row">
+            <span class="q-device-notice-text" id="notice-text">local signed in to your account.</span>
+            <span class="q-device-notice-actions"><button type="button" id="notice-ok">It's me</button></span>
+          </div>
+        </section>
+        <div class="q-banner q-conn" id="banner">
+          <span class="grow" id="banner-text">Can't reach local</span>
+          <button type="button" id="banner-more">Details</button>
+          <section class="q-conn-details" data-no-drag id="banner-details"><p id="banner-step">Open rein</p></section>
+        </div>
+      </div>
       <div class="q-pane-strip" id="strip"></div>
       <main class="q-main" id="pane">
         <header class="q-th-head" id="head">
@@ -169,6 +185,7 @@ function fakeBridge() {
     isMaximized: vi.fn(async () => false),
     isFullscreen: vi.fn(async () => false),
     startDragging: vi.fn(async () => undefined),
+    startDrag: vi.fn(async () => undefined),
     snapLayouts: vi.fn(async () => undefined),
     titleDoubleClick: vi.fn(async () => undefined),
     onResize: vi.fn(async () => () => undefined),
@@ -200,6 +217,16 @@ describe("drag regions", () => {
   it("include the strip over a headerless pane's top", () => {
     const el = renderShell();
     expect(inDragRegion(el("strip"))).toBe(true);
+  });
+
+  it("include a banner across the top of the main column, but not its buttons or details", () => {
+    const el = renderShell();
+    for (const id of ["notice-row", "notice-text", "banner", "banner-text"]) {
+      expect(inDragRegion(el(id)), id).toBe(true);
+    }
+    for (const id of ["notice-ok", "banner-more", "banner-details", "banner-step", "column"]) {
+      expect(inDragRegion(el(id)), id).toBe(false);
+    }
   });
 });
 
@@ -305,6 +332,128 @@ describe("installWindowDrag", () => {
     stop();
     press(el("head"), { detail: 1 });
     expect(bridge.startDragging).toHaveBeenCalledTimes(1);
+  });
+
+  /**
+   * The page's own primary mousedown on macOS, stamped as WebKit stamps it:
+   * `age` ms before now on the page's monotonic clock.
+   */
+  const macPress = (target: HTMLElement, age = 4, init: MouseEventInit = {}) => {
+    const event = new MouseEvent("mousedown", {
+      bubbles: true,
+      cancelable: true,
+      detail: 1,
+      ...init,
+    });
+    Object.defineProperty(event, "timeStamp", { value: performance.now() - age });
+    target.dispatchEvent(event);
+    return event;
+  };
+  /** The page's clocks, frozen: `Date.now()` and `performance.now()`. */
+  const freezeClocks = (now = 1_000_000, mono = 50_000) => {
+    vi.spyOn(Date, "now").mockReturnValue(now);
+    vi.spyOn(performance, "now").mockReturnValue(mono);
+  };
+
+  it("asks the shell once to drag, naming when the press went down (macOS)", () => {
+    freezeClocks();
+    const el = renderShell();
+    const bridge = fakeBridge();
+    const stop = installWindowDrag(bridge, "macos");
+    const event = macPress(el("title"), 4);
+    expect(event.defaultPrevented).toBe(true);
+    expect(bridge.startDrag.mock.calls).toEqual([[1_000_000 - 4]]);
+    // A banner's empty strip drags too.
+    macPress(el("notice-row"), 0);
+    expect(bridge.startDrag.mock.calls).toEqual([[999_996], [1_000_000]]);
+    // No second request while the press moves: the shell retries itself.
+    press(el("title"), { buttons: 1 }, "mousemove");
+    expect(bridge.startDrag).toHaveBeenCalledTimes(2);
+    expect(bridge.startDragging).not.toHaveBeenCalled();
+    stop();
+    macPress(el("title"));
+    expect(bridge.startDrag).toHaveBeenCalledTimes(2);
+  });
+
+  it("never asks from a control, the pane, another button or a double-click (macOS)", () => {
+    freezeClocks();
+    const el = renderShell();
+    const bridge = fakeBridge();
+    const stop = installWindowDrag(bridge, "macos");
+    for (const id of ["action", "glyph", "field", "tab", "notice-ok", "banner-more", "stream"]) {
+      expect(macPress(el(id)).defaultPrevented, id).toBe(false);
+    }
+    macPress(el("head"), 4, { button: 2 });
+    macPress(el("head"), 4, { detail: 2 });
+    macPress(el("head"), 4, { detail: 3 });
+    expect(bridge.startDrag).not.toHaveBeenCalled();
+    stop();
+  });
+
+  /*
+   * GPT rounds 2-3: the press is decided from the layout it landed on. The
+   * request leaves during the mousedown's own dispatch (capture phase), so a
+   * banner that goes away afterwards changes nothing, and nothing in the
+   * page can answer for a press later.
+   */
+  it("decides at the press, before anything on the page can change under it (macOS)", () => {
+    freezeClocks();
+    const el = renderShell();
+    const bridge = fakeBridge();
+    const stop = installWindowDrag(bridge, "macos");
+    // A handler on the button that removes the banner as it is pressed:
+    // the press was already decided as a button press, so it never drags.
+    el("banner-more").addEventListener("mousedown", (event) => {
+      event.stopPropagation();
+      el("banner").remove();
+    });
+    macPress(el("banner-more"));
+    expect(bridge.startDrag).not.toHaveBeenCalled();
+    // A handler that stops the press on its way cannot stop the request,
+    // which left before it ran.
+    el("title").addEventListener("mousedown", (event) => event.stopPropagation());
+    macPress(el("title"));
+    expect(bridge.startDrag).toHaveBeenCalledTimes(1);
+    stop();
+  });
+
+  it("never names a press whose time makes no sense (macOS)", () => {
+    freezeClocks();
+    const el = renderShell();
+    const bridge = fakeBridge();
+    const stop = installWindowDrag(bridge, "macos");
+    macPress(el("title"), -5);
+    macPress(el("title"), 1001);
+    macPress(el("title"), Number.NaN);
+    expect(bridge.startDrag).not.toHaveBeenCalled();
+    macPress(el("title"), 1000);
+    expect(bridge.startDrag.mock.calls).toEqual([[999_000]]);
+    stop();
+  });
+
+  it("never retries from the page on Linux either, where the plugin drags from the press itself", () => {
+    const el = renderShell();
+    const bridge = fakeBridge();
+    const stop = installWindowDrag(bridge, "maximize");
+    press(el("head"), { detail: 1 });
+    press(el("head"), { buttons: 1 }, "mousemove");
+    expect(bridge.startDragging).toHaveBeenCalledTimes(1);
+    expect(bridge.startDrag).not.toHaveBeenCalled();
+    stop();
+  });
+
+  it("covers the traffic lights' room with an empty drag region (macOS)", () => {
+    const el = renderShell();
+    const remove = addLightsRoom();
+    const room = document.querySelector<HTMLElement>(".q-lights-room");
+    if (!room) throw new Error("no room");
+    expect(room.getAttribute("aria-hidden")).toBe("true");
+    expect(room.children).toHaveLength(0);
+    expect(inDragRegion(room)).toBe(true);
+    // It sits outside the app's own tree, so nothing the app renders lands in it.
+    expect(el("column").contains(room)).toBe(false);
+    remove();
+    expect(document.querySelector(".q-lights-room")).toBeNull();
   });
 
   it("asks the shell on the second release of a still double-click (macOS)", () => {
@@ -439,6 +588,7 @@ describe("bootWindowChrome", () => {
     expect(document.documentElement.dataset.drag).toBe("native");
     expect(listen.mock.calls.map(([type]) => type)).not.toContain("mousedown");
     expect(listen.mock.calls.map(([type]) => type)).not.toContain("mouseup");
+    expect(document.querySelector(".q-lights-room")).toBeNull();
   });
 
   it("drags through the shell on Linux", () => {
@@ -447,6 +597,7 @@ describe("bootWindowChrome", () => {
     bootWindowChrome();
     expect(document.documentElement.dataset.chrome).toBe("controls");
     expect(document.documentElement.dataset.drag).toBeUndefined();
+    expect(document.querySelector(".q-lights-room")).toBeNull();
     expect(listen).toHaveBeenCalledWith("mousedown", expect.any(Function));
     document.removeEventListener("mousedown", listen.mock.calls[0]?.[1] as EventListener);
   });
@@ -456,11 +607,13 @@ describe("bootWindowChrome", () => {
     const listen = vi.spyOn(document, "addEventListener");
     bootWindowChrome();
     expect(document.documentElement.dataset.chrome).toBe("inset");
+    expect(document.querySelectorAll(".q-lights-room")).toHaveLength(1);
     const types = listen.mock.calls.map(([type]) => type);
     expect(types).toContain("mousedown");
     expect(types).toContain("mouseup");
-    for (const [type, listener] of listen.mock.calls) {
-      document.removeEventListener(type, listener as EventListener);
+    expect(types).not.toContain("mousemove");
+    for (const [type, listener, options] of listen.mock.calls) {
+      document.removeEventListener(type, listener as EventListener, options);
     }
     await new Promise((resolve) => setTimeout(resolve, 0));
     expect(calls.map(([command]) => command)).toContain("plugin:window|is_fullscreen");

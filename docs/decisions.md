@@ -8663,7 +8663,9 @@ for an add. A folder that could not go back is announced (`SkillFolderKept`).
 
 ## ADR-131: The desktop window's title bar is the app's own top row, as in T3 Code
 
-**Status:** Accepted.
+**Status:** Accepted. Amended by [ADR-133](#adr-133-macos-drags-from-a-remembered-mouse-down-and-measures-where-its-traffic-lights-go)
+for macOS dragging, the traffic lights' position and the room kept for them, and for the top
+banner as a drag region.
 
 The desktop app showed each platform's native title bar above its own header: on Windows a
 dark caption strip (icon, "rein", minimize, maximize, close), on macOS and Linux a title bar
@@ -8841,6 +8843,183 @@ idle, although ADR-127 gave it `next_deadline`.
   once, batched presence, the daemon's stat-gated session poll), each because it changed timing
   or codes a client or another process could see. What remains changes how much work is done,
   not what anyone observes.
+
+## ADR-133: macOS drags from a remembered mouse-down and measures where its traffic lights go
+
+**Status:** Accepted (2026-12-10). Amends ADR-131.
+
+**Problem.** rein 2.5.0, the first release with ADR-131's title bar, had two faults on macOS.
+
+1. **The window could not be dragged at all.** The view asked for the window plugin's
+   `start_dragging` over IPC on `mousedown`. That runs tao 0.37.2's `drag_window`
+   (`platform_impl/macos/window.rs`), which reads `NSApp.currentEvent` and, since tao PR #1372,
+   returns quietly when it is nil ("Cannot drag the window: there is no current event"). The IPC
+   call arrives after AppKit has finished dispatching the mouse-down, so the current event is
+   nil, or an unrelated event (a trackpad sends a dense stream of gesture events), and the drag
+   never starts. The permission was granted; it was never the cause.
+2. **The traffic lights sat about 10 pt above the header row's centre, and almost touched
+   "rein".** ADR-131 set the lights' inset to y 23 from T3 Code's formula (half the 60 px row
+   less a 7 pt radius). tao (`inset_traffic_lights`, `view.rs`) makes the title-bar container
+   the close button's height plus y tall and leaves each button's own offset from the
+   container's bottom, so the lights' top lands at y less that offset, which differs between
+   macOS releases: on macOS 26 the centre came out near 19.5 pt. The lights there are 23 pt
+   apart, not 20, so the last ends near 76 pt, and the 82 px room put "rein" 2 px from it.
+
+A banner across the top of the main column (a new-device notice, the demo or connection banner)
+also pushed the thread header down and was not a drag region, so the main pane's top strip
+neither moved the window nor lined up with the sidebar's top row.
+
+### Decision
+
+- **The page names its press; the shell drags only that press.** In setup, on the main thread,
+  the desktop shell installs one `NSEvent` local monitor for left mouse-down, mouse-dragged and
+  mouse-up (objc2 / objc2-app-kit, already in the tree through tao). Each left mouse-down on the
+  main window (matched by identity: a window number may not exist before the window is first
+  shown) becomes the current press (`title_bar::Presses`), kept on the monotonic clock (its
+  `NSEvent.timestamp`, seconds of `systemUptime`) with the wall clock's offset from that clock
+  when it was recorded (`title_bar::press_time`); mouse-up forgets it. A
+  press may drag only if it is a single click on the view (not a traffic light) outside
+  fullscreen.
+  In the page, a capture-phase `mousedown` listener decides each primary press as it is
+  dispatched, from the element it landed on (`inDragRegion`, the one list), and only for an empty
+  part of a drag region makes one call, `window_start_drag(pressedAt)`. `pressedAt` is when the
+  press went down on the same wall clock: `Date.now()` less the event's age on the page's own
+  monotonic clock, `performance.now() - event.timeStamp`. WebKit stamps a mouse event with the
+  native press's time (`WebEventFactory.mm` builds the `WebMouseEvent` from
+  `MonotonicTime::fromRawSeconds(event.timestamp)`, `MouseEvent::create` keeps that platform
+  timestamp, and `event.timeStamp` is it relative to the page's time origin), so both sides read
+  the same instant. A stamp that makes no sense (negative, or older than a second) sends
+  nothing. On the main queue, the shell reads both clocks again and turns `pressedAt` back into
+  monotonic time with the wall clock's offset as it is then. It drags
+  (`performWindowDragWithEvent:` with the remembered event) only if the current press went down
+  within 16 ms of that time, the press before it did not (or could not be dated), the wall
+  clock's offset has not moved by more than 4 ms since the current press, or a press before it
+  from the last 5 s, was recorded, no drag from it has started yet, the primary button is still
+  held (`NSEvent.pressedMouseButtons & 1`) and it was on the main window. Anything else, a click
+  already released or any newer press, does nothing.
+  - *Why the time and not an age.* Sending only the age would compare it with the shell's age
+    for the press when the request arrives, which differs by however long the IPC took. Turning
+    the age into a time on each side when that side sees the press leaves only rounding.
+  - *Why it cannot drag the wrong press.* Two presses of the primary button need a mouse-down,
+    its mouse-up and another mouse-down; they are far more than 16 ms apart, and a pair closer
+    than that is refused (neither can be told apart). A late request from a quick click on a
+    header therefore never matches a held press on a banner's button that followed it, wherever
+    that button is (round 1 matched by position, which a press one pixel away, or on the same
+    pixel after a banner appeared, defeats).
+  - *Why a clock step cannot carry a request onto another press.* The page names its press on
+    the wall clock, and a step of that clock (NTP, a manual change, waking from sleep) between
+    the page's reading and the shell's would shift the name by the step, possibly onto a newer
+    press (round 4 compared wall-clock times on both sides and missed this; round 5 found it).
+    So the shell compares on the monotonic clock and refuses a request if the wall clock's
+    offset from it moved since the presses it is compared with were recorded: the step may be
+    on either side of the page's reading. A slew moves the offset by well under 4 ms over the
+    few seconds a press is trusted, so only real steps refuse, and then only that request. What
+    is left: a request that arrives after two newer presses, with the step between its own press
+    and the first of them, is compared with presses recorded after the step. That needs the page
+    to lag a whole click behind and a step of just the right size in that moment.
+  - *Why it decides at dispatch.* The decision is made from the layout the press landed on,
+    before any other handler for the press runs, and the request carries it; nothing in the page
+    is asked later. A banner that goes away while the button is held changes nothing (round 2
+    asked after the press moved; round 3 queued a question that could read a later layout).
+  This replaces rounds 2 to 4's design, where the shell numbered each press, asked the page about
+  it by `eval`, and the page paired that question with its own mousedown (waiting up to 300 ms,
+  matching spot and click count, and for an inactive window reading the live layout unless a
+  `MutationObserver` had seen a change since). Naming the press by its own time needs none of
+  that. This is the approach tinyjsapp took for the same WKWebView race (tarwin/tinyjsapp #92),
+  with the press named by its time. On Windows and Linux the command is `start_dragging`; the
+  view keeps calling `start_dragging` itself on Linux, and the capability is unchanged.
+- **One retry, in the shell, after the monitor returns.** A drag that takes moves the window
+  without the app seeing mouse-dragged events, so the first one for a press whose drag started
+  means it did not take; the monitor then tries that press once more (`Presses::dragged`). Every
+  drag, this one included, is queued on the main dispatch queue
+  (`DispatchQueue::main().exec_async`) and re-checks the press when it runs, so none starts
+  AppKit's drag loop inside the monitor's handler (Tauri's `run_on_main_thread` runs inline when
+  already on the main thread). The page never retries.
+- **An inactive window drags in one press from the traffic lights' room.** WKWebView does not
+  accept the first mouse, so a press on an inactive rein window only activates it and never
+  reaches the page; there is no page decision to ask for. So the shell decides that one natively,
+  and only where no control can be: the room the header row keeps for the lights (the first
+  90 pt, `--chrome-inset-w`, by the 60 pt header row, outside fullscreen). The page covers it with
+  an empty, fixed drag region above its own rows (`.q-lights-room`, added at boot on macOS), so
+  nothing the app renders can sit there; top-layer popups (dialogs, menus) can draw over it, but
+  an inactive window's press never reaches them either. A press there in an inactive window drags
+  in one go (`title_bar::drags_natively`); in a focused window the same region is just a drag
+  region the page decides like any other. Anywhere else, an inactive window's first press only
+  activates it; the next press drags as usual. Rust tests hold the room's width equal to
+  `--chrome-inset-w` and the header's height equal to `--header-height`.
+  The alternative was the page publishing its drag-safe rectangles to the shell. It would let an
+  inactive window drag from the whole header, but a control that appears between two publishes
+  (a banner's button) could then be dragged from, and closing that gap means publishing
+  synchronously on every layout change or refusing presses near a change, which is the
+  machinery this replaces. The whole window does not accept first mouse either, because then
+  every first click on an inactive window would press whatever it landed on, such as a banner's
+  **Remove**. (Round 1 dragged from anywhere in the top 60 pt; rounds 2 to 4 asked the page about
+  the press, which round 4 found depended on unrelated page updates.)
+- **The traffic lights' inset is measured.** Tauri 2.12.5 sets the lights' position only when a
+  window is built (`WebviewWindowBuilder::traffic_light_position`; the run-time setter exists in
+  the runtime but not on `WebviewWindow`). So the macOS window entry is `create: false`, and
+  setup builds the main window from that entry after measuring the close button in a window
+  styled the same way (overlay title bar, hidden title) that is never shown: its height and its
+  bottom offset in the view tao resizes (the close button's superview's superview, the
+  title-bar container), converted into that view's coordinates whichever way its y axis runs,
+  so a view in between that does not start at the container's bottom is counted. `title_bar::traffic_light_y` turns them into the y
+  that puts the lights' centre on the header row's centre (30 pt), and refuses metrics that make
+  no sense. The probe lays out its frame view before reading the button, since a deferred,
+  never-shown window may not have yet. The measured inset goes into a copy of the window entry
+  (`window_chrome::main_window_config`) that the builder is made from, not only into the
+  builder's setter, which reaches just the webview's copy: Tauri hands the entry's
+  `trafficLightPosition` to tao, and that is the inset tao stores and re-applies after
+  fullscreen exit and title changes. `HEADER_HEIGHT` is tested equal to `--header-height` in
+  tokens.css. The diagnostics log names the measured metrics and the resulting centre. The static
+  `trafficLightPosition` stays as the fallback, now y 33.5 (what macOS 26's metrics need), in
+  case measuring fails.
+- **90 px of room, as in T3 Code.** `--chrome-inset-w` is 90 px (T3 Code's
+  `MACOS_TRAFFIC_LIGHTS_LEFT_INSET`), so "rein" starts 14 px after the last light even where
+  the lights are 23 pt apart. The collapsed rail follows the variable.
+- **Every first row starts after the room.** Since the room is a drag region above the app's
+  rows, a control under it would drag the window instead (round 5: with the sidebar collapsed,
+  Add a computer's **Back** started at x 56). So every row that can be first in the main column
+  with the sidebar collapsed (the thread and draft header, the full preview's bar, the maximized
+  panel's header, a page header, the phone-style top bar some pages keep on desktop) pads its
+  left by one value, `--q-lights-l`: the whole room where the row starts at the window's edge,
+  and the room less the 48 px rail beside it (42 px, so a first button starts at 90). A
+  headerless pane (Settings, Welcome, approval) gets the same empty top strip as on Windows, and
+  the sidebar's top row is the full header row, so its search field starts at 60. A sweep test
+  (`lightsRoom.sweep.test.ts`) renders every screen of the real app in Chromium as the macOS
+  shell lays it out, sidebar open and collapsed, at the default and the smallest window and
+  under a new-device notice, and fails if any control's box meets the room.
+- **The top banner drags and lines up.** `DRAG_REGION_LIST` adds the new-device notice's rows
+  and a banner that is a direct child of the main column (`.q-banner:where(...)`, so the Windows
+  rules keep one class's specificity and the no-drag rules still win). Its buttons stay
+  clickable and the connection details it can open are `data-no-drag`, so their text stays
+  selectable; on Windows the same lists become `app-region` rules. Whatever banner comes first
+  in the main column (a new-device notice, the demo banner, the connection or saved-threads
+  banner) takes the header row's place on every desktop: it is as tall as the row and its line
+  shares the centre of "rein", the sidebar's buttons and the window buttons. A plain banner
+  keeps its 32 px pill, drawn behind it, inside a row that runs to the window controls, so the
+  strip around the pill drags too. With the sidebar closed, its content starts after the
+  lights, as the header does.
+
+### Consequences
+
+- Dragging, the inactive-window press and the lights' position can only be checked on a Mac; the
+  pure parts (the inset maths, the container offset either way up, the held-button rule,
+  matching a request to its press against late, close and undated presses, the lights' room, the
+  shell's one retry, dating a press, refusing across a clock step) are unit-tested, as is the
+  window entry the builder gets. The room's layout is measured in Chromium (see above).
+  The view is tested in jsdom: the request and its time, no request from a control, a
+  double-click or a nonsense stamp, a decision taken before other handlers run, the lights' room
+  as an empty drag region. The desktop crate is linted for macOS and Windows from Linux.
+- The macOS main window is built in setup rather than from config, so anything that looks it up
+  must run after the first lines of setup (everything does).
+- If the drag still fails on some macOS release, the log line and the device steps in the PR
+  narrow it down: the press is remembered by the monitor, not by WebKit.
+- What is left, honestly: a decision is as old as the page's mousedown dispatch, as every web
+  click is; a change between the native press and that dispatch is read as the page reads it for
+  its own clicks. If the web process lags so far behind that a request arrives after its press
+  was released, nothing drags (press again). If a future WebKit stopped stamping events with the
+  native time, requests would stop matching and the window would not drag; it would never drag
+  the wrong press. An inactive window drags in one press only from the lights' room.
 
 ## ADR-134: Every computer's projects in one sidebar, grouped by repository
 
