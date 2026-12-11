@@ -8871,17 +8871,21 @@ neither moved the window nor lined up with the sidebar's top row.
 
 ### Decision
 
-- **The shell numbers each press and asks the view about it as it goes down.** In setup, on
-  the main thread, the desktop shell installs one `NSEvent` local monitor for left mouse-down
-  and mouse-up (objc2 / objc2-app-kit, already in the tree through tao). Each left mouse-down
-  on the main window (matched by identity: a window number may not exist before the window is
-  first shown) becomes the current press under a new id from a counter that only grows
-  (`title_bar::Presses`); mouse-up forgets it. For a single press (click count 1) on the view
-  rather than a traffic light, outside fullscreen, the monitor then runs
-  `window.__reinWindowDragProbe(id, x, y, width, height)` in the page (`eval`), with the
-  press's point and the view's size in points so the page can scale them whatever the zoom.
-  The page answers with `window_start_drag(id)` only if `elementFromPoint` there is an empty
-  part of a drag region (`inDragRegion`, the one list). The command runs on the main thread and
+- **The shell numbers each press and asks the view about it.** In setup, on the main thread,
+  the desktop shell installs one `NSEvent` local monitor for left mouse-down, mouse-dragged and
+  mouse-up (objc2 / objc2-app-kit, already in the tree through tao). Each left mouse-down on the
+  main window (matched by identity: a window number may not exist before the window is first
+  shown) becomes the current press under a new id from a counter that only grows
+  (`title_bar::Presses`); mouse-up forgets it. For every press on the view rather than a traffic
+  light, the monitor then runs `window.__reinWindowDragProbe({id, x, y, width, height, clicks,
+  drag, page, at})` in the page (`eval`): the press's point and the view's size in points (so
+  the page can scale them whatever the zoom), its click count, whether it may drag at all
+  (`drag`: a single click outside fullscreen), whether the page will see it as its own
+  `mousedown` (`page`: the window was key), and when it went down on the page's `Date.now()`
+  clock (`at`: the wall clock less the event's age by `systemUptime`, or null if the two
+  disagree). The page answers with `window_start_drag(id)` only if the press landed on an empty
+  part of a drag region (`inDragRegion`, the one list), decided as below. The command runs on
+  the main thread and
   calls `performWindowDragWithEvent:` with the remembered event only if the press with that id
   is still the current one, the primary button is still held (`NSEvent.pressedMouseButtons &
   1`) and it was on the calling window; otherwise, as after a quick click, it does nothing.
@@ -8893,26 +8897,49 @@ neither moved the window nor lined up with the sidebar's top row.
     the page saw it (within 2 CSS px), which such a pair defeats. An id names exactly one
     native press, so a late answer, or its retry, can only ever drag the press it was asked
     about.
-  - *Decided at the press.* The page answers from the layout under the press when it went
-    down, not after the press moves: if a banner's button is under the press and the banner
-    goes while the button is held (a device approval expiring), the press still never drags.
+  - *Decided by the page's own mousedown, never by the layout when the question runs.* The
+    `eval` is queued at the press and may run after the page has changed under it (round 3: a
+    banner removed between the press and the question left the header under the point). So a
+    capture-phase `mousedown` listener decides each primary press as it is dispatched, from the
+    element it landed on (the same layout the page's own click handling uses), and keeps that
+    decision with the spot, the click count and when the press went down (WebKit stamps the
+    event with the native press's time; if that stamp makes no sense, the dispatch time). The
+    question takes the kept decision for the same spot (2 CSS px), the same click count and a
+    press no earlier than its own, or, when it arrives first, waits up to 300 ms for that
+    mousedown and answers from it. A question whose press never reaches the page (a press on an
+    iframe) gives up and never drags; a mousedown that arrives after its question gave up is
+    never taken for a newer press, because it went down before it; kept decisions older than a
+    second are dropped. The question never reads the live layout for a press the page sees.
   This is the approach tinyjsapp took for the same WKWebView race (tarwin/tinyjsapp #92),
   with the press named by id. On Windows and Linux the command is `start_dragging`; the view
   keeps calling `start_dragging` itself on Linux, and the capability is unchanged.
-- **The view asks once more.** On macOS, if a `mousemove` with the primary button down reaches
-  the page after its answer, the native drag did not take (a moving native drag takes the
-  pointer from the page), so the view asks once more, once per press, with the same id. A
-  second request during a drag that did start is harmless.
+- **The view and the shell each try once more.** On macOS, if a `mousemove` with the primary
+  button down reaches the page after its answer, the native drag did not take (a moving native
+  drag takes the pointer from the page), so the view asks once more, once per press, with the
+  same id. The page sees no moves for an inactive window's first press, so the shell's monitor
+  also tries once more on its own: on the first mouse-dragged event of a press the page has
+  approved (`Presses::dragged`), it drags that press again, after the monitor's handler returns
+  (a drag that took moves the window without the app seeing those events). A second request
+  during a drag that did start is harmless.
 - **An inactive window drags in one press, from its drag regions only.** WKWebView does not
   accept the first mouse, so a press on an inactive rein window only activates it and never
-  reaches the page. The monitor sees it all the same, so the same question goes to the page at
-  the press: an empty part of a drag region drags the window in that one press, as in T3 Code;
+  reaches the page. The monitor sees it all the same, so the same question goes to the page
+  (with `page: false`). There is no mousedown to answer from, so the page reads its layout
+  under the press when the question runs, but only if no element entered or left the page (and
+  no `hidden` attribute changed) since the press went down: a `MutationObserver` dates each
+  such change on `Date.now()`, the clock the question's `at` is on, and any change at or after
+  the press (5 ms of slop for rounding) refuses the drag. With no change since, the layout read
+  is the one pressed. A press the shell could not date never drags. If WebKit does hand that
+  press to the page after all (a range selection, legacy scroll bars), its mousedown is not
+  kept for the next press's question. So: an empty part of a drag region drags the window in
+  that one press, as in T3 Code;
   a press on a button neither drags nor is half-clicked, because the page is never handed the
   press; a press on anything else only activates the window. The whole window does not accept
   first mouse, because then every first click on an inactive window would press whatever it
   landed on, such as a banner's **Remove**. (Round 1 of the review dragged from anywhere in the
   top 60 pt from inside the monitor, which could drag from a button; round 2 asked the page only
-  after the press had moved 3 pt, by which time the layout under it could have changed.)
+  after the press had moved 3 pt, by which time the layout under it could have changed; round 3
+  asked at the press, but the page read its layout when the queued question ran.)
 - **The traffic lights' inset is measured.** Tauri 2.12.5 sets the lights' position only when a
   window is built (`WebviewWindowBuilder::traffic_light_position`; the run-time setter exists in
   the runtime but not on `WebviewWindow`). So the macOS window entry is `create: false`, and
@@ -8950,10 +8977,25 @@ neither moved the window nor lined up with the sidebar's top row.
 
 - Dragging, the inactive-window press and the lights' position can only be checked on a Mac; the
   pure parts (the inset maths, the container offset either way up, the held-button rule, press
-  ids against adjacent and same-spot presses, which presses ask the view) are unit-tested, as is the window entry the builder gets;
-  the view's answers, retry and a banner that goes while the button is held are tested in jsdom, and the desktop crate is
-  linted for macOS from Linux.
+  ids against adjacent and same-spot presses, which presses ask the view, dating a press, the
+  shell's one retry on a drag event) are unit-tested, as is the window entry the builder gets
+  and the question the page is sent. The view's answers are tested in jsdom: a banner removed
+  before the queued question arrives, the question before and after the page's mousedown, a
+  mousedown that never comes or comes too late, an inactive press with and without a change
+  since, and the retry. The desktop crate is linted for macOS and Windows from Linux.
 - The macOS main window is built in setup rather than from config, so anything that looks it up
   must run after the first lines of setup (everything does).
 - If the drag still fails on some macOS release, the log line and the device steps in the PR
   narrow it down: the press is remembered by the monitor, not by WebKit.
+- What is left of the race, honestly: a decision is as old as the page's mousedown dispatch,
+  as every web click is; a change between the native press and that dispatch is read as the
+  page reads it for its own clicks. For an inactive window's press, layout that moves without
+  an element entering or leaving (a class or style change, a CSS animation, a resize) is read
+  as it is when the question runs. If the wall clock is stepped (an NTP jump) between the press
+  and the question, a step forward can only refuse, but a step back could hide a change from an
+  inactive press. If the web process lags so far behind that an older press's
+  mousedown is dispatched after a newer press went down, at the same spot and click count, and
+  that newer press's own mousedown never comes, the newer press is answered from that dispatch,
+  which is still no earlier than the press. An inactive window's first press is refused when
+  the page changed in the few milliseconds before the question (a streaming reply, say); the
+  next press drags.

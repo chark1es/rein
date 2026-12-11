@@ -9,8 +9,9 @@ All notable changes to rein are recorded here. The format follows
 
 - **The macOS window drags again.** rein 2.5.0 could not be moved by its header on macOS: the
   request reached the app after the click had been handled, and the window system ignored it.
-  The app now remembers each click itself, asks the page about it as it lands, and moves the
-  window only from that click. An inactive window moves in one press too, from an empty part of
+  The app now remembers each click itself, the page decides from what was under the click when
+  it landed (never from what is there later, say after a notice goes away), and the window moves
+  only from that click. An inactive window moves in one press too, from an empty part of
   the top rows; a press on a button there only brings the window forward. A banner at the
   top of the main column (a new-device notice, the demo or connection banner) moves the window
   too, on every platform; its buttons still work (ADR-133).
