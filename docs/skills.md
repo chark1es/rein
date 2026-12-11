@@ -308,7 +308,8 @@ The notice that the switch moved carries its value and revision, and stops a
 sync early; a notice older than what a computer already knows (notices can
 overtake each other) changes nothing. A pull that was out when the switch
 moved is not applied, and the sync ends saying sync is off rather than
-"Synced". rein-connect also refuses pulls while the switch is off, tells no
+"Synced"; the off notice shows on the Skills page at once, even while a sync
+is still running. rein-connect also refuses pulls while the switch is off, tells no
 computer anything, and each Skills page says sync is off with a link to the
 switch. What each computer already has stays as it is. Turning it on syncs
 every computer at once. MCP server sync uses the same switch.

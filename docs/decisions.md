@@ -9086,7 +9086,9 @@ updated." It did not, quickly or completely:
   takes the folder lock and checks that the switch is still on at the epoch the sync read; if it
   moved, nothing pulled is applied and the cursor stays, so the next sync (if the switch is on)
   pulls it again. The status a sync ends with says Off when the switch went off while it ran,
-  instead of "Synced".
+  instead of "Synced": an Off notice shows Off at once, even mid-sync, and the sync publishes
+  its outcome under the same status lock after reading the switch, so whichever comes last, Off
+  stays.
 - **The switch writes only itself.** `PUT /v1/me/library-sync` (`LibrarySyncRequest`) writes the
   one column, moves the revision on, and answers `LibrarySyncResponse` with what it stored and the
   new revision; `PUT /v1/account/settings` keeps its ADR-121 shape and never carries the switch.

@@ -59,7 +59,6 @@ All notable changes to rein are recorded here. The format follows
   too.
 - **The docs said rein-connect never decrypts skills.** It stores them encrypted at rest but opens
   them to hand them to your other computers; ADR-035 now says so.
-
 - **On Windows, rein no longer mistakes its own copy of a skill with a script for your edit.**
   Windows files carry no executable bit, so such a folder read back as a new version that rein
   imported and sent to your other computers without the bit. rein now matches the folder to the
