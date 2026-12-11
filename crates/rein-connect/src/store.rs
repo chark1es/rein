@@ -4064,6 +4064,20 @@ pub struct NewSkillEntry<'a> {
     pub updated_at: DateTime<Utc>,
 }
 
+/// A skill pull as served (ADR-135): every part read in one transaction
+/// under the sync switch at `revision`.
+#[derive(Clone, Debug)]
+pub struct SkillPullServed {
+    /// The entries changed since the cursor.
+    pub rows: Vec<SkillEntryRow>,
+    /// The cursor to resume from.
+    pub cursor: Option<i64>,
+    /// The account's open conflicts.
+    pub conflicts: Vec<SkillConflictRow>,
+    /// The switch revision it was served under.
+    pub revision: i64,
+}
+
 /// One sync conflict row.
 #[derive(Clone, Debug, FromRow)]
 pub struct SkillConflictRow {
@@ -4285,6 +4299,17 @@ impl Store {
 
     /// Unresolved conflicts for one user.
     pub async fn skill_conflicts(&self, user_id: Uuid) -> Result<Vec<SkillConflictRow>> {
+        let mut tx = self.pool.begin().await?;
+        let conflicts = Self::skill_conflicts_in(&mut tx, user_id).await?;
+        tx.commit().await?;
+        Ok(conflicts)
+    }
+
+    /// [`Self::skill_conflicts`] inside `tx`.
+    async fn skill_conflicts_in(
+        tx: &mut Transaction<'_, Postgres>,
+        user_id: Uuid,
+    ) -> Result<Vec<SkillConflictRow>> {
         sqlx::query_as::<_, SkillConflictRow>(
             "SELECT id, skill_id, local_version, remote_version, reason, created_at
                FROM skill_sync_conflicts
@@ -4292,7 +4317,7 @@ impl Store {
               ORDER BY created_at DESC, id DESC",
         )
         .bind(user_id)
-        .fetch_all(&self.pool)
+        .fetch_all(&mut **tx)
         .await
         .map_err(Into::into)
     }
@@ -4335,20 +4360,21 @@ impl Store {
         user_id: Uuid,
         since: Option<i64>,
     ) -> Result<(Vec<SkillEntryRow>, Option<i64>)> {
-        let (rows, cursor, _) = self.skill_pull_served(user_id, since).await?;
-        Ok((rows, cursor))
+        let served = self.skill_pull_served(user_id, since).await?;
+        Ok((served.rows, served.cursor))
     }
 
-    /// [`Self::skill_pull`] together with the sync switch revision it was
-    /// served under (ADR-135). The switch is read first, `FOR SHARE`, in
-    /// the transaction that reads the entries: a switch write waits until
-    /// they are read, so these entries belong to exactly that revision.
-    /// Refused while the switch is off.
+    /// [`Self::skill_pull`] together with the open conflicts and the sync
+    /// switch revision it was served under (ADR-135). The switch is read
+    /// first, `FOR SHARE`, in the transaction that reads the entries and
+    /// the conflicts: a switch write waits until both are read, so all of
+    /// the answer belongs to exactly that revision. Refused while the
+    /// switch is off.
     pub async fn skill_pull_served(
         &self,
         user_id: Uuid,
         since: Option<i64>,
-    ) -> Result<(Vec<SkillEntryRow>, Option<i64>, i64)> {
+    ) -> Result<SkillPullServed> {
         let mut tx = self.pool.begin().await?;
         let (on, revision) = sqlx::query_as::<_, (bool, i64)>(
             "SELECT library_sync, library_sync_revision FROM users WHERE id = $1 FOR SHARE",
@@ -4360,9 +4386,15 @@ impl Store {
             return Err(library_sync_refused());
         }
         let rows = Self::skill_entries_since_in(&mut tx, user_id, since).await?;
+        let conflicts = Self::skill_conflicts_in(&mut tx, user_id).await?;
         tx.commit().await?;
         let cursor = rows.iter().map(|row| row.sync_seq).max().or(since);
-        Ok((rows, cursor, revision))
+        Ok(SkillPullServed {
+            rows,
+            cursor,
+            conflicts,
+            revision,
+        })
     }
 
     /// The newest commit-ordered sequence, used as the pull cursor.

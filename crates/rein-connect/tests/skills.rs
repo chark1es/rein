@@ -985,8 +985,8 @@ async fn a_push_is_announced_to_the_other_machines_and_on_off_syncs() {
         "an off switch serves nothing"
     );
     let (_, back_on) = state.store.set_library_sync(user, true).await.unwrap();
-    let (_, _, served) = state.store.skill_pull_served(user, None).await.unwrap();
-    assert_eq!(served, back_on);
+    let served = state.store.skill_pull_served(user, None).await.unwrap();
+    assert_eq!(served.revision, back_on);
 }
 
 // GPT round 3 P1: two machines switch different harnesses of one skill
@@ -1158,4 +1158,77 @@ async fn a_push_whose_switch_revision_went_stale_records_no_conflict() {
     let (status, _) = send(&state, gated_push(&a, &stale, Some(now))).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(state.store.skill_conflicts(user).await.unwrap().len(), 1);
+}
+
+// GPT round 5 P2 (ADR-135): a pull read its conflicts after the
+// transaction that holds the switch had committed, so the switch could
+// move in between and the answer named a revision its conflicts did not
+// belong to. The conflicts are now read in that transaction: while the
+// pull is still reading them, a switch write waits.
+#[tokio::test]
+#[ignore = "requires REIN_TEST_DATABASE_URL (use ./scripts/test-connect.sh)"]
+async fn a_pull_reads_its_conflicts_under_the_switch_it_names() {
+    let state = test_state().await;
+    let a = actor(&state, &format!("skills-pull-conflicts-{}", Uuid::now_v7())).await;
+    let user = a.user_id;
+    let (_, revision) = state.store.library_sync(user).await.unwrap();
+    let source = tempfile::tempdir().unwrap();
+    let newer = make_skill(source.path(), "demo", "two");
+    let older = make_skill(source.path(), "demo", "one");
+    for (bundle, counter) in [(&newer, 2), (&older, 1)] {
+        let push = SkillSyncPush {
+            entries: vec![push_entry("sk_pull_conflict", bundle, counter)],
+        };
+        let (status, _) = send(&state, gated_push(&a, &push, Some(revision))).await;
+        assert_eq!(status, StatusCode::OK);
+    }
+    assert_eq!(state.store.skill_conflicts(user).await.unwrap().len(), 1);
+
+    // Every read of the conflicts waits while this is held.
+    let mut hold = state.store.pool().begin().await.unwrap();
+    sqlx::query("LOCK TABLE skill_sync_conflicts IN ACCESS EXCLUSIVE MODE")
+        .execute(&mut *hold)
+        .await
+        .unwrap();
+    let pulling = tokio::spawn({
+        let state = state.clone();
+        let pull = request(
+            Method::POST,
+            "/v1/skills/sync/pull",
+            &a,
+            Some(serde_json::json!({})),
+        );
+        async move { send(&state, pull).await }
+    });
+    // Wait until the pull holds the switch (the user row) while it waits
+    // for its conflicts; give up after a while and let the write decide.
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+    while tokio::time::Instant::now() < deadline {
+        let mut probe = state.store.pool().begin().await.unwrap();
+        let free = sqlx::query("SELECT id FROM users WHERE id = $1 FOR UPDATE NOWAIT")
+            .bind(user)
+            .execute(&mut *probe)
+            .await
+            .is_ok();
+        probe.rollback().await.unwrap();
+        if !free {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    let write = tokio::time::timeout(
+        std::time::Duration::from_millis(500),
+        state.store.set_library_sync(user, false),
+    )
+    .await;
+    assert!(
+        write.is_err(),
+        "the switch moved while the pull was still reading its answer"
+    );
+    hold.commit().await.unwrap();
+
+    let (status, body) = pulling.await.unwrap();
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["library_sync"]["revision"], revision);
+    assert_eq!(body["conflicts"].as_array().map(Vec::len), Some(1));
 }

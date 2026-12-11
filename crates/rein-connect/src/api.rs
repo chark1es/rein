@@ -2914,10 +2914,11 @@ async fn skills_pull(
         None | Some("") => None,
         Some(value) => value.parse::<i64>().ok(),
     };
-    let (rows, pull_cursor, revision) =
-        state.store.skill_pull_served(authed.user.id, since).await?;
-    let mut entries = Vec::with_capacity(rows.len());
-    for row in rows {
+    // Entries, conflicts and the switch revision come from one transaction
+    // holding the switch: the whole answer belongs to that revision.
+    let served = state.store.skill_pull_served(authed.user.id, since).await?;
+    let mut entries = Vec::with_capacity(served.rows.len());
+    for row in served.rows {
         let aad = skill_aad(row.user_id, &row.skill_id, &row.version);
         let sealed = SealedSecret {
             dek_nonce: row.dek_nonce,
@@ -2957,14 +2958,14 @@ async fn skills_pull(
 
     let response = SkillSyncPullResponse {
         entries,
-        conflicts: user_conflicts(&state, authed.user.id).await?,
-        etag: pull_cursor.map(|seq| seq.to_string()),
+        conflicts: served.conflicts.into_iter().map(conflict_of).collect(),
+        etag: served.cursor.map(|seq| seq.to_string()),
         server_time: Utc::now(),
         enablement: true,
         // Served only while on: an off switch was refused above.
         library_sync: Some(rein_protocol::LibrarySyncResponse {
             library_sync: true,
-            revision,
+            revision: served.revision,
         }),
     };
     Ok(Json(response))
@@ -3037,14 +3038,18 @@ async fn user_conflicts(state: &AppState, user_id: Uuid) -> Result<Vec<SkillSync
         .skill_conflicts(user_id)
         .await?
         .into_iter()
-        .map(|row| SkillSyncConflict {
-            skill_id: row.skill_id,
-            local_version: row.local_version,
-            remote_version: row.remote_version,
-            reason: row.reason,
-            at: row.created_at,
-        })
+        .map(conflict_of)
         .collect())
+}
+
+fn conflict_of(row: crate::store::SkillConflictRow) -> SkillSyncConflict {
+    SkillSyncConflict {
+        skill_id: row.skill_id,
+        local_version: row.local_version,
+        remote_version: row.remote_version,
+        reason: row.reason,
+        at: row.created_at,
+    }
 }
 
 async fn cursor(state: &AppState, user_id: Uuid) -> Result<Option<String>> {
