@@ -6,10 +6,12 @@
  * the real app in Chromium as the Windows and Linux shell lays it out
  * (`data-chrome="controls"`), visits every screen, sidebar open and
  * collapsed, at the default window (and the ones that change shape at the
- * smallest), with and without a notice as the first row, and asks `elementFromPoint` along three lines
- * across the top row what a press there lands on: just under the window's
- * edge, and the middle and bottom of the shortest first row (the 44 px
- * phone-style bar some pages keep on desktop; the others are 60 px).
+ * smallest), with and without a notice as the first row, and asks
+ * `elementFromPoint` what a press lands on at every point of the top row,
+ * every 4 px across and down its whole height: from just under the
+ * window's edge to the last pixel of the row (the drag region under the
+ * window's edge at that column, a 60 px header, the 44 px phone-style bar
+ * some pages keep on desktop, or a notice), never past `--header-height`.
  *
  * It needs a Chromium (see `chromiumSweep.ts`).
  */
@@ -74,8 +76,11 @@ const WINDOWS = [
 type Dead = { y: number; from: number; to: number; on: string };
 
 /**
- * Samples the top row every 4 px on three lines and returns the dead runs.
- * The window's own buttons (`.q-winctl`) are controls.
+ * Samples the whole top row every 4 px across and down, plus its last
+ * pixel row, and returns the dead runs on each line. A column's top row
+ * ends where the drag region under the window's edge there ends (a control
+ * in it, or the window's buttons over it, do not end it), and never past
+ * `--header-height`. The window's own buttons (`.q-winctl`) are controls.
  */
 function deadSpots(page: Page): Promise<{ chrome: string | null; dead: Dead[] }> {
   return inApp(
@@ -88,23 +93,47 @@ function deadSpots(page: Page): Promise<{ chrome: string | null; dead: Dead[] }>
       const parent = up && typeof up.className === "string" ? up.className.trim().split(/\\s+/)[0] : "";
       return parent ? own + " in ." + parent : own;
     };
+    const header = parseFloat(getComputedStyle(document.documentElement).getPropertyValue("--header-height"));
+    if (!(header > 0)) throw new Error("no --header-height");
+    /** Where a column's top row ends: the drag region under the window's edge, at most the header's height. */
+    const rowBottom = (x) => {
+      for (const el of document.elementsFromPoint(x, 2)) {
+        const region = el.closest(chrome.DRAG_REGIONS);
+        if (region) return Math.min(header, Math.floor(region.getBoundingClientRect().bottom));
+      }
+      return header;
+    };
+    /** What a press at (x, y) lands on, or null if it drags or reaches a control. */
+    const deadAt = (x, y) => {
+      const el = document.elementFromPoint(x, y);
+      const ok =
+        el === null ||
+        chrome.inDragRegion(el) ||
+        el.closest(interactive) !== null ||
+        el.closest(".q-winctl") !== null;
+      return ok ? null : describe(el);
+    };
+    const lines = new Map();
+    let rows = 0;
+    for (let x = 2; x < window.innerWidth - 1; x += 4) {
+      const bottom = rowBottom(x);
+      const ys = [];
+      for (let y = 2; y < bottom - 1; y += 4) ys.push(y);
+      ys.push(bottom - 1);
+      rows = Math.max(rows, bottom);
+      for (const y of ys) {
+        const on = deadAt(x, y);
+        if (!on) continue;
+        if (!lines.has(y)) lines.set(y, []);
+        lines.get(y).push({ x, on });
+      }
+    }
+    if (rows < 40) throw new Error("the top row is only " + rows + " px tall");
     const dead = [];
-    for (const y of [2, 22, 41]) {
+    for (const [y, points] of [...lines].sort((a, b) => a[0] - b[0])) {
       let run = null;
-      for (let x = 2; x < window.innerWidth - 1; x += 4) {
-        const el = document.elementFromPoint(x, y);
-        const ok =
-          el === null ||
-          chrome.inDragRegion(el) ||
-          el.closest(interactive) !== null ||
-          el.closest(".q-winctl") !== null;
-        if (ok) {
-          if (run) dead.push(run);
-          run = null;
-          continue;
-        }
-        const on = describe(el);
-        if (run && run.on === on) run.to = x;
+      for (const { x, on } of points) {
+        if (run && run.on === on && x === run.to + 4) run.to = x;
         else {
           if (run) dead.push(run);
           run = { y, from: x, to: x, on };
