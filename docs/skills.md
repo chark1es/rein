@@ -306,22 +306,38 @@ computer after the switch went off belong to a push whose read answered on just
 before: at most one request, sent within one round trip, refused unread. This
 holds even when the computer missed the notice (its relay socket was down).
 
-Pulls follow the same revision. rein-connect reads the switch and the
-entries in one transaction (holding the switch still until the entries are
-read), refuses while it is off, and names in every answer the revision it was
-served under. A computer applies an answer only if it was served at exactly the
-revision its sync read; otherwise it applies nothing, keeps its cursor, and
-ends as the switch now is: off shows off, on again syncs again at once. So
+Pulls follow the same revision. rein-connect reads the switch, the entries
+and the open conflicts in one transaction (holding the switch still until the
+whole answer is read), refuses while it is off, and names in every answer the
+revision it was served under. A computer applies an answer only if it was
+served at exactly the revision its sync read; otherwise it applies nothing,
+keeps its cursor, and ends as the switch now is: off shows off, on again syncs
+again at once. A push in that same sync was stored, so it counts as sent. So
 nothing rein-connect read after the switch went off is ever applied, notice or
 not. One thing it cannot take back: an answer served while the switch was
 still on, when the off lands after it and no notice reaches the computer in
 time, is applied; that computer shows off at its next sync.
 
-All of this belongs to the account the computer is signed in to. Signing out
-of one account and into another forgets what the computer knew of the old
-account's switch, drops anything a sync was still bringing from it, and starts
-the new account from its beginning: everything here is sent to it, and
-everything it has is pulled.
+Skill sync belongs to one rein-connect session: this computer signed in to
+one account. Three rules keep accounts apart:
+
+1. **A sync belongs to one session, start to finish.** Every request a sync
+   makes (reading the switch, pushing, pulling) goes out as the session the
+   sync started with, with its token, to its rein-connect. If that session
+   ends or changes while the sync runs, the next request is not sent (not
+   even a token refresh or a retry after the token was refused), the sync
+   stops, and an answer that still arrives is not applied.
+2. **Changing accounts starts skill sync over.** Signing out, or into another
+   account, stops the sync loop, waits for a sync still running to stop, and
+   forgets everything kept for the old session: the pull cursor, what was
+   sent, what the relay stores, and the switch and its revision. Signed in
+   again, the computer syncs from the beginning at once: everything it has is
+   sent, and everything the account has is pulled. The skills on the computer
+   stay; they are not per account.
+3. **An update starts over once.** Sync bookkeeping from a daemon before this
+   version names no session, so it is cleared on the first run instead of
+   being given to whichever account is signed in. Every computer pulls
+   everything once after the update, on/off choices included.
 
 The notice that the switch moved carries its value and revision, and stops a
 sync early; a notice older than what a computer already knows (notices can
@@ -478,9 +494,8 @@ on/off pull, or a hand edit that placing a pull picked up still goes out, and
 an entry that brings only an on/off choice is no content conflict. After each
 sync the daemon compares the registry with what it recorded as sent; when they
 differ, it starts the next sync at once instead of waiting for the five-minute
-timer. The first sync after upgrading from a daemon that did not
-know on/off reads every entry on the relay once more, for its on/off choice
-only, since the older daemon pulled past them. A registry update is a compare-and-set on the revision its caller read,
+timer. A daemon that did not know on/off pulled past those choices; the
+update clears its cursor (rule 3 above), so they are read. A registry update is a compare-and-set on the revision its caller read,
 and a pulled version for a skill that changed here during the sync is kept as a
 conflict, so neither side is lost. `SkillsSyncNow` stays in the protocol for
 older clients.

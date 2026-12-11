@@ -9085,18 +9085,21 @@ updated." It did not, quickly or completely:
   most one request per machine, sent within one round trip of that read, refused by connect at the
   headers and never read or stored. This holds whether or not the machine's relay socket is
   connected. (Holding the body back until connect confirms the headers would need HTTP
-  `Expect: 100-continue`, which the daemon's HTTP client does not do.) A pull already answered
-  when the switch moves is not applied (below).
+  `Expect: 100-continue`, which the daemon's HTTP client does not do.) Pulls have their own rule,
+  and their own limit (below).
 - **A pull is applied only at the revision the sync read.** rein-connect reads the switch and the
   entries of a pull in one transaction, the switch first with `SELECT … FOR SHARE`, so a switch
-  write waits until the entries are read; off, it refuses (`library_sync_off`). Every pull answer
-  (the replay of every on/off choice too) names the revision it was served under
-  (`SkillSyncPullResponse.library_sync`). After the answers arrive, the daemon takes the folder
-  lock and applies them only if each was served on at exactly the revision this sync read, and
-  the daemon has learned nothing newer since (a notice moves its epoch). Otherwise nothing pulled
-  is applied, the cursor stays, and the sync ends as the newest switch it knows says: Off shows
-  Off; on at a newer revision (an off and on again) syncs again at once. An answer that names no
-  switch, from a relay the daemon read one from, is an error and is not applied.
+  write waits until the entries are read; off, it refuses (`library_sync_off`). The open
+  conflicts the answer lists are read in that same transaction (round 5), so the whole answer
+  belongs to one revision, which it names (`SkillSyncPullResponse.library_sync`). After the
+  answer arrives, the daemon takes the folder lock and applies it only if it was served on at
+  exactly the revision this sync read, and the daemon has learned nothing newer since (a notice
+  moves its epoch). Otherwise nothing pulled is applied, the cursor stays, and the sync ends as
+  the newest switch it knows says: Off shows Off; on at a newer revision (an off and on again)
+  syncs again at once; an answer older than what the daemon knows changes nothing. A push made
+  in the same sync was stored at the revision the sync read, so it is still recorded as sent
+  (round 5). An answer that names no switch, from a relay the daemon read one from, is an error
+  and is not applied.
 
   What this guarantees for pulls, precisely: whatever a daemon applies was read by rein-connect
   while the switch was on, at the revision the daemon read for that sync, with no switch write in
@@ -9109,18 +9112,37 @@ updated." It did not, quickly or completely:
   instead of "Synced": an Off notice shows Off at once, even mid-sync, and the sync publishes
   its outcome under the same status lock after reading the switch, so whichever comes last, Off
   stays.
-- **What a daemon knows and keeps belongs to one account.** The switch, its revision and the epoch
-  are kept for the Connect session identity sync runs for (the rein-connect URL and the user id,
-  `SkillSyncApi::account`; a session saved before user ids were kept counts by its device). Another
-  account's answer starts that over instead of being compared with the old revision, so signing
-  out of an account at revision 7 and into one at revision 0 syncs the new one. A notice is kept as
-  the session of the socket it came over; one from a session that is over changes nothing. A sync
-  applies nothing once the account it ran for is no longer the one signed in (checked under the
-  folder lock, after re-reading the stored session). The registry's per-account sync state (the
-  pull cursor `sync_etag`, `sync_last`, what was pushed, whether the relay stores on/off choices,
-  the one-time replay of choices) is kept for the account named in `sync_account`; another
-  account starts without it, so it is pulled from its beginning and sent everything here. State
-  from before it was kept per account belongs to the first account that syncs after the update.
+- **Skill sync belongs to one Connect session (round 5).** Three rules, so nothing one account
+  said or left behind can count for another. The session is this device signed in to one
+  account on one rein-connect (`SkillSyncApi::session`, the daemon's
+  `SessionIdentity::sync_session`); a token refresh keeps it.
+  1. *A sync belongs to one session, start to finish.* A sync takes the session signed in when it
+     starts, and every request it makes (the switch read, the push, the pull) names it. The
+     daemon's connect client sends a request only while that session is the one stored, with that
+     session's token, to that session's rein-connect, and refreshes the token and retries after a
+     401 only as that session. Once another session is stored (or none), the request fails with
+     `SkillError::SessionChanged`, the sync ends with the status it had, and nothing is ever sent,
+     refreshed or retried as the new session. One check remains after the network, under the
+     folder lock: an answer that arrives once the session changed is not applied.
+  2. *A session change is a hard reset of skill sync.* A sign-out, a sign-in to another account
+     or another sign-in of this computer wakes the sync loop the moment the connect client stores
+     it (an identity observer; the maintenance tick re-reads the session too). The loop takes the
+     sync gate, so no sync is in flight (one that was ends at its next request, by rule 1), then
+     clears all per-session state: in the registry the pull cursor `sync_etag`, `sync_last`, what
+     was pushed (`sync_pushed_fingerprint`), whether the relay stores choices, and the owner
+     `sync_session`; in memory the switch, its revision and the epoch. The status starts fresh.
+     Signed in, the new session syncs at once, from its beginning: it pulls everything and is sent
+     everything here. A switch or change notice counts only when it came over a socket of the
+     session sync belongs to now. No request or check compares accounts any more; the reset makes
+     that unnecessary.
+  3. *An update starts over once.* Sync state that names no session (kept by a daemon from before
+     sessions were recorded) is never adopted by whichever account is signed in: the first run of
+     the new version clears it, so every machine pulls everything once after the update, on/off
+     choices included. This replaces the one-time replay of choices (`sync_enablement_read`) that
+     earlier rounds needed.
+
+  The library itself is not per account: skills on this machine stay after a sign-in to another
+  account, and that account's first sync sends them to it.
 - **The switch writes only itself.** `PUT /v1/me/library-sync` (`LibrarySyncRequest`) writes the
   one column, moves the revision on, and answers `LibrarySyncResponse` with what it stored and the
   new revision; `PUT /v1/account/settings` keeps its ADR-121 shape and never carries the switch.
@@ -9178,8 +9200,8 @@ updated." It did not, quickly or completely:
   next sync; an entry that brings only a choice is never a content conflict. After every sync the
   daemon compares the registry with what it recorded as sent, and when they differ it wakes a
   sync at once, rather than leaving the change to the five-minute timer. A daemon from before
-  on/off sync pulled past choices without reading them, so the first sync after the upgrade reads
-  every entry once more for its choice only (`sync_enablement_read`).
+  on/off sync pulled past choices without reading them; its sync state names no session, so the
+  update clears it and the first sync reads every choice (rule 3 above).
 - **A secret holds back one skill.** The scanner's finding keeps that skill off the push; every
   other skill pushes and everything pulls. The status stays `Blocked`, now with `last_sync` set,
   the skill's name in `message` and the file and line in `hint` (for older apps), every held-back

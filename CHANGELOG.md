@@ -27,9 +27,16 @@ All notable changes to rein are recorded here. The format follows
   after the switch went off is ever applied, and the status says sync is off. Each computer keeps
   the skills it has. The switch saves on its own and never touches "Require approval for new
   devices"; a change still waiting when you sign out or into another account is dropped, never
-  sent to that account. Signing in to another account syncs that account from its beginning,
-  whatever the last one's switch said. Until rein-connect is updated, Settings says the switch needs that
-  update instead of offering one that would not stick.
+  sent to that account. Each sync runs as the rein-connect session it started with: if you sign
+  out or into another account while it runs, it stops, and nothing it was sending goes to the new
+  account, not even on a retry. Signing out or into another account starts skill sync over: the
+  new account syncs from its beginning, whatever the last one's switch said. Until rein-connect is
+  updated, Settings says the switch needs that update instead of offering one that would not
+  stick.
+- **One full re-sync after this update.** The first time each computer runs this version, it
+  forgets where its skill sync had got to and syncs everything once more with the account
+  signed in (it fetches every skill and sends what it has). Nothing is lost or duplicated; it
+  only makes sure no computer carries over a place in another account's history.
 
 ### Changed
 
