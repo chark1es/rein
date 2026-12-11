@@ -2220,7 +2220,14 @@ folder: string | null,
 /**
  * Display name; defaults to the folder name.
  */
-name: string | null, } | { "type": "cancel_project_clone", 
+name: string | null, 
+/**
+ * A random id the client makes for this one start, so it can find
+ * its own clone if the reply is lost: the daemon stores it with the
+ * clone and echoes it in [`crate::projects::ProjectClone::submission_id`].
+ * At most 128 characters. Older clients send none.
+ */
+submission_id?: string, } | { "type": "cancel_project_clone", 
 /**
  * Host that runs the clone.
  */
@@ -2292,7 +2299,14 @@ host: HostId,
 /**
  * `ImportProject::key` values the person checked.
  */
-projects: Array<string>, } | { "type": "session_import_status", 
+projects: Array<string>, 
+/**
+ * A random id the client makes for this one start, so it can find
+ * its own run if the reply is lost: the daemon stores it with the run
+ * and echoes it in [`crate::import::ImportProgress::submission_id`].
+ * At most 128 characters. Older clients send none.
+ */
+submission_id?: string, } | { "type": "session_import_status", 
 /**
  * Host to ask.
  */

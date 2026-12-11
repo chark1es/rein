@@ -144,6 +144,7 @@
   },
   "projectImport": {
     "startFailed": "No se pudo iniciar la importación.",
+    "unconfirmed": "No se pudo confirmar que la importación empezara.",
     "chooseFirst": "Elige primero un proyecto.",
     "checkOne": "Marca al menos un proyecto para importar."
   },
@@ -183,6 +184,10 @@
     "notConnected": {
       "message": "El daemon no está conectado.",
       "hint": "Espera a que la barra de estado indique que está en línea y vuelve a intentarlo."
+    },
+    "draftMoved": {
+      "message": "Este borrador se movió a otro equipo.",
+      "hint": "Comprueba en qué equipo empieza y vuelve a pulsar Iniciar."
     },
     "stopped": {
       "message": "El cliente se detuvo.",

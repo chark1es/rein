@@ -2,43 +2,48 @@
  * The import pane inside Add project.
  *
  * It lists only what the daemon actually found, offers the recommended projects
- * checked, and shows a run's progress while it works. A person can close the
- * dialog and the daemon keeps importing; reopening asks for the current run.
+ * checked, and shows the progress of the run it started. A person can close
+ * the dialog and the daemon keeps importing; its end comes as a toast.
  */
 import { ArrowDownToLineIcon, CheckIcon, FolderGit2Icon, FolderIcon } from "lucide-react";
 import { useEffect } from "react";
 import { useTranslation } from "react-i18next";
 
 import { LoadingState, Skeleton } from "@/components/ui/skeleton";
-import { onImportFrame } from "@/lib/client/frames";
+import type { MachineKey } from "@/lib/store/machines";
 import { cn } from "@/lib/utils";
 import {
-  applyImportEvent,
   importErrorText,
   loadImportScan,
   selectAllImportProjects,
   selectNoImportProjects,
   setReviewAll,
-  startImport,
   toggleImportProject,
   useImportState,
   visibleProjects,
 } from "./importStore";
 import { shortPath } from "./store";
 
-export function ImportPanel() {
+const NONE: string[] = [];
+
+/**
+ * Computer `machine`'s saved conversations (ADR-134): the Add project
+ * dialog's. Choosing another computer there reads that one's scan; until it
+ * answers nothing of the previous computer's shows here.
+ */
+export function ImportPanel({ machine }: { machine: MachineKey }) {
   const { t } = useTranslation("dialogs");
-  const scan = useImportState((state) => state.scan);
-  const loading = useImportState((state) => state.loading);
-  const error = useImportState((state) => state.error);
-  const selected = useImportState((state) => state.selected);
+  const own = useImportState((state) => state.machine === machine);
+  const scan = useImportState((state) => (own ? state.scan : null));
+  const loading = useImportState((state) => !own || state.loading);
+  const error = useImportState((state) => (own ? state.error : null));
+  const selected = useImportState((state) => (own ? state.selected : NONE));
   const reviewAll = useImportState((state) => state.reviewAll);
-  const progress = useImportState((state) => state.progress);
+  const progress = useImportState((state) => (own ? state.progress : null));
 
   useEffect(() => {
-    void loadImportScan();
-  }, []);
-  useEffect(() => onImportFrame((event) => applyImportEvent(event.progress)), []);
+    void loadImportScan(machine);
+  }, [machine]);
 
   const projects = visibleProjects(scan, reviewAll);
   const groups = [
@@ -218,9 +223,4 @@ export function ImportPanel() {
       ) : null}
     </div>
   );
-}
-
-/** Whether the dialog's primary button should run an import. */
-export async function submitImport(): Promise<void> {
-  await startImport();
 }

@@ -17,8 +17,9 @@ a second time through the relay.
 
 ## One inbox
 
-The sidebar, and the phone's inbox, show every connected computer's threads together. While more
-than one computer is connected, each row's second line starts with the computer's face and name.
+The sidebar, and the phone's inbox, show every connected computer's threads and projects
+together (ADR-134). While more than one computer is connected, each row's second line starts with
+the computer's face and name.
 Open any thread and it is there: its computer's connection is already up and its list is already
 loaded, so only that thread's messages are read, once. Settle, pin, snooze and wake work on any
 row, whichever computer it is on, and so do Regenerate title, Move to project, Turn into project
@@ -27,15 +28,38 @@ another one before it is delivered, and a reply waiting for a computer that is o
 on that thread, never marked Not sent because another computer is in front. Notifications, the
 unread count in the window title and the phone's Inbox badge count every computer.
 
-Dragging threads to reorder them is off while threads from more than one computer are listed. The
-row menu's **Move up** / **Move down** still works on the computer in front's threads; another
-computer's threads can be pinned, but not moved up or down yet.
+**Projects across computers.** With "Group by project" on, a repository you have on two
+computers is one folder: rein reads each project's git remote (`origin`, or its only remote) and
+puts checkouts of the same repository together, wherever they are on disk. A folder with no
+remote groups with the folder at the same place under home on another computer (`~/code/notes`
+on both), unless different repositories are registered at that place, in which case it stays a
+folder of its own. The folder's header names the computers it is on while more than one is connected, and
+each thread in it names its own. Renaming or removing such a project does it on every computer
+it is registered on. With "Group by project" off, the list shows every thread by itself and, under
+the Active threads, a Projects section with each project that has no thread yet on any computer,
+so a project you added is never missing. "No projects yet" shows only when no connected computer has a thread or a
+project, and only after every one of them has answered with its threads and its projects. Each
+computer's projects are read once each time it connects. A repository on a server with a port
+other than the usual one (`git.example.com:8443`) is a different repository from the same path
+on another port. The case of a repository's name counts on a self-hosted server
+(`Team/API` and `team/api` are two projects) but not on GitHub, GitLab, Bitbucket or Codeberg,
+which ignore it. On Windows the home folder matches with either slash and in any case.
+
+Dragging folders to reorder them works across computers. Dragging threads to reorder them is off
+while threads from more than one computer are listed. The row menu's **Move up** / **Move down**
+still works on the computer in front's threads; another computer's threads can be pinned, but not
+moved up or down yet.
 
 ## Each computer's state
 
 The hosts menu at the bottom of the sidebar and Settings → Hosts show each computer's own
 connection: how it is reached (Direct, Tailscale, Relay), its round trip, and whether it is
-online. Choose a computer in the hosts menu to show its projects and start threads there.
+online. Choosing a connected computer in the hosts menu makes it the one in use at once, with
+nothing read again: the hosts menu marks it, new chats start on it and Add project adds to it. A
+thread or a draft you have open on another computer stays open and keeps working on its own
+computer; the computer you chose takes over the rest of the app (settings, the start screen) as
+soon as you leave that thread or draft. Add project opened meanwhile shows the chosen computer's
+folders, and the thread or draft you had open comes back when the dialog closes.
 
 **Asleep.** Each computer keeps a record of when it is running. One that is usually off for part
 of the day (a laptop that sleeps) says so, and while another of your computers is up it reads
@@ -51,12 +75,57 @@ in the same row connects to it again. Signing out forgets the list.
 
 ## New threads
 
-A new thread starts on the computer your last new thread started on while it is online, else on
-this computer, else on one of your computers that is online. Starting from an open thread keeps
-you on that thread's computer. The new-thread chooser has a **Computer** picker at the bottom
-while more than one is connected.
+The new-thread chooser lists every connected computer's projects; while more than one is
+connected, each row names its computer, and the one you pick is where the thread starts.
+
+**New thread** in a project folder starts on the computer you last started a thread on for that
+project while it is online, else on the only one of its computers that is online, else on the one
+already in use, else on the one used most recently. A draft is always for one computer: its
+folder and its host are that computer's, and opening it brings that computer forward. The draft has a **Computer** choice while
+more than one computer is connected: it lists the project's computers (every computer for a
+chat). Choosing another moves the draft there at once, into that computer's folder of the same
+project, and brings what you typed along when nothing is waiting there. A draft only moves this
+way: it never follows another computer to the front. The computer you last pressed **Start** on
+is remembered for its project on this device, however you opened the draft. **Start** sends the
+thread to the computer the draft is for; if the draft moved to another computer or folder after
+you pressed it, nothing is sent and a message asks you to check where it starts.
+
+A new chat starts on the computer you last chose (in the hosts menu, by opening a draft on it, in
+a draft's **Computer** choice, or by pressing **Start** on the start screen's own draft, whose
+computer nobody chose) while it is online, else on this computer, else on one of your computers
+that is online. Only those choices change it, at the moment you make them; a thread's start
+answering later never does. **Add project** shows which computer it adds to and lets you
+choose another while more than one is connected. From the moment you add, create, clone or
+import until that work ends, the dialog shows only that work, on that computer: the other ways
+to add a project and the computer choice come back when it is done (a failed clone first offers
+**Close** and **Try again**). Closing the dialog or **Continue in background** lets the work
+finish by itself: a message says when it is done, and the next Add project starts empty.
+Whatever an earlier opening of the dialog sent answers there, never in a later one. If the
+computer loses its connection while the work runs, the dialog says so and lets you choose
+another computer. Choosing one moves the dialog to that computer's ordinary form; the work goes
+on in a message, like after **Continue in background**, also if you come back to the first
+computer before it ends. When the first computer reconnects, rein asks it how the work went and
+says so once (or forgets work its restarted daemon no longer has). This holds also when the
+connection dropped right after you pressed **Clone** or **Import**, before the computer answered:
+the dialog keeps showing the work, and once the computer is back rein takes up the clone or
+import that came from that very start: each start carries an id of its own, which the computer
+keeps with the work and reports back. Another device's clone (even of a repository with the same
+name) or import is never taken for yours. If the computer reports nothing of that start, or it
+runs an older rein that reports no ids, a message says rein couldn't confirm the work started;
+whatever it added still appears in the sidebar. A refusal from the computer still shows at once. Work the dialog no longer
+shows always ends in a message, whatever else is on screen. The dialog is one for the whole app,
+so resizing the window across the phone width keeps it, and its work, as it was. When you chose **Add
+project…** in the new-thread chooser, the draft that follows opens on the computer the project
+was added on, whichever computer was in front before; so does **Start a thread** on a finished
+clone's toast. A clone or an import stays with the computer it was started on: its progress, the
+projects it adds and its message name that computer, also when it finishes while another one is
+in front. A computer you remove takes its clones with it.
 
 ## Cost
+
+Each computer's project list is read once per connection (each time it connects or reconnects);
+bringing a computer forward reads nothing. A list is asked again when this device adds, clones or
+imports a project while an earlier list is still on its way, so the late answer never hides it.
 
 Computers in the background check their connection once a minute instead of every 10 seconds, so
 each one costs a sixth of the idle traffic of the computer in front. Each computer sends this

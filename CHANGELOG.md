@@ -52,6 +52,30 @@ All notable changes to rein are recorded here. The format follows
 
 ### Changed
 
+- **Every computer's projects in one sidebar, like T3 Code.** With several computers connected,
+  the sidebar and the phone's inbox list all their projects, not only the one in use, and a
+  repository you have on two computers is one project whose threads say which computer they are
+  on. A computer with nothing on it no longer shows "No projects yet" while another one has
+  projects and threads. New thread in a project starts on the right computer, and the draft has a
+  Computer choice that moves it (and what you typed) to another one. The new-thread chooser lists
+  every computer's projects and no longer switches the whole app. New chats start on the computer
+  you last chose, and a thread that finishes starting later never changes that. While Add
+  project adds, clones or imports, it shows only that work, on its computer; close it or choose
+  Continue in background and the work finishes by itself with a message, on the computer it was
+  started on, also when that computer's connection dropped or its daemon restarted meanwhile
+  (the message comes once it is back), or the connection dropped before the computer answered the
+  start. In that last case rein takes up only the clone or import that the computer says came
+  from this very start (each start carries its own id, which the daemon now echoes), never
+  another device's clone of a repository with the same name or its import; when the computer
+  can't say (nothing of this start, or an older daemon), a message says rein couldn't confirm
+  the work started, and anything it added still appears in the sidebar. While that computer is
+  away, Add project lets you choose
+  another one; the work goes on there and ends in a message, and the dialog shows the chosen
+  computer's form. Resizing the window across the phone width keeps the dialog and its work as
+  they were. See [docs/computers.md](docs/computers.md) (ADR-134).
+- **Switching computers is instant.** Choosing a computer that is already connected brings it
+  forward at once, without asking rein-connect again or reading its projects again, and the
+  sidebar selection stays where it was.
 - **A secret in one skill no longer stops sync.** That skill stays on the computer it is on, the
   status line names it and the file and line to fix (each one, when several are held back), and
   every other skill still syncs both ways.
@@ -100,6 +124,44 @@ All notable changes to rein are recorded here. The format follows
   the top row, keeps them there after leaving fullscreen, and keeps 90 px for them, as T3 Code
   does. Whatever banner is at the top of the main column is as tall as that row, so it lines up
   too.
+- A `~` path typed while adding a project expands with that computer's home folder, not the first
+  computer's.
+- Choosing a computer in the hosts menu no longer closes the thread you are reading, and never
+  moves an open draft to another computer's daemon with the first computer's folder. The chosen
+  computer is in use at once (new chats and Add project use it) while the thread or draft stays
+  open on its own computer.
+- Adding a project from the new-thread chooser on another computer opens the draft on that
+  computer, not on the one whose thread was open before; so does a finished clone's "Start a
+  thread".
+- With "Group by project" off, a project with no threads yet still shows in the sidebar and the
+  phone's inbox.
+- A project list that was on its way while you added, cloned or imported a project no longer
+  hides the new project.
+- Two repositories at the same path on one server name but different ports stay two projects,
+  and a Windows folder groups with the same place under home on another computer.
+- The Issues page and the IDE no longer treat another computer's selected thread as one of the
+  front computer's.
+- Add project lists the chosen computer's folders only, even if another computer answers late,
+  and adds the folder to the computer it was listed on.
+- A computer's projects are read again each time it reconnects, and again shortly after a failed
+  read, so a project added while it was away shows up.
+- A project you cloned or added shows in its repository's folder at once, and a new thread you
+  start in a project from anywhere (the chooser, the start screen) makes that computer the
+  project's next default.
+- Start always sends the new thread to the computer its draft is on. Moving a draft to another
+  computer while the hosts menu had chosen a third one no longer leaves the draft showing one
+  computer's folder in front of another; if a draft moved under Start, nothing is sent and a
+  message says so.
+- A clone keeps to the computer it was started on: its reply, its progress, the project it adds
+  and its "Added" message name that computer even when another came to the front meanwhile, and a
+  clone that finishes on a computer in the background now updates that computer's projects.
+- The computer you chose in the hosts menu stays the one new chats start on, even when a thread
+  you started just before answers later.
+- Two self-hosted repositories whose names differ only in case stay two projects; on GitHub,
+  GitLab, Bitbucket and Codeberg the case of a repository's name still does not matter.
+- Closing Add project brings back the thread it closed, even when the start screen had opened a
+  draft underneath.
+- A project with no threads yet can be collapsed in the sidebar and on the phone like any other.
 - **The docs said rein-connect never decrypts skills.** It stores them encrypted at rest but opens
   them to hand them to your other computers; ADR-035 now says so.
 - **On Windows, rein no longer mistakes its own copy of a skill with a script for your edit.**

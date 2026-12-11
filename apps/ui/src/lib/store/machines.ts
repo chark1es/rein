@@ -70,6 +70,15 @@ export function splitThreadId(id: string): { machine: MachineKey | null; threadI
   return { machine: id.slice(at + SCOPE.length), threadId: id.slice(0, at) };
 }
 
+/**
+ * A merged-list id as the computer in front's daemon names it, or null when
+ * it is another computer's (`thread@@machine`) and names nothing there.
+ * Whatever sends a selected thread to the front's daemon reads it this way.
+ */
+export function frontThreadId(id: string | null): string | null {
+  return id !== null && splitThreadId(id).machine === null ? id : null;
+}
+
 /** A host of a computer not in front, as the merged list names it. */
 export function scopedHostId(machine: MachineKey, hostId: string): string {
   return `${hostId}${SCOPE}${machine}`;

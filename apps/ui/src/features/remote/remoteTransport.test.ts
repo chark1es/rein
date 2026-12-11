@@ -8,13 +8,19 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 vi.mock("@/lib/store/appStore", () => ({
   keepMachine: () => undefined,
+  bringMachineToFront: () => false,
   focusMachine: () => false,
   releaseMachine: () => undefined,
   pushToast: vi.fn(),
   restartConnection: vi.fn(),
   navigate: vi.fn(),
   onConnectionReady: () => () => undefined,
-  getState: () => ({ connection: { status: "online" }, ui: { route: { kind: "inbox" } } }),
+  getState: () => ({
+    focus: null,
+    elsewhere: {},
+    connection: { status: "online" },
+    ui: { route: { kind: "inbox" } },
+  }),
 }));
 
 vi.mock("./switchGate", async (original) => ({

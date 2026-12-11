@@ -143,6 +143,7 @@
   },
   "projectImport": {
     "startFailed": "Couldn't start the import.",
+    "unconfirmed": "Couldn't confirm that the import started.",
     "chooseFirst": "Choose a project first.",
     "checkOne": "Check at least one project to import."
   },
@@ -180,6 +181,10 @@
     "notConnected": {
       "message": "The daemon is not connected.",
       "hint": "Wait until the status bar says online, then try again."
+    },
+    "draftMoved": {
+      "message": "This draft moved to another computer.",
+      "hint": "Check which computer it starts on, then press Start again."
     },
     "stopped": {
       "message": "The client stopped.",

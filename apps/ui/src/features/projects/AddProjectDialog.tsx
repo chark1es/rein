@@ -10,8 +10,9 @@ import {
   GitBranchIcon,
   HomeIcon,
 } from "lucide-react";
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
+import { CompactPicker } from "@/components/thread/CompactPicker";
 import { Button } from "@/components/ui/button";
 import { Collapsible, CollapsiblePanel, CollapsibleTrigger } from "@/components/ui/collapsible";
 import {
@@ -27,21 +28,30 @@ import { LoadingState, Skeleton } from "@/components/ui/skeleton";
 import { Tip } from "@/components/ui/tooltip";
 import { clearPendingAdd, markAdded } from "@/features/newThread/continueAfterAdd";
 import type { DirectoryListing, ProjectSource } from "@/gen";
-import { closeAddProject, pushToast, useApp } from "@/lib/store/appStore";
+import { machineName } from "@/hooks/use-inbox-input";
+import {
+  closeAddProject,
+  connectedMachines,
+  getState,
+  moveFrontNow,
+  pushToast,
+  sliceFor,
+  useApp,
+} from "@/lib/store/appStore";
+import { LOCAL_MACHINE, type MachineKey } from "@/lib/store/machines";
 import { cn } from "@/lib/utils";
 import { CloneProgress } from "./CloneProgress";
 import {
   cancelClone,
   cloneDialogShown,
+  detachClone,
   forgetClone,
-  getCloneState,
-  loadClones,
   loadProjectSettings,
   startClone,
   useClones,
 } from "./cloneStore";
-import { ImportPanel, submitImport } from "./ImportPanel";
-import { useImportState } from "./importStore";
+import { ImportPanel } from "./ImportPanel";
+import { detachImport, startImport, useImportState } from "./importStore";
 import { addProject, browseDirectories, shortPath, useProjects } from "./store";
 
 type Mode = "open" | "new" | "clone" | "import";
@@ -173,34 +183,56 @@ function FolderBrowser({
   );
 }
 
-function useFolderBrowser(open: boolean) {
-  const [listing, setListing] = useState<DirectoryListing | null>(null);
+/**
+ * The folders of one computer's host (ADR-134). Each listing is bound to the
+ * computer it was read on and to its request: an answer to a request that a
+ * later one (another folder, another computer) superseded is dropped, so a
+ * slow reply never shows one computer's folders under another's name.
+ */
+export function useFolderBrowser(open: boolean, machine: MachineKey | null) {
+  const [shown, setShown] = useState<{
+    listing: DirectoryListing;
+    machine: MachineKey | null;
+  } | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const latest = useRef(0);
 
-  const go = useCallback(async (path: string | null) => {
-    setLoading(true);
-    const result = await browseDirectories(path);
-    setLoading(false);
-    if ("error" in result) {
-      setError(result.error);
-      return false;
-    }
-    setError(null);
-    setListing(result.listing);
-    return true;
-  }, []);
+  const go = useCallback(
+    /** True when listed, false when refused, null when a later request superseded it. */
+    async (path: string | null): Promise<boolean | null> => {
+      const request = ++latest.current;
+      setLoading(true);
+      const result = await browseDirectories(path, machine ?? undefined);
+      if (request !== latest.current) return null;
+      setLoading(false);
+      if ("error" in result) {
+        setError(result.error);
+        return false;
+      }
+      setError(null);
+      setShown({ listing: result.listing, machine });
+      return true;
+    },
+    [machine],
+  );
 
   useEffect(() => {
-    if (!open) return;
-    setListing(null);
+    if (!open) {
+      // A reply still on its way for a closed dialog shows nowhere.
+      latest.current += 1;
+      return;
+    }
+    setShown(null);
     setError(null);
     // Most people keep projects in ~/code; fall back to home.
     void go("~/code").then((ok) => {
-      if (!ok) void go(null);
+      if (ok === false) void go(null);
     });
   }, [open, go]);
 
+  // A listing read on another computer is never this one's.
+  const listing = shown && shown.machine === machine ? shown.listing : null;
   return { listing, loading, error, go };
 }
 
@@ -212,8 +244,19 @@ export function AddProjectDialog() {
   const { t } = useTranslation(["dialogs", "common"]);
   const open = useApp((state) => state.ui.addProjectOpen);
   const localHostId = useApp((state) => state.localHostId);
+  const focus = useApp((state) => state.focus);
+  const many = useApp((state) => Object.keys(state.elsewhere).length > 0);
+  const machineLabel = useApp((state) =>
+    state.focus ? machineName(state.focus, state.machines[state.focus]?.name) : null,
+  );
+  // With more than one computer, the dialog names the computer it adds to
+  // (ADR-134); with one, its host as before.
   const hostName = useApp((state) =>
-    state.localHostId ? (state.hosts[state.localHostId]?.name ?? state.localHostId) : null,
+    many && machineLabel
+      ? machineLabel
+      : state.localHostId
+        ? (state.hosts[state.localHostId]?.name ?? state.localHostId)
+        : null,
   );
   const connection = useApp((state) => state.connection.status);
   const [mode, setMode] = useState<Mode>("open");
@@ -223,43 +266,72 @@ export function AddProjectDialog() {
   const [folderName, setFolderName] = useState("");
   const [busy, setBusy] = useState(false);
   const [problem, setProblem] = useState<string | null>(null);
-  const importSelected = useImportState((state) => state.selected.length);
-  const importStarting = useImportState((state) => state.starting);
-  const importRunning = useImportState((state) => state.progress?.running ?? false);
+  // The import pane's selection and run are the dialog's computer's only.
+  const importMachine = focus ?? LOCAL_MACHINE;
+  const importSelected = useImportState((state) =>
+    state.machine === importMachine ? state.selected.length : 0,
+  );
+  const importStarting = useImportState(
+    (state) => state.machine === importMachine && state.starting,
+  );
+  const importRunning = useImportState(
+    (state) => state.machine === importMachine && (state.progress?.running ?? false),
+  );
   const [advanced, setAdvanced] = useState(false);
-  const browser = useFolderBrowser(open);
+  const browser = useFolderBrowser(open, focus);
   const managedRoot = useClones((state) => state.settings?.managed_root ?? null);
   const watched = useClones((state) =>
     state.watching ? (state.clones[state.watching] ?? null) : null,
   );
   const knownHome = useProjects((state) => state.home);
+  // One number per opening (ADR-134). A request's busy, error and close
+  // belong to the opening that sent it; a reply for a closed or earlier
+  // opening never touches a later one.
+  const opening = useRef(0);
 
   useEffect(() => {
+    opening.current += 1;
     if (!open) return;
-    // A clone started here keeps running when the dialog closes; reopening
-    // shows its progress again instead of an empty form.
-    const clones = getCloneState();
-    const shown = clones.watching ? clones.clones[clones.watching] : undefined;
-    const cloning = shown?.state === "running" || shown?.state === "failed";
-    setMode(cloning ? "clone" : "open");
+    // Every opening starts empty (ADR-134): a clone or import an earlier
+    // one started goes on without it and ends in a toast.
+    setMode("open");
     setName("");
     setGitInit(true);
-    setUrl(cloning && shown ? shown.url : "");
+    setUrl("");
     setFolderName("");
     setAdvanced(false);
     setBusy(false);
     setProblem(null);
-    void loadProjectSettings();
+    void loadProjectSettings(getState().focus);
   }, [open]);
 
   useEffect(() => {
     cloneDialogShown(open);
+    if (!open) detachImport();
   }, [open]);
 
-  // Clones keep going across reconnects; pick up where they are.
+  // Another computer, chosen here or brought to the front under the dialog,
+  // detaches the work in flight whatever was showing (ADR-134 rule 4): it
+  // goes on, ends in a notice, and the dialog shows the new computer's form.
+  const shownOn = useRef(focus);
   useEffect(() => {
-    if (connection === "online" && localHostId) void loadClones();
-  }, [connection, localHostId]);
+    if (shownOn.current === focus) return;
+    shownOn.current = focus;
+    if (!open) return;
+    opening.current += 1;
+    setBusy(false);
+    setProblem(null);
+    detachImport();
+    detachClone();
+  }, [open, focus]);
+
+  // Another computer chosen while the dialog is open has its own clone folder.
+  const settingsHost = useRef(localHostId);
+  useEffect(() => {
+    if (!open || settingsHost.current === localHostId) return;
+    settingsHost.current = localHostId;
+    void loadProjectSettings(getState().focus);
+  }, [open, localHostId]);
 
   // A finished clone closes the dialog (a toast says where it went); a
   // cancelled one goes back to the form with the URL still in it.
@@ -278,7 +350,8 @@ export function AddProjectDialog() {
   const current = listing ? shortPath(listing.path, home) : "";
   const cloneName = folderName.trim() || cloneFolderName(url);
   const managed = managedRoot ? shortPath(managedRoot, home) : null;
-  const showingClone = mode === "clone" && watched !== null && watched.state !== "done";
+  // Only a clone this opening of the dialog started is ever watched (ADR-134).
+  const showingClone = watched !== null && watched.state !== "done";
 
   const summary = useMemo(() => {
     if (!listing) return null;
@@ -307,13 +380,23 @@ export function AddProjectDialog() {
       : null;
 
   const offline = connection !== "online" || !localHostId;
+  // The dialog's own work, from its submit until it ends or is detached
+  // (ADR-134 rule 4). While it runs, or while a shown clone's result waits
+  // for Close or Try again, the dialog shows that work only: no way to add
+  // and no computer choice. While its computer is away nothing here waits on
+  // it: the work is shown as interrupted, with the computer choice; its next
+  // handshake reads the work again, and its end comes as a notice.
+  const importing = importStarting || importRunning;
+  const working = busy || importing || watched?.state === "running";
+  const interrupted = offline && working;
+  const occupied = working || showingClone;
+  const view: Mode | "cloning" = showingClone ? "cloning" : importing ? "import" : mode;
   const ready =
     !offline &&
     (mode === "import"
       ? importSelected > 0 && !importStarting && !importRunning
       : mode === "clone"
         ? !busy &&
-          !showingClone &&
           url.trim().length > 0 &&
           (advanced ? Boolean(listing) && cloneName.length > 0 : true)
         : !busy &&
@@ -323,18 +406,36 @@ export function AddProjectDialog() {
   const submit = async () => {
     if (mode === "import") {
       if (!ready) return;
-      await submitImport();
+      await startImport();
       return;
     }
     if (mode === "clone") {
       if (!ready) return;
+      const sent = opening.current;
+      const repo = cloneName;
       setBusy(true);
       setProblem(null);
-      const started = await startClone({
-        url,
-        parent: advanced && listing ? listing.path : null,
-        folder: advanced ? folderName : null,
-      });
+      // Cloned on the computer whose folders the dialog shows, captured now:
+      // its reply and its end stay that computer's (ADR-134).
+      const started = await startClone(
+        {
+          url,
+          parent: advanced && listing ? listing.path : null,
+          folder: advanced ? folderName : null,
+        },
+        focus,
+      );
+      if (sent !== opening.current) {
+        // Its opening is gone: a refusal is a notice, never a later form's.
+        if ("error" in started) {
+          pushToast({
+            title: t("addProject.clone.failed", { name: repo }),
+            description: started.error,
+            variant: "error",
+          });
+        }
+        return;
+      }
       setBusy(false);
       if ("error" in started) setProblem(started.error);
       return;
@@ -351,19 +452,33 @@ export function AddProjectDialog() {
               parent: listing.path,
               name: folderName.trim() || null,
             };
+    const sent = opening.current;
     setBusy(true);
     setProblem(null);
-    const result = await addProject(source);
-    setBusy(false);
+    // Added on the computer whose folders were listed, never another one
+    // brought to the front since.
+    const result = await addProject(source, undefined, focus ?? undefined);
+    // A reply for a closed or earlier opening says how it went in a notice
+    // and leaves the dialog on screen alone.
+    const same = sent === opening.current;
+    if (same) setBusy(false);
     if ("error" in result) {
-      setProblem(result.error);
+      if (same) setProblem(result.error);
+      else
+        pushToast({
+          title: t("addProject.addFailed"),
+          description: result.error,
+          variant: "error",
+        });
       return;
     }
     const project = result.project;
-    // A new thread waiting on this add continues in the project the daemon
-    // returned, never in whatever the list shows last.
-    markAdded(project);
-    closeAddProject();
+    if (same) {
+      // A new thread waiting on this add continues in the project the daemon
+      // returned, never in whatever the list shows last.
+      markAdded(project, focus);
+      closeAddProject();
+    }
     pushToast({
       title: t("addProject.added", { name: project.name }),
       description: t("addProject.addedBody", { path: shortPath(project.path, home) }),
@@ -373,8 +488,8 @@ export function AddProjectDialog() {
 
   const openName = listing?.path.split(/[\\/]/).filter(Boolean).pop();
   const submitLabel =
-    mode === "import"
-      ? importStarting || importRunning
+    view === "import"
+      ? importing
         ? t("addProject.submit.importing")
         : importSelected > 0
           ? t("addProject.submit.importCount", { count: importSelected })
@@ -408,9 +523,12 @@ export function AddProjectDialog() {
               ? t("addProject.description", { host: hostName })
               : t("addProject.descriptionNoHost")}
           </DialogDescription>
+          {/* While its computer is away, another can be chosen: the work
+              goes on and ends in a notice (ADR-134). */}
+          {many && (!occupied || interrupted) ? <AddProjectMachine /> : null}
         </DialogHeader>
         <DialogBody>
-          {showingClone ? null : (
+          {occupied ? null : (
             <RadioGroup
               className="q-addp-modes"
               aria-label={t("addProject.howTo")}
@@ -443,11 +561,13 @@ export function AddProjectDialog() {
             </RadioGroup>
           )}
 
-          {mode === "import" ? (
-            <ImportPanel />
-          ) : showingClone && watched ? (
-            <CloneProgress clone={watched} home={home} />
-          ) : mode === "clone" ? (
+          {view === "cloning" ? (
+            watched ? (
+              <CloneProgress clone={watched} home={home} />
+            ) : null
+          ) : view === "import" ? (
+            <ImportPanel machine={importMachine} />
+          ) : view === "clone" ? (
             <>
               <label className="q-addp-field">
                 <span className="lab">{t("fields.repository")}</span>
@@ -502,7 +622,7 @@ export function AddProjectDialog() {
             </>
           ) : (
             <>
-              {mode === "new" ? (
+              {view === "new" ? (
                 <label className="q-addp-field">
                   <span className="lab">{t("fields.name")}</span>
                   <input
@@ -523,7 +643,7 @@ export function AddProjectDialog() {
               ) : null}
 
               <div className="q-addp-field">
-                <span className="lab">{t(`addProject.folderLabel.${mode}`)}</span>
+                <span className="lab">{t(`addProject.folderLabel.${view}`)}</span>
                 <FolderBrowser
                   listing={listing}
                   loading={browser.loading}
@@ -532,7 +652,7 @@ export function AddProjectDialog() {
                 />
               </div>
 
-              {mode === "new" ? (
+              {view === "new" ? (
                 <label className="q-addp-check">
                   <input
                     type="checkbox"
@@ -555,6 +675,11 @@ export function AddProjectDialog() {
               ) : null}
             </>
           )}
+          {interrupted ? (
+            <div className="q-banner" role="status">
+              {t("addProject.interrupted", { host: hostName ?? "" })}
+            </div>
+          ) : null}
         </DialogBody>
         <DialogFooter>
           {showingClone && watched?.state === "running" ? (
@@ -568,7 +693,7 @@ export function AddProjectDialog() {
                   closeAddProject();
                 }}
               >
-                {t("addProject.clone.background")}
+                {t("addProject.background")}
               </Button>
               <Button variant="destructive" onClick={() => void cancelClone(watched.clone_id)}>
                 {t("addProject.clone.cancel")}
@@ -590,7 +715,8 @@ export function AddProjectDialog() {
           ) : (
             <>
               <Button variant="ghost" onClick={closeAddProject}>
-                {t("common:cancel")}
+                {/* Closing detaches a running import; its end is a notice. */}
+                {importing ? t("addProject.background") : t("common:cancel")}
               </Button>
               <Button onClick={() => void submit()} disabled={!ready}>
                 {submitLabel}
@@ -600,5 +726,56 @@ export function AddProjectDialog() {
         </DialogFooter>
       </DialogContent>
     </Dialog>
+  );
+}
+
+/**
+ * Which computer the project is added on, while more than one is connected
+ * (ADR-134). Choosing another brings it to the front at once; the folders
+ * below are then that computer's, and a thread open underneath opens again
+ * once the dialog closes. It is not offered while work started here runs on
+ * a connected computer (rule 4).
+ */
+function AddProjectMachine() {
+  const { t } = useTranslation("dialogs");
+  const focus = useApp((state) => state.focus);
+  const names = useApp((state) => state.machines);
+  // Read as one string so the selector's answer is stable between updates.
+  const keys = useApp((state) =>
+    connectedMachines(state)
+      .map(
+        (key) => `${key}\u0001${sliceFor(key, state)?.connection.status === "online" ? "1" : "0"}`,
+      )
+      .join("\u0000"),
+  );
+  if (focus === null || keys === "") return null;
+  const options = keys
+    .split("\u0000")
+    .map((entry) => {
+      const [key = "", up = "0"] = entry.split("\u0001");
+      const label = machineName(key, names[key]?.name);
+      return up === "1" || key === focus
+        ? { value: key, label }
+        : { value: key, label, disabled: true, hint: t("addProject.computerOffline") };
+    })
+    .sort((left, right) => left.label.localeCompare(right.label));
+  return (
+    <div className="mt-1 flex flex-wrap items-center gap-x-2">
+      <CompactPicker
+        kind="computer"
+        label={t("newThread.chooser.computer")}
+        placeholder={t("newThread.chooser.computer")}
+        value={focus}
+        groups={[{ key: "computers", label: t("newThread.chooser.computer"), options }]}
+        side="bottom"
+        align="start"
+        triggerClassName="q-model -ms-1.5"
+        onChange={(value) => {
+          // The dialog needs that computer's folders now; a thread open
+          // underneath opens again when the dialog closes.
+          if (value !== "" && value !== focus) moveFrontNow(value, { park: true });
+        }}
+      />
+    </div>
   );
 }

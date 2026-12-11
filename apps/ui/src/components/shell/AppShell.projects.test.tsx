@@ -8,34 +8,39 @@ import { installPopupStubs } from "@/test/popups";
 // The daemon knows one saved project, named apart from its folder.
 vi.mock("@/lib/store/appStore", async (importOriginal) => {
   const actual = await importOriginal<typeof import("@/lib/store/appStore")>();
+  // Event subscriptions are no-ops; only the project listing answers.
+  const client = () =>
+    new Proxy(
+      {
+        request: async (request: { type: string }) =>
+          request.type === "list_projects"
+            ? {
+                type: "projects",
+                projects: [
+                  {
+                    id: "project_1",
+                    host: "host_1",
+                    path: "/src/rein",
+                    name: "Harness",
+                    created_at: "2026-01-01T00:00:00Z",
+                    git: true,
+                  },
+                ],
+              }
+            : new Promise(() => {}),
+      },
+      {
+        get: (target, key) => (key in target ? target[key as keyof typeof target] : () => () => {}),
+      },
+    );
   return {
     ...actual,
-    // Event subscriptions are no-ops; only the project listing answers.
-    getClient: () =>
-      new Proxy(
-        {
-          request: async (request: { type: string }) =>
-            request.type === "list_projects"
-              ? {
-                  type: "projects",
-                  projects: [
-                    {
-                      id: "project_1",
-                      host: "host_1",
-                      path: "/src/rein",
-                      name: "Harness",
-                      created_at: "2026-01-01T00:00:00Z",
-                      git: true,
-                    },
-                  ],
-                }
-              : new Promise(() => {}),
-        },
-        {
-          get: (target, key) =>
-            key in target ? target[key as keyof typeof target] : () => () => {},
-        },
-      ),
+    getClient: client,
+    // Every project request names its computer (ADR-134).
+    machineRef: (key?: string | null) => ({
+      machine: key ?? actual.getState().focus ?? "local",
+      client: client(),
+    }),
   };
 });
 

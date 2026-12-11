@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useState } from "react";
 import { useTranslation } from "react-i18next";
 
 import { ChipSelect } from "@/components/common/ChipSelect";
@@ -13,12 +13,13 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import { Textarea } from "@/components/ui/textarea";
-import { loadProjects, useProjects } from "@/features/projects/store";
+import { useProjects } from "@/features/projects/store";
 import { closeSideChatAsk, showSideChat, useSideChatAsk } from "@/features/sideChats/sideChatStore";
 import { sideChatStart } from "@/features/sideChats/sideChats";
-import type { Project, ResponseBody, ThreadSummary } from "@/gen";
+import type { Project, ThreadSummary } from "@/gen";
 import { sameFolder } from "@/lib/paths";
 import { sliceFor, summaryOf, threadTarget, useApp } from "@/lib/store/appStore";
+import { LOCAL_MACHINE } from "@/lib/store/machines";
 import { closeMoveThread, moveThreadToProject, startSideChat, useMovingThread } from "./extras";
 
 /**
@@ -42,36 +43,15 @@ export function ThreadExtrasDialogs() {
   );
 }
 
+const NO_PROJECTS: Project[] = [];
+
 /**
- * The projects on the computer `id` is on: the shared list for the computer
- * in front, else that computer's own, read through its own connection.
+ * The projects on the computer `id` is on, from that computer's own list,
+ * which stays loaded while it is connected (ADR-134).
  */
 function useThreadProjects(id: string): Project[] {
-  const front = useProjects((state) => state.projects);
-  const onFront = useApp((state) => threadTarget(id, state).key === state.focus);
-  const [other, setOther] = useState<Project[]>([]);
-  useEffect(() => {
-    if (onFront) {
-      void loadProjects();
-      return;
-    }
-    const { key, client } = threadTarget(id);
-    const host = sliceFor(key)?.localHostId;
-    if (!client || !host) return;
-    let live = true;
-    // The request map types this answer loosely, as the projects store does.
-    client
-      .request({ type: "list_projects", host } as never)
-      .then((answer) => {
-        const response = answer as unknown as ResponseBody;
-        if (live && response.type === "projects") setOther(response.projects);
-      })
-      .catch(() => undefined);
-    return () => {
-      live = false;
-    };
-  }, [id, onFront]);
-  return onFront ? front : other;
+  const key = useApp((state) => threadTarget(id, state).key ?? LOCAL_MACHINE);
+  return useProjects((state) => state.byMachine[key]?.projects ?? NO_PROJECTS);
 }
 
 /**

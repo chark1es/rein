@@ -28,4 +28,13 @@ created_at: string,
 /**
  * Whether the folder is a git work tree.
  */
-git: boolean, };
+git: boolean, 
+/**
+ * The repository the folder is a checkout of, as `host/owner/repo`
+ * (`github.com/acme/api`; the host in lower case, the path too only on
+ * a forge that ignores its case), read from its `origin` remote (or
+ * its only remote) each time projects are listed. Clients group the
+ * same repository on several computers into one project by it
+ * (ADR-134). Absent for a folder with no remote, and from older daemons.
+ */
+repo?: string, };

@@ -40,7 +40,7 @@ import { NewThreadView } from "@/features/newThread/NewThreadView";
 import { useUnreadTabTitle } from "@/features/notifications/tabTitle";
 import { PreviewPanel } from "@/features/preview/PreviewPanel";
 import { AddProjectDialog } from "@/features/projects/AddProjectDialog";
-import { loadProjects } from "@/features/projects/store";
+import { ensureProjectSync } from "@/features/projects/store";
 import { AddComputerPage } from "@/features/remote/AddComputerPage";
 import { ApproveComputerPage } from "@/features/remote/ApproveComputerPage";
 import { NewDeviceNotice, useOwnWait, WaitingForApproval } from "@/features/remote/DeviceApprovals";
@@ -117,6 +117,9 @@ function PhoneIdeNotice() {
 /**
  * One toaster outside the layout switch, so toasts on screen stay put when
  * the window crosses the phone breakpoint; it moves itself between corners.
+ * Add project is one dialog there too (ADR-134 rule 4): its own work (a
+ * request waiting for its reply, a clone or an import it shows) belongs to
+ * the opening that sent it, so a layout change must never mount it again.
  */
 export function AppShell() {
   // Closing the desktop window only hides or minimizes it; Ctrl+Q quits on
@@ -128,6 +131,7 @@ export function AppShell() {
   return (
     <>
       <ShellLayout />
+      <AddProjectDialog />
       <Toaster />
     </>
   );
@@ -154,12 +158,12 @@ function ShellLayout() {
     // Labs → Memory is on; the settings read after each handshake says both.
     ensureMemoryEvents();
   }, []);
-  // The thread header names a saved project, so the registry loads even while
-  // the sidebar (which reloads it when it opens) is closed.
-  const localHostId = useApp((state) => state.localHostId);
+  // Every connected computer's projects load as it connects and stay loaded
+  // (ADR-134), whether or not the sidebar is open: the thread header and the
+  // new-thread chooser name them too.
   useEffect(() => {
-    if (localHostId) void loadProjects();
-  }, [localHostId]);
+    ensureProjectSync();
+  }, []);
   const isThread = route.kind === "thread";
   // Pushed screens with their own back button: no tab bar under them.
   const pairing =
@@ -214,7 +218,6 @@ function ShellLayout() {
         {isThread || ide || pairing || drafting ? null : <PhoneNav />}
 
         <NewThreadDialog />
-        <AddProjectDialog />
         <GuestShareDialog />
         <CommandPalette />
         <HarnessSwitchCommand />
@@ -315,7 +318,6 @@ function ShellLayout() {
       </ShellSplit>
 
       <NewThreadDialog />
-      <AddProjectDialog />
       <GuestShareDialog />
       <CommandPalette />
       <HarnessSwitchCommand />

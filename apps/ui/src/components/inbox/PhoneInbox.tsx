@@ -4,7 +4,7 @@ import {
   MessageSquareDashedIcon,
   SquarePenIcon,
 } from "lucide-react";
-import { useEffect, useId, useMemo, useState } from "react";
+import { useId, useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { NoComputer } from "@/components/inbox/NoComputer";
 import { ThreadRows, ThreadSections } from "@/components/inbox/ThreadSections";
@@ -22,13 +22,19 @@ import {
 import { PhoneLargeTitle } from "@/components/shell/PhoneNav";
 import { useConnectionProblem, useSavedAt } from "@/components/shell/useConnectionProblem";
 import { LoadingState } from "@/components/ui/skeleton";
+import { useGroupPlace } from "@/features/projects/SidebarProjects";
 import {
-  loadProjects,
-  newThreadTargetOf,
-  sidebarProjects,
-  useProjects,
+  idleProjects,
+  isFolderClosed,
+  manyHostsOnOneMachine,
+  type SidebarProject,
+  startNewThreadIn,
+  useAnyProject,
+  useProjectGroups,
+  useProjectListsLoading,
 } from "@/features/projects/store";
 import { useThreadSettings } from "@/features/threads/settings";
+import type { HostSummary } from "@/gen";
 import { useInboxInput } from "@/hooks/use-inbox-input";
 import { useInboxNow } from "@/hooks/use-now";
 import { problemAction } from "@/lib/client/connectionStatus";
@@ -152,18 +158,23 @@ function LineBreak() {
  * thread. The desktop footer destinations live in the tab bar.
  */
 export function PhoneInbox() {
-  const { t, i18n } = useTranslation(["sidebar", "common"]);
+  const { t } = useTranslation(["sidebar", "common"]);
   const inboxInput = useInboxInput();
   const { threads, hosts } = inboxInput;
   const noComputer = useApp((state) => state.noComputer);
-  const loading = useApp((state) => state.loadingThreads);
-  const localHostId = useApp((state) => state.localHostId);
+  // Keyed on every computer (ADR-134): an empty computer in front never
+  // hides another one's threads.
+  const loading = useApp(
+    (state) =>
+      state.loadingThreads || Object.values(state.elsewhere).some((slice) => slice.loadingThreads),
+  );
   const selectedId = useApp((state) => state.ui.selectedThreadId);
   const route = useApp((state) => state.ui.route);
   const closedProjects = useApp((state) => state.ui.layout.closedProjects);
   const settings = useThreadSettings();
+  const all = useMemo(() => Object.values(threads), [threads]);
   // Advances the moment a snooze wakes, so the thread leaves Snoozed on time.
-  const now = useInboxNow(Object.values(threads));
+  const now = useInboxNow(all);
   const grouped = settings.groupByProject;
   const parts = useMemo(
     () =>
@@ -173,31 +184,15 @@ export function PhoneInbox() {
       }),
     [inboxInput, now, settings.workingSection, grouped],
   );
-  const projects = useProjects((value) => value.projects);
-  const prefs = useProjects((value) => value.prefs);
-  useEffect(() => {
-    if (localHostId) void loadProjects();
-  }, [localHostId]);
-  // The Chats group's name is translated when the groups are built, so a
-  // language switch builds them again.
-  const language = i18n.language;
-  const groups = useMemo(
-    () =>
-      grouped && language
-        ? sidebarProjects({
-            visible: parts.active,
-            all: Object.values(threads),
-            projects,
-            prefs,
-          })
-        : [],
-    [grouped, parts.active, threads, projects, prefs, language],
-  );
-  const showHost = useMemo(
-    () => new Set(Object.values(threads).map((thread) => thread.host)).size > 1,
-    [threads],
-  );
-  const allEmpty = Object.keys(threads).length === 0 && projects.length === 0 && !loading;
+  // Built in either view: the ungrouped list shows the registered projects
+  // no computer has a thread in yet as folders of their own (ADR-134).
+  const groups = useProjectGroups(parts.active, all, true);
+  const idle = useMemo(() => (grouped ? [] : idleProjects(groups)), [grouped, groups]);
+  const anyProject = useAnyProject();
+  const showHost = useMemo(() => manyHostsOnOneMachine(all), [all]);
+  // "No projects yet" waits for every computer's project list too.
+  const projectsLoading = useProjectListsLoading();
+  const allEmpty = all.length === 0 && !anyProject && !loading && !projectsLoading;
   // Back on the Inbox nothing is open, so a closed section or folder reveals
   // nothing; the selection alone only highlights a row that already shows.
   const revealId = routeThreadId(route, selectedId);
@@ -225,7 +220,7 @@ export function PhoneInbox() {
       <div className="q-ph-body">
         {noComputer ? (
           <NoComputer />
-        ) : loading && Object.keys(threads).length === 0 ? (
+        ) : (loading || (projectsLoading && !anyProject)) && all.length === 0 ? (
           <LoadingState label={t("loadingThreads")} bodyClassName="q-ph-pg">
             {[68, 52, 76, 60].map((width) => (
               <div key={width} className="q-row">
@@ -259,87 +254,122 @@ export function PhoneInbox() {
             showHost={showHost}
             folders={
               grouped
-                ? groups.map((group) => {
-                    const closed = closedProjects[group.key] === true;
-                    // A closed folder still shows the open thread, as T3 keeps it.
-                    const shown = shelfRows(group.threads, !closed, revealId);
-                    const you = group.threads.some((thread) => needsAttention(thread, now));
-                    const newThreadHere = () => openNewThread(newThreadTargetOf(group));
-                    return (
-                      <section
-                        key={group.key}
-                        aria-label={t("projects.groupLabel", {
-                          name: group.name,
-                          host: hosts[group.host]?.name ?? group.host,
-                        })}
-                      >
-                        <button
-                          type="button"
-                          className="q-ph-pg-h"
-                          aria-expanded={!closed}
-                          onClick={() => toggleProject(group.key)}
-                        >
-                          <span className="q-pmono" aria-hidden="true">
-                            {group.chat ? (
-                              <MessageSquareDashedIcon className="q-icon s12" strokeWidth={1.5} />
-                            ) : (
-                              monogram(group.name)
-                            )}
-                          </span>
-                          <span className="nm">{group.name}</span>
-                          <span className="hn">{hosts[group.host]?.name ?? group.host}</span>
-                          <span className="grow" />
-                          {closed ? (
-                            <>
-                              {you ? (
-                                <span
-                                  className="q-dot you"
-                                  role="img"
-                                  aria-label={t("projects.needsYou")}
-                                />
-                              ) : null}
-                              <span className="ct q-num">{formatNumber(group.threads.length)}</span>
-                            </>
-                          ) : null}
-                          <ChevronDownIcon
-                            className={cn("chev q-icon", closed && "closed")}
-                            strokeWidth={1.5}
-                            aria-hidden
-                          />
-                        </button>
-                        {!closed && group.threads.length === 0 ? (
-                          <div className="q-rows">
-                            <button
-                              type="button"
-                              className="q-pg-empty"
-                              aria-label={t("projects.newThreadInLabel", {
-                                name: group.name,
-                                host: hosts[group.host]?.name ?? group.host,
-                              })}
-                              onClick={newThreadHere}
-                            >
-                              {t(group.hasThreads ? "projects.noActive" : "projects.empty")}
-                            </button>
-                          </div>
-                        ) : closed && shown.length === 0 ? null : (
-                          <ThreadRows
-                            threads={shown}
-                            hosts={hosts}
-                            selectedId={selectedId}
-                            now={now}
-                            withProject={false}
-                            showHost={false}
-                          />
-                        )}
-                      </section>
-                    );
-                  })
+                ? groups.map((group) => (
+                    <PhoneFolder
+                      key={group.key}
+                      group={group}
+                      hosts={hosts}
+                      closed={isFolderClosed(closedProjects, group)}
+                      revealId={revealId}
+                      selectedId={selectedId}
+                      now={now}
+                    />
+                  ))
                 : undefined
+            }
+            afterActive={
+              idle.length > 0 ? (
+                <section aria-label={t("projects.title")}>
+                  <h2 className="q-ph-shelf">
+                    <span>{t("projects.title")}</span>
+                    <span className="q-ph-shelf-fill" />
+                  </h2>
+                  {idle.map((group) => (
+                    <PhoneFolder
+                      key={group.key}
+                      group={group}
+                      hosts={hosts}
+                      closed={isFolderClosed(closedProjects, group)}
+                      revealId={revealId}
+                      selectedId={selectedId}
+                      now={now}
+                    />
+                  ))}
+                </section>
+              ) : undefined
             }
           />
         )}
         <div className="h-4" />
       </div>
     </>
+  );
+}
+
+/** One project folder on the phone, as the desktop sidebar builds it (ADR-134). */
+function PhoneFolder({
+  group,
+  hosts,
+  closed,
+  revealId,
+  selectedId,
+  now,
+}: {
+  group: SidebarProject;
+  hosts: Record<string, HostSummary>;
+  closed: boolean;
+  revealId: string | null;
+  selectedId: string | null;
+  now: number;
+}) {
+  const { t } = useTranslation("sidebar");
+  const place = useGroupPlace(group, hosts);
+  // A closed folder still shows the open thread, as T3 keeps it.
+  const shown = shelfRows(group.threads, !closed, revealId);
+  const you = group.threads.some((thread) => needsAttention(thread, now));
+  return (
+    <section aria-label={t("projects.groupLabel", { name: group.name, host: place })}>
+      <button
+        type="button"
+        className="q-ph-pg-h"
+        aria-expanded={!closed}
+        onClick={() => toggleProject(group.key)}
+      >
+        <span className="q-pmono" aria-hidden="true">
+          {group.chat ? (
+            <MessageSquareDashedIcon className="q-icon s12" strokeWidth={1.5} />
+          ) : (
+            monogram(group.name)
+          )}
+        </span>
+        <span className="nm">{group.name}</span>
+        <span className="hn">{place}</span>
+        <span className="grow" />
+        {closed ? (
+          <>
+            {you ? (
+              <span className="q-dot you" role="img" aria-label={t("projects.needsYou")} />
+            ) : null}
+            <span className="ct q-num">{formatNumber(group.threads.length)}</span>
+          </>
+        ) : null}
+        <ChevronDownIcon
+          className={cn("chev q-icon", closed && "closed")}
+          strokeWidth={1.5}
+          aria-hidden
+        />
+      </button>
+      {!closed && group.threads.length === 0 ? (
+        <div className="q-rows">
+          <button
+            type="button"
+            className="q-pg-empty"
+            aria-label={t("projects.newThreadInLabel", { name: group.name, host: place })}
+            onClick={() => startNewThreadIn(group)}
+          >
+            {t(group.hasThreads ? "projects.noActive" : "projects.empty")}
+          </button>
+        </div>
+      ) : closed && shown.length === 0 ? null : (
+        <ThreadRows
+          threads={shown}
+          hosts={hosts}
+          selectedId={selectedId}
+          now={now}
+          withProject={false}
+          showHost={false}
+        />
+      )}
+    </section>
   );
 }

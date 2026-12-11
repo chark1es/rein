@@ -76,4 +76,10 @@ started_at: string,
 /**
  * When it ended.
  */
-finished_at: string | null, };
+finished_at: string | null, 
+/**
+ * The id the client sent with `StartProjectClone`, echoed so the client
+ * that started it can tell its own clone from anyone else's. Absent when
+ * none was sent, and from older daemons.
+ */
+submission_id?: string, };

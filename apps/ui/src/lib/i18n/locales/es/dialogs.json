@@ -53,6 +53,7 @@
   "newThread": {
     "title": "Nuevo hilo",
     "hostLocalOnly": "Todavía no: los hilos nuevos se ejecutan en este host",
+    "notOnComputer": "Este proyecto no está en ese equipo",
     "noHarness": "No se detectó ningún harness",
     "detectingHarnesses": "Detectando harnesses…",
     "installHarnessFirst": "Instala un harness para iniciar un hilo.",
@@ -336,6 +337,9 @@
     "title": "Añadir proyecto",
     "description": "Un proyecto es una carpeta en {{host}}. Los hilos que inicies ahí aparecen debajo.",
     "descriptionNoHost": "Un proyecto es una carpeta en un host. Los hilos que inicies ahí aparecen debajo.",
+    "computerOffline": "Sin conexión ahora",
+    "background": "Seguir en segundo plano",
+    "interrupted": "{{host}} no está conectado. Lo que se inició allí sigue en marcha y un aviso dirá cómo terminó cuando vuelva.",
     "howTo": "Cómo añadir el proyecto",
     "modes": {
       "open": {
@@ -380,9 +384,9 @@
     },
     "added": "Se añadió {{name}}.",
     "addedBody": "{{path}} está en la barra lateral, listo para su primer hilo.",
+    "addFailed": "No se pudo añadir el proyecto",
     "clone": {
       "advanced": "Avanzado",
-      "background": "Seguir en segundo plano",
       "cancel": "Cancelar clonación",
       "retry": "Reintentar",
       "barLabel": "Clonando {{name}}",
@@ -402,6 +406,7 @@
       "failed": "No se pudo clonar {{name}}",
       "failedBody": "git se detuvo antes de terminar la clonación.",
       "cancelFailed": "No se pudo cancelar la clonación",
+      "unconfirmed": "No se pudo confirmar que la clonación empezara.",
       "reusedBody": "{{path}} ya contenía este repositorio, así que se añadió tal cual.",
       "startThread": "Iniciar un hilo"
     },

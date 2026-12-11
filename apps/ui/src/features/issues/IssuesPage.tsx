@@ -45,6 +45,7 @@ import type {
 import { useIsPhone } from "@/hooks/use-media-query";
 import { formatList, formatNumber } from "@/lib/i18n";
 import { getClient, pushToast, useApp } from "@/lib/store/appStore";
+import { frontThreadId } from "@/lib/store/machines";
 
 import {
   forgeIssueRow,
@@ -172,7 +173,9 @@ export function IssuesPage() {
   const isPhone = useIsPhone();
   const projects = useProjects((state) => state.projects);
   const projectsLoaded = useProjects((state) => state.loaded);
-  const selectedThreadId = useApp((state) => state.ui.selectedThreadId);
+  // Issue links are the front daemon's: another computer's selected row
+  // (a merged-list id, ADR-134) has none here.
+  const selectedThreadId = useApp((state) => frontThreadId(state.ui.selectedThreadId));
   const connection = useApp((state) => state.connection.status);
 
   const [accounts, setAccounts] = useState<ForgeAccount[]>([]);

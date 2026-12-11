@@ -51,4 +51,10 @@ warnings: Array<string>,
 /**
  * When the run finished; absent while it is still running.
  */
-finished_at: string | null, };
+finished_at: string | null, 
+/**
+ * The id the client sent with `ImportSessions`, echoed so the client that
+ * started the run can tell it from anyone else's. Absent when none was
+ * sent, and from older daemons.
+ */
+submission_id?: string, };
