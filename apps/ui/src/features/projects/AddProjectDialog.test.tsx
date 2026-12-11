@@ -8,6 +8,10 @@ import "@/lib/i18n";
 
 const appState = {
   ui: { addProjectOpen: true },
+  // One computer: the dialog names its host and offers no computer choice.
+  focus: null,
+  elsewhere: {},
+  machines: {},
   localHostId: "host_box",
   hosts: { host_box: { name: "box" } },
   connection: { status: "online" },
