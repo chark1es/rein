@@ -141,9 +141,14 @@ jobs:
               - 'scripts/**'
               - 'deploy/*.yml'
             # Everything deploy/Dockerfile copies, plus the Dockerfile itself.
+            # rein-connect depends only on rein-protocol and rein-skills, so
+            # source edits in sibling crates cannot affect the relay image.
             docker:
               - *ci
-              - 'crates/**'
+              - 'crates/rein-connect/**'
+              - 'crates/rein-protocol/**'
+              - 'crates/rein-skills/**'
+              - 'crates/*/Cargo.toml'
               - 'Cargo.toml'
               - 'Cargo.lock'
               - 'rust-toolchain.toml'
