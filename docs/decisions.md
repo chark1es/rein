@@ -8663,7 +8663,9 @@ for an add. A folder that could not go back is announced (`SkillFolderKept`).
 
 ## ADR-131: The desktop window's title bar is the app's own top row, as in T3 Code
 
-**Status:** Accepted.
+**Status:** Accepted. Amended by [ADR-133](#adr-133-macos-drags-from-a-remembered-mouse-down-and-measures-where-its-traffic-lights-go)
+for macOS dragging, the traffic lights' position and the room kept for them, and for the top
+banner as a drag region.
 
 The desktop app showed each platform's native title bar above its own header: on Windows a
 dark caption strip (icon, "rein", minimize, maximize, close), on macOS and Linux a title bar
@@ -8841,3 +8843,85 @@ idle, although ADR-127 gave it `next_deadline`.
   once, batched presence, the daemon's stat-gated session poll), each because it changed timing
   or codes a client or another process could see. What remains changes how much work is done,
   not what anyone observes.
+
+## ADR-133: macOS drags from a remembered mouse-down and measures where its traffic lights go
+
+**Status:** Accepted (2026-12-10). Amends ADR-131.
+
+**Problem.** rein 2.5.0, the first release with ADR-131's title bar, had two faults on macOS.
+
+1. **The window could not be dragged at all.** The view asked for the window plugin's
+   `start_dragging` over IPC on `mousedown`. That runs tao 0.37.2's `drag_window`
+   (`platform_impl/macos/window.rs`), which reads `NSApp.currentEvent` and, since tao PR #1372,
+   returns quietly when it is nil ("Cannot drag the window: there is no current event"). The IPC
+   call arrives after AppKit has finished dispatching the mouse-down, so the current event is
+   nil, or an unrelated event (a trackpad sends a dense stream of gesture events), and the drag
+   never starts. The permission was granted; it was never the cause.
+2. **The traffic lights sat about 10 pt above the header row's centre, and almost touched
+   "rein".** ADR-131 set the lights' inset to y 23 from T3 Code's formula (half the 60 px row
+   less a 7 pt radius). tao (`inset_traffic_lights`, `view.rs`) makes the title-bar container
+   the close button's height plus y tall and leaves each button's own offset from the
+   container's bottom, so the lights' top lands at y less that offset, which differs between
+   macOS releases: on macOS 26 the centre came out near 19.5 pt. The lights there are 23 pt
+   apart, not 20, so the last ends near 76 pt, and the 82 px room put "rein" 2 px from it.
+
+A banner across the top of the main column (a new-device notice, the demo or connection banner)
+also pushed the thread header down and was not a drag region, so the main pane's top strip
+neither moved the window nor lined up with the sidebar's top row.
+
+### Decision
+
+- **The shell remembers the press.** In setup, on the main thread, the desktop shell installs
+  one `NSEvent` local monitor for left mouse-down and mouse-up (objc2 / objc2-app-kit, already in
+  the tree through tao). It keeps the last mouse-down on the main window, matched by identity
+  (a window number may not exist before the window is first shown), and forgets it on
+  mouse-up. A new command, `window_start_drag`, runs on the main thread and calls
+  `performWindowDragWithEvent:` with that event if the primary button is still held
+  (`NSEvent.pressedMouseButtons & 1`) and the press was on the calling window; otherwise, as
+  after a quick click, it does nothing. This is the approach tinyjsapp took for the same
+  WKWebView race (tarwin/tinyjsapp #92). On Windows and Linux the command is `start_dragging`;
+  the view keeps calling `start_dragging` itself on Linux, and the capability is unchanged.
+- **The view asks once more.** On macOS, if a `mousemove` with the primary button down reaches
+  the page after the first request, the native drag did not take (a moving native drag takes the
+  pointer from the page), so the view asks once more, once per press. A second request during a
+  drag that did start is harmless.
+- **An inactive window drags in one press.** WKWebView does not accept the first mouse, so a
+  press on an inactive rein window only activates it and never reaches the page. The monitor sees
+  it anyway: a press on an inactive window within the top 60 pt, on the view rather than a
+  traffic light, outside fullscreen, drags the window right there, while it is the current event.
+  A press that does not move only activates the window, as before; a header button under it is
+  not clicked either way (it never was). Below the header row nothing changes. The whole window
+  does not accept first mouse, because then every first click on an inactive window would press
+  whatever it landed on, such as a banner's **Remove**.
+- **The traffic lights' inset is measured.** Tauri 2.12.5 sets the lights' position only when a
+  window is built (`WebviewWindowBuilder::traffic_light_position`; the run-time setter exists in
+  the runtime but not on `WebviewWindow`). So the macOS window entry is `create: false`, and
+  setup builds the main window from that entry after measuring the close button in a window
+  styled the same way (overlay title bar, hidden title) that is never shown: its height and its
+  bottom offset in the view that holds it. `title_bar::traffic_light_y` turns them into the y
+  that puts the lights' centre on the header row's centre (30 pt), and refuses metrics that make
+  no sense. tao stores that inset and re-applies it after fullscreen and title changes, as
+  before. The diagnostics log names the measured metrics and the resulting centre. The static
+  `trafficLightPosition` stays as the fallback, now y 33.5 (what macOS 26's metrics need), in
+  case measuring fails.
+- **90 px of room, as in T3 Code.** `--chrome-inset-w` is 90 px (T3 Code's
+  `MACOS_TRAFFIC_LIGHTS_LEFT_INSET`), so "rein" starts 14 px after the last light even where
+  the lights are 23 pt apart. The collapsed rail and the header's padding follow the variable.
+- **The top banner drags and lines up.** `DRAG_REGION_LIST` adds the new-device notice's rows
+  and a banner that is a direct child of the main column (`.q-banner:where(...)`, so the Windows
+  rules keep one class's specificity and the no-drag rules still win). Its buttons stay
+  clickable and the connection details it can open are `data-no-drag`, so their text stays
+  selectable; on Windows the same lists become `app-region` rules. A new-device notice at the top
+  of the main column is as tall as the header row on every desktop, so its line shares the
+  centre of "rein", the sidebar's buttons and the window buttons. With the sidebar closed, the
+  top banner starts after the lights, as the header does.
+
+### Consequences
+
+- Dragging, the inactive-window press and the lights' position can only be checked on a Mac; the
+  pure parts (the inset maths, the held-button and header-strip rules) are unit-tested, the
+  view's retry is tested in jsdom, and the desktop crate is linted for macOS from Linux.
+- The macOS main window is built in setup rather than from config, so anything that looks it up
+  must run after the first lines of setup (everything does).
+- If the drag still fails on some macOS release, the log line and the device steps in the PR
+  narrow it down: the press is remembered by the monitor, not by WebKit.

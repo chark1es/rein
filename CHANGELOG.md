@@ -3,6 +3,21 @@
 All notable changes to rein are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses semantic versioning.
 
+## Unreleased
+
+### Fixed
+
+- **The macOS window drags again.** rein 2.5.0 could not be moved by its header on macOS: the
+  request reached the app after the click had been handled, and the window system ignored it.
+  The app now remembers the click itself and moves the window from it, also from the first click
+  on an inactive window's header row. A banner at the top of the main column (a new-device notice,
+  the demo or connection banner) moves the window too, on every platform; its buttons still work
+  (ADR-133).
+- **The macOS traffic lights line up with the "rein" row.** They sat about 10 points too high and
+  nearly touched "rein". The app now measures the window buttons on your Mac and centres them on
+  the top row, and keeps 90 px for them, as T3 Code does. A new-device notice at the top is as
+  tall as that row, so it lines up too.
+
 ## 2.5.0 — 2026-12-10
 
 The desktop app loses its separate title bar and looks and moves like T3 Code. Agents can show
