@@ -141,7 +141,9 @@ pub(crate) async fn push(
     let Json(request) =
         <Json<McpSyncPush> as axum::extract::FromRequest<AppState>>::from_request(body, &state)
             .await
-            .map_err(|rejection| AppError::bad_request("mcp_push_invalid", rejection.body_text()))?;
+            .map_err(|rejection| {
+                AppError::bad_request("mcp_push_invalid", rejection.body_text())
+            })?;
     for entry in &request.entries {
         validate(entry)?;
     }
@@ -161,7 +163,9 @@ pub(crate) async fn push(
             changed = true;
         }
     }
-    let etag = clock(&state.store, user_id).await?.map(|seq| seq.to_string());
+    let etag = clock(&state.store, user_id)
+        .await?
+        .map(|seq| seq.to_string());
     if changed {
         announce_library_change(
             &state,
@@ -529,14 +533,12 @@ pub(crate) async fn pull(
             .collect(),
         needs: needs
             .into_iter()
-            .map(
-                |(server_id, revision, version, recipient)| McpPacketNeed {
-                    server_id,
-                    revision,
-                    version,
-                    recipient_device_id: recipient.to_string(),
-                },
-            )
+            .map(|(server_id, revision, version, recipient)| McpPacketNeed {
+                server_id,
+                revision,
+                version,
+                recipient_device_id: recipient.to_string(),
+            })
             .collect(),
         etag: cursor.map(|seq| seq.to_string()),
         server_time: Utc::now(),

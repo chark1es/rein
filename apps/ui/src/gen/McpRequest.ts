@@ -5,6 +5,7 @@ import type { HostId } from "./HostId";
 import type { McpConflictResolution } from "./McpConflictResolution";
 import type { McpServerInput } from "./McpServerInput";
 import type { McpSharePolicy } from "./McpSharePolicy";
+import type { McpSyncResolution } from "./McpSyncResolution";
 import type { OutsideAgentLevel } from "./OutsideAgentLevel";
 
 /**
@@ -121,7 +122,15 @@ enabled: boolean, } | { "type": "revoke_outside_agent",
 /**
  * Client id from [`OutsideAgentView::client_id`].
  */
-client_id: string, } | { "type": "agent_tools" } | { "type": "set_agent_tools_enabled", 
+client_id: string, } | { "type": "agent_tools" } | { "type": "sync_status" } | { "type": "resolve_sync", 
+/**
+ * Id from [`crate::mcp_sync::McpSyncConflict::id`].
+ */
+conflict_id: string, 
+/**
+ * What to keep.
+ */
+resolution: McpSyncResolution, } | { "type": "set_agent_tools_enabled", 
 /**
  * Harness whose sessions get the tools.
  */

@@ -457,7 +457,12 @@ impl McpHub {
         record: &ServerRecord,
         values: &BTreeMap<String, String>,
     ) -> Result<(), HubError> {
-        let previous = self.registry.list().await?.into_iter().find(|existing| existing.id == record.id);
+        let previous = self
+            .registry
+            .list()
+            .await?
+            .into_iter()
+            .find(|existing| existing.id == record.id);
         for secret in record.transport.secrets() {
             let key = format!("{}/{}", secret_kind(&record.transport), secret.name);
             match values.get(&key) {

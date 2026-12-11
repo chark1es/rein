@@ -262,8 +262,20 @@ mod tests {
     #[test]
     fn a_sealed_value_opens_for_its_recipient() {
         let (sender, recipient) = (secret(), secret());
-        let sealed = seal(&sender, &public_key(&recipient), &context("dev-b", 3), &value()).unwrap();
-        let opened = open(&recipient, &public_key(&sender), &context("dev-b", 3), &sealed).unwrap();
+        let sealed = seal(
+            &sender,
+            &public_key(&recipient),
+            &context("dev-b", 3),
+            &value(),
+        )
+        .unwrap();
+        let opened = open(
+            &recipient,
+            &public_key(&sender),
+            &context("dev-b", 3),
+            &sealed,
+        )
+        .unwrap();
         assert_eq!(opened, value());
         // The ciphertext does not carry the value in the clear.
         let needle = "x7".repeat(20);
@@ -273,7 +285,13 @@ mod tests {
     #[test]
     fn another_machine_cannot_open_it() {
         let (sender, recipient, other) = (secret(), secret(), secret());
-        let sealed = seal(&sender, &public_key(&recipient), &context("dev-b", 3), &value()).unwrap();
+        let sealed = seal(
+            &sender,
+            &public_key(&recipient),
+            &context("dev-b", 3),
+            &value(),
+        )
+        .unwrap();
         assert_eq!(
             open(&other, &public_key(&sender), &context("dev-b", 3), &sealed),
             Err(SealError::Open)
@@ -285,9 +303,20 @@ mod tests {
         // rein-connect knows the recipient's public key and could seal to
         // it; without a machine's own secret it cannot pass as that machine.
         let (sender, recipient, forger) = (secret(), secret(), secret());
-        let forged = seal(&forger, &public_key(&recipient), &context("dev-b", 3), &value()).unwrap();
+        let forged = seal(
+            &forger,
+            &public_key(&recipient),
+            &context("dev-b", 3),
+            &value(),
+        )
+        .unwrap();
         assert_eq!(
-            open(&recipient, &public_key(&sender), &context("dev-b", 3), &forged),
+            open(
+                &recipient,
+                &public_key(&sender),
+                &context("dev-b", 3),
+                &forged
+            ),
             Err(SealError::Open)
         );
     }
@@ -295,7 +324,13 @@ mod tests {
     #[test]
     fn a_changed_context_or_byte_fails() {
         let (sender, recipient) = (secret(), secret());
-        let sealed = seal(&sender, &public_key(&recipient), &context("dev-b", 3), &value()).unwrap();
+        let sealed = seal(
+            &sender,
+            &public_key(&recipient),
+            &context("dev-b", 3),
+            &value(),
+        )
+        .unwrap();
         let sender_public = public_key(&sender);
         // An older revision: a replayed packet cannot pass as the current one.
         assert!(open(&recipient, &sender_public, &context("dev-b", 2), &sealed).is_err());
@@ -316,7 +351,15 @@ mod tests {
         tampered[last] ^= 1;
         assert!(open(&recipient, &sender_public, &context("dev-b", 3), &tampered).is_err());
         // Truncated, or another format.
-        assert!(open(&recipient, &sender_public, &context("dev-b", 3), &sealed[..20]).is_err());
+        assert!(
+            open(
+                &recipient,
+                &sender_public,
+                &context("dev-b", 3),
+                &sealed[..20]
+            )
+            .is_err()
+        );
         let mut format = sealed;
         format[0] = 9;
         assert!(open(&recipient, &sender_public, &context("dev-b", 3), &format).is_err());
@@ -334,8 +377,20 @@ mod tests {
     #[test]
     fn two_seals_of_one_value_differ() {
         let (sender, recipient) = (secret(), secret());
-        let one = seal(&sender, &public_key(&recipient), &context("dev-b", 1), &value()).unwrap();
-        let two = seal(&sender, &public_key(&recipient), &context("dev-b", 1), &value()).unwrap();
+        let one = seal(
+            &sender,
+            &public_key(&recipient),
+            &context("dev-b", 1),
+            &value(),
+        )
+        .unwrap();
+        let two = seal(
+            &sender,
+            &public_key(&recipient),
+            &context("dev-b", 1),
+            &value(),
+        )
+        .unwrap();
         assert_ne!(one, two);
     }
 }

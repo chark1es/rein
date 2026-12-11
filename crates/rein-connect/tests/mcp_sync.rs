@@ -130,7 +130,10 @@ fn request(
         .header("x-rein-timestamp", timestamp.to_string())
         .header("x-rein-nonce", nonce);
     if let Some(revision) = revision {
-        builder = builder.header(rein_protocol::LIBRARY_SYNC_REVISION_HEADER, revision.to_string());
+        builder = builder.header(
+            rein_protocol::LIBRARY_SYNC_REVISION_HEADER,
+            revision.to_string(),
+        );
     }
     match body {
         Some(body) => builder
@@ -205,7 +208,9 @@ impl McpSyncApi for TestApi {
         Ok(me
             .devices
             .into_iter()
-            .filter(|device| device.kind == ConnectDeviceKind::Daemon && device.revoked_at.is_none())
+            .filter(|device| {
+                device.kind == ConnectDeviceKind::Daemon && device.revoked_at.is_none()
+            })
             .filter_map(|device| {
                 let key = base64::engine::general_purpose::URL_SAFE_NO_PAD
                     .decode(device.noise_static_public_key?)
@@ -271,7 +276,11 @@ async fn machine(state: &AppState, subject: &str, name: &str) -> Machine {
     let secret: [u8; 32] = random_bytes(32).as_slice().try_into().unwrap();
     let actor = actor(state, subject, rein_mcp::seal::public_key(&secret), name).await;
     let dir = tempfile::tempdir().unwrap();
-    let registry = Arc::new(SqliteRegistry::open(dir.path().join("mcp.db")).await.unwrap());
+    let registry = Arc::new(
+        SqliteRegistry::open(dir.path().join("mcp.db"))
+            .await
+            .unwrap(),
+    );
     let secrets = Arc::new(MemorySecretStore::new());
     let hub = Arc::new(
         McpHub::open(
@@ -368,7 +377,11 @@ async fn values_reach_only_the_accounts_machines_and_only_as_ciphertext() {
     .await
     .unwrap();
     let needle = token("a").into_bytes();
-    for bytes in rows.iter().map(|row| &row.0).chain(packets.iter().map(|row| &row.1)) {
+    for bytes in rows
+        .iter()
+        .map(|row| &row.0)
+        .chain(packets.iter().map(|row| &row.1))
+    {
         assert!(!bytes.windows(needle.len()).any(|window| window == needle));
     }
     // Sealed for the other machine only.
@@ -467,12 +480,11 @@ async fn a_new_machine_gets_its_values_resealed_and_a_revoked_one_loses_them() {
         .unwrap();
     a.hub.upsert(server("linear", token("two"))).await.unwrap();
     assert_eq!(a.sync.sync_now().await.state, McpSyncState::Off);
-    let revision: i64 = sqlx::query_scalar(
-        "SELECT revision FROM mcp_sync_entries WHERE user_id = $1",
-    )
-    .bind(a.api.actor.user_id)
-    .fetch_one(&pool)
-    .await
-    .unwrap();
+    let revision: i64 =
+        sqlx::query_scalar("SELECT revision FROM mcp_sync_entries WHERE user_id = $1")
+            .bind(a.api.actor.user_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
     assert_eq!(revision, 1, "nothing stored while off");
 }

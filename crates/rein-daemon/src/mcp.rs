@@ -100,6 +100,10 @@ pub struct McpService {
     outside: std::sync::OnceLock<Arc<crate::mcp_server::OutsideAgents>>,
     /// Per-harness switches for rein's own tools.
     agent_tools: std::sync::OnceLock<Arc<crate::mcp_server::AgentToolSettingsStore>>,
+    /// The registry itself: MCP sync keeps its tables in the same file.
+    sqlite: Arc<SqliteRegistry>,
+    /// MCP sync between the account's machines (ADR-136), once started.
+    sync: std::sync::OnceLock<(Arc<rein_mcp::sync::McpSync>, JoinHandle<()>)>,
 }
 
 impl McpService {
@@ -118,11 +122,12 @@ impl McpService {
         remote_audit: Option<Arc<RemoteAudit>>,
         gate: Option<Arc<dyn ConfirmationGate>>,
     ) -> anyhow::Result<Self> {
-        let registry: Arc<dyn RegistryStore> = Arc::new(
+        let sqlite = Arc::new(
             SqliteRegistry::open(config.mcp_db_path())
                 .await
                 .map_err(|error| anyhow::anyhow!("open the MCP registry: {error}"))?,
         );
+        let registry: Arc<dyn RegistryStore> = Arc::clone(&sqlite) as Arc<dyn RegistryStore>;
         let secrets: Arc<dyn rein_mcp::secrets::SecretStore> = Arc::from(
             OpenSecretStore::open(config.mcp_secrets_path())
                 .map_err(|error| anyhow::anyhow!("open the MCP secret store: {error}"))?
@@ -171,9 +176,44 @@ impl McpService {
             peering: std::sync::Mutex::new(None),
             outside: std::sync::OnceLock::new(),
             agent_tools: std::sync::OnceLock::new(),
+            sqlite,
+            sync: std::sync::OnceLock::new(),
         };
         service.start_background();
         Ok(service)
+    }
+
+    /// Starts MCP sync between the account's machines (ADR-136) over
+    /// `api`, sealing with this daemon's Noise key. Idempotent.
+    pub async fn start_sync(
+        &self,
+        api: Arc<dyn rein_mcp::sync::McpSyncApi>,
+        noise_secret: [u8; KEY_LEN],
+    ) -> anyhow::Result<Arc<rein_mcp::sync::McpSync>> {
+        if let Some((sync, _)) = self.sync.get() {
+            return Ok(Arc::clone(sync));
+        }
+        let sync = rein_mcp::sync::McpSync::open(
+            Arc::clone(&self.hub),
+            &self.sqlite,
+            Some(api),
+            noise_secret,
+        )
+        .await
+        .map_err(|error| anyhow::anyhow!("open MCP sync: {error}"))?;
+        let task = tokio::spawn(Arc::clone(&sync).run());
+        if self.sync.set((Arc::clone(&sync), task)).is_err() {
+            // Another caller started it meanwhile; theirs runs.
+            if let Some((sync, _)) = self.sync.get() {
+                return Ok(Arc::clone(sync));
+            }
+        }
+        Ok(sync)
+    }
+
+    /// MCP sync, once started.
+    pub fn sync(&self) -> Option<Arc<rein_mcp::sync::McpSync>> {
+        self.sync.get().map(|(sync, _)| Arc::clone(sync))
     }
 
     /// The hub itself.
@@ -297,6 +337,9 @@ impl McpService {
             .take()
         {
             handle.abort();
+        }
+        if let Some((_, task)) = self.sync.get() {
+            task.abort();
         }
         // A waiting remote call must not outlive the daemon: deny everything
         // still pending before the hub goes away.

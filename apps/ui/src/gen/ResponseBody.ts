@@ -71,6 +71,7 @@ import type { LinearTeam } from "./LinearTeam";
 import type { McpImportPreview } from "./McpImportPreview";
 import type { McpServerView } from "./McpServerView";
 import type { McpShareApproval } from "./McpShareApproval";
+import type { McpSyncStatus } from "./McpSyncStatus";
 import type { McpTestCallResult } from "./McpTestCallResult";
 import type { McpToolInfo } from "./McpToolInfo";
 import type { Memory } from "./Memory";
@@ -917,7 +918,11 @@ result: McpTestCallResult, } | { "type": "mcp_approvals",
 /**
  * Pending requests, oldest first.
  */
-approvals: Array<McpShareApproval>, } | { "type": "outside_agents", 
+approvals: Array<McpShareApproval>, } | { "type": "mcp_sync_status", 
+/**
+ * Status and conflicts.
+ */
+status: McpSyncStatus, } | { "type": "outside_agents", 
 /**
  * Connected agents, newest first.
  */

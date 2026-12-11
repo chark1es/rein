@@ -376,7 +376,9 @@ impl McpSync {
     }
 
     fn view(&self) -> std::sync::MutexGuard<'_, LibrarySyncView> {
-        self.view.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+        self.view
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     fn current_session(&self) -> Option<String> {
@@ -388,7 +390,10 @@ impl McpSync {
             .status
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = status.clone();
-        let _ = self.hub.event_sender().send(HubEvent::SyncChanged { status });
+        let _ = self
+            .hub
+            .event_sender()
+            .send(HubEvent::SyncChanged { status });
     }
 
     /// The Connect session may have changed: wakes the loop, which starts
@@ -475,7 +480,10 @@ impl McpSync {
             .known_devices
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
-        *self.me.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+        *self
+            .me
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
         let fresh = McpSyncStatus {
             conflicts: self.conflict_views().await.unwrap_or_default(),
             ..McpSyncStatus::idle()
@@ -551,7 +559,6 @@ impl McpSync {
             status
         };
         self.set_status(status.clone());
-        drop(view);
         status
     }
 
@@ -571,8 +578,9 @@ impl McpSync {
         Ok((view.on == Some(true)).then_some((view.epoch, view.revision)))
     }
 
-    async fn stopped(&self, before: &McpSyncStatus) -> McpSyncStatus {
-        match self.view().on {
+    fn stopped(&self, before: &McpSyncStatus) -> McpSyncStatus {
+        let known = self.view().on;
+        match known {
             Some(false) => off(before),
             known => {
                 if known.is_none() {
@@ -591,8 +599,9 @@ impl McpSync {
     ) -> Result<McpSyncStatus, SyncError> {
         // 0. Unless the switch is known on, ask before anything else: off,
         //    nothing is built, sealed or sent.
-        if self.view().on != Some(true) && self.read_switch(api, session).await?.is_none() {
-            return Ok(self.stopped(before).await);
+        let known_on = self.view().on == Some(true);
+        if !known_on && self.read_switch(api, session).await?.is_none() {
+            return Ok(self.stopped(before));
         }
 
         // 1. Preparing: who this machine is, the account's daemons (pinned),
@@ -609,11 +618,11 @@ impl McpSync {
         // 2. The switch, once, after all of the preparing; the push goes
         //    out at that revision with nothing else awaited in between.
         let Some((epoch, revision)) = self.read_switch(api, session).await? else {
-            return Ok(self.stopped(before).await);
+            return Ok(self.stopped(before));
         };
         let still_on = || self.unchanged(epoch);
         if !still_on() {
-            return Ok(self.stopped(before).await);
+            return Ok(self.stopped(before));
         }
         let exchanged = exchange(api, session, &prepared, revision, &still_on).await;
 
@@ -646,17 +655,18 @@ impl McpSync {
             None if revision.is_none() => {}
             Some(served) => {
                 // Served under another switch: nothing of it is applied.
-                let mut view = self.view();
-                self.switch_moved_locked(
-                    &mut view,
-                    LibrarySwitch {
-                        on: served.library_sync,
-                        revision: Some(served.revision),
-                    },
-                );
-                drop(view);
+                {
+                    let mut view = self.view();
+                    self.switch_moved_locked(
+                        &mut view,
+                        LibrarySwitch {
+                            on: served.library_sync,
+                            revision: Some(served.revision),
+                        },
+                    );
+                }
                 drop(_edit);
-                return Ok(self.stopped(before).await);
+                return Ok(self.stopped(before));
             }
             None => {
                 return Err(SyncError::Failed(
@@ -676,11 +686,8 @@ impl McpSync {
             waiting: self.store.pending().await?.len() as u32,
             conflicts: self.conflict_views().await?,
         };
-        Ok(if self.view().on == Some(true) {
-            status
-        } else {
-            off(&status)
-        })
+        let on = self.view().on == Some(true);
+        Ok(if on { status } else { off(&status) })
     }
 
     /// How a sync ends when its pull is not applied.
@@ -693,15 +700,15 @@ impl McpSync {
         before: &McpSyncStatus,
     ) -> Result<McpSyncStatus, SyncError> {
         match error {
-            SyncError::Off if !self.unchanged(epoch) => Ok(self.stopped(before).await),
+            SyncError::Off if !self.unchanged(epoch) => Ok(self.stopped(before)),
             SyncError::Off => {
                 self.view().refused();
                 match self.read_switch(api, session).await {
                     Ok(Some(_)) => {
                         self.wake.notify_one();
-                        Ok(self.stopped(before).await)
+                        Ok(self.stopped(before))
                     }
-                    Ok(None) => Ok(self.stopped(before).await),
+                    Ok(None) => Ok(self.stopped(before)),
                     Err(error) => Ok(failed(&self.sync_status(), &error)),
                 }
             }
@@ -741,9 +748,14 @@ impl McpSync {
         }
         self.store.set_pins(&pins).await?;
         let ids: BTreeSet<String> = trusted.keys().cloned().collect();
-        *self.names.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = names;
-        *self.me.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) =
-            Some(account.device_id.clone());
+        *self
+            .names
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = names;
+        *self
+            .me
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(account.device_id.clone());
         *self
             .known_devices
             .lock()
@@ -829,7 +841,9 @@ impl McpSync {
                 .unwrap_or_else(|poisoned| poisoned.into_inner()),
         );
         for need in needs {
-            if entries.iter().any(|entry| entry.server_id == need.server_id)
+            if entries
+                .iter()
+                .any(|entry| entry.server_id == need.server_id)
                 || need.recipient_device_id == account.device_id
             {
                 continue;
@@ -1216,7 +1230,10 @@ impl McpSync {
                     self.store.remove_pending(&server_id).await?;
                     continue;
                 }
-                if meta.as_ref().is_some_and(|meta| meta.changed > 0 || meta.held) {
+                if meta
+                    .as_ref()
+                    .is_some_and(|meta| meta.changed > 0 || meta.held)
+                {
                     continue;
                 }
                 let Some(definition) = &entry.definition else {
@@ -1276,9 +1293,7 @@ impl McpSync {
         Ok(metas
             .values()
             .any(|meta| meta.changed > 0 && !meta.held && (meta.revision > 0 || !meta.deleted))
-            || records
-                .iter()
-                .any(|record| !metas.contains_key(&record.id))
+            || records.iter().any(|record| !metas.contains_key(&record.id))
             || !self
                 .needs
                 .lock()

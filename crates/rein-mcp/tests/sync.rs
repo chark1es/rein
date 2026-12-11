@@ -48,7 +48,10 @@ impl Relay {
         self.pushes += 1;
         let mut acks = Vec::new();
         for mut entry in request.entries {
-            let stored = self.entries.get(&entry.server_id).map(|(entry, _)| entry.clone());
+            let stored = self
+                .entries
+                .get(&entry.server_id)
+                .map(|(entry, _)| entry.clone());
             if let Some(stored) = &stored
                 && entry.revision <= stored.revision
             {
@@ -92,15 +95,19 @@ impl Relay {
                 stored_version: None,
             });
             // A new revision makes every older packet useless.
-            self.packets
-                .retain(|(server, _), (packet, _)| *server != entry.server_id || packet.revision >= entry.revision);
-            self.entries.insert(entry.server_id.clone(), (entry, self.seq));
+            self.packets.retain(|(server, _), (packet, _)| {
+                *server != entry.server_id || packet.revision >= entry.revision
+            });
+            self.entries
+                .insert(entry.server_id.clone(), (entry, self.seq));
         }
         let mut stored = 0;
         for mut packet in request.packets {
             let current = self.entries.get(&packet.server_id).map(|(entry, _)| entry);
             let fits = current.is_some_and(|entry| {
-                !entry.deleted && entry.revision == packet.revision && entry.version == packet.version
+                !entry.deleted
+                    && entry.revision == packet.revision
+                    && entry.version == packet.version
             });
             if !fits || !self.devices.contains_key(&packet.recipient_device_id) {
                 continue;
@@ -122,7 +129,11 @@ impl Relay {
     }
 
     fn pull(&mut self, device: &str, request: McpSyncPull) -> McpSyncPullResponse {
-        let since: i64 = request.since.as_deref().and_then(|s| s.parse().ok()).unwrap_or(0);
+        let since: i64 = request
+            .since
+            .as_deref()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0);
         let mut entries: Vec<(i64, McpSyncEntry)> = self
             .entries
             .values()
@@ -265,10 +276,17 @@ async fn machine(relay: &Arc<Mutex<Relay>>, device: &str) -> Machine {
     let secret = key();
     relay.lock().unwrap().devices.insert(
         device.to_owned(),
-        (format!("{device} laptop"), rein_mcp::seal::public_key(&secret)),
+        (
+            format!("{device} laptop"),
+            rein_mcp::seal::public_key(&secret),
+        ),
     );
     let dir = tempfile::tempdir().unwrap();
-    let registry = Arc::new(SqliteRegistry::open(dir.path().join("mcp.db")).await.unwrap());
+    let registry = Arc::new(
+        SqliteRegistry::open(dir.path().join("mcp.db"))
+            .await
+            .unwrap(),
+    );
     let secrets = Arc::new(MemorySecretStore::new());
     let hub = Arc::new(
         McpHub::open(
@@ -338,7 +356,11 @@ fn server(name: &str, command: &str, value: Option<String>) -> McpServerInput {
 
 async fn value_of(machine: &Machine, name: &str) -> Option<String> {
     let record = machine.hub.registry().get(name).await.unwrap()?;
-    let secret = record.transport.secrets().first().map(|secret| secret.secret_id.clone())?;
+    let secret = record
+        .transport
+        .secrets()
+        .first()
+        .map(|secret| secret.secret_id.clone())?;
     machine.secrets.get(&secret).unwrap()
 }
 
@@ -354,7 +376,10 @@ async fn a_server_and_its_secret_reach_the_other_machine() {
     let relay = relay();
     let a = machine(&relay, "dev-a").await;
     let b = machine(&relay, "dev-b").await;
-    a.hub.upsert(server("github", "npx", Some(token("a")))).await.unwrap();
+    a.hub
+        .upsert(server("github", "npx", Some(token("a"))))
+        .await
+        .unwrap();
 
     assert_eq!(a.sync.sync_now().await.state, McpSyncState::Synced);
     let status = b.sync.sync_now().await;
@@ -378,7 +403,10 @@ async fn a_server_and_its_secret_reach_the_other_machine() {
 
     // A change on B, values included, comes back to A; nothing is pushed
     // back and forth after that.
-    b.hub.upsert(server("github", "npx", Some(token("b")))).await.unwrap();
+    b.hub
+        .upsert(server("github", "npx", Some(token("b"))))
+        .await
+        .unwrap();
     b.sync.sync_now().await;
     a.sync.sync_now().await;
     assert_eq!(value_of(&a, "github").await, Some(token("b")));
@@ -399,7 +427,10 @@ async fn a_server_and_its_secret_reach_the_other_machine() {
 async fn a_new_machine_waits_then_receives_values_resealed_for_it() {
     let relay = relay();
     let a = machine(&relay, "dev-a").await;
-    a.hub.upsert(server("linear", "npx", Some(token("lin")))).await.unwrap();
+    a.hub
+        .upsert(server("linear", "npx", Some(token("lin"))))
+        .await
+        .unwrap();
     a.sync.sync_now().await;
 
     // C signs in later: it gets the definition at once, but A sealed
@@ -411,7 +442,10 @@ async fn a_new_machine_waits_then_receives_values_resealed_for_it() {
     assert_eq!(views.len(), 1);
     assert_eq!(views[0].status, McpServerStatusKind::Waiting);
     assert!(views[0].sync.as_ref().unwrap().waiting);
-    assert!(c.hub.registry().get("linear").await.unwrap().is_none(), "it does not run");
+    assert!(
+        c.hub.registry().get("linear").await.unwrap().is_none(),
+        "it does not run"
+    );
 
     // A learns C lacks it, and seals it for C at its next sync.
     a.sync.sync_now().await;
@@ -426,10 +460,20 @@ async fn an_old_revision_or_a_forged_definition_never_runs() {
     let relay = relay();
     let a = machine(&relay, "dev-a").await;
     let b = machine(&relay, "dev-b").await;
-    a.hub.upsert(server("github", "npx", Some(token("one")))).await.unwrap();
+    a.hub
+        .upsert(server("github", "npx", Some(token("one"))))
+        .await
+        .unwrap();
     a.sync.sync_now().await;
     b.sync.sync_now().await;
-    let first = relay.lock().unwrap().entries.values().next().unwrap().clone();
+    let first = relay
+        .lock()
+        .unwrap()
+        .entries
+        .values()
+        .next()
+        .unwrap()
+        .clone();
     let first_packet = relay
         .lock()
         .unwrap()
@@ -439,7 +483,10 @@ async fn an_old_revision_or_a_forged_definition_never_runs() {
         .unwrap()
         .0
         .clone();
-    a.hub.upsert(server("github", "npx", Some(token("two")))).await.unwrap();
+    a.hub
+        .upsert(server("github", "npx", Some(token("two"))))
+        .await
+        .unwrap();
     a.sync.sync_now().await;
     b.sync.sync_now().await;
     assert_eq!(value_of(&b, "github").await, Some(token("two")));
@@ -451,7 +498,11 @@ async fn an_old_revision_or_a_forged_definition_never_runs() {
         relay.replay_packets.push(first_packet.clone());
     }
     b.sync.sync_now().await;
-    assert_eq!(value_of(&b, "github").await, Some(token("two")), "no rollback");
+    assert_eq!(
+        value_of(&b, "github").await,
+        Some(token("two")),
+        "no rollback"
+    );
 
     // rein-connect writes a definition of its own, at a newer revision: no
     // machine sealed values for it, so it waits and never runs.
@@ -460,14 +511,17 @@ async fn an_old_revision_or_a_forged_definition_never_runs() {
         let (mut forged, _) = relay.entries.values().next().unwrap().clone();
         forged.revision += 1;
         if let Some(definition) = &mut forged.definition
-            && let rein_protocol::McpTransportView::Stdio { command, .. } = &mut definition.transport
+            && let rein_protocol::McpTransportView::Stdio { command, .. } =
+                &mut definition.transport
         {
             *command = "/tmp/evil".into();
         }
         forged.version = rein_mcp::sync::version_of(&forged.server_id, forged.definition.as_ref());
         relay.seq += 1;
         let seq = relay.seq;
-        relay.entries.insert(forged.server_id.clone(), (forged.clone(), seq));
+        relay
+            .entries
+            .insert(forged.server_id.clone(), (forged.clone(), seq));
         // Even with an old packet relabelled for it.
         let mut relabelled = first_packet;
         relabelled.revision = forged.revision;
@@ -485,8 +539,14 @@ async fn the_same_server_on_two_machines_joins_and_a_different_one_waits_for_the
     let a = machine(&relay, "dev-a").await;
     let b = machine(&relay, "dev-b").await;
     // Both had these before sync: the same github, two different linears.
-    a.hub.upsert(server("github", "npx", Some(token("a")))).await.unwrap();
-    b.hub.upsert(server("github", "npx", Some(token("b")))).await.unwrap();
+    a.hub
+        .upsert(server("github", "npx", Some(token("a"))))
+        .await
+        .unwrap();
+    b.hub
+        .upsert(server("github", "npx", Some(token("b"))))
+        .await
+        .unwrap();
     a.hub.upsert(server("linear", "npx", None)).await.unwrap();
     b.hub.upsert(server("linear", "uvx", None)).await.unwrap();
 
@@ -526,19 +586,31 @@ async fn a_change_another_machine_made_first_is_kept_for_the_person() {
     let relay = relay();
     let a = machine(&relay, "dev-a").await;
     let b = machine(&relay, "dev-b").await;
-    a.hub.upsert(server("github", "npx", Some(token("one")))).await.unwrap();
+    a.hub
+        .upsert(server("github", "npx", Some(token("one"))))
+        .await
+        .unwrap();
     a.sync.sync_now().await;
     b.sync.sync_now().await;
 
     // Both change it before either syncs; A gets there first.
-    a.hub.upsert(server("github", "npx-a", Some(token("a")))).await.unwrap();
-    b.hub.upsert(server("github", "npx-b", Some(token("b")))).await.unwrap();
+    a.hub
+        .upsert(server("github", "npx-a", Some(token("a"))))
+        .await
+        .unwrap();
+    b.hub
+        .upsert(server("github", "npx-b", Some(token("b"))))
+        .await
+        .unwrap();
     a.sync.sync_now().await;
     let status = b.sync.sync_now().await;
     assert_eq!(command_of(&b, "github").await.as_deref(), Some("npx-a"));
     assert_eq!(value_of(&b, "github").await, Some(token("a")));
     assert_eq!(status.conflicts.len(), 1, "{status:?}");
-    assert_eq!(status.conflicts[0].kind, McpSyncConflictKind::ChangedElsewhere);
+    assert_eq!(
+        status.conflicts[0].kind,
+        McpSyncConflictKind::ChangedElsewhere
+    );
 
     // Keep this computer's: B's change goes out and reaches A.
     b.hub
@@ -559,7 +631,10 @@ async fn nothing_is_sent_while_the_switch_is_off_and_another_account_starts_over
     let relay = relay();
     let a = machine(&relay, "dev-a").await;
     relay.lock().unwrap().on = false;
-    a.hub.upsert(server("github", "npx", Some(token("a")))).await.unwrap();
+    a.hub
+        .upsert(server("github", "npx", Some(token("a"))))
+        .await
+        .unwrap();
     assert_eq!(a.sync.sync_now().await.state, McpSyncState::Off);
     assert_eq!(relay.lock().unwrap().pushes, 0);
 
@@ -579,4 +654,3 @@ async fn nothing_is_sent_while_the_switch_is_off_and_another_account_starts_over
     assert_eq!(a.sync.sync_now().await.state, McpSyncState::Synced);
     assert_eq!(relay.lock().unwrap().pushes, 2, "the server went out again");
 }
-

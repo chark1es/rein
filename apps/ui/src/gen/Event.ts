@@ -17,6 +17,7 @@ import type { Item } from "./Item";
 import type { McpCaller } from "./McpCaller";
 import type { McpServerStatusKind } from "./McpServerStatusKind";
 import type { McpShareApproval } from "./McpShareApproval";
+import type { McpSyncStatus } from "./McpSyncStatus";
 import type { MemoryChangeReason } from "./MemoryChangeReason";
 import type { MemoryId } from "./MemoryId";
 import type { PlanStep } from "./PlanStep";
@@ -436,7 +437,11 @@ at: string, } | { "type": "mcp_share_approval_requested",
 /**
  * What the owner is asked to approve.
  */
-approval: McpShareApproval, } | { "type": "mcp_share_approval_resolved", 
+approval: McpShareApproval, } | { "type": "mcp_sync_changed", 
+/**
+ * The status now.
+ */
+status: McpSyncStatus, } | { "type": "mcp_share_approval_resolved", 
 /**
  * Approval that is no longer pending.
  */
