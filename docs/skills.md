@@ -276,15 +276,27 @@ are online.
 **Settings → Account → Sync skills and MCP servers** turns it on or off for
 the whole account (ADR-135). It is on by default. It is stored on rein-connect
 (`users.library_sync`), so every computer, the phone and the web app read the
-same value (`GET /v1/me` → `library_sync`, `PUT /v1/account/settings`). While
-it is off, nothing leaves a computer: each daemon knows the switch (it asks
-`/v1/me` before it reads a skill to send, and again before every push, and the
-notice that the switch moved carries its new value), so it builds and sends
-nothing. rein-connect also refuses skill pushes and pulls (`library_sync_off`)
-as a backstop, tells no computer anything, and each Skills page says sync is
-off with a link to the switch. What each computer already has stays as it is.
-Turning it on syncs every computer at once. MCP server sync uses the same
-switch.
+same value (`GET /v1/me` → `library_sync`). It has its own endpoint,
+`PUT /v1/me/library-sync`, which writes that one column and answers with what
+it stored; no other account setting is ever sent with it. A relay that has the
+switch includes `library_sync` in `/v1/me`; one from before it leaves it out
+and always syncs. The app offers the switch only when the relay has it (until
+then Settings says it needs the rein-connect update) and counts a change only
+when the relay answers with the stored value. Flips go out one at a time, in
+order, and a `/v1/me` read that began before a flip started or finished never
+puts the older value back.
+
+While it is off, nothing leaves a computer. Each daemon knows the switch: it
+asks `/v1/me` before it reads a skill to send, and again before every push,
+and the notice that the switch moved carries its new value. Every notice moves
+a switch epoch; a sync takes the epoch when it starts and checks it right
+before each request (after the folder lock and its preparation, with nothing
+awaited in between), so an off notice that lands while a sync prepares stops it
+before anything goes out. rein-connect also refuses skill pushes and pulls
+(`library_sync_off`) as a backstop, tells no computer anything, and each Skills
+page says sync is off with a link to the switch. What each computer already has
+stays as it is. Turning it on syncs every computer at once. MCP server sync uses
+the same switch.
 
 ### How a change travels
 
@@ -348,20 +360,31 @@ advance past an entry that is still uncommitted. The cursor is persisted in
 Each entry carries the skill's on/off choice when someone has made one
 (`SkillEnablement`): which harnesses it is on for, by harness (`claude-code`,
 `codex`, `opencode`, `antigravity`), not by computer, and when the choice was
-made. Only your switches write it; what rein decides by itself (a skill found
-in a folder starts on for the harnesses that already see it, a newly installed
-harness starts as it sees the skill) stays on that computer.
+made. Only your switches write it, and only what you switched: turning a skill
+on or off writes every harness; turning one harness writes that harness alone,
+even the first time. What rein decides by itself (a skill found in a folder
+starts on for the harnesses that already see it, a newly installed harness
+starts as it sees the skill, a harness this computer lacks reads as off here)
+stays on that computer.
 
 - The latest choice wins, whichever computer made it. It is decided apart from
   the content, so switching a skill never makes a new version or a conflict.
 - A computer applies a choice to the harnesses it has. A harness it does not
-  have is remembered and followed if it is installed later. A harness the
-  choice does not name keeps that computer's own default.
+  have is remembered and followed if it is installed later. That includes a
+  harness that comes back: rein remembers which harnesses it found last time
+  (`detected_harnesses`), and one that was gone and is back takes the choices
+  made meanwhile instead of keeping its old rows. A harness the choice does not
+  name keeps that computer's own default.
 - A skill that arrives on a computer for the first time starts as the choice
   says: a skill you turned off is not placed anywhere there.
 - rein-connect keeps the choice beside the entry (`enablement_json`,
   `enablement_at`). A push from an older rein, which does not know about it,
   leaves it as it is; an older rein pulling ignores it.
+- A relay that stores choices says so in every push and pull answer
+  (`enablement`). Choices pushed to an older relay, which drops them, are not
+  marked sent: the daemon records only their content as sent, sends content
+  changes only while that relay answers (so it does not resend every bundle),
+  and once a relay that stores choices answers, the next sync sends them.
 
 ### Folders that get the synced version
 

@@ -14,16 +14,22 @@ All notable changes to rein are recorded here. The format follows
   other one in about two seconds, and its Skills page says "Synced just now".
 - **On and off sync too.** Turning a skill off on one computer turns it off on the others, and a
   skill you turned off is not installed on a computer that gets it for the first time. The latest
-  choice wins. A harness a computer does not have is remembered there.
+  choice wins. Switching one harness shares that harness only, so a computer without Codex never
+  turns Codex off elsewhere. A harness a computer does not have is remembered there, and if you
+  reinstall it, it follows the choices made while it was gone.
 - **One switch for it all.** Settings → Account → **Sync skills and MCP servers** turns sync on
   or off for your whole account (on by default). While it is off nothing is sent or fetched (each
-  computer checks the switch before it reads a skill to send), and each computer keeps the skills
-  it has.
+  computer checks the switch before it reads a skill to send, and again right before each
+  request, so turning it off while a sync is getting ready stops that sync too), and each
+  computer keeps the skills it has. The switch saves on its own and never touches "Require
+  approval for new devices". Until rein-connect is updated, Settings says the switch needs that
+  update instead of offering one that would not stick.
 
 ### Changed
 
 - **A secret in one skill no longer stops sync.** That skill stays on the computer it is on, the
-  status line names it and the file and line to fix, and every other skill still syncs both ways.
+  status line names it and the file and line to fix (each one, when several are held back), and
+  every other skill still syncs both ways.
 - **The skills CLI's folder gets the synced version.** A skill folder rein did not make (the one
   `npx skills add` keeps in `~/.agents/skills`, or your own) is brought up to the version another
   computer synced, as long as nobody changed it on this computer. A folder you edited, or one
@@ -34,10 +40,16 @@ All notable changes to rein are recorded here. The format follows
 - **The docs said rein-connect never decrypts skills.** It stores them encrypted at rest but opens
   them to hand them to your other computers; ADR-035 now says so.
 
+- **On Windows, rein no longer mistakes its own copy of a skill with a script for your edit.**
+  Windows files carry no executable bit, so such a folder read back as a new version that rein
+  imported and sent to your other computers without the bit. rein now matches the folder to the
+  version it holds, the bit aside.
+
 ### Needs
 
 - The relay change needs the next release deployed to rein-connect before computers get the
-  instant notices and the switch. Until then they sync every five minutes, as before.
+  instant notices and the switch. Until then they sync every five minutes, as before, and on/off
+  choices wait on each computer and go out once the updated relay answers.
 
 ## 2.5.0 — 2026-12-10
 
