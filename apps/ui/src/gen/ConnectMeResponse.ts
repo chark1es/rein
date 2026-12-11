@@ -29,6 +29,8 @@ waiting?: Array<DeviceApproval>,
 require_device_approval?: boolean, 
 /**
  * The account's "Sync skills and MCP servers" switch (ADR-135), on by
- * default. Absent from older relays, which always sync.
+ * default. Its presence is how a relay says it has the switch: one
+ * that predates it leaves it out, always syncs, and cannot store a
+ * change, so an app offers the switch only when it is here.
  */
 library_sync?: boolean, };

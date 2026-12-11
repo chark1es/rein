@@ -21,4 +21,11 @@ etag: string | null,
 /**
  * Server time.
  */
-server_time: string, };
+server_time: string, 
+/**
+ * Whether this relay stores on/off choices (ADR-135). A relay from
+ * before them leaves it out and drops every entry's `enabled`, so a
+ * daemon keeps its choices waiting to be sent until a relay that says
+ * so has them.
+ */
+enablement?: boolean, };

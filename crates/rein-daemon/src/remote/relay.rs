@@ -4583,6 +4583,7 @@ mod tests {
             _request: rein_protocol::SkillSyncPush,
         ) -> Result<rein_protocol::SkillSyncPushResponse, rein_skills::SkillError> {
             Ok(rein_protocol::SkillSyncPushResponse {
+                enablement: true,
                 accepted: Vec::new(),
                 rejected: Vec::new(),
                 conflicts: Vec::new(),
@@ -4597,6 +4598,7 @@ mod tests {
         ) -> Result<rein_protocol::SkillSyncPullResponse, rein_skills::SkillError> {
             self.pulls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             Ok(rein_protocol::SkillSyncPullResponse {
+                enablement: true,
                 entries: Vec::new(),
                 conflicts: Vec::new(),
                 etag: Some("7".into()),
