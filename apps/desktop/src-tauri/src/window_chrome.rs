@@ -348,7 +348,8 @@ mod macos {
     use objc2_foundation::{NSPoint, NSRect, NSSize};
 
     use crate::title_bar::{
-        ButtonMetrics, PressId, Presses, drags_natively, press_wall_ms, primary_held,
+        ButtonMetrics, Clocks, PressId, PressTime, Presses, drags_natively, press_time,
+        primary_held,
     };
 
     thread_local! {
@@ -488,7 +489,8 @@ mod macos {
     }
 
     /// A left mouse-down on the main window: it becomes the current press
-    /// under a new id, dated on the page's clock. The monitor sees it before
+    /// under a new id, dated on the monotonic clock with the wall clock's
+    /// offset from it. The monitor sees it before
     /// the window does, so this holds for an inactive window's first press
     /// too, which never reaches the page (WKWebView declines the first
     /// mouse). The shell drags that one itself only in the traffic lights'
@@ -499,22 +501,28 @@ mod macos {
         let point = in_view(window, press).filter(|_| on_view(window, press));
         let drags = point.is_some() && press.clickCount() == 1 && !fullscreen;
         let id =
-            PRESSES.with_borrow_mut(|presses| presses.down(press.retain(), wall_ms(press), drags));
+            PRESSES.with_borrow_mut(|presses| presses.down(press.retain(), dated(press), drags));
         let native = point.is_some_and(|(x, y)| drags_natively(window.isKeyWindow(), x, y));
         if native && PRESSES.with_borrow_mut(|presses| presses.start(id)) {
             enqueue_drag(id);
         }
     }
 
-    /// When `press` went down, on the page's `Date.now()` clock.
-    fn wall_ms(press: &NSEvent) -> Option<f64> {
-        let now = std::time::SystemTime::now()
+    /// The wall clock (`Date.now()`'s) and the system's uptime (the clock
+    /// `NSEvent.timestamp` runs on), read together.
+    fn clocks() -> Option<Clocks> {
+        let wall_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .ok()?
             .as_secs_f64()
             * 1000.0;
         let uptime = objc2_foundation::NSProcessInfo::processInfo().systemUptime();
-        press_wall_ms(now, uptime, press.timestamp())
+        Some(Clocks { wall_ms, uptime })
+    }
+
+    /// When `press` went down (`title_bar::press_time`).
+    fn dated(press: &NSEvent) -> Option<PressTime> {
+        press_time(clocks()?, press.timestamp())
     }
 
     /// Whether `press` landed on the view rather than the window's own
@@ -533,10 +541,13 @@ mod macos {
 
     /// The page's request to drag from its press that went down at `at`:
     /// matched to the current press on the main queue, where the monitor
-    /// keeps it, and dragged there.
+    /// keeps it, with the clocks as they read then, and dragged there.
     pub fn request_drag(at: f64) {
         DispatchQueue::main().exec_async(move || {
-            if let Some(id) = PRESSES.with_borrow_mut(|presses| presses.claim(at)) {
+            let Some(now) = clocks() else {
+                return;
+            };
+            if let Some(id) = PRESSES.with_borrow_mut(|presses| presses.claim(at, now)) {
                 drag(id);
             }
         });
