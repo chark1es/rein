@@ -691,8 +691,13 @@ impl ImportService {
     /// Starts importing every not-yet-imported conversation in `project_keys`.
     ///
     /// Returns as soon as the run is claimed; progress is broadcast. A second
-    /// start while one runs is refused.
-    pub async fn start(&self, project_keys: Vec<String>) -> Result<ImportProgress, ProtoError> {
+    /// start while one runs is refused. `submission_id` is the client's id for
+    /// this start; the run carries it in every progress report.
+    pub async fn start(
+        &self,
+        project_keys: Vec<String>,
+        submission_id: Option<String>,
+    ) -> Result<ImportProgress, ProtoError> {
         if project_keys.is_empty() {
             return Err(ProtoError::new(
                 ProtoErrorCode::InvalidRequest,
@@ -729,8 +734,12 @@ impl ImportService {
             .map(|group| group.files.len() as u32)
             .sum::<u32>();
         let import_id = format!("imp_{}", uuid::Uuid::now_v7().simple());
-        let progress =
-            ImportProgress::starting(import_id, selected.len() as u32, conversations_total);
+        let progress = ImportProgress::starting(
+            import_id,
+            selected.len() as u32,
+            conversations_total,
+            submission_id,
+        );
         {
             let mut state = self.state.lock().await;
             if state.running {

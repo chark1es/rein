@@ -103,12 +103,20 @@ pub(super) async fn handle(
             parent,
             folder,
             name,
+            submission_id,
         } => {
             if let Some(error) = conn.local_host_error(&host) {
                 return Err(error);
             }
+            let submission_id = super::submission_id(submission_id)?;
             projects
-                .start_clone(&url, parent.as_deref(), folder.as_deref(), name)
+                .start_clone(
+                    &url,
+                    parent.as_deref(),
+                    folder.as_deref(),
+                    name,
+                    submission_id,
+                )
                 .await
                 .map(|clone| ResponseBody::ProjectClone { clone })
         }

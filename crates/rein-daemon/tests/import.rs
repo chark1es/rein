@@ -234,6 +234,41 @@ async fn wait_finished(events: &mut tokio::sync::broadcast::Receiver<ImportEvent
     .expect("import finished")
 }
 
+/// A client that loses the start's reply finds its own run by the id it sent,
+/// never by guessing, so every report of the run must carry that id.
+#[tokio::test]
+async fn a_run_carries_the_submission_id_it_was_started_with() {
+    let fixture = fixture(
+        FakeHarness::new(),
+        FakeHarness::new().with_kind(HarnessKind::Codex),
+    )
+    .await;
+    let key = fixture.import.scan().await.projects[0].key.clone();
+    let mut events = fixture.import.subscribe();
+    let started = fixture
+        .import
+        .start(vec![key.clone()], Some("sub_desk".into()))
+        .await
+        .expect("start");
+    assert_eq!(started.submission_id.as_deref(), Some("sub_desk"));
+    let finished = wait_finished(&mut events).await.progress;
+    assert_eq!(finished.submission_id.as_deref(), Some("sub_desk"));
+    let status = fixture.import.status().await.expect("status");
+    assert_eq!(status.import_id, started.import_id);
+    assert_eq!(status.submission_id.as_deref(), Some("sub_desk"));
+
+    // A start that sends none (an older client) reports none.
+    let mut events = fixture.import.subscribe();
+    fixture
+        .import
+        .start(vec![key], None)
+        .await
+        .expect("start again");
+    wait_finished(&mut events).await;
+    let status = fixture.import.status().await.expect("status");
+    assert_eq!(status.submission_id, None);
+}
+
 #[tokio::test]
 async fn imports_both_formats_and_skips_duplicates_on_a_second_run() {
     let fixture = fixture(
@@ -252,7 +287,7 @@ async fn imports_both_formats_and_skips_duplicates_on_a_second_run() {
     let mut events = fixture.import.subscribe();
     let started = fixture
         .import
-        .start(vec![project.key.clone()])
+        .start(vec![project.key.clone()], None)
         .await
         .expect("start");
     assert!(started.running);
@@ -310,7 +345,7 @@ async fn imports_both_formats_and_skips_duplicates_on_a_second_run() {
     let mut events = fixture.import.subscribe();
     fixture
         .import
-        .start(vec![project.key.clone()])
+        .start(vec![project.key.clone()], None)
         .await
         .expect("start again");
     let again = wait_finished(&mut events).await.progress;
@@ -330,7 +365,7 @@ async fn a_failed_native_resume_falls_back_to_a_bounded_handoff() {
     .await;
     let scan = fixture.import.scan().await;
     let key = scan.projects[0].key.clone();
-    fixture.import.start(vec![key]).await.expect("start");
+    fixture.import.start(vec![key], None).await.expect("start");
     let threads = wait_for_threads(&fixture, 2).await;
     let claude = threads
         .iter()
@@ -392,7 +427,7 @@ async fn a_large_request_still_hands_off_the_recent_history_once() {
     let scan = fixture.import.scan().await;
     fixture
         .import
-        .start(vec![scan.projects[0].key.clone()])
+        .start(vec![scan.projects[0].key.clone()], None)
         .await
         .expect("start");
     let threads = wait_for_threads(&fixture, 2).await;
@@ -456,7 +491,7 @@ async fn a_native_resume_is_preferred_when_the_harness_accepts_it() {
     let scan = fixture.import.scan().await;
     fixture
         .import
-        .start(vec![scan.projects[0].key.clone()])
+        .start(vec![scan.projects[0].key.clone()], None)
         .await
         .expect("start");
     let threads = wait_for_threads(&fixture, 2).await;
@@ -492,7 +527,7 @@ async fn a_later_startup_death_keeps_the_resume_id_and_fails_normally() {
     let scan = fixture.import.scan().await;
     fixture
         .import
-        .start(vec![scan.projects[0].key.clone()])
+        .start(vec![scan.projects[0].key.clone()], None)
         .await
         .expect("start");
     let threads = wait_for_threads(&fixture, 2).await;
@@ -570,7 +605,7 @@ async fn an_import_keeps_the_transcript_only_in_its_journaled_items() {
     let scan = fixture.import.scan().await;
     fixture
         .import
-        .start(vec![scan.projects[0].key.clone()])
+        .start(vec![scan.projects[0].key.clone()], None)
         .await
         .expect("start");
     let threads = wait_for_threads(&fixture, 2).await;
@@ -621,7 +656,7 @@ async fn a_restarted_imported_thread_still_hands_off_its_history() {
     let scan = fixture.import.scan().await;
     fixture
         .import
-        .start(vec![scan.projects[0].key.clone()])
+        .start(vec![scan.projects[0].key.clone()], None)
         .await
         .expect("start");
     let threads = wait_for_threads(&fixture, 2).await;
@@ -792,7 +827,7 @@ async fn a_resume_that_dies_before_its_session_falls_back_to_the_handoff() {
     let scan = fixture.import.scan().await;
     fixture
         .import
-        .start(vec![scan.projects[0].key.clone()])
+        .start(vec![scan.projects[0].key.clone()], None)
         .await
         .expect("start");
     let threads = wait_for_threads(&fixture, 2).await;
@@ -860,7 +895,7 @@ async fn two_copies_of_one_session_in_one_run_create_one_thread() {
     assert_eq!(scan.projects[0].conversations, 2);
     let mut events = import.subscribe();
     import
-        .start(vec![scan.projects[0].key.clone()])
+        .start(vec![scan.projects[0].key.clone()], None)
         .await
         .expect("start");
     let finished = wait_finished(&mut events).await.progress;
@@ -902,7 +937,7 @@ async fn importing_the_newest_hundred_still_offers_the_older_conversations() {
 
     let mut events = import.subscribe();
     import
-        .start(vec![scan.projects[0].key.clone()])
+        .start(vec![scan.projects[0].key.clone()], None)
         .await
         .expect("start");
     let finished = wait_finished(&mut events).await.progress;
@@ -918,7 +953,7 @@ async fn importing_the_newest_hundred_still_offers_the_older_conversations() {
     assert_eq!(scan.projects[0].importable, 2);
     let mut events = import.subscribe();
     import
-        .start(vec![scan.projects[0].key.clone()])
+        .start(vec![scan.projects[0].key.clone()], None)
         .await
         .expect("second start");
     let finished = wait_finished(&mut events).await.progress;
@@ -1005,7 +1040,7 @@ async fn a_worktree_conversation_belongs_to_the_main_checkout() {
 
     let mut events = import.subscribe();
     import
-        .start(vec![scan.projects[0].key.clone()])
+        .start(vec![scan.projects[0].key.clone()], None)
         .await
         .expect("start");
     wait_finished(&mut events).await;
@@ -1036,7 +1071,7 @@ async fn an_imported_thread_is_still_settled_with_its_timestamps_after_a_restart
     let scan = fixture.import.scan().await;
     fixture
         .import
-        .start(vec![scan.projects[0].key.clone()])
+        .start(vec![scan.projects[0].key.clone()], None)
         .await
         .expect("start");
     wait_for_threads(&fixture, 2).await;
@@ -1149,7 +1184,7 @@ async fn a_prompt_beside_a_large_attachment_is_discovered_and_imported() {
     );
     let mut events = import.subscribe();
     import
-        .start(vec![scan.projects[0].key.clone()])
+        .start(vec![scan.projects[0].key.clone()], None)
         .await
         .expect("start");
     wait_finished(&mut events).await;
@@ -1226,7 +1261,7 @@ async fn two_differently_named_copies_with_a_late_session_id_import_once() {
     );
     let mut events = import.subscribe();
     import
-        .start(vec![scan.projects[0].key.clone()])
+        .start(vec![scan.projects[0].key.clone()], None)
         .await
         .expect("start");
     wait_finished(&mut events).await;
@@ -1298,7 +1333,7 @@ async fn an_imported_session_with_a_late_id_is_not_offered_again() {
         );
         let mut events = import.subscribe();
         import
-            .start(vec![scan.projects[0].key.clone()])
+            .start(vec![scan.projects[0].key.clone()], None)
             .await
             .expect("start");
         wait_finished(&mut events).await;
@@ -1374,7 +1409,7 @@ async fn a_transcript_replaced_by_another_session_is_offered() {
     );
     let mut events = import.subscribe();
     import
-        .start(vec![scan.projects[0].key.clone()])
+        .start(vec![scan.projects[0].key.clone()], None)
         .await
         .expect("start");
     wait_finished(&mut events).await;
@@ -1407,7 +1442,7 @@ async fn a_transcript_replaced_by_another_session_is_offered() {
 
     let mut events = import.subscribe();
     import
-        .start(vec![scan.projects[0].key.clone()])
+        .start(vec![scan.projects[0].key.clone()], None)
         .await
         .expect("start");
     wait_finished(&mut events).await;
@@ -1468,7 +1503,7 @@ async fn a_path_keyed_rollout_that_grows_is_offered_again() {
     );
     let mut events = import.subscribe();
     import
-        .start(vec![scan.projects[0].key.clone()])
+        .start(vec![scan.projects[0].key.clone()], None)
         .await
         .expect("start");
     wait_finished(&mut events).await;
@@ -1558,7 +1593,7 @@ async fn a_token_in_a_prompt_is_redacted_before_it_reaches_the_journal() {
     let scan = import.scan().await;
     let mut events = import.subscribe();
     import
-        .start(vec![scan.projects[0].key.clone()])
+        .start(vec![scan.projects[0].key.clone()], None)
         .await
         .expect("start");
     wait_finished(&mut events).await;

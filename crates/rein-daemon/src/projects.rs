@@ -420,13 +420,15 @@ impl ProjectService {
     /// The folder is `<parent>/<folder or repository name>`. When that folder
     /// already holds the same repository it is opened as a project instead.
     /// When it holds something else and no folder name was given,
-    /// `<repository>-<owner>` is tried before giving up.
+    /// `<repository>-<owner>` is tried before giving up. `submission_id` is
+    /// the client's id for this start; the clone carries it in every report.
     pub async fn start_clone(
         self: &Arc<Self>,
         url: &str,
         parent: Option<&str>,
         folder: Option<&str>,
         name: Option<String>,
+        submission_id: Option<String>,
     ) -> Result<ProjectClone, ProtoError> {
         let url = clone_url(url)?;
         let parent = match parent.map(str::trim).filter(|parent| !parent.is_empty()) {
@@ -487,6 +489,7 @@ impl ProjectService {
                     reused: true,
                     started_at: now,
                     finished_at: Some(now),
+                    submission_id,
                 };
                 let (cancel, _) = watch::channel(false);
                 let (_, ended) = watch::channel(true);
@@ -528,6 +531,7 @@ impl ProjectService {
             reused: false,
             started_at: Utc::now(),
             finished_at: None,
+            submission_id,
         };
         let (cancel, cancel_rx) = watch::channel(false);
         let (ended_tx, ended) = watch::channel(false);
@@ -1608,7 +1612,10 @@ mod tests {
         let mut events = projects.subscribe_clones();
         let url = format!("file://{}", origin.display());
 
-        let started = projects.start_clone(&url, None, None, None).await.unwrap();
+        let started = projects
+            .start_clone(&url, None, None, None, None)
+            .await
+            .unwrap();
         assert_eq!(started.state, CloneState::Running);
         assert_eq!(started.stage, CloneStage::Connecting);
         assert_eq!(Path::new(&started.path), home.path().join("rein/api"));
@@ -1625,13 +1632,55 @@ mod tests {
 
         // The same repository again opens the folder it is already in.
         let again = projects
-            .start_clone(&format!("{url}.git"), None, None, None)
+            .start_clone(&format!("{url}.git"), None, None, None, None)
             .await
             .unwrap();
         assert_eq!(again.state, CloneState::Done);
         assert!(again.reused);
         assert_eq!(again.project.unwrap().id, project.id);
         assert_eq!(projects.list().await.len(), 1);
+    }
+
+    /// A client that loses the start's reply finds its own clone by the id it
+    /// sent, so the start reply, the list and every frame carry it.
+    #[tokio::test]
+    async fn a_clone_carries_the_submission_id_it_was_started_with() {
+        let data = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let origin = home.path().join("src/acme/api");
+        if !origin_repo(&origin) {
+            eprintln!("git is not available; skipping the clone test");
+            return;
+        }
+        let projects = Arc::new(service(data.path(), home.path()));
+        let mut events = projects.subscribe_clones();
+        let url = format!("file://{}", origin.display());
+
+        let started = projects
+            .start_clone(&url, None, None, None, Some("sub_desk".into()))
+            .await
+            .unwrap();
+        assert_eq!(started.submission_id.as_deref(), Some("sub_desk"));
+        let listed = projects.clones();
+        assert_eq!(listed[0].clone_id, started.clone_id);
+        assert_eq!(listed[0].submission_id.as_deref(), Some("sub_desk"));
+        let done = until_ended(&mut events, &started.clone_id).await;
+        assert_eq!(done.state, CloneState::Done, "{:?}", done.error);
+        assert_eq!(done.submission_id.as_deref(), Some("sub_desk"));
+
+        // A start that reopens the folder echoes its own id, not the first's.
+        let again = projects
+            .start_clone(&url, None, None, None, Some("sub_phone".into()))
+            .await
+            .unwrap();
+        assert!(again.reused);
+        assert_eq!(again.submission_id.as_deref(), Some("sub_phone"));
+        let listed = projects.clones();
+        let reused = listed
+            .iter()
+            .find(|clone| clone.clone_id == again.clone_id)
+            .unwrap();
+        assert_eq!(reused.submission_id.as_deref(), Some("sub_phone"));
     }
 
     #[tokio::test]
@@ -1649,7 +1698,10 @@ mod tests {
         let mut events = projects.subscribe_clones();
         let url = format!("file://{}", origin.display());
 
-        let started = projects.start_clone(&url, None, None, None).await.unwrap();
+        let started = projects
+            .start_clone(&url, None, None, None, None)
+            .await
+            .unwrap();
         assert_eq!(Path::new(&started.path), home.path().join("rein/api-acme"));
         let done = until_ended(&mut events, &started.clone_id).await;
         assert_eq!(done.state, CloneState::Done, "{:?}", done.error);
@@ -1657,7 +1709,7 @@ mod tests {
 
         // A folder name the person typed is never renamed behind their back.
         let error = projects
-            .start_clone(&url, None, Some("api"), None)
+            .start_clone(&url, None, Some("api"), None, None)
             .await
             .unwrap_err();
         assert!(error.message.contains("holds something else"), "{error:?}");
@@ -1673,7 +1725,7 @@ mod tests {
             "https://example.invalid/acme/api.",
         ] {
             let error = projects
-                .start_clone(url, None, None, None)
+                .start_clone(url, None, None, None, None)
                 .await
                 .unwrap_err();
             assert_eq!(error.code, ProtoErrorCode::InvalidRequest);
@@ -1715,7 +1767,10 @@ mod tests {
         let projects = Arc::new(service(data.path(), home.path()));
         let mut events = projects.subscribe_clones();
 
-        let started = projects.start_clone(&url, None, None, None).await.unwrap();
+        let started = projects
+            .start_clone(&url, None, None, None, None)
+            .await
+            .unwrap();
         assert!(!started.reused, "the empty repository is not registered");
         assert_eq!(Path::new(&started.path), home.path().join("rein/api-acme"));
         let done = until_ended(&mut events, &started.clone_id).await;
@@ -1762,7 +1817,10 @@ mod tests {
 
         let projects = Arc::new(service(data.path(), home.path()));
         let mut events = projects.subscribe_clones();
-        let started = projects.start_clone(&url, None, None, None).await.unwrap();
+        let started = projects
+            .start_clone(&url, None, None, None, None)
+            .await
+            .unwrap();
         assert_eq!(Path::new(&started.path), partial, "not moved to api-acme");
         let done = until_ended(&mut events, &started.clone_id).await;
         assert_eq!(done.state, CloneState::Done, "{:?}", done.error);
@@ -1794,6 +1852,7 @@ mod tests {
                 reused: false,
                 started_at: Utc::now(),
                 finished_at: None,
+                submission_id: None,
             },
             cancel,
             ended,
@@ -1824,7 +1883,10 @@ mod tests {
 
         let projects = Arc::new(service(data.path(), home.path()));
         let mut events = projects.subscribe_clones();
-        let started = projects.start_clone(&url, None, None, None).await.unwrap();
+        let started = projects
+            .start_clone(&url, None, None, None, None)
+            .await
+            .unwrap();
         assert_eq!(Path::new(&started.path), home.path().join("rein/api-acme"));
         let done = until_ended(&mut events, &started.clone_id).await;
         assert_eq!(done.state, CloneState::Done, "{:?}", done.error);
@@ -1938,6 +2000,7 @@ mod tests {
                         reused: false,
                         started_at: Utc::now(),
                         finished_at: None,
+                        submission_id: None,
                     },
                     cancel,
                     ended,
@@ -1965,7 +2028,10 @@ mod tests {
         }
         let (url, server) = silent_server().await;
         let projects = Arc::new(service(data.path(), home.path()));
-        let started = projects.start_clone(&url, None, None, None).await.unwrap();
+        let started = projects
+            .start_clone(&url, None, None, None, None)
+            .await
+            .unwrap();
         let target = PathBuf::from(&started.path);
         wait_for_dir(&target).await;
 
@@ -1994,7 +2060,10 @@ mod tests {
         let url = format!("file://{}", origin.display());
 
         // Even before any chat made the folder, the clone goes next to it.
-        let started = projects.start_clone(&url, None, None, None).await.unwrap();
+        let started = projects
+            .start_clone(&url, None, None, None, None)
+            .await
+            .unwrap();
         assert_eq!(
             Path::new(&started.path),
             home.path().join("rein/chats-acme")
@@ -2005,7 +2074,7 @@ mod tests {
 
         // A typed folder name that lands on it is refused, not renamed.
         let error = projects
-            .start_clone(&url, None, Some("chats"), None)
+            .start_clone(&url, None, Some("chats"), None, None)
             .await
             .unwrap_err();
         assert!(error.message.contains("keeps chats"), "{error:?}");
@@ -2099,13 +2168,16 @@ mod tests {
         }
         let (url, server) = silent_server().await;
         let projects = Arc::new(service(data.path(), home.path()));
-        let started = projects.start_clone(&url, None, None, None).await.unwrap();
+        let started = projects
+            .start_clone(&url, None, None, None, None)
+            .await
+            .unwrap();
         let target = PathBuf::from(&started.path);
         wait_for_dir(&target).await;
 
         // A second clone into the same folder is refused while one runs.
         let busy = projects
-            .start_clone(&url, None, None, None)
+            .start_clone(&url, None, None, None, None)
             .await
             .unwrap_err();
         assert_eq!(busy.code, ProtoErrorCode::Conflict);
@@ -2144,6 +2216,7 @@ mod tests {
             reused: false,
             started_at: Utc::now(),
             finished_at: None,
+            submission_id: None,
         };
         lock(&projects.clones).insert(
             clone.clone_id.clone(),
@@ -2184,7 +2257,7 @@ mod tests {
         let parent = home.path().join("elsewhere");
         std::fs::create_dir(&parent).unwrap();
         let started = projects
-            .start_clone(&url, Some(&parent.display().to_string()), None, None)
+            .start_clone(&url, Some(&parent.display().to_string()), None, None, None)
             .await
             .unwrap();
         assert_eq!(Path::new(&started.path), parent.join("huge"));
@@ -2233,7 +2306,7 @@ mod tests {
         let projects = Arc::new(service(data.path(), home.path()));
         let mut events = projects.subscribe_clones();
         let started = projects
-            .start_clone("torvalds/linux", None, None, None)
+            .start_clone("torvalds/linux", None, None, None, None)
             .await
             .unwrap();
         let receiving = tokio::time::timeout(Duration::from_secs(240), async {

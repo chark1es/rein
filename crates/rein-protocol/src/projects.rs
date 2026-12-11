@@ -172,6 +172,12 @@ pub struct ProjectClone {
     /// When it ended.
     #[serde(default)]
     pub finished_at: Option<DateTime<Utc>>,
+    /// The id the client sent with `StartProjectClone`, echoed so the client
+    /// that started it can tell its own clone from anyone else's. Absent when
+    /// none was sent, and from older daemons.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub submission_id: Option<String>,
 }
 
 /// A transient clone progress frame.
