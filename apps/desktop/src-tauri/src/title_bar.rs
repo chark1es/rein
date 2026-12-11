@@ -1,11 +1,10 @@
-//! The macOS title bar's geometry and press rules (ADR-133): pure maths,
-//! std only, so its tests run on any host. `window_chrome` applies it.
+//! The macOS title bar's geometry and press rules (ADR-133): pure logic,
+//! std and serde only, so its tests run on any host. `window_chrome` applies it.
 
 #![cfg_attr(not(target_os = "macos"), allow(dead_code))]
 
-/// The view's header row, in points (`--header-height` in quiet.css). The
-/// traffic lights centre on it, and on macOS a first press in this strip of
-/// an inactive window moves it.
+/// The view's header row, in points (`--header-height` in tokens.css; a
+/// test holds the two equal). The traffic lights centre on it.
 pub const HEADER_HEIGHT: f64 = 60.0;
 
 /// How far in from the window's left edge the close button starts, in points.
@@ -303,7 +302,10 @@ mod tests {
         // A still press, or a jitter, asks nothing: it only activates.
         assert_eq!(presses.moved(at(300.0, 20.0)), None);
         assert_eq!(presses.moved(at(302.0, 21.0)), None);
-        assert_eq!(presses.moved(at(303.0, 20.0)), Some((at(300.0, 20.0), VIEW)));
+        assert_eq!(
+            presses.moved(at(303.0, 20.0)),
+            Some((at(300.0, 20.0), VIEW))
+        );
         // Once per press.
         assert_eq!(presses.moved(at(340.0, 60.0)), None);
         // The view's answer names the press, so it drags from it.

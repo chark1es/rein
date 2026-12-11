@@ -231,7 +231,10 @@ pub fn main_window_config(
         .find(|window| window.label == "main")
         .cloned()
         .ok_or("the config has no main window")?;
-    let fallback = window.traffic_light_position.as_ref().map(|position| position.y);
+    let fallback = window
+        .traffic_light_position
+        .as_ref()
+        .map(|position| position.y);
     let Some(button) = button else {
         return Ok((
             window,
@@ -501,9 +504,8 @@ mod macos {
             }
             event.as_ptr()
         });
-        let mask = NSEventMask::LeftMouseDown
-            | NSEventMask::LeftMouseDragged
-            | NSEventMask::LeftMouseUp;
+        let mask =
+            NSEventMask::LeftMouseDown | NSEventMask::LeftMouseDragged | NSEventMask::LeftMouseUp;
         // SAFETY: the handler returns the event it was given, never a dangling
         // pointer.
         let monitor =

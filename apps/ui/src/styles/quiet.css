@@ -4453,6 +4453,13 @@ dl.q-tool-io-in {
   font-size: 12px;
   color: var(--fg-2);
 }
+/* A banner across the top of the app (demo mode, the connection): 8px below
+   whatever is above it. Under a desktop title bar the first one takes the
+   header row's place instead (the title-bar block below). */
+.q-banner.q-banner-top {
+  flex: none;
+  margin-top: 8px;
+}
 /* A sidebar banner spans the search field's and the rows' 8px inset; it
    follows the base rule so its margin wins. */
 .q-side-banner {
@@ -8078,17 +8085,51 @@ html.q-scanning #root {
   margin-right: var(--chrome-controls-w);
 }
 /* A banner at the very top of the main column takes the header row's place
-   there, so it drags the window (DRAG_REGION_LIST) and its line shares the
-   centre of "rein", the sidebar's buttons and the window's own buttons. */
+   there: it is as tall as the header row, its line shares the centre of
+   "rein", the sidebar's buttons and the window's own buttons, and its whole
+   row drags the window (DRAG_REGION_LIST) except its buttons and details.
+   The new-device notice's first row grows to the header's height; a plain
+   banner keeps its 32px pill, drawn behind it, inside a row that runs from
+   the column's edge to the window controls (or, with the sidebar closed on
+   macOS, from the traffic lights), so the strip around the pill drags too. */
 [data-chrome]
   [data-slot="resizable-panel"]
   > .q-device-notice:first-child
   > .q-device-notice-row:first-child {
   min-height: var(--header-height);
 }
+[data-chrome] [data-slot="resizable-panel"] > .q-banner:first-child {
+  --q-top-banner-l: 12px;
+  --q-top-banner-r: 12px;
+  --q-top-banner-y: calc((var(--header-height) - 32px) / 2);
+  position: relative;
+  isolation: isolate;
+  height: auto;
+  min-height: var(--header-height);
+  margin: 0;
+  padding: var(--q-top-banner-y) calc(var(--q-top-banner-r) + 10px) var(--q-top-banner-y)
+    calc(var(--q-top-banner-l) + 10px);
+  border-radius: 0;
+  background: none;
+}
+[data-chrome] [data-slot="resizable-panel"] > .q-banner.wrap:first-child {
+  padding-block: calc(var(--q-top-banner-y) + 4px);
+}
+[data-chrome] [data-slot="resizable-panel"] > .q-banner:first-child::before {
+  content: "";
+  position: absolute;
+  z-index: -1;
+  inset: var(--q-top-banner-y) var(--q-top-banner-r) var(--q-top-banner-y) var(--q-top-banner-l);
+  border-radius: 8px;
+  background: var(--fill);
+  pointer-events: none;
+}
+[data-chrome="controls"] [data-slot="resizable-panel"] > .q-banner:first-child {
+  --q-top-banner-r: var(--chrome-controls-w);
+}
 /* With the sidebar closed, that banner starts at the window's left edge
    (the collapsed rail sits below the banners), under the macOS traffic
-   lights: it starts after them. */
+   lights: its content starts after them. */
 [data-chrome="inset"]:not([data-fullscreen])
   .q-app:not(:has(.q-side))
   [data-slot="resizable-panel"]
@@ -8100,7 +8141,7 @@ html.q-scanning #root {
   .q-app:not(:has(.q-side))
   [data-slot="resizable-panel"]
   > .q-banner:first-child {
-  margin-left: var(--chrome-inset-w);
+  --q-top-banner-l: var(--chrome-inset-w);
 }
 /* A pane with no header of its own (Settings, Welcome, the start screen,
    waiting for approval, no computer) gets an empty strip as tall as the

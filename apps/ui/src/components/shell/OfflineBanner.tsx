@@ -50,8 +50,8 @@ export function OfflineBanner({
     if (savedAt === null || status === "online") return null;
     return (
       <div
-        className="q-banner"
-        style={inline ? { flex: "none", margin: "0 12px 8px" } : { flex: "none", marginTop: 8 }}
+        className={cn("q-banner", !inline && "q-banner-top")}
+        style={inline ? { flex: "none", margin: "0 12px 8px" } : undefined}
         data-reason="saved"
       >
         <span className="ic">
@@ -70,8 +70,8 @@ export function OfflineBanner({
 
   return (
     <div
-      className={cn("q-banner wrap q-conn", open && "open")}
-      style={inline ? { flex: "none", margin: "0 12px 8px" } : { flex: "none", marginTop: 8 }}
+      className={cn("q-banner wrap q-conn", !inline && "q-banner-top", open && "open")}
+      style={inline ? { flex: "none", margin: "0 12px 8px" } : undefined}
       data-reason={problem.reason}
     >
       <span className="ic">
