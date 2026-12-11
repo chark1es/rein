@@ -4627,13 +4627,16 @@ mod tests {
         let pulls = || api.pulls.load(std::sync::atomic::Ordering::SeqCst);
 
         sync_notice(&skills, rein_protocol::LibrarySyncKind::Skills, None, None);
+        // Until that sync is done (its cursor recorded), not just until its
+        // pull went out: a notice before then is one more pull, by design.
         tokio::time::timeout(Duration::from_millis(1500), async {
-            while pulls() == 0 {
+            while skills.sync_status().state != rein_protocol::SkillSyncState::Synced {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
         })
         .await
         .expect("the notice did not pull before the timer would have");
+        assert_eq!(pulls(), 1);
         sync_notice(&skills, rein_protocol::LibrarySyncKind::Mcp, None, None);
         sync_notice(
             &skills,
