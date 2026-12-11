@@ -3920,6 +3920,13 @@ dl.q-tool-io-in {
   gap: 8px;
   height: var(--header-height);
   padding-inline: max(var(--page-gutter), calc((100% - var(--page-w)) / 2 + var(--page-gutter)));
+  /* On macOS with the sidebar collapsed, never under the traffic lights'
+     room (--q-lights-l, ADR-133). */
+  padding-left: max(
+    var(--q-lights-l, 0px),
+    var(--page-gutter),
+    calc((100% - var(--page-w)) / 2 + var(--page-gutter))
+  );
   border-bottom: 1px solid var(--line);
   flex: none;
 }
@@ -4452,6 +4459,13 @@ dl.q-tool-io-in {
   background: var(--fill);
   font-size: 12px;
   color: var(--fg-2);
+}
+/* A banner across the top of the app (demo mode, the connection): 8px below
+   whatever is above it. Under a desktop title bar the first one takes the
+   header row's place instead (the title-bar block below). */
+.q-banner.q-banner-top {
+  flex: none;
+  margin-top: 8px;
 }
 /* A sidebar banner spans the search field's and the rows' 8px inset; it
    follows the base rule so its margin wins. */
@@ -7899,6 +7913,8 @@ html.q-scanning #root {
   /* Three 46px caption buttons, and before them a hairline with 8px either
      side. */
   --chrome-controls-w: calc(3 * 46px + 17px);
+}
+[data-chrome] {
   /* A headerless pane's empty top strip: the header row. */
   --chrome-strip-h: var(--header-height);
 }
@@ -7988,16 +8004,39 @@ html.q-scanning #root {
   background: #a92a1e;
   color: #fff;
 }
-/* The sidebar's top row centres on the header row, like the collapsed
-   rail's first button. */
+/* The sidebar's top row is the header row: it centres on the header's line,
+   like the collapsed rail's first button, and the search field starts below
+   it (on macOS, below the lights' room). */
 [data-chrome] .q-side-hd {
-  padding-top: calc((var(--header-height) - 32px) / 2);
+  padding-top: 0;
+  gap: 0;
 }
-/* macOS: the traffic lights sit 16px in, centred on the header row
-   (`tauri.macos.conf.json`); three 14px lights 20px apart end at 70px, and a
-   12px gap follows. Fullscreen hides them, and their room goes too. */
+[data-chrome] .q-side-top {
+  height: var(--header-height);
+}
+/* macOS: the traffic lights start 16px in and the shell centres them on the
+   header row from the buttons' measured size (ADR-133). How far apart they
+   sit differs between macOS releases (23px apart on macOS 26, so the last
+   ends near 76px), so the row keeps 90px for them, as T3 Code does.
+   Fullscreen hides them, and their room goes too. */
 [data-chrome="inset"]:not([data-fullscreen]) {
-  --chrome-inset-w: 82px;
+  --chrome-inset-w: 90px;
+}
+/* The lights' room itself (`addLightsRoom`, ADR-133): an empty drag region
+   over it, above the app's own rows, so no control can ever sit under the
+   lights and the shell can drag an inactive window from there in one press
+   (the page never sees that press). Top-layer popups still draw over it. */
+.q-lights-room {
+  display: none;
+}
+[data-chrome="inset"]:not([data-fullscreen]) .q-lights-room {
+  display: block;
+  position: fixed;
+  top: 0;
+  left: 0;
+  z-index: 50;
+  width: var(--chrome-inset-w);
+  height: var(--header-height);
 }
 /* The sidebar's top row ("rein" and its buttons) starts after the lights. */
 [data-chrome="inset"]:not([data-fullscreen]) .q-side-top {
@@ -8021,17 +8060,27 @@ html.q-scanning #root {
   background: var(--bg);
   border-bottom: 1px solid var(--line);
 }
-[data-chrome="inset"]:not([data-fullscreen])
-  .q-app:has(.q-side-rail)
-  :is(.q-th-head, .q-pv-full-bar, .q-rp-max .q-rp-head) {
-  padding-left: calc(var(--chrome-inset-w) - 49px);
+/* With the sidebar collapsed, the main column's first row reaches under the
+   lights. Every row that can be first there (the thread and draft header,
+   the full preview's bar, the maximized panel's header, a page header, the
+   phone-style top bar some pages keep on desktop) starts after the room by
+   one value, --q-lights-l: how far the room reaches past the row's own left
+   edge. That is the whole room where the row starts at the window's edge
+   (the header carries the show-sidebar button itself), and what the room
+   leaves beside the 48px rail otherwise. A page header reads it in its own
+   rule; a headerless pane gets the top strip below. lightsRoom.sweep.test.ts
+   renders every screen in Chromium, sidebar open and collapsed, and checks
+   that no control's box meets the room. */
+[data-chrome="inset"]:not([data-fullscreen]) .q-app:not(:has(.q-side)) {
+  --q-lights-l: var(--chrome-inset-w);
 }
-/* ...or, where the header carries the show-sidebar button itself, that
-   button starts after them. */
+[data-chrome="inset"]:not([data-fullscreen]) .q-app:has(.q-side-rail) {
+  --q-lights-l: calc(var(--chrome-inset-w) - 48px);
+}
 [data-chrome="inset"]:not([data-fullscreen])
-  .q-app:not(:has(.q-side-rail))
-  .q-th-head:has(> .q-hd-l) {
-  padding-left: var(--chrome-inset-w);
+  .q-app:not(:has(.q-side))
+  :is(.q-th-head, .q-pv-full-bar, .q-rp-max .q-rp-head, .q-ph-nav) {
+  padding-left: var(--q-lights-l);
 }
 /* The right panel open beside the thread starts with an empty strip as tall
    as the thread header, its hairline on the header's, so the top row reads
@@ -8075,9 +8124,76 @@ html.q-scanning #root {
 [data-chrome="controls"] [data-slot="resizable-panel"] > .q-banner {
   margin-right: var(--chrome-controls-w);
 }
+/* A banner at the very top of the main column takes the header row's place
+   there: it is as tall as the header row, its line shares the centre of
+   "rein", the sidebar's buttons and the window's own buttons, and its whole
+   row drags the window (DRAG_REGION_LIST) except its buttons and details.
+   The new-device notice's first row grows to the header's height; a plain
+   banner keeps its 32px pill, drawn behind it, inside a row that runs from
+   the column's edge to the window controls (or, with the sidebar closed on
+   macOS, from the traffic lights), so the strip around the pill drags too. */
+[data-chrome]
+  [data-slot="resizable-panel"]
+  > .q-device-notice:first-child
+  > .q-device-notice-row:first-child {
+  min-height: var(--header-height);
+}
+[data-chrome] [data-slot="resizable-panel"] > .q-banner:first-child {
+  --q-top-banner-l: 12px;
+  --q-top-banner-r: 12px;
+  --q-top-banner-y: calc((var(--header-height) - 32px) / 2);
+  position: relative;
+  isolation: isolate;
+  height: auto;
+  min-height: var(--header-height);
+  margin: 0;
+  padding: var(--q-top-banner-y) calc(var(--q-top-banner-r) + 10px) var(--q-top-banner-y)
+    calc(var(--q-top-banner-l) + 10px);
+  border-radius: 0;
+  background: none;
+}
+[data-chrome] [data-slot="resizable-panel"] > .q-banner.wrap:first-child {
+  padding-block: calc(var(--q-top-banner-y) + 4px);
+}
+[data-chrome] [data-slot="resizable-panel"] > .q-banner:first-child::before {
+  content: "";
+  position: absolute;
+  z-index: -1;
+  inset: var(--q-top-banner-y) var(--q-top-banner-r) var(--q-top-banner-y) var(--q-top-banner-l);
+  border-radius: 8px;
+  background: var(--fill);
+  pointer-events: none;
+}
+/* An error banner keeps its danger tint (and its taller padding) there. */
+[data-chrome] [data-slot="resizable-panel"] > .q-banner.err:first-child {
+  padding-block: calc(var(--q-top-banner-y) + 4px);
+}
+[data-chrome] [data-slot="resizable-panel"] > .q-banner.err:first-child::before {
+  background: var(--danger-soft);
+}
+[data-chrome="controls"] [data-slot="resizable-panel"] > .q-banner:first-child {
+  --q-top-banner-r: var(--chrome-controls-w);
+}
+/* With the sidebar closed, that banner starts at the window's left edge
+   (the collapsed rail sits below the banners), under the macOS traffic
+   lights: its content starts after them. */
+[data-chrome="inset"]:not([data-fullscreen])
+  .q-app:not(:has(.q-side))
+  [data-slot="resizable-panel"]
+  > .q-device-notice:first-child
+  > .q-device-notice-row:first-child {
+  padding-left: var(--chrome-inset-w);
+}
+[data-chrome="inset"]:not([data-fullscreen])
+  .q-app:not(:has(.q-side))
+  [data-slot="resizable-panel"]
+  > .q-banner:first-child {
+  --q-top-banner-l: var(--chrome-inset-w);
+}
 /* A pane with no header of its own (Settings, Welcome, the start screen,
    waiting for approval, no computer) gets an empty strip as tall as the
-   header row, so its content never runs under the controls. A real element
+   header row, so its content never runs under the controls or, on macOS,
+   the traffic lights' room. A real element
    over it (`.q-pane-strip`, rendered by AppShell) is the drag region, so
    WebView2 has a box to mark. */
 .q-pane-host {
@@ -8090,13 +8206,12 @@ html.q-scanning #root {
 .q-pane-strip {
   display: none;
 }
-[data-chrome="controls"]
-  .q-main:has(> :is(.q-page, .q-center-empty, .q-home-empty):first-child)::before {
+[data-chrome] .q-main:has(> :is(.q-page, .q-center-empty, .q-home-empty):first-child)::before {
   content: "";
   flex: none;
   height: var(--chrome-strip-h);
 }
-[data-chrome="controls"]
+[data-chrome]
   .q-pane-host:has(> .q-main > :is(.q-page, .q-center-empty, .q-home-empty):first-child)
   > .q-pane-strip {
   display: block;
@@ -8111,11 +8226,14 @@ html.q-scanning #root {
    Windows itself moves, snaps, shakes and maximizes the window and opens its
    system menu, as in T3 Code. Chromium inherits app-region, so a region's
    children reset to `initial` (no rectangle of their own) and what takes a
-   press is `no-drag`. The selector lists match DRAG_REGION_LIST and
-   NO_DRAG_LIST in windowChrome.ts; a test holds them equal. */
+   press is `no-drag`. Every region keeps one class's specificity (`:where`
+   for the top banner's context), so the no-drag rules below always win.
+   The selector lists match DRAG_REGION_LIST and NO_DRAG_LIST in
+   windowChrome.ts; a test holds them equal. */
 /* drag-regions */
 [data-drag="native"]
   :is(
+    .q-lights-room,
     .q-side-hd,
     .q-side-rail,
     .q-th-head,
@@ -8124,13 +8242,16 @@ html.q-scanning #root {
     .q-rp-strip,
     .q-pane-strip,
     .q-pv-full-bar,
-    .q-ph-nav
+    .q-ph-nav,
+    .q-device-notice-row,
+    .q-banner:where([data-slot="resizable-panel"] > *)
   ) {
   -webkit-app-region: drag;
   app-region: drag;
 }
 [data-drag="native"]
   :is(
+    .q-lights-room,
     .q-side-hd,
     .q-side-rail,
     .q-th-head,
@@ -8139,7 +8260,9 @@ html.q-scanning #root {
     .q-rp-strip,
     .q-pane-strip,
     .q-pv-full-bar,
-    .q-ph-nav
+    .q-ph-nav,
+    .q-device-notice-row,
+    .q-banner:where([data-slot="resizable-panel"] > *)
   )
   > * {
   -webkit-app-region: initial;
