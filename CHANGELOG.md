@@ -3,6 +3,27 @@
 All notable changes to rein are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses semantic versioning.
 
+## Unreleased
+
+### Changed
+
+- **Every computer's projects in one sidebar, like T3 Code.** With several computers connected,
+  the sidebar and the phone's inbox list all their projects, not only the one in use, and a
+  repository you have on two computers is one project whose threads say which computer they are
+  on. A computer with nothing on it no longer shows "No projects yet" while another one has
+  projects and threads. New thread in a project starts on the right computer, and the draft has a
+  Computer choice that moves it (and what you typed) to another one. The new-thread chooser lists
+  every computer's projects and no longer switches the whole app. See
+  [docs/computers.md](docs/computers.md) (ADR-134).
+- **Switching computers is instant.** Choosing a computer that is already connected brings it
+  forward at once, without asking rein-connect again or reading its projects again, and the
+  sidebar selection stays where it was.
+
+### Fixed
+
+- A `~` path typed while adding a project expands with that computer's home folder, not the first
+  computer's.
+
 ## 2.5.0 — 2026-12-10
 
 The desktop app loses its separate title bar and looks and moves like T3 Code. Agents can show

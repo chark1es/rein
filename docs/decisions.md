@@ -8841,3 +8841,64 @@ idle, although ADR-127 gave it `next_deadline`.
   once, batched presence, the daemon's stat-gated session poll), each because it changed timing
   or codes a client or another process could see. What remains changes how much work is done,
   not what anyone observes.
+
+## ADR-134: Every computer's projects in one sidebar, grouped by repository
+
+**Status:** Accepted (2026-12-10). Amends ADR-115.
+
+**Problem.** ADR-115 merged every connected computer's threads into one list, but projects stayed
+the computer in front's. `features/projects/store.ts` held one list, read for the front's host
+only and read again over the network after every switch, while the old list stayed on screen.
+The sidebar decided "No projects yet" and its skeleton from the front's threads and projects
+alone, so a Mac whose own daemon had nothing showed an empty sidebar while another connected
+computer had projects and threads (reported 2026-12-10). The new-thread chooser listed only the
+front's projects, its Computer picker and `openNewThread()` moved the whole app to another
+computer, and `pickMachine` asked rein-connect (`me()`) before bringing forward a computer that
+was already connected. The `~` home folder was read once and kept across computers.
+
+**Decision.**
+
+- **One list per computer, kept while it is connected.** The projects store keeps
+  `byMachine[machineKey]` (projects, loaded, failed, host, home). `ensureProjectSync` (started by
+  the shell) reads a computer's list once when it says hello on a host the list was not read for,
+  and forgets it when the computer is no longer connected. Bringing a computer to the front reads
+  nothing: the store's front fields (`projects`, `home`, ...) are a view of the front's entry, so
+  every screen that reads them follows at once. The home folder is per computer and host.
+- **Grouped by repository, like T3 Code.** Each listed project now says which repository it is a
+  checkout of: the daemon reads the folder's git config (`origin`, else its only remote; a linked
+  worktree reads its main repository's) and sends `repo` as `host/owner/repo` in lower case. No
+  `git` process runs; an older daemon sends none. The sidebar groups folders by `repo:<repo>`, and
+  a folder with none by its path under home (`path:~/code/notes`), so the same repository on two
+  computers is one folder and two unrelated folders with the same name are not. A folder that is
+  only a thread's (not registered) has no repository known to the client and groups by path. Every
+  computer's chats share one Chats folder. A folder keeps its members, one per computer and path,
+  most recently used first; its name comes from a registered member.
+- **Old keys keep working.** Closed folders and the manual order were kept by host and folder. A
+  group lists those keys (`legacyKeys`), and closed state and manual rank fall back to them, so
+  nothing the person arranged before is lost; a new toggle or move writes the group key.
+- **No global front for browsing.** The sidebar, the phone inbox, the keyboard's next and previous
+  thread and the chooser read every connected computer. "New thread" in a folder starts on the
+  computer the project's last new thread started on while it is online, else the only member
+  online, else the front, else the most recently used one online (`newThreadMember`). The chooser
+  lists every computer's places, naming the computer while several are connected, and opening it
+  moves nothing. The draft shows a Computer choice (the project's computers, or every one for a
+  chat); choosing another brings it forward at once, carries what was typed into that computer's
+  empty draft and remembers the computer for the project. The Add project dialog names and
+  chooses its computer the same way.
+- **Switching is a swap, not a round trip.** `pickMachine` brings an already-connected computer
+  forward with no call to rein-connect: its connection already passed the checks. Only a computer
+  not yet connected is checked and dialed. `focusMachine` keeps the selection on the same row
+  (re-scoped) instead of clearing it; a thread view open on the computer that leaves gives way to
+  the list, because the thread view shows the front's threads.
+
+### Consequences
+
+- A background computer costs one `list_projects` (and one home-folder read) per connect, and
+  nothing on a switch or a warm reconnect. No polling was added.
+- The project row is keyed by repository, so renaming or removing a grouped project applies to
+  each computer it is registered on; Undo adds each back where it was.
+- Dragging folders orders them across computers by group. Dragging threads stays off while more
+  than one computer's threads are listed (ADR-115).
+- Opening a thread on another computer still brings that computer forward (the thread view and
+  the composer read the front's fields). Making the thread view machine-scoped would remove the
+  last visible front, and is left for later.

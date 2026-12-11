@@ -17,7 +17,8 @@ a second time through the relay.
 
 ## One inbox
 
-The sidebar, and the phone's inbox, show every connected computer's threads together. While more
+The sidebar, and the phone's inbox, show every connected computer's threads and projects
+together (ADR-134). While more
 than one computer is connected, each row's second line starts with the computer's face and name.
 Open any thread and it is there: its computer's connection is already up and its list is already
 loaded, so only that thread's messages are read, once. Settle, pin, snooze and wake work on any
@@ -27,15 +28,27 @@ another one before it is delivered, and a reply waiting for a computer that is o
 on that thread, never marked Not sent because another computer is in front. Notifications, the
 unread count in the window title and the phone's Inbox badge count every computer.
 
-Dragging threads to reorder them is off while threads from more than one computer are listed. The
-row menu's **Move up** / **Move down** still works on the computer in front's threads; another
-computer's threads can be pinned, but not moved up or down yet.
+**Projects across computers.** With "Group by project" on, a repository you have on two
+computers is one folder: rein reads each project's git remote (`origin`, or its only remote) and
+puts checkouts of the same repository together, wherever they are on disk. A folder with no
+remote groups with the folder at the same place under home on another computer (`~/code/notes`
+on both). The folder's header names the computers it is on while more than one is connected, and
+each thread in it names its own. Renaming or removing such a project does it on every computer
+it is registered on. "No projects yet" shows only when no connected computer has a thread or a
+project, and only after every one of them has answered.
+
+Dragging folders to reorder them works across computers. Dragging threads to reorder them is off
+while threads from more than one computer are listed. The row menu's **Move up** / **Move down**
+still works on the computer in front's threads; another computer's threads can be pinned, but not
+moved up or down yet.
 
 ## Each computer's state
 
 The hosts menu at the bottom of the sidebar and Settings → Hosts show each computer's own
 connection: how it is reached (Direct, Tailscale, Relay), its round trip, and whether it is
-online. Choose a computer in the hosts menu to show its projects and start threads there.
+online. Choosing a connected computer in the hosts menu makes it the one new chats and Add project
+use; it happens at once, with nothing read again. A thread open on another computer gives way to
+the list.
 
 **Asleep.** Each computer keeps a record of when it is running. One that is usually off for part
 of the day (a laptop that sleeps) says so, and while another of your computers is up it reads
@@ -51,12 +64,24 @@ in the same row connects to it again. Signing out forgets the list.
 
 ## New threads
 
-A new thread starts on the computer your last new thread started on while it is online, else on
-this computer, else on one of your computers that is online. Starting from an open thread keeps
-you on that thread's computer. The new-thread chooser has a **Computer** picker at the bottom
-while more than one is connected.
+The new-thread chooser lists every connected computer's projects; while more than one is
+connected, each row names its computer, and the one you pick is where the thread starts.
+
+**New thread** in a project folder starts on the computer you last started a thread on for that
+project while it is online, else on the only one of its computers that is online, else on the one
+already in use, else on the one used most recently. The draft has a **Computer** choice while
+more than one computer is connected: it lists the project's computers (every computer for a
+chat). Choosing another moves the draft there at once, brings what you typed along when nothing
+is waiting there, and remembers that computer for the project on this device.
+
+A new chat starts on the computer your last new thread started on while it is online, else on
+this computer, else on one of your computers that is online. **Add project** shows which computer
+it adds to and lets you choose another while more than one is connected.
 
 ## Cost
+
+Each computer's project list is read once when it connects, and never again on a switch or a
+quick reconnect.
 
 Computers in the background check their connection once a minute instead of every 10 seconds, so
 each one costs a sixth of the idle traffic of the computer in front. Each computer sends this
