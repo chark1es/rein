@@ -29,8 +29,8 @@ import {
   type SidebarProject,
   startNewThreadIn,
   useAnyProject,
-  useProjectListsLoading,
   useProjectGroups,
+  useProjectListsLoading,
 } from "@/features/projects/store";
 import { useThreadSettings } from "@/features/threads/settings";
 import type { HostSummary } from "@/gen";

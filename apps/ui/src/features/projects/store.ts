@@ -469,7 +469,10 @@ function machineOfOwnHost(host: HostId): MachineKey {
  * Puts a project the daemon just registered (a finished clone) in its own
  * computer's list: the one whose daemon has the project's host.
  */
-export function rememberProject(project: Project, key: MachineKey = machineOfOwnHost(project.host)): void {
+export function rememberProject(
+  project: Project,
+  key: MachineKey = machineOfOwnHost(project.host),
+): void {
   const list = byMachine[key]?.projects ?? [];
   setMachine(key, {
     projects: [...list.filter((entry) => entry.id !== project.id), project],
@@ -1180,7 +1183,11 @@ export function useProjectListsLoading(): boolean {
           return [machine, host || null] as const;
         }),
     );
-    return projectListsLoading(lists, [...byMachine.keys()], (machine) => byMachine.get(machine) ?? null);
+    return projectListsLoading(
+      lists,
+      [...byMachine.keys()],
+      (machine) => byMachine.get(machine) ?? null,
+    );
   }, [lists, hosts]);
 }
 

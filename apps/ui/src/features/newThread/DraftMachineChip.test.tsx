@@ -95,9 +95,7 @@ afterEach(cleanup);
 describe("DraftMachineChip", () => {
   it("shows the host chip alone while one computer is connected", () => {
     app.state.connected = ["local"];
-    render(
-      <DraftMachineChip preset={projectDraft} text="" fallback={<span>host chip</span>} />,
-    );
+    render(<DraftMachineChip preset={projectDraft} text="" fallback={<span>host chip</span>} />);
     expect(screen.getByText("host chip")).toBeTruthy();
     expect(screen.queryByTestId("picker")).toBeNull();
   });

@@ -107,15 +107,17 @@ vi.mock("@/lib/store/appStore", () => ({
 
 const projectsStore = vi.hoisted(() => ({
   addProject: vi.fn(async (_source: unknown) => ({ error: "nope" }) as unknown),
-  browseDirectories: vi.fn(async (_path: string | null, _machine?: string): Promise<unknown> => ({
-    listing: {
-      path: "/code",
-      parent: null,
-      home: "/home/me",
-      entries: [],
-      git: false,
-    },
-  })),
+  browseDirectories: vi.fn(
+    async (_path: string | null, _machine?: string): Promise<unknown> => ({
+      listing: {
+        path: "/code",
+        parent: null,
+        home: "/home/me",
+        entries: [],
+        git: false,
+      },
+    }),
+  ),
 }));
 
 vi.mock("./store", () => ({
@@ -321,7 +323,7 @@ describe("each computer's folders (ADR-134)", () => {
   });
 
   it("shows no folders of the computer before while the chosen one is answering", async () => {
-    projectsStore.browseDirectories.mockImplementation(async (path, machine) =>
+    projectsStore.browseDirectories.mockImplementation(async (_path, machine) =>
       machine === "local" ? listing("/mac/code") : new Promise(() => undefined),
     );
     const { result, rerender } = renderHook(

@@ -66,8 +66,8 @@ import {
   isFolderClosed,
   manyHostsOnOneMachine,
   useAnyProject,
-  useProjectListsLoading,
   useProjectGroups,
+  useProjectListsLoading,
   useProjectNames,
 } from "@/features/projects/store";
 import { accountDeviceCount } from "@/features/remote/deviceGroups";
@@ -753,8 +753,7 @@ function ThreadsSidebar() {
   // A project list still on its way keeps the skeleton only while nothing
   // else is known; an empty list shows nothing until every one answered.
   const projectsLoading = useProjectListsLoading();
-  const anyLoading =
-    threadsLoading || (projectsLoading && !anyProject && mergedList.length === 0);
+  const anyLoading = threadsLoading || (projectsLoading && !anyProject && mergedList.length === 0);
   const allEmpty = mergedList.length === 0 && !anyProject && !threadsLoading && !projectsLoading;
   const destination: Destination | null =
     route.kind === "placeholder"
