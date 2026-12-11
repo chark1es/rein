@@ -11,6 +11,9 @@ import {
   inDragRegion,
   installSystemMenu,
   installWindowDrag,
+  type NumberedPress,
+  PRESS_REPORT_MS,
+  type PressNumber,
   trackFullscreen,
   type WindowBridge,
   windowBridge,
@@ -113,7 +116,8 @@ describe("windowBridge", () => {
     await bridge.minimize();
     await bridge.toggleMaximize();
     await bridge.close();
-    await bridge.startDragging();
+    await bridge.dragPress({ page: 7, seq: 3, pressedAt: 1_000_000.5 });
+    await bridge.reportPress({ page: 7, seq: 4 }, true);
     await bridge.startDrag(1_000_000.5);
     await bridge.snapLayouts();
     await bridge.systemMenu(61, 30);
@@ -126,8 +130,9 @@ describe("windowBridge", () => {
       ["plugin:window|minimize", undefined],
       ["plugin:window|toggle_maximize", undefined],
       ["plugin:window|close", undefined],
-      // Windows drags through the shell's own command (ADR-137).
-      ["window_start_drag", undefined],
+      // Windows drags through the shell's own command, naming its press (ADR-137).
+      ["window_start_drag", { pressedAt: 1_000_000.5, page: 7, seq: 3 }],
+      ["window_press", { page: 7, seq: 4, down: true }],
       ["window_start_drag", { pressedAt: 1_000_000.5 }],
       ["window_snap_layouts", undefined],
       ["window_system_menu", { x: 61, y: 30 }],
@@ -196,6 +201,8 @@ function fakeBridge() {
     isMaximized: vi.fn(async () => false),
     isFullscreen: vi.fn(async () => false),
     startDragging: vi.fn(async () => undefined),
+    dragPress: vi.fn(async (_press: NumberedPress) => undefined),
+    reportPress: vi.fn(async (_press: PressNumber, _down: boolean) => undefined),
     startDrag: vi.fn(async () => undefined),
     snapLayouts: vi.fn(async () => undefined),
     systemMenu: vi.fn(async (_x: number, _y: number) => undefined),
@@ -284,7 +291,7 @@ describe("installWindowDrag", () => {
   it("starts a drag from a header's empty area", () => {
     const el = renderShell();
     const bridge = fakeBridge();
-    const stop = installWindowDrag(bridge, "maximize");
+    const stop = installWindowDrag(bridge, "linux");
     const event = press(el("title"), { detail: 1 });
     expect(bridge.startDragging).toHaveBeenCalledTimes(1);
     expect(event.defaultPrevented).toBe(true);
@@ -294,7 +301,7 @@ describe("installWindowDrag", () => {
   it("drags from the strip over a headerless pane, and leaves the pane's blank space alone", () => {
     const el = renderShell();
     const bridge = fakeBridge();
-    const stop = installWindowDrag(bridge, "maximize");
+    const stop = installWindowDrag(bridge, "linux");
     expect(press(el("strip"), { detail: 1 }).defaultPrevented).toBe(true);
     expect(bridge.startDragging).toHaveBeenCalledTimes(1);
     const blank = press(el("pane"), { detail: 1 });
@@ -308,7 +315,7 @@ describe("installWindowDrag", () => {
   it("ignores buttons and inputs inside the header", () => {
     const el = renderShell();
     const bridge = fakeBridge();
-    const stop = installWindowDrag(bridge, "maximize");
+    const stop = installWindowDrag(bridge, "linux");
     expect(press(el("glyph"), { detail: 1 }).defaultPrevented).toBe(false);
     press(el("field"), { detail: 1 });
     press(el("stream"), { detail: 1 });
@@ -319,7 +326,7 @@ describe("installWindowDrag", () => {
   it("ignores any button but the primary one", () => {
     const el = renderShell();
     const bridge = fakeBridge();
-    const stop = installWindowDrag(bridge, "maximize");
+    const stop = installWindowDrag(bridge, "linux");
     press(el("head"), { button: 2, detail: 1 });
     press(el("head"), { button: 1, detail: 1 });
     expect(bridge.startDragging).not.toHaveBeenCalled();
@@ -329,7 +336,7 @@ describe("installWindowDrag", () => {
   it("toggles maximize on a double-click (Linux)", () => {
     const el = renderShell();
     const bridge = fakeBridge();
-    const stop = installWindowDrag(bridge, "maximize");
+    const stop = installWindowDrag(bridge, "linux");
     press(el("head"), { detail: 1 });
     press(el("head"), { detail: 2 });
     expect(bridge.startDragging).toHaveBeenCalledTimes(1);
@@ -440,11 +447,127 @@ describe("installWindowDrag", () => {
   it("never retries from the page on Linux either, where the plugin drags from the press itself", () => {
     const el = renderShell();
     const bridge = fakeBridge();
-    const stop = installWindowDrag(bridge, "maximize");
+    const stop = installWindowDrag(bridge, "linux");
     press(el("head"), { detail: 1 });
     press(el("head"), { buttons: 1 }, "mousemove");
     expect(bridge.startDragging).toHaveBeenCalledTimes(1);
     expect(bridge.startDrag).not.toHaveBeenCalled();
+    stop();
+  });
+
+  /** `event`, stamped `at` on the page's monotonic clock. */
+  const stamped = <E extends Event>(event: E, at: number): E => {
+    Object.defineProperty(event, "timeStamp", { value: at });
+    return event;
+  };
+  /** A primary press as Chromium dispatches it: pointerdown, then mousedown, both stamped `at`. */
+  const winDown = (target: HTMLElement, at: number, init: MouseEventInit = {}) => {
+    const pointer = { bubbles: true, cancelable: true, button: 0, ...init };
+    target.dispatchEvent(stamped(new PointerEvent("pointerdown", pointer), at));
+    const down = stamped(new MouseEvent("mousedown", { detail: 1, ...pointer }), at);
+    target.dispatchEvent(down);
+    return down;
+  };
+  const winUp = (target: HTMLElement, at: number, type = "pointerup") =>
+    target.dispatchEvent(stamped(new PointerEvent(type, { bubbles: true, button: 0 }), at));
+
+  it("names the press it asks to drag from, and reports presses only after one (Windows)", () => {
+    freezeClocks();
+    const el = renderShell();
+    const bridge = fakeBridge();
+    const stop = installWindowDrag(bridge, "windows");
+    // A press on a button, with no request before it: nothing goes to the shell.
+    winDown(el("action"), 49_000);
+    winUp(el("action"), 49_050);
+    expect(bridge.reportPress).not.toHaveBeenCalled();
+    // A press on the header's empty part asks to drag, naming press 2 and
+    // when it went down (4 ms ago).
+    expect(winDown(el("title"), 49_996).defaultPrevented).toBe(true);
+    expect(bridge.dragPress).toHaveBeenCalledTimes(1);
+    const [named] = bridge.dragPress.mock.calls[0] ?? [];
+    expect(named).toEqual({ page: expect.any(Number), seq: 2, pressedAt: 999_996 });
+    const page = named?.page;
+    expect(Number.isInteger(page) && (page ?? -1) >= 0 && (page ?? 0) < 2 ** 32).toBe(true);
+    // The request is the press's own report; its release goes to the shell.
+    expect(bridge.reportPress).not.toHaveBeenCalled();
+    winUp(el("title"), 50_010);
+    expect(bridge.reportPress.mock.calls).toEqual([[{ page, seq: 2 }, false]]);
+    expect(bridge.startDragging).not.toHaveBeenCalled();
+    expect(bridge.startDrag).not.toHaveBeenCalled();
+    stop();
+    winDown(el("title"), 50_000);
+    winUp(el("title"), 50_005);
+    expect(bridge.dragPress).toHaveBeenCalledTimes(1);
+    expect(bridge.reportPress).toHaveBeenCalledTimes(1);
+  });
+
+  /*
+   * GPT and DeepSeek round 2: a quick click on the header is released and a
+   * button pressed before the window's loop gets to the click's request. The
+   * shell sees the button held, but the page has told it the click was
+   * released and press 2 is newer, so the request for press 1 never drags
+   * (the shell's `a_windows_request_never_drags_from_a_newer_press` runs this
+   * same sequence through its decision).
+   */
+  it("tells the shell of a release and a newer press, so a late request never drags a control's press (Windows)", () => {
+    freezeClocks();
+    const el = renderShell();
+    const bridge = fakeBridge();
+    const stop = installWindowDrag(bridge, "windows");
+    winDown(el("title"), 49_900);
+    winUp(el("title"), 49_940);
+    expect(winDown(el("action"), 49_980).defaultPrevented).toBe(false);
+    const page = bridge.dragPress.mock.calls[0]?.[0].page;
+    expect(bridge.dragPress.mock.calls).toEqual([[{ page, seq: 1, pressedAt: 999_900 }]]);
+    expect(bridge.reportPress.mock.calls).toEqual([
+      [{ page, seq: 1 }, false],
+      [{ page, seq: 2 }, true],
+    ]);
+    // A cancelled press is released too.
+    winUp(el("action"), 49_990, "pointercancel");
+    expect(bridge.reportPress.mock.calls.at(-1)).toEqual([{ page, seq: 2 }, false]);
+    stop();
+  });
+
+  it("reports presses by when they happened, not when the page got to them (Windows)", () => {
+    freezeClocks();
+    const el = renderShell();
+    const bridge = fakeBridge();
+    const stop = installWindowDrag(bridge, "windows");
+    winDown(el("title"), 49_000);
+    const page = bridge.dragPress.mock.calls[0]?.[0].page;
+    // Dispatched now, a second after the request, but it happened within
+    // the reporting window: it goes.
+    winUp(el("title"), 49_000 + PRESS_REPORT_MS);
+    // One that happened after the window: it costs nothing.
+    winDown(el("stream"), 49_001 + PRESS_REPORT_MS);
+    winUp(el("stream"), 49_002 + PRESS_REPORT_MS);
+    expect(bridge.reportPress.mock.calls).toEqual([[{ page, seq: 1 }, false]]);
+    stop();
+  });
+
+  it("never asks from a mousedown without its own primary pointer-down (Windows)", () => {
+    freezeClocks();
+    const el = renderShell();
+    const bridge = fakeBridge();
+    const stop = installWindowDrag(bridge, "windows");
+    // The primary button pressed while another is held: Chromium sends no
+    // pointerdown for it, so the page cannot number it.
+    el("title").dispatchEvent(
+      stamped(
+        new MouseEvent("mousedown", { bubbles: true, cancelable: true, button: 0, detail: 1 }),
+        49_996,
+      ),
+    );
+    // A press whose time makes no sense.
+    winDown(el("title"), 51_000);
+    expect(bridge.dragPress).not.toHaveBeenCalled();
+    // The secondary button's pointer-down is not a press of its own.
+    el("title").dispatchEvent(
+      stamped(new PointerEvent("pointerdown", { bubbles: true, button: 2 }), 49_997),
+    );
+    winDown(el("title"), 49_998);
+    expect(bridge.dragPress.mock.calls.map(([press]) => press.seq)).toEqual([2]);
     stop();
   });
 
@@ -661,36 +784,53 @@ describe("bootWindowChrome", () => {
     const types = listen.mock.calls.map(([type]) => type);
     expect(types).toContain("mousedown");
     expect(types).toContain("contextmenu");
+    expect(types).toContain("pointerdown");
+    expect(types).toContain("pointerup");
     expect(types).not.toContain("mouseup");
 
+    vi.spyOn(Date, "now").mockReturnValue(1_000_000);
+    vi.spyOn(performance, "now").mockReturnValue(50_000);
+    /** Chromium's pointerdown then mousedown for one primary press, 4 ms ago. */
+    const press = (target: HTMLElement, detail = 1) => {
+      const init = { bubbles: true, cancelable: true, button: 0, detail };
+      const pointer = new PointerEvent("pointerdown", init);
+      Object.defineProperty(pointer, "timeStamp", { value: 49_996 });
+      target.dispatchEvent(pointer);
+      const down = new MouseEvent("mousedown", init);
+      Object.defineProperty(down, "timeStamp", { value: 49_996 });
+      target.dispatchEvent(down);
+      return down;
+    };
     const el = renderShell();
     const commands = () => calls.map(([command]) => command);
-    // A press on an empty part of the header drags, once.
-    expect(fire(el("title"), "mousedown", { detail: 1 }).defaultPrevented).toBe(true);
+    // A press on an empty part of the header drags, once, naming the press.
+    expect(press(el("title")).defaultPrevented).toBe(true);
     await settleCalls();
     expect(commands()).toEqual(["window_start_drag"]);
-    // A button, a field and the pane keep their presses.
+    expect(calls[0]?.[1]).toEqual({ pressedAt: 999_996, page: expect.any(Number), seq: 1 });
+    // A button, a field and the pane keep their presses; while the drag's
+    // request is young the page tells the shell of each newer press.
     for (const id of ["action", "glyph", "field", "tab", "popup-text", "stream"]) {
-      expect(fire(el(id), "mousedown", { detail: 1 }).defaultPrevented, id).toBe(false);
+      expect(press(el(id)).defaultPrevented, id).toBe(false);
     }
     await settleCalls();
-    expect(commands()).toEqual(["window_start_drag"]);
+    expect(commands().filter((command) => command !== "window_press")).toEqual([
+      "window_start_drag",
+    ]);
+    expect(calls.at(-1)?.[1]).toEqual({ page: expect.any(Number), seq: 7, down: true });
     // The second press of a double-click toggles maximize.
-    fire(el("head"), "mousedown", { detail: 2 });
+    calls.length = 0;
+    press(el("head"), 2);
     await settleCalls();
-    expect(commands()).toEqual(["window_start_drag", "plugin:window|toggle_maximize"]);
+    expect(commands()).toEqual(["window_press", "plugin:window|toggle_maximize"]);
+    calls.length = 0;
     // A right-click on the header opens the system menu, on a button the button's own.
     expect(
       fire(el("title"), "contextmenu", { button: 2, clientX: 40, clientY: 20 }).defaultPrevented,
     ).toBe(true);
     expect(fire(el("action"), "contextmenu", { button: 2 }).defaultPrevented).toBe(false);
     await settleCalls();
-    expect(commands()).toEqual([
-      "window_start_drag",
-      "plugin:window|toggle_maximize",
-      "window_system_menu",
-    ]);
-    expect(calls.at(-1)).toEqual(["window_system_menu", { x: 40, y: 20 }]);
+    expect(calls).toEqual([["window_system_menu", { x: 40, y: 20 }]]);
     unlistenAll(listen);
   });
 

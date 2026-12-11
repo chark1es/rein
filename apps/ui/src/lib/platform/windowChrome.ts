@@ -4,12 +4,14 @@
  * - **Windows and Linux** (`data-chrome="controls"`): the shell's main
  *   window has no native frame. The app's top rows reach the window's edge
  *   and `WindowControls` draws minimize, maximize and close at the top
- *   right. A press on a drag region asks the shell to move the window
- *   (`startDragging`) and a double-click toggles maximize (ADR-137). On
- *   Windows that drag is the system's own move from the caption (the shell's
- *   `window_start_drag`, while the press is still held, sends the window
- *   `WM_NCLBUTTONDOWN` on `HTCAPTION`), so Aero snap, shake and dragging out
- *   of maximize all work; a right-click there opens the window's system menu
+ *   right. A press on a drag region asks the shell to move the window and a
+ *   double-click toggles maximize (ADR-137). On Linux that is the window
+ *   plugin's `start_dragging`. On Windows it is the system's own move from
+ *   the caption (the shell's `window_start_drag` sends the window
+ *   `WM_NCLBUTTONDOWN` on `HTCAPTION`), for the press the page numbered and
+ *   only while that press is the newest and still held (`dragPress`), so
+ *   Aero snap, shake and dragging out of maximize all work; a right-click
+ *   there opens the window's system menu
  *   (`systemMenu`), and hovering maximize opens the snap-layout menu
  *   (`snapLayouts`). No CSS `app-region` is used anywhere: WebView2 reads it
  *   by its own rules (it inherits, and its initial value is `no-drag`),
@@ -82,6 +84,15 @@ export function chromeKind(env: ChromeEnvironment = currentEnvironment()): Chrom
   return platform === "macos" ? "inset" : "controls";
 }
 
+/**
+ * Windows: one primary press as the page numbers it: `page` is a random id
+ * drawn when the page loads, `seq` counts its primary pointer-downs from 1.
+ */
+export type PressNumber = { page: number; seq: number };
+
+/** A numbered press and when it went down, on `Date.now()`'s clock. */
+export type NumberedPress = PressNumber & { pressedAt: number };
+
 /** The main window, as the controls and drag regions need it. */
 export type WindowBridge = {
   minimize(): Promise<void>;
@@ -90,12 +101,16 @@ export type WindowBridge = {
   close(): Promise<void>;
   isMaximized(): Promise<boolean>;
   isFullscreen(): Promise<boolean>;
-  /**
-   * Windows and Linux: drag from the press being handled. Windows: the
-   * shell's `window_start_drag`, which hands a still-held press to the
-   * system's caption move; Linux: the window plugin's `start_dragging`.
-   */
+  /** Linux: drag from the press being handled (the window plugin's `start_dragging`). */
   startDragging(): Promise<void>;
+  /**
+   * Windows: the shell hands the press the page numbered `press` to the
+   * system's caption move, if it is still the newest press the page has told
+   * of, not released and still held (ADR-137).
+   */
+  dragPress(press: NumberedPress): Promise<void>;
+  /** Windows: tells the shell the page's press `press` went down (`down`) or was released. */
+  reportPress(press: PressNumber, down: boolean): Promise<void>;
   /**
    * macOS: the shell drags from the press that went down at `pressedAt`
    * (`Date.now()`'s clock), if it is still the one held.
@@ -125,20 +140,21 @@ export function windowBridge(): WindowBridge | null {
   const run = async (command: string) => {
     await shell.invoke(`plugin:window|${command}`);
   };
-  const windows = windowPlatform() === "windows";
   return {
     minimize: () => run("minimize"),
     toggleMaximize: () => run("toggle_maximize"),
     close: () => run("close"),
     isMaximized: () => shell.invoke<boolean>("plugin:window|is_maximized"),
     isFullscreen: () => shell.invoke<boolean>("plugin:window|is_fullscreen"),
+    startDragging: () => run("start_dragging"),
     // tao's Windows drag posts a bad pointer position and never checks the
-    // button (ADR-137), so Windows drags through the shell's own command.
-    startDragging: windows
-      ? async () => {
-          await shell.invoke("window_start_drag");
-        }
-      : () => run("start_dragging"),
+    // press (ADR-137), so Windows drags through the shell's own command.
+    dragPress: async ({ page, seq, pressedAt }) => {
+      await shell.invoke("window_start_drag", { pressedAt, page, seq });
+    },
+    reportPress: async ({ page, seq }, down) => {
+      await shell.invoke("window_press", { page, seq, down });
+    },
     startDrag: async (pressedAt) => {
       await shell.invoke("window_start_drag", { pressedAt });
     },
@@ -261,21 +277,14 @@ export function inDragRegion(target: EventTarget | null): boolean {
   return region !== null && !interactiveWithin(target, region);
 }
 
-/**
- * How a double-click on a drag region is answered: Windows and Linux toggle
- * maximize on the second press; macOS asks the shell on the second release, and only if
- * the pointer has not moved, as Tauri's own drag script does there.
- */
-export type DoubleClickStyle = "maximize" | "macos";
-
 /** The oldest a press may be, in ms, when the page asks the shell to drag from it. */
 const PRESS_AGE_LIMIT_MS = 1000;
 
 /**
  * When `event` went down, on `Date.now()`'s clock: now less its age on the
  * page's own monotonic clock. WebKit stamps a mouse event with the native
- * press's time (`NSEvent.timestamp`), so this is the time the shell reads
- * for the same press. `null` if the stamp makes no sense.
+ * press's time (`NSEvent.timestamp`), so on macOS this is the time the shell
+ * reads for the same press. `null` if the stamp makes no sense.
  */
 function pressedAt(event: Event, view: Window | null): number | null {
   if (!view) return null;
@@ -284,14 +293,98 @@ function pressedAt(event: Event, view: Window | null): number | null {
 }
 
 /**
+ * Windows: how long, in ms by the events' own time stamps, the page keeps
+ * telling the shell of every primary press and release after a press it
+ * asked to drag from. The shell drags from no press older than half this
+ * (`PAGE_PRESS_MAX_AGE_MS` in the shell's `title_bar.rs`), so it hears of
+ * every press that comes after one it may still drag; outside it, presses
+ * cost no IPC.
+ */
+export const PRESS_REPORT_MS = 1000;
+
+/** The page's presses, numbered (Windows, `numberPresses`). */
+type PressLog = {
+  /**
+   * The number of the press whose mousedown `event` is, once; `null` for a
+   * mousedown with no primary pointer-down of its own (a primary button
+   * pressed while another button is held).
+   */
+  claim(event: MouseEvent): PressNumber | null;
+  /** The page asked to drag from the press of `event`: report for `PRESS_REPORT_MS` from it. */
+  requested(event: MouseEvent): void;
+  stop(): void;
+};
+
+/** A random id for this page load, so a reloaded page's numbers never mix with the old one's. */
+function pageId(view: Window | null): number {
+  const values = new Uint32Array(1);
+  (view?.crypto ?? globalThis.crypto).getRandomValues(values);
+  return values[0] ?? 0;
+}
+
+/**
+ * Windows: numbers the page's primary presses (ADR-137). Every primary
+ * pointer-down counts, in the capture phase, before anything in the page
+ * can stop it. After a press the page asks to drag from, every primary
+ * press and release (or cancel) within `PRESS_REPORT_MS` of it goes to the
+ * shell, by the events' own time stamps, so one the page dispatches late
+ * still goes. The shell drags only if the named press is still the newest
+ * it has heard of, not released.
+ */
+function numberPresses(bridge: WindowBridge, doc: Document): PressLog {
+  const page = pageId(doc.defaultView);
+  let seq = 0;
+  let unclaimed = false;
+  let reportUntil = Number.NEGATIVE_INFINITY;
+  const report = (event: Event, down: boolean) => {
+    if (event.timeStamp > reportUntil) return;
+    void bridge.reportPress({ page, seq }, down).catch(() => undefined);
+  };
+  const onDown = (event: PointerEvent) => {
+    if (event.button !== 0) return;
+    seq += 1;
+    unclaimed = true;
+    report(event, true);
+  };
+  const onUp = (event: PointerEvent) => {
+    // A cancel ends the press whatever its button reads.
+    if (event.type === "pointerup" && event.button !== 0) return;
+    unclaimed = false;
+    report(event, false);
+  };
+  doc.addEventListener("pointerdown", onDown, true);
+  doc.addEventListener("pointerup", onUp, true);
+  doc.addEventListener("pointercancel", onUp, true);
+  return {
+    claim() {
+      if (!unclaimed) return null;
+      unclaimed = false;
+      return { page, seq };
+    },
+    requested(event) {
+      reportUntil = Math.max(reportUntil, event.timeStamp + PRESS_REPORT_MS);
+    },
+    stop() {
+      doc.removeEventListener("pointerdown", onDown, true);
+      doc.removeEventListener("pointerup", onUp, true);
+      doc.removeEventListener("pointercancel", onUp, true);
+    },
+  };
+}
+
+/**
  * Moves the window from its drag regions: a primary press drags it, a
- * double-click does what the platform's title bar does. Returns the
- * uninstaller.
+ * double-click does what the platform's title bar does (Windows and Linux
+ * toggle maximize on the second press; macOS asks the shell on the second
+ * release, and only if the pointer has not moved, as Tauri's own drag
+ * script does there). Returns the uninstaller.
  *
- * On Windows and Linux the press asks the shell to drag (`startDragging`)
- * once, as it bubbles (Windows: the system's caption move, only while the
- * press is still held, so a quick click released before the request
- * arrives moves nothing; Linux: GTK's move drag from the pointer).
+ * On Windows and Linux the press asks the shell to drag once, as it
+ * bubbles. Linux: GTK's move drag from the pointer (`startDragging`).
+ * Windows: the system's caption move from the press the page names by its
+ * number (`dragPress`, `numberPresses`), only if it is still the newest
+ * press and still held when the window gets to it, so a quick click
+ * released before then moves nothing, even while a newer press is held.
  *
  * On macOS the press is decided in the capture phase, as it is dispatched,
  * from the layout it landed on, and the page asks once, naming the press by
@@ -303,11 +396,12 @@ function pressedAt(event: Event, view: Window | null): number | null {
  */
 export function installWindowDrag(
   bridge: WindowBridge,
-  doubleClick: DoubleClickStyle,
+  platform: WindowPlatform,
   doc: Document = document,
 ): () => void {
-  const macos = doubleClick === "macos";
+  const macos = platform === "macos";
   const view = doc.defaultView;
+  const presses = platform === "windows" ? numberPresses(bridge, doc) : null;
   let secondPress: { x: number; y: number } | null = null;
   const onMouseDown = (event: MouseEvent) => {
     if (event.button !== 0 || event.defaultPrevented) return;
@@ -321,6 +415,15 @@ export function installWindowDrag(
         return;
       }
       void bridge.toggleMaximize().catch(() => undefined);
+      return;
+    }
+    if (presses) {
+      const press = presses.claim(event);
+      const at = pressedAt(event, view);
+      if (press && at !== null) {
+        presses.requested(event);
+        void bridge.dragPress({ ...press, pressedAt: at }).catch(() => undefined);
+      }
       return;
     }
     if (!macos) {
@@ -347,6 +450,7 @@ export function installWindowDrag(
   return () => {
     doc.removeEventListener("mousedown", onMouseDown, macos);
     doc.removeEventListener("mouseup", onMouseUp);
+    presses?.stop();
   };
 }
 
@@ -465,7 +569,7 @@ export function bootWindowChrome(): void {
   document.documentElement.dataset.chrome = kind;
   const bridge = windowBridge();
   if (!bridge) return;
-  installWindowDrag(bridge, platform === "macos" ? "macos" : "maximize");
+  installWindowDrag(bridge, platform);
   if (platform === "windows") installSystemMenu(bridge);
   if (platform === "macos") {
     addLightsRoom();

@@ -211,6 +211,7 @@ pub fn run() {
             window_chrome::window_system_menu,
             window_chrome::window_title_double_click,
             window_chrome::window_start_drag,
+            window_chrome::window_press,
         ])
         .setup(move |app| {
             let handle = app.handle().clone();

@@ -19,16 +19,18 @@
 //!   stores as the window's inset, so fullscreen exit and title changes
 //!   re-apply the measured position too.
 //!
-//! Four commands finish the native behaviour the view cannot reach itself:
+//! Five commands finish the native behaviour the view cannot reach itself:
 //! `window_snap_layouts` opens Windows 11's snap-layout menu (the native
 //! maximize button's hover flyout) by sending Win+Z, as `tauri-plugin-decorum`
 //! does; `window_system_menu` opens the window's system menu where a
 //! right-click on the view's title bar asks for it (ADR-137);
 //! `window_title_double_click` does what the person's macOS setting says a
 //! title-bar double-click does; and `window_start_drag` moves the window on
-//! macOS from the press the page names, and on Windows hands a still-held
-//! press to the system's own caption move, so snap and shake work as on a
-//! native title bar (see `window_start_drag`, ADR-137). Linux drags with the
+//! macOS from the press the page names, and on Windows hands the press the
+//! page names, if it is still held, to the system's own caption move, so
+//! snap and shake work as on a native title bar (see `window_start_drag`,
+//! ADR-137); `window_press` is how the Windows page tells the shell of its
+//! presses meanwhile. Linux drags with the
 //! window plugin's `start_dragging`. On Windows the drag and the system menu
 //! each run a modal loop, so both run from the window's own message loop,
 //! never inside the page's request (`windows`).
@@ -343,8 +345,9 @@ pub fn install_drag_monitor<R: Runtime>(window: &WebviewWindow<R>) -> Result<(),
 
 /// Moves the window from a press on an empty part of one of the view's drag
 /// regions; `pressed_at` is when the page's own mousedown for that press
-/// went down, in milliseconds on `Date.now()`'s clock (macOS only; the page
-/// leaves it out on Windows).
+/// went down, in milliseconds on `Date.now()`'s clock, and on Windows `page`
+/// and `seq` number that press as the page counts its presses
+/// (`title_bar::PagePress`).
 ///
 /// On macOS the view's request arrives over IPC after AppKit has finished
 /// with the mouse-down, so `NSApp.currentEvent` is nil or an unrelated
@@ -356,19 +359,24 @@ pub fn install_drag_monitor<R: Runtime>(window: &WebviewWindow<R>) -> Result<(),
 /// click already released, a newer press) does nothing.
 ///
 /// On Windows the shell hands the press to the system's own caption move
-/// (`windows::request_drag`): only while the primary button is still down,
-/// from the window's message loop after this call has returned, with the
-/// pointer's screen position packed as Win32 expects. tao's `drag_window`
-/// is not used: it posts the address of a local as the position and never
-/// checks the button (ADR-137). On Linux it is `start_dragging`, which
-/// drags from the press being handled.
+/// (`windows::request_drag`), from the window's message loop after this call
+/// has returned, with the pointer's screen position packed as Win32
+/// expects, and only if the press is still the one the page named: the
+/// newest press the page has told of (`window_press`), not released, young,
+/// and the primary button still down (`title_bar::PagePresses`). tao's
+/// `drag_window` is not used: it posts the address of a local as the
+/// position and never checks the press (ADR-137). On Linux it is
+/// `start_dragging`, which drags from the press being handled.
 #[tauri::command]
 pub fn window_start_drag<R: Runtime>(
     window: WebviewWindow<R>,
     pressed_at: Option<f64>,
+    page: Option<u32>,
+    seq: Option<u64>,
 ) -> Result<(), String> {
     #[cfg(target_os = "macos")]
     {
+        let _ = (page, seq);
         if let Some(pressed_at) = pressed_at.filter(|_| window.label() == "main") {
             macos::request_drag(pressed_at);
         }
@@ -376,15 +384,33 @@ pub fn window_start_drag<R: Runtime>(
     }
     #[cfg(windows)]
     {
-        let _ = pressed_at;
+        let (Some(pressed_at), Some(page), Some(seq)) = (pressed_at, page, seq) else {
+            return Ok(());
+        };
         let hwnd = window.hwnd().map_err(|error| error.to_string())?;
-        windows::request_drag(hwnd.0)
+        windows::request_drag(
+            hwnd.0,
+            crate::title_bar::PagePress { page, seq },
+            pressed_at,
+        )
     }
     #[cfg(not(any(target_os = "macos", windows)))]
     {
-        let _ = pressed_at;
+        let _ = (pressed_at, page, seq);
         window.start_dragging().map_err(|error| error.to_string())
     }
+}
+
+/// Windows: the page's report that its primary press `seq` went down
+/// (`down`) or was released, sent for a short while after it asked to drag,
+/// so a late request never drags from a newer press (`window_start_drag`,
+/// `title_bar::PagePresses`). Does nothing elsewhere.
+#[tauri::command]
+pub fn window_press(page: u32, seq: u64, down: bool) {
+    #[cfg(windows)]
+    windows::report_press(crate::title_bar::PagePress { page, seq }, down);
+    #[cfg(not(windows))]
+    let _ = (page, seq, down);
 }
 
 /// The Windows main window's own drag and system menu, run from its message
@@ -398,7 +424,8 @@ pub fn window_start_drag<R: Runtime>(
 /// the callback has returned and the loop dispatches it.
 #[cfg(windows)]
 mod windows {
-    use std::sync::OnceLock;
+    use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
+    use std::time::{SystemTime, UNIX_EPOCH};
 
     use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
     use windows_sys::Win32::Graphics::Gdi::ClientToScreen;
@@ -413,8 +440,8 @@ mod windows {
     };
 
     use crate::title_bar::{
-        MenuWindow, SystemCommand, lparam_point, point_lparam, system_menu_items,
-        windows_primary_held,
+        MenuWindow, PagePress, PagePresses, SystemCommand, lparam_point, point_lparam,
+        system_menu_items, windows_primary_held,
     };
 
     /// This subclass's id on the window ("rein").
@@ -468,11 +495,34 @@ mod windows {
         windows_primary_held(swapped, |key| unsafe { GetAsyncKeyState(key) })
     }
 
-    /// The page's request to drag from its press: nothing if the press is
-    /// already released (a quick click); otherwise the window drags once
-    /// its loop handles the posted message, if the press is still held.
-    pub fn request_drag(hwnd: HWND) -> Result<(), String> {
-        if !primary_held() {
+    /// What the page has said of its presses, and the request waiting for
+    /// the window's loop. Locked only for a check, never across a drag: the
+    /// move loop dispatches the page's reports while it runs.
+    static PRESSES: Mutex<PagePresses> = Mutex::new(PagePresses::new());
+
+    fn presses() -> MutexGuard<'static, PagePresses> {
+        PRESSES.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Now on `Date.now()`'s clock: milliseconds since the Unix epoch.
+    fn now_ms() -> f64 {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(f64::NAN, |since| since.as_secs_f64() * 1000.0)
+    }
+
+    /// The page's report of a primary press or release (`window_press`).
+    pub fn report_press(press: PagePress, down: bool) {
+        presses().report(press, down);
+    }
+
+    /// The page's request to drag from `press`, which went down at
+    /// `pressed_at`: nothing if it is already released or no longer the
+    /// newest press (a quick click), or the button is up; otherwise the
+    /// window drags once its loop handles the posted message, if that is
+    /// all still so (`drag`).
+    pub fn request_drag(hwnd: HWND, press: PagePress, pressed_at: f64) -> Result<(), String> {
+        if !primary_held() || !presses().request(press, pressed_at, now_ms()) {
             return Ok(());
         }
         let drag = messages()?.drag;
@@ -494,8 +544,11 @@ mod windows {
     /// real one). This press went down on the webview, never on tao's
     /// window, so tao counted no press to end and nothing is missing.
     fn drag(hwnd: HWND) {
-        // The press may have ended while the message waited.
-        if !primary_held() {
+        // The press may have ended, or a newer one begun, while the message
+        // waited: the button being down says only that some press is held,
+        // so the page's numbering decides which (`PagePresses::take`).
+        let named = presses().take(now_ms());
+        if !named || !primary_held() {
             return;
         }
         let mut at = POINT { x: 0, y: 0 };
