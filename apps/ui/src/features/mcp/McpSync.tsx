@@ -182,9 +182,11 @@ function ConflictRow({ conflict }: { conflict: McpSyncConflict }) {
   );
 }
 
+const NO_CONFLICTS: McpSyncConflict[] = [];
+
 /** Conflicts sync found, each with what to keep. */
 export function McpSyncConflicts() {
-  const conflicts = useMcp((state) => state.sync?.conflicts ?? []);
+  const conflicts = useMcp((state) => state.sync?.conflicts ?? NO_CONFLICTS);
   const { t } = useTranslation(["library"]);
   if (conflicts.length === 0) return null;
   return (

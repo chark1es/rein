@@ -9365,4 +9365,4 @@ machine that runs a server; it does not copy it.
 - `McpServerView.sync` and `McpServerStatusKind::Waiting` are additive; older apps show the status
   as sent. `McpRequest::SyncStatus` / `ResolveSync` and `Event::McpSyncChanged` are new.
 - The relay change (migration `0018_mcp_sync.sql`, two routes) needs a prod deploy after the
-  release; an older rein-connect answers 404 and the MCP page says sync needs its update.
+  release; an older rein-connect answers 404, and the daemon's MCP sync status says it needs the update.
