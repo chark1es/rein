@@ -20,12 +20,33 @@ pub fn described(mut project: Project) -> Project {
 }
 
 /// The repository key of a checkout: its `origin` remote, else its only
-/// remote, normalised to `host/owner/repo` in lower case.
+/// remote, normalised to `host/owner/repo` in lower case. A port the URL
+/// names that is not its scheme's usual one stays (`host:8443/owner/repo`):
+/// two servers on one name are two forges, and their repositories differ.
 pub fn repo_key(folder: &Path) -> Option<String> {
     let config = std::fs::read_to_string(common_git_dir(folder)?.join("config")).ok()?;
     let url = remote_url(&config)?;
     let parsed = rein_forge::remote::parse_remote(&url)?;
-    Some(format!("{}/{}", parsed.host, parsed.path).to_lowercase())
+    let host = match explicit_port(&url) {
+        Some(port) => format!("{}:{port}", parsed.host),
+        None => parsed.host,
+    };
+    Some(format!("{host}/{}", parsed.path).to_lowercase())
+}
+
+/// The port a remote URL with a scheme names, unless it is that scheme's
+/// usual one (https 443, http 80, ssh 22, git 9418). The scp-like form
+/// (`host:path`) cannot name a port.
+fn explicit_port(remote: &str) -> Option<u16> {
+    let url = url::Url::parse(remote.trim()).ok()?;
+    // `Url::port` already leaves out the usual port of the special schemes.
+    let port = url.port()?;
+    let usual = match url.scheme() {
+        "ssh" => 22,
+        "git" => 9418,
+        _ => return Some(port),
+    };
+    (port != usual).then_some(port)
 }
 
 /// The folder holding the repository's shared config: `.git` itself, or for
@@ -101,6 +122,38 @@ mod tests {
             assert_eq!(
                 repo_key(dir.path()).as_deref(),
                 Some("github.com/acme/api"),
+                "{url}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_port_other_than_the_usual_one_keeps_two_servers_apart() {
+        let key = |url: &str| {
+            let dir = checkout(&format!("[remote \"origin\"]\n\turl = {url}\n"));
+            repo_key(dir.path())
+        };
+        assert_eq!(
+            key("https://git.example.com:8443/acme/api.git").as_deref(),
+            Some("git.example.com:8443/acme/api")
+        );
+        assert_eq!(
+            key("https://git.example.com:9443/acme/api").as_deref(),
+            Some("git.example.com:9443/acme/api")
+        );
+        assert_eq!(
+            key("ssh://git@git.example.com:2222/acme/api").as_deref(),
+            Some("git.example.com:2222/acme/api")
+        );
+        // The usual port of each scheme reads as no port at all.
+        for url in [
+            "https://git.example.com:443/acme/api",
+            "ssh://git@git.example.com:22/acme/api",
+            "git@git.example.com:acme/api.git",
+        ] {
+            assert_eq!(
+                key(url).as_deref(),
+                Some("git.example.com/acme/api"),
                 "{url}"
             );
         }
