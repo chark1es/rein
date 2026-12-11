@@ -32,10 +32,12 @@ unread count in the window title and the phone's Inbox badge count every compute
 computers is one folder: rein reads each project's git remote (`origin`, or its only remote) and
 puts checkouts of the same repository together, wherever they are on disk. A folder with no
 remote groups with the folder at the same place under home on another computer (`~/code/notes`
-on both). The folder's header names the computers it is on while more than one is connected, and
+on both), unless different repositories are registered at that place, in which case it stays a
+folder of its own. The folder's header names the computers it is on while more than one is connected, and
 each thread in it names its own. Renaming or removing such a project does it on every computer
 it is registered on. "No projects yet" shows only when no connected computer has a thread or a
-project, and only after every one of them has answered.
+project, and only after every one of them has answered with its threads and its projects. Each
+computer's projects are read once each time it connects.
 
 Dragging folders to reorder them works across computers. Dragging threads to reorder them is off
 while threads from more than one computer are listed. The row menu's **Move up** / **Move down**
@@ -46,9 +48,10 @@ moved up or down yet.
 
 The hosts menu at the bottom of the sidebar and Settings → Hosts show each computer's own
 connection: how it is reached (Direct, Tailscale, Relay), its round trip, and whether it is
-online. Choosing a connected computer in the hosts menu makes it the one new chats and Add project
-use; it happens at once, with nothing read again. A thread open on another computer gives way to
-the list.
+online. Choosing a connected computer in the hosts menu brings it to the front at once, with
+nothing read again: new chats start on it and Add project adds to it. A thread or a draft you have
+open on another computer stays open, and the hosts menu marks the computer you chose; it comes to
+the front as soon as you leave that thread or draft.
 
 **Asleep.** Each computer keeps a record of when it is running. One that is usually off for part
 of the day (a laptop that sleeps) says so, and while another of your computers is up it reads
@@ -71,8 +74,10 @@ connected, each row names its computer, and the one you pick is where the thread
 project while it is online, else on the only one of its computers that is online, else on the one
 already in use, else on the one used most recently. The draft has a **Computer** choice while
 more than one computer is connected: it lists the project's computers (every computer for a
-chat). Choosing another moves the draft there at once, brings what you typed along when nothing
-is waiting there, and remembers that computer for the project on this device.
+chat). Choosing another moves the draft there at once, into that computer's folder of the same
+project, and brings what you typed along when nothing is waiting there. A draft only moves this
+way: it never follows another computer to the front. The computer a thread last started on is
+remembered for its project on this device, however you opened the draft.
 
 A new chat starts on the computer your last new thread started on while it is online, else on
 this computer, else on one of your computers that is online. **Add project** shows which computer

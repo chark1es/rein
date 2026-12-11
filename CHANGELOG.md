@@ -23,6 +23,16 @@ All notable changes to rein are recorded here. The format follows
 
 - A `~` path typed while adding a project expands with that computer's home folder, not the first
   computer's.
+- Choosing a computer in the hosts menu no longer closes the thread you are reading, and never
+  moves an open draft to another computer's daemon with the first computer's folder: the thread or
+  draft stays open and the chosen computer takes over when you leave it.
+- Add project lists the chosen computer's folders only, even if another computer answers late,
+  and adds the folder to the computer it was listed on.
+- A computer's projects are read again each time it reconnects, and again shortly after a failed
+  read, so a project added while it was away shows up.
+- A project you cloned or added shows in its repository's folder at once, and a new thread you
+  start in a project from anywhere (the chooser, the start screen) makes that computer the
+  project's next default.
 
 ## 2.5.0 — 2026-12-10
 

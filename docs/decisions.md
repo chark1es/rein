@@ -8860,17 +8860,25 @@ was already connected. The `~` home folder was read once and kept across compute
 
 - **One list per computer, kept while it is connected.** The projects store keeps
   `byMachine[machineKey]` (projects, loaded, failed, host, home). `ensureProjectSync` (started by
-  the shell) reads a computer's list once when it says hello on a host the list was not read for,
-  and forgets it when the computer is no longer connected. Bringing a computer to the front reads
-  nothing: the store's front fields (`projects`, `home`, ...) are a view of the front's entry, so
+  the shell) reads a computer's list once per connection (each handshake, `onMachineReady`), so a
+  list that changed while the computer was away is read again; a failed list is asked again twice
+  (after 2 s and 10 s) and on the next connection. It forgets a computer that is no longer
+  connected. Each request carries a generation: a later one (another connection, a change the
+  daemon just made, the computer leaving) drops the answer of the one before. Bringing a computer
+  to the front reads nothing: the store's front fields (`projects`, `home`, ...) are a view of the front's entry, so
   every screen that reads them follows at once. The home folder is per computer and host.
 - **Grouped by repository, like T3 Code.** Each listed project now says which repository it is a
   checkout of: the daemon reads the folder's git config (`origin`, else its only remote; a linked
   worktree reads its main repository's) and sends `repo` as `host/owner/repo` in lower case. No
-  `git` process runs; an older daemon sends none. The sidebar groups folders by `repo:<repo>`, and
+  `git` process runs; an older daemon sends none. Every project the daemon returns carries it (an
+  add, a rename, a finished clone and a clone that reopened a folder), so a new checkout joins its
+  group without a list. The sidebar groups folders by `repo:<repo>`, and
   a folder with none by its path under home (`path:~/code/notes`), so the same repository on two
-  computers is one folder and two unrelated folders with the same name are not. A folder that is
-  only a thread's (not registered) has no repository known to the client and groups by path. Every
+  computers is one folder and two unrelated folders with the same name are not. A folder with no
+  repository known to the client (only a thread's, or no remote) joins the repository registered
+  at the same place under home only when exactly one repository is registered there on any
+  computer; where checkouts of different repositories share that place it stays its own folder.
+  The grouping is the same whatever order the computers' lists arrive in. Every
   computer's chats share one Chats folder. A folder keeps its members, one per computer and path,
   most recently used first; its name comes from a registered member.
 - **Old keys keep working.** Closed folders and the manual order were kept by host and folder. A
@@ -8883,13 +8891,23 @@ was already connected. The `~` home folder was read once and kept across compute
   lists every computer's places, naming the computer while several are connected, and opening it
   moves nothing. The draft shows a Computer choice (the project's computers, or every one for a
   chat); choosing another brings it forward at once, carries what was typed into that computer's
-  empty draft and remembers the computer for the project. The Add project dialog names and
-  chooses its computer the same way.
+  empty draft, in that computer's folder of the same project. A project remembers the computer a
+  thread last started on in it, however its draft was opened (`onThreadStarted`). The Add project
+  dialog names and chooses its computer the same way; each folder listing it shows is bound to the
+  computer and request it was read for, and Add sends the folder to that computer.
 - **Switching is a swap, not a round trip.** `pickMachine` brings an already-connected computer
   forward with no call to rein-connect: its connection already passed the checks. Only a computer
   not yet connected is checked and dialed. `focusMachine` keeps the selection on the same row
-  (re-scoped) instead of clearing it; a thread view open on the computer that leaves gives way to
-  the list, because the thread view shows the front's threads.
+  (re-scoped) instead of clearing it.
+- **What is open holds the front.** The thread view and the draft read the front's data (its
+  threads, logs, hosts and harnesses), so a draft is bound to the computer it was opened on and an
+  open thread to its own. A hosts-menu choice while a thread or a draft the person opened is on
+  screen leaves it open and waits (`pendingFront`, marked in the hosts menu as the computer in
+  use; new chats start on it); the chosen computer comes to the front once the thread or draft is
+  left. Any other move of the front closes an open draft (its text stays saved), so a draft never
+  keeps one daemon's folder on another daemon. Only the draft's own Computer choice reopens it on
+  another computer. Add project's computer choice needs that computer at once: a thread open
+  underneath closes and opens again when the dialog closes.
 
 ### Consequences
 
