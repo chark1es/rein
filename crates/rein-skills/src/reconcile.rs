@@ -1318,7 +1318,7 @@ mod tests {
     use std::os::unix::fs::symlink;
     use std::sync::Arc;
 
-    use rein_protocol::{HostId, SkillPlaceOwner, SkillSyncState};
+    use rein_protocol::{HostId, SkillPlaceOwner, SkillSyncState, SkillSyncStatus};
 
     use super::*;
     use crate::install::{ManagedMarker, SkillLayout};
@@ -3627,6 +3627,30 @@ printf '[\n {"name": "%s", "status": "installed", "path": "%s"}\n]\n' "$name" "$
             "A's switch was not applied"
         );
         assert_eq!(b.registry.state("sync_etag").await.unwrap(), cursor);
+    }
+
+    // DeepSeek round 3 P2: the Off notice lands after the sync's last look
+    // at the switch, while it still says Syncing. Off shows at once, and
+    // the "Synced" the sync then publishes does not replace it.
+    #[tokio::test]
+    async fn an_off_after_the_last_check_still_ends_off() {
+        let relay = Arc::new(MemoryRelay::default());
+        let (_data, _home, service) =
+            synced_service(Arc::clone(&relay) as Arc<dyn crate::SkillSyncApi>).await;
+        let synced = service.sync_now().await.unwrap();
+        assert_eq!(synced.state, SkillSyncState::Synced);
+        // As `sync_now` leaves it while a cycle runs.
+        service.set_status(SkillSyncStatus {
+            state: SkillSyncState::Syncing,
+            ..synced.clone()
+        });
+        let revision = relay.set_off(true);
+        service.library_sync_changed(false, revision);
+        assert_eq!(service.sync_status().state, SkillSyncState::Off);
+        // The cycle ended Synced before the notice: what it publishes now.
+        let published = service.publish_sync_outcome(synced);
+        assert_eq!(published.state, SkillSyncState::Off);
+        assert_eq!(service.sync_status().state, SkillSyncState::Off);
     }
 
     // GPT round 3 P1: two machines switch different harnesses of one skill

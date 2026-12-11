@@ -1227,9 +1227,35 @@ impl SkillsService {
                 failed_status(&before, conflicts, error.into_proto())
             }
         };
-        self.set_status(status.clone());
-        self.emit_sync(status.clone());
+        let status = self.publish_sync_outcome(status);
         Ok(status)
+    }
+
+    /// Publishes what a finished sync ended with, unless the switch is off
+    /// by now: then Off. Decided under the status lock, which an Off notice
+    /// also takes to publish ([`Self::library_sync_changed`]), so whichever
+    /// of the two comes last, an Off that arrived while the sync ran is
+    /// what stays on screen, never "Synced".
+    fn publish_sync_outcome(&self, status: SkillSyncStatus) -> SkillSyncStatus {
+        let status = {
+            let mut slot = self
+                .status
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let status = if self.library_sync_cached() == Some(false)
+                && !matches!(
+                    status.state,
+                    SkillSyncState::Off | SkillSyncState::SignedOut
+                ) {
+                off_status(&status, status.conflicts)
+            } else {
+                status
+            };
+            *slot = status.clone();
+            status
+        };
+        self.emit_sync(status.clone());
+        status
     }
 
     /// One push/pull cycle. Returns the status to publish; the caller
@@ -1507,16 +1533,21 @@ impl SkillsService {
             self.pull_wake.notify_one();
             return;
         }
-        let current = self.sync_status();
-        if matches!(
-            current.state,
-            SkillSyncState::Syncing | SkillSyncState::SignedOut
-        ) {
-            // A running sync reports its own outcome.
-            return;
-        }
-        let next = off_status(&current, current.conflicts);
-        self.set_status(next.clone());
+        // Off shows at once, even while a sync runs: that sync stops before
+        // its next request, and when it ends it publishes Off too
+        // ([`Self::publish_sync_outcome`] reads the switch under this lock).
+        let next = {
+            let mut slot = self
+                .status
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if matches!(slot.state, SkillSyncState::SignedOut | SkillSyncState::Off) {
+                return;
+            }
+            let next = off_status(&slot, slot.conflicts);
+            *slot = next.clone();
+            next
+        };
         self.emit_sync(next);
     }
 

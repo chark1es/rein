@@ -26,6 +26,12 @@ type Answer = {
 /** The switch revision rein-connect is at, shared by every test relay. */
 let relayRevision = 0;
 
+/** A switch write as rein-connect stores it: at the next revision. */
+function stored(on: boolean): LibrarySyncResponse {
+  relayRevision += 1;
+  return { library_sync: on, revision: relayRevision };
+}
+
 /** A relay whose answers the test hands out one at a time. */
 function heldClient() {
   const calls: boolean[] = [];
@@ -45,9 +51,9 @@ function heldClient() {
           mostOpen = Math.max(mostOpen, open);
           answers.push({
             // As rein-connect answers: what it stored, at a new revision.
-            resolve: (stored = { library_sync: on, revision: (relayRevision += 1) }) => {
+            resolve: (answer = stored(on)) => {
               open -= 1;
-              resolve(stored);
+              resolve(answer);
             },
             reject: (error) => {
               open -= 1;
