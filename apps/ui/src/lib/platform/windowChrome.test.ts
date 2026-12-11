@@ -602,6 +602,72 @@ describe("installWindowDrag", () => {
     stop();
   });
 
+  /*
+   * GPT round 3: a header mousedown must never take an earlier press's
+   * number. Left on a control, hold right, let left go, left on the header
+   * while right is still held: the header's mousedown has no pointer-down of
+   * its own (Chromium sends chorded pointermoves), so it asks nothing.
+   */
+  it("never lets a header mousedown take an earlier press's number (Windows)", () => {
+    freezeClocks();
+    const el = renderShell();
+    const bridge = fakeBridge();
+    const stop = installWindowDrag(bridge, "windows");
+    const move = (target: HTMLElement, button: number, buttons: number, at: number) =>
+      target.dispatchEvent(
+        stamped(new PointerEvent("pointermove", { ...MOUSE, bubbles: true, button, buttons }), at),
+      );
+    const mouse = (target: HTMLElement, button: number, at: number) =>
+      target.dispatchEvent(
+        stamped(
+          new MouseEvent("mousedown", { bubbles: true, cancelable: true, button, detail: 1 }),
+          at,
+        ),
+      );
+    // Its compatibility mousedown reaches the control (no request).
+    winDown(el("action"), 49_990);
+    move(el("action"), 2, 3, 49_991); // right joins
+    mouse(el("action"), 2, 49_991);
+    move(el("action"), 0, 2, 49_992); // left lets go
+    move(el("title"), 0, 3, 49_993); // left again, on the header
+    mouse(el("title"), 0, 49_993);
+    expect(bridge.dragPress).not.toHaveBeenCalled();
+
+    // The same with the control cancelling its pointer-down, so its own
+    // mousedown never fires: the chorded moves still end the pairing.
+    el("tab").addEventListener("pointerdown", (event) => event.preventDefault());
+    el("tab").dispatchEvent(
+      stamped(
+        new PointerEvent("pointerdown", { ...MOUSE, bubbles: true, cancelable: true, button: 0 }),
+        49_994,
+      ),
+    );
+    move(el("tab"), 2, 3, 49_995);
+    move(el("tab"), 0, 2, 49_996);
+    move(el("title"), 0, 3, 49_997);
+    mouse(el("title"), 0, 49_997);
+    expect(bridge.dragPress).not.toHaveBeenCalled();
+
+    // A mousedown elsewhere from the one its pointer-down was at is not its pair.
+    el("title").dispatchEvent(
+      stamped(
+        new PointerEvent("pointerdown", { ...MOUSE, bubbles: true, button: 0, clientX: 10 }),
+        49_998,
+      ),
+    );
+    el("title").dispatchEvent(
+      stamped(
+        new MouseEvent("mousedown", { bubbles: true, cancelable: true, button: 0, clientX: 40 }),
+        49_998,
+      ),
+    );
+    expect(bridge.dragPress).not.toHaveBeenCalled();
+    // A real press on the header still drags, as press 4.
+    winDown(el("title"), 49_999);
+    expect(bridge.dragPress.mock.calls.map(([press]) => press.seq)).toEqual([4]);
+    stop();
+  });
+
   // DeepSeek round 3: only the primary pointer is numbered and reported.
   it("numbers only the primary pointer: a second finger never bumps the count or ends the press (Windows)", () => {
     freezeClocks();

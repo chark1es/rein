@@ -306,8 +306,9 @@ export const PRESS_REPORT_MS = 1000;
 type PressLog = {
   /**
    * The number of the press whose mousedown `event` is, once; `null` for a
-   * mousedown with no primary pointer-down of its own (a primary button
-   * pressed while another button is held).
+   * mousedown that is not the compatibility mousedown of the newest primary
+   * pointer-down (a primary button pressed while another button is held,
+   * whose pointer-down never fires).
    */
   claim(event: MouseEvent): PressNumber | null;
   /** The page asked to drag from the press of `event`: report for `PRESS_REPORT_MS` from it. */
@@ -340,24 +341,36 @@ function numberPresses(bridge: WindowBridge, doc: Document): PressLog {
   /** The pointer whose press `seq` is, and whether that press is still down. */
   let pointer: number | null = null;
   let held = false;
-  let unclaimed = false;
+  /**
+   * The newest primary pointer-down, waiting for its compatibility
+   * mousedown, which Chromium dispatches right after it from the same input
+   * (same button, same spot). The next mousedown of any button uses it up,
+   * and so does anything else the pointer does first, so a later mousedown
+   * can never take an earlier press's number.
+   */
+  let pairing: { seq: number; x: number; y: number } | null = null;
+  /** The last mousedown and the press it was paired with, for `claim`. */
+  let paired: { event: MouseEvent; press: PressNumber | null } | null = null;
   let reportUntil = Number.NEGATIVE_INFINITY;
   const report = (event: Event, down: boolean) => {
     if (event.timeStamp > reportUntil) return;
     void bridge.reportPress({ page, seq }, down).catch(() => undefined);
   };
   const release = (event: Event) => {
-    unclaimed = false;
+    pairing = null;
     if (!held) return;
     held = false;
     report(event, false);
   };
   const onDown = (event: PointerEvent) => {
-    if (!event.isPrimary || event.button !== 0) return;
+    if (!event.isPrimary) return;
+    pairing = null;
+    if (event.button !== 0) return;
     seq += 1;
     pointer = event.pointerId;
     held = true;
-    unclaimed = true;
+    // A touch's mousedown, if any, comes only after it lifts.
+    if (event.pointerType !== "touch") pairing = { seq, x: event.clientX, y: event.clientY };
     report(event, true);
   };
   const onUp = (event: PointerEvent) => {
@@ -367,20 +380,36 @@ function numberPresses(bridge: WindowBridge, doc: Document): PressLog {
     release(event);
   };
   const onMove = (event: PointerEvent) => {
-    // The primary button let go while another mouse button stays down: a
-    // chorded pointermove, the press's real release.
-    if (event.pointerId !== pointer || event.button !== 0 || event.buttons & 1) return;
-    release(event);
+    // A button pressed or let go while another stays down: a chorded
+    // pointermove. The primary one let go is the press's real release.
+    if (event.pointerId !== pointer || event.button < 0) return;
+    pairing = null;
+    if (event.button === 0 && !(event.buttons & 1)) release(event);
+  };
+  /** Pairs every mousedown, in the capture phase, before the page can stop it. */
+  const onMouseDown = (event: MouseEvent) => {
+    const candidate = pairing;
+    pairing = null;
+    const matches =
+      candidate !== null &&
+      event.button === 0 &&
+      held &&
+      candidate.seq === seq &&
+      Math.abs(event.clientX - candidate.x) <= 1 &&
+      Math.abs(event.clientY - candidate.y) <= 1;
+    paired = { event, press: matches ? { page, seq } : null };
   };
   doc.addEventListener("pointerdown", onDown, true);
   doc.addEventListener("pointerup", onUp, true);
   doc.addEventListener("pointercancel", onUp, true);
   doc.addEventListener("pointermove", onMove, true);
+  doc.addEventListener("mousedown", onMouseDown, true);
   return {
-    claim() {
-      if (!unclaimed) return null;
-      unclaimed = false;
-      return { page, seq };
+    claim(event) {
+      if (paired?.event !== event) return null;
+      const { press } = paired;
+      paired = null;
+      return press;
     },
     requested(event) {
       reportUntil = Math.max(reportUntil, event.timeStamp + PRESS_REPORT_MS);
@@ -390,6 +419,7 @@ function numberPresses(bridge: WindowBridge, doc: Document): PressLog {
       doc.removeEventListener("pointerup", onUp, true);
       doc.removeEventListener("pointercancel", onUp, true);
       doc.removeEventListener("pointermove", onMove, true);
+      doc.removeEventListener("mousedown", onMouseDown, true);
     },
   };
 }
