@@ -9243,3 +9243,126 @@ updated." It did not, quickly or completely:
 - A push still sends every skill's bundle when anything changed; sending only what changed is
   left for later.
 - The relay change needs a prod deploy after the release.
+
+## ADR-136: MCP servers sync between the account's machines; secret values only end-to-end encrypted
+
+**Status:** Accepted (2026-12-11). Amends ADR-037 ("the owning machine keeps the secret": values
+now also leave, end-to-end encrypted, to the account's own approved machines). Builds on ADR-135:
+same account switch, same notices, same session and switch rules.
+
+**Problem.** "If I update on one machine, the other machine should have it automatically
+updated", for MCP servers as for skills, with the secrets too (the person's decision, 2026-12-10:
+"secrets sync too, end-to-end encrypted"). Each daemon had its own `mcp.db` and keychain entries;
+nothing copied configuration between machines. Sharing (ADR-037) forwards calls to the one
+machine that runs a server; it does not copy it.
+
+**Decision.**
+
+- **Definitions sync like skills.** A server's definition (`McpSyncDefinition`: name, transport
+  with the *names* of its variables and headers, tags, on/off matrix) travels through
+  `POST /v1/mcp/sync/push` and `/pull`, for daemons only. rein-connect stores it sealed with its
+  own key (as it does a skill bundle) next to plaintext `name`, `revision`, `version` (BLAKE3 of
+  the definition's JSON, checked on push) and `deleted`. Every change, by any machine, makes
+  revision `n + 1`; rein-connect stores a push only when its revision is newer than the stored one
+  (`McpSyncRefusal::Stale` otherwise, unless it is the very same revision and version), and only
+  under a name no other live server of the account has (`NameTaken`, with a partial unique index
+  behind it). Commit-ordered cursor from a per-account clock, as skills (ADR-035 round 2).
+  Tombstones keep the removal. The daemon keeps beside its registry what it holds as synced
+  (`mcp_sync_meta`: revision, version, the device that wrote it, a counter every local change
+  bumps, a "held by a name conflict" flag), definitions waiting to apply (`mcp_sync_pending`),
+  conflicts, the cursor and pinned machine keys. Local edits and applying another machine's
+  change share the hub's edit lock, and a change made while a push was out goes with the next.
+- **Secret values travel only as sealed packets.** For a server at revision `r`, a machine that
+  holds the values seals all of them (`{version, values}`) once per other approved daemon of the
+  account and pushes the packets with the definition. The seal (`rein_mcp::seal`) is the
+  authenticated shape of HPKE (RFC 9180 `mode_auth`, DHKEM X25519), composed from primitives
+  already in the tree (x25519-dalek, hkdf + sha2, chacha20poly1305), not byte-compatible with
+  RFC 9180: a fresh ephemeral key `e`, `ikm = DH(e, R) || DH(S, R)` (both contributory),
+  `key || nonce = HKDF-SHA256(salt = e_pub || S_pub || R_pub, ikm, "rein mcp secrets seal v1")`,
+  ChaCha20-Poly1305 with the context as associated data. `R` is the recipient daemon's long-term
+  X25519 key and `S` the sender's: the Noise static key each daemon already registers with
+  rein-connect (ADR-031). No new key material is published. Reusing the Noise key is sound here
+  because every use derives through its own domain-separated KDF, and the Noise handshake never
+  exposes a raw DH output; a separate key would need its own publication and pinning, with no
+  gain against the threats below.
+- **Rules for sealed values**, fixed up front:
+  1. A packet's associated data binds the account (user id), the server id, the definition
+     revision and version, the sender's and the recipient's connect device ids. Changing any of
+     them, or a byte, fails to open; so does a packet sealed by any key but the named sender's.
+  2. A machine never applies a revision older than, or equal to, the one it holds: an old
+     definition or packet replayed by rein-connect changes nothing.
+  3. A machine runs another machine's definition only after opening the packet for exactly that
+     revision and version (a server with no secrets has an empty packet). A definition with no
+     such packet is `McpServerStatusKind::Waiting` ("Waiting for secrets from another machine")
+     and does not run; an update that waits leaves the held version running.
+  4. Only a machine that holds a server's current revision, unchanged here, seals it for another
+     machine. rein-connect's pull answers list `needs` (current revisions an approved daemon has
+     no packet for, the writer excluded); a holder seals those with its next sync. A machine that
+     is waiting asks again for its packets (`McpSyncPull::waiting`), and its pull makes
+     rein-connect announce an MCP change to the others, so a new machine is served within seconds
+     when a holder is online.
+  5. rein-connect stores a packet only for the server's current revision and version, addressed
+     to an approved (not waiting, ADR-121), unrevoked daemon of the same account, and records the
+     pushing device as its sender. A new revision deletes the older packets. **Revoking a device
+     deletes every packet sealed to it in the transaction that revokes it** (`revoke_device_in`);
+     a packet write holds the recipient's row `FOR SHARE`, so the two never interleave.
+  6. Each daemon pins the first key it sees for each of the account's machines; a machine whose
+     key later differs is neither sealed to nor accepted as a sender, and the log says so.
+  7. Values go only to the secret store (keychain or the encrypted `mcp-secrets` file), under the
+     server's usual references; never into `mcp.db`, a log, a protocol view or the UI.
+- **ADR-135's rules, unchanged and shared.** The account switch decides (relay-owned, with a
+  revision); every sync reads it once after preparing, the push carries
+  `x-rein-library-sync-revision` and is refused before its body is read when stale, every relay
+  write (definition, packet) re-checks the switch in its own transaction, a pull is read in one
+  transaction with the switch and names its revision, and is applied only at the revision the
+  sync read. A push the relay accepted is recorded whatever stopped the pull. A sync belongs to
+  one Connect session from start to finish (the connect client sends each request only as that
+  session, refresh and retry included); another session is a hard reset of MCP sync state
+  (cursor, held revisions, pending definitions, pins, name conflicts; an edit kept from a
+  "changed elsewhere" conflict stays, since it is this machine's data). State that names no
+  session is cleared at first run. Notices (`SyncChanged { kind: mcp }`) carry the cursor or the
+  switch revision and session, and are checked and taken under the view lock. The switch view
+  itself (`LibrarySyncView`, `LibrarySwitch`) moved to `rein-protocol::library_sync` so skills
+  and MCP share one implementation.
+- **Conflicts are kept, not lost.** A push refused as stale keeps this machine's definition and
+  values (under the conflict's own secret ids) as `ChangedElsewhere`; the other machine's change
+  is applied. A push refused for its name joins the synced server when the definitions are equal
+  and this machine never synced it (each machine keeps its own values until one changes the
+  server); otherwise the local server is held back and keeps running here, and the conflict is
+  `SameName`. The MCP page offers *Keep this computer's*, *Use the synced one* and *Keep both*
+  (under a new name).
+- **Migration.** Servers from before sync have no sync row: with the switch on, the first sync
+  pushes them as revision 1, and the name rule above sorts out what two machines both had.
+- **Sharing stays.** A synced server runs locally on every machine. Sharing remains for a server
+  that must run on one machine: switch it off for the others (the machine switch syncs) and share
+  it from the machine that runs it.
+
+**Threat model.**
+
+- *rein-connect, or its database, compromised (read).* It sees definitions (it holds their key,
+  as for skills), the account's device list and ciphertext packets; it cannot open a packet: it
+  has no daemon's X25519 secret.
+- *rein-connect active and malicious.* It cannot forge a packet (sender authentication), so it
+  cannot make a machine run a definition it wrote: rule 3 keeps an unsealed definition waiting. It
+  can withhold or delay sync, replay old data (rule 2 refuses it), or drop packets. It can add a
+  device to the account's list, as it can for Noise peers and shares today (ADR-121 approval is
+  relay-enforced); pinning (rule 6) stops it swapping a known machine's key but not adding a new
+  one. A person who needs that guarantee keeps sync off.
+- *A revoked or lost device.* Its packets are deleted at revocation and none are sealed to it
+  afterwards. Values it already opened are not recoverable by any sync design: rotating the token
+  at its provider is the real fix, and the docs say so.
+- *Replay or rollback of an old value.* The revision is in the associated data and a machine
+  never applies a revision at or below the one it holds.
+- *Another account.* The account id is in the associated data, and rein-connect serves packets
+  only to their recipient within one account.
+
+**Consequences.**
+
+- A change reaches the other machines in a few seconds when both are online. A new machine gets
+  values only while one that holds them is online; until then its servers show as waiting.
+- Two machines with intentionally different tokens for one server end up with the last one
+  written. Per-machine values would need per-machine overrides, left for later.
+- `McpServerView.sync` and `McpServerStatusKind::Waiting` are additive; older apps show the status
+  as sent. `McpRequest::SyncStatus` / `ResolveSync` and `Event::McpSyncChanged` are new.
+- The relay change (migration `0018_mcp_sync.sql`, two routes) needs a prod deploy after the
+  release; an older rein-connect answers 404 and the MCP page says sync needs its update.
