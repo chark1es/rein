@@ -15,11 +15,11 @@ use axum::http::{Method, Request, StatusCode};
 use chrono::Utc;
 use ed25519_dalek::{Signer as _, SigningKey};
 use http_body_util::BodyExt;
-use rein_protocol::{ConnectDeviceKind, LibrarySyncKind, RelayServerEvent};
 use rein_protocol::skills::{
     SkillManifest, SkillSyncPull, SkillSyncPullResponse, SkillSyncPush, SkillSyncPushResponse,
     SkillVersionVector,
 };
+use rein_protocol::{ConnectDeviceKind, LibrarySyncKind, RelayServerEvent};
 use rein_skills::model::SKILL_FILE;
 use rein_skills::store::Registry;
 use rein_skills::{SkillBundle, SkillSyncApi};
@@ -110,8 +110,7 @@ async fn actor_as(
                 proof_public_key: proof,
                 noise_static_public_key: Some(noise),
                 platform: Some("linux".to_string()),
-                machine_name: (kind == ConnectDeviceKind::Daemon)
-                    .then(|| machine_name.to_string()),
+                machine_name: (kind == ConnectDeviceKind::Daemon).then(|| machine_name.to_string()),
             },
         )
         .await
@@ -655,9 +654,12 @@ async fn a_push_is_announced_to_the_other_machines_and_on_off_syncs() {
 
     // 2. A switches the skill off; B pulls the choice with the skill.
     let off = rein_protocol::SkillEnablement {
-        harnesses: [("claude-code".to_owned(), false), ("codex".to_owned(), false)]
-            .into_iter()
-            .collect(),
+        harnesses: [
+            ("claude-code".to_owned(), false),
+            ("codex".to_owned(), false),
+        ]
+        .into_iter()
+        .collect(),
         // As the daemon records it: to the microsecond, like Postgres.
         updated_at: chrono::SubsecRound::trunc_subsecs(Utc::now(), 6),
     };
@@ -674,7 +676,10 @@ async fn a_push_is_announced_to_the_other_machines_and_on_off_syncs() {
         .await
         .unwrap();
     assert_eq!(pulled.switched, vec![record.id.clone()]);
-    assert_eq!(registry_b.enablement(&record.id).await.unwrap(), Some(off.clone()));
+    assert_eq!(
+        registry_b.enablement(&record.id).await.unwrap(),
+        Some(off.clone())
+    );
 
     // 3. An older daemon pushes the entry without a choice: it stays.
     let mut vector = SkillVersionVector::default();
@@ -695,11 +700,7 @@ async fn a_push_is_announced_to_the_other_machines_and_on_off_syncs() {
         }],
     };
     let _: SkillSyncPushResponse = a.post("/v1/skills/sync/push", &old_daemon).await;
-    let (rows, _) = state
-        .store
-        .skill_pull(a.actor.user_id, None)
-        .await
-        .unwrap();
+    let (rows, _) = state.store.skill_pull(a.actor.user_id, None).await.unwrap();
     assert!(rows[0].enablement_json.is_some(), "the choice is kept");
     // A stale choice does not win either.
     let stale = rein_protocol::SkillEnablement {
@@ -721,7 +722,11 @@ async fn a_push_is_announced_to_the_other_machines_and_on_off_syncs() {
         .store
         .replace_hosts(
             machine,
-            &[("desktop".to_owned(), rein_protocol::MachineHostKind::Host, None)],
+            &[(
+                "desktop".to_owned(),
+                rein_protocol::MachineHostKind::Host,
+                None,
+            )],
         )
         .await
         .unwrap();

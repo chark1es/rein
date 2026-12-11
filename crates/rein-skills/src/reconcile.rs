@@ -478,7 +478,9 @@ impl SkillsService {
         let mut bundle = None;
         let mut changed = false;
         for entry in disk.named(&record.name) {
-            if entry.dir != dir || entry.link || disk.placements.contains_key(&path_key(&entry.path))
+            if entry.dir != dir
+                || entry.link
+                || disk.placements.contains_key(&path_key(&entry.path))
             {
                 continue;
             }
@@ -2793,10 +2795,16 @@ printf '[\n {"name": "%s", "status": "installed", "path": "%s"}\n]\n' "$name" "$
         home.npx_install("unslop", "v1");
         home.rescan().await;
         let record = home.skill("unslop").await;
-        api.to_pull.lock().unwrap().push(newer(&record, "v2 from the laptop"));
+        api.to_pull
+            .lock()
+            .unwrap()
+            .push(newer(&record, "v2 from the laptop"));
         home.service.sync_now().await.unwrap();
         assert!(body(&home.shared("unslop")).contains("v2 from the laptop"));
-        assert!(is_link(&home.claude("unslop")), "the CLI's link stays a link");
+        assert!(
+            is_link(&home.claude("unslop")),
+            "the CLI's link stays a link"
+        );
         assert!(home.service.list().await.unwrap().duplicates.is_empty());
     }
 
@@ -2809,7 +2817,10 @@ printf '[\n {"name": "%s", "status": "installed", "path": "%s"}\n]\n' "$name" "$
         home.rescan().await;
         let record = home.skill("unslop").await;
         write_skill(&home.shared("unslop"), "unslop", "my own edit");
-        api.to_pull.lock().unwrap().push(newer(&record, "v2 from the laptop"));
+        api.to_pull
+            .lock()
+            .unwrap()
+            .push(newer(&record, "v2 from the laptop"));
         home.service.sync_now().await.unwrap();
         assert!(body(&home.shared("unslop")).contains("my own edit"));
     }
@@ -2825,7 +2836,10 @@ printf '[\n {"name": "%s", "status": "installed", "path": "%s"}\n]\n' "$name" "$
         std::fs::write(home.shared("unslop").join(".git/HEAD"), "ref: main").unwrap();
         home.rescan().await;
         let record = home.skill("unslop").await;
-        api.to_pull.lock().unwrap().push(newer(&record, "v2 from the laptop"));
+        api.to_pull
+            .lock()
+            .unwrap()
+            .push(newer(&record, "v2 from the laptop"));
         home.service.sync_now().await.unwrap();
         assert!(body(&home.shared("unslop")).contains("v1"));
         assert!(home.shared("unslop").join(".git/HEAD").is_file());
@@ -2875,7 +2889,8 @@ printf '[\n {"name": "%s", "status": "installed", "path": "%s"}\n]\n' "$name" "$
         assert_eq!(pulls(), 1);
 
         // A burst while a pull is out.
-        api.gate_pull.store(true, std::sync::atomic::Ordering::SeqCst);
+        api.gate_pull
+            .store(true, std::sync::atomic::Ordering::SeqCst);
         service.remote_changed(Some("43")).await;
         api.entered.notified().await;
         for seq in 44..50 {

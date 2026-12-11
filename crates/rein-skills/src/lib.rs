@@ -1231,11 +1231,12 @@ impl SkillsService {
                         tracing::warn!(skill = %skill_id, %error, "could not switch a synced skill");
                     }
                 }
-                for skill_id in report
-                    .applied
-                    .iter()
-                    .chain(report.switched.iter().filter(|id| !report.applied.contains(id)))
-                {
+                for skill_id in report.applied.iter().chain(
+                    report
+                        .switched
+                        .iter()
+                        .filter(|id| !report.applied.contains(id)),
+                ) {
                     match self.registry.get(skill_id).await {
                         Ok(record) => {
                             if let Err(error) = self.reconcile_skill_locked(&record.id).await {

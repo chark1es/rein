@@ -1526,7 +1526,8 @@ mod tests {
             skill_sync_error(&off),
             rein_skills::SkillError::SyncOff
         ));
-        let disabled = anyhow::Error::from(ConnectStatusError::for_test(403, Some("host_disabled")));
+        let disabled =
+            anyhow::Error::from(ConnectStatusError::for_test(403, Some("host_disabled")));
         assert!(matches!(
             skill_sync_error(&disabled),
             rein_skills::SkillError::Sync(_)

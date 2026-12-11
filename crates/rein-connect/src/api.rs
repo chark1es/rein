@@ -30,14 +30,13 @@ use rein_protocol::{
     DeviceGrantApproveRequest, DeviceGrantApproveResponse, DeviceGrantLookupRequest,
     DeviceGrantLookupResponse, DeviceGrantPollRequest, DeviceGrantPollResponse,
     DeviceGrantStartRequest, DeviceGrantStartResponse, DeviceGrantStatus, DeviceRegistration,
-    DeviceRenameRequest, GuestHttpRequest, LoginCompleteRequest, LoginCompleteResponse,
-    LibrarySyncKind, LoginStartRequest, LoginStartResponse, LogoutRequest, MachineAddressesUpdate,
-    MachineHost,
-    MachineHostEnabledUpdate, MachineHostsUpdate, MachineSummary, PairScope,
-    PairingClaimCodeRequest, PairingClaimRequest, PairingClaimResponse, PairingCreateRequest,
-    PairingCreateResponse, PairingInfo, ProviderInfo, PushDeviceRegistration, RefreshRequest,
-    RelayFrame, RelayFrameKind, RelayServerEvent, UsageBucket, UsageGroupBy, UsageReport,
-    UsageScope, UsageSyncRequest, UsageSyncResponse,
+    DeviceRenameRequest, GuestHttpRequest, LibrarySyncKind, LoginCompleteRequest,
+    LoginCompleteResponse, LoginStartRequest, LoginStartResponse, LogoutRequest,
+    MachineAddressesUpdate, MachineHost, MachineHostEnabledUpdate, MachineHostsUpdate,
+    MachineSummary, PairScope, PairingClaimCodeRequest, PairingClaimRequest, PairingClaimResponse,
+    PairingCreateRequest, PairingCreateResponse, PairingInfo, ProviderInfo, PushDeviceRegistration,
+    RefreshRequest, RelayFrame, RelayFrameKind, RelayServerEvent, UsageBucket, UsageGroupBy,
+    UsageReport, UsageScope, UsageSyncRequest, UsageSyncResponse,
 };
 use rein_skills::SkillBundle;
 use tower_http::cors::{Any, CorsLayer};
@@ -2551,7 +2550,11 @@ fn announce_library_change(
                 continue;
             }
             if let Some(machine_id) = peer.machine_id
-                && !state.store.machine_enabled(machine_id).await.unwrap_or(true)
+                && !state
+                    .store
+                    .machine_enabled(machine_id)
+                    .await
+                    .unwrap_or(true)
             {
                 continue;
             }
@@ -2825,15 +2828,16 @@ async fn skills_pull(
         let payload: SkillPayload = serde_json::from_slice(&plaintext)
             .map_err(|error| AppError::internal(format!("decode skill payload: {error}")))?;
         let vector: SkillVersionVector = serde_json::from_str(&row.vector_json).unwrap_or_default();
-        let enabled = match (&row.enablement_json, row.enablement_at) {
-            (Some(json), Some(updated_at)) if !row.deleted => serde_json::from_str(json)
-                .ok()
-                .map(|harnesses| SkillEnablement {
-                    harnesses,
-                    updated_at,
-                }),
-            _ => None,
-        };
+        let enabled =
+            match (&row.enablement_json, row.enablement_at) {
+                (Some(json), Some(updated_at)) if !row.deleted => serde_json::from_str(json)
+                    .ok()
+                    .map(|harnesses| SkillEnablement {
+                        harnesses,
+                        updated_at,
+                    }),
+                _ => None,
+            };
         entries.push(SkillSyncEntry {
             skill_id: row.skill_id,
             name: row.name,

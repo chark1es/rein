@@ -248,7 +248,10 @@ pub struct Exchanged {
 
 /// Step 2, without any lock: only network I/O. Pushes the snapshot when it
 /// says so, then pulls.
-pub async fn exchange(api: &dyn SkillSyncApi, prepared: &Prepared) -> Result<Exchanged, SkillError> {
+pub async fn exchange(
+    api: &dyn SkillSyncApi,
+    prepared: &Prepared,
+) -> Result<Exchanged, SkillError> {
     let answer = if prepared.push {
         api.push(SkillSyncPush {
             entries: prepared.entries.clone(),
@@ -349,9 +352,8 @@ pub async fn finish(
         .await?;
 
     let (state, message, hint) = if prepared.blocked.is_empty() {
-        let message = (rejected > 0).then(|| {
-            format!("{accepted} pushed, {rejected} rejected as stale or conflicting")
-        });
+        let message = (rejected > 0)
+            .then(|| format!("{accepted} pushed, {rejected} rejected as stale or conflicting"));
         (SkillSyncState::Synced, message, None)
     } else {
         // Everything else synced; the status names what stayed here.
@@ -771,9 +773,17 @@ mod tests {
             .await
             .unwrap();
         let older = choice(false, now - chrono::Duration::seconds(5));
-        assert!(!apply_enablement(&registry, &record.id, &older).await.unwrap());
+        assert!(
+            !apply_enablement(&registry, &record.id, &older)
+                .await
+                .unwrap()
+        );
         let newer = choice(false, now + chrono::Duration::seconds(5));
-        assert!(apply_enablement(&registry, &record.id, &newer).await.unwrap());
+        assert!(
+            apply_enablement(&registry, &record.id, &newer)
+                .await
+                .unwrap()
+        );
         assert_eq!(registry.enablement(&record.id).await.unwrap(), Some(newer));
         // A skill this registry does not have is not given a choice.
         assert!(
