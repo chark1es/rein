@@ -9133,14 +9133,23 @@ was already connected. The `~` home folder was read once and kept across compute
      dialog shows ends in a toast. A clone's project joins its own computer's list; a clone this
      view started (or found running after a reconnect) gets its toast, with "Start a thread" when
      it was submitted for one. An ending that beats its start's reply is announced when the reply
-     names it (the stored snapshot never steps back from an ending). Nothing depends on which
-     pane or dialog is mounted.
+     names it (the stored snapshot never steps back from an ending). Each end is handled exactly
+     once: ended clones and imports are kept apart from the work still followed, so a late list
+     or a repeated frame never takes one up or announces it again, and an import refreshes its
+     computer's projects once per run. Frames sent while a computer was away are lost, so each
+     handshake of a computer this view follows work on (and of the one in front, for clones)
+     reads its clone list and import status again (`onMachineReady`): work that ended meanwhile
+     ends once; work a restarted daemon no longer has is dropped. Nothing depends on which pane
+     or dialog is mounted.
   3. **The Add project dialog belongs to one computer while its work is in flight.** While an
      add, clone or import started from it is in flight its computer choice is locked, with a short
      reason. Closing it (or sending a clone to the background) detaches the work, which rule 2
      finishes; every opening starts empty and never takes up an earlier dialog's or another
-     computer's clone or import (`cloneDialogShown`, `detachImport`). A computer that leaves takes
-     its clones out of the dialog and the toasts.
+     computer's clone or import (`cloneDialogShown`, `detachImport`). Every request's busy state,
+     error and close belong to the opening that sent it (a number captured at submit); a reply
+     for a closed or earlier opening touches no later one and says how it went in a notice. A
+     computer that leaves takes its clones out of the dialog and the toasts; while the dialog's
+     computer is away, its work shows as interrupted and the choice of computer is free.
 - **Every selection consumer reads merged ids.** `ui.selectedThreadId` can be another computer's
   row (`thread@@machine`). What sends it to the front's daemon reads it through `frontThreadId`
   (the Issues page) or treats it as no thread of the front's (`activeThread`, for the IDE and the

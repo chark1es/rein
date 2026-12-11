@@ -90,14 +90,18 @@ is remembered for its project on this device, however you opened the draft. **St
 thread to the computer the draft is for; if the draft moved to another computer or folder after
 you pressed it, nothing is sent and a message asks you to check where it starts.
 
-A new chat starts on the computer you last chose (in the hosts menu, by opening a draft on it, or
-in a draft's **Computer** choice) while it is online, else on this computer, else on one of your
-computers that is online. Only those choices change it, at the moment you make them; a thread's
-start answering later never does. **Add project** shows which computer it adds to and lets you
+A new chat starts on the computer you last chose (in the hosts menu, by opening a draft on it, in
+a draft's **Computer** choice, or by pressing **Start** on the start screen's own draft, whose
+computer nobody chose) while it is online, else on this computer, else on one of your computers
+that is online. Only those choices change it, at the moment you make them; a thread's start
+answering later never does. **Add project** shows which computer it adds to and lets you
 choose another while more than one is connected; while a folder is being added, cloned or
 imported from it, it stays on that computer. Closing the dialog (or **Continue in background**
 for a clone) lets the work finish by itself: a message says when it is done, and the next Add
-project starts empty. When you chose **Add
+project starts empty. Whatever an earlier opening of the dialog sent answers there, never in a
+later one. If a computer loses its connection while it clones or imports, the dialog says so and
+lets you choose another computer; when it reconnects, rein asks it how the work went and says so
+once (or forgets work its restarted daemon no longer has). When you chose **Add
 project…** in the new-thread chooser, the draft that follows opens on the computer the project
 was added on, whichever computer was in front before; so does **Start a thread** on a finished
 clone's toast. A clone or an import stays with the computer it was started on: its progress, the
