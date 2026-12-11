@@ -29,7 +29,7 @@ import { loadProjects, resetProjectsForTests } from "@/features/projects/store";
 import { reloadThreadSettings, setGroupByProject } from "@/features/threads/settings";
 import type { ThreadSummary } from "@/gen";
 import { projectKey } from "@/lib/grouping";
-import { getState, navigate, openThread, store } from "@/lib/store/appStore";
+import { emptySlice, getState, navigate, openThread, store } from "@/lib/store/appStore";
 import { Sidebar } from "../shell/Sidebar";
 import { PhoneInbox } from "./PhoneInbox";
 
@@ -303,6 +303,58 @@ describe("the desktop sidebar's sections", () => {
     act(() => navigate({ kind: "inbox" }));
     expect(getState().ui.selectedThreadId).toBe("t_old");
     expect(screen.queryByRole("option", { name: /Settled work/ })).toBeNull();
+  });
+
+  it("lists another computer's threads while the one in front has none (ADR-134)", () => {
+    seed([]);
+    const laptop = "machine:m_laptop";
+    store.setState({
+      ...getState(),
+      focus: "local",
+      machines: {
+        local: { key: "local", name: "Mac", kind: "local", machineId: null, alwaysOn: null },
+        [laptop]: {
+          key: laptop,
+          name: "Studio",
+          kind: "account",
+          machineId: "m_laptop",
+          alwaysOn: null,
+        },
+      },
+      elsewhere: {
+        [laptop]: {
+          ...emptySlice(),
+          loadingThreads: false,
+          threads: { t_far: thread("t_far", "Work on the studio") },
+        },
+      },
+    });
+    for (const groupByProject of [false, true]) {
+      setGroupByProject(groupByProject);
+      render(<Sidebar />);
+      expect(screen.queryByText("No projects yet")).toBeNull();
+      expect(screen.getByRole("option", { name: /Work on the studio/ })).toBeTruthy();
+      cleanup();
+    }
+  });
+
+  it("waits for every computer before saying there are no projects", () => {
+    seed([]);
+    const laptop = "machine:m_laptop";
+    store.setState({
+      ...getState(),
+      focus: "local",
+      elsewhere: { [laptop]: { ...emptySlice(), loadingThreads: true } },
+    });
+    render(<Sidebar />);
+    expect(screen.queryByText("No projects yet")).toBeNull();
+    cleanup();
+    store.setState({
+      ...getState(),
+      elsewhere: { [laptop]: { ...emptySlice(), loadingThreads: false } },
+    });
+    render(<Sidebar />);
+    expect(screen.getByText("No projects yet")).toBeTruthy();
   });
 
   it("shows project folders and the Projects heading when grouping is on", () => {

@@ -13,11 +13,18 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 const host = vi.hoisted(() => ({
   restarts: 0,
   toasts: [] as { title?: string }[],
+  /** Computers kept connected behind the one in front. */
+  elsewhere: {} as Record<string, unknown>,
+  /** Every computer brought to the front. */
+  fronted: [] as string[],
 }));
 
 vi.mock("@/lib/store/appStore", () => ({
   keepMachine: () => undefined,
-  bringMachineToFront: () => false,
+  bringMachineToFront: (key: string) => {
+    host.fronted.push(key);
+    return key in host.elsewhere;
+  },
   focusMachine: () => false,
   releaseMachine: () => undefined,
   pushToast: (toast: { title?: string }) => host.toasts.push(toast),
@@ -28,7 +35,7 @@ vi.mock("@/lib/store/appStore", () => ({
   onConnectionReady: () => () => undefined,
   getState: () => ({
     focus: null,
-    elsewhere: {},
+    elsewhere: host.elsewhere,
     connection: { status: "offline" },
     ui: { route: { kind: "inbox" } },
   }),
@@ -140,6 +147,8 @@ beforeEach(() => {
   window.localStorage.setItem(VERIFIED_KEY, JSON.stringify({ deviceId: "phone", machines: {} }));
   host.restarts = 0;
   host.toasts = [];
+  host.elsewhere = {};
+  host.fronted = [];
   vi.resetModules();
 });
 
@@ -162,6 +171,25 @@ describe("a computer the account vouches for", () => {
     });
     expect(store.getRemoteState().sasConfirm).toBeNull();
     expect(host.restarts).toBe(1);
+  });
+
+  it("comes to the front at once when it is already connected: rein-connect is not asked again", async () => {
+    const relay = fakeRelay();
+    const store = await startApp(relay);
+    expect(await store.pickMachine(ATLAS.id)).toBe("connected");
+    expect(relay.client.me).toHaveBeenCalledTimes(1);
+
+    // Another computer came to the front since; atlas is kept behind it.
+    host.elsewhere = { [`machine:${ATLAS.id}`]: {} };
+    host.fronted = [];
+    store.remoteStore.setState({ ...store.remoteStore.getState(), activeMachineId: null });
+
+    expect(await store.pickMachine(ATLAS.id)).toBe("connected");
+    expect(relay.client.me).toHaveBeenCalledTimes(1);
+    expect(host.fronted).toEqual([`machine:${ATLAS.id}`]);
+    expect(host.restarts).toBe(1);
+    expect(store.getRemoteState().activeMachineId).toBe(ATLAS.id);
+    expect(store.getRemoteState().active?.daemonNoiseKey).toBe(keyHex(0xaa));
   });
 
   it("is still picked by the person: nothing is chosen for them", async () => {

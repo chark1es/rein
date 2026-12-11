@@ -75,10 +75,20 @@ const fake = vi.hoisted(() => {
     return client;
   }
   const lists: Record<string, unknown[]> = {};
+  const projects: Record<string, unknown[]> = {};
+  const homes: Record<string, string> = {};
   const answerFor =
     (name: string): Answer =>
     (body) => {
       if (body.type === "list_threads") return { type: "threads", threads: lists[name] ?? [] };
+      if (body.type === "list_projects")
+        return { type: "projects", projects: projects[name] ?? [] };
+      if (body.type === "browse_directories") {
+        return {
+          type: "directories",
+          listing: { path: homes[name] ?? "/", home: homes[name] ?? null, entries: [], git: false },
+        };
+      }
       if (body.type === "get_thread") {
         const summary = (lists[name] ?? []).find(
           (row) => (row as { thread_id: string }).thread_id === body.thread_id,
@@ -87,7 +97,7 @@ const fake = vi.hoisted(() => {
       }
       return { type: "ok" };
     };
-  return { made, makeClient, lists, answerFor };
+  return { made, makeClient, lists, projects, homes, answerFor };
 });
 
 vi.mock("@/lib/client/config", () => ({
@@ -616,12 +626,147 @@ describe("every computer at once (ADR-115)", () => {
     stopSchedules();
   });
 
+  it("opens the new-thread chooser without moving any computer to the front (ADR-134)", () => {
+    store.openNewThread();
+    expect(store.getState().focus).toBe("local");
+    expect(store.getState().ui.newThreadChooserOpen).toBe(true);
+  });
+
+  it("opens a project's draft on its own computer at once, reading nothing again", async () => {
+    const laptop = clientNamed("laptop");
+    const before = laptop.requests.length;
+    expect(
+      store.openNewThreadOn(
+        { machine: LAPTOP, host: "host_laptop", workspace: "/work/api" },
+        { project: "repo:example.com/api" },
+      ),
+    ).toBe(true);
+    await settle();
+    const state = store.getState();
+    expect(state.focus).toBe(LAPTOP);
+    expect(state.ui.newThreadOpen).toBe(true);
+    expect(state.ui.newThreadPreset).toEqual({
+      host: "host_laptop",
+      workspace: "/work/api",
+      project: "repo:example.com/api",
+    });
+    expect(laptop.requests.slice(before).some((body) => body.type === "list_threads")).toBe(false);
+  });
+
+  it("keeps the selection on the same row when another computer comes to the front", () => {
+    store.openThread("t_1");
+    store.navigate({ kind: "inbox" });
+    expect(store.getState().ui.selectedThreadId).toBe("t_1");
+    store.focusMachine(LAPTOP);
+    // The desktop's thread is scoped now; the laptop's own t_1 is another row.
+    expect(store.getState().ui.selectedThreadId).toBe(scopedThreadId("local", "t_1"));
+    store.focusMachine("local");
+    expect(store.getState().ui.selectedThreadId).toBe("t_1");
+  });
+
+  it("leaves a thread of the computer that goes back when another one is brought to the front", () => {
+    store.openThread("t_1");
+    expect(store.bringMachineToFront(LAPTOP)).toBe(true);
+    expect(store.getState().ui.route).toEqual({ kind: "inbox" });
+  });
+
   it("splits merged ids back into computer and thread", () => {
     expect(splitThreadId("t_9")).toEqual({ machine: null, threadId: "t_9" });
     expect(splitThreadId(scopedThreadId(LAPTOP, "t_9"))).toEqual({
       machine: LAPTOP,
       threadId: "t_9",
     });
+  });
+});
+
+describe("every computer's projects (ADR-134)", () => {
+  beforeEach(async () => {
+    window.localStorage.clear();
+    window.history.replaceState(null, "", "/");
+    fake.made.length = 0;
+    vi.resetModules();
+    store = await import("./appStore");
+    fake.lists.local = [];
+    fake.lists.laptop = [thread("t_9", "host_laptop", "On the laptop")];
+    fake.projects.local = [];
+    fake.projects.laptop = [
+      {
+        id: "p1",
+        host: "host_laptop",
+        path: "/Users/lap/api",
+        name: "api",
+        created_at: "2026-01-01T00:00:00Z",
+        git: true,
+      },
+    ];
+    fake.homes.local = "/home/desk";
+    fake.homes.laptop = "/Users/lap";
+    store.startConnection();
+    const local = clientNamed("local");
+    for (const listener of local.handlers.status) listener(online());
+    for (const listener of local.handlers.ready) listener(ready("host_desk", "m_desk"));
+    await settle();
+    store.keepMachine(
+      LAPTOP,
+      { name: "Laptop" },
+      () => fake.makeClient("laptop", fake.answerFor("laptop")) as unknown as ReinClient,
+    );
+    const laptop = clientNamed("laptop");
+    for (const listener of laptop.handlers.status) listener(online());
+    for (const listener of laptop.handlers.ready) listener(ready("host_laptop", "m_laptop"));
+    await settle();
+  });
+
+  const listed = (name: string) =>
+    clientNamed(name).requests.filter((body) => body.type === "list_projects").length;
+
+  it("reads each computer's projects once, and a switch reads nothing again", async () => {
+    const projects = await import("@/features/projects/store");
+    projects.ensureProjectSync();
+    await settle();
+    await settle();
+    let state = projects.getProjectsState();
+    expect(state.projects).toEqual([]);
+    expect(state.byMachine[LAPTOP]?.projects.map((project) => project.name)).toEqual(["api"]);
+    // Each computer's own home folder, never the first daemon's.
+    expect(state.home).toBe("/home/desk");
+    expect(state.byMachine[LAPTOP]?.home).toBe("/Users/lap");
+    expect(listed("local")).toBe(1);
+    expect(listed("laptop")).toBe(1);
+
+    store.focusMachine(LAPTOP);
+    await settle();
+    state = projects.getProjectsState();
+    expect(state.projects.map((project) => project.name)).toEqual(["api"]);
+    expect(state.home).toBe("/Users/lap");
+    expect(listed("local")).toBe(1);
+    expect(listed("laptop")).toBe(1);
+  });
+
+  it("shows another computer's projects in the sidebar while the one in front has none", async () => {
+    const projects = await import("@/features/projects/store");
+    projects.ensureProjectSync();
+    await settle();
+    await settle();
+    const state = store.getState();
+    const merged = Object.values(mergedRows(state).threads);
+    const groups = projects.projectGroupsFor(state, merged, merged);
+    // The laptop's registered project and its thread's folder; nothing of the desktop's.
+    const api = groups.find((group) => group.name === "api");
+    expect(api?.members.map((member) => member.machine)).toEqual([LAPTOP]);
+    expect(
+      groups.every((group) => group.members.every((member) => member.machine === LAPTOP)),
+    ).toBe(true);
+  });
+
+  it("forgets a computer's projects when it is no longer connected", async () => {
+    const projects = await import("@/features/projects/store");
+    projects.ensureProjectSync();
+    await settle();
+    await settle();
+    store.releaseMachine(LAPTOP);
+    await settle();
+    expect(projects.getProjectsState().byMachine[LAPTOP]).toBeUndefined();
   });
 });
 
