@@ -397,6 +397,12 @@ pub enum RelayServerEvent {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional)]
         seq: Option<String>,
+        /// The account's "Sync skills and MCP servers" switch, when this
+        /// notice is about it moving. Off, the daemon builds and sends
+        /// nothing from then on; on, it pulls at once.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        library_sync: Option<bool>,
     },
     /// A relay-level error, scoped to a session when `conn_id` is present.
     ///

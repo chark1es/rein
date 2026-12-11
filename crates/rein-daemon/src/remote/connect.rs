@@ -1461,6 +1461,15 @@ impl rein_skills::SkillSyncApi for ConnectClient {
             .map_err(|error| skill_sync_error(&error))
     }
 
+    /// The account's sync switch, read from `/v1/me` (ADR-135). A relay
+    /// that predates the switch leaves it out, which reads as on.
+    async fn library_sync(&self) -> std::result::Result<bool, rein_skills::SkillError> {
+        self.me()
+            .await
+            .map(|me| me.library_sync)
+            .map_err(|error| skill_sync_error(&error))
+    }
+
     fn signed_in(&self) -> bool {
         self.reload_credentials();
         self.is_logged_in()

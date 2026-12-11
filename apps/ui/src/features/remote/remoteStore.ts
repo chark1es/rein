@@ -1120,8 +1120,10 @@ export async function refresh(): Promise<boolean> {
       me.devices.find((candidate) => candidate.id === client.device.id) ?? client.device;
     const waiting = me.waiting ?? [];
     const requireDeviceApproval = me.require_device_approval === true;
-    // Absent from older relays, which always sync.
-    const librarySync = me.library_sync !== false;
+    // Absent from older relays, which always sync. While the switch is
+    // being written, the person's choice stays on screen.
+    const librarySync =
+      librarySyncPending > 0 ? remoteStore.getState().librarySync : me.library_sync !== false;
     if (waiting.some((entry) => entry.device_id === client.device.id)) {
       // This device waits for approval (ADR-121): the relay refuses
       // everything but `/v1/me` until another device lets it in.
@@ -3121,31 +3123,56 @@ export async function approveWaitingDevice(id: string): Promise<boolean> {
   }
 }
 
+/** Writes of the account's sync switch, sent one at a time, in order. */
+let librarySyncQueue: Promise<unknown> = Promise.resolve();
+/** Writes queued or out. */
+let librarySyncPending = 0;
+/** What rein-connect last accepted, shown again when a write fails. */
+let librarySyncConfirmed = true;
+
 /**
  * The account's "Sync skills and MCP servers" (ADR-135). Every machine
  * follows it: rein-connect tells each one, and off stops their sync.
+ *
+ * Quick flips are written one after another in the order they were made,
+ * so the last one the person made is the one rein-connect keeps; only the
+ * last write in line decides what a failure puts back on screen.
  */
-export async function setLibrarySync(on: boolean): Promise<boolean> {
-  const before = getRemoteState().librarySync;
+export function setLibrarySync(on: boolean): Promise<boolean> {
+  if (librarySyncPending === 0) librarySyncConfirmed = getRemoteState().librarySync;
+  librarySyncPending += 1;
   patch({ librarySync: on });
+  const write = librarySyncQueue
+    .then(() => writeLibrarySync(on))
+    .finally(() => {
+      librarySyncPending -= 1;
+    });
+  librarySyncQueue = write.catch(() => undefined);
+  return write;
+}
+
+async function writeLibrarySync(on: boolean): Promise<boolean> {
   if (mockFixtures) return true;
   const client = await loadConnectClient();
-  if (!client) {
-    patch({ librarySync: before });
-    return false;
+  let failure: unknown = null;
+  if (client) {
+    try {
+      await client.setLibrarySync(on, getRemoteState().requireDeviceApproval);
+      librarySyncConfirmed = on;
+      return true;
+    } catch (error) {
+      failure = error;
+    }
   }
-  try {
-    await client.setLibrarySync(on);
-    return true;
-  } catch (error) {
-    patch({ librarySync: before });
+  if (librarySyncPending === 1) patch({ librarySync: librarySyncConfirmed });
+  if (failure !== null) {
     pushToast({
       variant: "error",
       title: i18n.t("settings:devices.toasts.settingFailed"),
-      description: remoteErrorText(deviceActionError(error)),
+      description: remoteErrorText(deviceActionError(failure)),
     });
-    return false;
   }
+  return false;
 }
 
 /** The account's "require approval for new devices" (ADR-121). */

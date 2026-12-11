@@ -1700,7 +1700,7 @@ async fn put_account_settings(
         // Every machine re-syncs now: on, they catch up at once; off, their
         // next pull is refused and their status says sync is off.
         for kind in LibrarySyncKind::ALL {
-            announce_library_change(&state, authed.user.id, None, kind, None);
+            announce_library_change(&state, authed.user.id, None, kind, None, Some(on));
         }
     }
     state
@@ -2542,6 +2542,7 @@ fn announce_library_change(
     except: Option<Uuid>,
     kind: LibrarySyncKind,
     seq: Option<String>,
+    library_sync: Option<bool>,
 ) {
     let state = state.clone();
     tokio::spawn(async move {
@@ -2565,6 +2566,7 @@ fn announce_library_change(
                     RelayServerEvent::SyncChanged {
                         kind,
                         seq: seq.clone(),
+                        library_sync,
                     },
                 )
                 .await;
@@ -2622,6 +2624,7 @@ async fn skills_push(
             Some(authed.device.id),
             LibrarySyncKind::Skills,
             etag.clone(),
+            None,
         );
     }
     let response = SkillSyncPushResponse {

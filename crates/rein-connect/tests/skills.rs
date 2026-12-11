@@ -642,9 +642,14 @@ async fn a_push_is_announced_to_the_other_machines_and_on_off_syncs() {
         .await
         .unwrap();
     match notice(&mut b_rx).await {
-        Some(RelayServerEvent::SyncChanged { kind, seq }) => {
+        Some(RelayServerEvent::SyncChanged {
+            kind,
+            seq,
+            library_sync,
+        }) => {
             assert_eq!(kind, LibrarySyncKind::Skills);
             assert_eq!(seq, pushed.status.etag);
+            assert_eq!(library_sync, None, "a push is not a switch move");
         }
         other => panic!("B was not told: {other:?}"),
     }
@@ -771,7 +776,10 @@ async fn a_push_is_announced_to_the_other_machines_and_on_off_syncs() {
     for rx in [&mut a_rx, &mut b_rx] {
         assert!(matches!(
             notice(rx).await,
-            Some(RelayServerEvent::SyncChanged { .. })
+            Some(RelayServerEvent::SyncChanged {
+                library_sync: Some(false),
+                ..
+            })
         ));
     }
     let (status, body) = send(
@@ -794,7 +802,9 @@ async fn a_push_is_announced_to_the_other_machines_and_on_off_syncs() {
             Method::PUT,
             "/v1/account/settings",
             &app,
-            serde_json::json!({"library_sync": true}),
+            // As the app sends it: the approval setting rides along, so
+            // a relay from before this switch still takes the request.
+            serde_json::json!({"library_sync": true, "require_device_approval": false}),
         ),
     )
     .await;

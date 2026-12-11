@@ -726,9 +726,16 @@ export class ConnectClient {
     await this.authorized("PUT", "/v1/account/settings", body);
   }
 
-  /** Turns the account's "Sync skills and MCP servers" on or off (ADR-135). */
-  async setLibrarySync(on: boolean): Promise<void> {
-    const body: AccountSettingsRequest = { library_sync: on };
+  /**
+   * Turns the account's "Sync skills and MCP servers" on or off (ADR-135).
+   * The approval setting rides along unchanged: a relay from before the
+   * switch requires it in this body, and refuses the request without it.
+   */
+  async setLibrarySync(on: boolean, requireDeviceApproval: boolean): Promise<void> {
+    const body: AccountSettingsRequest = {
+      library_sync: on,
+      require_device_approval: requireDeviceApproval,
+    };
     await this.authorized("PUT", "/v1/account/settings", body);
   }
 

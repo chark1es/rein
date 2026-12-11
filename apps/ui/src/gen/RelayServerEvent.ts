@@ -49,7 +49,13 @@ kind: LibrarySyncKind,
  * The account's cursor for that kind after the change, when there
  * is one. A daemon already at or past it has nothing to pull.
  */
-seq?: string, } | { "type": "error", 
+seq?: string, 
+/**
+ * The account's "Sync skills and MCP servers" switch, when this
+ * notice is about it moving. Off, the daemon builds and sends
+ * nothing from then on; on, it pulls at once.
+ */
+library_sync?: boolean, } | { "type": "error", 
 /**
  * Session the error refers to, when applicable.
  */

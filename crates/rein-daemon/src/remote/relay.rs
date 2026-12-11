@@ -1871,8 +1871,12 @@ async fn handle_event(
         event @ (RelayServerEvent::Snapshot { .. }
         | RelayServerEvent::DevicePaired { .. }
         | RelayServerEvent::DeviceRevoked { .. }) => apply_device_event(service, registry, event),
-        RelayServerEvent::SyncChanged { kind, seq } => {
-            sync_notice(&state.skills, kind, seq);
+        RelayServerEvent::SyncChanged {
+            kind,
+            seq,
+            library_sync,
+        } => {
+            sync_notice(&state.skills, kind, seq, library_sync);
         }
         RelayServerEvent::Presence { presence } => {
             registry.topology().notify_one();
@@ -1916,14 +1920,20 @@ async fn handle_event(
 
 /// Another machine changed something the account syncs (ADR-135): pull it
 /// now rather than on the next timer. Runs on its own task, so the socket
-/// loop never waits on the registry. MCP servers sync from ADR-136 on;
-/// until then their notice has nothing to wake.
+/// loop never waits on the registry. A notice that the account's sync
+/// switch moved is remembered at once: off, nothing is built or sent from
+/// then on. MCP servers sync from ADR-136 on; until then their notice has
+/// nothing to wake.
 fn sync_notice(
     skills: &Arc<rein_skills::SkillsService>,
     kind: rein_protocol::LibrarySyncKind,
     seq: Option<String>,
+    library_sync: Option<bool>,
 ) {
     match kind {
+        rein_protocol::LibrarySyncKind::Skills if library_sync.is_some() => {
+            skills.library_sync_changed(library_sync == Some(true));
+        }
         rein_protocol::LibrarySyncKind::Skills => {
             let skills = Arc::clone(skills);
             tokio::spawn(async move { skills.remote_changed(seq.as_deref()).await });
@@ -4616,7 +4626,7 @@ mod tests {
         let task = tokio::spawn(Arc::clone(&skills).run_sync());
         let pulls = || api.pulls.load(std::sync::atomic::Ordering::SeqCst);
 
-        sync_notice(&skills, rein_protocol::LibrarySyncKind::Skills, None);
+        sync_notice(&skills, rein_protocol::LibrarySyncKind::Skills, None, None);
         tokio::time::timeout(Duration::from_millis(1500), async {
             while pulls() == 0 {
                 tokio::time::sleep(Duration::from_millis(10)).await;
@@ -4624,14 +4634,44 @@ mod tests {
         })
         .await
         .expect("the notice did not pull before the timer would have");
-        sync_notice(&skills, rein_protocol::LibrarySyncKind::Mcp, None);
+        sync_notice(&skills, rein_protocol::LibrarySyncKind::Mcp, None, None);
         sync_notice(
             &skills,
             rein_protocol::LibrarySyncKind::Skills,
             Some("7".into()),
+            None,
         );
         tokio::time::sleep(Duration::from_millis(300)).await;
         assert_eq!(pulls(), 1, "one notice, one pull");
+
+        // The account's switch goes off: the status says so at once and
+        // nothing is pulled; on again, it pulls at once.
+        sync_notice(
+            &skills,
+            rein_protocol::LibrarySyncKind::Skills,
+            None,
+            Some(false),
+        );
+        assert_eq!(
+            skills.sync_status().state,
+            rein_protocol::SkillSyncState::Off
+        );
+        assert_eq!(skills.library_sync_cached(), Some(false));
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(pulls(), 1, "off pulls nothing");
+        sync_notice(
+            &skills,
+            rein_protocol::LibrarySyncKind::Skills,
+            None,
+            Some(true),
+        );
+        tokio::time::timeout(Duration::from_millis(1500), async {
+            while pulls() < 2 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("on again did not pull");
         task.abort();
     }
 }
