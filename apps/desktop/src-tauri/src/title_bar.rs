@@ -150,8 +150,9 @@ struct Press<E> {
     event: E,
     /// When it went down (`press_time`), if it could be dated.
     at: Option<PressTime>,
-    /// Whether it may move the window at all: a single click on the view
-    /// outside fullscreen.
+    /// Whether it may move the window at all: a press on the view outside
+    /// fullscreen that is not a double-click's second press (a
+    /// triple-click's third press drags, as a first one does).
     drags: bool,
     /// A drag from it has been started (`claim` or `start`).
     started: bool,

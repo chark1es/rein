@@ -8880,8 +8880,9 @@ neither moved the window nor lined up with the sidebar's top row.
   shown) becomes the current press (`title_bar::Presses`), kept on the monotonic clock (its
   `NSEvent.timestamp`, seconds of `systemUptime`) with the wall clock's offset from that clock
   when it was recorded (`title_bar::press_time`); mouse-up forgets it. A
-  press may drag only if it is a single click on the view (not a traffic light) outside
-  fullscreen.
+  press may drag only if it is on the view (not a traffic light), outside fullscreen, and not
+  the second press of a double-click (a triple-click's third press drags like a first one,
+  ADR-137).
   In the page, a capture-phase `mousedown` listener decides each primary press as it is
   dispatched, from the element it landed on (`inDragRegion`, the one list), and only for an empty
   part of a drag region makes one call, `window_start_drag(pressedAt)`. `pressedAt` is when the

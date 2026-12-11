@@ -405,10 +405,12 @@ export function installWindowDrag(
   let secondPress: { x: number; y: number } | null = null;
   const onMouseDown = (event: MouseEvent) => {
     if (event.button !== 0 || event.defaultPrevented) return;
-    if (event.detail > 2) return;
     if (!inDragRegion(event.target)) return;
     // No text selection or focus change from a press that moves the window.
     event.preventDefault();
+    // Only a double-click's second press is the title bar's double-click;
+    // any other press drags, a triple-click's third one included, as on a
+    // native title bar.
     if (event.detail === 2) {
       if (macos) {
         secondPress = { x: event.clientX, y: event.clientY };

@@ -839,7 +839,7 @@ mod macos {
     fn press_down(window: &NSWindow, press: &NSEvent) {
         let fullscreen = window.styleMask().contains(NSWindowStyleMask::FullScreen);
         let point = in_view(window, press).filter(|_| on_view(window, press));
-        let drags = point.is_some() && press.clickCount() == 1 && !fullscreen;
+        let drags = point.is_some() && press.clickCount() != 2 && !fullscreen;
         let id =
             PRESSES.with_borrow_mut(|presses| presses.down(press.retain(), dated(press), drags));
         let native = point.is_some_and(|(x, y)| drags_natively(window.isKeyWindow(), x, y));

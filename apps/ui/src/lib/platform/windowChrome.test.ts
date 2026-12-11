@@ -398,8 +398,37 @@ describe("installWindowDrag", () => {
     }
     macPress(el("head"), 4, { button: 2 });
     macPress(el("head"), 4, { detail: 2 });
-    macPress(el("head"), 4, { detail: 3 });
     expect(bridge.startDrag).not.toHaveBeenCalled();
+    stop();
+  });
+
+  // DeepSeek round 2: a triple-click's third press is a press like the
+  // first, on every platform; only the second press is the double-click.
+  it("drags from a triple-click's third press, on every platform", () => {
+    freezeClocks();
+    const el = renderShell();
+    const linux = fakeBridge();
+    let stop = installWindowDrag(linux, "linux");
+    for (const detail of [1, 2, 3, 4]) press(el("head"), { detail });
+    expect(linux.startDragging).toHaveBeenCalledTimes(3);
+    expect(linux.toggleMaximize).toHaveBeenCalledTimes(1);
+    stop();
+
+    const windows = fakeBridge();
+    stop = installWindowDrag(windows, "windows");
+    for (const detail of [1, 2, 3]) winDown(el("head"), 49_996, { detail });
+    expect(windows.dragPress.mock.calls.map(([named]) => named.seq)).toEqual([1, 3]);
+    expect(windows.toggleMaximize).toHaveBeenCalledTimes(1);
+    stop();
+
+    const mac = fakeBridge();
+    stop = installWindowDrag(mac, "macos");
+    for (const detail of [1, 2, 3]) {
+      macPress(el("head"), 4, { detail, clientX: 40, clientY: 20 });
+      press(el("head"), { detail, clientX: 40, clientY: 20 }, "mouseup");
+    }
+    expect(mac.startDrag).toHaveBeenCalledTimes(2);
+    expect(mac.titleDoubleClick).toHaveBeenCalledTimes(1);
     stop();
   });
 
