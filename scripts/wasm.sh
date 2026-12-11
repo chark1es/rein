@@ -57,13 +57,15 @@ work="$(mktemp -d "${TMPDIR:-/tmp}/rein-wasm.XXXXXX")"
 trap 'rm -rf "$work"' EXIT
 
 cargo_home="${CARGO_HOME:-$HOME/.cargo}"
+target_dir="${CARGO_TARGET_DIR:-$root/target}"
 # RUSTFLAGS replaces `.cargo/config.toml`'s target rustflags, so the getrandom
-# backend cfg is repeated here.
+# backend cfg is repeated here. Keeping CARGO_TARGET_DIR in the workspace lets
+# CI's rust-cache reuse wasm32 dependencies instead of rebuilding them in /tmp.
 export RUSTFLAGS="--cfg getrandom_backend=\"wasm_js\" --remap-path-prefix=${cargo_home}=/cargo --remap-path-prefix=${root}=/rein"
-export CARGO_TARGET_DIR="$work/target"
+export CARGO_TARGET_DIR="$target_dir"
 
 cargo build --release --locked --target wasm32-unknown-unknown -p rein-transport-wasm
-wasm-bindgen "$work/target/wasm32-unknown-unknown/release/rein_transport_wasm.wasm" \
+wasm-bindgen "$target_dir/wasm32-unknown-unknown/release/rein_transport_wasm.wasm" \
   --out-dir "$work/out" --out-name rein_transport_wasm --target web
 
 built=(rein_transport_wasm_bg.wasm rein_transport_wasm_bg.wasm.d.ts rein_transport_wasm.d.ts rein_transport_wasm.js)
