@@ -54,6 +54,7 @@ import {
   McpShareDialog,
   McpToolsDialog,
 } from "./McpDialogs";
+import { McpSyncConflicts, McpSyncLine, McpWaitingBanner, syncNote } from "./McpSync";
 import {
   ensureMcpEvents,
   loadMcpServers,
@@ -594,6 +595,8 @@ function ServerList({
             style={BANNER_STYLE}
             onRetry={() => void loadMcpServers({ force: true })}
           />
+          <McpSyncLine />
+          <McpSyncConflicts />
 
           {loading && servers.length === 0 ? (
             <LoadingState label={t("mcp.loading")} bodyClassName="q-list">
@@ -820,6 +823,8 @@ export function McpPage() {
         <div className="q-page">
           <div className="q-form wide">
             {errorBanner}
+            {isPhone ? null : <McpSyncLine />}
+            {isPhone ? null : <McpSyncConflicts />}
 
             {isPhone ? (
               <button
@@ -842,6 +847,12 @@ export function McpPage() {
                   <span>{t("mcp.tools", { count: server.tool_count })}</span>
                   <span>·</span>
                   <span>{checkedLabel(checkedAt, now)}</span>
+                  {syncNote(server) ? (
+                    <>
+                      <span>·</span>
+                      <span>{syncNote(server)}</span>
+                    </>
+                  ) : null}
                   {refreshing ? <RefreshCwIcon className="q-icon s14 q-faint" aria-hidden /> : null}
                 </div>
               </div>
@@ -849,53 +860,58 @@ export function McpPage() {
               <span className="flex h-7 items-center">
                 <Health server={server} />
               </span>
-              <div className="hidden items-center gap-2 sm:flex">
-                <Button variant="secondary" onClick={() => setToolsServer(server)}>
-                  <RefreshCwIcon className="q-icon s14" aria-hidden /> {t("mcp.test")}
-                </Button>
-                <Button
-                  variant="secondary"
-                  onClick={() => {
-                    setEditing(server);
-                    setAddOpen(true);
-                  }}
-                >
-                  {t("common:edit")}
-                </Button>
-              </div>
-              <Menu>
-                <MenuTrigger className="q-ibtn" aria-label={t("mcp.actions")}>
-                  <MoreHorizontalIcon className="q-icon" aria-hidden />
-                </MenuTrigger>
-                <MenuContent align="end" className="w-48">
-                  <MenuItem icon={<WrenchIcon />} onSelect={() => setToolsServer(server)}>
-                    {t("mcp.menu.tools")}
-                  </MenuItem>
-                  <MenuItem
-                    icon={<PencilIcon />}
-                    onSelect={() => {
-                      setEditing(server);
-                      setAddOpen(true);
-                    }}
-                  >
-                    {t("mcp.menu.edit")}
-                  </MenuItem>
-                  {server.runs_on ? null : (
-                    <MenuItem icon={<Share2Icon />} onSelect={() => setShareServer(server)}>
-                      {t("mcp.menu.share")}
-                    </MenuItem>
-                  )}
-                  <MenuSeparator />
-                  <MenuItem
-                    icon={<Trash2Icon />}
-                    destructive
-                    onSelect={() => setRemoveServer(server)}
-                  >
-                    {t("mcp.menu.remove")}
-                  </MenuItem>
-                </MenuContent>
-              </Menu>
+              {server.status === "waiting" ? null : (
+                <>
+                  <div className="hidden items-center gap-2 sm:flex">
+                    <Button variant="secondary" onClick={() => setToolsServer(server)}>
+                      <RefreshCwIcon className="q-icon s14" aria-hidden /> {t("mcp.test")}
+                    </Button>
+                    <Button
+                      variant="secondary"
+                      onClick={() => {
+                        setEditing(server);
+                        setAddOpen(true);
+                      }}
+                    >
+                      {t("common:edit")}
+                    </Button>
+                  </div>
+                  <Menu>
+                    <MenuTrigger className="q-ibtn" aria-label={t("mcp.actions")}>
+                      <MoreHorizontalIcon className="q-icon" aria-hidden />
+                    </MenuTrigger>
+                    <MenuContent align="end" className="w-48">
+                      <MenuItem icon={<WrenchIcon />} onSelect={() => setToolsServer(server)}>
+                        {t("mcp.menu.tools")}
+                      </MenuItem>
+                      <MenuItem
+                        icon={<PencilIcon />}
+                        onSelect={() => {
+                          setEditing(server);
+                          setAddOpen(true);
+                        }}
+                      >
+                        {t("mcp.menu.edit")}
+                      </MenuItem>
+                      {server.runs_on ? null : (
+                        <MenuItem icon={<Share2Icon />} onSelect={() => setShareServer(server)}>
+                          {t("mcp.menu.share")}
+                        </MenuItem>
+                      )}
+                      <MenuSeparator />
+                      <MenuItem
+                        icon={<Trash2Icon />}
+                        destructive
+                        onSelect={() => setRemoveServer(server)}
+                      >
+                        {t("mcp.menu.remove")}
+                      </MenuItem>
+                    </MenuContent>
+                  </Menu>
+                </>
+              )}
             </div>
+            <McpWaitingBanner server={server} />
 
             {isPhone ? (
               <div className="mb-3 flex gap-2">

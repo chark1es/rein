@@ -76,7 +76,8 @@
       "error": "Error",
       "disabled": "Off",
       "remote": "Remote",
-      "stopped": "Stopped"
+      "stopped": "Stopped",
+      "waiting": "Waiting for secrets"
     },
     "caller": {
       "harnessThread": "{{harness}} · {{thread}}",
@@ -143,6 +144,34 @@
       "deny": "Deny",
       "answering": "Answering…",
       "approveOnce": "Approve once"
+    },
+    "sync": {
+      "off": "Sync is off for your account. Servers here stay as they are.",
+      "openSettings": "Turn it on in Settings",
+      "offline": "Can't reach rein-connect. rein retries on its own; servers keep working here.",
+      "syncing": "Syncing with your other computers…",
+      "synced": "Synced with your other computers {{when}}",
+      "first": "Waiting for the first sync",
+      "waitingCount_one": "{{count, number}} server waiting for its secrets",
+      "waitingCount_other": "{{count, number}} servers waiting for their secrets",
+      "from": "From {{machine}}",
+      "waitingBody": "Waiting for secrets from another machine. It runs here once one of your computers that has them is online; the secrets travel encrypted to this computer only.",
+      "updateWaiting": "A change from another machine is waiting for its secrets. This computer keeps running the version it has until they arrive.",
+      "conflictsTitle": "Sync conflicts",
+      "conflictsAside": "Nothing is lost: both versions are kept until you choose",
+      "sameNameTitle": "Two servers are called {{name}}",
+      "sameNameBody": "This computer had its own server with this name before it synced. This computer keeps running its own; your other computers run the synced one.",
+      "changedTitle": "{{name}} changed on another computer first",
+      "changedBody": "The other computer's change is in use. Your change from this computer is kept here.",
+      "mine": "This computer:",
+      "theirs": "Synced:",
+      "keepMine": "Keep this computer's",
+      "useSynced": "Use the synced one",
+      "keepBothTrigger": "Keep both…",
+      "keepBothLabel": "Keep both versions of {{name}}",
+      "keepBothName": "Name for this computer's server",
+      "keepBoth": "Keep both",
+      "resolveFailed": "Couldn't settle the conflict"
     }
   },
   "skills": {

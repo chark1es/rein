@@ -72,7 +72,8 @@
       "error": "出错",
       "disabled": "已关闭",
       "remote": "远程",
-      "stopped": "已停止"
+      "stopped": "已停止",
+      "waiting": "等待密钥"
     },
     "caller": {
       "harnessThread": "{{harness}} · {{thread}}",
@@ -138,6 +139,33 @@
       "deny": "拒绝",
       "answering": "正在回复…",
       "approveOnce": "仅批准这一次"
+    },
+    "sync": {
+      "off": "你的账户已关闭同步。这台电脑上的服务器保持不变。",
+      "openSettings": "在设置中开启",
+      "offline": "无法连接 rein-connect。rein 会自动重试；服务器在这台电脑上照常工作。",
+      "syncing": "正在与你的其他电脑同步…",
+      "synced": "{{when}}已与你的其他电脑同步",
+      "first": "正在等待首次同步",
+      "waitingCount_other": "{{count, number}} 个服务器正在等待密钥",
+      "from": "来自 {{machine}}",
+      "waitingBody": "正在等待来自另一台机器的密钥。拥有这些密钥的电脑上线后，它就会在这里运行；密钥加密传输，只有这台电脑能打开。",
+      "updateWaiting": "来自另一台机器的更改正在等待密钥。在密钥到达之前，这台电脑会继续运行现有版本。",
+      "conflictsTitle": "同步冲突",
+      "conflictsAside": "不会丢失任何内容：在你选择之前两个版本都会保留",
+      "sameNameTitle": "有两个名为 {{name}} 的服务器",
+      "sameNameBody": "这台电脑在同步之前就有一个同名服务器。这台电脑继续运行自己的服务器；你的其他电脑运行同步的那个。",
+      "changedTitle": "{{name}} 已先在另一台电脑上更改",
+      "changedBody": "正在使用另一台电脑的更改。你在这台电脑上的更改保留在这里。",
+      "mine": "这台电脑：",
+      "theirs": "已同步：",
+      "keepMine": "保留这台电脑的",
+      "useSynced": "使用同步的",
+      "keepBothTrigger": "两个都保留…",
+      "keepBothLabel": "保留 {{name}} 的两个版本",
+      "keepBothName": "这台电脑上服务器的名称",
+      "keepBoth": "两个都保留",
+      "resolveFailed": "无法解决冲突"
     }
   },
   "skills": {

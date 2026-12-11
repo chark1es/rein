@@ -80,7 +80,8 @@
       "error": "Error",
       "disabled": "Desactivado",
       "remote": "Remoto",
-      "stopped": "Detenido"
+      "stopped": "Detenido",
+      "waiting": "Esperando los secretos"
     },
     "caller": {
       "harnessThread": "{{harness}} · {{thread}}",
@@ -148,6 +149,35 @@
       "deny": "Denegar",
       "answering": "Respondiendo…",
       "approveOnce": "Aprobar una vez"
+    },
+    "sync": {
+      "off": "La sincronización está desactivada en tu cuenta. Los servidores de aquí se quedan como están.",
+      "openSettings": "Actívala en Ajustes",
+      "offline": "No se puede conectar con rein-connect. rein lo reintenta solo; los servidores siguen funcionando aquí.",
+      "syncing": "Sincronizando con tus otros ordenadores…",
+      "synced": "Sincronizado con tus otros ordenadores {{when}}",
+      "first": "Esperando la primera sincronización",
+      "waitingCount_one": "{{count, number}} servidor esperando sus secretos",
+      "waitingCount_many": "{{count, number}} servidores esperando sus secretos",
+      "waitingCount_other": "{{count, number}} servidores esperando sus secretos",
+      "from": "Desde {{machine}}",
+      "waitingBody": "Esperando los secretos de otra máquina. Se ejecutará aquí cuando uno de tus ordenadores que los tiene esté en línea; los secretos viajan cifrados solo para este ordenador.",
+      "updateWaiting": "Un cambio de otra máquina espera sus secretos. Este ordenador sigue ejecutando la versión que tiene hasta que lleguen.",
+      "conflictsTitle": "Conflictos de sincronización",
+      "conflictsAside": "No se pierde nada: se guardan las dos versiones hasta que elijas",
+      "sameNameTitle": "Hay dos servidores llamados {{name}}",
+      "sameNameBody": "Este ordenador tenía su propio servidor con este nombre antes de sincronizar. Este ordenador sigue ejecutando el suyo; tus otros ordenadores ejecutan el sincronizado.",
+      "changedTitle": "{{name}} cambió antes en otro ordenador",
+      "changedBody": "Se usa el cambio del otro ordenador. Tu cambio de este ordenador se guarda aquí.",
+      "mine": "Este ordenador:",
+      "theirs": "Sincronizado:",
+      "keepMine": "Conservar el de este ordenador",
+      "useSynced": "Usar el sincronizado",
+      "keepBothTrigger": "Conservar ambos…",
+      "keepBothLabel": "Conservar ambas versiones de {{name}}",
+      "keepBothName": "Nombre para el servidor de este ordenador",
+      "keepBoth": "Conservar ambos",
+      "resolveFailed": "No se pudo resolver el conflicto"
     }
   },
   "skills": {
