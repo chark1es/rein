@@ -577,11 +577,23 @@ pub async fn finish(
             state,
             last_sync: Some(Utc::now()),
             pushed: accepted,
-            pulled: (applied.len() + switched.len()) as u32,
+            // A skill whose content and choice both arrived counts once.
+            pulled: applied
+                .iter()
+                .chain(switched.iter().filter(|id| !applied.contains(id)))
+                .count() as u32,
             conflicts,
             etag,
             message,
             hint,
+            blocked: prepared
+                .blocked
+                .iter()
+                .map(|blocked| rein_protocol::SkillSyncBlocked {
+                    name: blocked.name.clone(),
+                    hint: blocked.hint.clone(),
+                })
+                .collect(),
         },
         applied,
         switched,
@@ -961,6 +973,91 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(again.status.state, SkillSyncState::Blocked);
+    }
+
+    // ADR-135 round 2: several leaky skills each say what to fix, not
+    // only the first one.
+    #[tokio::test]
+    async fn every_held_back_skill_says_what_to_fix() {
+        let (_dir, registry) = registry().await;
+        let source = tempfile::tempdir().unwrap();
+        let local = rein_protocol::SkillSource::LocalFolder { path: "/x".into() };
+        for (name, line) in [("leaky", 0), ("drippy", 2)] {
+            let root = source.path().join(name);
+            std::fs::create_dir_all(&root).unwrap();
+            // Built at runtime so the repository holds no secret-shaped literal.
+            let token = format!("ghp_{}", "a1b2c3d4e5".repeat(4));
+            std::fs::write(
+                root.join(SKILL_FILE),
+                format!(
+                    "---\nname: {name}\ndescription: Demo\n---\n{}\n{token}\n",
+                    "\n".repeat(line)
+                ),
+            )
+            .unwrap();
+            let bundle = read_bundle(&root).unwrap();
+            registry.insert(&bundle, &local, Utc::now()).await.unwrap();
+        }
+        let api = FakeApi {
+            pushed: Mutex::new(Vec::new()),
+            pull: Mutex::new(empty_pull()),
+        };
+        let report = sync_now(&registry, &api, "machine-a", None, true)
+            .await
+            .unwrap();
+        assert_eq!(report.status.state, SkillSyncState::Blocked);
+        let blocked = &report.status.blocked;
+        assert_eq!(blocked.len(), 2, "{blocked:?}");
+        let hint = |name: &str| {
+            blocked
+                .iter()
+                .find(|blocked| blocked.name == name)
+                .and_then(|blocked| blocked.hint.clone())
+                .unwrap_or_default()
+        };
+        assert!(hint("leaky").contains("SKILL.md:6"), "{}", hint("leaky"));
+        assert!(hint("drippy").contains("SKILL.md:8"), "{}", hint("drippy"));
+    }
+
+    // ADR-135 round 2: a skill whose content and on/off choice arrive in
+    // one entry is one skill pulled.
+    #[tokio::test]
+    async fn content_and_choice_together_count_as_one_pulled_skill() {
+        let (_dir, registry) = registry().await;
+        let source = tempfile::tempdir().unwrap();
+        let local = rein_protocol::SkillSource::LocalFolder { path: "/x".into() };
+        let one = skill_bundle(source.path(), "demo", "one");
+        let record = registry.insert(&one, &local, Utc::now()).await.unwrap();
+        let two = skill_bundle(source.path(), "demo", "two");
+        let mut vector = SkillVersionVector::default();
+        vector.clocks.insert("machine-b".into(), 9);
+        let mut pull = empty_pull();
+        pull.entries.push(SkillSyncEntry {
+            skill_id: record.id.clone(),
+            name: "demo".into(),
+            description: two.manifest.description.clone(),
+            version: two.version(),
+            manifest: two.manifest.clone(),
+            files: two.wire_files(),
+            vector,
+            updated_at: Utc::now() + chrono::Duration::hours(1),
+            deleted: false,
+            expected_etag: None,
+            enabled: Some(SkillEnablement {
+                harnesses: [("codex".to_owned(), false)].into_iter().collect(),
+                updated_at: Utc::now(),
+            }),
+        });
+        let api = FakeApi {
+            pushed: Mutex::new(Vec::new()),
+            pull: Mutex::new(pull),
+        };
+        let report = sync_now(&registry, &api, "machine-a", None, false)
+            .await
+            .unwrap();
+        assert_eq!(report.applied, vec![record.id.clone()]);
+        assert_eq!(report.switched, vec![record.id.clone()]);
+        assert_eq!(report.status.pulled, 1);
     }
 
     // ADR-135: the latest on/off choice wins, whichever machine made it.

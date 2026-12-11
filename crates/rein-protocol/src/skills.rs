@@ -599,6 +599,21 @@ pub struct SkillSyncStatus {
     pub message: Option<String>,
     /// What to do about it.
     pub hint: Option<String>,
+    /// Every skill the secret scanner kept on this machine, each with what
+    /// to fix (ADR-135). `message` and `hint` name the first one only, for
+    /// older apps.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[ts(as = "Option<Vec<SkillSyncBlocked>>", optional)]
+    pub blocked: Vec<SkillSyncBlocked>,
+}
+
+/// One skill the secret scanner kept on this machine (ADR-135).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct SkillSyncBlocked {
+    /// The skill's name.
+    pub name: String,
+    /// The file and line to fix.
+    pub hint: Option<String>,
 }
 
 /// A Lamport-style version vector keyed by machine id.

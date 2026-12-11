@@ -241,6 +241,7 @@ impl SkillsService {
             etag: None,
             message: None,
             hint: None,
+            blocked: Vec::new(),
         };
         let signed_in = sync_api.as_ref().is_some_and(|api| api.signed_in());
         let status = if signed_in {
@@ -2362,6 +2363,7 @@ fn failed_status(
         etag: before.etag.clone(),
         message: Some(proto.message),
         hint: proto.hint,
+        blocked: Vec::new(),
     }
 }
 
@@ -2377,6 +2379,7 @@ fn off_status(before: &SkillSyncStatus, conflicts: u32) -> SkillSyncStatus {
         etag: before.etag.clone(),
         message: Some(proto.message),
         hint: proto.hint,
+        blocked: Vec::new(),
     }
 }
 
@@ -2393,6 +2396,7 @@ fn signed_out_status(previous: &SkillSyncStatus) -> SkillSyncStatus {
             "Run `reind login --connect <url>` on this computer; skills still install here without it"
                 .to_owned(),
         ),
+        blocked: Vec::new(),
     }
 }
 

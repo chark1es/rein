@@ -2745,6 +2745,8 @@ printf '[\n {"name": "%s", "status": "installed", "path": "%s"}\n]\n' "$name" "$
         seq: std::sync::atomic::AtomicI64,
         /// The account's sync switch is off; push and pull are refused.
         off: std::sync::atomic::AtomicBool,
+        /// A relay from before on/off sync: it drops every choice.
+        legacy: std::sync::atomic::AtomicBool,
         pushes: std::sync::atomic::AtomicUsize,
         pulls: std::sync::atomic::AtomicUsize,
         /// How often a daemon asked for the switch.
@@ -2761,6 +2763,13 @@ printf '[\n {"name": "%s", "status": "installed", "path": "%s"}\n]\n' "$name" "$
         }
         fn set_off(&self, off: bool) {
             self.off.store(off, std::sync::atomic::Ordering::SeqCst);
+        }
+        fn set_legacy(&self, legacy: bool) {
+            self.legacy
+                .store(legacy, std::sync::atomic::Ordering::SeqCst);
+        }
+        fn is_legacy(&self) -> bool {
+            self.legacy.load(std::sync::atomic::Ordering::SeqCst)
         }
         fn refuse_if_off(&self) -> Result<(), SkillError> {
             if self.off.load(std::sync::atomic::Ordering::SeqCst) {
@@ -2780,9 +2789,13 @@ printf '[\n {"name": "%s", "status": "installed", "path": "%s"}\n]\n' "$name" "$
             self.pushes
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             self.refuse_if_off()?;
+            let legacy = self.is_legacy();
             let mut rows = self.rows.lock().unwrap();
             let mut accepted = Vec::new();
-            for entry in request.entries {
+            for mut entry in request.entries {
+                if legacy {
+                    entry.enabled = None;
+                }
                 let next = || self.seq.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
                 let Some((stored, seq)) = rows.get_mut(&entry.skill_id) else {
                     let seq = next();
@@ -2815,7 +2828,7 @@ printf '[\n {"name": "%s", "status": "installed", "path": "%s"}\n]\n' "$name" "$
                 });
             }
             Ok(rein_protocol::SkillSyncPushResponse {
-                enablement: true,
+                enablement: !legacy,
                 accepted,
                 rejected: Vec::new(),
                 conflicts: Vec::new(),
@@ -2841,13 +2854,17 @@ printf '[\n {"name": "%s", "status": "installed", "path": "%s"}\n]\n' "$name" "$
                 .since
                 .and_then(|since| since.parse::<i64>().ok())
                 .unwrap_or(0);
+            let legacy = self.is_legacy();
             let rows = self.rows.lock().unwrap();
             Ok(rein_protocol::SkillSyncPullResponse {
-                enablement: true,
+                enablement: !legacy,
                 entries: rows
                     .values()
                     .filter(|(_, seq)| *seq > since)
-                    .map(|(entry, _)| entry.clone())
+                    .map(|(entry, _)| rein_protocol::SkillSyncEntry {
+                        enabled: if legacy { None } else { entry.enabled.clone() },
+                        ..entry.clone()
+                    })
                     .collect(),
                 conflicts: Vec::new(),
                 etag: Some(
@@ -3353,5 +3370,283 @@ printf '[\n {"name": "%s", "status": "installed", "path": "%s"}\n]\n' "$name" "$
             seen.get(&key).map(|(_, version)| version.as_str()),
             Some(executable.version().as_str())
         );
+    }
+
+    // ------------------------------------------------------------------
+    // ADR-135 round 2: no request once the switch moved, choices wait for a
+    // relay that stores them, only what the person switched is shared, a
+    // returning harness follows the shared choice, and a platform without
+    // the executable bit reads rein's copies as their version.
+    // ------------------------------------------------------------------
+
+    /// Waits (yielding to the sync task) until `ready` holds.
+    async fn until(ready: impl Fn() -> bool) {
+        for _ in 0..5000 {
+            if ready() {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+        panic!("timed out");
+    }
+
+    /// A machine on `relay` without the harnesses in `missing`.
+    async fn machine_without(
+        relay: &Arc<MemoryRelay>,
+        data: &Path,
+        home: &Path,
+        missing: &[HarnessKind],
+    ) -> Arc<SkillsService> {
+        let mut layouts = layouts(home);
+        for layout in &mut layouts {
+            if missing.contains(&layout.harness) {
+                layout.detected = false;
+            }
+        }
+        Arc::new(
+            SkillsService::with_layouts(
+                data,
+                HostId::new("host_test"),
+                layouts,
+                Some(Arc::clone(relay) as Arc<dyn crate::SkillSyncApi>),
+            )
+            .await
+            .unwrap(),
+        )
+    }
+
+    // The first sync asked connect (on), then waited for the folders; the
+    // off notice landed meanwhile. Nothing goes out.
+    #[tokio::test]
+    async fn an_off_notice_while_the_first_sync_prepares_sends_nothing() {
+        let relay = Arc::new(MemoryRelay::default());
+        let (_data, _home, service) =
+            synced_service(Arc::clone(&relay) as Arc<dyn crate::SkillSyncApi>).await;
+        add_folder(&service, "lint", "v1").await;
+        assert_eq!(service.library_sync_cached(), None);
+        let folders = service.fs.lock().await;
+        let syncing = tokio::spawn({
+            let service = Arc::clone(&service);
+            async move { service.sync_now().await }
+        });
+        until(|| MemoryRelay::count(&relay.checks) == 1).await;
+        service.library_sync_changed(false);
+        drop(folders);
+        let status = syncing.await.unwrap().unwrap();
+        assert_eq!(status.state, SkillSyncState::Off);
+        assert_eq!(MemoryRelay::count(&relay.pushes), 0, "nothing pushed");
+        assert_eq!(MemoryRelay::count(&relay.pulls), 0, "nothing pulled");
+        assert_eq!(service.library_sync_cached(), Some(false));
+    }
+
+    // Known on, a push waiting for the folders, and the off notice lands
+    // while connect, asked once more, still answers on: the notice wins.
+    #[tokio::test]
+    async fn an_off_notice_while_a_push_prepares_sends_nothing() {
+        let relay = Arc::new(MemoryRelay::default());
+        let (_data, _home, service) =
+            synced_service(Arc::clone(&relay) as Arc<dyn crate::SkillSyncApi>).await;
+        add_folder(&service, "lint", "v1").await;
+        service.sync_now().await.unwrap();
+        assert_eq!(service.library_sync_cached(), Some(true));
+        add_folder(&service, "fmt", "v1").await;
+        let (pushes, pulls) = (
+            MemoryRelay::count(&relay.pushes),
+            MemoryRelay::count(&relay.pulls),
+        );
+        let folders = service.fs.lock().await;
+        let syncing = tokio::spawn({
+            let service = Arc::clone(&service);
+            async move { service.sync_now().await }
+        });
+        until(|| service.sync_status().state == SkillSyncState::Syncing).await;
+        service.library_sync_changed(false);
+        drop(folders);
+        let status = syncing.await.unwrap().unwrap();
+        assert_eq!(status.state, SkillSyncState::Off);
+        assert_eq!(MemoryRelay::count(&relay.pushes), pushes, "no bundle sent");
+        assert_eq!(MemoryRelay::count(&relay.pulls), pulls, "nothing pulled");
+        assert_eq!(
+            service.library_sync_cached(),
+            Some(false),
+            "connect's older answer does not undo the notice"
+        );
+    }
+
+    // A relay from before on/off sync drops the choices: they are not
+    // marked sent (and not sent again and again), and they reach the other
+    // machine once the relay stores them.
+    #[tokio::test]
+    async fn choices_a_relay_dropped_go_out_once_it_stores_them() {
+        let (relay, [(_da, _ha, a), (_db, _hb, b)], record) = two_machines().await;
+        relay.set_legacy(true);
+        a.set_on(&record.id, false).await.unwrap();
+        a.sync_now().await.unwrap();
+        let pushes = MemoryRelay::count(&relay.pushes);
+        a.sync_now().await.unwrap();
+        assert_eq!(
+            MemoryRelay::count(&relay.pushes),
+            pushes,
+            "a relay that drops choices is not sent them again"
+        );
+        b.sync_now().await.unwrap();
+        assert!(rows_of(&b, &record.id).await.values().all(|on| *on));
+
+        // The relay is updated: the choice goes out and B follows it.
+        relay.set_legacy(false);
+        let first = a.sync_now().await.unwrap();
+        assert_eq!(first.state, SkillSyncState::Synced);
+        a.sync_now().await.unwrap();
+        assert!(MemoryRelay::count(&relay.pushes) > pushes, "sent at last");
+        b.sync_now().await.unwrap();
+        let rows = rows_of(&b, &record.id).await;
+        assert!(rows.values().all(|on| !*on), "{rows:?}");
+    }
+
+    // A has no Codex. Its first per-harness switch shares that harness
+    // only: Codex on B, which A's rows call off, stays on.
+    #[tokio::test]
+    async fn a_first_harness_switch_shares_only_that_harness() {
+        let relay = Arc::new(MemoryRelay::default());
+        let (data_a, home_a) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let a = machine_without(&relay, data_a.path(), home_a.path(), &[HarnessKind::Codex]).await;
+        let (_db, _hb, b) =
+            synced_service(Arc::clone(&relay) as Arc<dyn crate::SkillSyncApi>).await;
+        let record = add_folder(&a, "lint", "v1").await;
+        a.sync_now().await.unwrap();
+        b.sync_now().await.unwrap();
+        assert_eq!(
+            rows_of(&b, &record.id).await.get(&HarnessKind::Codex),
+            Some(&true)
+        );
+
+        a.set_enabled(&record.id, HarnessKind::ClaudeCode, false)
+            .await
+            .unwrap();
+        let shared = a.registry.enablement(&record.id).await.unwrap().unwrap();
+        assert_eq!(
+            shared.harnesses.keys().collect::<Vec<_>>(),
+            vec!["claude-code"],
+            "only the harness the person switched"
+        );
+        a.sync_now().await.unwrap();
+        b.sync_now().await.unwrap();
+        let rows = rows_of(&b, &record.id).await;
+        assert_eq!(rows.get(&HarnessKind::ClaudeCode), Some(&false));
+        assert_eq!(rows.get(&HarnessKind::Codex), Some(&true), "{rows:?}");
+    }
+
+    // Codex was uninstalled on B while A switched it off, then came back:
+    // it follows the shared choice instead of its old row.
+    #[tokio::test]
+    async fn a_reinstalled_harness_follows_the_shared_choice() {
+        let relay = Arc::new(MemoryRelay::default());
+        let (_da, _ha, a) =
+            synced_service(Arc::clone(&relay) as Arc<dyn crate::SkillSyncApi>).await;
+        let (data_b, home_b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let record = add_folder(&a, "lint", "v1").await;
+        a.sync_now().await.unwrap();
+        {
+            let b = machine_without(&relay, data_b.path(), home_b.path(), &[]).await;
+            b.sync_now().await.unwrap();
+            b.rescan().await.unwrap();
+            assert_eq!(
+                rows_of(&b, &record.id).await.get(&HarnessKind::Codex),
+                Some(&true)
+            );
+        }
+        {
+            // Codex is gone; A switches it off meanwhile.
+            let b = machine_without(&relay, data_b.path(), home_b.path(), &[HarnessKind::Codex])
+                .await;
+            b.rescan().await.unwrap();
+            a.set_enabled(&record.id, HarnessKind::Codex, false)
+                .await
+                .unwrap();
+            a.sync_now().await.unwrap();
+            b.sync_now().await.unwrap();
+            b.rescan().await.unwrap();
+        }
+        // Codex is back.
+        let b = machine_without(&relay, data_b.path(), home_b.path(), &[]).await;
+        b.rescan().await.unwrap();
+        let rows = rows_of(&b, &record.id).await;
+        assert_eq!(rows.get(&HarnessKind::Codex), Some(&false), "{rows:?}");
+        assert_eq!(rows.get(&HarnessKind::ClaudeCode), Some(&true));
+    }
+
+    // Without the executable bit, a folder rein brought up to a version
+    // with a script reads back without it. That is still the version: not
+    // a local edit to import and send back without the bit.
+    #[tokio::test]
+    async fn without_the_executable_bit_a_rewrite_is_not_a_local_edit() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let api = Arc::new(CountingApi::default());
+        let mut home = home_with(Arc::clone(&api) as Arc<dyn crate::SkillSyncApi>).await;
+        home.service.exec_bits = false;
+        home.npx_install("unslop", "v1");
+        home.rescan().await;
+        let record = home.skill("unslop").await;
+
+        let source = tempfile::tempdir().unwrap();
+        let dir = source.path().join("unslop");
+        write_skill(&dir, "unslop", "v2");
+        std::fs::write(dir.join("run.sh"), "echo hi\n").unwrap();
+        std::fs::set_permissions(dir.join("run.sh"), std::fs::Permissions::from_mode(0o755))
+            .unwrap();
+        let v2 = model::read_bundle(&dir).unwrap();
+        let mut entry = newer(&record, "unused");
+        entry.version = v2.version();
+        entry.manifest = v2.manifest.clone();
+        entry.files = v2.wire_files();
+        api.to_pull.lock().unwrap().push(entry);
+        home.service.sync_now().await.unwrap();
+        assert_eq!(home.skill("unslop").await.version, v2.version());
+
+        // As Windows keeps it: the script has no executable bit.
+        let script = home.shared("unslop").join("run.sh");
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o644)).unwrap();
+        home.rescan().await;
+        home.service.sync_now().await.unwrap();
+        assert_eq!(
+            home.skill("unslop").await.version,
+            v2.version(),
+            "the folder is still the synced version"
+        );
+        let pushed = api.last_push.lock().unwrap().clone();
+        assert!(
+            pushed.iter().all(|(_, version)| *version == v2.version()
+                || *version == record.version),
+            "no version without the bit is sent: {pushed:?}"
+        );
+        assert!(home.service.registry.conflicts().await.unwrap().is_empty());
+    }
+
+    // The read-back after a rewrite: the bit counts only where the platform
+    // keeps it.
+    #[test]
+    fn a_read_back_ignores_the_executable_bit_only_without_it() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let source = tempfile::tempdir().unwrap();
+        let dir = source.path().join("tool");
+        write_skill(&dir, "tool", "v1");
+        std::fs::write(dir.join("run.sh"), "echo hi\n").unwrap();
+        std::fs::set_permissions(dir.join("run.sh"), std::fs::Permissions::from_mode(0o755))
+            .unwrap();
+        let executable = model::read_bundle(&dir).unwrap();
+        std::fs::set_permissions(dir.join("run.sh"), std::fs::Permissions::from_mode(0o644))
+            .unwrap();
+        let read = model::read_bundle(&dir).unwrap();
+        assert_ne!(read.version(), executable.version());
+        assert!(model::same_files_ignoring_exec(
+            &read.manifest,
+            &executable.manifest
+        ));
+        std::fs::write(dir.join("run.sh"), "echo bye\n").unwrap();
+        let changed = model::read_bundle(&dir).unwrap();
+        assert!(!model::same_files_ignoring_exec(
+            &changed.manifest,
+            &executable.manifest
+        ));
     }
 }
