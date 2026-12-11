@@ -53,6 +53,7 @@
   "newThread": {
     "title": "Nuevo hilo",
     "hostLocalOnly": "Todavía no: los hilos nuevos se ejecutan en este host",
+    "notOnComputer": "Este proyecto no está en ese equipo",
     "noHarness": "No se detectó ningún harness",
     "detectingHarnesses": "Detectando harnesses…",
     "installHarnessFirst": "Instala un harness para iniciar un hilo.",

@@ -2,7 +2,6 @@ import { createCommandController } from "@ui-sdk/react/command";
 import { FolderGit2Icon, FolderIcon, FolderPlusIcon, MessageSquareDashedIcon } from "lucide-react";
 import { type KeyboardEvent, useEffect, useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
-import { CompactPicker } from "@/components/thread/CompactPicker";
 import {
   Command,
   CommandDialog,
@@ -13,18 +12,26 @@ import {
   CommandList,
 } from "@/components/ui/command";
 import { ESC, Kbd, KbdGroup } from "@/components/ui/kbd";
-import { shortPath, useProjects } from "@/features/projects/store";
-import { machineName } from "@/hooks/use-inbox-input";
+import {
+  placesOf,
+  shortPath,
+  useProjectGroups,
+  useProjects,
+} from "@/features/projects/store";
+import { machineName, useInboxInput } from "@/hooks/use-inbox-input";
 import { hostEnabled } from "@/lib/host-switch";
 import {
-  chooseNewThreadMachine,
+  type AppState,
   closeNewThreadChooser,
   connectedMachines,
   openAddProject,
+  openNewChat,
   openNewThread,
+  openNewThreadOn,
+  sliceFor,
   useApp,
 } from "@/lib/store/appStore";
-import { defaultThreadHostId } from "@/lib/thread-hosts";
+import { LOCAL_MACHINE, scopedHostId, splitThreadId } from "@/lib/store/machines";
 import { type ChooserRow, chooserProjects, chooserRows } from "./chooser";
 import { beginAddThenThread, clearPendingAdd, pendingAdd } from "./continueAfterAdd";
 
@@ -40,12 +47,30 @@ export function ProjectChooser() {
   const { t } = useTranslation(["dialogs", "commands"]);
   const open = useApp((state) => state.ui.newThreadChooserOpen);
   const addProjectOpen = useApp((state) => state.ui.addProjectOpen);
-  const hosts = useApp((state) => state.hosts);
-  const localHostId = useApp((state) => state.localHostId);
-  const threads = useApp((state) => state.threads);
   const route = useApp((state) => state.ui.route);
-  const projects = useProjects((state) => state.projects);
-  const home = useProjects((state) => state.home);
+  const focus = useApp((state) => state.focus);
+  const machines = useApp((state) => state.machines);
+  const many = useApp((state) => Object.keys(state.elsewhere).length > 0);
+  // Every connected computer's projects and threads (ADR-134): the computer
+  // is chosen with the project, never before.
+  const { threads, hosts } = useInboxInput();
+  const lists = useProjects((state) => state.byMachine);
+  const startHosts = useApp((state) => startableHosts(state).join("\u0000"));
+  const all = useMemo(() => Object.values(threads), [threads]);
+  const folders = useMemo(
+    () => all.filter((thread) => !thread.chat && !thread.parent_thread_id),
+    [all],
+  );
+  const groups = useProjectGroups(folders, all, open);
+  const projects = useMemo(
+    () =>
+      groups.flatMap((group) =>
+        group.members.flatMap((member) =>
+          member.project ? [{ ...member.project, host: member.host }] : [],
+        ),
+      ),
+    [groups],
+  );
   const [query, setQuery] = useState("");
   const [controller] = useState(createCommandController);
 
@@ -53,28 +78,24 @@ export function ProjectChooser() {
     if (open) setQuery("");
   }, [open]);
 
-  // Threads start on this daemon's own host for now (as the draft enforces);
-  // a host switched off in Connect offers nothing.
-  const onlineHosts = useMemo(
-    () =>
-      Object.values(hosts)
-        .filter((host) => host.online && hostEnabled(host))
-        .filter((host) => localHostId === null || host.host_id === localHostId),
-    [hosts, localHostId],
-  );
-  const startHost = defaultThreadHostId(onlineHosts, localHostId);
   const current = route.kind === "thread" ? (threads[route.threadId] ?? null) : null;
   const entries = useMemo(
     () =>
       chooserProjects({
         projects,
-        threads: Object.values(threads),
-        hosts: new Set(onlineHosts.map((host) => host.host_id)),
+        threads: all,
+        hosts: new Set(startHosts === "" ? [] : startHosts.split("\u0000")),
         current,
       }),
-    [projects, threads, onlineHosts, current],
+    [projects, all, startHosts, current],
   );
-  const manyHosts = new Set(entries.map((entry) => entry.host)).size > 1;
+  const canChat = startHosts !== "";
+  const machineOf = (host: string) => splitThreadId(host).machine ?? focus ?? LOCAL_MACHINE;
+  const where = (host: string) =>
+    many
+      ? machineName(machineOf(host), machines[machineOf(host)]?.name)
+      : (hosts[host]?.name ?? host);
+  const manyHosts = many || new Set(entries.map((entry) => entry.host)).size > 1;
   const rows = chooserRows(entries, query, {
     chat: t("newThread.chooser.noProject"),
     chatKeywords: [t("newThread.chooser.noProjectHint"), "chat"],
@@ -99,12 +120,22 @@ export function ProjectChooser() {
 
   const choose = (row: ChooserRow) => {
     switch (row.kind) {
-      case "project":
-        openNewThread({ host: row.project.host, workspace: row.project.path });
+      case "project": {
+        const machine = machineOf(row.project.host);
+        // The draft offers the project's other computers (ADR-134).
+        const group = groups.find((candidate) => candidate.legacyKeys.includes(row.project.key));
+        openNewThreadOn(
+          {
+            machine,
+            host: splitThreadId(row.project.host).threadId,
+            workspace: row.project.path,
+          },
+          group ? { places: placesOf(group), project: group.key } : {},
+        );
         return;
+      }
       case "chat":
-        if (!startHost) return;
-        openNewThread({ host: startHost, chat: true });
+        openNewChat();
         return;
       case "add":
         beginAddThenThread();
@@ -168,10 +199,13 @@ export function ProjectChooser() {
                     <span className="truncate font-mono">
                       {manyHosts
                         ? t("newThread.chooser.onHost", {
-                            path: shortPath(row.project.path, home),
-                            host: hosts[row.project.host]?.name ?? row.project.host,
+                            path: shortPath(
+                              row.project.path,
+                              lists[machineOf(row.project.host)]?.home,
+                            ),
+                            host: where(row.project.host),
                           })
-                        : shortPath(row.project.path, home)}
+                        : shortPath(row.project.path, lists[machineOf(row.project.host)]?.home)}
                     </span>
                   </span>
                 }
@@ -185,7 +219,7 @@ export function ProjectChooser() {
                 value={row.value}
                 icon={<MessageSquareDashedIcon aria-hidden />}
                 trailing={t("newThread.chooser.noProjectHint")}
-                disabled={!startHost}
+                disabled={!canChat}
                 onSelect={() => choose(row)}
               >
                 {t("newThread.chooser.noProject")}
@@ -204,8 +238,7 @@ export function ProjectChooser() {
           )}
         </CommandList>
       </Command>
-      <CommandFooter className="phone:hidden phone:has-[button]:flex">
-        <ComputerChoice />
+      <CommandFooter className="phone:hidden">
         <span className="hidden items-center gap-1.5 sm:inline-flex">
           <KbdGroup>
             <Kbd>↑</Kbd>
@@ -225,35 +258,18 @@ export function ProjectChooser() {
 }
 
 /**
- * Which computer the new thread starts on, while more than one is connected
- * (ADR-115). Its projects are the ones listed above; choosing another lists
- * that computer's.
+ * The hosts a new thread can start on now, as the merged list names them:
+ * each connected computer's own daemon host while it is online and not
+ * switched off (`CreateThread` runs on the daemon's own host only).
  */
-function ComputerChoice() {
-  const { t } = useTranslation("dialogs");
-  const focus = useApp((state) => state.focus);
-  const machines = useApp((state) => state.machines);
-  const keys = useApp((state) => connectedMachines(state).join("\u0000"));
-  const connected = keys === "" ? [] : keys.split("\u0000");
-  if (connected.length < 2 || focus === null) return null;
-  const options = connected
-    .map((key) => ({ value: key, label: machineName(key, machines[key]?.name) }))
-    .sort((left, right) => left.label.localeCompare(right.label));
-  return (
-    <span className="me-auto inline-flex items-center">
-      <CompactPicker
-        kind="computer"
-        label={t("newThread.chooser.computer")}
-        placeholder={t("newThread.chooser.computer")}
-        value={focus}
-        groups={[{ key: "computers", label: t("newThread.chooser.computer"), options }]}
-        side="top"
-        align="start"
-        triggerClassName="q-model"
-        onChange={(value) => {
-          if (value !== "") chooseNewThreadMachine(value);
-        }}
-      />
-    </span>
-  );
+function startableHosts(state: AppState): string[] {
+  // Before any computer is in front, the store's own fields are the only one.
+  const keys = state.focus === null ? [null] : connectedMachines(state);
+  return keys.flatMap((machine) => {
+    const slice = sliceFor(machine, state);
+    const own = slice?.localHostId;
+    const host = own ? slice.hosts[own] : undefined;
+    if (!own || !host?.online || !hostEnabled(host)) return [];
+    return [machine === null || machine === state.focus ? own : scopedHostId(machine, own)];
+  });
 }

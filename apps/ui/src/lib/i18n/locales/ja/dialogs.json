@@ -51,6 +51,7 @@
   "newThread": {
     "title": "新しいスレッド",
     "hostLocalOnly": "未対応：新しいスレッドはこのホストで実行されます",
+    "notOnComputer": "このプロジェクトはそのコンピューターにありません",
     "noHarness": "harness が検出されません",
     "detectingHarnesses": "harness を検出しています…",
     "installHarnessFirst": "スレッドを開始するには harness をインストールしてください。",

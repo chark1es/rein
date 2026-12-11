@@ -64,6 +64,7 @@ import {
   useModels,
 } from "@/features/models/modelStore";
 import { shortPath, useProjects } from "@/features/projects/store";
+import { DraftMachineChip } from "./DraftMachineChip";
 import { useProxy, useProxyCatalog } from "@/features/proxy/proxyStore";
 import { useThreadSettings } from "@/features/threads/settings";
 import { DictationButton } from "@/features/voice/DictationButton";
@@ -438,6 +439,12 @@ export function NewThreadView() {
         ? session.showWorkspace(CHAT_DRAFT_SLOT)
         : session.commitWorkspace(preset.workspace ?? ""),
     );
+    // Moved here from another computer's draft (ADR-134): what was typed
+    // comes along when nothing is waiting in this one.
+    if (preset.carry && session.snapshot().text === "") {
+      session.setText(preset.carry);
+      showText(preset.carry);
+    }
     // The start screen reopens on the last project (or chat) the person chose
     // here; its own fallback never overwrites that.
     if (!preset.auto) {
@@ -449,7 +456,7 @@ export function NewThreadView() {
     setWorktreeBranch("");
     setOriginError(null);
     textareaRef.current?.focus();
-  }, [open, preset, chat, hosts, draftSession, showDraft]);
+  }, [open, preset, chat, hosts, draftSession, showDraft, showText]);
 
   const selectedHost = boundHost ? hosts[boundHost] : undefined;
   const harnessChoices = detectedHarnesses(HARNESSES, installed, selectedHost?.harnesses);
@@ -1712,7 +1719,7 @@ export function NewThreadView() {
             </fieldset>
 
             <div className="flex min-h-7 min-w-0 flex-wrap items-center gap-x-3 gap-y-2 px-1">
-              {hostChip}
+              <DraftMachineChip preset={preset} text={prompt} fallback={hostChip} />
               {branchToolbar}
               {note ? (
                 <span

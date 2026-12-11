@@ -1012,6 +1012,10 @@ export function openNewThreadOn(
  * the one in front first.
  */
 export function chatPlaces(state: AppState = getState()): NewThreadPlace[] {
+  // Before any computer is in front, the store's own fields are the only one.
+  if (state.focus === null) {
+    return state.localHostId ? [{ machine: LOCAL_MACHINE, host: state.localHostId }] : [];
+  }
   return connectedMachines(state).flatMap((machine) => {
     const host = sliceFor(machine, state)?.localHostId;
     return host ? [{ machine, host }] : [];

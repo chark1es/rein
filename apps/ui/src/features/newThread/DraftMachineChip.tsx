@@ -1,0 +1,112 @@
+import { type ReactNode, useMemo } from "react";
+import { useTranslation } from "react-i18next";
+import { CompactPicker } from "@/components/thread/CompactPicker";
+import {
+  placesOf,
+  rememberProjectMachine,
+  useProjectGroups,
+} from "@/features/projects/store";
+import { machineName, useInboxInput } from "@/hooks/use-inbox-input";
+import { projectKey } from "@/lib/grouping";
+import {
+  chatPlaces,
+  connectedMachines,
+  type NewThreadPlace,
+  type NewThreadTarget,
+  openNewThreadOn,
+  useApp,
+} from "@/lib/store/appStore";
+
+/**
+ * Which computer the draft starts on, while more than one is connected
+ * (ADR-134): the computers its project is on (every connected one for a
+ * chat), in the composer controls' style. Choosing another moves the draft
+ * there at once, with what was typed, and remembers that computer for the
+ * project. With one computer it shows `fallback` (the host chip) instead.
+ */
+export function DraftMachineChip({
+  preset,
+  text,
+  fallback,
+}: {
+  preset: NewThreadTarget | null;
+  /** What is typed now, carried to the other computer's empty draft. */
+  text: string;
+  fallback: ReactNode;
+}) {
+  const { t } = useTranslation("dialogs");
+  const focus = useApp((state) => state.focus);
+  const names = useApp((state) => state.machines);
+  const keys = useApp((state) => connectedMachines(state).join("\u0000"));
+  const chat = preset?.chat === true;
+  // A chat can start on any connected computer; read as one string so the
+  // selector's answer is stable between store updates.
+  const chatKey = useApp((state) =>
+    chat
+      ? chatPlaces(state)
+          .map((place) => `${place.machine}\u0001${place.host}`)
+          .join("\u0000")
+      : "",
+  );
+  const connected = keys === "" ? [] : keys.split("\u0000");
+  const many = connected.length > 1 && focus !== null;
+  // A draft opened without its places (the start screen's own) finds them
+  // from the project's folders across computers.
+  const { threads } = useInboxInput();
+  const all = useMemo(() => Object.values(threads), [threads]);
+  const needGroups = many && !chat && preset !== null && !preset.places;
+  const groups = useProjectGroups(all, all, needGroups);
+  const group = useMemo(() => {
+    if (!needGroups || !preset?.workspace) return null;
+    const key = projectKey({ host: preset.host, workspace_path: preset.workspace });
+    return groups.find((candidate) => candidate.legacyKeys.includes(key)) ?? null;
+  }, [needGroups, preset, groups]);
+  const places = useMemo((): NewThreadPlace[] => {
+    if (chat) {
+      return chatKey === ""
+        ? []
+        : chatKey.split("\u0000").map((entry) => {
+            const [machine = "", host = ""] = entry.split("\u0001");
+            return { machine, host };
+          });
+    }
+    if (preset?.places) return preset.places;
+    return group ? placesOf(group) : [];
+  }, [chat, chatKey, preset, group]);
+
+  if (!many || focus === null) return <>{fallback}</>;
+  const projectKeyForMemory = preset?.project ?? group?.key ?? null;
+  const options = connected
+    .map((key) => {
+      const label = machineName(key, names[key]?.name);
+      const available = key === focus || places.some((place) => place.machine === key);
+      return available
+        ? { value: key, label }
+        : { value: key, label, disabled: true, hint: t("newThread.notOnComputer") };
+    })
+    .sort((left, right) => left.label.localeCompare(right.label));
+
+  return (
+    <CompactPicker
+      kind="computer"
+      label={t("newThread.chooser.computer")}
+      placeholder={t("newThread.chooser.computer")}
+      value={focus}
+      groups={[{ key: "computers", label: t("newThread.chooser.computer"), options }]}
+      side="top"
+      align="start"
+      triggerClassName="q-model -ms-1.5"
+      onChange={(value) => {
+        if (value === "" || value === focus) return;
+        const place = places.find((candidate) => candidate.machine === value);
+        if (!place) return;
+        if (projectKeyForMemory) rememberProjectMachine(projectKeyForMemory, value);
+        openNewThreadOn(place, {
+          places,
+          ...(projectKeyForMemory ? { project: projectKeyForMemory } : {}),
+          ...(text.trim() ? { carry: text } : {}),
+        });
+      }}
+    />
+  );
+}

@@ -51,6 +51,7 @@
   "newThread": {
     "title": "新对话",
     "hostLocalOnly": "暂不支持：新对话只在这台主机上运行",
+    "notOnComputer": "这个项目不在那台电脑上",
     "noHarness": "未检测到 harness",
     "detectingHarnesses": "正在检测 harness…",
     "installHarnessFirst": "请先安装一个 harness 再开始对话。",

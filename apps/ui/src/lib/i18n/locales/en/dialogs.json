@@ -52,6 +52,7 @@
   "newThread": {
     "title": "New thread",
     "hostLocalOnly": "Not yet: new threads run on this host",
+    "notOnComputer": "This project isn’t on that computer",
     "noHarness": "No harness detected",
     "detectingHarnesses": "Detecting harnesses…",
     "installHarnessFirst": "Install a harness to start a thread.",
