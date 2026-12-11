@@ -6,7 +6,7 @@
   "type": "module",
   "scripts": {
     "dev": "vite --port 1420",
-    "build": "tsc --noEmit && vite build",
+    "build": "bun run scripts/build.mjs",
     "bundle:check": "node scripts/bundle-report.mjs",
     "typecheck": "tsc --noEmit",
     "lint": "biome check --error-on-warnings .",

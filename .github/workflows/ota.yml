@@ -53,8 +53,11 @@ jobs:
           bun-version: 1.4.4
       - run: bun install --frozen-lockfile
       # The same command the phone build runs before embedding the interface.
+      # `main` already passed CI's `typecheck`, so skip repeating `tsc --noEmit`.
       - name: Build the interface
         run: bun run --cwd apps/ui build
+        env:
+          REIN_SKIP_TYPECHECK: "1"
       - name: Sign the bundle
         env:
           NOTES: ${{ inputs.notes }}

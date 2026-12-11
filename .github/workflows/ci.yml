@@ -293,7 +293,7 @@ jobs:
       - run: scripts/wasm.sh check
 
   ui:
-    name: UI (typecheck, lint, test, build)
+    name: UI (typecheck, lint, build)
     needs: changes
     if: ${{ !cancelled() && needs.changes.outputs.ui != 'false' }}
     runs-on: ubuntu-latest
@@ -306,8 +306,10 @@ jobs:
       - run: bun install --frozen-lockfile
       - run: bun run --cwd apps/ui typecheck
       - run: bun run --cwd apps/ui lint
-      - run: bun run --cwd apps/ui test
+      # `typecheck` just ran `tsc --noEmit`; skip repeating it inside `build`.
       - run: bun run --cwd apps/ui build
+        env:
+          REIN_SKIP_TYPECHECK: "1"
       # Startup bundle budget (ADR-114): fails when what index.html loads grows past it.
       - run: bun run --cwd apps/ui bundle:check
       # The website embeds the UI's mock build as its live demo.
@@ -315,6 +317,24 @@ jobs:
       - run: bun run --cwd apps/site build
       # The image the compose files run the website from.
       - run: docker build -f deploy/site.Dockerfile -t rein/site:ci .
+
+  ui-test:
+    name: UI tests (${{ matrix.shard }}/2)
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.ui != 'false' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.4
+      - run: bun install --frozen-lockfile
+      - run: bun run --cwd apps/ui test -- --shard=${{ matrix.shard }}/2
 
   connect-postgres:
     name: Connect Postgres integration tests
@@ -396,9 +416,12 @@ jobs:
           bun-version: 1.4.4
       - run: bun install --frozen-lockfile
       # Also publish and verify the real interface the phone embeds, so the
-      # inline-script check and the 50 MB cap see the actual build.
+      # inline-script check and the 50 MB cap see the actual build. TypeScript
+      # is checked in the `ui` job whenever apps/ui/** changes.
       - name: Build the interface
         run: bun run --cwd apps/ui build
+        env:
+          REIN_SKIP_TYPECHECK: "1"
       - run: bash packaging/scripts/test-ota-publish.sh
         env:
           REIN_OTA_REAL_DIST: apps/ui/dist
@@ -444,6 +467,8 @@ jobs:
       - name: Resolve Maven Central through Google's mirror
         run: scripts/gradle-maven-mirror.sh
       - run: scripts/mobile-android.sh build
+        env:
+          REIN_SKIP_TYPECHECK: "1"
       # The app's JVM unit tests: the alert wording, and PushResourcesTest,
       # which fails when a language misses an alert string, a plural quantity
       # or a %d. They run in the project the build just generated, on the
@@ -495,6 +520,8 @@ jobs:
       # Replaces the template's scaffold app icon with rein's.
       - run: scripts/mobile-ios-icons.sh
       - run: bun run --cwd apps/mobile tauri ios build --debug --ci --target aarch64-sim
+        env:
+          REIN_SKIP_TYPECHECK: "1"
 
   packaging:
     name: Packaging config (Helm, actionlint, scripts)
@@ -606,6 +633,7 @@ jobs:
       - rust-windows-terminal
       - wasm
       - ui
+      - ui-test
       - connect-postgres
       - tauri-desktop
       - mobile-android
@@ -633,6 +661,7 @@ jobs:
                 "connect-postgres": "rust",
                 "wasm": "wasm",
                 "ui": "ui",
+                "ui-test": "ui",
                 "tauri-desktop": "desktop",
                 "mobile-android": "android",
                 "mobile-ios": "ios",
