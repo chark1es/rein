@@ -167,6 +167,9 @@
       "offline": "No se puede contactar con rein-connect. rein lo vuelve a intentar solo; las skills siguen funcionando aquí.",
       "blocked": "Sincronización en pausa: {{hint}}",
       "blockedSkill": "Sincronizado {{when}}. {{names}} se queda en este equipo: {{hint}}",
+      "blockedSkills_one": "Sincronizado {{when}}. {{count, number}} skill se queda en este equipo:",
+      "blockedSkills_many": "Sincronizado {{when}}. {{count, number}} skills se quedan en este equipo:",
+      "blockedSkills_other": "Sincronizado {{when}}. {{count, number}} skills se quedan en este equipo:",
       "off": "La sincronización está desactivada en tu cuenta. Las skills de aquí se quedan como están.",
       "openSettings": "Actívala en Ajustes"
     },

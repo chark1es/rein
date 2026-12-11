@@ -351,4 +351,34 @@ describe("the sync status line", () => {
     expect(status.textContent).toContain("deploy-notes stays on this computer");
     expect(status.textContent).toContain("SKILL.md:6");
   });
+
+  it("lists every skill a secret kept here, each with what to fix", async () => {
+    showWith({
+      state: "blocked",
+      last_sync: new Date().toISOString(),
+      message: "deploy-notes, release",
+      hint: "Remove the secret (SKILL.md:6 looks like a GitHub token) and rotate it",
+      blocked: [
+        {
+          name: "deploy-notes",
+          hint: "Remove the secret (SKILL.md:6 looks like a GitHub token) and rotate it",
+        },
+        {
+          name: "release",
+          hint: "Remove the secret (notes.md:2 looks like an API key) and rotate it",
+        },
+      ],
+    });
+    await act(async () => {
+      render(<SkillsPage />);
+    });
+    const status = screen.getByRole("status");
+    expect(status.textContent).toContain("2 skills stay on this computer");
+    const items = status.querySelectorAll("li");
+    expect(items).toHaveLength(2);
+    expect(items[0]?.textContent).toContain("deploy-notes");
+    expect(items[0]?.textContent).toContain("SKILL.md:6");
+    expect(items[1]?.textContent).toContain("release");
+    expect(items[1]?.textContent).toContain("notes.md:2");
+  });
 });

@@ -161,6 +161,8 @@
       "offline": "Can't reach rein-connect. rein retries on its own; skills keep working here.",
       "blocked": "Sync paused: {{hint}}",
       "blockedSkill": "Synced {{when}}. {{names}} stays on this computer: {{hint}}",
+      "blockedSkills_one": "Synced {{when}}. {{count, number}} skill stays on this computer:",
+      "blockedSkills_other": "Synced {{when}}. {{count, number}} skills stay on this computer:",
       "off": "Sync is off for your account. Skills here stay as they are.",
       "openSettings": "Turn it on in Settings"
     },

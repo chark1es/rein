@@ -100,6 +100,28 @@ function SyncStatusLine() {
         </button>
       </>
     );
+  } else if (sync?.state === "blocked" && sync.last_sync && (sync.blocked?.length ?? 0) > 1) {
+    // Everything else synced; several skills stayed here, each with what
+    // to fix (ADR-135).
+    const blocked = sync.blocked ?? [];
+    icon = <TriangleAlertIcon className="q-icon s14" aria-hidden />;
+    tone = "q-warn";
+    text = (
+      <>
+        {t("skills.sync.blockedSkills", {
+          when: formatRelativeTime(sync.last_sync, now),
+          count: blocked.length,
+        })}
+        <ul className="q-skill-sync-list">
+          {blocked.map((skill) => (
+            <li key={skill.name}>
+              <span className="q-mono">{skill.name}</span>
+              {skill.hint ? ` · ${skill.hint}` : null}
+            </li>
+          ))}
+        </ul>
+      </>
+    );
   } else if (sync?.state === "blocked" && sync.last_sync) {
     // Everything else synced; one skill stayed here (ADR-135).
     icon = <TriangleAlertIcon className="q-icon s14" aria-hidden />;

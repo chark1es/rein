@@ -24,6 +24,8 @@ import type {
   DeviceGrantPollResponse,
   DeviceGrantStartResponse,
   DeviceRegistration,
+  LibrarySyncRequest,
+  LibrarySyncResponse,
   LoginCompleteResponse,
   LoginStartResponse,
   MachineHost,
@@ -727,16 +729,14 @@ export class ConnectClient {
   }
 
   /**
-   * Turns the account's "Sync skills and MCP servers" on or off (ADR-135).
-   * The approval setting rides along unchanged: a relay from before the
-   * switch requires it in this body, and refuses the request without it.
+   * Turns the account's "Sync skills and MCP servers" on or off (ADR-135),
+   * on its own endpoint: no other account setting rides along, so a stale
+   * view of one can never be written back. Resolves what rein-connect
+   * stored; a relay without the switch has no such answer.
    */
-  async setLibrarySync(on: boolean, requireDeviceApproval: boolean): Promise<void> {
-    const body: AccountSettingsRequest = {
-      library_sync: on,
-      require_device_approval: requireDeviceApproval,
-    };
-    await this.authorized("PUT", "/v1/account/settings", body);
+  async setLibrarySync(on: boolean): Promise<LibrarySyncResponse | undefined> {
+    const body: LibrarySyncRequest = { library_sync: on };
+    return this.authorizedJson<LibrarySyncResponse | undefined>("PUT", "/v1/me/library-sync", body);
   }
 
   async devices(): Promise<ConnectDevice[]> {

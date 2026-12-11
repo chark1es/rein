@@ -192,6 +192,12 @@ export type RemoteState = {
   requireDeviceApproval: boolean;
   /** The account's "Sync skills and MCP servers" switch (ADR-135). */
   librarySync: boolean;
+  /**
+   * Whether the relay has that switch: it says so in `/v1/me`. `null` until
+   * it was asked; a relay from before the switch always syncs and cannot
+   * store a change, so the switch is offered only when this is true.
+   */
+  librarySyncSupported: boolean | null;
   machines: MachineSummary[];
   /** The machines this device is linked to (or runs), for presence rows. */
   linkedMachines: MachineSummary[];
@@ -355,6 +361,7 @@ function createInitialState(): RemoteState {
     waiting: [],
     requireDeviceApproval: false,
     librarySync: true,
+    librarySyncSupported: null,
     machines: [],
     linkedMachines: [],
     linkedSupported: null,
@@ -654,6 +661,7 @@ export function initializeRemote(): void {
       machines: mockMachines("empty"),
       linkedMachines: mockMachines("empty"),
       linkedSupported: true,
+      librarySyncSupported: true,
       pairings: [],
       activeMachineId: MOCK_MACHINE_ID,
       lastSyncAt: Date.now(),
@@ -693,6 +701,7 @@ export function initializeRemote(): void {
         (machine) => account !== "three" || machine.id !== "mock-machine-orion",
       ),
       linkedSupported: true,
+      librarySyncSupported: true,
       pairings: [],
       // A phone picking its first computer has none in use yet.
       activeMachineId: account === null ? (readActiveRemote()?.machineId ?? MOCK_MACHINE_ID) : null,
@@ -1097,6 +1106,9 @@ export async function refresh(): Promise<boolean> {
     return true;
   }
   const read = startMachineRead();
+  // A switch write that starts or ends while `/v1/me` is out makes its
+  // answer about the switch older than what is on screen.
+  const syncRead = librarySyncGeneration;
   try {
     const mePromise = client.me();
     const rest = Promise.all([
@@ -1120,10 +1132,7 @@ export async function refresh(): Promise<boolean> {
       me.devices.find((candidate) => candidate.id === client.device.id) ?? client.device;
     const waiting = me.waiting ?? [];
     const requireDeviceApproval = me.require_device_approval === true;
-    // Absent from older relays, which always sync. While the switch is
-    // being written, the person's choice stays on screen.
-    const librarySync =
-      librarySyncPending > 0 ? remoteStore.getState().librarySync : me.library_sync !== false;
+    const librarySync = librarySyncFromMe(me.library_sync, syncRead);
     if (waiting.some((entry) => entry.device_id === client.device.id)) {
       // This device waits for approval (ADR-121): the relay refuses
       // everything but `/v1/me` until another device lets it in.
@@ -1135,7 +1144,7 @@ export async function refresh(): Promise<boolean> {
         devices: me.devices,
         waiting,
         requireDeviceApproval,
-        librarySync,
+        ...librarySync,
         lastSyncAt: Date.now(),
         error: null,
       });
@@ -1157,7 +1166,7 @@ export async function refresh(): Promise<boolean> {
       devices: me.devices,
       waiting,
       requireDeviceApproval,
-      librarySync,
+      ...librarySync,
       ...(fresh ? machinesPatch(machines, linked, read) : {}),
       pairings,
       activeMachineId: remoteStore.getState().activeMachineId,
@@ -3127,25 +3136,61 @@ export async function approveWaitingDevice(id: string): Promise<boolean> {
 let librarySyncQueue: Promise<unknown> = Promise.resolve();
 /** Writes queued or out. */
 let librarySyncPending = 0;
-/** What rein-connect last accepted, shown again when a write fails. */
-let librarySyncConfirmed = true;
+/**
+ * Moves whenever a switch write starts or ends. A `/v1/me` read that began
+ * before the latest move is older than what is on screen, so its value is
+ * not applied (it could undo a write that landed while it was out).
+ */
+let librarySyncGeneration = 0;
+/** What rein-connect last said it has, shown again when a write fails. */
+let librarySyncConfirmed: boolean | null = null;
+
+/**
+ * The switch as `/v1/me` reports it (`value`), for a read that began at
+ * generation `read`. Absent, the relay predates the switch: it always syncs
+ * and offers no switch. Present, it is what rein-connect has, and it is
+ * shown, unless a write is waiting or one started or ended since the read
+ * began: then what is on screen is newer.
+ */
+function librarySyncFromMe(
+  value: boolean | undefined,
+  read: number,
+): Pick<RemoteState, "librarySyncSupported"> & Partial<Pick<RemoteState, "librarySync">> {
+  if (typeof value !== "boolean") {
+    if (librarySyncPending > 0) return { librarySyncSupported: false };
+    librarySyncConfirmed = null;
+    return { librarySyncSupported: false, librarySync: true };
+  }
+  if (librarySyncPending > 0 || read !== librarySyncGeneration) {
+    return { librarySyncSupported: true };
+  }
+  librarySyncConfirmed = value;
+  return { librarySyncSupported: true, librarySync: value };
+}
 
 /**
  * The account's "Sync skills and MCP servers" (ADR-135). Every machine
  * follows it: rein-connect tells each one, and off stops their sync.
  *
- * Quick flips are written one after another in the order they were made,
- * so the last one the person made is the one rein-connect keeps; only the
- * last write in line decides what a failure puts back on screen.
+ * Offered only where the relay has the switch. Quick flips are written one
+ * after another in the order they were made, so the last one the person
+ * made is the one rein-connect keeps. A write counts only when rein-connect
+ * answers with what it stored; once the last write in line is done, the
+ * switch shows that (or, after a failure, what it last confirmed).
  */
 export function setLibrarySync(on: boolean): Promise<boolean> {
-  if (librarySyncPending === 0) librarySyncConfirmed = getRemoteState().librarySync;
+  if (getRemoteState().librarySyncSupported !== true) return Promise.resolve(false);
+  if (librarySyncPending === 0 && librarySyncConfirmed === null) {
+    librarySyncConfirmed = getRemoteState().librarySync;
+  }
   librarySyncPending += 1;
+  librarySyncGeneration += 1;
   patch({ librarySync: on });
   const write = librarySyncQueue
     .then(() => writeLibrarySync(on))
     .finally(() => {
       librarySyncPending -= 1;
+      librarySyncGeneration += 1;
     });
   librarySyncQueue = write.catch(() => undefined);
   return write;
@@ -3157,14 +3202,21 @@ async function writeLibrarySync(on: boolean): Promise<boolean> {
   let failure: unknown = null;
   if (client) {
     try {
-      await client.setLibrarySync(on, getRemoteState().requireDeviceApproval);
-      librarySyncConfirmed = on;
-      return true;
+      const stored = await client.setLibrarySync(on);
+      if (typeof stored?.library_sync !== "boolean") {
+        // Not a relay with the switch: nothing was stored.
+        throw new Error(i18n.t("settings:account.librarySync.notConfirmed"));
+      }
+      librarySyncConfirmed = stored.library_sync;
+      if (librarySyncPending === 1) patch({ librarySync: stored.library_sync });
+      return stored.library_sync === on;
     } catch (error) {
       failure = error;
     }
   }
-  if (librarySyncPending === 1) patch({ librarySync: librarySyncConfirmed });
+  if (librarySyncPending === 1 && librarySyncConfirmed !== null) {
+    patch({ librarySync: librarySyncConfirmed });
+  }
   if (failure !== null) {
     pushToast({
       variant: "error",

@@ -155,6 +155,7 @@
       "offline": "rein-connect に接続できません。rein が自動で再試行します。スキルはここでそのまま使えます。",
       "blocked": "同期を一時停止中：{{hint}}",
       "blockedSkill": "{{when}}に同期しました。{{names}} はこのコンピューターに残ります：{{hint}}",
+      "blockedSkills_other": "{{when}}に同期しました。{{count, number}} 個のスキルはこのコンピューターに残ります：",
       "off": "このアカウントでは同期がオフです。ここにあるスキルはそのまま残ります。",
       "openSettings": "設定でオンにする"
     },
