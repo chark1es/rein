@@ -1667,6 +1667,12 @@ async fn serve_socket(
                                     tracing::info!(
                                         "ignoring devices from a rein-connect session this computer left"
                                     );
+                                } else if let Some(mcp) = state.mcp.sync() {
+                                    // A machine joined, was approved or was
+                                    // revoked: MCP sync looks at the account's
+                                    // machines again now (ADR-136), rather than
+                                    // at its next timed sync.
+                                    mcp.devices_changed(&session.sync_session());
                                 }
                                 continue;
                             }

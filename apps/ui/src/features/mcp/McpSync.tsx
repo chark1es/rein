@@ -57,6 +57,9 @@ export function McpSyncLine() {
         </button>
       </>
     );
+  } else if (sync.state === "needs_update") {
+    icon = <CloudOffIcon className="q-icon s14" aria-hidden />;
+    text = t("mcp.sync.needsUpdate");
   } else if (sync.state === "offline") {
     icon = <WifiOffIcon className="q-icon s14" aria-hidden />;
     text = t("mcp.sync.offline");

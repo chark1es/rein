@@ -258,6 +258,9 @@ pub enum McpSyncState {
     Off,
     /// This computer's daemon is not signed in to rein-connect.
     SignedOut,
+    /// The rein-connect this computer uses does not sync MCP servers yet:
+    /// it needs the update.
+    NeedsUpdate,
 }
 
 /// One of the account's other computers as MCP sync's confirmation shows it.

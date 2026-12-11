@@ -1572,3 +1572,13 @@ async fn a_server_that_cannot_be_sealed_is_held_back_alone() {
             .is_err()
     );
 }
+
+/// Rule 9 (ADR-136): the relay's notice that the account's devices changed
+/// wakes MCP sync, but only for the session sync belongs to.
+#[tokio::test]
+async fn a_device_notice_wakes_sync_only_for_its_session() {
+    let relay = relay();
+    let a = machine(&relay, "dev-a").await;
+    assert!(!a.sync.devices_changed("session someone else"));
+    assert!(a.sync.devices_changed("session dev-a"));
+}

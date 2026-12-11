@@ -193,7 +193,8 @@
       "awaitingTitle": "Esperando los secretos: confirma este ordenador en otro de los tuyos",
       "awaitingBody": "Abre Servidores MCP en rein en un ordenador que ya tenga estos servidores. Pedirá enviar sus secretos aquí y mostrará la clave de este ordenador. Comprueba que coincide:",
       "waitingConfirm": "Esperando los secretos: confirma este ordenador en otro de los tuyos. El servidor se ejecutará aquí en cuanto lo hagas.",
-      "heldBack": "Este servidor no se sincroniza con tus otros ordenadores: falta aquí uno de sus valores secretos o son demasiado grandes para enviarlos. Vuelve a introducirlos para sincronizarlo."
+      "heldBack": "Este servidor no se sincroniza con tus otros ordenadores: falta aquí uno de sus valores secretos o son demasiado grandes para enviarlos. Vuelve a introducirlos para sincronizarlo.",
+      "needsUpdate": "El rein-connect que usa este ordenador aún no sincroniza servidores MCP; necesita la actualización. Los servidores siguen funcionando aquí."
     }
   },
   "skills": {

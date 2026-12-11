@@ -819,8 +819,11 @@ export function McpPage() {
       ...row,
       hostName: host?.name ?? row.hostId,
       enabled,
-      busy: Boolean(pending[pendingKey]),
+      // A synced server waiting for its secrets is not here yet: its
+      // switches have nothing to change until it is (ADR-136).
+      busy: Boolean(pending[pendingKey]) || server.status === "waiting",
       onToggle: () => {
+        if (server.status === "waiting") return;
         if (machineRow) {
           void setMcpEnabled(server.name, { machine: row.hostId }, !enabled);
         } else {

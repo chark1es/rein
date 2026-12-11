@@ -187,7 +187,8 @@
       "awaitingTitle": "Waiting for secrets — confirm this computer on one of your others",
       "awaitingBody": "Open MCP servers in rein on a computer that already has these servers. It asks to send their secrets here and shows this computer's key. Check that it matches:",
       "waitingConfirm": "Waiting for secrets — confirm this computer on one of your others. The server runs here once you do.",
-      "heldBack": "This server doesn't sync to your other computers: one of its secret values is missing here, or they're too large to send. Enter them again to sync it."
+      "heldBack": "This server doesn't sync to your other computers: one of its secret values is missing here, or they're too large to send. Enter them again to sync it.",
+      "needsUpdate": "The rein-connect this computer uses doesn't sync MCP servers yet; it needs the update. Servers keep working here."
     }
   },
   "skills": {

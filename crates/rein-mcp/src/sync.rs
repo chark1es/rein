@@ -519,11 +519,17 @@ impl McpSync {
         self.pull_wake.notify_one();
     }
 
-    /// The account's daemons may have changed (the relay told the daemon
-    /// about a pairing, presence or a revocation): a new machine may need
-    /// its packets, so sync now.
-    pub fn devices_changed(&self) {
+    /// The account's daemons may have changed (the relay told the daemon of
+    /// a pairing, an approval or a revocation, over a socket of `session`):
+    /// a machine may need its packets, or need asking about, so sync now.
+    /// Returns whether it woke the sync: a notice from a session sync does
+    /// not belong to changes nothing.
+    pub fn devices_changed(&self, session: &str) -> bool {
+        if !self.view().is_of(session) {
+            return false;
+        }
         self.pull_wake.notify_one();
+        true
     }
 
     /// Another machine changed the account's MCP servers (a relay notice,
@@ -2561,7 +2567,13 @@ fn signed_out(before: &McpSyncStatus) -> McpSyncStatus {
 
 fn failed(before: &McpSyncStatus, error: &SyncError) -> McpSyncStatus {
     McpSyncStatus {
-        state: McpSyncState::Offline,
+        // A rein-connect without the MCP routes is not offline: it needs the
+        // update, and the page says so (ADR-136).
+        state: if matches!(error, SyncError::Unsupported) {
+            McpSyncState::NeedsUpdate
+        } else {
+            McpSyncState::Offline
+        },
         message: Some(error.to_string()),
         ..before.clone()
     }
@@ -2609,6 +2621,19 @@ mod tests {
             subject: subject.into(),
             key: key_of(key),
         }
+    }
+
+    #[test]
+    fn a_relay_without_mcp_sync_needs_the_update_rather_than_being_offline() {
+        let before = McpSyncStatus::idle();
+        assert_eq!(
+            failed(&before, &SyncError::Unsupported).state,
+            McpSyncState::NeedsUpdate
+        );
+        assert_eq!(
+            failed(&before, &SyncError::Failed("timed out".into())).state,
+            McpSyncState::Offline
+        );
     }
 
     #[test]

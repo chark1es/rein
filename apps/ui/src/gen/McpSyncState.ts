@@ -3,4 +3,4 @@
 /**
  * Where MCP sync stands on this machine.
  */
-export type McpSyncState = "idle" | "syncing" | "synced" | "offline" | "off" | "signed_out";
+export type McpSyncState = "idle" | "syncing" | "synced" | "offline" | "off" | "signed_out" | "needs_update";

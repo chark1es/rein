@@ -195,7 +195,7 @@ describe("a server held back from sync (ADR-136 rule 8)", () => {
   it("says why it does not reach the other computers", async () => {
     const held: McpServerView = {
       ...waiting,
-      status: "running",
+      status: "ready",
       tool_count: 3,
       sync: { from_machine: null, waiting: false, held_back: true },
     };
@@ -207,5 +207,60 @@ describe("a server held back from sync (ADR-136 rule 8)", () => {
     expect(screen.getByRole("main").textContent ?? "").toContain(
       "This server doesn't sync to your other computers",
     );
+  });
+});
+
+describe("what the MCP page says and allows while syncing (ADR-136 rule 9)", () => {
+  const base = {
+    last_sync: null,
+    message: null,
+    waiting: 1,
+    conflicts: [],
+    fingerprint: null,
+    awaiting_confirmation: false,
+    confirm: [],
+  };
+
+  it("a server waiting for its secrets has no switches to flip", async () => {
+    const sent: McpRequest[] = [];
+    setMcpRequesterForTests((request) => {
+      sent.push(request);
+      return Promise.resolve({
+        type: "mcp_servers",
+        servers: [
+          {
+            ...waiting,
+            enabled: {
+              by_harness: [{ harness: "codex", enabled: true }],
+              by_machine: [],
+            },
+          },
+        ],
+      } as ResponseBody);
+    });
+    await loadMcpServers();
+    render(<McpPage />);
+    const switches = screen.queryAllByRole("switch");
+    expect(switches.length).toBeGreaterThan(0);
+    for (const toggle of switches) {
+      expect(toggle).toHaveProperty("disabled", true);
+      fireEvent.click(toggle);
+    }
+    await act(async () => undefined);
+    expect(sent.some((request) => request.type === "set_enabled")).toBe(false);
+  });
+
+  it("a rein-connect without MCP sync is said to need the update, not to be offline", async () => {
+    setMcpRequesterForTests(() =>
+      Promise.resolve({ type: "mcp_servers", servers: [waiting] } as ResponseBody),
+    );
+    await loadMcpServers();
+    render(<McpPage />);
+    act(() =>
+      applyMcpEvent({ type: "mcp_sync_changed", status: { ...base, state: "needs_update" } }),
+    );
+    const text = screen.getByRole("main").textContent ?? "";
+    expect(text).toContain("doesn't sync MCP servers yet; it needs the update");
+    expect(text).not.toContain("Can't reach rein-connect");
   });
 });
