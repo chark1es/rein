@@ -3978,6 +3978,70 @@ printf '[\n {"name": "%s", "status": "installed", "path": "%s"}\n]\n' "$name" "$
         assert_eq!(service.library_sync_cached(), Some(false), "A's does not");
     }
 
+    // GPT round 6 P1: a switch notice checked its session and took the
+    // revision under two holds of the view lock. A's Off notice at revision
+    // 7 passed its check, the loop started over for B, and then the notice
+    // filed A's revision 7 as B's: B's own revision 0 was older, so B's
+    // sync stayed Off. The check, the revision and the Off status are now
+    // one hold of the lock the start-over takes too.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_notice_from_the_last_session_never_lands_in_the_next() {
+        let a = Arc::new(MemoryRelay::default());
+        let b = Arc::new(MemoryRelay::default());
+        let api = TwoAccounts::new(&a, &b);
+        let (_data, _home, service) =
+            synced_service(Arc::clone(&api) as Arc<dyn crate::SkillSyncApi>).await;
+        assert_eq!(
+            service.sync_now().await.unwrap().state,
+            SkillSyncState::Synced
+        );
+        for _ in 0..6 {
+            a.set_off(false);
+        }
+        let revision = a.set_off(true);
+        assert_eq!(revision, Some(7));
+
+        // A's Off notice stops right after its session check until the
+        // start-over below is done, or for 300 ms if it can't get done.
+        let (checked_tx, checked_rx) = std::sync::mpsc::channel::<()>();
+        let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
+        let go_rx = std::sync::Mutex::new(go_rx);
+        *service.notice_checked.lock().unwrap() = Some(Arc::new(move || {
+            let _ = checked_tx.send(());
+            let _ = go_rx
+                .lock()
+                .unwrap()
+                .recv_timeout(std::time::Duration::from_millis(300));
+        }));
+        let notice = {
+            let service = Arc::clone(&service);
+            tokio::task::spawn_blocking(move || {
+                service.library_sync_changed("user-a", false, revision);
+            })
+        };
+        tokio::task::spawn_blocking(move || checked_rx.recv().unwrap())
+            .await
+            .unwrap();
+        api.sign_in_to_b();
+        service.follow_session().await.unwrap();
+        let _ = go_tx.send(());
+        notice.await.unwrap();
+        *service.notice_checked.lock().unwrap() = None;
+
+        {
+            let view = service.library_sync_view();
+            assert_eq!(view.session.as_deref(), Some("user-b"));
+            assert_eq!((view.on, view.revision), (None, None), "B's view is B's");
+        }
+        assert_eq!(service.sync_status().state, SkillSyncState::Idle);
+        assert_eq!(
+            service.sync_now().await.unwrap().state,
+            SkillSyncState::Synced,
+            "B syncs"
+        );
+        assert_eq!(service.library_sync_cached(), Some(true));
+    }
+
     // DeepSeek round 3 P2: the Off notice lands after the sync's last look
     // at the switch, while it still says Syncing. Off shows at once, and
     // the "Synced" the sync then publishes does not replace it.

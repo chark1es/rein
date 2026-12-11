@@ -9140,7 +9140,10 @@ updated." It did not, quickly or completely:
      `sync_session`; in memory the switch, its revision and the epoch. The status starts fresh.
      Signed in, the new session syncs at once, from its beginning: it pulls everything and is sent
      everything here. A switch or change notice counts only when it came over a socket of the
-     session sync belongs to now. No request or check compares accounts any more; the reset makes
+     session sync belongs to now. A switch notice checks that, takes the revision and publishes Off
+     under one hold of the view lock, and the reset changes the view and publishes the fresh status
+     under that lock too, so a notice is wholly the old session's or wholly ignored (round 6; locks
+     go view, then status, everywhere). No request or check compares accounts any more; the reset makes
      that unnecessary.
   3. *An update starts over once.* Sync state that names no session (kept by a daemon from before
      sessions were recorded) is never adopted by whichever account is signed in: the first run of

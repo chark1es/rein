@@ -185,6 +185,9 @@ pub struct SkillsService {
     timing: SyncTiming,
     /// skills.sh package adds whose CLI is still running.
     packages_running: std::sync::atomic::AtomicUsize,
+    /// Test hook: runs once a switch notice passed its session check.
+    #[cfg(test)]
+    notice_checked: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
 }
 
 /// Counts one running package add for as long as it lives.
@@ -330,6 +333,8 @@ impl SkillsService {
             exec_bits: model::EXEC_BITS,
             timing: SyncTiming::default(),
             packages_running: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(test)]
+            notice_checked: Mutex::new(None),
         })
     }
 
@@ -426,14 +431,11 @@ impl SkillsService {
         if self.library_sync_view().session == session {
             return Ok(session);
         }
-        {
+        let conflicts = {
             let _fs = self.fs.lock().await;
             sync_state_for(&self.registry, session.as_deref()).await?;
-            // After the registry: a notice for the new session is taken
-            // only once its state is the new session's.
-            self.library_sync_view().reset(session.clone());
-        }
-        let conflicts = self.registry.conflicts().await?.len() as u32;
+            self.registry.conflicts().await?.len() as u32
+        };
         let fresh = SkillSyncStatus {
             state: SkillSyncState::Idle,
             last_sync: None,
@@ -446,13 +448,24 @@ impl SkillsService {
             blocked: Vec::new(),
         };
         let status = if session.is_some() {
-            self.pull_wake.notify_one();
             fresh
         } else {
             signed_out_status(&fresh)
         };
-        self.set_status(status.clone());
-        self.emit_sync(status);
+        {
+            // After the registry: a notice for the new session is taken
+            // only once its state is the new session's. The view and the
+            // fresh status change under one hold of the view lock, which a
+            // notice holds from its session check to its status, so the
+            // last session's notice can't land in between.
+            let mut view = self.library_sync_view();
+            view.reset(session.clone());
+            self.set_status(status.clone());
+            self.emit_sync(status);
+        }
+        if session.is_some() {
+            self.pull_wake.notify_one();
+        }
         Ok(session)
     }
 
@@ -1337,29 +1350,24 @@ impl SkillsService {
     }
 
     /// Publishes what a finished sync ended with, unless the switch is off
-    /// by now: then Off. Decided under the status lock, which an Off notice
-    /// also takes to publish ([`Self::library_sync_changed`]), so whichever
-    /// of the two comes last, an Off that arrived while the sync ran is
-    /// what stays on screen, never "Synced".
+    /// by now: then Off. Decided under the view lock, which an Off notice
+    /// holds while it publishes ([`Self::library_sync_changed`]), so
+    /// whichever of the two comes last, an Off that arrived while the sync
+    /// ran is what stays on screen, never "Synced".
     fn publish_sync_outcome(&self, status: SkillSyncStatus) -> SkillSyncStatus {
-        let status = {
-            let mut slot = self
-                .status
-                .write()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let status = if self.library_sync_cached() == Some(false)
-                && !matches!(
-                    status.state,
-                    SkillSyncState::Off | SkillSyncState::SignedOut
-                ) {
-                off_status(&status, status.conflicts)
-            } else {
-                status
-            };
-            *slot = status.clone();
+        let view = self.library_sync_view();
+        let status = if view.on == Some(false)
+            && !matches!(
+                status.state,
+                SkillSyncState::Off | SkillSyncState::SignedOut
+            ) {
+            off_status(&status, status.conflicts)
+        } else {
             status
         };
+        self.set_status(status.clone());
         self.emit_sync(status.clone());
+        drop(view);
         status
     }
 
@@ -1711,16 +1719,32 @@ impl SkillsService {
     /// `session` is the Connect session the notice came over
     /// ([`SkillSyncApi::session`]); one from a session sync does not belong
     /// to (a socket still open across a sign-in) is ignored.
+    ///
+    /// The session check, taking the revision and publishing Off happen
+    /// under one hold of the view lock, which a start-over takes too
+    /// ([`Self::follow_session_locked`]): a notice is wholly the session's
+    /// it came over, or wholly ignored, never filed under the next one.
     pub fn library_sync_changed(&self, session: &str, on: bool, revision: Option<i64>) {
-        if !self.library_sync_view().is_of(session) {
+        let mut view = self.library_sync_view();
+        if !view.is_of(session) {
             return;
         }
-        self.switch_moved(sync::LibrarySwitch { on, revision });
+        #[cfg(test)]
+        if let Some(hook) = self.notice_checked.lock().unwrap().clone() {
+            hook();
+        }
+        self.switch_moved_locked(&mut view, sync::LibrarySwitch { on, revision });
     }
 
     /// Takes a switch rein-connect named for the session sync belongs to.
     fn switch_moved(&self, switch: sync::LibrarySwitch) {
-        if !self.library_sync_view().accept(switch) {
+        let mut view = self.library_sync_view();
+        self.switch_moved_locked(&mut view, switch);
+    }
+
+    /// [`Self::switch_moved`] with the view lock held.
+    fn switch_moved_locked(&self, view: &mut LibrarySyncView, switch: sync::LibrarySwitch) {
+        if !view.accept(switch) {
             return;
         }
         if switch.on {
@@ -1729,19 +1753,17 @@ impl SkillsService {
         }
         // Off shows at once, even while a sync runs: that sync stops before
         // its next request, and when it ends it publishes Off too
-        // ([`Self::publish_sync_outcome`] reads the switch under this lock).
-        let next = {
-            let mut slot = self
-                .status
-                .write()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if matches!(slot.state, SkillSyncState::SignedOut | SkillSyncState::Off) {
-                return;
-            }
-            let next = off_status(&slot, slot.conflicts);
-            *slot = next.clone();
-            next
-        };
+        // ([`Self::publish_sync_outcome`] reads the switch under the view
+        // lock held here). Locks go view, then status, everywhere.
+        let mut slot = self
+            .status
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if matches!(slot.state, SkillSyncState::SignedOut | SkillSyncState::Off) {
+            return;
+        }
+        let next = off_status(&slot, slot.conflicts);
+        *slot = next.clone();
         self.emit_sync(next);
     }
 
