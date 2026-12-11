@@ -575,6 +575,7 @@ function followTouch(bridge: WindowBridge, doc: Document, presses: PressLog): ()
 export function addTouchDragStyle(doc: Document = document): () => void {
   const style = doc.createElement("style");
   style.dataset.touchDrag = "";
+  // i18n-ignore-next-line: a stylesheet rule, never text a person reads
   style.textContent = `:is(${DRAG_REGIONS}) { touch-action: none; }`;
   doc.head.append(style);
   return () => style.remove();
