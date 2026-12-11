@@ -153,11 +153,6 @@ function target(key?: MachineKey | null): { ref: MachineRef; host: string } | nu
   return host ? { ref, host } : null;
 }
 
-/** The computer a clone runs on, as far as this view knows. */
-export function cloneMachine(cloneId: string): MachineKey | null {
-  return cloneMachines.get(cloneId) ?? null;
-}
-
 /** A clone failure in the active language: what happened, then what to do. */
 export function cloneErrorText(error: ProtoError): string {
   const words = errorWords(error);
