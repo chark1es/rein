@@ -29,6 +29,7 @@ import {
   type SidebarProject,
   startNewThreadIn,
   useAnyProject,
+  useProjectListsLoading,
   useProjectGroups,
 } from "@/features/projects/store";
 import { useThreadSettings } from "@/features/threads/settings";
@@ -185,7 +186,9 @@ export function PhoneInbox() {
   const groups = useProjectGroups(parts.active, all, grouped);
   const anyProject = useAnyProject();
   const showHost = useMemo(() => manyHostsOnOneMachine(all), [all]);
-  const allEmpty = all.length === 0 && !anyProject && !loading;
+  // "No projects yet" waits for every computer's project list too.
+  const projectsLoading = useProjectListsLoading();
+  const allEmpty = all.length === 0 && !anyProject && !loading && !projectsLoading;
   // Back on the Inbox nothing is open, so a closed section or folder reveals
   // nothing; the selection alone only highlights a row that already shows.
   const revealId = routeThreadId(route, selectedId);
@@ -213,7 +216,7 @@ export function PhoneInbox() {
       <div className="q-ph-body">
         {noComputer ? (
           <NoComputer />
-        ) : loading && all.length === 0 ? (
+        ) : (loading || (projectsLoading && !anyProject)) && all.length === 0 ? (
           <LoadingState label={t("loadingThreads")} bodyClassName="q-ph-pg">
             {[68, 52, 76, 60].map((width) => (
               <div key={width} className="q-row">

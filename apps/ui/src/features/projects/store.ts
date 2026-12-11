@@ -1145,6 +1145,45 @@ export function useProjectGroups(
   );
 }
 
+/**
+ * Whether any connected computer that said hello has not answered its
+ * project list yet (ADR-134): "No projects yet" waits for every one.
+ */
+export function projectListsLoading(
+  lists: Record<MachineKey, MachineProjects>,
+  machines: readonly MachineKey[],
+  hostOf: (machine: MachineKey) => HostId | null,
+): boolean {
+  return machines.some((machine) => {
+    const host = hostOf(machine);
+    if (host === null) return false;
+    const entry = lists[machine];
+    return !entry?.loaded || entry.host !== host;
+  });
+}
+
+/** `projectListsLoading` for the connected computers as they stand. */
+export function useProjectListsLoading(): boolean {
+  const lists = useProjects((value) => value.byMachine);
+  const hosts = useApp((state) =>
+    projectMachines(state)
+      .map((machine) => `${machine}\u0001${sliceFor(machine, state)?.localHostId ?? ""}`)
+      .join("\u0000"),
+  );
+  return useMemo(() => {
+    const byMachine = new Map(
+      hosts
+        .split("\u0000")
+        .filter(Boolean)
+        .map((entry) => {
+          const [machine = "", host = ""] = entry.split("\u0001");
+          return [machine, host || null] as const;
+        }),
+    );
+    return projectListsLoading(lists, [...byMachine.keys()], (machine) => byMachine.get(machine) ?? null);
+  }, [lists, hosts]);
+}
+
 /** Whether any connected computer has a registered project. */
 export function useAnyProject(): boolean {
   const lists = useProjects((value) => value.byMachine);

@@ -65,9 +65,7 @@ pub(super) async fn handle(
             projects
                 .add(source, name)
                 .await
-                .map(|project| ResponseBody::Project {
-                    project: crate::projects::repo::described(project),
-                })
+                .map(|project| ResponseBody::Project { project })
         }
         ClientRequest::RenameProject {
             host,
@@ -80,9 +78,7 @@ pub(super) async fn handle(
             projects
                 .rename(&project_id, &name)
                 .await
-                .map(|project| ResponseBody::Project {
-                    project: crate::projects::repo::described(project),
-                })
+                .map(|project| ResponseBody::Project { project })
         }
         ClientRequest::RemoveProject { host, project_id } => {
             if let Some(error) = conn.local_host_error(&host) {

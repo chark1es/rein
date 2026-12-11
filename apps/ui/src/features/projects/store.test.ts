@@ -10,6 +10,7 @@ import {
   type Prefs,
   placedProjects,
   placesOf,
+  projectListsLoading,
   shortPath,
   sidebarProjects,
 } from "./store";
@@ -344,6 +345,40 @@ describe("projects across computers", () => {
     ]);
   });
 
+  it("keeps a folder where different repositories share its place under home apart, in any order", () => {
+    const BOX = "machine:box";
+    const lists = [
+      {
+        machine: "local",
+        projects: [registered("p1", "/Users/me/code/app", { repo: "github.com/acme/app" })],
+        home: "/Users/me",
+      },
+      {
+        machine: STUDIO,
+        projects: [registered("p2", "/home/me/code/app", { repo: "github.com/other/app" })],
+        home: "/home/me",
+      },
+      { machine: BOX, projects: [], home: "/home/box" },
+    ];
+    const loose = thread({
+      thread_id: scopedThreadId(BOX, "t"),
+      host: scopedHostId(BOX, "host_local"),
+      workspace_path: "/home/box/code/app",
+    });
+    const keys = (placed: typeof lists) =>
+      sidebarProjects({ visible: [loose], all: [loose], placed, front: "local", prefs: PREFS })
+        .map((group) => [group.key, group.members.map((member) => member.machine)] as const)
+        .sort();
+    const expected = [
+      ["path:~/code/app", [BOX]],
+      ["repo:github.com/acme/app", ["local"]],
+      ["repo:github.com/other/app", [STUDIO]],
+    ];
+    // The unregistered folder on the third computer joins neither.
+    expect(keys(lists)).toEqual(expected);
+    expect(keys([...lists].reverse())).toEqual(expected);
+  });
+
   it("groups folders with no repository by their path under home", () => {
     const groups = sidebarProjects({
       visible: [
@@ -378,6 +413,42 @@ describe("projects across computers", () => {
     });
     expect(groups.map((group) => group.name)).toEqual(["web"]);
     expect(groups[0]?.host).toBe(scopedHostId(STUDIO, "host_local"));
+  });
+
+  it("waits for every computer that said hello before a list counts as answered", () => {
+    const entry = (host: string, loaded: boolean) => ({
+      projects: [],
+      loaded,
+      failed: false,
+      host,
+      home: null,
+    });
+    const hosts: Record<string, string | null> = { local: "host_a", [STUDIO]: "host_b" };
+    const hostOf = (machine: string) => hosts[machine] ?? null;
+    // The studio's list is still on its way.
+    expect(projectListsLoading({ local: entry("host_a", true) }, ["local", STUDIO], hostOf)).toBe(
+      true,
+    );
+    // An answer for another daemon on that computer does not count.
+    expect(
+      projectListsLoading(
+        { local: entry("host_a", true), [STUDIO]: entry("host_old", true) },
+        ["local", STUDIO],
+        hostOf,
+      ),
+    ).toBe(true);
+    expect(
+      projectListsLoading(
+        { local: entry("host_a", true), [STUDIO]: entry("host_b", true) },
+        ["local", STUDIO],
+        hostOf,
+      ),
+    ).toBe(false);
+    // A computer that has not said hello yet has nothing to wait for here.
+    hosts[STUDIO] = null;
+    expect(projectListsLoading({ local: entry("host_a", true) }, ["local", STUDIO], hostOf)).toBe(
+      false,
+    );
   });
 
   it("forgets a computer that is no longer connected", () => {

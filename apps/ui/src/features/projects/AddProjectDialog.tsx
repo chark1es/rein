@@ -30,13 +30,14 @@ import { clearPendingAdd, markAdded } from "@/features/newThread/continueAfterAd
 import type { DirectoryListing, ProjectSource } from "@/gen";
 import { machineName } from "@/hooks/use-inbox-input";
 import {
-  bringMachineToFront,
   closeAddProject,
   connectedMachines,
+  moveFrontNow,
   pushToast,
   sliceFor,
   useApp,
 } from "@/lib/store/appStore";
+import type { MachineKey } from "@/lib/store/machines";
 import { cn } from "@/lib/utils";
 import { CloneProgress } from "./CloneProgress";
 import {
@@ -182,35 +183,56 @@ function FolderBrowser({
   );
 }
 
-function useFolderBrowser(open: boolean, machine: string | null) {
-  const [listing, setListing] = useState<DirectoryListing | null>(null);
+/**
+ * The folders of one computer's host (ADR-134). Each listing is bound to the
+ * computer it was read on and to its request: an answer to a request that a
+ * later one (another folder, another computer) superseded is dropped, so a
+ * slow reply never shows one computer's folders under another's name.
+ */
+export function useFolderBrowser(open: boolean, machine: MachineKey | null) {
+  const [shown, setShown] = useState<{
+    listing: DirectoryListing;
+    machine: MachineKey | null;
+  } | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const latest = useRef(0);
 
-  const go = useCallback(async (path: string | null) => {
-    setLoading(true);
-    const result = await browseDirectories(path);
-    setLoading(false);
-    if ("error" in result) {
-      setError(result.error);
-      return false;
-    }
-    setError(null);
-    setListing(result.listing);
-    return true;
-  }, []);
+  const go = useCallback(
+    /** True when listed, false when refused, null when a later request superseded it. */
+    async (path: string | null): Promise<boolean | null> => {
+      const request = ++latest.current;
+      setLoading(true);
+      const result = await browseDirectories(path, machine ?? undefined);
+      if (request !== latest.current) return null;
+      setLoading(false);
+      if ("error" in result) {
+        setError(result.error);
+        return false;
+      }
+      setError(null);
+      setShown({ listing: result.listing, machine });
+      return true;
+    },
+    [machine],
+  );
 
-  // biome-ignore lint/correctness/useExhaustiveDependencies: another computer chosen in the dialog (`machine`) browses its own folders
   useEffect(() => {
-    if (!open) return;
-    setListing(null);
+    if (!open) {
+      // A reply still on its way for a closed dialog shows nowhere.
+      latest.current += 1;
+      return;
+    }
+    setShown(null);
     setError(null);
     // Most people keep projects in ~/code; fall back to home.
     void go("~/code").then((ok) => {
-      if (!ok) void go(null);
+      if (ok === false) void go(null);
     });
-  }, [open, go, machine]);
+  }, [open, go]);
 
+  // A listing read on another computer is never this one's.
+  const listing = shown && shown.machine === machine ? shown.listing : null;
   return { listing, loading, error, go };
 }
 
@@ -382,7 +404,9 @@ export function AddProjectDialog() {
             };
     setBusy(true);
     setProblem(null);
-    const result = await addProject(source);
+    // Added on the computer whose folders were listed, never another one
+    // brought to the front since.
+    const result = await addProject(source, undefined, focus ?? undefined);
     setBusy(false);
     if ("error" in result) {
       setProblem(result.error);
@@ -636,7 +660,8 @@ export function AddProjectDialog() {
 /**
  * Which computer the project is added on, while more than one is connected
  * (ADR-134). Choosing another brings it to the front at once; the folders
- * below are then that computer's.
+ * below are then that computer's, and a thread open underneath opens again
+ * once the dialog closes.
  */
 function AddProjectMachine() {
   const { t } = useTranslation("dialogs");
@@ -673,7 +698,9 @@ function AddProjectMachine() {
         align="start"
         triggerClassName="q-model -ms-1.5"
         onChange={(value) => {
-          if (value !== "" && value !== focus) bringMachineToFront(value);
+          // The dialog needs that computer's folders now; a thread open
+          // underneath opens again when the dialog closes.
+          if (value !== "" && value !== focus) moveFrontNow(value, { parkThread: true });
         }}
       />
     </div>

@@ -1066,6 +1066,8 @@ export function openAddProject(): void {
 
 export function closeAddProject(): void {
   setUi({ addProjectOpen: false });
+  // A thread its computer choice closed underneath opens again.
+  returnToParkedThread();
 }
 
 export function closeNewThread(): void {

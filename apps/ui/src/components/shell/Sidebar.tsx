@@ -66,6 +66,7 @@ import {
   isFolderClosed,
   manyHostsOnOneMachine,
   useAnyProject,
+  useProjectListsLoading,
   useProjectGroups,
   useProjectNames,
 } from "@/features/projects/store";
@@ -217,8 +218,11 @@ function useHostRows(): HostRow[] {
   // Every connected computer's own state (ADR-115), by signature so a thread
   // event elsewhere does not redraw the footer.
   const signature = useMachineStateSignature();
+  // The computer in use: the one in front, or one chosen to follow it.
+  const chosen = useApp((state) => state.pendingFront ?? state.focus);
   return useMemo(() => {
     void signature;
+    void chosen;
     const app = getState();
     if (signedIn && machines.length > 0) {
       // A connect machine is addressable per host: a Windows box and each of
@@ -237,7 +241,9 @@ function useHostRows(): HostRow[] {
         const byName = new Map(
           Object.values(ownHosts).map((host) => [host.name.toLowerCase(), host]),
         );
-        const active = key === app.focus;
+        // A computer chosen while a thread of another one stays open is the
+        // one in use already (ADR-134).
+        const active = key === (app.pendingFront ?? app.focus);
         const machineOnline = own ? own.status === "online" : machine.online;
         const asleep =
           presence === "asleep" ||
@@ -314,7 +320,7 @@ function useHostRows(): HostRow[] {
       if (!rows.some((row) => row.id === child.host_id)) push(child, true);
     }
     return rows;
-  }, [hosts, machines, signedIn, connection, signature]);
+  }, [hosts, machines, signedIn, connection, signature, chosen]);
 }
 
 function HostsMenuContent({
@@ -740,11 +746,16 @@ function ThreadsSidebar() {
   const listed = inboxOrder(parts).length;
   // Keyed on every computer: an empty computer in front never hides another
   // one's threads, and none shows "No projects" while one is still loading.
-  const anyLoading = useApp(
+  const threadsLoading = useApp(
     (state) =>
       state.loadingThreads || Object.values(state.elsewhere).some((slice) => slice.loadingThreads),
   );
-  const allEmpty = mergedList.length === 0 && !anyProject && !anyLoading;
+  // A project list still on its way keeps the skeleton only while nothing
+  // else is known; an empty list shows nothing until every one answered.
+  const projectsLoading = useProjectListsLoading();
+  const anyLoading =
+    threadsLoading || (projectsLoading && !anyProject && mergedList.length === 0);
+  const allEmpty = mergedList.length === 0 && !anyProject && !threadsLoading && !projectsLoading;
   const destination: Destination | null =
     route.kind === "placeholder"
       ? route.surface === "pulls"

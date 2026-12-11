@@ -1,7 +1,7 @@
 import { type ReactNode, useMemo } from "react";
 import { useTranslation } from "react-i18next";
 import { CompactPicker } from "@/components/thread/CompactPicker";
-import { placesOf, rememberProjectMachine, useProjectGroups } from "@/features/projects/store";
+import { placesOf, useProjectGroups } from "@/features/projects/store";
 import { machineName, useInboxInput } from "@/hooks/use-inbox-input";
 import { projectKey } from "@/lib/grouping";
 import {
@@ -17,8 +17,10 @@ import {
  * Which computer the draft starts on, while more than one is connected
  * (ADR-134): the computers its project is on (every connected one for a
  * chat), in the composer controls' style. Choosing another moves the draft
- * there at once, with what was typed, and remembers that computer for the
- * project. With one computer it shows `fallback` (the host chip) instead.
+ * there at once, into that computer's folder of the same project, with what
+ * was typed; a computer the project is not on cannot be chosen. The project
+ * remembers the computer once a thread starts there. With one computer it
+ * shows `fallback` (the host chip) instead.
  */
 export function DraftMachineChip({
   preset,
@@ -96,7 +98,6 @@ export function DraftMachineChip({
         if (value === "" || value === focus) return;
         const place = places.find((candidate) => candidate.machine === value);
         if (!place) return;
-        if (projectKeyForMemory) rememberProjectMachine(projectKeyForMemory, value);
         openNewThreadOn(place, {
           places,
           ...(projectKeyForMemory ? { project: projectKeyForMemory } : {}),

@@ -290,7 +290,9 @@ impl ProjectService {
             project.path == path_text
                 || crate::service::strip_verbatim_prefix(PathBuf::from(&project.path)) == path
         }) {
-            return Ok(existing.clone());
+            let existing = existing.clone();
+            drop(projects);
+            return Ok(repo::described(existing));
         }
         let project = Project {
             id: format!("prj_{}", uuid::Uuid::now_v7().simple()),
@@ -312,7 +314,11 @@ impl ProjectService {
         {
             tracing::warn!(path = %project.path, %error, "the IDE cannot browse the new project");
         }
-        Ok(project)
+        // Every project that leaves here names its repository (ADR-134): an
+        // add, a finished clone and a clone that reopened a folder alike, so
+        // a client groups it with the same repository on other computers
+        // without listing again. The stored list keeps none; it is read anew.
+        Ok(repo::described(project))
     }
 
     // ------------------------------------------------------------------
@@ -789,7 +795,8 @@ impl ProjectService {
         project.name = name.to_owned();
         let project = project.clone();
         self.save(&projects)?;
-        Ok(project)
+        drop(projects);
+        Ok(repo::described(project))
     }
 
     /// Removes one project from the list. The folder is kept.
@@ -1351,6 +1358,37 @@ mod tests {
 
     fn service(dir: &Path, home: &Path) -> ProjectService {
         ProjectService::open_with_home(dir, HostId::new("host_test"), home.to_path_buf()).unwrap()
+    }
+
+    /// Every project the service hands back names its repository, the way a
+    /// list does (ADR-134): a clone that finishes or reopens a folder goes
+    /// through the same registration as an add, so none comes back without it.
+    #[tokio::test]
+    async fn a_registered_project_names_its_repository_however_it_was_added() {
+        let data = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let folder = home.path().join("api");
+        std::fs::create_dir_all(folder.join(".git")).unwrap();
+        std::fs::write(
+            folder.join(".git/config"),
+            "[remote \"origin\"]\n\turl = git@github.com:Acme/API.git\n",
+        )
+        .unwrap();
+        let projects = service(data.path(), home.path());
+        let existing = || ProjectSource::Existing {
+            path: "~/api".into(),
+        };
+
+        let added = projects.add(existing(), None).await.unwrap();
+        assert_eq!(added.repo.as_deref(), Some("github.com/acme/api"));
+        // Registering the same folder again (a clone that reopened it).
+        let reopened = projects.add(existing(), None).await.unwrap();
+        assert_eq!(reopened.id, added.id);
+        assert_eq!(reopened.repo.as_deref(), Some("github.com/acme/api"));
+        let renamed = projects.rename(&added.id, "API").await.unwrap();
+        assert_eq!(renamed.repo.as_deref(), Some("github.com/acme/api"));
+        // The saved list keeps none; it is read each time projects are listed.
+        assert_eq!(projects.list().await[0].repo, None);
     }
 
     #[tokio::test]
