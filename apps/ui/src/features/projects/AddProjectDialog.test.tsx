@@ -308,6 +308,46 @@ describe("work on a computer that went away (ADR-134)", () => {
       Object.assign(appState, beforeApp);
     }
   });
+
+  it("offers another computer while a shown clone's computer is away, and goes on there", async () => {
+    const before = { ...importState };
+    const beforeApp = { ...appState, connection: { ...appState.connection } };
+    Object.assign(appState, {
+      focus: "mac",
+      elsewhere: { studio: {} },
+      machines: { mac: { name: "Mac" }, studio: { name: "Studio" } },
+      connection: { status: "reconnecting" },
+    });
+    Object.assign(importState, { machine: "mac", starting: false, progress: null });
+    cloneState.clones = { cln_1: running() };
+    cloneState.watching = "cln_1";
+    const { moveFrontNow } = await import("@/lib/store/appStore");
+    try {
+      const view = render(<AddProjectDialog />);
+      expect(screen.getByRole("progressbar")).toBeDefined();
+      const picker = document.querySelector<HTMLButtonElement>('[data-picker="computer"]');
+      expect(picker?.disabled).toBe(false);
+      fireEvent.pointerDown(picker as HTMLButtonElement, { button: 0, pointerType: "mouse" });
+      fireEvent.click(await screen.findByRole("menuitemradio", { name: /Studio/ }));
+      expect(moveFrontNow).toHaveBeenCalledWith("studio", { park: true });
+
+      // The store detaches the clone (cloneStore test); the dialog is the
+      // Studio's form.
+      Object.assign(appState, {
+        focus: "studio",
+        elsewhere: { mac: {} },
+        connection: { status: "online" },
+      });
+      cloneState.watching = null;
+      view.rerender(<AddProjectDialog />);
+      expect(screen.queryByRole("progressbar")).toBeNull();
+      expect(screen.getByRole("radio", { name: /Clone repository/ })).toBeDefined();
+      expect(screen.getByText(/A project is a folder on Studio\./)).toBeDefined();
+    } finally {
+      Object.assign(importState, before);
+      Object.assign(appState, beforeApp);
+    }
+  });
 });
 
 describe("each opening's own requests (ADR-134)", () => {

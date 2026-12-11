@@ -414,6 +414,35 @@ describe("a clone's computer (ADR-134)", () => {
     expect(toasts.progressToast).not.toHaveBeenCalled();
   });
 
+  it("detaches a shown clone when the dialog moves to another computer, and still ends it in one toast (ADR-134)", async () => {
+    // A clone on the Mac shown in the dialog; the Mac drops and the dialog
+    // moves to the Studio.
+    appState.ui.addProjectOpen = true;
+    cloneDialogShown(true);
+    request.mockResolvedValueOnce({ type: "project_clone", clone: clone() });
+    await startClone({ url: "acme/api", parent: null, folder: null }, "local");
+    expect(getCloneState().watching).toBe("cln_1");
+    expect(toasts.progressToast).not.toHaveBeenCalled();
+    front.key = "studio";
+    appState.focus = "studio";
+    appState.elsewhere = { local: {} };
+    for (const listener of appListeners) listener();
+    // The Studio's form shows; the clone goes on in a toast.
+    expect(getCloneState().watching).toBeNull();
+    expect(toasts.progressToast).toHaveBeenCalledWith(
+      "clone\u0000cln_1",
+      expect.objectContaining({ title: expect.stringContaining("api") }),
+    );
+    // The Mac comes back and the clone ends: one toast, also for a repeated end.
+    applyClone(clone({ state: "done", percent: 100, project }), "local");
+    applyClone(clone({ state: "done", percent: 100, project }), "local");
+    expect(toasts.pushToast).toHaveBeenCalledTimes(1);
+    expect(toasts.pushToast).toHaveBeenCalledWith(
+      expect.objectContaining({ title: "Added api.", variant: "success" }),
+    );
+    expect(toasts.dismissToast).toHaveBeenCalledWith("clone\u0000cln_1");
+  });
+
   it("ends a clone whose ending frame was missed once its computer reconnects, once", async () => {
     studioRequest.mockResolvedValueOnce({
       type: "project_clone",

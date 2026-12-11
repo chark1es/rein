@@ -503,7 +503,9 @@ export function AddProjectDialog() {
               ? t("addProject.description", { host: hostName })
               : t("addProject.descriptionNoHost")}
           </DialogDescription>
-          {many && !showingClone ? (
+          {/* While the computer a shown clone runs on is away, another can
+              be chosen: the clone goes on in a toast (ADR-134). */}
+          {many && (!showingClone || interrupted) ? (
             <AddProjectMachine locked={!offline && (busy || importStarting || importRunning)} />
           ) : null}
         </DialogHeader>

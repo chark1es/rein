@@ -9149,7 +9149,12 @@ was already connected. The `~` home folder was read once and kept across compute
      error and close belong to the opening that sent it (a number captured at submit); a reply
      for a closed or earlier opening touches no later one and says how it went in a notice. A
      computer that leaves takes its clones out of the dialog and the toasts; while the dialog's
-     computer is away, its work shows as interrupted and the choice of computer is free.
+     computer is away, its work shows as interrupted and the choice of computer is free (also
+     beside a clone's progress). Choosing another computer then detaches the work like closing
+     does: a shown clone goes on in a progress toast and ends in one notice (`cloneStore` keeps a
+     shown clone only while its computer is in front), and the dialog goes on with the chosen
+     computer's form. An import's result is shown in the dialog only while its import pane is on
+     screen; a run the dialog started that ends while another mode is showing ends in a notice.
 - **Every selection consumer reads merged ids.** `ui.selectedThreadId` can be another computer's
   row (`thread@@machine`). What sends it to the front's daemon reads it through `frontThreadId`
   (the Issues page) or treats it as no thread of the front's (`activeThread`, for the IDE and the

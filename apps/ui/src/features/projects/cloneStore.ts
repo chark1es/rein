@@ -416,21 +416,30 @@ export function applyClone(clone: ProjectClone, from: MachineKey): void {
   }
 }
 
-/** The computers last looked at by `dropGoneClones`. */
+/** The computers last looked at by `followComputers`. */
 let seen: { focus: unknown; elsewhere: unknown } | null = null;
 
 /**
- * A computer that is no longer connected takes its clones with it: the
- * dialog stops showing one and its toast goes, rather than waiting for an
- * end that will never be heard (ADR-134).
+ * Keeps this view's clones with their computers (ADR-134). One that is no
+ * longer connected takes its clones with it: the dialog stops showing one
+ * and its toast goes, rather than waiting for an end that will never be
+ * heard. The dialog shows a clone only while it is on the clone's computer:
+ * another computer chosen there (while the clone's is away) detaches the
+ * clone, which goes on in a toast and ends in one.
  */
-function dropGoneClones(): void {
+function followComputers(): void {
   if (mine.size === 0) return;
   const app = getState();
   if (seen?.focus === app.focus && seen.elsewhere === app.elsewhere) return;
   seen = { focus: app.focus, elsewhere: app.elsewhere };
   const connected = new Set(connectedMachines(app));
   dropClones([...mine].filter(([, own]) => !connected.has(own.machine)).map(([id]) => id));
+  const watched = state.watching;
+  const own = watched === null ? undefined : mine.get(watched);
+  if (watched === null || !own || own.machine === frontMachine(app)) return;
+  set({ watching: null });
+  const clone = state.clones[watched];
+  if (clone) syncToast(clone);
 }
 
 /** Stops following clones whose end will never be heard: out of the list, the dialog and the toasts. */
@@ -447,7 +456,7 @@ function dropClones(ids: string[]): void {
 }
 
 try {
-  appStore.subscribe(dropGoneClones);
+  appStore.subscribe(followComputers);
 } catch {
   // A test that replaces the app store has no computers to follow.
 }

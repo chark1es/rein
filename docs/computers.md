@@ -100,8 +100,11 @@ imported from it, it stays on that computer. Closing the dialog (or **Continue i
 for a clone) lets the work finish by itself: a message says when it is done, and the next Add
 project starts empty. Whatever an earlier opening of the dialog sent answers there, never in a
 later one. If a computer loses its connection while it clones or imports, the dialog says so and
-lets you choose another computer; when it reconnects, rein asks it how the work went and says so
-once (or forgets work its restarted daemon no longer has). When you chose **Add
+lets you choose another computer, also while it shows a clone's progress. Choosing one moves the
+dialog to that computer's form; the clone goes on in a progress message, like after **Continue in
+background**. When the first computer reconnects, rein asks it how the work went and says so once
+(or forgets work its restarted daemon no longer has). An import that ends while the dialog shows
+another way to add a project also ends in a message. When you chose **Add
 project…** in the new-thread chooser, the draft that follows opens on the computer the project
 was added on, whichever computer was in front before; so does **Start a thread** on a finished
 clone's toast. A clone or an import stays with the computer it was started on: its progress, the
