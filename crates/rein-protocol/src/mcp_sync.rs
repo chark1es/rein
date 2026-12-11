@@ -150,6 +150,10 @@ pub struct McpSyncPushResponse {
 pub struct McpSyncPull {
     /// Cursor from a previous answer; `None` asks for everything.
     pub since: Option<String>,
+    /// Servers whose definition this machine holds but cannot run yet: their
+    /// packets for this machine come back whatever the cursor.
+    #[serde(default)]
+    pub waiting: Vec<String>,
 }
 
 /// An approved machine of the account that has no packet for a server's

@@ -1,0 +1,1732 @@
+//! MCP servers synced between the account's machines (ADR-136).
+//!
+//! The daemon's registry stays what each machine runs. Sync copies changes
+//! through rein-connect, behind the account's "Sync skills and MCP servers"
+//! switch, with the rules skills sync settled on (ADR-135):
+//!
+//! - rein-connect decides the switch. Every sync reads it once, after all of
+//!   its preparing, and runs at the revision it read as on: the push carries
+//!   it and is refused once it moved, every pull answer names the revision it
+//!   was served under and is applied only when it is the same one.
+//! - A sync belongs to one Connect session from start to finish; another one
+//!   (a sign-out, another account, another sign-in) starts all sync state
+//!   over ([`crate::sync_store::SyncStore::follow`]).
+//! - Notices from rein-connect only make it faster.
+//!
+//! What is new for MCP is the secret values. They are sealed by a machine
+//! that holds them to each of the account's other approved machines
+//! ([`crate::seal`]), so rein-connect forwards ciphertext it cannot open, and
+//! a machine runs another machine's definition only once it opened a packet
+//! for exactly that definition's revision and version. The rules:
+//!
+//! 1. A packet is bound in its seal to the account, the server, the
+//!    definition revision and version, its sender and its recipient.
+//! 2. A machine never applies a revision older than, or equal to, the one it
+//!    holds: an old definition or packet cannot roll a server back.
+//! 3. Only a machine that holds a server's current revision, unchanged,
+//!    seals it for another machine (a new one, or one that missed it).
+//! 4. A packet is opened only when its sender is one of the account's
+//!    daemons whose key this machine has seen before or now pins; a key that
+//!    changed for a known machine is refused, both ways.
+//! 5. Values go only to the secret store, never to `mcp.db`, a log or the
+//!    UI. A synced server whose packet has not arrived shows as waiting and
+//!    does not run.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::Duration;
+
+use async_trait::async_trait;
+use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use chrono::Utc;
+use rein_protocol::library_sync::{LibrarySwitch, LibrarySyncView};
+use rein_protocol::{
+    McpPacketNeed, McpSealedPacket, McpServerStatusKind, McpServerSync, McpServerView,
+    McpSyncConflict, McpSyncConflictKind, McpSyncDefinition, McpSyncEntry, McpSyncPull,
+    McpSyncPullResponse, McpSyncPush, McpSyncPushResponse, McpSyncRefusal, McpSyncResolution,
+    McpSyncState, McpSyncStatus, McpTransportView,
+};
+use serde::{Deserialize, Serialize};
+use tokio::sync::Notify;
+
+use crate::hub::{HubError, HubEvent, McpHub, SyncHook, secret_kind};
+use crate::import::stored_view;
+use crate::names;
+use crate::registry::{RegistryError, ServerRecord, SqliteRegistry, StoredSecret, StoredTransport};
+use crate::seal::{self, SealContext};
+use crate::secrets::{SecretError, secret_id};
+use crate::sync_store::{ConflictRow, Meta, SyncStore};
+
+/// How long after a change here the daemon waits before syncing, so a burst
+/// of changes goes out once.
+pub const SYNC_DEBOUNCE: Duration = Duration::from_secs(2);
+/// How often the daemon syncs when nothing told it to.
+pub const SYNC_PERIOD: Duration = Duration::from_secs(5 * 60);
+/// First retry after rein-connect could not be reached; doubles up to
+/// [`SYNC_MAX_BACKOFF`].
+pub const SYNC_FIRST_BACKOFF: Duration = Duration::from_secs(30);
+/// Longest wait between retries while offline.
+pub const SYNC_MAX_BACKOFF: Duration = Duration::from_secs(10 * 60);
+
+/// Why a sync step failed.
+#[derive(Debug, thiserror::Error)]
+pub enum SyncError {
+    /// Another Connect session is signed in than the one the sync started
+    /// with (ADR-135): nothing goes out as the new one.
+    #[error("the rein-connect session changed")]
+    SessionChanged,
+    /// The account's sync switch is off, or moved since it was read.
+    #[error("sync is off for this account")]
+    Off,
+    /// This rein-connect does not sync MCP servers yet.
+    #[error("rein-connect does not sync MCP servers yet; it needs an update")]
+    Unsupported,
+    /// The network or rein-connect failed.
+    #[error("{0}")]
+    Failed(String),
+    /// Something on this machine failed.
+    #[error("{0}")]
+    Local(String),
+}
+
+impl From<RegistryError> for SyncError {
+    fn from(error: RegistryError) -> Self {
+        Self::Local(error.to_string())
+    }
+}
+
+impl From<HubError> for SyncError {
+    fn from(error: HubError) -> Self {
+        Self::Local(error.to_string())
+    }
+}
+
+impl From<SecretError> for SyncError {
+    fn from(error: SecretError) -> Self {
+        Self::Local(error.to_string())
+    }
+}
+
+impl From<serde_json::Error> for SyncError {
+    fn from(error: serde_json::Error) -> Self {
+        Self::Local(error.to_string())
+    }
+}
+
+/// Who this machine is in a Connect session.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SyncAccount {
+    /// The account (rein-connect user id).
+    pub user_id: String,
+    /// This daemon's connect device id.
+    pub device_id: String,
+}
+
+/// One of the account's daemons, as rein-connect lists it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SyncDevice {
+    /// Connect device id.
+    pub device_id: String,
+    /// Its name (the machine's).
+    pub name: String,
+    /// Its daemon's X25519 static key.
+    pub noise_public: [u8; seal::KEY_LEN],
+}
+
+/// What the daemon implements on top of its connect client. Every request
+/// names the Connect session the sync started with, and goes out only while
+/// it is still the one signed in (ADR-135).
+#[async_trait]
+pub trait McpSyncApi: Send + Sync {
+    /// The Connect session signed in now; `None` when signed out.
+    fn session(&self) -> Option<String>;
+    /// This machine's account and device in `session`, while it is the one
+    /// signed in.
+    fn account(&self, session: &str) -> Option<SyncAccount>;
+    /// The account's daemons that are not revoked, as `session`.
+    async fn devices(&self, session: &str) -> Result<Vec<SyncDevice>, SyncError>;
+    /// The account's sync switch, read now as `session`.
+    async fn library_sync(&self, session: &str) -> Result<LibrarySwitch, SyncError>;
+    /// Pushes, carrying the switch revision the sync read as on.
+    async fn push(
+        &self,
+        session: &str,
+        request: McpSyncPush,
+        revision: Option<i64>,
+    ) -> Result<McpSyncPushResponse, SyncError>;
+    /// Pulls everything after the cursor, and the packets of `waiting`.
+    async fn pull(
+        &self,
+        session: &str,
+        request: McpSyncPull,
+    ) -> Result<McpSyncPullResponse, SyncError>;
+}
+
+/// The plaintext of a packet: a server's secret values at one version.
+#[derive(Serialize, Deserialize)]
+struct PacketBody {
+    version: String,
+    values: BTreeMap<String, String>,
+}
+
+/// A server's definition as it syncs.
+pub fn definition_of(record: &ServerRecord) -> McpSyncDefinition {
+    McpSyncDefinition {
+        name: record.name.clone(),
+        transport: stored_view(&record.transport),
+        tags: record.tags.clone(),
+        enabled: record.enabled.clone(),
+    }
+}
+
+/// The version of a definition: BLAKE3 of its canonical JSON. A tombstone's
+/// version names its server.
+pub fn version_of(server_id: &str, definition: Option<&McpSyncDefinition>) -> String {
+    match definition {
+        Some(definition) => {
+            let json = serde_json::to_vec(definition).unwrap_or_default();
+            blake3::hash(&json).to_hex().to_string()
+        }
+        None => blake3::hash(format!("deleted\0{server_id}").as_bytes())
+            .to_hex()
+            .to_string(),
+    }
+}
+
+/// The record a synced definition becomes on this machine: secret ids are
+/// this machine's, for the server's id.
+pub fn record_from(
+    server_id: &str,
+    definition: &McpSyncDefinition,
+    created_at: chrono::DateTime<Utc>,
+    updated_at: chrono::DateTime<Utc>,
+) -> ServerRecord {
+    let refs = |kind: &str, names: &[String]| -> Vec<StoredSecret> {
+        names
+            .iter()
+            .map(|name| StoredSecret {
+                name: name.clone(),
+                secret_id: secret_id(server_id, kind, name),
+            })
+            .collect()
+    };
+    let transport = match &definition.transport {
+        McpTransportView::Stdio {
+            command,
+            args,
+            cwd,
+            env_keys,
+        } => StoredTransport::Stdio {
+            command: command.clone(),
+            args: args.clone(),
+            cwd: cwd.clone(),
+            env: refs("env", env_keys),
+        },
+        McpTransportView::Http { url, header_keys } => StoredTransport::Http {
+            url: url.clone(),
+            headers: refs("header", header_keys),
+        },
+        McpTransportView::Sse { url, header_keys } => StoredTransport::Sse {
+            url: url.clone(),
+            headers: refs("header", header_keys),
+        },
+    };
+    ServerRecord {
+        id: server_id.to_owned(),
+        name: definition.name.clone(),
+        transport,
+        tags: definition.tags.clone(),
+        enabled: definition.enabled.clone(),
+        imported_from: None,
+        created_at,
+        updated_at,
+    }
+}
+
+/// `record` with its secret ids pointing under `prefix`.
+fn rekeyed(record: &ServerRecord, server_id: &str, prefix: Option<&str>) -> ServerRecord {
+    let kind = secret_kind(&record.transport);
+    let id = |name: &str| match prefix {
+        Some(prefix) => format!("{prefix}/{kind}/{name}"),
+        None => secret_id(server_id, kind, name),
+    };
+    let map = |secrets: &[StoredSecret]| -> Vec<StoredSecret> {
+        secrets
+            .iter()
+            .map(|secret| StoredSecret {
+                name: secret.name.clone(),
+                secret_id: id(&secret.name),
+            })
+            .collect()
+    };
+    let transport = match &record.transport {
+        StoredTransport::Stdio {
+            command,
+            args,
+            cwd,
+            env,
+        } => StoredTransport::Stdio {
+            command: command.clone(),
+            args: args.clone(),
+            cwd: cwd.clone(),
+            env: map(env),
+        },
+        StoredTransport::Http { url, headers } => StoredTransport::Http {
+            url: url.clone(),
+            headers: map(headers),
+        },
+        StoredTransport::Sse { url, headers } => StoredTransport::Sse {
+            url: url.clone(),
+            headers: map(headers),
+        },
+    };
+    ServerRecord {
+        id: server_id.to_owned(),
+        transport,
+        ..record.clone()
+    }
+}
+
+/// What a sync read before it went to the network.
+struct Prepared {
+    account: SyncAccount,
+    entries: Vec<McpSyncEntry>,
+    packets: Vec<McpSealedPacket>,
+    /// The `changed` counter of every pushed server at the snapshot.
+    changed: BTreeMap<String, i64>,
+    cursor: Option<String>,
+    waiting: Vec<String>,
+    devices: BTreeMap<String, SyncDevice>,
+}
+
+/// What came back.
+struct Exchanged {
+    push: Option<McpSyncPushResponse>,
+    pull: Option<McpSyncPullResponse>,
+    /// What stopped the pull after the relay took the push.
+    pull_stopped: Option<SyncError>,
+}
+
+/// MCP sync for one daemon.
+pub struct McpSync {
+    hub: Arc<McpHub>,
+    store: SyncStore,
+    api: Option<Arc<dyn McpSyncApi>>,
+    /// This daemon's X25519 static secret (its Noise key).
+    noise_secret: [u8; seal::KEY_LEN],
+    view: Mutex<LibrarySyncView>,
+    status: RwLock<McpSyncStatus>,
+    gate: tokio::sync::Mutex<()>,
+    wake: Notify,
+    pull_wake: Notify,
+    /// What the last pull said some machine lacks, for the session sync
+    /// belongs to; sealed by the next sync where this machine holds it.
+    needs: Mutex<Vec<McpPacketNeed>>,
+    /// The account's daemons as last listed: device id to name.
+    names: Mutex<BTreeMap<String, String>>,
+    /// The account's daemon ids as last listed, to notice a new one.
+    known_devices: Mutex<Option<BTreeSet<String>>>,
+    /// This machine's device id in the session sync belongs to.
+    me: Mutex<Option<String>>,
+}
+
+impl std::fmt::Debug for McpSync {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.debug_struct("McpSync").finish_non_exhaustive()
+    }
+}
+
+impl McpSync {
+    /// Opens sync over the hub and its registry, and attaches it to the hub.
+    pub async fn open(
+        hub: Arc<McpHub>,
+        registry: &SqliteRegistry,
+        api: Option<Arc<dyn McpSyncApi>>,
+        noise_secret: [u8; seal::KEY_LEN],
+    ) -> Result<Arc<Self>, SyncError> {
+        let store = SyncStore::open(registry.pool()).await?;
+        let session = api.as_ref().and_then(|api| api.session());
+        // All sync state belongs to the session signed in now; any other
+        // session's, or state that names none, is gone before the first
+        // sync (ADR-135 rule 3).
+        store.follow(session.as_deref()).await?;
+        let status = if session.is_some() {
+            McpSyncStatus::idle()
+        } else {
+            signed_out(&McpSyncStatus::idle())
+        };
+        let sync = Arc::new(Self {
+            hub: Arc::clone(&hub),
+            store,
+            api,
+            noise_secret,
+            view: Mutex::new(LibrarySyncView::of(session)),
+            status: RwLock::new(status),
+            gate: tokio::sync::Mutex::new(()),
+            wake: Notify::new(),
+            pull_wake: Notify::new(),
+            needs: Mutex::new(Vec::new()),
+            names: Mutex::new(BTreeMap::new()),
+            known_devices: Mutex::new(None),
+            me: Mutex::new(None),
+        });
+        let hook: Arc<dyn SyncHook> = sync.clone();
+        hub.set_sync(Arc::downgrade(&hook));
+        Ok(sync)
+    }
+
+    /// The status now.
+    pub fn sync_status(&self) -> McpSyncStatus {
+        self.status
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    fn view(&self) -> std::sync::MutexGuard<'_, LibrarySyncView> {
+        self.view.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn current_session(&self) -> Option<String> {
+        self.api.as_ref().and_then(|api| api.session())
+    }
+
+    fn set_status(&self, status: McpSyncStatus) {
+        *self
+            .status
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = status.clone();
+        let _ = self.hub.event_sender().send(HubEvent::SyncChanged { status });
+    }
+
+    /// The Connect session may have changed: wakes the loop, which starts
+    /// sync over for the new one. Callable from anywhere.
+    pub fn session_moved(&self) {
+        self.pull_wake.notify_one();
+    }
+
+    /// The account's daemons may have changed (the relay told the daemon
+    /// about a pairing, presence or a revocation): a new machine may need
+    /// its packets, so sync now.
+    pub fn devices_changed(&self) {
+        self.pull_wake.notify_one();
+    }
+
+    /// Another machine changed the account's MCP servers (a relay notice,
+    /// ADR-135): pull at once. A notice for a cursor already reached, or
+    /// from a session sync does not belong to, is ignored.
+    pub async fn remote_changed(&self, session: &str, seq: Option<&str>) {
+        if !self.view().is_of(session) {
+            return;
+        }
+        if let Some(seq) = seq.and_then(|seq| seq.parse::<i64>().ok()) {
+            let have = self
+                .store
+                .cursor()
+                .await
+                .ok()
+                .flatten()
+                .and_then(|cursor| cursor.parse::<i64>().ok());
+            if have.is_some_and(|have| have >= seq) {
+                return;
+            }
+        }
+        self.pull_wake.notify_one();
+    }
+
+    /// The account's sync switch moved (rein-connect's notice). One older
+    /// than what is known, or from another session, changes nothing. Off
+    /// shows at once, even mid-sync.
+    pub fn library_sync_changed(&self, session: &str, on: bool, revision: Option<i64>) {
+        let mut view = self.view();
+        if !view.is_of(session) {
+            return;
+        }
+        self.switch_moved_locked(&mut view, LibrarySwitch { on, revision });
+    }
+
+    fn switch_moved_locked(&self, view: &mut LibrarySyncView, switch: LibrarySwitch) {
+        if !view.accept(switch) {
+            return;
+        }
+        if switch.on {
+            self.pull_wake.notify_one();
+            return;
+        }
+        let current = self.sync_status();
+        if !matches!(current.state, McpSyncState::SignedOut | McpSyncState::Off) {
+            self.set_status(off(&current));
+        }
+    }
+
+    /// Whether the switch is known on and has not moved since `epoch`.
+    fn unchanged(&self, epoch: u64) -> bool {
+        self.view().unchanged_since(epoch)
+    }
+
+    /// Makes sync belong to the session signed in now; another one starts
+    /// it over. Returns the session.
+    async fn follow_session_locked(&self) -> Result<Option<String>, SyncError> {
+        let session = self.current_session();
+        if self.view().session == session {
+            return Ok(session);
+        }
+        {
+            let _edit = self.hub.edit_lock().await;
+            self.store.follow(session.as_deref()).await?;
+        }
+        self.needs
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clear();
+        *self
+            .known_devices
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+        *self.me.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+        let fresh = McpSyncStatus {
+            conflicts: self.conflict_views().await.unwrap_or_default(),
+            ..McpSyncStatus::idle()
+        };
+        {
+            let mut view = self.view();
+            view.reset(session.clone());
+            self.set_status(if session.is_some() {
+                fresh
+            } else {
+                signed_out(&fresh)
+            });
+        }
+        if session.is_some() {
+            self.pull_wake.notify_one();
+        }
+        Ok(session)
+    }
+
+    /// Follows the session signed in now (a sign-in, a sign-out, another
+    /// account).
+    pub async fn follow_session(&self) -> Result<(), SyncError> {
+        if self.view().session == self.current_session() {
+            return Ok(());
+        }
+        let _gate = self.gate.lock().await;
+        self.follow_session_locked().await.map(|_| ())
+    }
+
+    /// Pushes what changed here and pulls what changed elsewhere. Never two
+    /// at once.
+    pub async fn sync_now(&self) -> McpSyncStatus {
+        let Some(api) = self.api.clone() else {
+            let status = signed_out(&self.sync_status());
+            self.set_status(status.clone());
+            return status;
+        };
+        let _gate = self.gate.lock().await;
+        let session = match self.follow_session_locked().await {
+            Ok(Some(session)) => session,
+            Ok(None) => {
+                let status = signed_out(&self.sync_status());
+                self.set_status(status.clone());
+                return status;
+            }
+            Err(error) => {
+                let status = failed(&self.sync_status(), &error);
+                self.set_status(status.clone());
+                return status;
+            }
+        };
+        let before = self.sync_status();
+        self.set_status(McpSyncStatus {
+            state: McpSyncState::Syncing,
+            ..before.clone()
+        });
+        let status = match self.cycle(api.as_ref(), &session, &before).await {
+            Ok(status) => status,
+            Err(SyncError::SessionChanged) => {
+                self.session_moved();
+                before.clone()
+            }
+            Err(error) => failed(&before, &error),
+        };
+        // Off decided under the view lock, which an Off notice holds while
+        // it publishes: whichever comes last, Off stays.
+        let view = self.view();
+        let status = if view.on == Some(false)
+            && !matches!(status.state, McpSyncState::Off | McpSyncState::SignedOut)
+        {
+            off(&status)
+        } else {
+            status
+        };
+        self.set_status(status.clone());
+        drop(view);
+        status
+    }
+
+    /// Reads the switch from rein-connect as `session`; returns the epoch
+    /// and revision when it is on.
+    async fn read_switch(
+        &self,
+        api: &dyn McpSyncApi,
+        session: &str,
+    ) -> Result<Option<(u64, Option<i64>)>, SyncError> {
+        let switch = api.library_sync(session).await?;
+        let mut view = self.view();
+        if !view.is_of(session) {
+            return Err(SyncError::SessionChanged);
+        }
+        view.accept(switch);
+        Ok((view.on == Some(true)).then_some((view.epoch, view.revision)))
+    }
+
+    async fn stopped(&self, before: &McpSyncStatus) -> McpSyncStatus {
+        match self.view().on {
+            Some(false) => off(before),
+            known => {
+                if known.is_none() {
+                    self.pull_wake.notify_one();
+                }
+                before.clone()
+            }
+        }
+    }
+
+    async fn cycle(
+        &self,
+        api: &dyn McpSyncApi,
+        session: &str,
+        before: &McpSyncStatus,
+    ) -> Result<McpSyncStatus, SyncError> {
+        // 0. Unless the switch is known on, ask before anything else: off,
+        //    nothing is built, sealed or sent.
+        if self.view().on != Some(true) && self.read_switch(api, session).await?.is_none() {
+            return Ok(self.stopped(before).await);
+        }
+
+        // 1. Preparing: who this machine is, the account's daemons (pinned),
+        //    and, under the edit lock, one consistent snapshot of what to
+        //    push and seal.
+        let account = api.account(session).ok_or(SyncError::SessionChanged)?;
+        let listed = api.devices(session).await?;
+        let devices = self.trusted(&account, listed).await?;
+        let prepared = {
+            let _edit = self.hub.edit_lock().await;
+            self.prepare(account, devices).await?
+        };
+
+        // 2. The switch, once, after all of the preparing; the push goes
+        //    out at that revision with nothing else awaited in between.
+        let Some((epoch, revision)) = self.read_switch(api, session).await? else {
+            return Ok(self.stopped(before).await);
+        };
+        let still_on = || self.unchanged(epoch);
+        if !still_on() {
+            return Ok(self.stopped(before).await);
+        }
+        let exchanged = exchange(api, session, &prepared, revision, &still_on).await;
+
+        // 3. Under the edit lock: record the push, apply the pull.
+        let exchanged = match exchanged {
+            Ok(exchanged) => exchanged,
+            Err(error) => return self.pull_failed(api, session, epoch, error, before).await,
+        };
+        let _edit = self.hub.edit_lock().await;
+        if api.session().as_deref() != Some(session) {
+            return Err(SyncError::SessionChanged);
+        }
+        if let Some(push) = &exchanged.push {
+            self.record_push(&prepared, push).await?;
+        }
+        let stop = match exchanged.pull_stopped {
+            Some(stopped) => Some(stopped),
+            None if !self.unchanged(epoch) => Some(SyncError::Off),
+            None => None,
+        };
+        if let Some(stop) = stop {
+            drop(_edit);
+            return self.pull_failed(api, session, epoch, stop, before).await;
+        }
+        let Some(pull) = exchanged.pull else {
+            return Ok(before.clone());
+        };
+        match &pull.library_sync {
+            Some(served) if served.library_sync && Some(served.revision) == revision => {}
+            None if revision.is_none() => {}
+            Some(served) => {
+                // Served under another switch: nothing of it is applied.
+                let mut view = self.view();
+                self.switch_moved_locked(
+                    &mut view,
+                    LibrarySwitch {
+                        on: served.library_sync,
+                        revision: Some(served.revision),
+                    },
+                );
+                drop(view);
+                drop(_edit);
+                return Ok(self.stopped(before).await);
+            }
+            None => {
+                return Err(SyncError::Failed(
+                    "rein-connect did not say which sync switch its answer belongs to".into(),
+                ));
+            }
+        }
+        self.apply_pull(&prepared, pull).await?;
+        drop(_edit);
+        if self.unsent().await? {
+            self.wake.notify_one();
+        }
+        let status = McpSyncStatus {
+            state: McpSyncState::Synced,
+            last_sync: Some(Utc::now()),
+            message: None,
+            waiting: self.store.pending().await?.len() as u32,
+            conflicts: self.conflict_views().await?,
+        };
+        Ok(if self.view().on == Some(true) {
+            status
+        } else {
+            off(&status)
+        })
+    }
+
+    /// How a sync ends when its pull is not applied.
+    async fn pull_failed(
+        &self,
+        api: &dyn McpSyncApi,
+        session: &str,
+        epoch: u64,
+        error: SyncError,
+        before: &McpSyncStatus,
+    ) -> Result<McpSyncStatus, SyncError> {
+        match error {
+            SyncError::Off if !self.unchanged(epoch) => Ok(self.stopped(before).await),
+            SyncError::Off => {
+                self.view().refused();
+                match self.read_switch(api, session).await {
+                    Ok(Some(_)) => {
+                        self.wake.notify_one();
+                        Ok(self.stopped(before).await)
+                    }
+                    Ok(None) => Ok(self.stopped(before).await),
+                    Err(error) => Ok(failed(&self.sync_status(), &error)),
+                }
+            }
+            SyncError::SessionChanged => Err(SyncError::SessionChanged),
+            error => Ok(failed(&self.sync_status(), &error)),
+        }
+    }
+
+    /// The account's daemons this machine trusts: every listed one whose key
+    /// matches the one pinned for it, pinning the new ones. A known machine
+    /// whose key changed is left out, and said so in the log.
+    async fn trusted(
+        &self,
+        account: &SyncAccount,
+        listed: Vec<SyncDevice>,
+    ) -> Result<BTreeMap<String, SyncDevice>, SyncError> {
+        let mut pins = self.store.pins().await?;
+        let mut trusted = BTreeMap::new();
+        let mut names = BTreeMap::new();
+        for device in listed {
+            names.insert(device.device_id.clone(), device.name.clone());
+            let key = URL_SAFE_NO_PAD.encode(device.noise_public);
+            match pins.get(&device.device_id) {
+                Some(pinned) if *pinned != key => {
+                    tracing::warn!(
+                        device = %device.device_id,
+                        "a machine's key changed since it was first seen; its MCP secrets are not exchanged"
+                    );
+                    continue;
+                }
+                Some(_) => {}
+                None => {
+                    pins.insert(device.device_id.clone(), key);
+                }
+            }
+            trusted.insert(device.device_id.clone(), device);
+        }
+        self.store.set_pins(&pins).await?;
+        let ids: BTreeSet<String> = trusted.keys().cloned().collect();
+        *self.names.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = names;
+        *self.me.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) =
+            Some(account.device_id.clone());
+        *self
+            .known_devices
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(ids);
+        Ok(trusted)
+    }
+
+    /// Step 1, under the edit lock: what to push and what to seal.
+    async fn prepare(
+        &self,
+        account: SyncAccount,
+        devices: BTreeMap<String, SyncDevice>,
+    ) -> Result<Prepared, SyncError> {
+        let records = self.hub.registry().list().await?;
+        let metas = self.store.metas().await?;
+        let mut entries = Vec::new();
+        let mut packets = Vec::new();
+        let mut changed = BTreeMap::new();
+        let recipients: Vec<&SyncDevice> = devices
+            .values()
+            .filter(|device| device.device_id != account.device_id)
+            .collect();
+        for record in &records {
+            let meta = metas.get(&record.id);
+            if meta.is_some_and(|meta| meta.held) {
+                continue;
+            }
+            // Never synced (a server from before sync, or new), or changed
+            // here since: it goes out.
+            let due = meta.is_none_or(|meta| meta.changed > 0 || meta.revision == 0);
+            if !due {
+                continue;
+            }
+            let definition = definition_of(record);
+            let version = version_of(&record.id, Some(&definition));
+            let revision = meta.map_or(0, |meta| meta.revision) + 1;
+            changed.insert(record.id.clone(), meta.map_or(0, |meta| meta.changed));
+            let entry = McpSyncEntry {
+                server_id: record.id.clone(),
+                name: record.name.clone(),
+                revision,
+                version: version.clone(),
+                definition: Some(definition),
+                deleted: false,
+                updated_at: record.updated_at,
+                updated_by: None,
+            };
+            match self.hub.secret_values(record)? {
+                Some(values) => {
+                    for device in &recipients {
+                        packets.push(self.seal_for(&account, device, &entry, &values)?);
+                    }
+                }
+                None => tracing::warn!(
+                    server = %record.name,
+                    "a secret of this MCP server is missing here; it syncs without its values"
+                ),
+            }
+            entries.push(entry);
+        }
+        // Removed here since it last synced: a tombstone goes out.
+        for meta in metas.values() {
+            if !(meta.deleted && meta.changed > 0 && meta.revision > 0) {
+                continue;
+            }
+            changed.insert(meta.server_id.clone(), meta.changed);
+            entries.push(McpSyncEntry {
+                server_id: meta.server_id.clone(),
+                name: String::new(),
+                revision: meta.revision + 1,
+                version: version_of(&meta.server_id, None),
+                definition: None,
+                deleted: true,
+                updated_at: Utc::now(),
+                updated_by: None,
+            });
+        }
+        // Machines that lack a revision this machine holds unchanged.
+        let needs = std::mem::take(
+            &mut *self
+                .needs
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()),
+        );
+        for need in needs {
+            if entries.iter().any(|entry| entry.server_id == need.server_id)
+                || need.recipient_device_id == account.device_id
+            {
+                continue;
+            }
+            let Some(device) = devices.get(&need.recipient_device_id) else {
+                continue;
+            };
+            let Some(meta) = metas.get(&need.server_id) else {
+                continue;
+            };
+            if meta.revision != need.revision
+                || meta.version != need.version
+                || meta.changed > 0
+                || meta.held
+                || meta.deleted
+            {
+                continue;
+            }
+            let Some(record) = records.iter().find(|record| record.id == need.server_id) else {
+                continue;
+            };
+            let Some(values) = self.hub.secret_values(record)? else {
+                continue;
+            };
+            let entry = McpSyncEntry {
+                server_id: record.id.clone(),
+                name: record.name.clone(),
+                revision: meta.revision,
+                version: meta.version.clone(),
+                definition: None,
+                deleted: false,
+                updated_at: record.updated_at,
+                updated_by: None,
+            };
+            packets.push(self.seal_for(&account, device, &entry, &values)?);
+        }
+        Ok(Prepared {
+            account,
+            entries,
+            packets,
+            changed,
+            cursor: self.store.cursor().await?,
+            waiting: self.store.pending().await?.into_keys().collect(),
+            devices,
+        })
+    }
+
+    fn seal_for(
+        &self,
+        account: &SyncAccount,
+        device: &SyncDevice,
+        entry: &McpSyncEntry,
+        values: &BTreeMap<String, String>,
+    ) -> Result<McpSealedPacket, SyncError> {
+        let body = serde_json::to_vec(&PacketBody {
+            version: entry.version.clone(),
+            values: values.clone(),
+        })?;
+        let context = SealContext {
+            user_id: &account.user_id,
+            server_id: &entry.server_id,
+            revision: entry.revision,
+            version: &entry.version,
+            sender_device_id: &account.device_id,
+            recipient_device_id: &device.device_id,
+        };
+        let sealed = seal::seal(&self.noise_secret, &device.noise_public, &context, &body)
+            .map_err(|error| SyncError::Local(error.to_string()))?;
+        Ok(McpSealedPacket {
+            server_id: entry.server_id.clone(),
+            revision: entry.revision,
+            version: entry.version.clone(),
+            recipient_device_id: device.device_id.clone(),
+            sender_device_id: account.device_id.clone(),
+            sealed: URL_SAFE_NO_PAD.encode(sealed),
+        })
+    }
+
+    /// Records what rein-connect did with the push.
+    async fn record_push(
+        &self,
+        prepared: &Prepared,
+        push: &McpSyncPushResponse,
+    ) -> Result<(), SyncError> {
+        for ack in &push.acks {
+            let Some(entry) = prepared
+                .entries
+                .iter()
+                .find(|entry| entry.server_id == ack.server_id && entry.revision == ack.revision)
+            else {
+                continue;
+            };
+            let Some(meta) = self.store.meta(&entry.server_id).await? else {
+                continue;
+            };
+            let snapshot = prepared.changed.get(&entry.server_id).copied().unwrap_or(0);
+            // A change made here while the push was out still goes.
+            let changed = if meta.changed == snapshot {
+                0
+            } else {
+                meta.changed
+            };
+            if ack.accepted {
+                self.store
+                    .put_meta(&Meta {
+                        server_id: entry.server_id.clone(),
+                        revision: entry.revision,
+                        version: entry.version.clone(),
+                        deleted: entry.deleted,
+                        changed,
+                        held: false,
+                        from_device: Some(prepared.account.device_id.clone()),
+                    })
+                    .await?;
+                continue;
+            }
+            match ack.refusal {
+                Some(McpSyncRefusal::NameTaken) => self.name_taken(entry, ack, &meta).await?,
+                // Another machine changed it first: theirs is in use, this
+                // machine's change is kept for the person to restore.
+                _ => {
+                    if !entry.deleted && changed == 0 {
+                        self.keep_as_conflict(&entry.server_id).await?;
+                    }
+                    self.store
+                        .put_meta(&Meta {
+                            changed,
+                            deleted: false,
+                            ..meta
+                        })
+                        .await?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Keeps this machine's version of a server (and its values, under the
+    /// conflict's own secret ids) for the person to restore.
+    async fn keep_as_conflict(&self, server_id: &str) -> Result<(), SyncError> {
+        let Some(record) = self
+            .hub
+            .registry()
+            .list()
+            .await?
+            .into_iter()
+            .find(|record| record.id == server_id)
+        else {
+            return Ok(());
+        };
+        let id = format!("changed_{}", uuid::Uuid::now_v7().simple());
+        let prefix = format!("mcp-conflict/{id}");
+        let kept = rekeyed(&record, server_id, Some(&prefix));
+        if let Some(values) = self.hub.secret_values(&record)? {
+            let secrets = self.hub.secrets();
+            for secret in kept.transport.secrets() {
+                let key = format!("{}/{}", secret_kind(&kept.transport), secret.name);
+                if let Some(value) = values.get(&key) {
+                    secrets.put(&secret.secret_id, value)?;
+                }
+            }
+        }
+        self.store
+            .put_conflict(&ConflictRow {
+                id,
+                server_id: server_id.to_owned(),
+                kind: McpSyncConflictKind::ChangedElsewhere,
+                record: kept,
+                other_server_id: None,
+                created_at: Utc::now(),
+            })
+            .await?;
+        Ok(())
+    }
+
+    /// Another synced server has this one's name. The same server (same
+    /// definition, never synced here): this machine joins it, keeping its
+    /// own values. Otherwise both stay and the person decides.
+    async fn name_taken(
+        &self,
+        entry: &McpSyncEntry,
+        ack: &rein_protocol::McpSyncAck,
+        meta: &Meta,
+    ) -> Result<(), SyncError> {
+        let other = ack.stored_server_id.clone().unwrap_or_default();
+        let registry = self.hub.registry();
+        let Some(record) = registry
+            .list()
+            .await?
+            .into_iter()
+            .find(|record| record.id == entry.server_id)
+        else {
+            return Ok(());
+        };
+        if !other.is_empty()
+            && ack.stored_version.as_deref() == Some(entry.version.as_str())
+            && meta.revision == 0
+            && let Some(values) = self.hub.secret_values(&record)?
+        {
+            // Join: the same server under the synced id.
+            let shares: Vec<_> = registry
+                .list_shares()
+                .await?
+                .into_iter()
+                .filter(|share| share.server_id == record.id)
+                .collect();
+            self.hub.remove_synced(&record.id).await?;
+            let joined = rekeyed(&record, &other, None);
+            self.hub.put_synced(&joined, &values).await?;
+            for mut share in shares {
+                share.server_id = other.clone();
+                registry.put_share(&share).await?;
+            }
+            self.store.remove_meta(&record.id).await?;
+            self.store
+                .put_meta(&Meta {
+                    server_id: other.clone(),
+                    revision: ack.stored_revision.unwrap_or(1),
+                    version: entry.version.clone(),
+                    deleted: false,
+                    changed: 0,
+                    held: false,
+                    from_device: None,
+                })
+                .await?;
+            if self
+                .store
+                .pending()
+                .await?
+                .get(&other)
+                .is_some_and(|pending| Some(pending.revision) <= ack.stored_revision)
+            {
+                self.store.remove_pending(&other).await?;
+            }
+            return Ok(());
+        }
+        self.store
+            .put_meta(&Meta {
+                held: true,
+                ..meta.clone()
+            })
+            .await?;
+        self.store
+            .put_conflict(&ConflictRow {
+                id: format!("name_{}", record.id),
+                server_id: record.id.clone(),
+                kind: McpSyncConflictKind::SameName,
+                record,
+                other_server_id: (!other.is_empty()).then_some(other),
+                created_at: Utc::now(),
+            })
+            .await?;
+        Ok(())
+    }
+
+    /// Step 3: applies what was pulled.
+    async fn apply_pull(
+        &self,
+        prepared: &Prepared,
+        pull: McpSyncPullResponse,
+    ) -> Result<(), SyncError> {
+        for entry in &pull.entries {
+            let meta = self.store.meta(&entry.server_id).await?;
+            // Never older than, or the same as, what this machine holds.
+            if meta
+                .as_ref()
+                .is_some_and(|meta| meta.revision >= entry.revision)
+            {
+                continue;
+            }
+            if entry.deleted {
+                if meta.as_ref().is_some_and(|meta| meta.changed > 0) {
+                    // Changed here: that change goes out, and is kept as a
+                    // conflict when rein-connect refuses it.
+                    continue;
+                }
+                self.hub.remove_synced(&entry.server_id).await?;
+                self.store
+                    .put_meta(&Meta {
+                        server_id: entry.server_id.clone(),
+                        revision: entry.revision,
+                        version: entry.version.clone(),
+                        deleted: true,
+                        changed: 0,
+                        held: false,
+                        from_device: entry.updated_by.clone(),
+                    })
+                    .await?;
+                self.store.remove_pending(&entry.server_id).await?;
+                continue;
+            }
+            if entry.definition.is_none() {
+                continue;
+            }
+            let pending = self.store.pending().await?;
+            if pending
+                .get(&entry.server_id)
+                .is_some_and(|held| held.revision >= entry.revision)
+            {
+                continue;
+            }
+            self.store.put_pending(entry).await?;
+        }
+        let opened = self.open_packets(prepared, &pull.packets);
+        self.settle(&opened).await?;
+        if let Some(cursor) = &pull.etag {
+            self.store.set_cursor(cursor).await?;
+        }
+        *self
+            .needs
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = pull.needs;
+        Ok(())
+    }
+
+    /// Opens the packets addressed to this machine from machines it trusts.
+    /// One that fails to open is dropped; its definition keeps waiting.
+    fn open_packets(
+        &self,
+        prepared: &Prepared,
+        packets: &[McpSealedPacket],
+    ) -> BTreeMap<String, (i64, String, BTreeMap<String, String>)> {
+        let mut opened = BTreeMap::new();
+        for packet in packets {
+            if packet.recipient_device_id != prepared.account.device_id {
+                continue;
+            }
+            let Some(sender) = prepared.devices.get(&packet.sender_device_id) else {
+                continue;
+            };
+            let Ok(sealed) = URL_SAFE_NO_PAD.decode(&packet.sealed) else {
+                continue;
+            };
+            let context = SealContext {
+                user_id: &prepared.account.user_id,
+                server_id: &packet.server_id,
+                revision: packet.revision,
+                version: &packet.version,
+                sender_device_id: &packet.sender_device_id,
+                recipient_device_id: &prepared.account.device_id,
+            };
+            let Ok(plaintext) =
+                seal::open(&self.noise_secret, &sender.noise_public, &context, &sealed)
+            else {
+                tracing::warn!(server = %packet.server_id, "an MCP secret packet did not open");
+                continue;
+            };
+            let Ok(body) = serde_json::from_slice::<PacketBody>(&plaintext) else {
+                continue;
+            };
+            if body.version != packet.version {
+                continue;
+            }
+            let newer = opened
+                .get(&packet.server_id)
+                .is_none_or(|(revision, _, _)| *revision < packet.revision);
+            if newer {
+                opened.insert(
+                    packet.server_id.clone(),
+                    (packet.revision, packet.version.clone(), body.values),
+                );
+            }
+        }
+        opened
+    }
+
+    /// Applies every waiting definition that can be: its packet is here, no
+    /// change of this machine's is still out, and its name is free. Repeats
+    /// while anything applied, so a rename that frees a name lets the next
+    /// one in.
+    async fn settle(
+        &self,
+        opened: &BTreeMap<String, (i64, String, BTreeMap<String, String>)>,
+    ) -> Result<(), SyncError> {
+        loop {
+            let mut progress = false;
+            let records = self.hub.registry().list().await?;
+            for (server_id, entry) in self.store.pending().await? {
+                let meta = self.store.meta(&server_id).await?;
+                if meta
+                    .as_ref()
+                    .is_some_and(|meta| meta.revision >= entry.revision)
+                {
+                    self.store.remove_pending(&server_id).await?;
+                    continue;
+                }
+                if meta.as_ref().is_some_and(|meta| meta.changed > 0 || meta.held) {
+                    continue;
+                }
+                let Some(definition) = &entry.definition else {
+                    continue;
+                };
+                if names::validate_server_name(&definition.name).is_err() {
+                    continue;
+                }
+                if records
+                    .iter()
+                    .any(|record| record.name == definition.name && record.id != server_id)
+                {
+                    continue;
+                }
+                let Some((revision, version, values)) = opened.get(&server_id) else {
+                    continue;
+                };
+                if *revision != entry.revision || *version != entry.version {
+                    continue;
+                }
+                if version_of(&server_id, Some(definition)) != entry.version {
+                    continue;
+                }
+                let created_at = records
+                    .iter()
+                    .find(|record| record.id == server_id)
+                    .map_or(entry.updated_at, |record| record.created_at);
+                let record = record_from(&server_id, definition, created_at, entry.updated_at);
+                if let Err(error) = self.hub.put_synced(&record, values).await {
+                    tracing::warn!(server = %definition.name, %error, "could not apply a synced MCP server");
+                    continue;
+                }
+                self.store
+                    .put_meta(&Meta {
+                        server_id: server_id.clone(),
+                        revision: entry.revision,
+                        version: entry.version.clone(),
+                        deleted: false,
+                        changed: 0,
+                        held: false,
+                        from_device: entry.updated_by.clone(),
+                    })
+                    .await?;
+                self.store.remove_pending(&server_id).await?;
+                progress = true;
+            }
+            if !progress {
+                return Ok(());
+            }
+        }
+    }
+
+    /// Whether something here has not gone out yet.
+    async fn unsent(&self) -> Result<bool, SyncError> {
+        let metas = self.store.metas().await?;
+        let records = self.hub.registry().list().await?;
+        Ok(metas
+            .values()
+            .any(|meta| meta.changed > 0 && !meta.held && (meta.revision > 0 || !meta.deleted))
+            || records
+                .iter()
+                .any(|record| !metas.contains_key(&record.id))
+            || !self
+                .needs
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .is_empty())
+    }
+
+    async fn conflict_views(&self) -> Result<Vec<McpSyncConflict>, SyncError> {
+        let pending = self.store.pending().await?;
+        let records = self.hub.registry().list().await?;
+        Ok(self
+            .store
+            .conflicts()
+            .await?
+            .into_iter()
+            .map(|conflict| {
+                let theirs = match conflict.kind {
+                    McpSyncConflictKind::SameName => conflict
+                        .other_server_id
+                        .as_ref()
+                        .and_then(|other| pending.get(other))
+                        .and_then(|entry| entry.definition.as_ref())
+                        .map(|definition| definition.transport.clone()),
+                    McpSyncConflictKind::ChangedElsewhere => records
+                        .iter()
+                        .find(|record| record.id == conflict.server_id)
+                        .map(|record| stored_view(&record.transport))
+                        .or_else(|| {
+                            pending
+                                .get(&conflict.server_id)
+                                .and_then(|entry| entry.definition.as_ref())
+                                .map(|definition| definition.transport.clone())
+                        }),
+                };
+                McpSyncConflict {
+                    id: conflict.id,
+                    server: conflict.record.name.clone(),
+                    kind: conflict.kind,
+                    mine: stored_view(&conflict.record.transport),
+                    theirs,
+                    at: conflict.created_at,
+                }
+            })
+            .collect())
+    }
+
+    /// Publishes the status again after a change outside a sync.
+    async fn republish(&self) {
+        let mut status = self.sync_status();
+        if let Ok(conflicts) = self.conflict_views().await {
+            status.conflicts = conflicts;
+        }
+        if let Ok(pending) = self.store.pending().await {
+            status.waiting = pending.len() as u32;
+        }
+        self.set_status(status);
+    }
+
+    /// Syncs on its own: [`SYNC_DEBOUNCE`] after a change here, at once when
+    /// another machine's change is announced, every [`SYNC_PERIOD`] as a
+    /// fallback. Offline it backs off.
+    pub async fn run(self: Arc<Self>) {
+        let mut backoff = SYNC_FIRST_BACKOFF;
+        let mut next = tokio::time::Instant::now() + SYNC_DEBOUNCE;
+        loop {
+            tokio::select! {
+                () = self.wake.notified() => {
+                    tokio::time::sleep(SYNC_DEBOUNCE).await;
+                    let _ = tokio::time::timeout(Duration::ZERO, self.wake.notified()).await;
+                }
+                () = self.pull_wake.notified() => {}
+                () = tokio::time::sleep_until(next) => {}
+            }
+            if let Err(error) = self.follow_session().await {
+                tracing::warn!(%error, "could not start MCP sync over for the new session");
+            }
+            if self.current_session().is_none() {
+                next = tokio::time::Instant::now() + SYNC_PERIOD;
+                continue;
+            }
+            let state = self.sync_now().await.state;
+            next = tokio::time::Instant::now()
+                + if state == McpSyncState::Offline {
+                    let wait = backoff;
+                    backoff = (backoff * 2).min(SYNC_MAX_BACKOFF);
+                    wait
+                } else {
+                    backoff = SYNC_FIRST_BACKOFF;
+                    SYNC_PERIOD
+                };
+        }
+    }
+
+    /// Settles a name conflict.
+    async fn resolve_same_name(
+        &self,
+        conflict: &ConflictRow,
+        resolution: McpSyncResolution,
+    ) -> Result<(), HubError> {
+        let local = conflict.server_id.clone();
+        let registry = self.hub.registry();
+        let Some(record) = registry
+            .list()
+            .await?
+            .into_iter()
+            .find(|record| record.id == local)
+        else {
+            self.store.remove_meta(&local).await?;
+            return Ok(());
+        };
+        match resolution {
+            McpSyncResolution::KeepMine => {
+                // This machine's server takes the synced one's place.
+                let Some(other) = conflict.other_server_id.clone() else {
+                    return Err(HubError::Invalid("the synced server is unknown".into()));
+                };
+                let values = self.hub.secret_values(&record)?.unwrap_or_default();
+                let pending = self.store.pending().await?.remove(&other);
+                let held = self.store.meta(&other).await?;
+                let revision = pending
+                    .as_ref()
+                    .map(|entry| entry.revision)
+                    .max(held.as_ref().map(|meta| meta.revision))
+                    .unwrap_or(0);
+                self.hub.remove_synced(&local).await?;
+                let replaced = rekeyed(&record, &other, None);
+                self.hub.put_synced(&replaced, &values).await?;
+                self.store.remove_meta(&local).await?;
+                self.store.remove_pending(&other).await?;
+                self.store
+                    .put_meta(&Meta {
+                        server_id: other,
+                        revision,
+                        version: String::new(),
+                        deleted: false,
+                        changed: 1,
+                        held: false,
+                        from_device: None,
+                    })
+                    .await?;
+            }
+            McpSyncResolution::UseSynced => {
+                self.hub.remove_synced(&local).await?;
+                self.store.remove_meta(&local).await?;
+            }
+            McpSyncResolution::KeepBoth { name } => {
+                let name = names::normalise_server_name(&name);
+                names::validate_server_name(&name)?;
+                if registry.get(&name).await?.is_some() {
+                    return Err(HubError::Conflict(name));
+                }
+                let values = self.hub.secret_values(&record)?.unwrap_or_default();
+                let renamed = ServerRecord {
+                    name,
+                    updated_at: Utc::now(),
+                    ..record.clone()
+                };
+                self.hub.put_synced(&renamed, &values).await?;
+                self.store
+                    .put_meta(&Meta {
+                        server_id: local,
+                        revision: 0,
+                        version: String::new(),
+                        deleted: false,
+                        changed: 1,
+                        held: false,
+                        from_device: None,
+                    })
+                    .await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Settles a "changed elsewhere" conflict.
+    async fn resolve_changed(
+        &self,
+        conflict: &ConflictRow,
+        resolution: McpSyncResolution,
+    ) -> Result<(), HubError> {
+        let secrets = self.hub.secrets();
+        let kept = &conflict.record;
+        let kind = secret_kind(&kept.transport);
+        let mut values = BTreeMap::new();
+        for secret in kept.transport.secrets() {
+            if let Some(value) = secrets.get(&secret.secret_id)? {
+                values.insert(format!("{kind}/{}", secret.name), value);
+            }
+        }
+        match resolution {
+            McpSyncResolution::UseSynced => {}
+            McpSyncResolution::KeepMine => {
+                let registry = self.hub.registry();
+                if let Some(other) = registry.get(&kept.name).await?
+                    && other.id != conflict.server_id
+                {
+                    return Err(HubError::Conflict(kept.name.clone()));
+                }
+                let restored = ServerRecord {
+                    updated_at: Utc::now(),
+                    ..rekeyed(kept, &conflict.server_id, None)
+                };
+                self.hub.put_synced(&restored, &values).await?;
+                let meta = self.store.meta(&conflict.server_id).await?;
+                let pending = self.store.pending().await?.remove(&conflict.server_id);
+                let revision = meta
+                    .as_ref()
+                    .map(|meta| meta.revision)
+                    .max(pending.as_ref().map(|entry| entry.revision))
+                    .unwrap_or(0);
+                self.store.remove_pending(&conflict.server_id).await?;
+                self.store
+                    .put_meta(&Meta {
+                        server_id: conflict.server_id.clone(),
+                        revision,
+                        version: String::new(),
+                        deleted: false,
+                        changed: meta.map_or(1, |meta| meta.changed + 1),
+                        held: false,
+                        from_device: None,
+                    })
+                    .await?;
+            }
+            McpSyncResolution::KeepBoth { name } => {
+                let name = names::normalise_server_name(&name);
+                names::validate_server_name(&name)?;
+                if self.hub.registry().get(&name).await?.is_some() {
+                    return Err(HubError::Conflict(name));
+                }
+                let id = format!("srv_{}", uuid::Uuid::now_v7());
+                let copy = ServerRecord {
+                    name,
+                    created_at: Utc::now(),
+                    updated_at: Utc::now(),
+                    ..rekeyed(kept, &id, None)
+                };
+                self.hub.put_synced(&copy, &values).await?;
+                self.store.mark_changed(&id, false).await?;
+            }
+        }
+        for secret in kept.transport.secrets() {
+            secrets.delete(&secret.secret_id)?;
+        }
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl SyncHook for McpSync {
+    async fn local_change(&self, server_id: &str) {
+        let removed = !self
+            .hub
+            .registry()
+            .list()
+            .await
+            .map(|records| records.iter().any(|record| record.id == server_id))
+            .unwrap_or(true);
+        if let Err(error) = self.store.mark_changed(server_id, removed).await {
+            tracing::warn!(%error, "could not record an MCP change for sync");
+        }
+        self.wake.notify_one();
+    }
+
+    async fn annotate(&self, views: &mut Vec<McpServerView>) {
+        let (Ok(metas), Ok(pending)) = (self.store.metas().await, self.store.pending().await)
+        else {
+            return;
+        };
+        let names = self
+            .names
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        let me = self
+            .me
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        let from = |device: Option<&String>| {
+            device
+                .filter(|device| me.as_ref() != Some(*device))
+                .and_then(|device| names.get(device).cloned())
+        };
+        for view in views.iter_mut() {
+            let meta = metas.get(&view.id);
+            let waiting = pending.contains_key(&view.id);
+            if meta.is_none() && !waiting {
+                continue;
+            }
+            view.sync = Some(McpServerSync {
+                from_machine: from(meta.and_then(|meta| meta.from_device.as_ref())),
+                waiting,
+            });
+        }
+        for (server_id, entry) in &pending {
+            let Some(definition) = &entry.definition else {
+                continue;
+            };
+            if views
+                .iter()
+                .any(|view| view.id == *server_id || view.name == definition.name)
+            {
+                continue;
+            }
+            views.push(McpServerView {
+                id: server_id.clone(),
+                name: definition.name.clone(),
+                transport: definition.transport.clone(),
+                tags: definition.tags.clone(),
+                enabled: definition.enabled.clone(),
+                status: McpServerStatusKind::Waiting,
+                tool_count: 0,
+                last_error: None,
+                runs_on: None,
+                shared_to: Vec::new(),
+                imported_from: None,
+                updated_at: entry.updated_at,
+                sync: Some(McpServerSync {
+                    from_machine: from(entry.updated_by.as_ref()),
+                    waiting: true,
+                }),
+            });
+        }
+    }
+
+    async fn status(&self) -> McpSyncStatus {
+        let mut status = self.sync_status();
+        if let Ok(conflicts) = self.conflict_views().await {
+            status.conflicts = conflicts;
+        }
+        status
+    }
+
+    async fn resolve(
+        &self,
+        conflict_id: &str,
+        resolution: McpSyncResolution,
+    ) -> Result<(), HubError> {
+        {
+            let _edit = self.hub.edit_lock().await;
+            let conflict = self
+                .store
+                .conflicts()
+                .await?
+                .into_iter()
+                .find(|conflict| conflict.id == conflict_id)
+                .ok_or_else(|| HubError::NotFound(conflict_id.to_owned()))?;
+            match conflict.kind {
+                McpSyncConflictKind::SameName => {
+                    self.resolve_same_name(&conflict, resolution).await?;
+                }
+                McpSyncConflictKind::ChangedElsewhere => {
+                    self.resolve_changed(&conflict, resolution).await?;
+                }
+            }
+            self.store.remove_conflict(conflict_id).await?;
+        }
+        self.republish().await;
+        self.wake.notify_one();
+        Ok(())
+    }
+}
+
+/// Step 2, without any lock: only the network. The push goes out when there
+/// is something to send, then the pull, each only while the switch has not
+/// moved since the read.
+async fn exchange(
+    api: &dyn McpSyncApi,
+    session: &str,
+    prepared: &Prepared,
+    revision: Option<i64>,
+    still_on: &(dyn Fn() -> bool + Sync),
+) -> Result<Exchanged, SyncError> {
+    let go = || {
+        if still_on() {
+            Ok(())
+        } else {
+            Err(SyncError::Off)
+        }
+    };
+    let push = if prepared.entries.is_empty() && prepared.packets.is_empty() {
+        None
+    } else {
+        let request = McpSyncPush {
+            entries: prepared.entries.clone(),
+            packets: prepared.packets.clone(),
+        };
+        go()?;
+        Some(api.push(session, request, revision).await?)
+    };
+    let pull = match go() {
+        Ok(()) => {
+            api.pull(
+                session,
+                McpSyncPull {
+                    since: prepared.cursor.clone(),
+                    waiting: prepared.waiting.clone(),
+                },
+            )
+            .await
+        }
+        Err(stopped) => Err(stopped),
+    };
+    match pull {
+        Ok(pull) => Ok(Exchanged {
+            push,
+            pull: Some(pull),
+            pull_stopped: None,
+        }),
+        // The relay took the push: it is still recorded.
+        Err(stopped) if push.is_some() => Ok(Exchanged {
+            push,
+            pull: None,
+            pull_stopped: Some(stopped),
+        }),
+        Err(stopped) => Err(stopped),
+    }
+}
+
+fn off(before: &McpSyncStatus) -> McpSyncStatus {
+    McpSyncStatus {
+        state: McpSyncState::Off,
+        message: None,
+        ..before.clone()
+    }
+}
+
+fn signed_out(before: &McpSyncStatus) -> McpSyncStatus {
+    McpSyncStatus {
+        state: McpSyncState::SignedOut,
+        message: None,
+        ..before.clone()
+    }
+}
+
+fn failed(before: &McpSyncStatus, error: &SyncError) -> McpSyncStatus {
+    McpSyncStatus {
+        state: McpSyncState::Offline,
+        message: Some(error.to_string()),
+        ..before.clone()
+    }
+}

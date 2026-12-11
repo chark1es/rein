@@ -41,6 +41,8 @@ pub mod secrets;
 pub mod server;
 pub mod session;
 pub mod sharing;
+pub mod sync;
+pub mod sync_store;
 pub mod types;
 pub mod upstream;
 

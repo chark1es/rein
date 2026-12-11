@@ -1,0 +1,379 @@
+//! MCP sync's own state in `mcp.db` (ADR-136).
+//!
+//! Beside the registry (what this machine runs) sync keeps, per server:
+//!
+//! - `mcp_sync_meta`: the revision and version this machine holds as
+//!   synced, the machine that wrote it, whether the person changed it here
+//!   since (`changed`, a counter every local change bumps), and whether it
+//!   is held back by a name conflict (`held`). A removed server keeps its
+//!   row as a tombstone.
+//! - `mcp_sync_pending`: another machine's definition this machine has not
+//!   applied yet, because its secrets have not arrived, a local change is
+//!   still out, or its name is still taken here.
+//! - `mcp_sync_conflicts`: what waits for the person.
+//! - `mcp_sync_state`: the Connect session all of it belongs to, the pull
+//!   cursor and the machine keys pinned so far.
+//!
+//! No secret value is ever written here: a conflict that keeps this
+//! machine's values stores them in the secret store under its own ids.
+
+use std::collections::BTreeMap;
+
+use chrono::{DateTime, Utc};
+use rein_protocol::{McpSyncConflictKind, McpSyncEntry};
+use sqlx::{Row, SqlitePool};
+
+use crate::registry::{RegistryError, ServerRecord};
+
+/// What sync holds of one server.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Meta {
+    /// Server id.
+    pub server_id: String,
+    /// The revision this machine holds as synced; 0 when never synced.
+    pub revision: i64,
+    /// The version at that revision.
+    pub version: String,
+    /// Removed (a tombstone).
+    pub deleted: bool,
+    /// Bumped by every change the person makes here; 0 when nothing is
+    /// waiting to go out.
+    pub changed: i64,
+    /// Kept back from sync by a name conflict until the person settles it.
+    pub held: bool,
+    /// The connect device that wrote the revision held.
+    pub from_device: Option<String>,
+}
+
+/// One conflict row.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ConflictRow {
+    /// Id.
+    pub id: String,
+    /// The server it is about.
+    pub server_id: String,
+    /// What happened.
+    pub kind: McpSyncConflictKind,
+    /// This computer's version (its secret ids point at where its values
+    /// are kept).
+    pub record: ServerRecord,
+    /// The synced server with the same name, for a name conflict.
+    pub other_server_id: Option<String>,
+    /// When it was found.
+    pub created_at: DateTime<Utc>,
+}
+
+/// MCP sync's tables.
+#[derive(Clone)]
+pub struct SyncStore {
+    pool: SqlitePool,
+}
+
+const OWNER: &str = "owner";
+const CURSOR: &str = "cursor";
+const PINS: &str = "pins";
+
+impl SyncStore {
+    /// Opens the tables in the registry's database.
+    pub async fn open(pool: SqlitePool) -> Result<Self, RegistryError> {
+        for statement in [
+            "CREATE TABLE IF NOT EXISTS mcp_sync_meta (\
+                server_id TEXT PRIMARY KEY NOT NULL,\
+                revision INTEGER NOT NULL DEFAULT 0,\
+                version TEXT NOT NULL DEFAULT '',\
+                deleted INTEGER NOT NULL DEFAULT 0,\
+                changed INTEGER NOT NULL DEFAULT 0,\
+                held INTEGER NOT NULL DEFAULT 0,\
+                from_device TEXT\
+            )",
+            "CREATE TABLE IF NOT EXISTS mcp_sync_pending (\
+                server_id TEXT PRIMARY KEY NOT NULL,\
+                entry TEXT NOT NULL\
+            )",
+            "CREATE TABLE IF NOT EXISTS mcp_sync_conflicts (\
+                id TEXT PRIMARY KEY NOT NULL,\
+                server_id TEXT NOT NULL,\
+                kind TEXT NOT NULL,\
+                record TEXT NOT NULL,\
+                other_server_id TEXT,\
+                created_at TEXT NOT NULL\
+            )",
+            "CREATE TABLE IF NOT EXISTS mcp_sync_state (\
+                key TEXT PRIMARY KEY NOT NULL,\
+                value TEXT NOT NULL\
+            )",
+        ] {
+            sqlx::query(statement).execute(&pool).await?;
+        }
+        Ok(Self { pool })
+    }
+
+    async fn state(&self, key: &str) -> Result<Option<String>, RegistryError> {
+        Ok(
+            sqlx::query_scalar("SELECT value FROM mcp_sync_state WHERE key = ?")
+                .bind(key)
+                .fetch_optional(&self.pool)
+                .await?,
+        )
+    }
+
+    async fn set_state(&self, key: &str, value: &str) -> Result<(), RegistryError> {
+        sqlx::query(
+            "INSERT INTO mcp_sync_state (key, value) VALUES (?, ?) \
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        )
+        .bind(key)
+        .bind(value)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// The Connect session the state belongs to.
+    pub async fn owner(&self) -> Result<Option<String>, RegistryError> {
+        self.state(OWNER).await
+    }
+
+    /// Makes all sync state belong to `session`, starting it over when it
+    /// belonged to another one (or to none: state from before sessions were
+    /// recorded is never adopted). Everything kept for the last session
+    /// goes: the cursor, the pinned keys, what is held as synced, what
+    /// waited, and the name conflicts. A conflict that keeps this machine's
+    /// own edit stays: it is this machine's data, not the account's.
+    /// Returns whether it started over.
+    pub async fn follow(&self, session: Option<&str>) -> Result<bool, RegistryError> {
+        if self.owner().await?.as_deref() == session && session.is_some() {
+            return Ok(false);
+        }
+        let mut tx = self.pool.begin().await?;
+        sqlx::query("DELETE FROM mcp_sync_meta")
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("DELETE FROM mcp_sync_pending")
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("DELETE FROM mcp_sync_conflicts WHERE kind = 'same_name'")
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("DELETE FROM mcp_sync_state")
+            .execute(&mut *tx)
+            .await?;
+        if let Some(session) = session {
+            sqlx::query("INSERT INTO mcp_sync_state (key, value) VALUES (?, ?)")
+                .bind(OWNER)
+                .bind(session)
+                .execute(&mut *tx)
+                .await?;
+        }
+        tx.commit().await?;
+        Ok(true)
+    }
+
+    /// The pull cursor.
+    pub async fn cursor(&self) -> Result<Option<String>, RegistryError> {
+        self.state(CURSOR).await
+    }
+
+    /// Moves the pull cursor.
+    pub async fn set_cursor(&self, cursor: &str) -> Result<(), RegistryError> {
+        self.set_state(CURSOR, cursor).await
+    }
+
+    /// Machine keys pinned so far: connect device id to X25519 key.
+    pub async fn pins(&self) -> Result<BTreeMap<String, String>, RegistryError> {
+        Ok(self
+            .state(PINS)
+            .await?
+            .and_then(|json| serde_json::from_str(&json).ok())
+            .unwrap_or_default())
+    }
+
+    /// Replaces the pinned keys.
+    pub async fn set_pins(&self, pins: &BTreeMap<String, String>) -> Result<(), RegistryError> {
+        self.set_state(PINS, &serde_json::to_string(pins)?).await
+    }
+
+    fn meta_of(row: &sqlx::sqlite::SqliteRow) -> Result<Meta, RegistryError> {
+        Ok(Meta {
+            server_id: row.try_get("server_id")?,
+            revision: row.try_get("revision")?,
+            version: row.try_get("version")?,
+            deleted: row.try_get::<i64, _>("deleted")? != 0,
+            changed: row.try_get("changed")?,
+            held: row.try_get::<i64, _>("held")? != 0,
+            from_device: row.try_get("from_device")?,
+        })
+    }
+
+    /// Every server's sync row, by id.
+    pub async fn metas(&self) -> Result<BTreeMap<String, Meta>, RegistryError> {
+        let rows = sqlx::query("SELECT * FROM mcp_sync_meta")
+            .fetch_all(&self.pool)
+            .await?;
+        rows.iter()
+            .map(|row| Self::meta_of(row).map(|meta| (meta.server_id.clone(), meta)))
+            .collect()
+    }
+
+    /// One server's sync row.
+    pub async fn meta(&self, server_id: &str) -> Result<Option<Meta>, RegistryError> {
+        let row = sqlx::query("SELECT * FROM mcp_sync_meta WHERE server_id = ?")
+            .bind(server_id)
+            .fetch_optional(&self.pool)
+            .await?;
+        row.as_ref().map(Self::meta_of).transpose()
+    }
+
+    /// Writes one server's sync row.
+    pub async fn put_meta(&self, meta: &Meta) -> Result<(), RegistryError> {
+        sqlx::query(
+            "INSERT INTO mcp_sync_meta \
+                (server_id, revision, version, deleted, changed, held, from_device) \
+             VALUES (?, ?, ?, ?, ?, ?, ?) \
+             ON CONFLICT(server_id) DO UPDATE SET revision = excluded.revision, \
+                version = excluded.version, deleted = excluded.deleted, \
+                changed = excluded.changed, held = excluded.held, \
+                from_device = excluded.from_device",
+        )
+        .bind(&meta.server_id)
+        .bind(meta.revision)
+        .bind(&meta.version)
+        .bind(i64::from(meta.deleted))
+        .bind(meta.changed)
+        .bind(i64::from(meta.held))
+        .bind(&meta.from_device)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Drops one server's sync row.
+    pub async fn remove_meta(&self, server_id: &str) -> Result<(), RegistryError> {
+        sqlx::query("DELETE FROM mcp_sync_meta WHERE server_id = ?")
+            .bind(server_id)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    /// The person changed this server here: it goes out with the next
+    /// sync. A server never synced and now removed leaves nothing behind.
+    pub async fn mark_changed(&self, server_id: &str, removed: bool) -> Result<(), RegistryError> {
+        let meta = self.meta(server_id).await?;
+        match meta {
+            None if removed => Ok(()),
+            Some(meta) if removed && meta.revision == 0 => self.remove_meta(server_id).await,
+            None => {
+                self.put_meta(&Meta {
+                    server_id: server_id.to_owned(),
+                    revision: 0,
+                    version: String::new(),
+                    deleted: false,
+                    changed: 1,
+                    held: false,
+                    from_device: None,
+                })
+                .await
+            }
+            Some(meta) => {
+                self.put_meta(&Meta {
+                    deleted: removed,
+                    changed: meta.changed + 1,
+                    ..meta
+                })
+                .await
+            }
+        }
+    }
+
+    /// Every definition waiting to be applied.
+    pub async fn pending(&self) -> Result<BTreeMap<String, McpSyncEntry>, RegistryError> {
+        let rows = sqlx::query("SELECT entry FROM mcp_sync_pending")
+            .fetch_all(&self.pool)
+            .await?;
+        let mut out = BTreeMap::new();
+        for row in rows {
+            let entry: McpSyncEntry = serde_json::from_str(&row.try_get::<String, _>("entry")?)?;
+            out.insert(entry.server_id.clone(), entry);
+        }
+        Ok(out)
+    }
+
+    /// Keeps another machine's definition until it can be applied.
+    pub async fn put_pending(&self, entry: &McpSyncEntry) -> Result<(), RegistryError> {
+        sqlx::query(
+            "INSERT INTO mcp_sync_pending (server_id, entry) VALUES (?, ?) \
+             ON CONFLICT(server_id) DO UPDATE SET entry = excluded.entry",
+        )
+        .bind(&entry.server_id)
+        .bind(serde_json::to_string(entry)?)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Forgets a waiting definition.
+    pub async fn remove_pending(&self, server_id: &str) -> Result<(), RegistryError> {
+        sqlx::query("DELETE FROM mcp_sync_pending WHERE server_id = ?")
+            .bind(server_id)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    /// Every open conflict, newest first.
+    pub async fn conflicts(&self) -> Result<Vec<ConflictRow>, RegistryError> {
+        let rows = sqlx::query("SELECT * FROM mcp_sync_conflicts ORDER BY created_at DESC, id")
+            .fetch_all(&self.pool)
+            .await?;
+        rows.iter()
+            .map(|row| {
+                let kind = match row.try_get::<String, _>("kind")?.as_str() {
+                    "same_name" => McpSyncConflictKind::SameName,
+                    _ => McpSyncConflictKind::ChangedElsewhere,
+                };
+                Ok(ConflictRow {
+                    id: row.try_get("id")?,
+                    server_id: row.try_get("server_id")?,
+                    kind,
+                    record: serde_json::from_str(&row.try_get::<String, _>("record")?)?,
+                    other_server_id: row.try_get("other_server_id")?,
+                    created_at: row.try_get("created_at")?,
+                })
+            })
+            .collect()
+    }
+
+    /// Records a conflict.
+    pub async fn put_conflict(&self, conflict: &ConflictRow) -> Result<(), RegistryError> {
+        let kind = match conflict.kind {
+            McpSyncConflictKind::SameName => "same_name",
+            McpSyncConflictKind::ChangedElsewhere => "changed_elsewhere",
+        };
+        sqlx::query(
+            "INSERT INTO mcp_sync_conflicts \
+                (id, server_id, kind, record, other_server_id, created_at) \
+             VALUES (?, ?, ?, ?, ?, ?) \
+             ON CONFLICT(id) DO UPDATE SET record = excluded.record, \
+                other_server_id = excluded.other_server_id",
+        )
+        .bind(&conflict.id)
+        .bind(&conflict.server_id)
+        .bind(kind)
+        .bind(serde_json::to_string(&conflict.record)?)
+        .bind(&conflict.other_server_id)
+        .bind(conflict.created_at)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Settles a conflict.
+    pub async fn remove_conflict(&self, id: &str) -> Result<(), RegistryError> {
+        sqlx::query("DELETE FROM mcp_sync_conflicts WHERE id = ?")
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+}

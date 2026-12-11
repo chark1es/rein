@@ -352,6 +352,12 @@ impl SqliteRegistry {
         Ok(())
     }
 
+    /// The connection pool, for MCP sync's own tables in the same file
+    /// (ADR-136).
+    pub fn pool(&self) -> SqlitePool {
+        self.pool.clone()
+    }
+
     /// Closes the connection pool (tests).
     pub async fn close(self) {
         self.pool.close().await;
