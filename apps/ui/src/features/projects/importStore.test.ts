@@ -3,11 +3,19 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { ImportProject, ImportScan } from "@/gen";
 
 const { request } = vi.hoisted(() => ({ request: vi.fn() }));
+// Each computer's own client; one not listed answers through `request`.
+const clients = vi.hoisted(
+  () => ({}) as Record<string, { request: (...args: unknown[]) => unknown }>,
+);
 const { loadProjects } = vi.hoisted(() => ({ loadProjects: vi.fn() }));
 const local = vi.hoisted(() => ({ host: "host_local" as string | null }));
 
 vi.mock("@/lib/store/appStore", () => ({
-  machineRef: (key?: string | null) => ({ machine: key ?? "local", client: { request } }),
+  machineRef: (key?: string | null) => ({
+    machine: key ?? "local",
+    client: clients[key ?? "local"] ?? { request },
+  }),
+  frontMachine: () => "local",
   getState: () => ({ localHostId: local.host }),
   sliceFor: () => ({ localHostId: local.host }),
   pushToast: vi.fn(),
@@ -77,6 +85,7 @@ beforeEach(() => {
   resetImportStoreForTests();
   request.mockReset();
   loadProjects.mockReset();
+  for (const key of Object.keys(clients)) delete clients[key];
 });
 
 describe("import discovery", () => {
@@ -144,6 +153,7 @@ describe("import discovery", () => {
 describe("import progress", () => {
   it("starts the selected projects and tracks the run", async () => {
     resetImportStoreForTests({
+      machine: "local",
       scan: scan(),
       selected: ["path:/home/me/api"],
     });
@@ -193,6 +203,7 @@ describe("import progress", () => {
   });
 
   it("refreshes the list when a run finishes", async () => {
+    resetImportStoreForTests({ machine: "local" });
     request.mockResolvedValue({ type: "session_imports", scan: scan() });
     applyImportEvent({
       import_id: "imp_1",
@@ -223,7 +234,7 @@ describe("import progress", () => {
       finished_at: "2026-11-20T10:00:02Z",
     });
     // Forced: a list asked before the import ended would miss its projects.
-    await vi.waitFor(() => expect(loadProjects).toHaveBeenCalledWith(undefined, { force: true }));
+    await vi.waitFor(() => expect(loadProjects).toHaveBeenCalledWith("local", { force: true }));
     expect(getImportState().progress?.running).toBe(false);
   });
 
@@ -267,5 +278,121 @@ describe("import progress", () => {
     expect(getImportState().scan?.warnings).toEqual([
       "api holds more than 4 GiB of transcripts; older conversations were not scanned.",
     ]);
+  });
+});
+
+describe("import on the dialog's computer (ADR-134)", () => {
+  function deferred<T>() {
+    let resolve!: (value: T) => void;
+    const promise = new Promise<T>((done) => {
+      resolve = done;
+    });
+    return { promise, resolve };
+  }
+
+  it("reads the newly chosen computer's sessions, drops the slower one's answer and imports there", async () => {
+    const macScan = deferred<unknown>();
+    const mac = vi.fn().mockReturnValueOnce(macScan.promise);
+    const studioScan = scan();
+    studioScan.projects = [
+      project({ key: "path:/srv/studio-api", path: "/srv/studio-api", name: "studio-api" }),
+    ];
+    const studio = vi
+      .fn()
+      .mockResolvedValueOnce({ type: "session_imports", scan: studioScan })
+      .mockResolvedValueOnce({ type: "session_import_status", progress: null });
+    clients.mac = { request: mac };
+    clients.studio = { request: studio };
+
+    // Import opened on the Mac; the dialog moves to the Studio before it answers.
+    const onMac = loadImportScan("mac");
+    expect(getImportState().machine).toBe("mac");
+    await loadImportScan("studio");
+    expect(getImportState().machine).toBe("studio");
+    expect(getImportState().selected).toEqual(["path:/srv/studio-api"]);
+
+    // The Mac's late answer belongs to a scan the Studio's superseded.
+    macScan.resolve({ type: "session_imports", scan: scan() });
+    await onMac;
+    expect(getImportState().scan?.projects.map((entry) => entry.name)).toEqual(["studio-api"]);
+    expect(getImportState().selected).toEqual(["path:/srv/studio-api"]);
+    expect(mac).toHaveBeenCalledTimes(1);
+
+    studio.mockResolvedValueOnce({
+      type: "session_import_status",
+      progress: {
+        import_id: "imp_s",
+        running: true,
+        projects_done: 0,
+        projects_total: 1,
+        conversations_done: 0,
+        conversations_total: 4,
+        imported: 0,
+        skipped: 0,
+        failed: 0,
+        current_project: "studio-api",
+        warnings: [],
+        finished_at: null,
+      },
+    });
+    await startImport("studio");
+    expect(studio).toHaveBeenLastCalledWith({
+      type: "import_sessions",
+      host: "host_local",
+      projects: ["path:/srv/studio-api"],
+    });
+    expect(mac).toHaveBeenCalledTimes(1);
+    expect(getImportState().progress?.import_id).toBe("imp_s");
+  });
+
+  it("clears one computer's selection and run when the dialog moves to another", async () => {
+    resetImportStoreForTests({
+      machine: "mac",
+      scan: scan(),
+      selected: ["path:/home/me/api"],
+    });
+    clients.studio = { request: vi.fn(() => new Promise(() => {})) };
+    void loadImportScan("studio");
+    expect(getImportState()).toMatchObject({
+      machine: "studio",
+      scan: null,
+      selected: [],
+      progress: null,
+    });
+  });
+
+  it("imports nothing when the selection shown is another computer's", async () => {
+    resetImportStoreForTests({
+      machine: "mac",
+      scan: scan(),
+      selected: ["path:/home/me/api"],
+    });
+    const studio = vi.fn();
+    clients.studio = { request: studio };
+    await startImport("studio");
+    expect(studio).not.toHaveBeenCalled();
+    expect(request).not.toHaveBeenCalled();
+  });
+
+  it("ignores another computer's progress frames", () => {
+    resetImportStoreForTests({ machine: "studio" });
+    applyImportEvent(
+      {
+        import_id: "imp_mac",
+        running: true,
+        projects_done: 0,
+        projects_total: 1,
+        conversations_done: 1,
+        conversations_total: 2,
+        imported: 1,
+        skipped: 0,
+        failed: 0,
+        current_project: "api",
+        warnings: [],
+        finished_at: null,
+      },
+      "mac",
+    );
+    expect(getImportState().progress).toBeNull();
   });
 });

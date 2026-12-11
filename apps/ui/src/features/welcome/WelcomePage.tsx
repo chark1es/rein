@@ -23,7 +23,7 @@ import type { HarnessSetupInfo, HarnessSignInPrompt } from "@/gen";
 import { useNow } from "@/hooks/use-now";
 import { harnessLabel } from "@/lib/entities";
 import { openExternalUrl } from "@/lib/platform/openExternal";
-import { navigate, useApp } from "@/lib/store/appStore";
+import { frontMachine, navigate, useApp } from "@/lib/store/appStore";
 import { markWelcomeSeen, PHONE_RELEASES_URL, webAppUrl } from "./welcome";
 import {
   cancelHarnessSetup,
@@ -479,11 +479,13 @@ function PhoneSection() {
 
 function ProjectsSection() {
   const { t } = useTranslation("welcome");
+  // The computer in front's saved conversations (ADR-134).
+  const machine = useApp((state) => frontMachine(state));
   return (
     <section className="q-group" aria-labelledby="welcome-projects">
       <h2 id="welcome-projects">{t("projects.title")}</h2>
       <p className="desc">{t("projects.lead")}</p>
-      <ImportPanel />
+      <ImportPanel machine={machine} />
     </section>
   );
 }

@@ -14,7 +14,15 @@ import type { ProjectClone } from "@/gen";
 // Starts i18n with the English catalogue, as main.tsx does in the app.
 import "@/lib/i18n";
 
-const appState = {
+const appState: {
+  ui: { addProjectOpen: boolean };
+  focus: string | null;
+  elsewhere: Record<string, unknown>;
+  machines: Record<string, { name: string }>;
+  localHostId: string;
+  hosts: Record<string, { name: string }>;
+  connection: { status: string };
+} = {
   ui: { addProjectOpen: true },
   // One computer: the dialog names its host and offers no computer choice.
   focus: null,
@@ -25,7 +33,13 @@ const appState = {
   connection: { status: "online" },
 };
 
-const importState = {
+const importState: {
+  machine: string | null;
+  selected: string[];
+  starting: boolean;
+  progress: unknown;
+} = {
+  machine: "local",
   selected: ["path:/code/api"],
   starting: true,
   progress: {
@@ -103,6 +117,12 @@ vi.mock("@/lib/store/appStore", () => ({
   pushToast: vi.fn(),
   getState: () => appState,
   getClient: vi.fn(),
+  connectedMachines: (state: typeof appState) => [
+    ...(state.focus ? [state.focus] : []),
+    ...Object.keys(state.elsewhere),
+  ],
+  sliceFor: () => ({ connection: { status: "online" } }),
+  moveFrontNow: vi.fn(),
 }));
 
 const projectsStore = vi.hoisted(() => ({
@@ -134,9 +154,13 @@ vi.mock("./importStore", () => ({
   useImportState: (selector: (state: typeof importState) => unknown) => selector(importState),
 }));
 
+const importPanel = vi.hoisted(() => ({ submitImport: vi.fn(async (_machine: string) => {}) }));
+
 vi.mock("./ImportPanel", () => ({
-  ImportPanel: () => <div data-testid="import-panel" />,
-  submitImport: vi.fn(),
+  ImportPanel: ({ machine }: { machine: string }) => (
+    <div data-testid="import-panel" data-machine={machine} />
+  ),
+  submitImport: importPanel.submitImport,
 }));
 
 import {
@@ -166,6 +190,38 @@ describe("AddProjectDialog", () => {
     expect(screen.getByTestId("import-panel")).toBeDefined();
     expect(screen.getByRole("button", { name: "Importing…" })).toBeDefined();
     expect(document.querySelector(".animate-spin")).toBeNull();
+  });
+
+  it("imports on the dialog's computer and counts no other computer's selection (ADR-134)", async () => {
+    const before = { ...importState };
+    const beforeApp = { ...appState };
+    Object.assign(appState, {
+      focus: "mac",
+      elsewhere: { studio: {} },
+      machines: { mac: { name: "Mac" }, studio: { name: "Studio" } },
+    });
+    Object.assign(importState, { machine: "mac", starting: false, progress: null });
+    try {
+      const view = render(<AddProjectDialog />);
+      fireEvent.click(screen.getByRole("radio", { name: /Import/ }));
+      expect(screen.getByTestId("import-panel").dataset.machine).toBe("mac");
+      fireEvent.click(screen.getByRole("button", { name: "Import 1 project" }));
+      await waitFor(() => expect(importPanel.submitImport).toHaveBeenCalledWith("mac"));
+
+      // The dialog moves to the Studio: its pane reads the Studio, and the
+      // Mac's checked project is not the Studio's to import.
+      importPanel.submitImport.mockClear();
+      appState.focus = "studio";
+      view.rerender(<AddProjectDialog />);
+      expect(screen.getByTestId("import-panel").dataset.machine).toBe("studio");
+      const button = screen.getByRole("button", { name: "Import" }) as HTMLButtonElement;
+      expect(button.disabled).toBe(true);
+      fireEvent.click(button);
+      expect(importPanel.submitImport).not.toHaveBeenCalled();
+    } finally {
+      Object.assign(importState, before);
+      Object.assign(appState, beforeApp);
+    }
   });
 });
 

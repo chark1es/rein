@@ -10,7 +10,8 @@ import { useEffect } from "react";
 import { useTranslation } from "react-i18next";
 
 import { LoadingState, Skeleton } from "@/components/ui/skeleton";
-import { onImportFrame } from "@/lib/client/frames";
+import { frameMachine, onImportFrame } from "@/lib/client/frames";
+import type { MachineKey } from "@/lib/store/machines";
 import { cn } from "@/lib/utils";
 import {
   applyImportEvent,
@@ -26,19 +27,33 @@ import {
 } from "./importStore";
 import { shortPath } from "./store";
 
-export function ImportPanel() {
+const NONE: string[] = [];
+
+/**
+ * Computer `machine`'s saved conversations (ADR-134): the Add project
+ * dialog's. Choosing another computer there reads that one's scan; until it
+ * answers nothing of the previous computer's shows here.
+ */
+export function ImportPanel({ machine }: { machine: MachineKey }) {
   const { t } = useTranslation("dialogs");
-  const scan = useImportState((state) => state.scan);
-  const loading = useImportState((state) => state.loading);
-  const error = useImportState((state) => state.error);
-  const selected = useImportState((state) => state.selected);
+  const own = useImportState((state) => state.machine === machine);
+  const scan = useImportState((state) => (own ? state.scan : null));
+  const loading = useImportState((state) => !own || state.loading);
+  const error = useImportState((state) => (own ? state.error : null));
+  const selected = useImportState((state) => (own ? state.selected : NONE));
   const reviewAll = useImportState((state) => state.reviewAll);
-  const progress = useImportState((state) => state.progress);
+  const progress = useImportState((state) => (own ? state.progress : null));
 
   useEffect(() => {
-    void loadImportScan();
-  }, []);
-  useEffect(() => onImportFrame((event) => applyImportEvent(event.progress)), []);
+    void loadImportScan(machine);
+  }, [machine]);
+  useEffect(
+    () =>
+      onImportFrame((event, source) =>
+        applyImportEvent(event.progress, frameMachine(source, machine)),
+      ),
+    [machine],
+  );
 
   const projects = visibleProjects(scan, reviewAll);
   const groups = [
@@ -220,7 +235,7 @@ export function ImportPanel() {
   );
 }
 
-/** Whether the dialog's primary button should run an import. */
-export async function submitImport(): Promise<void> {
-  await startImport();
+/** Runs the checked imports on computer `machine`, the dialog's. */
+export async function submitImport(machine: MachineKey): Promise<void> {
+  await startImport(machine);
 }

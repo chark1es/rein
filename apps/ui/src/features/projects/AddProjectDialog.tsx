@@ -38,7 +38,7 @@ import {
   sliceFor,
   useApp,
 } from "@/lib/store/appStore";
-import type { MachineKey } from "@/lib/store/machines";
+import { LOCAL_MACHINE, type MachineKey } from "@/lib/store/machines";
 import { cn } from "@/lib/utils";
 import { CloneProgress } from "./CloneProgress";
 import {
@@ -267,9 +267,17 @@ export function AddProjectDialog() {
   const [folderName, setFolderName] = useState("");
   const [busy, setBusy] = useState(false);
   const [problem, setProblem] = useState<string | null>(null);
-  const importSelected = useImportState((state) => state.selected.length);
-  const importStarting = useImportState((state) => state.starting);
-  const importRunning = useImportState((state) => state.progress?.running ?? false);
+  // The import pane's selection and run are the dialog's computer's only.
+  const importMachine = focus ?? LOCAL_MACHINE;
+  const importSelected = useImportState((state) =>
+    state.machine === importMachine ? state.selected.length : 0,
+  );
+  const importStarting = useImportState(
+    (state) => state.machine === importMachine && state.starting,
+  );
+  const importRunning = useImportState(
+    (state) => state.machine === importMachine && (state.progress?.running ?? false),
+  );
   const [advanced, setAdvanced] = useState(false);
   const browser = useFolderBrowser(open, focus);
   const managedRoot = useClones((state) => state.settings?.managed_root ?? null);
@@ -375,7 +383,7 @@ export function AddProjectDialog() {
   const submit = async () => {
     if (mode === "import") {
       if (!ready) return;
-      await submitImport();
+      await submitImport(importMachine);
       return;
     }
     if (mode === "clone") {
@@ -504,7 +512,7 @@ export function AddProjectDialog() {
           )}
 
           {mode === "import" ? (
-            <ImportPanel />
+            <ImportPanel machine={importMachine} />
           ) : showingClone && watched ? (
             <CloneProgress clone={watched} home={home} />
           ) : mode === "clone" ? (

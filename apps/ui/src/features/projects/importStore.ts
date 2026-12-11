@@ -12,7 +12,14 @@ import type { ClientRequest, ImportProgress, ImportScan, ProtoError, ResponseBod
 import { clientProto, errorWords, toProtoError } from "@/lib/client/errors";
 import { i18n } from "@/lib/i18n";
 import { joinSentences } from "@/lib/i18n/sentences";
-import { getState, type MachineRef, machineRef, pushToast, sliceFor } from "@/lib/store/appStore";
+import {
+  frontMachine,
+  getState,
+  type MachineRef,
+  machineRef,
+  pushToast,
+  sliceFor,
+} from "@/lib/store/appStore";
 import type { MachineKey } from "@/lib/store/machines";
 import { loadProjects } from "./store";
 
@@ -29,9 +36,17 @@ export type ImportState = {
   progress: ImportProgress | null;
   /** A start that the daemon refused. */
   starting: boolean;
+  /**
+   * The computer the scan, selection and progress above are (ADR-134): the
+   * Add project dialog's, captured when its scan starts. Every request and
+   * the list refresh after a run go to it; a scan of another computer
+   * replaces all of it, never mixes with it.
+   */
+  machine: MachineKey | null;
 };
 
 let state: ImportState = {
+  machine: null,
   scan: null,
   loading: false,
   error: null,
@@ -44,11 +59,11 @@ let state: ImportState = {
 const listeners = new Set<() => void>();
 
 /**
- * The computer the scan and its run are on (ADR-134): the Add project
- * dialog's, captured when the scan starts. Every request and the list
- * refresh after a run go to it, whichever computer is in front later.
+ * The latest scan asked. An answer to an earlier one (the dialog moved to
+ * another computer, or asked again) is dropped, like a folder listing in
+ * `useFolderBrowser`.
  */
-let importMachine: MachineKey | null = null;
+let scanRequest = 0;
 
 /**
  * Captures computer `key` (the one in front when absent) for an import
@@ -59,7 +74,6 @@ function importTarget(
 ): { ref: MachineRef; host: string } | null {
   const ref = machineRef(key);
   if (ref === null) return null;
-  importMachine = ref.machine;
   const host = sliceFor(ref.machine)?.localHostId ?? getState().localHostId;
   return host ? { ref, host } : null;
 }
@@ -87,6 +101,7 @@ export function getImportState(): ImportState {
 /** Resets the module-level store for a unit test. */
 export function resetImportStoreForTests(patch: Partial<ImportState> = {}): void {
   state = {
+    machine: null,
     scan: null,
     loading: false,
     error: null,
@@ -97,7 +112,7 @@ export function resetImportStoreForTests(patch: Partial<ImportState> = {}): void
     ...patch,
   };
   wasRunning = false;
-  importMachine = null;
+  scanRequest = 0;
   for (const listener of listeners) listener();
 }
 
@@ -113,20 +128,33 @@ export function importErrorText(error: ProtoError): string {
   return joinSentences([words.message, words.hint]);
 }
 
-/** Loads the scan and checks the projects the daemon recommends. */
-export async function loadImportScan(machine?: MachineKey): Promise<void> {
+/**
+ * Loads computer `machine`'s scan (the one in front when absent) and checks
+ * the projects its daemon recommends. Moving to another computer clears the
+ * previous one's scan, selection and progress first; an answer to a scan a
+ * later one superseded is dropped.
+ */
+export async function loadImportScan(machine?: MachineKey | null): Promise<void> {
+  const request = ++scanRequest;
   const target = importTarget(machine);
+  const key = target?.ref.machine ?? machine ?? frontMachine();
+  if (key !== state.machine) {
+    wasRunning = false;
+    set({ machine: key, scan: null, selected: [], progress: null, starting: false, error: null });
+  }
   if (!target) {
-    set({ error: clientProto("unsupported", "noHost") });
+    set({ loading: false, error: clientProto("unsupported", "noHost") });
     return;
   }
   const { ref, host } = target;
+  const current = () => request === scanRequest && state.machine === ref.machine;
   set({ loading: true, error: null });
   try {
     const response = (await ref.client.request({
       type: "scan_session_imports",
       host,
     } as ClientRequest)) as ResponseBody;
+    if (!current()) return;
     if (response.type !== "session_imports") {
       // i18n-ignore-next-line: a reply of the wrong type is a bug, not a state
       throw new Error(`Unexpected answer \`${response.type}\`.`);
@@ -146,8 +174,9 @@ export async function loadImportScan(machine?: MachineKey): Promise<void> {
         : recommended,
     });
     // A reopened dialog may land mid-run; the daemon keeps the current state.
-    void refreshStatus();
+    void refreshStatus(ref, host, request);
   } catch (error) {
+    if (!current()) return;
     const proto = toProtoError(error);
     set({
       loading: false,
@@ -156,15 +185,13 @@ export async function loadImportScan(machine?: MachineKey): Promise<void> {
   }
 }
 
-async function refreshStatus(): Promise<void> {
-  const target = importTarget(importMachine);
-  if (!target) return;
-  const { ref, host } = target;
+async function refreshStatus(ref: MachineRef, host: string, request: number): Promise<void> {
   try {
     const response = (await ref.client.request({
       type: "session_import_status",
       host,
     } as ClientRequest)) as ResponseBody;
+    if (request !== scanRequest || state.machine !== ref.machine) return;
     if (response.type === "session_import_status" && response.progress) {
       set({ progress: response.progress });
     }
@@ -202,10 +229,15 @@ function importableByKey(key: string): number {
   return state.scan?.projects.find((project) => project.key === key)?.importable ?? 0;
 }
 
-/** Starts importing the checked projects. */
-export async function startImport(): Promise<void> {
-  const target = importTarget(importMachine);
-  if (!target) {
+/**
+ * Starts importing the checked projects on computer `machine` (the one whose
+ * scan is shown when absent). A selection made on another computer is not
+ * this one's and imports nothing.
+ */
+export async function startImport(machine?: MachineKey | null): Promise<void> {
+  const key = machine ?? state.machine;
+  const target = key === state.machine ? importTarget(key) : null;
+  if (!target && key === state.machine) {
     pushToast({
       title: i18n.t("shell:projectImport.startFailed"),
       description: i18n.t("shell:errors.noHost.message"),
@@ -213,7 +245,7 @@ export async function startImport(): Promise<void> {
     });
     return;
   }
-  if (state.selected.length === 0) {
+  if (!target || state.selected.length === 0) {
     pushToast({
       title: i18n.t("shell:projectImport.chooseFirst"),
       description: i18n.t("shell:projectImport.checkOne"),
@@ -229,12 +261,16 @@ export async function startImport(): Promise<void> {
       host,
       projects: state.selected,
     } as ClientRequest)) as ResponseBody;
+    // The dialog moved to another computer meanwhile: this run is the old
+    // one's, and its progress is not shown under the new one's name.
+    if (state.machine !== ref.machine) return;
     if (response.type !== "session_import_status" || !response.progress) {
       // i18n-ignore-next-line: a reply of the wrong type is a bug, not a state
       throw new Error(`Unexpected answer \`${response.type}\`.`);
     }
     set({ progress: response.progress, starting: false });
   } catch (error) {
+    if (state.machine !== ref.machine) return;
     const proto = toProtoError(error);
     set({ starting: false });
     pushToast({
@@ -247,8 +283,12 @@ export async function startImport(): Promise<void> {
 
 let wasRunning = false;
 
-/** Applies one transient progress frame. */
-export function applyImportEvent(progress: ImportProgress): void {
+/**
+ * Applies one transient progress frame from computer `from` (the shown
+ * scan's when absent); another computer's run is not the one shown.
+ */
+export function applyImportEvent(progress: ImportProgress, from?: MachineKey | null): void {
+  if (from !== undefined && from !== state.machine) return;
   const finished = wasRunning && !progress.running;
   wasRunning = progress.running;
   set({ progress });
@@ -256,7 +296,7 @@ export function applyImportEvent(progress: ImportProgress): void {
     // The imported threads arrived as ordinary journal events; refresh what
     // the dialog shows and register the newly added projects. A list asked
     // before the import ended would miss them: this one supersedes it.
-    void loadProjects(importMachine ?? undefined, { force: true });
-    void loadImportScan(importMachine ?? undefined);
+    void loadProjects(state.machine ?? undefined, { force: true });
+    void loadImportScan(state.machine);
   }
 }
