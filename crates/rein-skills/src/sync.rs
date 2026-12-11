@@ -249,7 +249,7 @@ pub struct Exchanged {
 /// Step 2, without any lock: only network I/O. Pushes the snapshot when it
 /// says so, then pulls.
 pub async fn exchange(api: &dyn SkillSyncApi, prepared: &Prepared) -> Result<Exchanged, SkillError> {
-    let answer = if prepared.push && !prepared.entries.is_empty() {
+    let answer = if prepared.push {
         api.push(SkillSyncPush {
             entries: prepared.entries.clone(),
         })
@@ -685,6 +685,102 @@ mod tests {
         assert_eq!(report.status.state, SkillSyncState::Blocked);
         assert!(report.status.hint.unwrap().contains("SKILL.md"));
         assert!(api.pushed.lock().unwrap().is_empty());
+    }
+
+    // ADR-135: one leaky skill stays here; the others still go, and what
+    // another machine changed still arrives.
+    #[tokio::test]
+    async fn a_secret_holds_back_only_its_own_skill() {
+        let (_dir, registry) = registry().await;
+        let source = tempfile::tempdir().unwrap();
+        let root = source.path().join("leaky");
+        std::fs::create_dir_all(&root).unwrap();
+        // Built at runtime so the repository holds no secret-shaped literal.
+        let token = format!("ghp_{}", "a1b2c3d4e5".repeat(4));
+        std::fs::write(
+            root.join(SKILL_FILE),
+            format!("---\nname: leaky\ndescription: Demo\n---\n\n{token}\n"),
+        )
+        .unwrap();
+        let leaky = read_bundle(&root).unwrap();
+        let local = rein_protocol::SkillSource::LocalFolder { path: "/x".into() };
+        registry.insert(&leaky, &local, Utc::now()).await.unwrap();
+        let clean = skill_bundle(source.path(), "clean", "one");
+        let clean = registry.insert(&clean, &local, Utc::now()).await.unwrap();
+
+        let remote = skill_bundle(source.path(), "remote", "from b");
+        let mut vector = SkillVersionVector::default();
+        vector.clocks.insert("machine-b".into(), 1);
+        let mut pull = empty_pull();
+        pull.entries.push(SkillSyncEntry {
+            skill_id: "sk_remote".into(),
+            name: "remote".into(),
+            description: "Demo".into(),
+            version: remote.version(),
+            manifest: remote.manifest.clone(),
+            files: remote.wire_files(),
+            vector,
+            updated_at: Utc::now(),
+            deleted: false,
+            expected_etag: None,
+            enabled: None,
+        });
+        let api = FakeApi {
+            pushed: Mutex::new(Vec::new()),
+            pull: Mutex::new(pull),
+        };
+        let report = sync_now(&registry, &api, "machine-a", None, true)
+            .await
+            .unwrap();
+        let pushed: Vec<String> = api
+            .pushed
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|entry| entry.skill_id.clone())
+            .collect();
+        assert_eq!(pushed, vec![clean.id.clone()]);
+        assert_eq!(report.applied, vec!["sk_remote".to_owned()]);
+        assert_eq!(report.status.state, SkillSyncState::Blocked);
+        assert_eq!(report.status.message.as_deref(), Some("leaky"));
+        assert!(report.status.hint.unwrap().contains("SKILL.md:6"));
+        assert!(report.status.last_sync.is_some());
+
+        // A sync that only pulls still says what stayed here.
+        let again = sync_now(&registry, &api, "machine-a", None, false)
+            .await
+            .unwrap();
+        assert_eq!(again.status.state, SkillSyncState::Blocked);
+    }
+
+    // ADR-135: the latest on/off choice wins, whichever machine made it.
+    #[tokio::test]
+    async fn the_latest_on_off_choice_wins() {
+        let (_dir, registry) = registry().await;
+        let source = tempfile::tempdir().unwrap();
+        let bundle = skill_bundle(source.path(), "demo", "one");
+        let local = rein_protocol::SkillSource::LocalFolder { path: "/x".into() };
+        let record = registry.insert(&bundle, &local, Utc::now()).await.unwrap();
+        let choice = |on: bool, at| SkillEnablement {
+            harnesses: [("codex".to_owned(), on)].into_iter().collect(),
+            updated_at: at,
+        };
+        let now = Utc::now();
+        registry
+            .set_enablement(&record.id, &choice(true, now))
+            .await
+            .unwrap();
+        let older = choice(false, now - chrono::Duration::seconds(5));
+        assert!(!apply_enablement(&registry, &record.id, &older).await.unwrap());
+        let newer = choice(false, now + chrono::Duration::seconds(5));
+        assert!(apply_enablement(&registry, &record.id, &newer).await.unwrap());
+        assert_eq!(registry.enablement(&record.id).await.unwrap(), Some(newer));
+        // A skill this registry does not have is not given a choice.
+        assert!(
+            !apply_enablement(&registry, "sk_missing", &choice(true, now))
+                .await
+                .unwrap()
+        );
     }
 
     #[tokio::test]

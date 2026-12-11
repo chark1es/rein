@@ -2579,4 +2579,312 @@ printf '[\n {"name": "%s", "status": "installed", "path": "%s"}\n]\n' "$name" "$
                 .is_some()
         );
     }
+
+    // ------------------------------------------------------------------
+    // ADR-135: on/off follows the person to every machine, synced updates
+    // reach folders nobody changed, a relay notice pulls at once.
+    // ------------------------------------------------------------------
+
+    /// A relay that keeps entries the way rein-connect does for these
+    /// tests: content by version vector (a dominated or equal push is a
+    /// no-op), the on/off choice separately (the latest wins, and an entry
+    /// without one leaves it as it is), and a sequence for the pull cursor.
+    #[derive(Default)]
+    struct MemoryRelay {
+        rows: std::sync::Mutex<BTreeMap<String, (rein_protocol::SkillSyncEntry, i64)>>,
+        seq: std::sync::atomic::AtomicI64,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::SkillSyncApi for MemoryRelay {
+        async fn push(
+            &self,
+            request: rein_protocol::SkillSyncPush,
+        ) -> Result<rein_protocol::SkillSyncPushResponse, SkillError> {
+            let mut rows = self.rows.lock().unwrap();
+            let mut accepted = Vec::new();
+            for entry in request.entries {
+                let next = || self.seq.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                let Some((stored, seq)) = rows.get_mut(&entry.skill_id) else {
+                    let seq = next();
+                    rows.insert(entry.skill_id.clone(), (entry.clone(), seq));
+                    continue;
+                };
+                if entry.vector.dominates(&stored.vector)
+                    && (entry.version != stored.version || entry.deleted != stored.deleted)
+                {
+                    let enabled = stored.enabled.clone();
+                    *stored = entry.clone();
+                    stored.enabled = enabled;
+                    *seq = next();
+                }
+                if let Some(choice) = &entry.enabled
+                    && stored
+                        .enabled
+                        .as_ref()
+                        .is_none_or(|have| have.updated_at < choice.updated_at)
+                {
+                    stored.enabled = Some(choice.clone());
+                    *seq = next();
+                }
+                accepted.push(rein_protocol::SkillSyncAck {
+                    skill_id: entry.skill_id.clone(),
+                    version: entry.version.clone(),
+                    etag: None,
+                    accepted: true,
+                    reason: None,
+                });
+            }
+            Ok(rein_protocol::SkillSyncPushResponse {
+                accepted,
+                rejected: Vec::new(),
+                conflicts: Vec::new(),
+                etag: None,
+                server_time: Utc::now(),
+            })
+        }
+
+        async fn pull(
+            &self,
+            request: rein_protocol::SkillSyncPull,
+        ) -> Result<rein_protocol::SkillSyncPullResponse, SkillError> {
+            let since = request
+                .since
+                .and_then(|since| since.parse::<i64>().ok())
+                .unwrap_or(0);
+            let rows = self.rows.lock().unwrap();
+            Ok(rein_protocol::SkillSyncPullResponse {
+                entries: rows
+                    .values()
+                    .filter(|(_, seq)| *seq > since)
+                    .map(|(entry, _)| entry.clone())
+                    .collect(),
+                conflicts: Vec::new(),
+                etag: Some(
+                    self.seq
+                        .load(std::sync::atomic::Ordering::SeqCst)
+                        .to_string(),
+                ),
+                server_time: Utc::now(),
+            })
+        }
+    }
+
+    async fn rows_of(service: &SkillsService, skill_id: &str) -> HashMap<HarnessKind, bool> {
+        service
+            .registry
+            .installs(&service.machine_id)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|row| row.skill_id == skill_id)
+            .map(|row| (row.harness, row.enabled))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn on_and_off_reach_the_other_machine_both_ways() {
+        let relay = Arc::new(MemoryRelay::default());
+        let (_da, home_a, a) =
+            synced_service(Arc::clone(&relay) as Arc<dyn crate::SkillSyncApi>).await;
+        let (_db, home_b, b) =
+            synced_service(Arc::clone(&relay) as Arc<dyn crate::SkillSyncApi>).await;
+        let record = add_folder(&a, "lint", "v1").await;
+        a.sync_now().await.unwrap();
+        b.sync_now().await.unwrap();
+        assert!(rows_of(&b, &record.id).await.values().all(|on| *on));
+        let on_b = home_b.path().join(".agents/skills/lint");
+        assert!(on_b.is_dir(), "placed on B");
+
+        // Off on A: off on B, and B's folders go.
+        a.set_on(&record.id, false).await.unwrap();
+        a.sync_now().await.unwrap();
+        let status = b.sync_now().await.unwrap();
+        assert_eq!(status.state, SkillSyncState::Synced);
+        assert!(
+            rows_of(&b, &record.id).await.values().all(|on| !*on),
+            "{:?}",
+            rows_of(&b, &record.id).await
+        );
+        assert!(!on_b.exists(), "B no longer places it");
+
+        // One harness back on at B: A follows, for that harness only.
+        b.set_enabled(&record.id, HarnessKind::ClaudeCode, true)
+            .await
+            .unwrap();
+        b.sync_now().await.unwrap();
+        a.sync_now().await.unwrap();
+        let rows = rows_of(&a, &record.id).await;
+        assert_eq!(rows.get(&HarnessKind::ClaudeCode), Some(&true));
+        assert_eq!(rows.get(&HarnessKind::Codex), Some(&false));
+        assert!(
+            std::fs::symlink_metadata(home_a.path().join(".claude/skills/lint")).is_ok(),
+            "Claude Code sees it on A"
+        );
+
+        // Nothing new: neither side pushes the other's choice back.
+        let seq = relay.seq.load(std::sync::atomic::Ordering::SeqCst);
+        a.sync_now().await.unwrap();
+        b.sync_now().await.unwrap();
+        assert_eq!(relay.seq.load(std::sync::atomic::Ordering::SeqCst), seq);
+    }
+
+    #[tokio::test]
+    async fn a_skill_new_here_starts_as_the_shared_choice_says() {
+        let relay = Arc::new(MemoryRelay::default());
+        let (_da, _ha, a) =
+            synced_service(Arc::clone(&relay) as Arc<dyn crate::SkillSyncApi>).await;
+        let (_db, home_b, b) =
+            synced_service(Arc::clone(&relay) as Arc<dyn crate::SkillSyncApi>).await;
+        let record = add_folder(&a, "lint", "v1").await;
+        a.set_on(&record.id, false).await.unwrap();
+        a.sync_now().await.unwrap();
+        b.sync_now().await.unwrap();
+        assert!(b.registry.get(&record.id).await.is_ok());
+        assert!(rows_of(&b, &record.id).await.values().all(|on| !*on));
+        assert!(!home_b.path().join(".agents/skills/lint").exists());
+        assert!(!home_b.path().join(".claude/skills/lint").exists());
+    }
+
+    async fn home_with(api: Arc<dyn crate::SkillSyncApi>) -> Home {
+        let data = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let service = SkillsService::with_layouts(
+            data.path(),
+            HostId::new("host_test"),
+            layouts(home.path()),
+            Some(api),
+        )
+        .await
+        .unwrap();
+        Home {
+            _data: data,
+            home,
+            service,
+        }
+    }
+
+    /// Another computer's newer version of `record`, ready to be pulled.
+    fn newer(record: &rein_protocol::SkillSummary, body: &str) -> rein_protocol::SkillSyncEntry {
+        let bundle = bundle_with(&record.name, body);
+        let mut vector = rein_protocol::SkillVersionVector::default();
+        vector.clocks.insert("machine-other".into(), 9);
+        rein_protocol::SkillSyncEntry {
+            skill_id: record.id.clone(),
+            name: record.name.clone(),
+            description: bundle.manifest.description.clone(),
+            version: bundle.version(),
+            manifest: bundle.manifest.clone(),
+            files: bundle.wire_files(),
+            vector,
+            updated_at: Utc::now() + chrono::Duration::hours(1),
+            deleted: false,
+            expected_etag: None,
+            enabled: None,
+        }
+    }
+
+    // The skills CLI's folder is not rein's, but nobody changed it here:
+    // the synced version is what the person expects to find in it.
+    #[tokio::test]
+    async fn a_synced_update_reaches_an_unchanged_skills_cli_folder() {
+        let api = Arc::new(CountingApi::default());
+        let home = home_with(Arc::clone(&api) as Arc<dyn crate::SkillSyncApi>).await;
+        home.npx_install("unslop", "v1");
+        home.rescan().await;
+        let record = home.skill("unslop").await;
+        api.to_pull.lock().unwrap().push(newer(&record, "v2 from the laptop"));
+        home.service.sync_now().await.unwrap();
+        assert!(body(&home.shared("unslop")).contains("v2 from the laptop"));
+        assert!(is_link(&home.claude("unslop")), "the CLI's link stays a link");
+        assert!(home.service.list().await.unwrap().duplicates.is_empty());
+    }
+
+    // Changed here (a hand edit): the folder keeps the person's version.
+    #[tokio::test]
+    async fn a_synced_update_leaves_a_folder_changed_here_alone() {
+        let api = Arc::new(CountingApi::default());
+        let home = home_with(Arc::clone(&api) as Arc<dyn crate::SkillSyncApi>).await;
+        home.npx_install("unslop", "v1");
+        home.rescan().await;
+        let record = home.skill("unslop").await;
+        write_skill(&home.shared("unslop"), "unslop", "my own edit");
+        api.to_pull.lock().unwrap().push(newer(&record, "v2 from the laptop"));
+        home.service.sync_now().await.unwrap();
+        assert!(body(&home.shared("unslop")).contains("my own edit"));
+    }
+
+    // Same files plus a `.git`: someone's checkout, not a copy rein can
+    // rebuild, so it is not rewritten.
+    #[tokio::test]
+    async fn a_synced_update_leaves_a_checkout_alone() {
+        let api = Arc::new(CountingApi::default());
+        let home = home_with(Arc::clone(&api) as Arc<dyn crate::SkillSyncApi>).await;
+        home.npx_install("unslop", "v1");
+        std::fs::create_dir_all(home.shared("unslop").join(".git")).unwrap();
+        std::fs::write(home.shared("unslop").join(".git/HEAD"), "ref: main").unwrap();
+        home.rescan().await;
+        let record = home.skill("unslop").await;
+        api.to_pull.lock().unwrap().push(newer(&record, "v2 from the laptop"));
+        home.service.sync_now().await.unwrap();
+        assert!(body(&home.shared("unslop")).contains("v1"));
+        assert!(home.shared("unslop").join(".git/HEAD").is_file());
+    }
+
+    // A relay notice pulls at once (no debounce, no timer), a notice for a
+    // change this machine already has pulls nothing, and a burst of notices
+    // while a pull is out is one more pull, never two at once.
+    #[tokio::test]
+    async fn a_relay_notice_pulls_once_and_at_once() {
+        let api = Arc::new(GatedApi::new(false, false));
+        let data = tempfile::tempdir().unwrap();
+        let home_dir = tempfile::tempdir().unwrap();
+        let mut service = SkillsService::with_layouts(
+            data.path(),
+            HostId::new("host_test"),
+            layouts(home_dir.path()),
+            Some(Arc::clone(&api) as Arc<dyn crate::SkillSyncApi>),
+        )
+        .await
+        .unwrap();
+        service.timing = crate::SyncTiming {
+            debounce: std::time::Duration::from_secs(60),
+            period: std::time::Duration::from_secs(600),
+            ..crate::SyncTiming::default()
+        };
+        let service = Arc::new(service);
+        let task = tokio::spawn(Arc::clone(&service).run_sync());
+        let pulls = || api.inner.pulls.load(std::sync::atomic::Ordering::SeqCst);
+        let wait_for = |want: usize| async move {
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                while pulls() < want {
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .expect("the pull did not come");
+        };
+
+        service.remote_changed(None).await;
+        wait_for(1).await;
+
+        // Already there: the cursor is past the announced change.
+        service.registry.set_state("sync_etag", "42").await.unwrap();
+        service.remote_changed(Some("40")).await;
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert_eq!(pulls(), 1);
+
+        // A burst while a pull is out.
+        api.gate_pull.store(true, std::sync::atomic::Ordering::SeqCst);
+        service.remote_changed(Some("43")).await;
+        api.entered.notified().await;
+        for seq in 44..50 {
+            service.remote_changed(Some(&seq.to_string())).await;
+        }
+        api.release.notify_one();
+        wait_for(3).await;
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert_eq!(pulls(), 3, "the burst is one more pull");
+        task.abort();
+    }
 }
