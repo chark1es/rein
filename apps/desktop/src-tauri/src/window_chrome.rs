@@ -30,7 +30,8 @@ use tauri::{Runtime, WebviewWindow};
 use tauri_plugin_window_state::StateFlags;
 
 use crate::title_bar::{
-    ButtonMetrics, HEADER_HEIGHT, PressId, TRAFFIC_LIGHTS_X, traffic_light_centre, traffic_light_y,
+    ButtonMetrics, HEADER_HEIGHT, PressId, PressProbe, TRAFFIC_LIGHTS_X, traffic_light_centre,
+    traffic_light_y,
 };
 
 /// Whether this platform draws its own window controls instead of a native frame.
@@ -282,13 +283,25 @@ pub fn build_macos_main_window<R: Runtime>(
     Ok((window, note))
 }
 
-/// What the shell runs in the page at a left mouse-down to ask whether the
-/// spot under press `id` (in points, in a view `width` by `height` points) is
-/// an empty part of a drag region: the page answers with
-/// `window_start_drag(id)` if so (`windowChrome.ts`, `installWindowDrag`).
+/// What the shell runs in the page at a left mouse-down on the view: the
+/// question about that press (`windowChrome.ts`, `installWindowDrag`). The
+/// page pairs it with its own `mousedown` for the press and answers with
+/// `window_start_drag(id)` if that went down on an empty part of a drag
+/// region.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-pub fn drag_probe_script(id: PressId, x: f64, y: f64, width: f64, height: f64) -> String {
-    format!("window.__reinWindowDragProbe?.({id}, {x}, {y}, {width}, {height});")
+pub fn drag_probe_script(probe: &PressProbe) -> String {
+    let question = serde_json::json!({
+        "id": probe.id,
+        "x": probe.at.x,
+        "y": probe.at.y,
+        "width": probe.view.width,
+        "height": probe.view.height,
+        "clicks": probe.clicks,
+        "drag": probe.ask.drag,
+        "page": probe.ask.page,
+        "at": probe.wall_ms,
+    });
+    format!("window.__reinWindowDragProbe?.({question});")
 }
 
 /// Starts watching the main window's presses for `window_start_drag`. Runs
@@ -298,12 +311,17 @@ pub fn install_drag_monitor<R: Runtime>(window: &WebviewWindow<R>) -> Result<(),
     {
         let ns_window = window.ns_window().map_err(|error| error.to_string())?;
         let page = window.clone();
-        let probe = move |id: PressId,
-                          at: crate::title_bar::Point,
-                          view: crate::title_bar::Size| {
-            let script = drag_probe_script(id, at.x, at.y, view.width, view.height);
-            if let Err(error) = page.eval(script) {
+        let probe = move |probe: PressProbe| {
+            if let Err(error) = page.eval(drag_probe_script(&probe)) {
                 crate::diagnostics::warn(&format!("could not ask the view about a drag: {error}"));
+            }
+        };
+        // Runs after the monitor's handler has returned: the drag starts
+        // its own event loop.
+        let target = window.clone();
+        let retry = move |press: PressId| {
+            if let Err(error) = drag_on_main_thread(&target, press) {
+                crate::diagnostics::warn(&format!("could not retry a drag: {error}"));
             }
         };
         // SAFETY: Tauri hands out the window's live NSWindow; setup runs on
@@ -311,6 +329,7 @@ pub fn install_drag_monitor<R: Runtime>(window: &WebviewWindow<R>) -> Result<(),
         macos::install_monitor(
             unsafe { &*ns_window.cast::<objc2_app_kit::NSWindow>() },
             Box::new(probe),
+            Box::new(retry),
         )
     }
     #[cfg(not(target_os = "macos"))]
@@ -318,6 +337,24 @@ pub fn install_drag_monitor<R: Runtime>(window: &WebviewWindow<R>) -> Result<(),
         let _ = window;
         Ok(())
     }
+}
+
+/// Drags `window` from press `press` on the main thread, if it is still the
+/// current one and held (`macos::start_drag`).
+#[cfg(target_os = "macos")]
+fn drag_on_main_thread<R: Runtime>(window: &WebviewWindow<R>, press: PressId) -> tauri::Result<()> {
+    let target = window.clone();
+    window.run_on_main_thread(move || {
+        let Some(mtm) = objc2::MainThreadMarker::new() else {
+            return;
+        };
+        if let Ok(ns_window) = target.ns_window() {
+            // SAFETY: Tauri hands out the window's live NSWindow, and this
+            // closure runs on the main thread, which owns it.
+            let ns_window = unsafe { &*ns_window.cast::<objc2_app_kit::NSWindow>() };
+            macos::start_drag(ns_window, mtm, press);
+        }
+    })
 }
 
 /// Moves the window from a press on an empty part of one of the view's drag
@@ -328,8 +365,8 @@ pub fn install_drag_monitor<R: Runtime>(window: &WebviewWindow<R>) -> Result<(),
 /// event, and tao's `drag_window` (what `start_dragging` runs) gives up on
 /// it. So the shell numbers each mouse-down on the main window, keeps the
 /// current one (`install_drag_monitor`, `title_bar::Presses`), and asks the
-/// page about it at once with its id. The page's yes names that id, and the
-/// shell drags only if it is still the current press, held, on this window;
+/// page about it with its id. The page's yes names that id, and the shell
+/// drags only if it is still the current press, held, on this window;
 /// otherwise (a click already released, or any newer press) it does nothing.
 /// Elsewhere it is `start_dragging`, which drags from the press being handled.
 #[tauri::command]
@@ -339,19 +376,7 @@ pub fn window_start_drag<R: Runtime>(
 ) -> Result<(), String> {
     #[cfg(target_os = "macos")]
     {
-        let target = window.clone();
-        window
-            .run_on_main_thread(move || {
-                let Some(mtm) = objc2::MainThreadMarker::new() else {
-                    return;
-                };
-                if let Ok(ns_window) = target.ns_window() {
-                    // SAFETY: as above; this closure runs on the main thread.
-                    let ns_window = unsafe { &*ns_window.cast::<objc2_app_kit::NSWindow>() };
-                    macos::start_drag(ns_window, mtm, press);
-                }
-            })
-            .map_err(|error| error.to_string())
+        drag_on_main_thread(&window, press).map_err(|error| error.to_string())
     }
     #[cfg(not(target_os = "macos"))]
     {
@@ -376,11 +401,14 @@ mod macos {
     use objc2_foundation::{NSPoint, NSRect, NSSize};
 
     use crate::title_bar::{
-        ButtonMetrics, Point, PressId, Presses, Size, asks_the_view, primary_held,
+        ButtonMetrics, Point, PressId, PressProbe, Presses, Size, ask_the_view, press_wall_ms,
+        primary_held,
     };
 
     /// Asks the page whether a press may move the window.
-    pub type Probe = Box<dyn Fn(PressId, Point, Size)>;
+    pub type Probe = Box<dyn Fn(PressProbe)>;
+    /// Tries an approved press once more, after the monitor's handler returns.
+    pub type Retry = Box<dyn Fn(PressId)>;
 
     thread_local! {
         /// The main window's current left press and its id, until its mouse-up.
@@ -484,7 +512,11 @@ mod macos {
         metrics
     }
 
-    pub fn install_monitor(main_window: &NSWindow, probe: Probe) -> Result<(), String> {
+    pub fn install_monitor(
+        main_window: &NSWindow,
+        probe: Probe,
+        retry: Retry,
+    ) -> Result<(), String> {
         let mtm = MainThreadMarker::new().ok_or("not on the main thread")?;
         MAIN.set(Some(Weak::new(main_window)));
         if MONITOR.with_borrow(Option::is_some) {
@@ -503,8 +535,15 @@ mod macos {
                         }
                     };
                     // The borrow has ended before the page is asked.
-                    if let Some((id, at, view)) = ask {
-                        probe(id, at, view);
+                    if let Some(question) = ask {
+                        probe(question);
+                    }
+                }
+                NSEventType::LeftMouseDragged => {
+                    let again = in_main_window(seen, mtm)
+                        .and_then(|_| PRESSES.with_borrow_mut(Presses::dragged));
+                    if let Some(id) = again {
+                        retry(id);
                     }
                 }
                 NSEventType::LeftMouseUp => PRESSES.with_borrow_mut(Presses::up),
@@ -512,7 +551,8 @@ mod macos {
             }
             event.as_ptr()
         });
-        let mask = NSEventMask::LeftMouseDown | NSEventMask::LeftMouseUp;
+        let mask =
+            NSEventMask::LeftMouseDown | NSEventMask::LeftMouseDragged | NSEventMask::LeftMouseUp;
         // SAFETY: the handler returns the event it was given, never a dangling
         // pointer.
         let monitor =
@@ -523,20 +563,44 @@ mod macos {
     }
 
     /// A left mouse-down on the main window: it becomes the current press
-    /// under a new id, and, for a single press on the view outside
-    /// fullscreen, returns what to ask the page right now, so the answer is
-    /// the layout under the press as it went down (`title_bar::Presses`).
-    /// The monitor sees the press before the window does, so this holds for
-    /// an inactive window's first press too, which never reaches the page
-    /// (WKWebView declines the first mouse): a press on an empty part of a
-    /// drag region drags it in one go, a press on a control is never dragged
-    /// and never half-clicked, and a still click only activates the window.
-    fn press_down(window: &NSWindow, press: &NSEvent) -> Option<(PressId, Point, Size)> {
+    /// under a new id, and, for a press on the view, returns what to ask the
+    /// page about it (`title_bar::PressProbe`). The monitor sees the press
+    /// before the window does, so this holds for an inactive window's first
+    /// press too, which never reaches the page (WKWebView declines the first
+    /// mouse): the question then says so (`page: false`) and dates the press,
+    /// so the page can answer from its layout only if nothing changed since.
+    /// A press on an empty part of a drag region drags in one go; a press on
+    /// a control is never dragged and never half-clicked; a still click only
+    /// activates the window.
+    fn press_down(window: &NSWindow, press: &NSEvent) -> Option<PressProbe> {
         let id = PRESSES.with_borrow_mut(|presses| presses.down(press.retain()));
         let (at, view) = in_view(window, press)?;
         let fullscreen = window.styleMask().contains(NSWindowStyleMask::FullScreen);
-        asks_the_view(press.clickCount(), on_view(window, press), fullscreen)
-            .then_some((id, at, view))
+        let ask = ask_the_view(
+            press.clickCount(),
+            on_view(window, press),
+            fullscreen,
+            window.isKeyWindow(),
+        )?;
+        Some(PressProbe {
+            id,
+            at,
+            view,
+            clicks: press.clickCount(),
+            ask,
+            wall_ms: wall_ms(press),
+        })
+    }
+
+    /// When `press` went down, on the page's `Date.now()` clock.
+    fn wall_ms(press: &NSEvent) -> Option<f64> {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()?
+            .as_secs_f64()
+            * 1000.0;
+        let uptime = objc2_foundation::NSProcessInfo::processInfo().systemUptime();
+        press_wall_ms(now, uptime, press.timestamp())
     }
 
     /// Whether `press` landed on the view rather than the window's own
@@ -554,11 +618,12 @@ mod macos {
     }
 
     /// Drags `window` with press `id`, if it is still the current one, held,
-    /// and on this window.
+    /// and on this window; the press is then approved for one retry on a
+    /// drag event (`Presses::dragged`).
     pub fn start_drag(window: &NSWindow, mtm: MainThreadMarker, id: PressId) {
         // Cloned out first: the drag runs AppKit's loop, whose mouse-up
         // clears the press through the monitor.
-        let Some(press) = PRESSES.with_borrow(|presses| presses.held(id).cloned()) else {
+        let Some(press) = PRESSES.with_borrow_mut(|presses| presses.approve(id).cloned()) else {
             return;
         };
         if !primary_held(NSEvent::pressedMouseButtons()) {
@@ -744,10 +809,36 @@ mod tests {
     }
 
     #[test]
-    fn the_drag_probe_asks_the_page_with_plain_numbers() {
+    fn the_drag_probe_asks_the_page_with_plain_values() {
+        use crate::title_bar::{Ask, Point, Size};
+        let mut probe = PressProbe {
+            id: 7,
+            at: Point { x: 300.5, y: 20.0 },
+            view: Size {
+                width: 1440.0,
+                height: 900.0,
+            },
+            clicks: 1,
+            ask: Ask {
+                drag: true,
+                page: false,
+            },
+            wall_ms: Some(1_765_400_000_123.5),
+        };
+        let script = drag_probe_script(&probe);
+        let question = script
+            .strip_prefix("window.__reinWindowDragProbe?.(")
+            .and_then(|rest| rest.strip_suffix(");"))
+            .expect("one call");
+        let question: serde_json::Value = serde_json::from_str(question).expect("json");
         assert_eq!(
-            drag_probe_script(7, 300.5, 20.0, 1440.0, 900.0),
-            "window.__reinWindowDragProbe?.(7, 300.5, 20, 1440, 900);"
+            question,
+            serde_json::json!({
+                "id": 7, "x": 300.5, "y": 20.0, "width": 1440.0, "height": 900.0,
+                "clicks": 1, "drag": true, "page": false, "at": 1_765_400_000_123.5,
+            })
         );
+        probe.wall_ms = None;
+        assert!(drag_probe_script(&probe).contains(r#""at":null"#));
     }
 }

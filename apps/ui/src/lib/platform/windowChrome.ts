@@ -18,12 +18,14 @@
  *   shell's own command (`startDrag`, ADR-133): the window plugin's
  *   `start_dragging` needs AppKit's current event to be the press, and by the
  *   time an IPC call arrives it no longer is. So the shell numbers each
- *   mouse-down and, as it goes down, asks the page whether that spot is an
- *   empty part of a drag region (`__reinWindowDragProbe`); the page's yes
- *   names the press by its id, and the shell drags only that press, if still
- *   held. The same question covers an inactive window's first press, which
- *   never reaches the page. A double-click does what the person's System
- *   Settings say (`titleDoubleClick`), on mouseup, as AppKit does.
+ *   mouse-down and asks the page about it (`__reinWindowDragProbe`). The
+ *   page answers from its own mousedown for that press, which saw the layout
+ *   the press landed on; its yes names the press by its id, and the shell
+ *   drags only that press, if still held. An inactive window's first press
+ *   never reaches the page, so the page answers that one from its layout
+ *   only if nothing in it changed since the press. A double-click does what
+ *   the person's System Settings say (`titleDoubleClick`), on mouseup, as
+ *   AppKit does.
  *
  * The phone, the hosted web app and the browser build have no window to
  * manage: no attribute, no listener. The view never imports
@@ -218,19 +220,87 @@ export function inDragRegion(target: EventTarget | null): boolean {
 export type DoubleClickStyle = "maximize" | "macos";
 
 /**
+ * The macOS shell's question about one left mouse-down on the view
+ * (`drag_probe_script` in the shell's `window_chrome.rs`).
+ */
+export type DragProbe = {
+  /** The shell's number for the press; only ever grows. */
+  id: number;
+  /** Where it went down, in points of a view `width` by `height` points. */
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  /** AppKit's click count for it: the page's `detail`. */
+  clicks: number;
+  /** Whether it may move the window at all (a single click, not fullscreen). */
+  drag: boolean;
+  /** Whether the page sees it as its own mousedown (the window was key). */
+  page: boolean;
+  /** When it went down, on `Date.now()`'s clock, or `null` if unknown. */
+  at: number | null;
+};
+
+/** How long the page waits for its own mousedown after the shell's question about it. */
+export const PRESS_WAIT_MS = 300;
+/** The oldest a mousedown may be for a question to be paired with it. */
+const PRESS_KEEP_MS = 1000;
+/** How far apart, in CSS px, the page's and the shell's view of one press may be. */
+const SAME_SPOT_PX = 2;
+/** Clock rounding between the shell's press time and the page's `Date.now()`. */
+const CLOCK_SLOP_MS = 5;
+
+/** A primary mousedown the page saw, and what it decided right then. */
+type SeenPress = { x: number; y: number; clicks: number; drag: boolean; time: number };
+
+function isProbe(value: unknown): value is DragProbe {
+  if (typeof value !== "object" || value === null) return false;
+  const probe = value as Record<string, unknown>;
+  const finite = (key: string) => typeof probe[key] === "number" && Number.isFinite(probe[key]);
+  return (
+    Number.isSafeInteger(probe.id) &&
+    finite("x") &&
+    finite("y") &&
+    finite("width") &&
+    finite("height") &&
+    (probe.width as number) > 0 &&
+    (probe.height as number) > 0 &&
+    Number.isSafeInteger(probe.clicks) &&
+    typeof probe.drag === "boolean" &&
+    typeof probe.page === "boolean" &&
+    (probe.at === null || finite("at"))
+  );
+}
+
+/**
  * Moves the window from its drag regions where the webview cannot do it
  * natively (Linux and macOS): a primary press drags it, a double-click does
  * what the platform's title bar does. Windows uses `app-region` instead and
  * never installs this. Returns the uninstaller.
  *
- * On macOS the page never asks to drag from its own mousedown: the shell
- * asks it about each press as the press goes down (`answerProbe`), with an
- * id only that press carries, so a late answer can never move the window
- * from a newer press, however close, and the answer is the layout under the
- * press when it went down, never a later one. A moving native drag takes the
- * pointer from the page, so a `mousemove` with the primary button still down
- * means the drag did not take; the shell is asked once more then, for the
- * same press id.
+ * On macOS the page never asks to drag on its own: the shell asks it about
+ * each press (`answerProbe`), with an id only that press carries, so a late
+ * answer can never move the window from a newer press, however close. The
+ * answer is never read from the layout when the question arrives, which may
+ * be after the page has changed under the press (a banner going away):
+ *
+ * - The page's own mousedown for the press is the answer. A capture
+ *   listener decides, as the press is dispatched, whether it landed on an
+ *   empty part of a drag region, and keeps that. The shell's question,
+ *   queued at the same moment, may run before or after it; it takes the
+ *   kept decision for the same spot and click count, or waits up to
+ *   `PRESS_WAIT_MS` for it. A press the page never sees (on an iframe, say)
+ *   never drags.
+ * - An inactive window's first press never reaches the page (WKWebView
+ *   declines the first mouse), so there is no mousedown to wait for. The
+ *   page reads its layout under the press when the question arrives, and
+ *   only if no element entered or left the page since the press went down
+ *   (dated on the same wall clock), so the layout is still the one pressed.
+ *
+ * A moving native drag takes the pointer from the page, so a `mousemove`
+ * with the primary button still down means the drag did not take; the shell
+ * is asked once more then, for the same press id. (The shell also tries once
+ * more on its own first drag event, which covers the inactive window.)
  */
 export function installWindowDrag(
   bridge: WindowBridge,
@@ -241,8 +311,27 @@ export function installWindowDrag(
   const view = doc.defaultView;
   let secondPress: { x: number; y: number } | null = null;
   let retry: number | null = null;
+  /** Mousedowns no question has claimed yet, oldest first. */
+  let seen: SeenPress[] = [];
+  /** A question whose press the page has not seen yet. */
+  let waiting: { probe: DragProbe; x: number; y: number; timer: ReturnType<typeof setTimeout> } | null =
+    null;
+  /** An inactive window's press, in case WebKit hands it to the page after all. */
+  let skip: { x: number; y: number; until: number } | null = null;
+  /** When an element last entered or left the page, on `Date.now()`'s clock. */
+  let changedAt = Number.NEGATIVE_INFINITY;
   const drag = (press: number) => {
     void bridge.startDrag(press).catch(() => undefined);
+  };
+  const approve = (press: number) => {
+    drag(press);
+    retry = press;
+  };
+  const near = (a: { x: number; y: number }, b: { x: number; y: number }) =>
+    Math.abs(a.x - b.x) <= SAME_SPOT_PX && Math.abs(a.y - b.y) <= SAME_SPOT_PX;
+  const stopWaiting = () => {
+    if (waiting) clearTimeout(waiting.timer);
+    waiting = null;
   };
   const onMouseDown = (event: MouseEvent) => {
     if (event.button !== 0 || event.defaultPrevented) return;
@@ -258,8 +347,36 @@ export function installWindowDrag(
       void bridge.toggleMaximize().catch(() => undefined);
       return;
     }
-    // macOS: the shell already asked about this press (`answerProbe`).
+    // macOS: the press is the shell's to drag, once paired (`onPress`).
     if (!macos) void bridge.startDragging().catch(() => undefined);
+  };
+  /*
+   * macOS, capture phase: every primary mousedown, decided as it is
+   * dispatched, from the layout it landed on. It answers the question
+   * waiting for it, or is kept for the question still on its way.
+   */
+  const onPress = (event: MouseEvent) => {
+    if (event.button !== 0) return;
+    const press: SeenPress = {
+      x: event.clientX,
+      y: event.clientY,
+      clicks: event.detail,
+      drag: event.detail === 1 && inDragRegion(event.target),
+      time: Date.now(),
+    };
+    const skipped = skip;
+    skip = null;
+    if (skipped && press.time <= skipped.until && near(press, skipped)) return;
+    const asked = waiting;
+    stopWaiting();
+    if (asked && near(press, asked) && press.clicks === asked.probe.clicks) {
+      if (press.drag && asked.probe.drag) approve(asked.probe.id);
+      return;
+    }
+    // Not the waiting question's press (that one never reached the page,
+    // and stays undragged): keep it for its own question.
+    seen.push(press);
+    if (seen.length > 4) seen.shift();
   };
   const onMouseMove = (event: MouseEvent) => {
     const press = retry;
@@ -278,47 +395,80 @@ export function installWindowDrag(
     void bridge.titleDoubleClick().catch(() => undefined);
   };
   /*
-   * macOS: the shell's question at a single left press on the view, in an
-   * active or inactive window (whose first press never reaches the page:
-   * WKWebView declines the first mouse). `id` is the shell's number for that
-   * press, and `x`, `y` where it went down, in points of a view `width` by
-   * `height` points (scaled to CSS px whatever the page's zoom). The answer
-   * is decided now, from the layout under the press: an empty part of a drag
-   * region drags (in one press, even in an inactive window); a control, or
-   * a spot that becomes a control while the button is held, never does.
+   * macOS: the shell's question about one left mouse-down on the view, in an
+   * active or inactive window. An empty part of a drag region drags (in one
+   * press, even in an inactive window); a control, or a spot the page
+   * changed under before the press could be read, never does.
    */
-  const answerProbe = (id: number, x: number, y: number, width: number, height: number) => {
+  const answerProbe = (probe: unknown) => {
     retry = null;
-    if (!view || !Number.isSafeInteger(id) || !(width > 0) || !(height > 0)) return;
-    const at = doc.elementFromPoint((x * view.innerWidth) / width, (y * view.innerHeight) / height);
-    if (!inDragRegion(at)) return;
-    drag(id);
-    retry = id;
+    stopWaiting();
+    if (!view || !isProbe(probe)) return;
+    const spot = {
+      x: (probe.x * view.innerWidth) / probe.width,
+      y: (probe.y * view.innerHeight) / probe.height,
+    };
+    const now = Date.now();
+    if (!probe.page) {
+      seen = [];
+      skip = { ...spot, until: now + PRESS_WAIT_MS };
+      if (!probe.drag || probe.at === null) return;
+      if (changedAt >= probe.at - CLOCK_SLOP_MS) return;
+      if (inDragRegion(doc.elementFromPoint(spot.x, spot.y))) approve(probe.id);
+      return;
+    }
+    seen = seen.filter((press) => now - press.time <= PRESS_KEEP_MS);
+    const index = seen.findIndex((press) => press.clicks === probe.clicks && near(press, spot));
+    const press = seen[index];
+    if (press) {
+      // Anything older is a press no question will claim.
+      seen = seen.slice(index + 1);
+      if (press.drag && probe.drag) approve(probe.id);
+      return;
+    }
+    waiting = { probe, ...spot, timer: setTimeout(stopWaiting, PRESS_WAIT_MS) };
   };
+  const changes =
+    macos && typeof MutationObserver !== "undefined"
+      ? new MutationObserver((records) => {
+          const moved = records.some(
+            (record) =>
+              record.type === "attributes" ||
+              [...record.addedNodes, ...record.removedNodes].some(
+                (node) => node.nodeType === Node.ELEMENT_NODE,
+              ),
+          );
+          if (moved) changedAt = Date.now();
+        })
+      : null;
   doc.addEventListener("mousedown", onMouseDown);
   if (macos) {
+    doc.addEventListener("mousedown", onPress, true);
     doc.addEventListener("mousemove", onMouseMove);
     doc.addEventListener("mouseup", onMouseUp);
+    changes?.observe(doc, {
+      subtree: true,
+      childList: true,
+      attributes: true,
+      attributeFilter: ["hidden"],
+    });
     if (view) view.__reinWindowDragProbe = answerProbe;
   }
   return () => {
     doc.removeEventListener("mousedown", onMouseDown);
+    doc.removeEventListener("mousedown", onPress, true);
     doc.removeEventListener("mousemove", onMouseMove);
     doc.removeEventListener("mouseup", onMouseUp);
+    changes?.disconnect();
+    stopWaiting();
     if (view && view.__reinWindowDragProbe === answerProbe) delete view.__reinWindowDragProbe;
   };
 }
 
 declare global {
   interface Window {
-    /** The macOS shell's question about a press as it goes down (`installWindowDrag`). */
-    __reinWindowDragProbe?: (
-      id: number,
-      x: number,
-      y: number,
-      width: number,
-      height: number,
-    ) => void;
+    /** The macOS shell's question about a press (`installWindowDrag`, `DragProbe`). */
+    __reinWindowDragProbe?: (probe: unknown) => void;
   }
 }
 
