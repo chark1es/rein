@@ -299,6 +299,26 @@ describe("projects across computers", () => {
     expect(group?.lastActivity).toBe(Date.parse("2026-11-20T11:00:00Z"));
   });
 
+  it("puts an unregistered folder at a checkout's place under home in that repository", () => {
+    const groups = sidebarProjects({
+      visible: [studioThread({ thread_id: "s", workspace_path: "/home/me/code/api" })],
+      all: [],
+      placed: [
+        {
+          machine: "local",
+          projects: [registered("p1", "/Users/me/code/api", { repo: "github.com/acme/api" })],
+          home: "/Users/me",
+        },
+        { machine: STUDIO, projects: [], home: "/home/me" },
+      ],
+      front: "local",
+      prefs: PREFS,
+    });
+    expect(groups.map((group) => [group.key, group.members.length])).toEqual([
+      ["repo:github.com/acme/api", 2],
+    ]);
+  });
+
   it("keeps different repositories with the same folder name apart", () => {
     const groups = sidebarProjects({
       visible: [],

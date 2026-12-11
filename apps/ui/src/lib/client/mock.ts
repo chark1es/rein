@@ -2239,6 +2239,7 @@ class MockDaemon {
       name: "infra",
       created_at: new Date(Date.now() - 86_400_000).toISOString(),
       git: true,
+      repo: "github.com/you/infra",
     },
   ];
   /** Background clones, with the timers that move them along. */
@@ -2314,6 +2315,9 @@ class MockDaemon {
       for (const [id, entry] of this.threads) {
         if (!own(entry.summary.host)) this.threads.delete(id);
       }
+      // Each computer registers its own projects; the same repository can be
+      // on both, at different paths (ADR-134).
+      this.projects = mockComputerProjects(computer.host);
     }
     this.mcpServers = buildMcpServers();
     this.skillInventory = buildSkillInventory();
@@ -7136,4 +7140,32 @@ export function planModelMerges(
     if ((sizes.get(row) ?? 0) < 2) next.delete(model);
   }
   return next;
+}
+
+/** Dev only: the projects each mock computer of the dev account has registered (ADR-134). */
+function mockComputerProjects(host: string): Project[] {
+  const at = (days: number) => new Date(Date.now() - days * 86_400_000).toISOString();
+  const project = (id: string, path: string, repo: string | null, days: number): Project => ({
+    id,
+    host,
+    path,
+    name: path.split("/").at(-1) ?? path,
+    created_at: at(days),
+    git: repo !== null,
+    ...(repo ? { repo } : {}),
+  });
+  if (host === "atlas") {
+    return [
+      project("prj_atlas_infra", "/home/you/code/infra", "github.com/you/infra", 1),
+      project("prj_atlas_rein", "/home/you/code/rein", "github.com/you/rein", 9),
+    ];
+  }
+  if (host === "orion") {
+    return [
+      project("prj_orion_rein", "/Users/you/src/rein", "github.com/you/rein", 4),
+      project("prj_orion_site", "/Users/you/src/site", "github.com/you/site", 2),
+      project("prj_orion_notes", "/Users/you/notes", null, 6),
+    ];
+  }
+  return [];
 }

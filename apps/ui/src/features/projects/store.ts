@@ -694,6 +694,19 @@ export function sidebarProjects(input: {
       });
     }
   }
+  // A folder that is not registered has no repository the client knows of;
+  // at the same place under home as a registered checkout of one, it is that
+  // repository's (the same clone on another computer).
+  const repoAtPath = new Map<string, string>();
+  for (const { machine, project } of registered.values()) {
+    if (!project.repo) continue;
+    const at = identityOf(project.path, null, homes.get(machine) ?? null);
+    if (!repoAtPath.has(at)) repoAtPath.set(at, `repo:${project.repo}`);
+  }
+  const identityFor = (path: string, project: Project | null, machine: MachineKey) => {
+    const own = identityOf(path, project, homes.get(machine) ?? null);
+    return project?.repo ? own : (repoAtPath.get(own) ?? own);
+  };
   const activity = new Map<string, number>();
   for (const thread of all) {
     const key = projectKey(thread);
@@ -743,9 +756,7 @@ export function sidebarProjects(input: {
     const path = thread.project_path ?? thread.workspace_path;
     const known = registered.get(legacy);
     const project = thread.chat ? null : (known?.project ?? null);
-    const identity = thread.chat
-      ? CHATS_GROUP
-      : identityOf(path, project, homes.get(machine) ?? null);
+    const identity = thread.chat ? CHATS_GROUP : identityFor(path, project, machine);
     const group = join(
       identity,
       legacy,
@@ -762,7 +773,7 @@ export function sidebarProjects(input: {
   }
   for (const [legacy, { machine, project, host }] of registered) {
     join(
-      identityOf(project.path, project, homes.get(machine) ?? null),
+      identityFor(project.path, project, machine),
       legacy,
       { machine, host, ownHost: project.host, path: project.path, project },
       false,
