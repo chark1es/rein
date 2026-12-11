@@ -2628,20 +2628,19 @@ const SYNC_SESSION_KEY: &str = "sync_session";
 /// The `skill_state` keys that belong to one Connect session: what this
 /// machine pulled from it, pushed to it and learned of it. Another session
 /// starts without them ([`sync_state_for`]).
-const SESSION_SYNC_KEYS: [&str; 6] = [
+const SESSION_SYNC_KEYS: [&str; 4] = [
     "sync_etag",
     "sync_last",
     SYNC_PUSHED_KEY,
     sync::RELAY_WITHOUT_ENABLEMENT_KEY,
-    sync::ENABLEMENT_READ_KEY,
-    // Where round 4 kept the owner (never released).
-    "sync_account",
 ];
 
 /// Makes the registry's sync state `session`'s (ADR-135): kept when it is
 /// already, otherwise all of it goes, so that session syncs from its
-/// beginning. Signed out (`None`), nothing is kept. State kept before
-/// sessions were recorded belongs to the first session that syncs.
+/// beginning. Signed out (`None`), nothing is kept. State that names no
+/// session (kept by a daemon from before sessions were recorded) is never
+/// adopted by whichever session is signed in: it goes too, so every
+/// machine syncs from the start once after the update.
 async fn sync_state_for(
     registry: &store::Registry,
     session: Option<&str>,
@@ -2650,10 +2649,8 @@ async fn sync_state_for(
     if kept.is_some() && kept.as_deref() == session {
         return Ok(());
     }
-    if kept.is_some() || session.is_none() {
-        for key in SESSION_SYNC_KEYS {
-            registry.remove_state(key).await?;
-        }
+    for key in SESSION_SYNC_KEYS {
+        registry.remove_state(key).await?;
     }
     match session {
         Some(session) => registry.set_state(SYNC_SESSION_KEY, session).await,

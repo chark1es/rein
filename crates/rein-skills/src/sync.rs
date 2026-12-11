@@ -37,12 +37,6 @@ use crate::store::{Registry, SkillRecord, SyncStamp};
 /// the last push, so a sync that only pulls can still say so.
 const BLOCKED_KEY: &str = "sync_blocked";
 
-/// The `skill_state` key set once this registry has read every on/off
-/// choice on the relay (ADR-135). A daemon from before on/off sync pulled
-/// past the choices without reading them; its cursor would skip them
-/// forever, so the first sync after the upgrade reads them all once more.
-pub const ENABLEMENT_READ_KEY: &str = "sync_enablement_read";
-
 /// The `skill_state` key set while the relay says it does not store on/off
 /// choices (a relay from before ADR-135). Choices made meanwhile wait here:
 /// they are not marked sent, and go out once a relay that stores them
@@ -243,9 +237,6 @@ pub struct Prepared {
     pub cursor: Option<String>,
     /// Skills the secret scanner keeps on this machine.
     pub blocked: Vec<BlockedSkill>,
-    /// Read every on/off choice on the relay once more, from the start
-    /// (see [`ENABLEMENT_READ_KEY`]).
-    pub replay_enablement: bool,
     /// The last relay answer said it drops on/off choices
     /// ([`RELAY_WITHOUT_ENABLEMENT_KEY`]).
     pub relay_without_enablement: bool,
@@ -321,9 +312,6 @@ pub async fn prepare(
         .filter(|(_, stamp)| !stamp.deleted)
         .map(|(id, stamp)| (id.clone(), stamp.revision))
         .collect();
-    // A first pull reads everything anyway.
-    let replay_enablement =
-        cursor.is_some() && registry.state(ENABLEMENT_READ_KEY).await?.is_none();
     Ok(Prepared {
         entries,
         push,
@@ -332,7 +320,6 @@ pub async fn prepare(
         revisions,
         cursor,
         blocked,
-        replay_enablement,
         relay_without_enablement,
         choices_were_on_relay,
     })
@@ -434,33 +421,25 @@ pub struct Exchanged {
     pub pull: SkillSyncPullResponse,
     /// Whether the entries were pushed.
     pub pushed: bool,
-    /// Every entry on the relay, read for its on/off choice only, when the
-    /// snapshot asked for a replay.
-    pub replay: Option<SkillSyncPullResponse>,
 }
 
 impl Exchanged {
-    /// Whether every pull answer here was served under the switch at
-    /// exactly `revision`, the one the daemon read for this sync (ADR-135).
-    /// `Err` carries the switch an answer was served under instead, when it
-    /// named one: the caller drops the whole answer and ends as that switch
-    /// says. A relay from before the switch names none, and the daemon read
-    /// none from it either.
+    /// Whether the pull answer was served under the switch at exactly
+    /// `revision`, the one the daemon read for this sync (ADR-135). `Err`
+    /// carries the switch it was served under instead, when it named one:
+    /// the caller drops the whole answer and ends as that switch says. A
+    /// relay from before the switch names none, and the daemon read none
+    /// from it either.
     pub fn served_under(&self, revision: Option<i64>) -> Result<(), Option<LibrarySwitch>> {
-        for answer in std::iter::once(&self.pull).chain(self.replay.as_ref()) {
-            match &answer.library_sync {
-                Some(served) if served.library_sync && Some(served.revision) == revision => {}
-                Some(served) => {
-                    return Err(Some(LibrarySwitch {
-                        on: served.library_sync,
-                        revision: Some(served.revision),
-                    }));
-                }
-                None if revision.is_none() => {}
-                None => return Err(None),
-            }
+        match &self.pull.library_sync {
+            Some(served) if served.library_sync && Some(served.revision) == revision => Ok(()),
+            Some(served) => Err(Some(LibrarySwitch {
+                on: served.library_sync,
+                revision: Some(served.revision),
+            })),
+            None if revision.is_none() => Ok(()),
+            None => Err(None),
         }
-        Ok(())
     }
 }
 
@@ -515,17 +494,10 @@ pub async fn exchange(
             },
         )
         .await?;
-    let replay = if prepared.replay_enablement {
-        go()?;
-        Some(api.pull(session, SkillSyncPull { since: None }).await?)
-    } else {
-        None
-    };
     Ok(Exchanged {
         push: answer,
         pull,
         pushed: prepared.push,
-        replay,
     })
 }
 
@@ -540,12 +512,7 @@ pub async fn finish(
     prepared: &Prepared,
     exchanged: Exchanged,
 ) -> Result<SyncReport, SkillError> {
-    let Exchanged {
-        push,
-        pull,
-        replay,
-        pushed,
-    } = exchanged;
+    let Exchanged { push, pull, pushed } = exchanged;
     // What the relay does with on/off choices, as it said this time. The
     // pull always runs, so it always says.
     let relay_stores_choices = pull.enablement || (pushed && push.enablement);
@@ -633,24 +600,6 @@ pub async fn finish(
             );
         }
     }
-    // Only the on/off choices of the replay: its content was read before.
-    if let Some(replay) = &replay {
-        for entry in &replay.entries {
-            if let Some(enablement) = &entry.enabled
-                && !entry.deleted
-            {
-                follow(
-                    &entry.skill_id,
-                    apply_enablement(registry, &entry.skill_id, enablement).await?,
-                );
-            }
-        }
-    }
-    // A full pull (the first, or the replay) read every choice there is.
-    if replay.is_some() || prepared.cursor.is_none() {
-        registry.set_state(ENABLEMENT_READ_KEY, "1").await?;
-    }
-
     let conflicts = registry.conflicts().await?.len() as u32;
     let etag = pull.etag.or(push.etag).or_else(|| prepared.cursor.clone());
     if let Some(etag) = &etag {

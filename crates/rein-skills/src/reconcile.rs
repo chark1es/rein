@@ -3351,34 +3351,57 @@ printf '[\n {"name": "%s", "status": "installed", "path": "%s"}\n]\n' "$name" "$
         );
     }
 
-    // A daemon from before on/off sync pulled past A's switch without
-    // reading it. After the upgrade, its first sync reads every choice once
-    // more, and only that once.
+    // GPT round 5 P1 (ADR-135 rule 3): a daemon from before sync state
+    // named its session kept a cursor (50 here) from account A. After the
+    // update, account B is signed in before it ever syncs. That cursor is
+    // not B's: it is dropped, and B's first sync pulls everything B has,
+    // entries 1-50 included, content and on/off choices alike. (It used to
+    // be adopted by whichever account synced first, and B's first 50
+    // entries were never applied.)
     #[tokio::test]
-    async fn an_upgraded_daemon_reads_the_choices_it_pulled_past() {
-        let (relay, [(_da, _ha, a), (_db, _hb, b)], record) = two_machines().await;
-        a.set_on(&record.id, false).await.unwrap();
-        a.sync_now().await.unwrap();
-        // The old daemon: at the relay's cursor, never read the choice.
-        let seq = relay.seq.load(std::sync::atomic::Ordering::SeqCst);
-        b.registry
-            .set_state("sync_etag", &seq.to_string())
-            .await
-            .unwrap();
-        b.registry
-            .remove_state(crate::sync::ENABLEMENT_READ_KEY)
-            .await
-            .unwrap();
+    async fn an_update_drops_sync_state_that_names_no_session() {
+        let b = Arc::new(MemoryRelay::default());
+        let (_do, _ho, other) =
+            synced_service(Arc::clone(&b) as Arc<dyn crate::SkillSyncApi>).await;
+        let fmt = add_folder(&other, "fmt", "v1").await;
+        other.set_on(&fmt.id, false).await.unwrap();
+        other.sync_now().await.unwrap();
+        b.seq.store(50, std::sync::atomic::Ordering::SeqCst);
 
-        b.sync_now().await.unwrap();
-        assert!(
-            rows_of(&b, &record.id).await.values().all(|on| !*on),
-            "{:?}",
-            rows_of(&b, &record.id).await
+        // What the daemon before the update left: a cursor at 50, what it
+        // pushed, and no session.
+        let data = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        {
+            let legacy = crate::store::Registry::open(data.path()).await.unwrap();
+            legacy.set_state("sync_etag", "50").await.unwrap();
+            legacy
+                .set_state(crate::SYNC_PUSHED_KEY, "pushed-to-a")
+                .await
+                .unwrap();
+            assert_eq!(legacy.state(crate::SYNC_SESSION_KEY).await.unwrap(), None);
+        }
+        let updated = SkillsService::with_layouts(
+            data.path(),
+            HostId::new("host_test"),
+            layouts(home.path()),
+            Some(Arc::clone(&b) as Arc<dyn crate::SkillSyncApi>),
+        )
+        .await
+        .unwrap();
+        assert_eq!(updated.registry.state("sync_etag").await.unwrap(), None);
+
+        assert_eq!(
+            updated.sync_now().await.unwrap().state,
+            SkillSyncState::Synced
         );
-        let pulls = MemoryRelay::count(&relay.pulls);
-        b.sync_now().await.unwrap();
-        assert_eq!(MemoryRelay::count(&relay.pulls), pulls + 1, "replayed once");
+        let pulled = updated
+            .registry
+            .find_by_name("fmt")
+            .await
+            .unwrap()
+            .expect("B's entries before the old cursor are applied");
+        assert!(rows_of(&updated, &pulled.id).await.values().all(|on| !*on));
     }
 
     // A synced update that only makes a script executable reaches a
