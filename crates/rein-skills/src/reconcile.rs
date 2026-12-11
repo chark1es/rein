@@ -415,7 +415,7 @@ impl SkillsService {
             for (skill_id, choice) in self.registry.enablements().await? {
                 let mut turned_on = false;
                 for harness in &returned {
-                    let Some(on) = choice.harnesses.get(harness.slug()).copied() else {
+                    let Some(on) = choice.on_for(harness.slug()) else {
                         continue;
                     };
                     let current = installs
@@ -597,7 +597,7 @@ impl SkillsService {
             }
             let on = choice
                 .as_ref()
-                .and_then(|choice| choice.harnesses.get(harness.slug()).copied())
+                .and_then(|choice| choice.on_for(harness.slug()))
                 .unwrap_or(fresh || visible.contains(&harness));
             self.registry
                 .set_install(&record.id, harness, &self.machine_id, "", on, Utc::now())
@@ -2751,6 +2751,12 @@ printf '[\n {"name": "%s", "status": "installed", "path": "%s"}\n]\n' "$name" "$
         seq: std::sync::atomic::AtomicI64,
         /// The account's sync switch is off; push and pull are refused.
         off: std::sync::atomic::AtomicBool,
+        /// The switch's revision: every write of it moves it on, and a push
+        /// carrying another one is refused, as rein-connect does.
+        revision: std::sync::atomic::AtomicI64,
+        /// Turn the switch off right after answering the next read of it:
+        /// the off lands between a daemon's read and its push.
+        off_after_read: std::sync::atomic::AtomicBool,
         /// A relay from before on/off sync: it drops every choice.
         legacy: std::sync::atomic::AtomicBool,
         pushes: std::sync::atomic::AtomicUsize,
@@ -2767,8 +2773,18 @@ printf '[\n {"name": "%s", "status": "installed", "path": "%s"}\n]\n' "$name" "$
         fn count(counter: &std::sync::atomic::AtomicUsize) -> usize {
             counter.load(std::sync::atomic::Ordering::SeqCst)
         }
-        fn set_off(&self, off: bool) {
+        /// Writes the switch, as `PUT /v1/me/library-sync` does: returns
+        /// the new revision, which a notice would carry.
+        fn set_off(&self, off: bool) -> Option<i64> {
             self.off.store(off, std::sync::atomic::Ordering::SeqCst);
+            Some(
+                self.revision
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                    + 1,
+            )
+        }
+        fn current_revision(&self) -> i64 {
+            self.revision.load(std::sync::atomic::Ordering::SeqCst)
         }
         fn set_legacy(&self, legacy: bool) {
             self.legacy
@@ -2792,9 +2808,20 @@ printf '[\n {"name": "%s", "status": "installed", "path": "%s"}\n]\n' "$name" "$
             &self,
             request: rein_protocol::SkillSyncPush,
         ) -> Result<rein_protocol::SkillSyncPushResponse, SkillError> {
+            self.push_gated(request, None).await
+        }
+
+        async fn push_gated(
+            &self,
+            request: rein_protocol::SkillSyncPush,
+            revision: Option<i64>,
+        ) -> Result<rein_protocol::SkillSyncPushResponse, SkillError> {
             self.pushes
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             self.refuse_if_off()?;
+            if revision.is_some_and(|revision| revision != self.current_revision()) {
+                return Err(SkillError::SyncOff);
+            }
             let legacy = self.is_legacy();
             let mut rows = self.rows.lock().unwrap();
             let mut accepted = Vec::new();
@@ -2816,14 +2843,13 @@ printf '[\n {"name": "%s", "status": "installed", "path": "%s"}\n]\n' "$name" "$
                     stored.enabled = enabled;
                     *seq = next();
                 }
-                if let Some(choice) = &entry.enabled
-                    && stored
-                        .enabled
-                        .as_ref()
-                        .is_none_or(|have| have.updated_at < choice.updated_at)
-                {
-                    stored.enabled = Some(choice.clone());
-                    *seq = next();
+                // Harness by harness, as rein-connect merges them.
+                if let Some(choice) = &entry.enabled {
+                    let mut merged = stored.enabled.clone().unwrap_or_default();
+                    if merged.merge(choice) {
+                        stored.enabled = Some(merged);
+                        *seq = next();
+                    }
                 }
                 accepted.push(rein_protocol::SkillSyncAck {
                     skill_id: entry.skill_id.clone(),
@@ -2882,10 +2908,20 @@ printf '[\n {"name": "%s", "status": "installed", "path": "%s"}\n]\n' "$name" "$
             })
         }
 
-        async fn library_sync(&self) -> Result<bool, SkillError> {
+        async fn library_sync(&self) -> Result<crate::LibrarySwitch, SkillError> {
             self.checks
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            Ok(!self.off.load(std::sync::atomic::Ordering::SeqCst))
+            let switch = crate::LibrarySwitch {
+                on: !self.off.load(std::sync::atomic::Ordering::SeqCst),
+                revision: Some(self.current_revision()),
+            };
+            if self
+                .off_after_read
+                .swap(false, std::sync::atomic::Ordering::SeqCst)
+            {
+                self.set_off(true);
+            }
+            Ok(switch)
         }
     }
 
@@ -3143,8 +3179,8 @@ printf '[\n {"name": "%s", "status": "installed", "path": "%s"}\n]\n' "$name" "$
         // Every later sync too, until the switch is on again.
         service.sync_now().await.unwrap();
         assert_eq!(MemoryRelay::count(&relay.pushes), 0);
-        relay.set_off(false);
-        service.library_sync_changed(true);
+        let revision = relay.set_off(false);
+        service.library_sync_changed(true, revision);
         assert_eq!(
             service.sync_now().await.unwrap().state,
             SkillSyncState::Synced
@@ -3184,8 +3220,8 @@ printf '[\n {"name": "%s", "status": "installed", "path": "%s"}\n]\n' "$name" "$
             synced_service(Arc::clone(&relay) as Arc<dyn crate::SkillSyncApi>).await;
         service.sync_now().await.unwrap();
         let pushes = MemoryRelay::count(&relay.pushes);
-        relay.set_off(true);
-        service.library_sync_changed(false);
+        let revision = relay.set_off(true);
+        service.library_sync_changed(false, revision);
         assert_eq!(service.sync_status().state, SkillSyncState::Off);
         add_folder(&service, "lint", "v1").await;
         service.sync_now().await.unwrap();
@@ -3260,7 +3296,7 @@ printf '[\n {"name": "%s", "status": "installed", "path": "%s"}\n]\n' "$name" "$
         a.sync_now().await.unwrap();
         let choice = a.registry.enablement(&record.id).await.unwrap();
         assert!(
-            choice.is_some_and(|choice| choice.harnesses.values().all(|on| !*on)),
+            choice.is_some_and(|choice| choice.harnesses.values().all(|choice| !choice.on)),
             "A follows B's switch"
         );
         let rows = rows_of(&a, &record.id).await;
@@ -3436,7 +3472,9 @@ printf '[\n {"name": "%s", "status": "installed", "path": "%s"}\n]\n' "$name" "$
             async move { service.sync_now().await }
         });
         until(|| MemoryRelay::count(&relay.checks) == 1).await;
-        service.library_sync_changed(false);
+        // The notice of an off connect does not answer yet (its reads
+        // still say on, at the older revision).
+        service.library_sync_changed(false, Some(relay.current_revision() + 1));
         drop(folders);
         let status = syncing.await.unwrap().unwrap();
         assert_eq!(status.state, SkillSyncState::Off);
@@ -3466,7 +3504,7 @@ printf '[\n {"name": "%s", "status": "installed", "path": "%s"}\n]\n' "$name" "$
             async move { service.sync_now().await }
         });
         until(|| service.sync_status().state == SkillSyncState::Syncing).await;
-        service.library_sync_changed(false);
+        service.library_sync_changed(false, Some(relay.current_revision() + 1));
         drop(folders);
         let status = syncing.await.unwrap().unwrap();
         assert_eq!(status.state, SkillSyncState::Off);
@@ -3477,6 +3515,197 @@ printf '[\n {"name": "%s", "status": "installed", "path": "%s"}\n]\n' "$name" "$
             Some(false),
             "connect's older answer does not undo the notice"
         );
+    }
+
+    // ------------------------------------------------------------------
+    // ADR-135 round 3: connect decides the switch (read before every push,
+    // the push carries its revision), notices carry revisions, a pull is
+    // applied only while the switch has not moved, choices merge harness by
+    // harness, and an edit picked up while placing a pull goes out at once.
+    // ------------------------------------------------------------------
+
+    // GPT round 3 P0: the first sync read the switch on, then waited for
+    // the folders; the switch went off meanwhile and the notice never came
+    // (the relay socket was down). The read right before the push sees it.
+    #[tokio::test]
+    async fn an_off_missed_during_the_folder_wait_stops_the_first_push() {
+        let relay = Arc::new(MemoryRelay::default());
+        let (_data, _home, service) =
+            synced_service(Arc::clone(&relay) as Arc<dyn crate::SkillSyncApi>).await;
+        add_folder(&service, "lint", "v1").await;
+        assert_eq!(service.library_sync_cached(), None);
+        let folders = service.fs.lock().await;
+        let syncing = tokio::spawn({
+            let service = Arc::clone(&service);
+            async move { service.sync_now().await }
+        });
+        until(|| MemoryRelay::count(&relay.checks) == 1).await;
+        // Off on rein-connect, and no notice.
+        relay.set_off(true);
+        drop(folders);
+        let status = syncing.await.unwrap().unwrap();
+        assert_eq!(status.state, SkillSyncState::Off);
+        assert_eq!(MemoryRelay::count(&relay.pushes), 0, "no bundle sent");
+        assert_eq!(MemoryRelay::count(&relay.checks), 2, "asked again");
+    }
+
+    // The off lands after the daemon's read said on and before its push:
+    // the push carries the revision it read, so connect stores nothing.
+    #[tokio::test]
+    async fn an_off_between_the_read_and_the_push_stores_nothing() {
+        let relay = Arc::new(MemoryRelay::default());
+        let (_data, _home, service) =
+            synced_service(Arc::clone(&relay) as Arc<dyn crate::SkillSyncApi>).await;
+        add_folder(&service, "lint", "v1").await;
+        service.sync_now().await.unwrap();
+        add_folder(&service, "fmt", "v1").await;
+        relay
+            .off_after_read
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let status = service.sync_now().await.unwrap();
+        assert_eq!(status.state, SkillSyncState::Off);
+        let rows = relay.rows.lock().unwrap();
+        assert!(
+            rows.values().all(|(entry, _)| entry.name != "fmt"),
+            "the refused push stored nothing"
+        );
+        drop(rows);
+        assert_eq!(service.library_sync_cached(), Some(false));
+    }
+
+    // GPT round 3 P1: switch notices can overtake each other. An older
+    // revision than the daemon knows changes nothing.
+    #[tokio::test]
+    async fn an_older_switch_notice_is_ignored() {
+        let relay = Arc::new(MemoryRelay::default());
+        let (_data, _home, service) =
+            synced_service(Arc::clone(&relay) as Arc<dyn crate::SkillSyncApi>).await;
+        service.library_sync_changed(true, Some(3));
+        service.library_sync_changed(false, Some(2));
+        assert_eq!(service.library_sync_cached(), Some(true));
+        assert_ne!(service.sync_status().state, SkillSyncState::Off);
+        service.library_sync_changed(false, Some(4));
+        assert_eq!(service.library_sync_cached(), Some(false));
+        assert_eq!(service.sync_status().state, SkillSyncState::Off);
+        // A read connect answered before that write does not undo it.
+        service.library_sync_view().accept(crate::LibrarySwitch {
+            on: true,
+            revision: Some(3),
+        });
+        assert_eq!(service.library_sync_cached(), Some(false));
+    }
+
+    // GPT round 3 P1 / DeepSeek round 3 P2: the switch goes off while a
+    // pull is out. Its answer is not applied, the cursor stays, and the
+    // sync ends saying Off, not Synced.
+    #[tokio::test]
+    async fn a_pull_out_when_the_switch_goes_off_is_not_applied() {
+        let (relay, [(_da, _ha, a), (_db, _hb, b)], record) = two_machines().await;
+        a.set_on(&record.id, false).await.unwrap();
+        a.sync_now().await.unwrap();
+        let cursor = b.registry.state("sync_etag").await.unwrap();
+        relay
+            .pause_pull
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let syncing = tokio::spawn({
+            let b = Arc::clone(&b);
+            async move { b.sync_now().await }
+        });
+        relay.entered.notified().await;
+        // Stored and announced while the pull's answer is on its way.
+        let revision = relay.set_off(true);
+        b.library_sync_changed(false, revision);
+        relay.set_off(false);
+        relay.off.store(false, std::sync::atomic::Ordering::SeqCst);
+        relay.release.notify_one();
+        let status = syncing.await.unwrap().unwrap();
+        assert_eq!(status.state, SkillSyncState::Off);
+        assert_eq!(b.sync_status().state, SkillSyncState::Off);
+        assert!(
+            rows_of(&b, &record.id).await.values().all(|on| *on),
+            "A's switch was not applied"
+        );
+        assert_eq!(b.registry.state("sync_etag").await.unwrap(), cursor);
+    }
+
+    // GPT round 3 P1: two machines switch different harnesses of one skill
+    // at once. Both changes survive, on the relay and on a third machine.
+    #[tokio::test]
+    async fn switches_of_different_harnesses_from_two_machines_both_survive() {
+        let (relay, [(_da, _ha, a), (_db, _hb, b)], record) = two_machines().await;
+        let (_dc, _hc, c) =
+            synced_service(Arc::clone(&relay) as Arc<dyn crate::SkillSyncApi>).await;
+        c.sync_now().await.unwrap();
+        // Neither has seen the other's change when it pushes.
+        a.set_enabled(&record.id, HarnessKind::Codex, false)
+            .await
+            .unwrap();
+        b.set_enabled(&record.id, HarnessKind::ClaudeCode, false)
+            .await
+            .unwrap();
+        a.sync_now().await.unwrap();
+        b.sync_now().await.unwrap();
+        a.sync_now().await.unwrap();
+        c.sync_now().await.unwrap();
+        for (machine, service) in [("A", &a), ("B", &b), ("C", &c)] {
+            let rows = rows_of(service, &record.id).await;
+            assert_eq!(
+                rows.get(&HarnessKind::Codex),
+                Some(&false),
+                "{machine}: {rows:?}"
+            );
+            assert_eq!(
+                rows.get(&HarnessKind::ClaudeCode),
+                Some(&false),
+                "{machine}: {rows:?}"
+            );
+        }
+        // The relay holds both choices, each with its own time.
+        let rows = relay.rows.lock().unwrap();
+        let choice = rows[&record.id].0.enabled.clone().unwrap();
+        drop(rows);
+        assert_eq!(choice.on_for("codex"), Some(false));
+        assert_eq!(choice.on_for("claude-code"), Some(false));
+        // And it settles: nothing more goes back and forth.
+        let seq = relay.seq.load(std::sync::atomic::Ordering::SeqCst);
+        for service in [&a, &b, &c] {
+            service.sync_now().await.unwrap();
+        }
+        assert_eq!(relay.seq.load(std::sync::atomic::Ordering::SeqCst), seq);
+    }
+
+    // GPT round 3 P1: placing a pulled on/off choice picks up a hand edit
+    // of that skill. The edit was not sent, so a sync is woken for it at
+    // once rather than on the five-minute timer, and the next sync sends it.
+    #[tokio::test]
+    async fn an_edit_picked_up_while_placing_a_pull_wakes_a_sync() {
+        let (relay, [(_da, _ha, a), (_db, home_b, b)], record) = two_machines().await;
+        a.set_enabled(&record.id, HarnessKind::ClaudeCode, false)
+            .await
+            .unwrap();
+        a.sync_now().await.unwrap();
+        // Edited by hand on B; no scan has run since.
+        write_skill(&home_b.path().join(".agents/skills/lint"), "lint", "edited on B");
+        // Drop any wake from before this sync.
+        let _ = tokio::time::timeout(
+            std::time::Duration::from_millis(10),
+            b.sync_wake.notified(),
+        )
+        .await;
+        b.sync_now().await.unwrap();
+        assert_ne!(
+            b.registry.get(&record.id).await.unwrap().version,
+            record.version,
+            "placing the pull picked up the edit"
+        );
+        tokio::time::timeout(std::time::Duration::from_millis(100), b.sync_wake.notified())
+            .await
+            .expect("no sync was woken for the edit");
+        assert!(b.unsent().await.unwrap());
+        let pushes = MemoryRelay::count(&relay.pushes);
+        b.sync_now().await.unwrap();
+        assert_eq!(MemoryRelay::count(&relay.pushes), pushes + 1, "sent");
+        assert!(!b.unsent().await.unwrap());
     }
 
     // A relay from before on/off sync drops the choices: they are not

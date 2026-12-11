@@ -53,11 +53,42 @@ pub const RELAY_WITHOUT_ENABLEMENT_KEY: &str = "sync_relay_without_enablement";
 /// took the push dropped the on/off choices ([`pushed_fingerprint`]).
 const CONTENT_ONLY: &str = "content:";
 
+/// The account's "Sync skills and MCP servers" switch as rein-connect has
+/// it (ADR-135).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LibrarySwitch {
+    /// On or off.
+    pub on: bool,
+    /// Grows with every write of the switch; `None` from a relay that
+    /// predates it (which always syncs).
+    pub revision: Option<i64>,
+}
+
+impl LibrarySwitch {
+    /// What a relay without the switch amounts to: always on.
+    pub const ALWAYS_ON: Self = Self {
+        on: true,
+        revision: None,
+    };
+}
+
 /// The small API the daemon implements on top of its connect client.
 #[async_trait]
 pub trait SkillSyncApi: Send + Sync {
     /// Publishes local entries and returns the server's decisions.
     async fn push(&self, request: SkillSyncPush) -> Result<SkillSyncPushResponse, SkillError>;
+
+    /// [`Self::push`], carrying the switch revision the daemon just read as
+    /// on (ADR-135): rein-connect refuses the push before reading it unless
+    /// the switch is still on at exactly that revision, and stores nothing
+    /// from it once the switch moved.
+    async fn push_gated(
+        &self,
+        request: SkillSyncPush,
+        _revision: Option<i64>,
+    ) -> Result<SkillSyncPushResponse, SkillError> {
+        self.push(request).await
+    }
 
     /// Reads entries changed since a cursor.
     async fn pull(&self, request: SkillSyncPull) -> Result<SkillSyncPullResponse, SkillError>;
@@ -73,11 +104,11 @@ pub trait SkillSyncApi: Send + Sync {
 
     /// The account's "Sync skills and MCP servers" switch as rein-connect
     /// has it right now (ADR-135). Asked before anything is built or sent
-    /// while the daemon does not know the switch is on, and before every
-    /// push, so nothing leaves the machine while it is off. A connect that
+    /// while the daemon does not know the switch is on, and right before
+    /// every push, whose request then carries the revision. A connect that
     /// predates the switch always syncs.
-    async fn library_sync(&self) -> Result<bool, SkillError> {
-        Ok(true)
+    async fn library_sync(&self) -> Result<LibrarySwitch, SkillError> {
+        Ok(LibrarySwitch::ALWAYS_ON)
     }
 }
 
@@ -88,8 +119,12 @@ pub struct SyncReport {
     pub status: SkillSyncStatus,
     /// Skill ids whose local copy was replaced by a remote version.
     pub applied: Vec<String>,
-    /// Skill ids whose on/off choice came from another machine.
+    /// Skill ids whose on/off choice here changed to follow another
+    /// machine's: they are placed again.
     pub switched: Vec<String>,
+    /// Skill ids whose on/off choice here is, after the pull, exactly the
+    /// relay's: nothing of it is left to push.
+    pub choices_synced: Vec<String>,
     /// Whether the relay holds this machine's on/off choices after the
     /// sync: it stored the ones just pushed, or already had them. False
     /// while every relay answering said it drops them.
@@ -211,7 +246,7 @@ pub struct Prepared {
 }
 
 /// A digest of what a push of these rows carries: id, local revision,
-/// version, tombstone and when the on/off choice was made. It equals
+/// version, tombstone and the on/off choice. It equals
 /// [`Registry::sync_fingerprint`] for the same registry state.
 pub fn fingerprint_of(stamps: &BTreeMap<String, SyncStamp>) -> String {
     let mut hasher = blake3::Hasher::new();
@@ -222,7 +257,7 @@ pub fn fingerprint_of(stamps: &BTreeMap<String, SyncStamp>) -> String {
                 stamp.revision,
                 stamp.version,
                 i64::from(stamp.deleted),
-                stamp.enabled_at.as_deref().unwrap_or("")
+                stamp.choice.as_deref().unwrap_or("")
             )
             .as_bytes(),
         );
@@ -252,15 +287,8 @@ pub async fn prepare(
             let choices_were_on_relay = !pushed
                 .as_deref()
                 .is_some_and(|pushed| pushed.starts_with(CONTENT_ONLY));
-            // A relay that drops choices is sent content changes only, so a
-            // switch does not send every bundle again to be dropped again.
-            let current = if relay_without_enablement {
-                content_only_fingerprint(&stamps)
-            } else {
-                fingerprint.clone()
-            };
             (
-                pushed.as_deref() != Some(current.as_str()),
+                push_due(&stamps, pushed.as_deref(), relay_without_enablement),
                 choices_were_on_relay,
             )
         }
@@ -301,6 +329,23 @@ pub async fn prepare(
     })
 }
 
+/// Whether a registry with these rows has something the relay does not:
+/// its fingerprint differs from `pushed`, the one recorded after the last
+/// sync. A relay that drops on/off choices is compared on content only, so
+/// a switch does not send every bundle again to be dropped again.
+pub fn push_due(
+    stamps: &BTreeMap<String, SyncStamp>,
+    pushed: Option<&str>,
+    relay_without_enablement: bool,
+) -> bool {
+    let current = if relay_without_enablement {
+        content_only_fingerprint(stamps)
+    } else {
+        fingerprint_of(stamps)
+    };
+    pushed != Some(current.as_str())
+}
+
 /// [`fingerprint_of`] without the on/off choices, marked as such: what a
 /// relay that drops them holds.
 fn content_only_fingerprint(stamps: &BTreeMap<String, SyncStamp>) -> String {
@@ -310,7 +355,7 @@ fn content_only_fingerprint(stamps: &BTreeMap<String, SyncStamp>) -> String {
             (
                 id.clone(),
                 SyncStamp {
-                    enabled_at: None,
+                    choice: None,
                     ..stamp.clone()
                 },
             )
@@ -324,11 +369,14 @@ fn content_only_fingerprint(stamps: &BTreeMap<String, SyncStamp>) -> String {
 ///
 /// Content (revision, version, tombstone) and the on/off choice are
 /// tracked on their own. For each row the snapshot's part is what was
-/// pushed, unless the pull replaced that part, in which case the part as
-/// it is now came from the relay. A part that changed here while the
-/// network call was out is neither, so the fingerprint differs from the
-/// registry's and the next sync pushes it: a switch made during a content
-/// pull, or an edit made during an on/off pull, is never marked as sent.
+/// pushed, unless the pull replaced that part (content `applied`, or a
+/// choice that after the pull is exactly the relay's, `choices_synced`), in
+/// which case the part as it is now came from the relay. `now` is read
+/// right after the pull was applied, before anything is placed. A part
+/// that changed here while the network call was out, or while placing, is
+/// neither, so the fingerprint differs from the registry's and the next
+/// sync pushes it: a switch made during a content pull, or an edit made
+/// during an on/off pull, is never marked as sent.
 ///
 /// When the relay does not hold the choices (`choices_on_relay` false: it
 /// dropped them, or never had them), only content is recorded, so every
@@ -337,7 +385,7 @@ pub fn pushed_fingerprint(
     prepared: &Prepared,
     now: &BTreeMap<String, SyncStamp>,
     applied: &[String],
-    switched: &[String],
+    choices_synced: &[String],
     choices_on_relay: bool,
 ) -> String {
     let ids: std::collections::BTreeSet<&String> =
@@ -348,15 +396,15 @@ pub fn pushed_fingerprint(
         let after = now.get(id);
         let content = if applied.contains(id) { after } else { before };
         let Some(content) = content else { continue };
-        let enabled_at = if switched.contains(id) {
-            after.and_then(|stamp| stamp.enabled_at.clone())
+        let choice = if choices_synced.contains(id) {
+            after.and_then(|stamp| stamp.choice.clone())
         } else {
-            before.and_then(|stamp| stamp.enabled_at.clone())
+            before.and_then(|stamp| stamp.choice.clone())
         };
         known.insert(
             id.clone(),
             SyncStamp {
-                enabled_at,
+                choice,
                 ..content.clone()
             },
         );
@@ -385,12 +433,15 @@ pub struct Exchanged {
 /// Step 2, without any lock: only network I/O. Pushes the snapshot when it
 /// says so, then pulls.
 ///
-/// `still_on` is asked right before each request, with nothing awaited in
-/// between: the account's sync switch going off while the sync prepared
-/// (ADR-135) ends it as [`SkillError::SyncOff`] before anything leaves.
+/// The push carries `revision`, the switch revision the caller read as on
+/// right before (ADR-135): rein-connect refuses it unless the switch is on
+/// at exactly that revision. `still_on` is asked right before each request,
+/// with nothing awaited in between: a switch notice since the caller's read
+/// ends the sync as [`SkillError::SyncOff`] before anything leaves.
 pub async fn exchange(
     api: &dyn SkillSyncApi,
     prepared: &Prepared,
+    revision: Option<i64>,
     still_on: &(dyn Fn() -> bool + Sync),
 ) -> Result<Exchanged, SkillError> {
     let go = || {
@@ -401,11 +452,11 @@ pub async fn exchange(
         }
     };
     let answer = if prepared.push {
-        go()?;
-        api.push(SkillSyncPush {
+        let request = SkillSyncPush {
             entries: prepared.entries.clone(),
-        })
-        .await?
+        };
+        go()?;
+        api.push_gated(request, revision).await?
     } else {
         SkillSyncPushResponse {
             accepted: Vec::new(),
@@ -509,6 +560,15 @@ pub async fn finish(
 
     let mut applied = Vec::new();
     let mut switched = Vec::new();
+    let mut choices_synced = Vec::new();
+    let mut follow = |skill_id: &str, merged: Merged| {
+        if merged.changed && !switched.iter().any(|id| id == skill_id) {
+            switched.push(skill_id.to_owned());
+        }
+        if merged.synced && !choices_synced.iter().any(|id| id == skill_id) {
+            choices_synced.push(skill_id.to_owned());
+        }
+    };
     for entry in &pull.entries {
         // An entry whose content is what this registry held at the
         // snapshot brings only an on/off choice: an edit made here since
@@ -524,9 +584,11 @@ pub async fn finish(
         }
         if let Some(enablement) = &entry.enabled
             && !entry.deleted
-            && apply_enablement(registry, &entry.skill_id, enablement).await?
         {
-            switched.push(entry.skill_id.clone());
+            follow(
+                &entry.skill_id,
+                apply_enablement(registry, &entry.skill_id, enablement).await?,
+            );
         }
     }
     // Only the on/off choices of the replay: its content was read before.
@@ -534,10 +596,11 @@ pub async fn finish(
         for entry in &replay.entries {
             if let Some(enablement) = &entry.enabled
                 && !entry.deleted
-                && !switched.contains(&entry.skill_id)
-                && apply_enablement(registry, &entry.skill_id, enablement).await?
             {
-                switched.push(entry.skill_id.clone());
+                follow(
+                    &entry.skill_id,
+                    apply_enablement(registry, &entry.skill_id, enablement).await?,
+                );
             }
         }
     }
@@ -597,6 +660,7 @@ pub async fn finish(
         },
         applied,
         switched,
+        choices_synced,
         choices_on_relay,
         resend_choices,
     })
@@ -618,28 +682,42 @@ pub async fn sync_now(
         if push { Push::Always } else { Push::Never },
     )
     .await?;
-    let exchanged = exchange(api, &prepared, &|| true).await?;
+    let exchanged = exchange(api, &prepared, None, &|| true).await?;
     finish(registry, machine_id, &prepared, exchanged).await
 }
 
-/// Records another machine's on/off choice when it is newer than the one
-/// here (the latest switch wins, as content does on a tie). Returns whether
-/// it was recorded; the caller places the skill accordingly.
+/// What merging a pulled on/off choice did ([`apply_enablement`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Merged {
+    /// The choice here changed: the skill is placed again.
+    pub changed: bool,
+    /// The choice here is now exactly the relay's: nothing of it is left to
+    /// push.
+    pub synced: bool,
+}
+
+/// Merges another machine's on/off choice into this one, harness by harness
+/// ([`SkillEnablement::merge`]): for each harness the latest choice wins,
+/// and a tie goes to the relay's, the way content does, so every machine
+/// ends up with the relay's choice. A harness switched here more recently
+/// than the relay knows stays, and goes out with the next push.
 pub async fn apply_enablement(
     registry: &Registry,
     skill_id: &str,
     remote: &SkillEnablement,
-) -> Result<bool, SkillError> {
+) -> Result<Merged, SkillError> {
     if registry.get(skill_id).await.is_err() {
-        return Ok(false);
+        return Ok(Merged::default());
     }
-    if let Some(local) = registry.enablement(skill_id).await?
-        && local.updated_at >= remote.updated_at
-    {
-        return Ok(false);
+    let mut merged = registry.enablement(skill_id).await?.unwrap_or_default();
+    let changed = merged.merge(remote);
+    if changed {
+        registry.set_enablement(skill_id, &merged).await?;
     }
-    registry.set_enablement(skill_id, remote).await?;
-    Ok(true)
+    Ok(Merged {
+        changed,
+        synced: merged == *remote,
+    })
 }
 
 /// Applies one pulled entry. Returns whether the local copy changed.
@@ -1043,10 +1121,7 @@ mod tests {
             updated_at: Utc::now() + chrono::Duration::hours(1),
             deleted: false,
             expected_etag: None,
-            enabled: Some(SkillEnablement {
-                harnesses: [("codex".to_owned(), false)].into_iter().collect(),
-                updated_at: Utc::now(),
-            }),
+            enabled: Some(choices(&[("codex", false, Utc::now())])),
         });
         let api = FakeApi {
             pushed: Mutex::new(Vec::new()),
@@ -1060,42 +1135,121 @@ mod tests {
         assert_eq!(report.status.pulled, 1);
     }
 
-    // ADR-135: the latest on/off choice wins, whichever machine made it.
+    /// An on/off choice of these harnesses.
+    fn choices(harnesses: &[(&str, bool, chrono::DateTime<Utc>)]) -> SkillEnablement {
+        SkillEnablement {
+            harnesses: harnesses
+                .iter()
+                .map(|(slug, on, updated_at)| {
+                    (
+                        (*slug).to_owned(),
+                        rein_protocol::SkillHarnessChoice {
+                            on: *on,
+                            updated_at: *updated_at,
+                        },
+                    )
+                })
+                .collect(),
+        }
+    }
+
+    // ADR-135: for each harness the latest on/off choice wins, whichever
+    // machine made it; a harness switched here more recently stays.
     #[tokio::test]
-    async fn the_latest_on_off_choice_wins() {
+    async fn the_latest_on_off_choice_wins_harness_by_harness() {
         let (_dir, registry) = registry().await;
         let source = tempfile::tempdir().unwrap();
         let bundle = skill_bundle(source.path(), "demo", "one");
         let local = rein_protocol::SkillSource::LocalFolder { path: "/x".into() };
         let record = registry.insert(&bundle, &local, Utc::now()).await.unwrap();
-        let choice = |on: bool, at| SkillEnablement {
-            harnesses: [("codex".to_owned(), on)].into_iter().collect(),
-            updated_at: at,
-        };
         let now = Utc::now();
+        let earlier = now - chrono::Duration::seconds(5);
+        let later = now + chrono::Duration::seconds(5);
         registry
-            .set_enablement(&record.id, &choice(true, now))
+            .set_enablement(&record.id, &choices(&[("codex", true, now)]))
             .await
             .unwrap();
-        let older = choice(false, now - chrono::Duration::seconds(5));
-        assert!(
-            !apply_enablement(&registry, &record.id, &older)
+        let older = choices(&[("codex", false, earlier)]);
+        assert_eq!(
+            apply_enablement(&registry, &record.id, &older)
                 .await
-                .unwrap()
+                .unwrap(),
+            Merged {
+                changed: false,
+                synced: false
+            }
         );
-        let newer = choice(false, now + chrono::Duration::seconds(5));
-        assert!(
+        let newer = choices(&[("codex", false, later)]);
+        assert_eq!(
             apply_enablement(&registry, &record.id, &newer)
                 .await
-                .unwrap()
+                .unwrap(),
+            Merged {
+                changed: true,
+                synced: true
+            }
         );
         assert_eq!(registry.enablement(&record.id).await.unwrap(), Some(newer));
-        // A skill this registry does not have is not given a choice.
-        assert!(
-            !apply_enablement(&registry, "sk_missing", &choice(true, now))
+
+        // Claude Code switched here later than the relay knows: it stays,
+        // the relay's Codex choice comes in, and the merge is not yet the
+        // relay's (Claude Code still has to go out).
+        registry
+            .set_enablement(
+                &record.id,
+                &choices(&[("codex", false, later), ("claude-code", false, later)]),
+            )
+            .await
+            .unwrap();
+        let relay = choices(&[("codex", true, later + chrono::Duration::seconds(1))]);
+        assert_eq!(
+            apply_enablement(&registry, &record.id, &relay)
                 .await
-                .unwrap()
+                .unwrap(),
+            Merged {
+                changed: true,
+                synced: false
+            }
         );
+        let merged = registry.enablement(&record.id).await.unwrap().unwrap();
+        assert_eq!(merged.on_for("codex"), Some(true));
+        assert_eq!(merged.on_for("claude-code"), Some(false));
+
+        // A skill this registry does not have is not given a choice.
+        assert_eq!(
+            apply_enablement(&registry, "sk_missing", &choices(&[("codex", true, now)]))
+                .await
+                .unwrap(),
+            Merged::default()
+        );
+    }
+
+    // DeepSeek round 3: a tie on one harness goes to the relay's choice, as
+    // content does, so two machines that switched at the same microsecond
+    // end up the same instead of each keeping its own.
+    #[tokio::test]
+    async fn a_tie_goes_to_the_relay_choice() {
+        let (_dir, registry) = registry().await;
+        let source = tempfile::tempdir().unwrap();
+        let bundle = skill_bundle(source.path(), "demo", "one");
+        let local = rein_protocol::SkillSource::LocalFolder { path: "/x".into() };
+        let record = registry.insert(&bundle, &local, Utc::now()).await.unwrap();
+        let at = Utc::now();
+        registry
+            .set_enablement(&record.id, &choices(&[("codex", true, at)]))
+            .await
+            .unwrap();
+        let relay = choices(&[("codex", false, at)]);
+        assert_eq!(
+            apply_enablement(&registry, &record.id, &relay)
+                .await
+                .unwrap(),
+            Merged {
+                changed: true,
+                synced: true
+            }
+        );
+        assert_eq!(registry.enablement(&record.id).await.unwrap(), Some(relay));
     }
 
     #[tokio::test]

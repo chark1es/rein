@@ -169,7 +169,7 @@ pub use server::{
 };
 pub use skills::{
     SkillBundleFile, SkillConflict, SkillConflictResolution, SkillDetail, SkillDiff, SkillDiffFile,
-    SkillDisabledAction, SkillDisabledEntry, SkillDuplicate, SkillEnablement, SkillFile,
+    SkillDisabledAction, SkillDisabledEntry, SkillDuplicate, SkillEnablement, SkillFile, SkillHarnessChoice,
     SkillFileChange, SkillForeignEntry, SkillForeignKind, SkillHarnessAvailability,
     SkillImportCandidate, SkillImportPreview, SkillInstallState, SkillInventory,
     SkillManagedAction, SkillManagedChoice, SkillManagedPreview, SkillManifest, SkillPackageEntry,

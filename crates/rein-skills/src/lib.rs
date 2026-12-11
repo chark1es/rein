@@ -53,7 +53,7 @@ use tokio::sync::{Notify, broadcast};
 pub use error::SkillError;
 pub use install::{ManagedMarker, SkillLayout, detect_layouts};
 pub use model::{SkillBundle, read_bundle};
-pub use sync::SkillSyncApi;
+pub use sync::{LibrarySwitch, SkillSyncApi};
 
 /// Crate name, used by skeleton tests and startup diagnostics.
 pub const CRATE_NAME: &str = "rein-skills";
@@ -91,10 +91,33 @@ pub enum SkillNotice {
 /// The account's sync switch as the daemon knows it (ADR-135).
 #[derive(Clone, Copy, Debug, Default)]
 struct LibrarySyncView {
-    /// `None` until the daemon asked or was told.
+    /// `None` until the daemon asked or was told, or after connect refused.
     on: Option<bool>,
-    /// Moves with every switch notice and refusal.
+    /// The newest switch revision the daemon has seen (rein-connect's,
+    /// growing with every write of the switch). A notice or answer older
+    /// than it is ignored.
+    revision: Option<i64>,
+    /// Moves whenever what the daemon knows of the switch changes.
     epoch: u64,
+}
+
+impl LibrarySyncView {
+    /// Takes what rein-connect said, unless it is older than what is known.
+    /// Returns whether anything changed.
+    fn accept(&mut self, switch: sync::LibrarySwitch) -> bool {
+        if let (Some(known), Some(said)) = (self.revision, switch.revision)
+            && said < known
+        {
+            return false;
+        }
+        if self.on == Some(switch.on) && self.revision == switch.revision {
+            return false;
+        }
+        self.on = Some(switch.on);
+        self.revision = switch.revision.or(self.revision);
+        self.epoch += 1;
+        true
+    }
 }
 
 /// The skill service held in daemon `AppState`.
@@ -631,20 +654,16 @@ impl SkillsService {
         let record = self.registry.get(skill_id).await?;
         // One switch: on or off for every harness, here and on every other
         // machine, including harnesses this machine does not have.
-        let harnesses: Vec<&'static str> = self
+        let mut harnesses: BTreeSet<String> = self
             .layouts
             .iter()
-            .map(|layout| layout.harness.slug())
+            .map(|layout| layout.harness.slug().to_owned())
             .collect();
-        self.record_enablement_locked(&record.id, |choice| {
-            for value in choice.values_mut() {
-                *value = on;
-            }
-            for harness in harnesses {
-                choice.insert(harness.to_owned(), on);
-            }
-        })
-        .await?;
+        if let Some(choice) = self.registry.enablement(&record.id).await? {
+            harnesses.extend(choice.harnesses.into_keys());
+        }
+        self.record_enablement_locked(&record.id, harnesses, on)
+            .await?;
         if on {
             self.switch_on_locked(&record.id, true).await?;
         } else {
@@ -718,10 +737,8 @@ impl SkillsService {
                 Utc::now(),
             )
             .await?;
-        self.record_enablement_locked(&record.id, |choice| {
-            choice.insert(harness.slug().to_owned(), enabled);
-        })
-        .await?;
+        self.record_enablement_locked(&record.id, [harness.slug().to_owned()], enabled)
+            .await?;
         self.reconcile_skill_locked(&record.id).await?;
         self.emit_changed();
         self.summary_now(&record.id).await
@@ -1217,6 +1234,14 @@ impl SkillsService {
 
     /// One push/pull cycle. Returns the status to publish; the caller
     /// publishes it, and turns an error into an `Offline` status.
+    ///
+    /// The account's sync switch (ADR-135) is rein-connect's to decide:
+    /// right before every push the daemon reads it there, and the push
+    /// carries the revision it read as on, so connect refuses it once the
+    /// switch moved. Notices only make that faster; nothing here depends on
+    /// one arriving. A pull is applied only if the switch did not move
+    /// between its read and taking the folder lock, and the status a sync
+    /// ends with says Off when the switch went off while it ran.
     async fn sync_cycle(
         &self,
         api: &dyn SkillSyncApi,
@@ -1224,17 +1249,13 @@ impl SkillsService {
     ) -> Result<SkillSyncStatus, SkillError> {
         let machine_id = self.machine_id.clone();
 
-        // 0. The account's sync switch (ADR-135). Unless the daemon knows it
-        //    is on, it asks connect before reading a single bundle; off,
-        //    nothing is built or sent. Connect refusing is only a backstop.
-        //    The epoch is taken first: any switch notice from here on, even
-        //    one that lands while this sync waits for the folder lock, stops
-        //    it right before its first request (`still_on` below).
-        let epoch = self.library_sync_epoch();
-        let known_on = self.library_sync_cached() == Some(true);
-        if !known_on && !self.check_library_sync(api, epoch).await? {
+        // 0. Unless the daemon knows the switch is on, it asks connect
+        //    before anything else; off, nothing is built or sent.
+        if self.library_sync_cached() != Some(true) && self.read_library_sync(api).await?.is_none()
+        {
             return self.stopped(before).await;
         }
+        let mut epoch = self.library_sync_epoch();
 
         // 1. Under the folder lock: one consistent snapshot of the registry.
         //    Exactly these entries are pushed.
@@ -1253,26 +1274,44 @@ impl SkillsService {
 
         // 2. Without any lock, only the network: the switch and the dialogs
         //    keep working while a slow relay answers. A push carries
-        //    bundles, so the switch is confirmed right before it even when
-        //    the daemon last knew it on (a notice it missed while offline).
-        if prepared.push && known_on && !self.check_library_sync(api, epoch).await? {
-            return self.stopped(before).await;
-        }
+        //    bundles, so connect is asked right before every one, after all
+        //    of the preparing and waiting above; the push goes out with the
+        //    revision it answered, with nothing awaited in between.
+        let revision = if prepared.push {
+            let Some((at, revision)) = self.read_library_sync(api).await? else {
+                return self.stopped(before).await;
+            };
+            epoch = at;
+            revision
+        } else {
+            None
+        };
         // Checked again right before each request goes out, with no await
-        // in between: a switch notice since the start ends the sync there.
+        // in between: a switch notice since the read ends the sync there.
         let still_on = || self.library_sync_unchanged(epoch);
         if !still_on() {
             return self.stopped(before).await;
         }
-        let exchanged = sync::exchange(api, &prepared, &still_on).await;
+        let exchanged = sync::exchange(api, &prepared, revision, &still_on).await;
 
         // 3. Under the folder lock again: every registry write (rejected
         //    pushes, pulled entries) and placing what was pulled.
         let status = match exchanged {
+            // The switch moved while the answer was out (a notice, or a
+            // newer read): what was pulled is not applied, the cursor stays,
+            // and the next sync, if the switch is on, reads it again.
+            Ok(_) if !self.library_sync_unchanged(epoch) => self.stopped(before).await?,
             Ok(exchanged) => {
                 let _fs = self.fs.lock().await;
+                if !self.library_sync_unchanged(epoch) {
+                    return self.stopped(before).await;
+                }
                 let report =
                     sync::finish(&self.registry, &machine_id, &prepared, exchanged).await?;
+                // What the registry holds now that the pull is in, before
+                // anything is placed: placing can pick up a hand edit, and
+                // that edit was not sent.
+                let pulled = self.registry.sync_stamps().await?;
                 for skill_id in &report.switched {
                     if let Err(error) = self.follow_enablement_locked(skill_id).await {
                         tracing::warn!(skill = %skill_id, %error, "could not switch a synced skill");
@@ -1302,31 +1341,46 @@ impl SkillsService {
                         ),
                     }
                 }
-                self.record_pushed(&prepared, &report).await?;
-                if report.resend_choices {
-                    // The relay stores on/off choices now: the ones that
-                    // waited for it go out with the next sync.
+                self.record_pushed(&prepared, &pulled, &report).await?;
+                if report.resend_choices || self.unsent().await? {
+                    // Something here is not on the relay yet: a hand edit
+                    // placing picked up, a change made while the network call
+                    // was out, or choices that waited for a relay that stores
+                    // them. It goes out now, not on the slow timer.
                     self.sync_wake.notify_one();
                 }
-                // Connect answered, so it was on when asked; a notice since
-                // is newer and stays.
-                self.cache_library_sync_at(epoch, true);
                 if !report.applied.is_empty() || !report.switched.is_empty() {
                     // Not `emit_changed`: what sync applied needs no push.
                     let _ = self.notify.send(SkillNotice::Changed);
                 }
-                report.status
+                if self.library_sync_cached() == Some(true) {
+                    report.status
+                } else {
+                    // The switch went off while this sync applied its pull.
+                    off_status(&report.status, report.status.conflicts)
+                }
             }
             // A notice moved the switch while the sync was out: it stopped
             // before its next request, and the notice decides what follows.
             Err(SkillError::SyncOff) if !self.library_sync_unchanged(epoch) => {
                 self.stopped(before).await?
             }
-            // Connect refused: the switch went off after the daemon last
-            // looked. From now on nothing is built or sent until it is on.
+            // Connect refused: the switch is off, or moved since the read.
+            // What it is now is read once more; on again, the push goes out
+            // with the next sync.
             Err(SkillError::SyncOff) => {
-                self.library_sync_moved(false);
-                self.stopped(before).await?
+                self.library_sync_refused();
+                match self.read_library_sync(api).await {
+                    Ok(Some(_)) => {
+                        self.sync_wake.notify_one();
+                        self.stopped(before).await?
+                    }
+                    Ok(None) => self.stopped(before).await?,
+                    Err(error) => {
+                        let conflicts = self.registry.conflicts().await?.len() as u32;
+                        failed_status(&self.sync_status(), conflicts, error.into_proto())
+                    }
+                }
             }
             Err(error) => {
                 let conflicts = self.registry.conflicts().await?.len() as u32;
@@ -1337,7 +1391,8 @@ impl SkillsService {
     }
 
     /// Records what is on the relay after a successful sync. Called under
-    /// the folder lock, right after the pulled entries were applied.
+    /// the folder lock, after the pulled entries were applied; `pulled` is
+    /// the registry as it was right after applying them, before placing.
     ///
     /// Content and the on/off choice are tracked apart
     /// ([`sync::pushed_fingerprint`]): what was pulled is not pushed back,
@@ -1347,17 +1402,34 @@ impl SkillsService {
     async fn record_pushed(
         &self,
         prepared: &sync::Prepared,
+        pulled: &std::collections::BTreeMap<String, store::SyncStamp>,
         report: &sync::SyncReport,
     ) -> Result<(), SkillError> {
-        let now = self.registry.sync_stamps().await?;
         let fingerprint = sync::pushed_fingerprint(
             prepared,
-            &now,
+            pulled,
             &report.applied,
-            &report.switched,
+            &report.choices_synced,
             report.choices_on_relay,
         );
         self.registry.set_state(SYNC_PUSHED_KEY, &fingerprint).await
+    }
+
+    /// Whether the registry holds something the relay does not have yet:
+    /// the next sync would push.
+    async fn unsent(&self) -> Result<bool, SkillError> {
+        let pushed = self.registry.state(SYNC_PUSHED_KEY).await?;
+        let stamps = self.registry.sync_stamps().await?;
+        let relay_without_enablement = self
+            .registry
+            .state(sync::RELAY_WITHOUT_ENABLEMENT_KEY)
+            .await?
+            .is_some();
+        Ok(sync::push_due(
+            &stamps,
+            pushed.as_deref(),
+            relay_without_enablement,
+        ))
     }
 
     /// What the daemon last learned of the account's sync switch: `None`
@@ -1372,8 +1444,8 @@ impl SkillsService {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    /// The switch epoch: it moves with every switch notice and refusal, so
-    /// a sync can tell that the switch moved while it was preparing.
+    /// The switch epoch: it moves whenever what the daemon knows of the
+    /// switch changes, so a sync can tell that it moved while it ran.
     fn library_sync_epoch(&self) -> u64 {
         self.library_sync_view().epoch
     }
@@ -1384,34 +1456,25 @@ impl SkillsService {
         view.epoch == epoch && view.on == Some(true)
     }
 
-    /// The switch moved (a notice, or connect refusing): the new value wins
-    /// over anything a sync still out learned before it.
-    fn library_sync_moved(&self, on: bool) {
+    /// Connect refused a sync as off: what the daemon knew is stale, and
+    /// the switch is unknown until it is read again.
+    fn library_sync_refused(&self) {
         let mut view = self.library_sync_view();
-        view.on = Some(on);
+        view.on = None;
         view.epoch += 1;
     }
 
-    /// Records what connect answered, unless the switch moved since
-    /// `epoch`: that notice is newer than the answer.
-    fn cache_library_sync_at(&self, epoch: u64, on: bool) {
-        let mut view = self.library_sync_view();
-        if view.epoch == epoch {
-            view.on = Some(on);
-        }
-    }
-
-    /// Asks connect for the account's sync switch and remembers it. When a
-    /// notice moved the switch while the question was out, the answer is
-    /// not kept, and the sync goes on only if both say on.
-    async fn check_library_sync(
+    /// Asks connect for the account's sync switch now and keeps the answer
+    /// unless a newer revision is already known. Returns, when the switch
+    /// is on, the epoch it is on at and the revision a push carries.
+    async fn read_library_sync(
         &self,
         api: &dyn SkillSyncApi,
-        epoch: u64,
-    ) -> Result<bool, SkillError> {
-        let on = api.library_sync().await?;
-        self.cache_library_sync_at(epoch, on);
-        Ok(on && self.library_sync_unchanged(epoch))
+    ) -> Result<Option<(u64, Option<i64>)>, SkillError> {
+        let switch = api.library_sync().await?;
+        let mut view = self.library_sync_view();
+        view.accept(switch);
+        Ok((view.on == Some(true)).then_some((view.epoch, view.revision)))
     }
 
     /// The status of a sync the switch stopped before anything went out.
@@ -1428,11 +1491,18 @@ impl SkillsService {
         Ok(off_status(before, conflicts))
     }
 
-    /// The account's sync switch moved (rein-connect's notice, ADR-135).
-    /// On: pull at once. Off: nothing is built or sent from now on, and the
-    /// status says so straight away.
-    pub fn library_sync_changed(&self, on: bool) {
-        self.library_sync_moved(on);
+    /// The account's sync switch moved (rein-connect's notice, ADR-135),
+    /// to `on` at `revision`. A notice older than what the daemon already
+    /// knows (notices can overtake each other) changes nothing. On: pull at
+    /// once. Off: nothing is built or sent from now on, and the status says
+    /// so straight away.
+    pub fn library_sync_changed(&self, on: bool, revision: Option<i64>) {
+        let moved = self
+            .library_sync_view()
+            .accept(sync::LibrarySwitch { on, revision });
+        if !moved {
+            return;
+        }
         if on {
             self.pull_wake.notify_one();
             return;
@@ -1462,7 +1532,7 @@ impl SkillsService {
         let mut turned_on = false;
         let now = Utc::now();
         for layout in self.layouts.iter().filter(|layout| layout.detected) {
-            let Some(on) = enablement.harnesses.get(layout.harness.slug()).copied() else {
+            let Some(on) = enablement.on_for(layout.harness.slug()) else {
                 continue;
             };
             let current = installs
@@ -1486,34 +1556,33 @@ impl SkillsService {
     }
 
     /// Records the person's on/off choice so every machine follows it
-    /// (ADR-135). `change` gets the choice as it stands and edits it. With
+    /// (ADR-135): each of `harnesses` is set to `on`, stamped now; the
+    /// others keep their own choice and time, so a change another machine
+    /// makes to a different harness at the same moment is not undone. With
     /// no choice yet it starts empty: this machine's rows are its own
     /// defaults (a harness it lacks reads as off here), not a choice, so
     /// only what the person switched goes to the other machines.
     async fn record_enablement_locked(
         &self,
         skill_id: &str,
-        change: impl FnOnce(&mut std::collections::BTreeMap<String, bool>),
+        harnesses: impl IntoIterator<Item = String>,
+        on: bool,
     ) -> Result<(), SkillError> {
-        let mut harnesses = self
+        let mut choice = self
             .registry
             .enablement(skill_id)
             .await?
-            .map(|existing| existing.harnesses)
             .unwrap_or_default();
-        change(&mut harnesses);
-        // Microseconds, as rein-connect's database keeps them, so every
+        // Text with microseconds, as the relay's JSON keeps it, so every
         // machine ends up with exactly the same choice and time.
         let updated_at = chrono::SubsecRound::trunc_subsecs(Utc::now(), 6);
-        self.registry
-            .set_enablement(
-                skill_id,
-                &rein_protocol::SkillEnablement {
-                    harnesses,
-                    updated_at,
-                },
-            )
-            .await
+        for harness in harnesses {
+            choice.harnesses.insert(
+                harness,
+                rein_protocol::SkillHarnessChoice { on, updated_at },
+            );
+        }
+        self.registry.set_enablement(skill_id, &choice).await
     }
 
     async fn summary_now(&self, skill_id: &str) -> Result<SkillSummary, SkillError> {

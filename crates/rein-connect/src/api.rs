@@ -159,7 +159,10 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/devices/{id}", delete(revoke_device))
         .route("/v1/devices/{id}/approve", post(approve_waiting_device))
         .route("/v1/account/settings", put(put_account_settings))
-        .route("/v1/me/library-sync", put(put_library_sync))
+        .route(
+            "/v1/me/library-sync",
+            get(get_library_sync).put(put_library_sync),
+        )
         .route("/v1/push/devices", put(register_push_device))
         .route("/v1/push/devices/{id}", delete(deregister_push_device))
         .route("/v1/push/status", get(push_status))
@@ -1651,6 +1654,7 @@ async fn me(State(state): State<AppState>, authed: Authed) -> Result<Json<Connec
         waiting,
         require_device_approval: state.store.require_device_approval(authed.user.id).await?,
         library_sync: Some(authed.user.library_sync),
+        library_sync_revision: Some(authed.user.library_sync_revision),
     }))
 }
 
@@ -1720,12 +1724,23 @@ async fn put_library_sync(
     Json(request): Json<rein_protocol::LibrarySyncRequest>,
 ) -> Result<Json<rein_protocol::LibrarySyncResponse>> {
     require_app_device(&authed)?;
-    let on = request.library_sync;
-    state.store.set_library_sync(authed.user.id, on).await?;
+    let (on, revision) = state
+        .store
+        .set_library_sync(authed.user.id, request.library_sync)
+        .await?;
     // Every machine hears it now: on, they catch up at once; off, they stop
-    // before their next request and their status says sync is off.
+    // before their next request and their status says sync is off. Each
+    // notice carries the revision, so one overtaken by a later write's
+    // notice is ignored where it lands.
     for kind in LibrarySyncKind::ALL {
-        announce_library_change(&state, authed.user.id, None, kind, None, Some(on));
+        announce_library_change(
+            &state,
+            authed.user.id,
+            None,
+            kind,
+            None,
+            Some((on, revision)),
+        );
     }
     state
         .store
@@ -1741,6 +1756,21 @@ async fn put_library_sync(
         .ok();
     Ok(Json(rein_protocol::LibrarySyncResponse {
         library_sync: on,
+        revision,
+    }))
+}
+
+/// `GET /v1/me/library-sync`: the account's sync switch and its revision,
+/// read now (ADR-135). A daemon asks right before every push and sends the
+/// revision with it; a relay without this route predates the switch.
+async fn get_library_sync(
+    State(state): State<AppState>,
+    authed: Authed,
+) -> Result<Json<rein_protocol::LibrarySyncResponse>> {
+    let (library_sync, revision) = state.store.library_sync(authed.user.id).await?;
+    Ok(Json(rein_protocol::LibrarySyncResponse {
+        library_sync,
+        revision,
     }))
 }
 
@@ -2544,17 +2574,38 @@ struct SkillPayload {
 }
 
 /// Refuses a library sync while the account's "Sync skills and MCP servers"
-/// switch is off (ADR-135).
-fn require_library_sync(authed: &Authed) -> Result<()> {
-    if authed.user.library_sync {
+/// switch is off (ADR-135), or, when the daemon says which revision it read
+/// as on, once the switch has moved past it. Read from the user row this
+/// request authenticated with, before any body is read.
+fn require_library_sync(authed: &Authed, revision: Option<i64>) -> Result<()> {
+    let user = &authed.user;
+    if user.library_sync && revision.is_none_or(|revision| revision == user.library_sync_revision)
+    {
         Ok(())
     } else {
-        Err(AppError::forbidden_hint(
-            rein_protocol::LIBRARY_SYNC_OFF,
-            "sync is off for this account",
-            "Turn on Sync skills and MCP servers in Settings → Account",
-        ))
+        Err(crate::store::library_sync_refused())
     }
+}
+
+/// The switch revision a daemon's push carries
+/// ([`rein_protocol::LIBRARY_SYNC_REVISION_HEADER`]); an older daemon sends
+/// none.
+fn library_sync_revision(headers: &axum::http::HeaderMap) -> Result<Option<i64>> {
+    headers
+        .get(rein_protocol::LIBRARY_SYNC_REVISION_HEADER)
+        .map(|value| {
+            value
+                .to_str()
+                .ok()
+                .and_then(|value| value.parse::<i64>().ok())
+                .ok_or_else(|| {
+                    AppError::bad_request(
+                        "library_sync_revision_invalid",
+                        "the sync switch revision must be a number",
+                    )
+                })
+        })
+        .transpose()
 }
 
 /// Tells the account's other daemons that something it syncs changed
@@ -2568,7 +2619,7 @@ fn announce_library_change(
     except: Option<Uuid>,
     kind: LibrarySyncKind,
     seq: Option<String>,
-    library_sync: Option<bool>,
+    switch: Option<(bool, i64)>,
 ) {
     let state = state.clone();
     tokio::spawn(async move {
@@ -2592,7 +2643,8 @@ fn announce_library_change(
                     RelayServerEvent::SyncChanged {
                         kind,
                         seq: seq.clone(),
-                        library_sync,
+                        library_sync: switch.map(|(on, _)| on),
+                        revision: switch.map(|(_, revision)| revision),
                     },
                 )
                 .await;
@@ -2601,13 +2653,26 @@ fn announce_library_change(
 }
 
 /// Publishes local skill versions and reads back the server's decisions.
+///
+/// The account's sync switch is checked before the body is read: against
+/// the revision the daemon read as on, when it sent one. Every write then
+/// checks it again inside its own transaction, so once an off is stored
+/// nothing more from this push is (ADR-135).
 async fn skills_push(
     State(state): State<AppState>,
     authed: Authed,
-    Json(request): Json<SkillSyncPush>,
+    headers: axum::http::HeaderMap,
+    body: axum::extract::Request,
 ) -> Result<Json<SkillSyncPushResponse>> {
     require_enabled_daemon(&state, &authed).await?;
-    require_library_sync(&authed)?;
+    let revision = library_sync_revision(&headers)?;
+    require_library_sync(&authed, revision)?;
+    let Json(request) =
+        <Json<SkillSyncPush> as axum::extract::FromRequest<AppState>>::from_request(body, &state)
+            .await
+            .map_err(|rejection| {
+                AppError::bad_request("skill_push_invalid", rejection.body_text())
+            })?;
     let mut accepted = Vec::new();
     let mut rejected = Vec::new();
     // Whether anything another machine should pull was written.
@@ -2615,7 +2680,7 @@ async fn skills_push(
 
     for entry in request.entries {
         validate_skill_entry(&entry)?;
-        let (ack, wrote) = push_skill_content(&state, &authed, &entry).await?;
+        let (ack, wrote) = push_skill_content(&state, &authed, &entry, revision).await?;
         changed |= wrote;
         if ack.accepted {
             accepted.push(ack);
@@ -2628,16 +2693,9 @@ async fn skills_push(
         if let Some(enablement) = &entry.enabled
             && !entry.deleted
         {
-            let json = serde_json::to_string(&enablement.harnesses)
-                .map_err(|_| AppError::internal("serialise skill enablement"))?;
             changed |= state
                 .store
-                .set_skill_enablement(
-                    authed.user.id,
-                    &entry.skill_id,
-                    &json,
-                    enablement.updated_at,
-                )
+                .set_skill_enablement(authed.user.id, &entry.skill_id, enablement, revision)
                 .await?;
         }
     }
@@ -2671,6 +2729,7 @@ async fn push_skill_content(
     state: &AppState,
     authed: &Authed,
     entry: &SkillSyncEntry,
+    revision: Option<i64>,
 ) -> Result<(SkillSyncAck, bool)> {
     let payload = if entry.deleted {
         SkillPayload {
@@ -2815,6 +2874,7 @@ async fn push_skill_content(
                 sealed,
                 updated_at: entry.updated_at,
             },
+            revision,
         )
         .await?;
     Ok((
@@ -2836,7 +2896,7 @@ async fn skills_pull(
     Json(request): Json<SkillSyncPull>,
 ) -> Result<Json<SkillSyncPullResponse>> {
     require_enabled_daemon(&state, &authed).await?;
-    require_library_sync(&authed)?;
+    require_library_sync(&authed, None)?;
     // The cursor is an opaque per-user sequence. A client that still holds an
     // RFC 3339 cursor from before the sequence existed cannot be mapped onto
     // the new order, so treat anything non-numeric as "no cursor" and replay
@@ -2859,16 +2919,13 @@ async fn skills_pull(
         let payload: SkillPayload = serde_json::from_slice(&plaintext)
             .map_err(|error| AppError::internal(format!("decode skill payload: {error}")))?;
         let vector: SkillVersionVector = serde_json::from_str(&row.vector_json).unwrap_or_default();
-        let enabled =
-            match (&row.enablement_json, row.enablement_at) {
-                (Some(json), Some(updated_at)) if !row.deleted => serde_json::from_str(json)
-                    .ok()
-                    .map(|harnesses| SkillEnablement {
-                        harnesses,
-                        updated_at,
-                    }),
-                _ => None,
-            };
+        let enabled = match &row.enablement_json {
+            Some(json) if !row.deleted => serde_json::from_str(json)
+                .ok()
+                .map(|harnesses| SkillEnablement { harnesses })
+                .filter(|choice: &SkillEnablement| !choice.harnesses.is_empty()),
+            _ => None,
+        };
         entries.push(SkillSyncEntry {
             skill_id: row.skill_id,
             name: row.name,

@@ -83,8 +83,9 @@ pub struct SyncStamp {
     pub version: String,
     /// Tombstone.
     pub deleted: bool,
-    /// When the shared on/off choice was last made, as stored.
-    pub enabled_at: Option<String>,
+    /// The shared on/off choice as stored (every harness with its time),
+    /// so any change to it changes the stamp.
+    pub choice: Option<String>,
 }
 
 /// What rein placed.
@@ -284,6 +285,8 @@ impl Registry {
         // The on/off choice every machine shares (ADR-135). Only a person's
         // switch writes it (here or on another machine); the rows rein makes
         // by itself (an import, a newly detected harness) do not.
+        // `harnesses_json` maps each harness slug to `{on, updated_at}`;
+        // `updated_at` is the latest of those times.
         sqlx::query(
             "CREATE TABLE IF NOT EXISTS skill_enablement (
                 skill_id       TEXT PRIMARY KEY,
@@ -334,7 +337,8 @@ impl Registry {
             .collect()
     }
 
-    /// Records the shared on/off choice for one skill.
+    /// Records the shared on/off choice for one skill, as a whole: the
+    /// caller merged it ([`SkillEnablement::merge`]).
     pub async fn set_enablement(
         &self,
         skill_id: &str,
@@ -349,7 +353,12 @@ impl Registry {
         )
         .bind(skill_id)
         .bind(serde_json::to_string(&enablement.harnesses)?)
-        .bind(enablement.updated_at.to_rfc3339())
+        .bind(
+            enablement
+                .latest()
+                .map(|at| at.to_rfc3339())
+                .unwrap_or_default(),
+        )
         .execute(&self.pool)
         .await?;
         Ok(())
@@ -807,21 +816,21 @@ impl Registry {
     /// [`crate::sync::fingerprint_of`]).
     pub async fn sync_stamps(&self) -> Result<BTreeMap<String, SyncStamp>, SkillError> {
         let rows: Vec<(String, i64, String, i64, Option<String>)> = sqlx::query_as(
-            "SELECT s.id, s.revision, s.latest_version, s.deleted, e.updated_at
+            "SELECT s.id, s.revision, s.latest_version, s.deleted, e.harnesses_json
                FROM skill_skills s LEFT JOIN skill_enablement e ON e.skill_id = s.id",
         )
         .fetch_all(&self.pool)
         .await?;
         Ok(rows
             .into_iter()
-            .map(|(id, revision, version, deleted, enabled_at)| {
+            .map(|(id, revision, version, deleted, choice)| {
                 (
                     id,
                     SyncStamp {
                         revision,
                         version,
                         deleted: deleted != 0,
-                        enabled_at,
+                        choice,
                     },
                 )
             })
@@ -1029,10 +1038,25 @@ fn parse_time(value: &str) -> Result<DateTime<Utc>, SkillError> {
 }
 
 fn enablement_from_row(json: &str, updated_at: &str) -> Result<SkillEnablement, SkillError> {
-    Ok(SkillEnablement {
-        harnesses: serde_json::from_str(json)?,
-        updated_at: parse_time(updated_at)?,
-    })
+    /// A row as an earlier build of this change wrote it: one time for the
+    /// whole map. Read with that time for every harness.
+    #[derive(serde::Deserialize)]
+    #[serde(untagged)]
+    enum Stored {
+        PerHarness(BTreeMap<String, rein_protocol::SkillHarnessChoice>),
+        Whole(BTreeMap<String, bool>),
+    }
+    let harnesses = match serde_json::from_str::<Stored>(json)? {
+        Stored::PerHarness(harnesses) => harnesses,
+        Stored::Whole(harnesses) => {
+            let updated_at = parse_time(updated_at)?;
+            harnesses
+                .into_iter()
+                .map(|(slug, on)| (slug, rein_protocol::SkillHarnessChoice { on, updated_at }))
+                .collect()
+        }
+    };
+    Ok(SkillEnablement { harnesses })
 }
 
 fn harness_slug(harness: HarnessKind) -> &'static str {

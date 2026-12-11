@@ -403,6 +403,12 @@ pub enum RelayServerEvent {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional)]
         library_sync: Option<bool>,
+        /// The switch's revision with `library_sync`: it grows with every
+        /// write of the switch, so a notice older than what a daemon already
+        /// knows (two notices can arrive out of order) is ignored.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional, type = "number")]
+        revision: Option<i64>,
     },
     /// A relay-level error, scoped to a session when `conn_id` is present.
     ///
@@ -434,8 +440,14 @@ impl LibrarySyncKind {
 }
 
 /// The error code connect answers a library sync with while the account's
-/// sync switch is off (ADR-135).
+/// sync switch is off, or moved since the daemon read it (ADR-135).
 pub const LIBRARY_SYNC_OFF: &str = "library_sync_off";
+
+/// The header a daemon's skill push carries: the switch revision it read
+/// as on right before sending (ADR-135). rein-connect refuses the push
+/// before reading its body unless the switch is on at exactly that
+/// revision, and stores nothing from it once the switch moved.
+pub const LIBRARY_SYNC_REVISION_HEADER: &str = "x-rein-library-sync-revision";
 
 /// The fixed error envelope every connect endpoint returns.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -606,6 +618,11 @@ pub struct ConnectMeResponse {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub library_sync: Option<bool>,
+    /// The switch's revision: it grows with every write, so an app that
+    /// already saw a newer one ignores this answer (ADR-135).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, type = "number")]
+    pub library_sync_revision: Option<i64>,
 }
 
 /// A device waiting for another device of the account to approve it
@@ -638,13 +655,21 @@ pub struct LibrarySyncRequest {
     pub library_sync: bool,
 }
 
-/// What `PUT /v1/me/library-sync` stored. Only a relay that has the switch
-/// answers with this body, so the app treats a write as confirmed only
-/// when it reads it back here.
+/// The switch as rein-connect has it: what `PUT /v1/me/library-sync`
+/// stored, or what `GET /v1/me/library-sync` reads (a daemon asks right
+/// before every push). Only a relay that has the switch answers with this
+/// body, so the app treats a write as confirmed only when it reads it back
+/// here.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct LibrarySyncResponse {
     /// The switch as rein-connect now has it.
     pub library_sync: bool,
+    /// Grows with every write of the switch (ADR-135). A daemon's push
+    /// carries it ([`LIBRARY_SYNC_REVISION_HEADER`]); an app ignores an
+    /// answer older than one it already has.
+    #[serde(default)]
+    #[ts(type = "number")]
+    pub revision: i64,
 }
 
 /// Whether a machine host is the primary OS or a WSL distribution.

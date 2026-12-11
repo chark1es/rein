@@ -687,12 +687,57 @@ pub struct SkillSyncEntry {
 /// does not have is remembered there and not placed; a harness missing from
 /// the map keeps that machine's own default. Strings rather than the enum,
 /// so a harness a newer rein adds does not make an older one drop the entry.
+///
+/// Each harness carries its own time and is decided on its own
+/// ([`Self::merge`]): two machines switching different harnesses of one
+/// skill at once both keep their change.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct SkillEnablement {
-    /// On (`true`) or off for each harness slug.
-    pub harnesses: BTreeMap<String, bool>,
-    /// When the person last switched it; the latest choice wins.
+    /// Each harness slug's choice and when it was made.
+    pub harnesses: BTreeMap<String, SkillHarnessChoice>,
+}
+
+/// One harness's on/off choice for one skill (ADR-135).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct SkillHarnessChoice {
+    /// On or off.
+    pub on: bool,
+    /// When the person made it; the latest choice wins.
     pub updated_at: DateTime<Utc>,
+}
+
+impl SkillEnablement {
+    /// The choice for one harness slug, when someone made one.
+    pub fn on_for(&self, slug: &str) -> Option<bool> {
+        self.harnesses.get(slug).map(|choice| choice.on)
+    }
+
+    /// When the latest of the choices was made.
+    pub fn latest(&self) -> Option<DateTime<Utc>> {
+        self.harnesses
+            .values()
+            .map(|choice| choice.updated_at)
+            .max()
+    }
+
+    /// Takes `incoming`'s choice for every harness where it is at least as
+    /// new as the one here, and keeps the rest. A tie goes to `incoming`, the
+    /// way content does (the relay takes the push, a daemon takes the pull),
+    /// so every copy ends up with the relay's choice. Returns whether
+    /// anything here changed.
+    pub fn merge(&mut self, incoming: &Self) -> bool {
+        let mut changed = false;
+        for (slug, theirs) in &incoming.harnesses {
+            match self.harnesses.get(slug) {
+                Some(ours) if ours.updated_at > theirs.updated_at || ours == theirs => {}
+                _ => {
+                    self.harnesses.insert(slug.clone(), *theirs);
+                    changed = true;
+                }
+            }
+        }
+        changed
+    }
 }
 
 /// Push request body.
