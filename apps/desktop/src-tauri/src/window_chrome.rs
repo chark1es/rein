@@ -19,12 +19,26 @@
 //!   stores as the window's inset, so fullscreen exit and title changes
 //!   re-apply the measured position too.
 //!
-//! Three commands finish the native behaviour the view cannot reach itself:
+//! Six commands finish the native behaviour the view cannot reach itself:
 //! `window_snap_layouts` opens Windows 11's snap-layout menu (the native
 //! maximize button's hover flyout) by sending Win+Z, as `tauri-plugin-decorum`
-//! does; `window_title_double_click` does what the person's macOS setting
-//! says a title-bar double-click does; and `window_start_drag` moves the
-//! window on macOS from the press the page names (see `window_start_drag`).
+//! does; `window_system_menu` opens the window's system menu where a
+//! right-click on the view's title bar asks for it (ADR-137);
+//! `window_title_double_click` does what the person's macOS setting says a
+//! title-bar double-click does; and `window_start_drag` moves the window on
+//! macOS from the press the page names, and on Windows hands the press the
+//! page names, if it is still held, to the system's own caption move, so
+//! snap and shake work as on a native title bar (see `window_start_drag`,
+//! ADR-137); `window_press` is how the Windows page tells the shell of its
+//! presses meanwhile. A finger on Windows is not handed to the caption move,
+//! which follows no finger: `window_start_drag` with `touch` starts it and
+//! `window_touch_move` moves the window with the page's offsets for it, in
+//! the same command, until the finger's lift or cancel (or a newer press).
+//! Linux drags with the
+//! window plugin's `start_dragging`. On Windows the drag and the system menu
+//! each run a modal loop, so both run from the window's own message loop,
+//! never inside the page's request; a finger's move runs none and moves the
+//! window in its own command (`windows`).
 
 use tauri::{Runtime, WebviewWindow};
 use tauri_plugin_window_state::StateFlags;
@@ -145,6 +159,33 @@ fn send_keys(strokes: &[KeyStroke]) -> Result<(), String> {
         Ok(())
     } else {
         Err(format!("sent {sent} of {count} key events"))
+    }
+}
+
+/// Opens the window's system menu where a right-click on the view's title
+/// bar landed, as a right-click on a native title bar does, and runs the
+/// command picked from it (Close asks the window to close, so the tray still
+/// hides it). `x` and `y` are that spot in physical pixels from the view's
+/// top-left corner (`title_bar::client_point`); a position that makes no
+/// sense falls back to the pointer's. The menu runs a modal loop, so this
+/// only queues it: the window shows it from its own message loop once this
+/// call has returned (`windows::request_menu`). Does nothing outside
+/// Windows.
+#[tauri::command]
+pub fn window_system_menu<R: Runtime>(
+    window: WebviewWindow<R>,
+    x: f64,
+    y: f64,
+) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        let hwnd = window.hwnd().map_err(|error| error.to_string())?;
+        windows::request_menu(hwnd.0, crate::title_bar::client_point(x, y))
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (window, x, y);
+        Ok(())
     }
 }
 
@@ -282,8 +323,11 @@ pub fn build_macos_main_window<R: Runtime>(
     Ok((window, note))
 }
 
-/// Starts watching the main window's presses for `window_start_drag`. Runs
-/// once in setup, on the main thread. Does nothing outside macOS.
+/// Readies the main window for `window_start_drag`. Runs once in setup, on
+/// the main thread. macOS starts watching the window's presses; Windows
+/// subclasses the window so a drag runs from its own message loop, after
+/// the page's request has returned (`windows::install`). Does nothing on
+/// Linux.
 pub fn install_drag_monitor<R: Runtime>(window: &WebviewWindow<R>) -> Result<(), String> {
     #[cfg(target_os = "macos")]
     {
@@ -292,7 +336,12 @@ pub fn install_drag_monitor<R: Runtime>(window: &WebviewWindow<R>) -> Result<(),
         // the main thread, which owns it.
         macos::install_monitor(unsafe { &*ns_window.cast::<objc2_app_kit::NSWindow>() })
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(windows)]
+    {
+        let hwnd = window.hwnd().map_err(|error| error.to_string())?;
+        windows::install(hwnd.0)
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
     {
         let _ = window;
         Ok(())
@@ -301,7 +350,9 @@ pub fn install_drag_monitor<R: Runtime>(window: &WebviewWindow<R>) -> Result<(),
 
 /// Moves the window from a press on an empty part of one of the view's drag
 /// regions; `pressed_at` is when the page's own mousedown for that press
-/// went down, in milliseconds on `Date.now()`'s clock (macOS only).
+/// went down, in milliseconds on `Date.now()`'s clock, and on Windows `page`
+/// and `seq` number that press as the page counts its presses
+/// (`title_bar::PagePress`).
 ///
 /// On macOS the view's request arrives over IPC after AppKit has finished
 /// with the mouse-down, so `NSApp.currentEvent` is nil or an unrelated
@@ -310,24 +361,430 @@ pub fn install_drag_monitor<R: Runtime>(window: &WebviewWindow<R>) -> Result<(),
 /// (`install_drag_monitor`, `title_bar::Presses`) and drags with it, but
 /// only if it is the press the page named: it went down at `pressed_at`
 /// (the press before it did not), and it is still held. Any other request (a
-/// click already released, a newer press) does nothing. Elsewhere it is
-/// `start_dragging`, which drags from the press being handled.
+/// click already released, a newer press) does nothing.
+///
+/// On Windows the shell hands the press to the system's own caption move
+/// (`windows::request_drag`), from the window's message loop after this call
+/// has returned, with the pointer's screen position packed as Win32
+/// expects, and only if the press is still the one the page named: the
+/// newest press the page has told of (`window_press`), not released, young,
+/// and the primary button still down (`title_bar::PagePresses`). tao's
+/// `drag_window` is not used: it posts the address of a local as the
+/// position and never checks the press (ADR-137). A finger (`touch`) is
+/// not handed to the caption move, which follows the mouse and never a
+/// finger: the window remembers where it is and follows the page's offsets
+/// for that touch (`window_touch_move`). On Linux it is `start_dragging`,
+/// which drags from the press being handled.
 #[tauri::command]
 pub fn window_start_drag<R: Runtime>(
     window: WebviewWindow<R>,
-    pressed_at: f64,
+    pressed_at: Option<f64>,
+    page: Option<u32>,
+    seq: Option<u64>,
+    touch: Option<bool>,
 ) -> Result<(), String> {
     #[cfg(target_os = "macos")]
     {
-        if window.label() == "main" {
+        let _ = (page, seq, touch);
+        if let Some(pressed_at) = pressed_at.filter(|_| window.label() == "main") {
             macos::request_drag(pressed_at);
         }
         Ok(())
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(windows)]
     {
-        let _ = pressed_at;
+        // The presses are the main window's page's (one shared record), as
+        // on macOS: no other window's request acts on them.
+        let (Some(pressed_at), Some(page), Some(seq), true) =
+            (pressed_at, page, seq, window.label() == "main")
+        else {
+            return Ok(());
+        };
+        let hwnd = window.hwnd().map_err(|error| error.to_string())?;
+        let press = crate::title_bar::PagePress { page, seq };
+        if touch == Some(true) {
+            return windows::start_touch_drag(hwnd.0, press, pressed_at);
+        }
+        windows::request_drag(hwnd.0, press, pressed_at)
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
+    {
+        let _ = (pressed_at, page, seq, touch);
         window.start_dragging().map_err(|error| error.to_string())
+    }
+}
+
+/// Windows: the page's finger `seq` is `x`, `y` physical pixels from where
+/// it went down, so the main window moves that far from where it was then,
+/// inside this command, if that touch is still the one moving it: the
+/// newest press, not ended (`window_start_drag` with `touch`,
+/// `title_bar::PagePresses`). With `end` the finger has ended: `"lift"`
+/// moves the window to `x`, `y` the same way, `"cancel"` moves nothing, and
+/// after either the drag is over and no later call for that finger does
+/// anything. Does nothing elsewhere.
+#[tauri::command]
+pub fn window_touch_move<R: Runtime>(
+    window: WebviewWindow<R>,
+    page: u32,
+    seq: u64,
+    x: f64,
+    y: f64,
+    end: Option<String>,
+) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        if window.label() != "main" {
+            return Ok(());
+        }
+        let hwnd = window.hwnd().map_err(|error| error.to_string())?;
+        let press = crate::title_bar::PagePress { page, seq };
+        windows::touch_move(hwnd.0, press, x, y, end.as_deref());
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (window, page, seq, x, y, end);
+        Ok(())
+    }
+}
+
+/// Windows: the page's report that its primary press `seq` went down
+/// (`down`) or was released, sent for a short while after it asked to drag,
+/// so a late request never drags from a newer press (`window_start_drag`,
+/// `title_bar::PagePresses`). Only the main window's page is heard: the
+/// shell keeps one record of presses, the main window's. Does nothing
+/// elsewhere.
+#[tauri::command]
+pub fn window_press<R: Runtime>(window: WebviewWindow<R>, page: u32, seq: u64, down: bool) {
+    #[cfg(windows)]
+    if window.label() == "main" {
+        windows::report_press(crate::title_bar::PagePress { page, seq }, down);
+    }
+    #[cfg(not(windows))]
+    let _ = (window, page, seq, down);
+}
+
+/// The Windows main window's own drag and system menu, run from its message
+/// loop rather than inside a page request (ADR-137).
+///
+/// Every command reaches the shell inside WebView2's IPC callback, on the
+/// UI thread. A caption move (`WM_NCLBUTTONDOWN` on `HTCAPTION`) and the
+/// system menu (`TrackPopupMenu`) each run a modal message loop, which must
+/// not start inside that callback. So a command only checks its request and
+/// posts the window a private message; the window's subclass handles it once
+/// the callback has returned and the loop dispatches it. A finger's move is
+/// a plain `SetWindowPos`, with no modal loop, so it runs in its own command.
+#[cfg(windows)]
+mod windows {
+    use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
+    use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+    use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+    use windows_sys::Win32::Graphics::Gdi::ClientToScreen;
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, ReleaseCapture};
+    use windows_sys::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        EnableMenuItem, GWL_STYLE, GetCursorPos, GetSystemMenu, GetSystemMetrics, GetWindowLongW,
+        GetWindowRect, HTCAPTION, IsZoomed, MF_BYCOMMAND, MF_ENABLED, MF_GRAYED, PostMessageW,
+        RegisterWindowMessageW, SC_CLOSE, SC_MAXIMIZE, SC_MINIMIZE, SC_MOVE, SC_RESTORE, SC_SIZE,
+        SM_SWAPBUTTON, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SendMessageW, SetWindowPos,
+        TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu, WM_NCLBUTTONDOWN, WM_SYSCOMMAND,
+        WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_SIZEBOX,
+    };
+
+    use crate::title_bar::{
+        MenuWindow, PagePress, PagePresses, ShellNow, SystemCommand, lparam_point, point_lparam,
+        system_menu_items, windows_primary_held,
+    };
+
+    /// This subclass's id on the window ("rein").
+    const SUBCLASS_ID: usize = 0x7265_696E;
+
+    /// The private messages the commands post to the window.
+    struct Messages {
+        drag: u32,
+        menu: u32,
+    }
+
+    static MESSAGES: OnceLock<Messages> = OnceLock::new();
+
+    /// A message id no other code in the process uses: registered by name,
+    /// as tao registers its own.
+    fn register(name: &str) -> u32 {
+        let wide: Vec<u16> = name.encode_utf16().chain(Some(0)).collect();
+        // SAFETY: `wide` is a live, NUL-terminated UTF-16 string.
+        unsafe { RegisterWindowMessageW(wide.as_ptr()) }
+    }
+
+    fn messages() -> Result<&'static Messages, String> {
+        let messages = MESSAGES.get_or_init(|| Messages {
+            drag: register("rein.window.drag"),
+            menu: register("rein.window.systemMenu"),
+        });
+        if messages.drag == 0 || messages.menu == 0 {
+            return Err("could not register the window's messages".to_owned());
+        }
+        Ok(messages)
+    }
+
+    /// Subclasses the main window. Runs once in setup, on the main thread,
+    /// which owns the window.
+    pub fn install(hwnd: HWND) -> Result<(), String> {
+        messages()?;
+        // SAFETY: `hwnd` is the live main window, on the thread that owns
+        // it; `subclass` matches SUBCLASSPROC and lives for the program.
+        let ok = unsafe { SetWindowSubclass(hwnd, Some(subclass), SUBCLASS_ID, 0) };
+        if ok == 0 {
+            return Err("could not subclass the main window".to_owned());
+        }
+        Ok(())
+    }
+
+    /// Whether the primary mouse button is down right now, swapped buttons
+    /// honoured (`title_bar::windows_primary_held`).
+    fn primary_held() -> bool {
+        // SAFETY: plain reads of the system's metrics and key state.
+        let swapped = unsafe { GetSystemMetrics(SM_SWAPBUTTON) } != 0;
+        windows_primary_held(swapped, |key| unsafe { GetAsyncKeyState(key) })
+    }
+
+    /// What the page has said of its presses, and the request waiting for
+    /// the window's loop. Locked only for a check, never across a drag: the
+    /// move loop dispatches the page's reports while it runs.
+    static PRESSES: Mutex<PagePresses> = Mutex::new(PagePresses::new());
+
+    fn presses() -> MutexGuard<'static, PagePresses> {
+        PRESSES.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The shell's clocks now: the wall clock as `Date.now()` reads it, and
+    /// a monotonic one counting from the first read.
+    fn now() -> ShellNow {
+        static START: OnceLock<Instant> = OnceLock::new();
+        let start = *START.get_or_init(Instant::now);
+        ShellNow {
+            wall_ms: SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(f64::NAN, |since| since.as_secs_f64() * 1000.0),
+            mono_ms: start.elapsed().as_secs_f64() * 1000.0,
+        }
+    }
+
+    /// The page's report of a primary press or release (`window_press`).
+    pub fn report_press(press: PagePress, down: bool) {
+        presses().report(press, down);
+    }
+
+    /// The page's request to drag from `press`, which went down at
+    /// `pressed_at`: nothing if it is already released or no longer the
+    /// newest press (a quick click), or the button is up; otherwise the
+    /// window drags once its loop handles the posted message, if that is
+    /// all still so (`drag`).
+    pub fn request_drag(hwnd: HWND, press: PagePress, pressed_at: f64) -> Result<(), String> {
+        if !primary_held() || !presses().request(press, pressed_at, now()) {
+            return Ok(());
+        }
+        let drag = messages()?.drag;
+        // SAFETY: posting to the live main window from its own thread.
+        if unsafe { PostMessageW(hwnd, drag, 0, 0) } == 0 {
+            return Err("could not queue the window drag".to_owned());
+        }
+        Ok(())
+    }
+
+    /// Hands the held press to the system's caption move, as a press on a
+    /// native title bar does: the pointer's screen position, packed signed
+    /// as `MAKELPARAM` does, and the press's capture released first so the
+    /// move loop gets the mouse. Snap, shake and dragging out of maximize
+    /// are that loop's own.
+    ///
+    /// tao keeps a `dragging` flag for its own `drag_window`, only to post
+    /// the window a `WM_LBUTTONUP` when the move ends (the loop swallows the
+    /// real one). This press went down on the webview, never on tao's
+    /// window, so tao counted no press to end and nothing is missing.
+    fn drag(hwnd: HWND) {
+        // The press may have ended, or a newer one begun, while the message
+        // waited: the button being down says only that some press is held,
+        // so the page's numbering decides which (`PagePresses::take`).
+        let named = presses().take(now());
+        if !named || !primary_held() {
+            return;
+        }
+        let mut at = POINT { x: 0, y: 0 };
+        // SAFETY: `at` is a live POINT; the rest acts on the live main
+        // window from its own thread, inside its window procedure, where a
+        // modal loop may run.
+        unsafe {
+            if GetCursorPos(&mut at) == 0 {
+                return;
+            }
+            ReleaseCapture();
+            SendMessageW(
+                hwnd,
+                WM_NCLBUTTONDOWN,
+                HTCAPTION as WPARAM,
+                point_lparam(at.x, at.y),
+            );
+        }
+    }
+
+    /// The page's request to move the window with the touch `press`, which
+    /// went down at `pressed_at`: the window remembers where it is now and
+    /// follows that touch's offsets (`touch_move`). The system's caption
+    /// move is not used: it runs on the mouse's button and position, and a
+    /// finger on the webview moves neither in a way it follows (tao #525,
+    /// Tauri #4746). A maximized window stays put: a finger does not drag it
+    /// out of maximize (a double tap restores it).
+    pub fn start_touch_drag(hwnd: HWND, press: PagePress, pressed_at: f64) -> Result<(), String> {
+        let mut rect = RECT {
+            left: 0,
+            top: 0,
+            right: 0,
+            bottom: 0,
+        };
+        // SAFETY: `rect` is a live RECT; `hwnd` is the live main window.
+        let (placed, maximized) =
+            unsafe { (GetWindowRect(hwnd, &mut rect) != 0, IsZoomed(hwnd) != 0) };
+        if !placed || maximized {
+            return Ok(());
+        }
+        presses().touch_start(press, pressed_at, now(), (rect.left, rect.top));
+        Ok(())
+    }
+
+    /// The page's offset for the touch `press`, or its end (`"lift"` at that
+    /// offset, `"cancel"`): if it is the one moving the window, the window
+    /// moves now, inside this command (`PagePresses::touch_move`,
+    /// `touch_end`), so no move is left waiting to land after the finger's
+    /// end or a newer press.
+    pub fn touch_move(hwnd: HWND, press: PagePress, x: f64, y: f64, end: Option<&str>) {
+        let spot = match end {
+            None => presses().touch_move(press, x, y),
+            Some(end) => presses().touch_end(press, (end == "lift").then_some((x, y))),
+        };
+        if let Some(spot) = spot {
+            place(hwnd, spot);
+        }
+    }
+
+    /// Puts the window's top-left corner at `x`, `y` on the screen.
+    /// `SetWindowPos` runs no modal loop, so it may run inside a page's
+    /// request; the press record is not locked meanwhile.
+    fn place(hwnd: HWND, (x, y): (i32, i32)) {
+        // SAFETY: moves the live main window from its own thread, keeping
+        // its size, z-order and activation.
+        unsafe {
+            SetWindowPos(
+                hwnd,
+                std::ptr::null_mut(),
+                x,
+                y,
+                0,
+                0,
+                SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+        }
+    }
+
+    /// The page's request for the system menu at `client` (physical pixels
+    /// in the window, or `None` for the pointer's position now): the spot in
+    /// screen coordinates, packed into a posted message, so the menu opens
+    /// from the window's loop after this call returns.
+    pub fn request_menu(hwnd: HWND, client: Option<(i32, i32)>) -> Result<(), String> {
+        let mut at = POINT { x: 0, y: 0 };
+        // SAFETY: `at` is a live POINT; `hwnd` is the live main window.
+        let placed = unsafe {
+            match client {
+                Some((x, y)) => {
+                    at = POINT { x, y };
+                    ClientToScreen(hwnd, &mut at) != 0
+                }
+                None => GetCursorPos(&mut at) != 0,
+            }
+        };
+        if !placed {
+            return Err("could not place the system menu".to_owned());
+        }
+        let menu = messages()?.menu;
+        // SAFETY: posting to the live main window from its own thread.
+        if unsafe { PostMessageW(hwnd, menu, 0, point_lparam(at.x, at.y)) } == 0 {
+            return Err("could not queue the system menu".to_owned());
+        }
+        Ok(())
+    }
+
+    /// Shows the window's own system menu (`GetSystemMenu`) at `x`, `y` on
+    /// the screen, its items on and off as Windows sets them for a native
+    /// caption (`title_bar::system_menu_items`), and posts the picked
+    /// command. Runs inside the window procedure, where its modal loop may.
+    fn show_system_menu(hwnd: HWND, x: i32, y: i32) {
+        // SAFETY: `hwnd` is the live main window; this runs on the thread
+        // that owns it and its menu.
+        unsafe {
+            let menu = GetSystemMenu(hwnd, 0);
+            if menu.is_null() {
+                return;
+            }
+            let style = GetWindowLongW(hwnd, GWL_STYLE) as u32;
+            let window = MenuWindow {
+                maximized: IsZoomed(hwnd) != 0,
+                resizable: style & WS_SIZEBOX != 0,
+                minimizable: style & WS_MINIMIZEBOX != 0,
+                maximizable: style & WS_MAXIMIZEBOX != 0,
+            };
+            for (command, on) in system_menu_items(window) {
+                let id = match command {
+                    SystemCommand::Restore => SC_RESTORE,
+                    SystemCommand::Move => SC_MOVE,
+                    SystemCommand::Size => SC_SIZE,
+                    SystemCommand::Minimize => SC_MINIMIZE,
+                    SystemCommand::Maximize => SC_MAXIMIZE,
+                    SystemCommand::Close => SC_CLOSE,
+                };
+                EnableMenuItem(
+                    menu,
+                    id,
+                    MF_BYCOMMAND | if on { MF_ENABLED } else { MF_GRAYED },
+                );
+            }
+            let picked = TrackPopupMenu(
+                menu,
+                TPM_RETURNCMD | TPM_RIGHTBUTTON,
+                x,
+                y,
+                0,
+                hwnd,
+                std::ptr::null(),
+            );
+            if picked > 0 {
+                PostMessageW(hwnd, WM_SYSCOMMAND, picked as usize, 0);
+            }
+        }
+    }
+
+    /// The main window's subclass: the commands' private messages, then
+    /// everything else on to tao.
+    unsafe extern "system" fn subclass(
+        hwnd: HWND,
+        message: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+        _id: usize,
+        _data: usize,
+    ) -> LRESULT {
+        if let Some(messages) = MESSAGES.get() {
+            if message == messages.drag {
+                drag(hwnd);
+                return 0;
+            }
+            if message == messages.menu {
+                let (x, y) = lparam_point(lparam);
+                show_system_menu(hwnd, x, y);
+                return 0;
+            }
+        }
+        // SAFETY: the arguments are the message this subclass was handed.
+        unsafe { DefSubclassProc(hwnd, message, wparam, lparam) }
     }
 }
 
@@ -348,8 +805,8 @@ mod macos {
     use objc2_foundation::{NSPoint, NSRect, NSSize};
 
     use crate::title_bar::{
-        ButtonMetrics, Clocks, PressId, PressTime, Presses, drags_natively, press_time,
-        primary_held,
+        ButtonMetrics, Clocks, PressId, PressTime, Presses, click_count_may_drag, drags_natively,
+        press_time, primary_held,
     };
 
     thread_local! {
@@ -499,7 +956,7 @@ mod macos {
     fn press_down(window: &NSWindow, press: &NSEvent) {
         let fullscreen = window.styleMask().contains(NSWindowStyleMask::FullScreen);
         let point = in_view(window, press).filter(|_| on_view(window, press));
-        let drags = point.is_some() && press.clickCount() == 1 && !fullscreen;
+        let drags = point.is_some() && click_count_may_drag(press.clickCount(), fullscreen);
         let id =
             PRESSES.with_borrow_mut(|presses| presses.down(press.retain(), dated(press), drags));
         let native = point.is_some_and(|(x, y)| drags_natively(window.isKeyWindow(), x, y));

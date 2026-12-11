@@ -59,6 +59,8 @@ const EXCLUDED: Record<string, string> = {
   // The catalogue code itself: it holds no copy, only the means to load it.
   "src/lib/i18n/index.ts": "loads the catalogues; language names are each language's own",
   "src/lib/i18n/i18next.d.ts": "types the catalogue keys; no text",
+  // Test-only: the sweeps' harness, never bundled; its one message is for whoever runs the tests.
+  "src/test/chromiumSweep.ts": "the Chromium sweeps' harness, run only by tests",
 };
 
 /** `apps/ui`, the folder that holds `src/`. */

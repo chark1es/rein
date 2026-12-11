@@ -208,8 +208,11 @@ pub fn run() {
             updates::app_update_set_auto,
             updates::app_update_install,
             window_chrome::window_snap_layouts,
+            window_chrome::window_system_menu,
             window_chrome::window_title_double_click,
             window_chrome::window_start_drag,
+            window_chrome::window_press,
+            window_chrome::window_touch_move,
         ])
         .setup(move |app| {
             let handle = app.handle().clone();

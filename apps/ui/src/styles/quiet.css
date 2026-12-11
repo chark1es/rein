@@ -8201,8 +8201,9 @@ html.q-scanning #root {
    waiting for approval, no computer) gets an empty strip as tall as the
    header row, so its content never runs under the controls or, on macOS,
    the traffic lights' room. A real element
-   over it (`.q-pane-strip`, rendered by AppShell) is the drag region, so
-   WebView2 has a box to mark. */
+   over it (`.q-pane-strip`, rendered by AppShell) is the drag region, so a
+   press there has an element to land on (a pseudo-element is never a press's
+   target). */
 .q-pane-host {
   position: relative;
   display: flex;
@@ -8227,110 +8228,6 @@ html.q-scanning #root {
   left: 0;
   right: 0;
   height: var(--chrome-strip-h);
-}
-/* Windows: the drag regions are real caption area. WebView2 turns
-   `app-region: drag` into it (wry enables non-client region support), so
-   Windows itself moves, snaps, shakes and maximizes the window and opens its
-   system menu, as in T3 Code. Chromium inherits app-region, so a region's
-   children reset to `initial` (no rectangle of their own) and what takes a
-   press is `no-drag`. Every region keeps one class's specificity (`:where`
-   for the top banner's context), so the no-drag rules below always win.
-   The selector lists match DRAG_REGION_LIST and NO_DRAG_LIST in
-   windowChrome.ts; a test holds them equal. */
-/* drag-regions */
-[data-drag="native"]
-  :is(
-    .q-lights-room,
-    .q-side-hd,
-    .q-side-rail,
-    .q-th-head,
-    .q-page-head,
-    .q-rp-head,
-    .q-rp-strip,
-    .q-pane-strip,
-    .q-pv-full-bar,
-    .q-ph-nav,
-    .q-device-notice-row,
-    .q-banner:where([data-slot="resizable-panel"] > *)
-  ) {
-  -webkit-app-region: drag;
-  app-region: drag;
-}
-[data-drag="native"]
-  :is(
-    .q-lights-room,
-    .q-side-hd,
-    .q-side-rail,
-    .q-th-head,
-    .q-page-head,
-    .q-rp-head,
-    .q-rp-strip,
-    .q-pane-strip,
-    .q-pv-full-bar,
-    .q-ph-nav,
-    .q-device-notice-row,
-    .q-banner:where([data-slot="resizable-panel"] > *)
-  )
-  > * {
-  -webkit-app-region: initial;
-  app-region: initial;
-}
-/* no-drag */
-[data-drag="native"]
-  :is(
-    a,
-    button,
-    input,
-    textarea,
-    select,
-    label,
-    summary,
-    iframe,
-    [contenteditable]:not([contenteditable="false"]),
-    [tabindex]:not([tabindex="-1"]),
-    [draggable="true"],
-    [role="button"],
-    [role="link"],
-    [role="tab"],
-    [role="menuitem"],
-    [role="option"],
-    [role="switch"],
-    [role="checkbox"],
-    [role="radio"],
-    [role="separator"],
-    [role="slider"],
-    [data-no-drag]
-  ) {
-  -webkit-app-region: no-drag;
-  app-region: no-drag;
-}
-/* Anything that can open over a header takes its own presses: every UI SDK
-   popup (dialogs and their backdrops, menus, popovers, selects, comboboxes,
-   sheets, the command palette, tooltips, the toast region) is a top-layer
-   [popover], plus rein's own scrims and floating panels, and the window
-   buttons. */
-[data-drag="native"]
-  :is(
-    [popover],
-    [role="dialog"],
-    [role="alertdialog"],
-    [role="menu"],
-    [role="listbox"],
-    [role="tooltip"],
-    [data-slot$="-backdrop"],
-    [data-slot$="-content"],
-    .q-scrim,
-    .q-ph-scrim,
-    .q-ph-sheet,
-    .q-switch-scrim,
-    .q-switch-dialog,
-    .q-comp-menu,
-    .q-find,
-    .q-cite,
-    .q-winctl
-  ) {
-  -webkit-app-region: no-drag;
-  app-region: no-drag;
 }
 .q-pv-phone-bar {
   flex: none;
