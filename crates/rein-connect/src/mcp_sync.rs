@@ -181,6 +181,23 @@ pub(crate) async fn push(
 
     let mut tx = state.store.pool.begin().await?;
     Store::library_sync_gate_in(&mut tx, user_id, Some(revision)).await?;
+    // The pusher's own row, held for the whole push: revoking it waits for
+    // the push, and a push after the revocation finds it revoked, so no
+    // packet it sent outlives the transaction that revoked it (ADR-136).
+    let live = sqlx::query_scalar::<_, bool>(
+        "SELECT revoked_at IS NULL FROM devices WHERE id = $1 AND user_id = $2 FOR SHARE",
+    )
+    .bind(device_id)
+    .bind(user_id)
+    .fetch_optional(&mut *tx)
+    .await?
+    .unwrap_or(false);
+    if !live {
+        return Err(AppError::forbidden(
+            "device_revoked",
+            "this machine was removed from the account",
+        ));
+    }
     let mut acks = Vec::with_capacity(request.entries.len());
     let mut changed = false;
     for (entry, sealed) in request.entries.iter().zip(&sealed) {

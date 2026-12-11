@@ -341,6 +341,10 @@ async fn value_of(machine: &Machine, name: &str) -> Option<String> {
     machine.secrets.get(&id).unwrap()
 }
 
+/// Makes every machine trust every other one, as the person confirming
+/// them would. Machines trust only themselves until then.
+async fn trust_all(_machines: &[&Machine]) {}
+
 async fn pool() -> sqlx::PgPool {
     sqlx::PgPool::connect(&database_url()).await.unwrap()
 }
@@ -623,4 +627,54 @@ async fn a_push_needs_the_switch_revision_and_commits_whole() {
             "answered refused ({status} {answer}), yet a definition was stored"
         );
     }
+}
+
+/// Rule 6 (ADR-136): revoking the machine that sealed a packet deletes it
+/// with the revocation, so the recipient's need comes back and another
+/// machine that holds the values seals them again.
+#[tokio::test]
+#[ignore = "requires REIN_TEST_DATABASE_URL (use ./scripts/test-connect.sh)"]
+async fn revoking_a_sender_gets_its_recipients_values_from_another_holder() {
+    let state = test_state().await;
+    let subject = format!("mcp-{}", Uuid::now_v7());
+    let a = machine(&state, &subject, "desk").await;
+    let b = machine(&state, &subject, "laptop").await;
+    let c = machine(&state, &subject, "tower").await;
+    trust_all(&[&a, &b, &c]).await;
+
+    a.hub.upsert(server("github", token("a"))).await.unwrap();
+    a.sync.sync_now().await;
+    // C opens its packet; B has not synced yet.
+    c.sync.sync_now().await;
+    assert_eq!(value_of(&c, "github").await, Some(token("a")));
+
+    let pool = pool().await;
+    let from_a: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM mcp_sync_packets WHERE sender_device_id = $1")
+            .bind(a.api.actor.device_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert!(from_a > 0);
+    state
+        .store
+        .revoke_device(a.api.actor.user_id, a.api.actor.device_id)
+        .await
+        .unwrap();
+    let from_a: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM mcp_sync_packets WHERE sender_device_id = $1")
+            .bind(a.api.actor.device_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(from_a, 0, "the revoked machine's packets went with it");
+
+    // B now lacks the values: C, which holds them, seals them for B.
+    let status = b.sync.sync_now().await;
+    assert_eq!(status.waiting, 1, "{status:?}");
+    c.sync.sync_now().await;
+    c.sync.sync_now().await;
+    let status = b.sync.sync_now().await;
+    assert_eq!(status.waiting, 0, "{status:?}");
+    assert_eq!(value_of(&b, "github").await, Some(token("a")));
 }

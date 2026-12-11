@@ -4639,9 +4639,14 @@ async fn revoke_device_in(
         .bind(device_id.to_string())
         .execute(&mut **tx)
         .await?;
-    // MCP secret values sealed to this machine go in the same transaction
-    // (ADR-136): a revoked machine is never served another packet.
-    sqlx::query("DELETE FROM mcp_sync_packets WHERE recipient_device_id = $1")
+    // MCP packets sealed to this machine, and those it sealed for others,
+    // go in the same transaction (ADR-136): a revoked machine is never
+    // served another packet, and what it sent stops counting as delivered,
+    // so the recipients' needs come back and a machine that still holds the
+    // values seals them again.
+    sqlx::query(
+        "DELETE FROM mcp_sync_packets WHERE recipient_device_id = $1 OR sender_device_id = $1",
+    )
         .bind(device_id)
         .execute(&mut **tx)
         .await?;
