@@ -338,6 +338,7 @@
     "description": "Un proyecto es una carpeta en {{host}}. Los hilos que inicies ahí aparecen debajo.",
     "descriptionNoHost": "Un proyecto es una carpeta en un host. Los hilos que inicies ahí aparecen debajo.",
     "computerOffline": "Sin conexión ahora",
+    "computerLocked": "Se queda en este ordenador mientras se añade un proyecto aquí.",
     "howTo": "Cómo añadir el proyecto",
     "modes": {
       "open": {

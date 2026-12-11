@@ -45,14 +45,13 @@ import {
   cancelClone,
   cloneDialogShown,
   forgetClone,
-  getCloneState,
   loadClones,
   loadProjectSettings,
   startClone,
   useClones,
 } from "./cloneStore";
 import { ImportPanel, submitImport } from "./ImportPanel";
-import { useImportState } from "./importStore";
+import { detachImport, useImportState } from "./importStore";
 import { addProject, browseDirectories, shortPath, useProjects } from "./store";
 
 type Mode = "open" | "new" | "clone" | "import";
@@ -288,15 +287,12 @@ export function AddProjectDialog() {
 
   useEffect(() => {
     if (!open) return;
-    // A clone started here keeps running when the dialog closes; reopening
-    // shows its progress again instead of an empty form.
-    const clones = getCloneState();
-    const shown = clones.watching ? clones.clones[clones.watching] : undefined;
-    const cloning = shown?.state === "running" || shown?.state === "failed";
-    setMode(cloning ? "clone" : "open");
+    // Every opening starts empty (ADR-134): a clone or import an earlier
+    // one started goes on without it and ends in a toast.
+    setMode("open");
     setName("");
     setGitInit(true);
-    setUrl(cloning && shown ? shown.url : "");
+    setUrl("");
     setFolderName("");
     setAdvanced(false);
     setBusy(false);
@@ -306,6 +302,7 @@ export function AddProjectDialog() {
 
   useEffect(() => {
     cloneDialogShown(open);
+    if (!open) detachImport();
   }, [open]);
 
   // Clones keep going across reconnects; pick up where they are.
@@ -338,7 +335,8 @@ export function AddProjectDialog() {
   const current = listing ? shortPath(listing.path, home) : "";
   const cloneName = folderName.trim() || cloneFolderName(url);
   const managed = managedRoot ? shortPath(managedRoot, home) : null;
-  const showingClone = mode === "clone" && watched !== null && watched.state !== "done";
+  // Only a clone this opening of the dialog started is ever watched (ADR-134).
+  const showingClone = watched !== null && watched.state !== "done";
 
   const summary = useMemo(() => {
     if (!listing) return null;
@@ -383,7 +381,7 @@ export function AddProjectDialog() {
   const submit = async () => {
     if (mode === "import") {
       if (!ready) return;
-      await submitImport(importMachine);
+      await submitImport();
       return;
     }
     if (mode === "clone") {
@@ -475,7 +473,9 @@ export function AddProjectDialog() {
               ? t("addProject.description", { host: hostName })
               : t("addProject.descriptionNoHost")}
           </DialogDescription>
-          {many && !showingClone ? <AddProjectMachine /> : null}
+          {many && !showingClone ? (
+            <AddProjectMachine locked={busy || importStarting || importRunning} />
+          ) : null}
         </DialogHeader>
         <DialogBody>
           {showingClone ? null : (
@@ -675,9 +675,11 @@ export function AddProjectDialog() {
  * Which computer the project is added on, while more than one is connected
  * (ADR-134). Choosing another brings it to the front at once; the folders
  * below are then that computer's, and a thread open underneath opens again
- * once the dialog closes.
+ * once the dialog closes. While an add, clone or import started here is in
+ * flight it is `locked`: the dialog belongs to that computer until the work
+ * ends or the dialog closes.
  */
-function AddProjectMachine() {
+function AddProjectMachine({ locked }: { locked: boolean }) {
   const { t } = useTranslation("dialogs");
   const focus = useApp((state) => state.focus);
   const names = useApp((state) => state.machines);
@@ -701,7 +703,7 @@ function AddProjectMachine() {
     })
     .sort((left, right) => left.label.localeCompare(right.label));
   return (
-    <div className="mt-1">
+    <div className="mt-1 flex flex-wrap items-center gap-x-2">
       <CompactPicker
         kind="computer"
         label={t("newThread.chooser.computer")}
@@ -711,12 +713,14 @@ function AddProjectMachine() {
         side="bottom"
         align="start"
         triggerClassName="q-model -ms-1.5"
+        disabled={locked}
         onChange={(value) => {
           // The dialog needs that computer's folders now; a thread open
           // underneath opens again when the dialog closes.
-          if (value !== "" && value !== focus) moveFrontNow(value, { park: true });
+          if (!locked && value !== "" && value !== focus) moveFrontNow(value, { park: true });
         }}
       />
+      {locked ? <span className="q-faint text-xs">{t("addProject.computerLocked")}</span> : null}
     </div>
   );
 }

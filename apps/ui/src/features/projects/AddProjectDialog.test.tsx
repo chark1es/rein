@@ -152,9 +152,10 @@ vi.mock("./store", () => ({
 
 vi.mock("./importStore", () => ({
   useImportState: (selector: (state: typeof importState) => unknown) => selector(importState),
+  detachImport: vi.fn(),
 }));
 
-const importPanel = vi.hoisted(() => ({ submitImport: vi.fn(async (_machine: string) => {}) }));
+const importPanel = vi.hoisted(() => ({ submitImport: vi.fn(async () => {}) }));
 
 vi.mock("./ImportPanel", () => ({
   ImportPanel: ({ machine }: { machine: string }) => (
@@ -206,7 +207,7 @@ describe("AddProjectDialog", () => {
       fireEvent.click(screen.getByRole("radio", { name: /Import/ }));
       expect(screen.getByTestId("import-panel").dataset.machine).toBe("mac");
       fireEvent.click(screen.getByRole("button", { name: "Import 1 project" }));
-      await waitFor(() => expect(importPanel.submitImport).toHaveBeenCalledWith("mac"));
+      await waitFor(() => expect(importPanel.submitImport).toHaveBeenCalledTimes(1));
 
       // The dialog moves to the Studio: its pane reads the Studio, and the
       // Mac's checked project is not the Studio's to import.
@@ -218,6 +219,63 @@ describe("AddProjectDialog", () => {
       expect(button.disabled).toBe(true);
       fireEvent.click(button);
       expect(importPanel.submitImport).not.toHaveBeenCalled();
+    } finally {
+      Object.assign(importState, before);
+      Object.assign(appState, beforeApp);
+    }
+  });
+});
+
+describe("the dialog's computer while work is in flight (ADR-134)", () => {
+  const two = () => {
+    Object.assign(appState, {
+      focus: "mac",
+      elsewhere: { studio: {} },
+      machines: { mac: { name: "Mac" }, studio: { name: "Studio" } },
+    });
+  };
+  const picker = () =>
+    document.querySelector<HTMLButtonElement>('[data-picker="computer"]') as HTMLButtonElement;
+
+  it("locks the computer choice while an import started here runs", () => {
+    const before = { ...importState };
+    const beforeApp = { ...appState };
+    two();
+    Object.assign(importState, { machine: "mac", starting: false });
+    try {
+      render(<AddProjectDialog />);
+      expect(picker().disabled).toBe(true);
+      expect(
+        screen.getByText("Stays on this computer while a project is being added here."),
+      ).toBeDefined();
+    } finally {
+      Object.assign(importState, before);
+      Object.assign(appState, beforeApp);
+    }
+  });
+
+  it("locks the computer choice while a clone started here is being sent, and frees it after", async () => {
+    const before = { ...importState };
+    const beforeApp = { ...appState };
+    two();
+    Object.assign(importState, { machine: "mac", starting: false, progress: null });
+    let answer: (value: { error: string }) => void = () => undefined;
+    clones.startClone.mockReturnValueOnce(
+      new Promise((resolve) => {
+        answer = resolve;
+      }),
+    );
+    try {
+      render(<AddProjectDialog />);
+      expect(picker().disabled).toBe(false);
+      fireEvent.click(screen.getByRole("radio", { name: /Clone repository/ }));
+      fireEvent.change(screen.getByRole("textbox", { name: "Repository" }), {
+        target: { value: "acme/api" },
+      });
+      fireEvent.click(screen.getByRole("button", { name: "Clone" }));
+      await waitFor(() => expect(picker().disabled).toBe(true));
+      await act(async () => answer({ error: "nope" }));
+      expect(picker().disabled).toBe(false);
     } finally {
       Object.assign(importState, before);
       Object.assign(appState, beforeApp);
