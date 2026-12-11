@@ -7906,6 +7906,8 @@ html.q-scanning #root {
   /* Three 46px caption buttons, and before them a hairline with 8px either
      side. */
   --chrome-controls-w: calc(3 * 46px + 17px);
+}
+[data-chrome] {
   /* A headerless pane's empty top strip: the header row. */
   --chrome-strip-h: var(--header-height);
 }
@@ -7995,10 +7997,15 @@ html.q-scanning #root {
   background: #a92a1e;
   color: #fff;
 }
-/* The sidebar's top row centres on the header row, like the collapsed
-   rail's first button. */
+/* The sidebar's top row is the header row: it centres on the header's line,
+   like the collapsed rail's first button, and the search field starts below
+   it (on macOS, below the lights' room). */
 [data-chrome] .q-side-hd {
-  padding-top: calc((var(--header-height) - 32px) / 2);
+  padding-top: 0;
+  gap: 0;
+}
+[data-chrome] .q-side-top {
+  height: var(--header-height);
 }
 /* macOS: the traffic lights start 16px in and the shell centres them on the
    header row from the buttons' measured size (ADR-133). How far apart they
@@ -8046,17 +8053,33 @@ html.q-scanning #root {
   background: var(--bg);
   border-bottom: 1px solid var(--line);
 }
-[data-chrome="inset"]:not([data-fullscreen])
-  .q-app:has(.q-side-rail)
-  :is(.q-th-head, .q-pv-full-bar, .q-rp-max .q-rp-head) {
-  padding-left: calc(var(--chrome-inset-w) - 49px);
+/* With the sidebar collapsed, the main column's first row reaches under the
+   lights. Every row that can be first there (the thread and draft header,
+   the full preview's bar, the maximized panel's header, a page header, the
+   phone-style top bar some pages keep on desktop) starts after the room, by
+   one value: --q-lights-l, how far the room reaches past the row's own left
+   edge. That is the whole room where the row starts at the window's edge
+   (the header carries the show-sidebar button itself), and what the room
+   leaves beside the 48px rail otherwise. A headerless pane gets the top
+   strip below. lightsRoom.sweep.test.ts renders every screen in Chromium,
+   sidebar open and collapsed, and checks no control's box meets the room. */
+[data-chrome="inset"]:not([data-fullscreen]) .q-app:not(:has(.q-side)) {
+  --q-lights-l: var(--chrome-inset-w);
 }
-/* ...or, where the header carries the show-sidebar button itself, that
-   button starts after them. */
+[data-chrome="inset"]:not([data-fullscreen]) .q-app:has(.q-side-rail) {
+  --q-lights-l: calc(var(--chrome-inset-w) - 48px);
+}
 [data-chrome="inset"]:not([data-fullscreen])
-  .q-app:not(:has(.q-side-rail))
-  .q-th-head:has(> .q-hd-l) {
-  padding-left: var(--chrome-inset-w);
+  .q-app:not(:has(.q-side))
+  :is(.q-th-head, .q-pv-full-bar, .q-rp-max .q-rp-head, .q-ph-nav) {
+  padding-left: var(--q-lights-l);
+}
+[data-chrome="inset"]:not([data-fullscreen]) .q-app:not(:has(.q-side)) .q-page-head {
+  padding-left: max(
+    var(--q-lights-l),
+    var(--page-gutter),
+    calc((100% - var(--page-w)) / 2 + var(--page-gutter))
+  );
 }
 /* The right panel open beside the thread starts with an empty strip as tall
    as the thread header, its hairline on the header's, so the top row reads
@@ -8168,7 +8191,8 @@ html.q-scanning #root {
 }
 /* A pane with no header of its own (Settings, Welcome, the start screen,
    waiting for approval, no computer) gets an empty strip as tall as the
-   header row, so its content never runs under the controls. A real element
+   header row, so its content never runs under the controls or, on macOS,
+   the traffic lights' room. A real element
    over it (`.q-pane-strip`, rendered by AppShell) is the drag region, so
    WebView2 has a box to mark. */
 .q-pane-host {
@@ -8181,13 +8205,13 @@ html.q-scanning #root {
 .q-pane-strip {
   display: none;
 }
-[data-chrome="controls"]
+[data-chrome]
   .q-main:has(> :is(.q-page, .q-center-empty, .q-home-empty):first-child)::before {
   content: "";
   flex: none;
   height: var(--chrome-strip-h);
 }
-[data-chrome="controls"]
+[data-chrome]
   .q-pane-host:has(> .q-main > :is(.q-page, .q-center-empty, .q-home-empty):first-child)
   > .q-pane-strip {
   display: block;
