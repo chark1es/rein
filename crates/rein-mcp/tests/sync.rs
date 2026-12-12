@@ -3273,3 +3273,47 @@ async fn an_oversized_server_is_held_back_even_with_nobody_to_send_to() {
     let grow = views.iter().find(|view| view.name == "grow").unwrap();
     assert!(grow.sync.as_ref().is_some_and(|sync| sync.held_back));
 }
+
+/// Review round 7 (GPT P1 sync.rs:531): a definition no request to
+/// rein-connect could carry (arguments larger than a push) is held back on
+/// its own, with its reason on the page. Before, it went alone in a push
+/// rein-connect refused every time, which stopped every push after it and
+/// the pull. The other server still syncs, the pull still runs, and nothing
+/// wakes sync again and again.
+#[tokio::test]
+async fn a_definition_too_large_for_a_request_is_held_back_alone() {
+    let relay = relay();
+    relay.lock().unwrap().max_body = Some(rein_mcp::sync::MAX_PUSH_BYTES);
+    let a = machine(&relay, "dev-a").await;
+    let b = machine(&relay, "dev-b").await;
+    trust_all(&[&a, &b]).await;
+    let mut huge = server("huge", "npx", Some(token("h")));
+    if let McpTransportInput::Stdio { args, .. } = &mut huge.transport {
+        args.push("x".repeat(rein_mcp::sync::MAX_PUSH_BYTES));
+    }
+    a.hub.upsert(huge).await.unwrap();
+    a.hub
+        .upsert(server("small", "npx", Some(token("s"))))
+        .await
+        .unwrap();
+    let status = a.sync.sync_now().await;
+    assert_eq!(status.state, McpSyncState::Synced, "{status:?}");
+    b.sync.sync_now().await;
+    assert_eq!(value_of(&b, "small").await, Some(token("s")));
+    assert!(b.hub.registry().get("huge").await.unwrap().is_none());
+    assert!(
+        relay
+            .lock()
+            .unwrap()
+            .entries
+            .values()
+            .all(|(entry, _)| entry.name != "huge"),
+        "never pushed"
+    );
+    let views = a.hub.list_servers().await.unwrap();
+    let huge = views.iter().find(|view| view.name == "huge").unwrap();
+    let sync = huge.sync.clone().unwrap();
+    assert!(sync.held_back);
+    assert_eq!(sync.held_reason, Some(McpSyncHold::DefinitionTooLarge));
+    assert!(!a.sync.has_unsent().await, "it wakes nothing");
+}

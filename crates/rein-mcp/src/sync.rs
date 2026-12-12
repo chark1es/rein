@@ -1262,6 +1262,7 @@ impl McpSync {
                 device.device_id != account.device_id && peers.trusts(&device.device_id)
             })
             .collect();
+        let budget = push_budget()?;
         for record in &records {
             let meta = metas.get(&record.id);
             if meta.is_some_and(|meta| meta.held) {
@@ -1306,6 +1307,14 @@ impl McpSync {
             if !fits_a_packet(&entry, &values)? {
                 tracing::warn!(server = %record.name, "an MCP server's values are too large to seal; it does not sync");
                 held_back.insert(record.id.clone(), Some(McpSyncHold::ValuesTooLarge));
+                continue;
+            }
+            // A definition no request could carry would be refused every
+            // time and stop every push after it (review round 7): only this
+            // server is held back.
+            if weight(&entry)? > budget {
+                tracing::warn!(server = %record.name, "an MCP server's definition is too large to sync");
+                held_back.insert(record.id.clone(), Some(McpSyncHold::DefinitionTooLarge));
                 continue;
             }
             let sealed: Result<Vec<_>, _> = recipients
@@ -3044,6 +3053,12 @@ fn waits_of(peers: &Peers) -> Waits {
         ),
         confirm_on: names(&mut trust.trusted.difference(&trust.confirmed_me)),
     }
+}
+
+/// The most one push element may weigh: a push with nothing else in it
+/// ([`MAX_PUSH_BYTES`] less the empty push's body).
+fn push_budget() -> Result<usize, SyncError> {
+    Ok(MAX_PUSH_BYTES - serde_json::to_vec(&McpSyncPush::default())?.len())
 }
 
 /// The unanswered edits one pull asks about (review round 4): at most
