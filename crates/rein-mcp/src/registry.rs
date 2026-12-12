@@ -396,6 +396,64 @@ impl SqliteRegistry {
         self.pool.close().await;
     }
 
+    /// Writes `record` on `conn` (inside the caller's transaction): by its
+    /// own id, or in place of `old_id`, which goes, its share grants moving
+    /// to `record` (a grant the new id already has wins). Refused when
+    /// another server has the name. MCP sync uses it to write a server and
+    /// its sync row in one transaction (ADR-136 rule 1).
+    pub(crate) async fn write_record(
+        conn: &mut sqlx::SqliteConnection,
+        old_id: Option<&str>,
+        record: &ServerRecord,
+    ) -> Result<(), RegistryError> {
+        let old_id = old_id.filter(|old_id| *old_id != record.id);
+        let conflict =
+            sqlx::query("SELECT id FROM mcp_servers WHERE name = ? AND id != ? AND id != ?")
+                .bind(&record.name)
+                .bind(&record.id)
+                .bind(old_id.unwrap_or(&record.id))
+                .fetch_optional(&mut *conn)
+                .await?;
+        if conflict.is_some() {
+            return Err(RegistryError::Conflict(record.name.clone()));
+        }
+        if let Some(old_id) = old_id {
+            sqlx::query("DELETE FROM mcp_servers WHERE id = ?")
+                .bind(old_id)
+                .execute(&mut *conn)
+                .await?;
+        }
+        sqlx::query(
+            "INSERT INTO mcp_servers (id, name, transport, tags, enabled, imported_from, created_at, updated_at)\
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?)\
+             ON CONFLICT(id) DO UPDATE SET name = excluded.name, transport = excluded.transport,\
+             tags = excluded.tags, enabled = excluded.enabled, imported_from = excluded.imported_from,\
+             updated_at = excluded.updated_at",
+        )
+        .bind(&record.id)
+        .bind(&record.name)
+        .bind(serde_json::to_string(&record.transport)?)
+        .bind(serde_json::to_string(&record.tags)?)
+        .bind(serde_json::to_string(&record.enabled)?)
+        .bind(&record.imported_from)
+        .bind(record.created_at)
+        .bind(record.updated_at)
+        .execute(&mut *conn)
+        .await?;
+        if let Some(old_id) = old_id {
+            sqlx::query("UPDATE OR IGNORE mcp_shares SET server_id = ? WHERE server_id = ?")
+                .bind(&record.id)
+                .bind(old_id)
+                .execute(&mut *conn)
+                .await?;
+            sqlx::query("DELETE FROM mcp_shares WHERE server_id = ?")
+                .bind(old_id)
+                .execute(&mut *conn)
+                .await?;
+        }
+        Ok(())
+    }
+
     fn row_to_record(row: &sqlx::sqlite::SqliteRow) -> Result<ServerRecord, RegistryError> {
         Ok(ServerRecord {
             id: row.try_get("id")?,
@@ -428,32 +486,9 @@ impl RegistryStore for SqliteRegistry {
     }
 
     async fn put(&self, record: &ServerRecord) -> Result<(), RegistryError> {
-        // A rename is not allowed to collide with another server.
-        let conflict = sqlx::query("SELECT id FROM mcp_servers WHERE name = ? AND id != ?")
-            .bind(&record.name)
-            .bind(&record.id)
-            .fetch_optional(&self.pool)
-            .await?;
-        if conflict.is_some() {
-            return Err(RegistryError::Conflict(record.name.clone()));
-        }
-        sqlx::query(
-            "INSERT INTO mcp_servers (id, name, transport, tags, enabled, imported_from, created_at, updated_at)\
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?)\
-             ON CONFLICT(id) DO UPDATE SET name = excluded.name, transport = excluded.transport,\
-             tags = excluded.tags, enabled = excluded.enabled, imported_from = excluded.imported_from,\
-             updated_at = excluded.updated_at",
-        )
-        .bind(&record.id)
-        .bind(&record.name)
-        .bind(serde_json::to_string(&record.transport)?)
-        .bind(serde_json::to_string(&record.tags)?)
-        .bind(serde_json::to_string(&record.enabled)?)
-        .bind(&record.imported_from)
-        .bind(record.created_at)
-        .bind(record.updated_at)
-        .execute(&self.pool)
-        .await?;
+        let mut tx = self.pool.begin().await?;
+        Self::write_record(&mut tx, None, record).await?;
+        tx.commit().await?;
         Ok(())
     }
 
@@ -471,51 +506,7 @@ impl RegistryStore for SqliteRegistry {
 
     async fn replace(&self, old_id: &str, record: &ServerRecord) -> Result<(), RegistryError> {
         let mut tx = self.pool.begin().await?;
-        let conflict =
-            sqlx::query("SELECT id FROM mcp_servers WHERE name = ? AND id != ? AND id != ?")
-                .bind(&record.name)
-                .bind(&record.id)
-                .bind(old_id)
-                .fetch_optional(&mut *tx)
-                .await?;
-        if conflict.is_some() {
-            return Err(RegistryError::Conflict(record.name.clone()));
-        }
-        if old_id != record.id {
-            sqlx::query("DELETE FROM mcp_servers WHERE id = ?")
-                .bind(old_id)
-                .execute(&mut *tx)
-                .await?;
-        }
-        sqlx::query(
-            "INSERT INTO mcp_servers (id, name, transport, tags, enabled, imported_from, created_at, updated_at)\
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?)\
-             ON CONFLICT(id) DO UPDATE SET name = excluded.name, transport = excluded.transport,\
-             tags = excluded.tags, enabled = excluded.enabled, imported_from = excluded.imported_from,\
-             updated_at = excluded.updated_at",
-        )
-        .bind(&record.id)
-        .bind(&record.name)
-        .bind(serde_json::to_string(&record.transport)?)
-        .bind(serde_json::to_string(&record.tags)?)
-        .bind(serde_json::to_string(&record.enabled)?)
-        .bind(&record.imported_from)
-        .bind(record.created_at)
-        .bind(record.updated_at)
-        .execute(&mut *tx)
-        .await?;
-        if old_id != record.id {
-            // A grant the new id already has wins; the rest move.
-            sqlx::query("UPDATE OR IGNORE mcp_shares SET server_id = ? WHERE server_id = ?")
-                .bind(&record.id)
-                .bind(old_id)
-                .execute(&mut *tx)
-                .await?;
-            sqlx::query("DELETE FROM mcp_shares WHERE server_id = ?")
-                .bind(old_id)
-                .execute(&mut *tx)
-                .await?;
-        }
+        Self::write_record(&mut tx, Some(old_id), record).await?;
         tx.commit().await?;
         Ok(())
     }

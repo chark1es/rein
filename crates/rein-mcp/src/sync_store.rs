@@ -66,6 +66,26 @@ pub struct Meta {
     /// account's. Signing in to another account removes such a server
     /// rather than sending it there.
     pub downloaded: bool,
+    /// The edit id of a push that went out and whose answer has not come
+    /// back (ADR-136 rule 5): until a push answer or a pull settles it, a
+    /// removal of a server never synced is still sent, not dropped, since
+    /// rein-connect may hold that push.
+    pub pushed_edit: Option<String>,
+}
+
+/// What [`SyncStore::commit_record`] writes with a registry row.
+#[derive(Clone, Debug, Default)]
+pub struct Commit {
+    /// The server the row takes the place of (its grants move to it).
+    pub replaces: Option<String>,
+    /// Sync rows written.
+    pub metas: Vec<Meta>,
+    /// Sync rows dropped (before `metas` are written).
+    pub remove_metas: Vec<String>,
+    /// Pending entries applied.
+    pub remove_pending: Vec<String>,
+    /// Conflicts settled.
+    pub remove_conflicts: Vec<String>,
 }
 
 /// One conflict row.
@@ -84,6 +104,10 @@ pub struct ConflictRow {
     pub other_server_id: Option<String>,
     /// When it was found.
     pub created_at: DateTime<Utc>,
+    /// The kept version came from another machine of the account (its
+    /// server's provenance when it was kept, ADR-136 rule 1): a copy or a
+    /// restore of it is the account's too.
+    pub downloaded: bool,
 }
 
 /// A fresh edit id (ADR-136 rule 2): opaque, unique, made by the machine
@@ -205,7 +229,7 @@ const OWNER: &str = "owner";
 const SCHEMA: &str = "schema";
 /// The shape of the tables below. State from another shape (a build of
 /// this feature before it was released) is dropped, never adopted.
-const SCHEMA_VERSION: &str = "7";
+const SCHEMA_VERSION: &str = "8";
 const ACCOUNT: &str = "account";
 const TABLES: [&str; 8] = [
     "mcp_sync_meta",
@@ -248,7 +272,9 @@ impl SyncStore {
                 held INTEGER NOT NULL DEFAULT 0,\
                 from_device TEXT,\
                 downloaded INTEGER NOT NULL DEFAULT 0,\
-                yield_to TEXT\
+                yield_to TEXT,\
+                pushed_edit TEXT,\
+                account TEXT\
             )",
             "CREATE TABLE IF NOT EXISTS mcp_sync_pending (\
                 server_id TEXT PRIMARY KEY NOT NULL,\
@@ -261,7 +287,8 @@ impl SyncStore {
                 record TEXT NOT NULL,\
                 other_server_id TEXT,\
                 created_at TEXT NOT NULL,\
-                account TEXT\
+                account TEXT,\
+                downloaded INTEGER NOT NULL DEFAULT 0\
             )",
             "CREATE TABLE IF NOT EXISTS mcp_sync_state (\
                 key TEXT PRIMARY KEY NOT NULL,\
@@ -357,16 +384,27 @@ impl SyncStore {
         // Signed out, or the same account signed in again: what this machine
         // holds of the account stays the account's.
         let same = account.is_none() || held.as_deref() == account;
-        let remove = if same {
-            Vec::new()
-        } else {
-            self.metas()
-                .await?
-                .into_values()
-                .filter(|meta| meta.downloaded && !meta.deleted)
-                .map(|meta| meta.server_id)
-                .collect()
-        };
+        // Every row records the account it was written under: one written
+        // under another account than the one signing in is that account's,
+        // whatever the store says.
+        let rows = sqlx::query(
+            "SELECT server_id, account FROM mcp_sync_meta WHERE downloaded = 1 AND deleted = 0",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        let mut remove = Vec::new();
+        for row in rows {
+            let written: Option<String> = row.try_get("account")?;
+            let theirs = match account {
+                Some(account) => {
+                    !same || written.as_deref().is_some_and(|written| written != account)
+                }
+                None => false,
+            };
+            if theirs {
+                remove.push(row.try_get("server_id")?);
+            }
+        }
         Ok(Some(FollowPlan {
             remove,
             same_account: same,
@@ -592,6 +630,7 @@ impl SyncStore {
             from_device: row.try_get("from_device")?,
             downloaded: row.try_get::<i64, _>("downloaded")? != 0,
             yield_to: row.try_get("yield_to")?,
+            pushed_edit: row.try_get("pushed_edit")?,
         })
     }
 
@@ -616,17 +655,29 @@ impl SyncStore {
 
     /// Writes one server's sync row.
     pub async fn put_meta(&self, meta: &Meta) -> Result<(), RegistryError> {
+        let mut conn = self.pool.acquire().await?;
+        Self::put_meta_on(&mut conn, meta).await
+    }
+
+    /// Writes one server's sync row on `conn`, recording the account the
+    /// store belongs to with it (ADR-136 rule 1).
+    async fn put_meta_on(
+        conn: &mut sqlx::SqliteConnection,
+        meta: &Meta,
+    ) -> Result<(), RegistryError> {
         sqlx::query(
             "INSERT INTO mcp_sync_meta \
                 (server_id, revision, version, edit_id, deleted, changed, local_edit, held, \
-                 from_device, downloaded, yield_to) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
+                 from_device, downloaded, yield_to, pushed_edit, account) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, \
+                (SELECT value FROM mcp_sync_state WHERE key = 'account')) \
              ON CONFLICT(server_id) DO UPDATE SET revision = excluded.revision, \
                 version = excluded.version, edit_id = excluded.edit_id, \
                 deleted = excluded.deleted, changed = excluded.changed, \
                 local_edit = excluded.local_edit, held = excluded.held, \
                 from_device = excluded.from_device, downloaded = excluded.downloaded, \
-                yield_to = excluded.yield_to",
+                yield_to = excluded.yield_to, pushed_edit = excluded.pushed_edit, \
+                account = excluded.account",
         )
         .bind(&meta.server_id)
         .bind(meta.revision)
@@ -639,8 +690,48 @@ impl SyncStore {
         .bind(&meta.from_device)
         .bind(i64::from(meta.downloaded))
         .bind(&meta.yield_to)
-        .execute(&self.pool)
+        .bind(&meta.pushed_edit)
+        .execute(&mut *conn)
         .await?;
+        Ok(())
+    }
+
+    /// Writes `record` to the registry (in place of `commit.replaces` when
+    /// set) and, in the same transaction, every sync row change that goes
+    /// with it: the server's provenance and revision, the rows and conflicts
+    /// it settles, the pending entry it applies. A crash leaves all of it or
+    /// none of it (ADR-136 rules 1 and 4), so a server from another machine
+    /// is never in the registry without the row that says so.
+    pub async fn commit_record(
+        &self,
+        record: &ServerRecord,
+        commit: &Commit,
+    ) -> Result<(), RegistryError> {
+        let mut tx = self.pool.begin().await?;
+        crate::registry::SqliteRegistry::write_record(&mut tx, commit.replaces.as_deref(), record)
+            .await?;
+        for server_id in &commit.remove_metas {
+            sqlx::query("DELETE FROM mcp_sync_meta WHERE server_id = ?")
+                .bind(server_id)
+                .execute(&mut *tx)
+                .await?;
+        }
+        for meta in &commit.metas {
+            Self::put_meta_on(&mut tx, meta).await?;
+        }
+        for server_id in &commit.remove_pending {
+            sqlx::query("DELETE FROM mcp_sync_pending WHERE server_id = ?")
+                .bind(server_id)
+                .execute(&mut *tx)
+                .await?;
+        }
+        for id in &commit.remove_conflicts {
+            sqlx::query("DELETE FROM mcp_sync_conflicts WHERE id = ?")
+                .bind(id)
+                .execute(&mut *tx)
+                .await?;
+        }
+        tx.commit().await?;
         Ok(())
     }
 
@@ -676,6 +767,7 @@ impl SyncStore {
                     from_device: None,
                     downloaded: false,
                     yield_to: None,
+                    pushed_edit: None,
                 })
                 .await
             }
@@ -750,6 +842,7 @@ impl SyncStore {
                     record: serde_json::from_str(&row.try_get::<String, _>("record")?)?,
                     other_server_id: row.try_get("other_server_id")?,
                     created_at: row.try_get("created_at")?,
+                    downloaded: row.try_get::<i64, _>("downloaded")? != 0,
                 })
             })
             .collect()
@@ -763,11 +856,11 @@ impl SyncStore {
         };
         sqlx::query(
             "INSERT INTO mcp_sync_conflicts \
-                (id, server_id, kind, record, other_server_id, created_at, account) \
+                (id, server_id, kind, record, other_server_id, created_at, account, downloaded) \
              VALUES (?, ?, ?, ?, ?, ?, \
-                (SELECT value FROM mcp_sync_state WHERE key = 'account')) \
+                (SELECT value FROM mcp_sync_state WHERE key = 'account'), ?) \
              ON CONFLICT(id) DO UPDATE SET record = excluded.record, \
-                other_server_id = excluded.other_server_id",
+                other_server_id = excluded.other_server_id, downloaded = excluded.downloaded",
         )
         .bind(&conflict.id)
         .bind(&conflict.server_id)
@@ -775,6 +868,7 @@ impl SyncStore {
         .bind(serde_json::to_string(&conflict.record)?)
         .bind(&conflict.other_server_id)
         .bind(conflict.created_at)
+        .bind(i64::from(conflict.downloaded))
         .execute(&self.pool)
         .await?;
         Ok(())

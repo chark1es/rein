@@ -58,7 +58,7 @@ use crate::names;
 use crate::registry::{RegistryError, ServerRecord, SqliteRegistry, StoredSecret, StoredTransport};
 use crate::seal::{self, Purpose, SealContext};
 use crate::secrets::{SecretError, secret_id};
-use crate::sync_store::{ConflictRow, Heard, Meta, SyncStore, Trust, TrustLevel, new_edit};
+use crate::sync_store::{Commit, ConflictRow, Heard, Meta, SyncStore, Trust, TrustLevel, new_edit};
 
 /// How long after a change here the daemon waits before syncing, so a burst
 /// of changes goes out once.
@@ -436,6 +436,8 @@ pub struct McpSync {
     /// The needs of the last pull this machine can meet: only these wake a
     /// sync.
     meetable: Mutex<BTreeSet<NeedKey>>,
+    /// Tests: the next registry commit is followed by a simulated crash.
+    crash_after_commit: std::sync::atomic::AtomicBool,
 }
 
 impl std::fmt::Debug for McpSync {
@@ -477,6 +479,7 @@ impl McpSync {
             held_back: Mutex::new(BTreeSet::new()),
             sealed_needs: Mutex::new(BTreeSet::new()),
             meetable: Mutex::new(BTreeSet::new()),
+            crash_after_commit: std::sync::atomic::AtomicBool::new(false),
         });
         // All sync state belongs to the session signed in now; any other
         // session's, or state that names none, starts over before the first
@@ -1474,6 +1477,7 @@ impl McpSync {
                         from_device: Some(prepared.account.device_id.clone()),
                         downloaded: meta.downloaded,
                         yield_to: None,
+                        pushed_edit: None,
                     })
                     .await?;
                 continue;
@@ -1520,6 +1524,11 @@ impl McpSync {
         else {
             return Ok(());
         };
+        let downloaded = self
+            .store
+            .meta(server_id)
+            .await?
+            .is_some_and(|meta| meta.downloaded);
         let id = format!("changed_{}", uuid::Uuid::now_v7().simple());
         let prefix = format!("mcp-conflict/{id}");
         let kept = rekeyed(&record, server_id, Some(&prefix));
@@ -1540,6 +1549,7 @@ impl McpSync {
                 record: kept,
                 other_server_id: None,
                 created_at: Utc::now(),
+                downloaded,
             })
             .await?;
         Ok(())
@@ -1581,28 +1591,70 @@ impl McpSync {
                 record,
                 other_server_id: (!other.is_empty()).then_some(other),
                 created_at: Utc::now(),
+                downloaded: meta.downloaded,
             })
             .await?;
         Ok(())
     }
 
-    /// Puts `new` in place of `old` (values included) so that a crash at
-    /// any point leaves one of them whole: the step is journalled first and
-    /// finished or undone on the next start ([`Self::recover`]).
-    async fn replace_server(
+    /// Writes `record` with its `values`, as sync's every write of a server
+    /// does (applying another machine's change, a join, a conflict settled):
+    ///
+    /// 1. the values go to the secret store;
+    /// 2. one transaction writes the registry row (in place of
+    ///    `commit.replaces`, moving its share grants) and every sync row
+    ///    change that goes with it: provenance, revision and edit, the rows,
+    ///    pending entries and conflicts it settles (ADR-136 rules 1 and 4);
+    /// 3. the values `previous` named that `record` does not are deleted and
+    ///    the server (re)starts.
+    ///
+    /// A replace is journalled before step 1, so a crash anywhere leaves one
+    /// side whole: before the transaction the original stays and the values
+    /// written ahead go, after it the new one stays with everything it
+    /// settled and the old values go ([`Self::recover`]).
+    async fn apply_record(
         &self,
-        old: &ServerRecord,
-        new: &ServerRecord,
+        previous: Option<&ServerRecord>,
+        record: &ServerRecord,
         values: &BTreeMap<String, String>,
+        commit: Commit,
     ) -> Result<(), HubError> {
-        self.store.put_replace(old, new).await?;
-        self.hub.replace_synced(old, new, values).await?;
-        self.store.remove_replace(&old.id).await?;
+        let journalled = match (previous, commit.replaces.as_deref()) {
+            (Some(old), Some(replaces)) if old.id == replaces => Some(old),
+            _ => None,
+        };
+        if let Some(old) = journalled {
+            self.store.put_replace(old, record).await?;
+        }
+        self.hub.stage_synced(record, values)?;
+        self.store.commit_record(record, &commit).await?;
+        if self
+            .crash_after_commit
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(HubError::Invalid(
+                "simulated crash after the registry commit".into(),
+            ));
+        }
+        self.hub.synced_committed(previous, record).await?;
+        if let Some(old) = journalled {
+            self.store.remove_replace(&old.id).await?;
+        }
         Ok(())
     }
 
+    /// Tests: the next registry commit of a sync write is followed by a
+    /// simulated crash, before anything after it runs. Reopening sync over
+    /// the same database then plays the next start.
+    #[doc(hidden)]
+    pub fn crash_after_next_commit(&self) {
+        self.crash_after_commit
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
     /// Finishes or undoes replaces a crash interrupted: when the new row is
-    /// in the registry the old server's leftover values go; otherwise the
+    /// in the registry (its sync rows, provenance and settled conflicts
+    /// committed with it) the old server's leftover values go; otherwise the
     /// new one's values written ahead go and the old server stays as it
     /// was. The caller holds the edit lock.
     async fn recover(&self) -> Result<(), SyncError> {
@@ -1804,6 +1856,7 @@ impl McpSync {
                             from_device: entry.updated_by.clone(),
                             downloaded: false,
                             yield_to: None,
+                            pushed_edit: None,
                         })
                         .await?;
                     self.store.remove_pending(&server_id).await?;
@@ -1834,8 +1887,21 @@ impl McpSync {
                 if version_of(&server_id, Some(definition)) != entry.version {
                     continue;
                 }
-                let mut downloaded = true;
-                if let Some(local) = taken {
+                let meta_for = |downloaded: bool| Meta {
+                    server_id: server_id.clone(),
+                    revision: entry.revision,
+                    version: entry.version.clone(),
+                    edit_id: entry.edit_id.clone(),
+                    deleted: false,
+                    changed: 0,
+                    local_edit: None,
+                    held: false,
+                    from_device: entry.updated_by.clone(),
+                    downloaded,
+                    yield_to: None,
+                    pushed_edit: None,
+                };
+                let applied = if let Some(local) = taken {
                     // The name is this machine's own server's: it gives way
                     // only when it is the same server (definition and values)
                     // or the person chose the synced one.
@@ -1851,46 +1917,35 @@ impl McpSync {
                     }
                     let record =
                         record_from(&server_id, definition, local.created_at, entry.updated_at);
-                    if let Err(error) = self.replace_server(local, &record, values).await {
-                        tracing::warn!(server = %definition.name, %error, "could not apply a synced MCP server");
-                        continue;
-                    }
-                    self.store.remove_meta(&local.id).await?;
-                    self.store
-                        .remove_conflict(&format!("name_{}", local.id))
-                        .await?;
-                    // Joined with identical values: they are still this
-                    // machine's own.
-                    downloaded = !same;
+                    // Joined with identical values, they stay what this
+                    // machine's own were; otherwise the account's (rule 1).
+                    let commit = Commit {
+                        replaces: Some(local.id.clone()),
+                        metas: vec![meta_for(local_meta.downloaded || !same)],
+                        remove_metas: vec![local.id.clone()],
+                        remove_pending: vec![server_id.clone()],
+                        remove_conflicts: vec![format!("name_{}", local.id)],
+                    };
+                    self.apply_record(Some(local), &record, values, commit)
+                        .await
                 } else {
-                    let created_at = records
-                        .iter()
-                        .find(|record| record.id == server_id)
-                        .map_or(entry.updated_at, |record| record.created_at);
+                    let previous = records.iter().find(|record| record.id == server_id);
+                    let created_at = previous.map_or(entry.updated_at, |record| record.created_at);
                     let record = record_from(&server_id, definition, created_at, entry.updated_at);
-                    if let Err(error) = self.hub.put_synced(&record, values).await {
-                        tracing::warn!(server = %definition.name, %error, "could not apply a synced MCP server");
-                        continue;
-                    }
+                    // Another machine's definition and values: the
+                    // account's, not this machine's (rule 1), written with
+                    // the row in one transaction.
+                    let commit = Commit {
+                        metas: vec![meta_for(true)],
+                        remove_pending: vec![server_id.clone()],
+                        ..Commit::default()
+                    };
+                    self.apply_record(previous, &record, values, commit).await
+                };
+                if let Err(error) = applied {
+                    tracing::warn!(server = %definition.name, %error, "could not apply a synced MCP server");
+                    continue;
                 }
-                self.store
-                    .put_meta(&Meta {
-                        server_id: server_id.clone(),
-                        revision: entry.revision,
-                        version: entry.version.clone(),
-                        edit_id: entry.edit_id.clone(),
-                        deleted: false,
-                        changed: 0,
-                        local_edit: None,
-                        held: false,
-                        from_device: entry.updated_by.clone(),
-                        // Another machine's definition and values: the
-                        // account's, not this machine's (rule 1).
-                        downloaded,
-                        yield_to: None,
-                    })
-                    .await?;
-                self.store.remove_pending(&server_id).await?;
                 progress = true;
             }
             if !progress {
@@ -2190,17 +2245,20 @@ impl McpSync {
                     .max(held.as_ref().map(|meta| meta.revision))
                     .unwrap_or(0);
                 let replaced = rekeyed(&record, &other, None);
-                self.replace_server(&record, &replaced, &values).await?;
-                let downloaded = self
-                    .store
-                    .meta(&local)
-                    .await?
-                    .is_some_and(|meta| meta.downloaded);
-                self.store.remove_meta(&local).await?;
-                self.store.remove_pending(&other).await?;
-                self.store
-                    .put_meta(&Meta {
-                        server_id: other,
+                let downloaded = conflict.downloaded
+                    || self
+                        .store
+                        .meta(&local)
+                        .await?
+                        .is_some_and(|meta| meta.downloaded);
+                // The swap, this machine's change of the synced server going
+                // out, and the conflict settled: one transaction, so a crash
+                // after it never leaves the replacement without its sync row
+                // (which would go out as a new server).
+                let commit = Commit {
+                    replaces: Some(local.clone()),
+                    metas: vec![Meta {
+                        server_id: other.clone(),
                         revision,
                         version: String::new(),
                         edit_id: String::new(),
@@ -2211,7 +2269,13 @@ impl McpSync {
                         from_device: None,
                         downloaded,
                         yield_to: None,
-                    })
+                        pushed_edit: None,
+                    }],
+                    remove_metas: vec![local.clone()],
+                    remove_pending: vec![other.clone()],
+                    remove_conflicts: vec![conflict.id.clone()],
+                };
+                self.apply_record(Some(&record), &replaced, &values, commit)
                     .await?;
             }
             McpSyncResolution::UseSynced => {
@@ -2240,9 +2304,15 @@ impl McpSync {
                     updated_at: Utc::now(),
                     ..record.clone()
                 };
-                self.hub.put_synced(&renamed, &values).await?;
-                self.store
-                    .put_meta(&Meta {
+                // The renamed server keeps where it came from (rule 1).
+                let downloaded = conflict.downloaded
+                    || self
+                        .store
+                        .meta(&local)
+                        .await?
+                        .is_some_and(|meta| meta.downloaded);
+                let commit = Commit {
+                    metas: vec![Meta {
                         server_id: local,
                         revision: 0,
                         version: String::new(),
@@ -2252,9 +2322,14 @@ impl McpSync {
                         local_edit: Some(new_edit()),
                         held: false,
                         from_device: None,
-                        downloaded: false,
+                        downloaded,
                         yield_to: None,
-                    })
+                        pushed_edit: None,
+                    }],
+                    remove_conflicts: vec![conflict.id.clone()],
+                    ..Commit::default()
+                };
+                self.apply_record(Some(&record), &renamed, &values, commit)
                     .await?;
             }
         }
@@ -2289,7 +2364,11 @@ impl McpSync {
                     updated_at: Utc::now(),
                     ..rekeyed(kept, &conflict.server_id, None)
                 };
-                self.hub.put_synced(&restored, &values).await?;
+                let previous = registry
+                    .list()
+                    .await?
+                    .into_iter()
+                    .find(|record| record.id == conflict.server_id);
                 let meta = self.store.meta(&conflict.server_id).await?;
                 let pending = self.store.pending().await?.remove(&conflict.server_id);
                 let revision = meta
@@ -2297,9 +2376,10 @@ impl McpSync {
                     .map(|meta| meta.revision)
                     .max(pending.as_ref().map(|entry| entry.revision))
                     .unwrap_or(0);
-                self.store.remove_pending(&conflict.server_id).await?;
-                self.store
-                    .put_meta(&Meta {
+                // Restored with the provenance it was kept with (rule 1),
+                // its row and the conflict settled in one transaction.
+                let commit = Commit {
+                    metas: vec![Meta {
                         server_id: conflict.server_id.clone(),
                         revision,
                         version: String::new(),
@@ -2312,9 +2392,16 @@ impl McpSync {
                         local_edit: Some(new_edit()),
                         held: false,
                         from_device: None,
-                        downloaded: meta.as_ref().is_some_and(|meta| meta.downloaded),
+                        downloaded: conflict.downloaded
+                            || meta.as_ref().is_some_and(|meta| meta.downloaded),
                         yield_to: None,
-                    })
+                        pushed_edit: meta.as_ref().and_then(|meta| meta.pushed_edit.clone()),
+                    }],
+                    remove_pending: vec![conflict.server_id.clone()],
+                    remove_conflicts: vec![conflict.id.clone()],
+                    ..Commit::default()
+                };
+                self.apply_record(previous.as_ref(), &restored, &values, commit)
                     .await?;
             }
             McpSyncResolution::KeepBoth { name } => {
@@ -2330,8 +2417,28 @@ impl McpSync {
                     updated_at: Utc::now(),
                     ..rekeyed(kept, &id, None)
                 };
-                self.hub.put_synced(&copy, &values).await?;
-                self.store.mark_changed(&id, false).await?;
+                // A copy of the kept version is as much the account's as the
+                // version was (rule 1): written with its row, which says so,
+                // in one transaction.
+                let commit = Commit {
+                    metas: vec![Meta {
+                        server_id: id,
+                        revision: 0,
+                        version: String::new(),
+                        edit_id: String::new(),
+                        deleted: false,
+                        changed: 1,
+                        local_edit: Some(new_edit()),
+                        held: false,
+                        from_device: None,
+                        downloaded: conflict.downloaded,
+                        yield_to: None,
+                        pushed_edit: None,
+                    }],
+                    remove_conflicts: vec![conflict.id.clone()],
+                    ..Commit::default()
+                };
+                self.apply_record(None, &copy, &values, commit).await?;
             }
         }
         for secret in kept.transport.secrets() {

@@ -448,25 +448,22 @@ impl McpHub {
 
     /// Holds every change to the configured servers off until dropped.
     /// Sync takes it to read a consistent snapshot and to apply another
-    /// machine's change ([`Self::put_synced`], [`Self::remove_synced`]).
+    /// machine's change ([`Self::stage_synced`], [`Self::remove_synced`]).
     pub async fn edit_lock(&self) -> tokio::sync::MutexGuard<'_, ()> {
         self.edit.lock().await
     }
 
-    /// Writes a server sync brought, with its secret values (keyed
-    /// `env/NAME` or `header/NAME`), and restarts it. The caller holds
-    /// [`Self::edit_lock`]. Values the record no longer names are deleted.
-    pub async fn put_synced(
+    /// Writes the secret values a server sync brings names (keyed `env/NAME`
+    /// or `header/NAME`), the first step of applying it: the caller then
+    /// commits the registry row together with its sync row
+    /// ([`crate::sync_store::SyncStore::commit_record`]) and calls
+    /// [`Self::synced_committed`]. A value the record names and `values`
+    /// lacks refuses the whole step. The caller holds [`Self::edit_lock`].
+    pub fn stage_synced(
         &self,
         record: &ServerRecord,
         values: &BTreeMap<String, String>,
     ) -> Result<(), HubError> {
-        let previous = self
-            .registry
-            .list()
-            .await?
-            .into_iter()
-            .find(|existing| existing.id == record.id);
         for secret in record.transport.secrets() {
             let key = format!("{}/{}", secret_kind(&record.transport), secret.name);
             match values.get(&key) {
@@ -479,50 +476,29 @@ impl McpHub {
                 }
             }
         }
-        if let Some(previous) = &previous {
-            self.delete_unreferenced_secrets(previous, &record.transport)?;
-        }
-        self.registry.put(record).await?;
-        if let Some(previous) = &previous
-            && previous.name != record.name
-        {
-            self.upstreams.remove(&previous.name).await;
-        }
-        if let Some(config) = self.resolve_config(record).await? {
-            self.upstreams.upsert(record.name.clone(), config).await;
-        }
         Ok(())
     }
 
-    /// Puts `record` in place of `old` for sync, without a moment where
-    /// neither runs or a value is lost (ADR-136 rule 4): the new record's
-    /// values are written first, then one registry step swaps the rows and
-    /// moves the old server's share grants, and only then are the old
-    /// server's values the new one does not name deleted. The caller holds
-    /// [`Self::edit_lock`] and journals the step so a crash in between is
-    /// finished or undone on the next start ([`Self::forget_values`]).
-    pub async fn replace_synced(
+    /// After sync committed `record` in place of `previous` (the same id
+    /// before, or the server it replaced): deletes the values `previous`
+    /// named that `record` does not, and (re)starts it. Without a moment
+    /// where neither runs or a value is lost (ADR-136 rule 4): the new
+    /// values were written first, the rows swapped in one transaction, and
+    /// only now do the old values go. A crash before this is finished on the
+    /// next start ([`Self::forget_values`]).
+    pub async fn synced_committed(
         &self,
-        old: &ServerRecord,
+        previous: Option<&ServerRecord>,
         record: &ServerRecord,
-        values: &BTreeMap<String, String>,
     ) -> Result<(), HubError> {
-        for secret in record.transport.secrets() {
-            let key = format!("{}/{}", secret_kind(&record.transport), secret.name);
-            match values.get(&key) {
-                Some(value) => self.secrets.put(&secret.secret_id, value)?,
-                None => {
-                    return Err(HubError::Invalid(format!(
-                        "the secret for \"{}\" is missing",
-                        secret.name
-                    )));
-                }
+        if let Some(previous) = previous {
+            self.delete_unreferenced_secrets(previous, &record.transport)?;
+            if previous.name != record.name {
+                self.upstreams.remove(&previous.name).await;
             }
-        }
-        self.registry.replace(&old.id, record).await?;
-        self.delete_unreferenced_secrets(old, &record.transport)?;
-        if old.name != record.name {
-            self.upstreams.remove(&old.name).await;
+            if previous.id != record.id {
+                self.grants.send_modify(|version| *version += 1);
+            }
         }
         if let Some(config) = self.resolve_config(record).await? {
             self.upstreams.upsert(record.name.clone(), config).await;

@@ -398,6 +398,7 @@ struct Machine {
     _dir: tempfile::TempDir,
     /// This machine's X25519 public key (its Noise key).
     public: [u8; 32],
+    secret: [u8; 32],
     registry: Arc<SqliteRegistry>,
     hub: Arc<McpHub>,
     secrets: Arc<Secrets>,
@@ -469,12 +470,26 @@ async fn machine_with(
     Machine {
         _dir: dir,
         public: rein_mcp::seal::public_key(&secret),
+        secret,
         registry,
         hub,
         secrets,
         sync,
         api,
     }
+}
+
+/// The daemon starts again over the same database (after a crash): sync is
+/// opened anew, which finishes or undoes what the crash interrupted.
+async fn restart(machine: &mut Machine) {
+    machine.sync = McpSync::open(
+        Arc::clone(&machine.hub),
+        &machine.registry,
+        Some(Arc::clone(&machine.api) as Arc<dyn McpSyncApi>),
+        machine.secret,
+    )
+    .await
+    .unwrap();
 }
 
 /// The person confirms `who` on `on`, comparing its fingerprint
@@ -2003,4 +2018,142 @@ async fn a_newer_notice_during_the_switch_read_stops_that_sync() {
     );
     assert_eq!(a.sync.sync_now().await.state, McpSyncState::Synced);
     assert_eq!(relay.lock().unwrap().pushes, 1);
+}
+
+/// Rule 1 (review round 2): a server from another machine is written with
+/// the row that says so in one transaction. A crash right after the
+/// registry write leaves both, so signing in to another account still
+/// removes the server and its value rather than sending them there.
+#[tokio::test]
+async fn a_crash_after_a_download_never_turns_it_into_this_computers_own() {
+    let first = relay();
+    let mut a = machine(&first, "dev-a").await;
+    let b = machine(&first, "dev-b").await;
+    trust_all(&[&a, &b]).await;
+    b.hub
+        .upsert(server("github", "npx", Some(token("first"))))
+        .await
+        .unwrap();
+    b.sync.sync_now().await;
+    a.sync.crash_after_next_commit();
+    a.sync.sync_now().await;
+    restart(&mut a).await;
+    assert_eq!(value_of(&a, "github").await, Some(token("first")));
+
+    let second = relay();
+    second.lock().unwrap().devices.insert(
+        "dev-a".into(),
+        first.lock().unwrap().devices["dev-a"].clone(),
+    );
+    a.api.sign_in("user-2", &second, "session a/user-2");
+    a.sync.follow_session().await.unwrap();
+    a.sync.sync_now().await;
+    assert!(a.hub.registry().get("github").await.unwrap().is_none());
+    assert!(!a.secrets.values().contains(&token("first")));
+    let stored = format!("{:?}", second.lock().unwrap().entries);
+    assert!(!stored.contains("github"), "{stored}");
+}
+
+/// Rule 1 (review round 2): "Keep both" on a server that came from the
+/// account keeps that provenance on the copy, so the copy and its token
+/// never reach another account this computer signs in to.
+#[tokio::test]
+async fn a_copy_kept_from_the_account_never_reaches_another_account() {
+    let first = relay();
+    let a = machine(&first, "dev-a").await;
+    let b = machine(&first, "dev-b").await;
+    trust_all(&[&a, &b]).await;
+    b.hub
+        .upsert(server("github", "npx", Some(token("one"))))
+        .await
+        .unwrap();
+    b.sync.sync_now().await;
+    a.sync.sync_now().await;
+    // Both change it; B first. A's change is kept as a conflict, and the
+    // person keeps both.
+    b.hub
+        .upsert(server("github", "npx-b", Some(token("b"))))
+        .await
+        .unwrap();
+    a.hub
+        .upsert(server("github", "npx-a", Some(token("a"))))
+        .await
+        .unwrap();
+    b.sync.sync_now().await;
+    let status = a.sync.sync_now().await;
+    assert_eq!(status.conflicts.len(), 1, "{status:?}");
+    a.hub
+        .handle_request(rein_protocol::McpRequest::ResolveSync {
+            conflict_id: status.conflicts[0].id.clone(),
+            resolution: McpSyncResolution::KeepBoth {
+                name: "github-mine".into(),
+            },
+        })
+        .await
+        .unwrap();
+    assert_eq!(value_of(&a, "github-mine").await, Some(token("a")));
+    a.sync.sync_now().await;
+
+    let second = relay();
+    second.lock().unwrap().devices.insert(
+        "dev-a".into(),
+        first.lock().unwrap().devices["dev-a"].clone(),
+    );
+    a.api.sign_in("user-2", &second, "session a/user-2");
+    a.sync.follow_session().await.unwrap();
+    a.sync.sync_now().await;
+    assert!(a.hub.registry().get("github-mine").await.unwrap().is_none());
+    assert!(!a.secrets.values().contains(&token("a")));
+    let second = second.lock().unwrap();
+    assert!(second.entries.is_empty(), "{:?}", second.entries);
+}
+
+/// Rule 4 (review round 2): the replace journal covers the whole step. A
+/// crash right after the registry commit of "Keep this computer's" leaves
+/// the replacement with its sync row and the conflict settled, so the next
+/// sync sends it as the change it is, not as a new server that conflicts.
+#[tokio::test]
+async fn a_crash_after_a_replace_commits_finishes_it_without_a_new_edit() {
+    let relay = relay();
+    let a = machine_with(
+        &relay,
+        "dev-a",
+        vec![server("linear", "npx", Some(token("a")))],
+    )
+    .await;
+    let mut b = machine_with(
+        &relay,
+        "dev-b",
+        vec![server("linear", "npx", Some(token("b")))],
+    )
+    .await;
+    trust_all(&[&a, &b]).await;
+    a.sync.sync_now().await;
+    let status = b.sync.sync_now().await;
+    assert_eq!(status.conflicts.len(), 1, "{status:?}");
+    b.sync.crash_after_next_commit();
+    assert!(
+        b.hub
+            .handle_request(rein_protocol::McpRequest::ResolveSync {
+                conflict_id: status.conflicts[0].id.clone(),
+                resolution: McpSyncResolution::KeepMine,
+            })
+            .await
+            .is_err()
+    );
+    restart(&mut b).await;
+    assert!(!b.secrets.values().contains(&token("a")));
+    let status = b.sync.sync_now().await;
+    assert!(status.conflicts.is_empty(), "{status:?}");
+    b.sync.sync_now().await;
+    a.sync.sync_now().await;
+    assert_eq!(value_of(&a, "linear").await, Some(token("b")));
+    let a_id = a.hub.registry().get("linear").await.unwrap().unwrap().id;
+    assert_eq!(
+        b.hub.registry().get("linear").await.unwrap().unwrap().id,
+        a_id
+    );
+    let (entry, _) = relay.lock().unwrap().entries[&a_id].clone();
+    assert_eq!(entry.revision, 2, "B's change, once: {entry:?}");
+    assert_eq!(entry.updated_by.as_deref(), Some("dev-b"));
 }
