@@ -77,6 +77,11 @@ pub const SYNC_PERIOD: Duration = Duration::from_secs(5 * 60);
 pub const SYNC_FIRST_BACKOFF: Duration = Duration::from_secs(30);
 /// Longest wait between retries while offline.
 pub const SYNC_MAX_BACKOFF: Duration = Duration::from_secs(10 * 60);
+/// The most one push carries, well under rein-connect's request body limit
+/// (16 MiB): more goes out as several pushes, each answered on its own
+/// (review round 5). A single server's definition and packets always travel
+/// together.
+pub const MAX_PUSH_BYTES: usize = 4 * 1024 * 1024;
 
 /// Why a sync step failed.
 #[derive(Debug, thiserror::Error)]
@@ -391,14 +396,10 @@ impl Peers {
 /// What a sync read before it went to the network.
 struct Prepared {
     account: SyncAccount,
+    /// Every definition and removal going out, across the batches.
     entries: Vec<McpSyncEntry>,
-    packets: Vec<McpSealedPacket>,
-    /// The needs this push seals for.
-    sealed_needs: BTreeSet<NeedKey>,
-    /// "I confirmed you" for each confirmed machine not told yet, and each
-    /// one's (device, key), marked told when the push is answered.
-    confirmations: Vec<McpSealedConfirmation>,
-    told: Vec<(String, String)>,
+    /// What goes out, in pushes of at most [`MAX_PUSH_BYTES`].
+    batches: Vec<Batch>,
     /// The `changed` counter of every pushed server at the snapshot.
     changed: BTreeMap<String, i64>,
     cursor: Option<String>,
@@ -409,9 +410,112 @@ struct Prepared {
     peers: Peers,
 }
 
+/// One push of a sync, and what its answer settles.
+struct Batch {
+    push: McpSyncPush,
+    /// The needs it seals for.
+    sealed_needs: BTreeSet<NeedKey>,
+    /// The (device, key) of each "I confirmed you" it carries, marked told
+    /// when it is answered.
+    told: Vec<(String, String)>,
+}
+
+/// Splits what a sync sends into pushes of at most [`MAX_PUSH_BYTES`]: each
+/// server's definition and packets together, the statements with the
+/// first. A server too large for a push of its own still goes alone.
+fn batches(
+    entries: &[McpSyncEntry],
+    packets: Vec<McpSealedPacket>,
+    sealed_needs: &BTreeSet<NeedKey>,
+    confirmations: Vec<McpSealedConfirmation>,
+    told: Vec<(String, String)>,
+) -> Result<Vec<Batch>, SyncError> {
+    let mut by_server: BTreeMap<&str, (Vec<McpSyncEntry>, Vec<McpSealedPacket>)> = BTreeMap::new();
+    for entry in entries {
+        by_server
+            .entry(entry.server_id.as_str())
+            .or_default()
+            .0
+            .push(entry.clone());
+    }
+    let mut loose = Vec::new();
+    for packet in packets {
+        match by_server.get_mut(packet.server_id.as_str()) {
+            Some(group) => group.1.push(packet),
+            None => loose.push(packet),
+        }
+    }
+    let mut groups: Vec<(Vec<McpSyncEntry>, Vec<McpSealedPacket>)> =
+        by_server.into_values().collect();
+    let mut by_need: BTreeMap<String, Vec<McpSealedPacket>> = BTreeMap::new();
+    for packet in loose {
+        by_need
+            .entry(packet.server_id.clone())
+            .or_default()
+            .push(packet);
+    }
+    groups.extend(by_need.into_values().map(|packets| (Vec::new(), packets)));
+    let first = Batch {
+        sealed_needs: BTreeSet::new(),
+        told,
+        push: McpSyncPush {
+            entries: Vec::new(),
+            packets: Vec::new(),
+            confirmations,
+        },
+    };
+    let mut size = serde_json::to_vec(&first.push)?.len();
+    let mut out = vec![first];
+    for (entries, packets) in groups {
+        let weight = entries
+            .iter()
+            .map(|entry| serde_json::to_vec(entry).map(|bytes| bytes.len()))
+            .chain(
+                packets
+                    .iter()
+                    .map(|packet| serde_json::to_vec(packet).map(|bytes| bytes.len())),
+            )
+            .sum::<Result<usize, _>>()?;
+        let batch = out.last_mut().expect("one batch at least");
+        let empty = batch.push.entries.is_empty()
+            && batch.push.packets.is_empty()
+            && batch.push.confirmations.is_empty();
+        if !empty && size + weight > MAX_PUSH_BYTES {
+            out.push(Batch {
+                push: McpSyncPush::default(),
+                sealed_needs: BTreeSet::new(),
+                told: Vec::new(),
+            });
+            size = 0;
+        }
+        let batch = out.last_mut().expect("one batch at least");
+        size += weight;
+        for packet in &packets {
+            let key = (
+                packet.server_id.clone(),
+                packet.recipient_device_id.clone(),
+                packet.revision,
+                packet.edit_id.clone(),
+            );
+            if sealed_needs.contains(&key) {
+                batch.sealed_needs.insert(key);
+            }
+        }
+        batch.push.entries.extend(entries);
+        batch.push.packets.extend(packets);
+    }
+    out.retain(|batch| {
+        !(batch.push.entries.is_empty()
+            && batch.push.packets.is_empty()
+            && batch.push.confirmations.is_empty())
+    });
+    Ok(out)
+}
+
 /// What came back.
 struct Exchanged {
-    push: Option<McpSyncPushResponse>,
+    /// The answer of every batch rein-connect took, by its index.
+    pushes: Vec<(usize, McpSyncPushResponse)>,
     pull: Option<McpSyncPullResponse>,
     /// What stopped the pull after the relay took the push.
     pull_stopped: Option<SyncError>,
@@ -846,8 +950,9 @@ impl McpSync {
         if api.session().as_deref() != Some(session) {
             return Err(SyncError::SessionChanged);
         }
-        if let Some(push) = &exchanged.push {
-            self.record_push(&prepared, push).await?;
+        for (index, push) in &exchanged.pushes {
+            self.record_push(&prepared, &prepared.batches[*index], push)
+                .await?;
         }
         let stop = match exchanged.pull_stopped {
             Some(stopped) => Some(stopped),
@@ -1362,13 +1467,11 @@ impl McpSync {
                 .flatten();
             asked
         };
+        let batches = batches(&entries, packets, &sealed_needs, confirmations, told)?;
         Ok(Prepared {
             account,
             entries,
-            packets,
-            sealed_needs,
-            confirmations,
-            told,
+            batches,
             changed,
             cursor: self.store.cursor().await?,
             waiting: self.store.pending().await?.into_keys().collect(),
@@ -1435,13 +1538,14 @@ impl McpSync {
     async fn record_push(
         &self,
         prepared: &Prepared,
+        batch: &Batch,
         push: &McpSyncPushResponse,
     ) -> Result<(), SyncError> {
-        self.store.told(&prepared.told).await?;
+        self.store.told(&batch.told).await?;
         self.sealed_needs
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .extend(prepared.sealed_needs.iter().cloned());
+            .extend(batch.sealed_needs.iter().cloned());
         for ack in &push.acks {
             let Some(entry) = prepared.entries.iter().find(|entry| {
                 entry.server_id == ack.server_id
@@ -2722,9 +2826,10 @@ impl SyncHook for McpSync {
     }
 }
 
-/// Step 2, without any lock: only the network. The push goes out when there
-/// is something to send, then the pull, each only while the switch has not
-/// moved since the read.
+/// Step 2, without any lock: only the network. The pushes go out one after
+/// another while there is something to send, then the pull, each only while
+/// the switch has not moved since the read. A push that fails stops the
+/// rest; what rein-connect took before it is still recorded.
 async fn exchange(
     api: &dyn McpSyncApi,
     session: &str,
@@ -2739,22 +2844,24 @@ async fn exchange(
             Err(SyncError::Off)
         }
     };
-    let push = if prepared.entries.is_empty()
-        && prepared.packets.is_empty()
-        && prepared.confirmations.is_empty()
-    {
-        None
-    } else {
-        let request = McpSyncPush {
-            entries: prepared.entries.clone(),
-            packets: prepared.packets.clone(),
-            confirmations: prepared.confirmations.clone(),
+    let mut pushes = Vec::new();
+    let mut stopped = None;
+    for (index, batch) in prepared.batches.iter().enumerate() {
+        let pushed = match go() {
+            Ok(()) => api.push(session, batch.push.clone(), revision).await,
+            Err(error) => Err(error),
         };
-        go()?;
-        Some(api.push(session, request, revision).await?)
-    };
-    let pull = match go() {
-        Ok(()) => {
+        match pushed {
+            Ok(answer) => pushes.push((index, answer)),
+            Err(error) => {
+                stopped = Some(error);
+                break;
+            }
+        }
+    }
+    let pull = match (stopped, go()) {
+        (Some(stopped), _) | (None, Err(stopped)) => Err(stopped),
+        (None, Ok(())) => {
             api.pull(
                 session,
                 McpSyncPull {
@@ -2766,17 +2873,16 @@ async fn exchange(
             )
             .await
         }
-        Err(stopped) => Err(stopped),
     };
     match pull {
         Ok(pull) => Ok(Exchanged {
-            push,
+            pushes,
             pull: Some(pull),
             pull_stopped: None,
         }),
-        // The relay took the push: it is still recorded.
-        Err(stopped) if push.is_some() => Ok(Exchanged {
-            push,
+        // The relay took some of the push: that is still recorded.
+        Err(stopped) if !pushes.is_empty() => Ok(Exchanged {
+            pushes,
             pull: None,
             pull_stopped: Some(stopped),
         }),

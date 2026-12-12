@@ -58,6 +58,8 @@ struct Relay {
     /// The next pull is served as of this sequence (its clock read before
     /// a later write committed): nothing above it, and it is the cursor.
     bound_next: Option<i64>,
+    /// The largest push body taken, like rein-connect's request limit.
+    max_body: Option<usize>,
 }
 
 impl Relay {
@@ -446,6 +448,12 @@ impl McpSyncApi for Api {
             let mut relay = relay.lock().unwrap();
             if !relay.on || revision != Some(relay.revision) {
                 return Err(SyncError::Off);
+            }
+            if relay
+                .max_body
+                .is_some_and(|max| serde_json::to_vec(&request).unwrap().len() > max)
+            {
+                return Err(SyncError::Failed("413 Payload Too Large".into()));
             }
             relay.push(&self.device, request)
         };
@@ -2262,6 +2270,43 @@ async fn a_rotation_the_keychain_refuses_halfway_never_mixes_values() {
         values_of(&b, "github").await,
         vec![Some(token("two-OTHER")), Some(token("two-TOKEN"))]
     );
+}
+
+/// Review round 5: a push never exceeds what rein-connect takes. A machine
+/// with more servers than fit one request (its first migration) sends them
+/// in several pushes, each answered and recorded on its own, and every
+/// server reaches the other machine. Before, everything went in one
+/// request, which rein-connect refused whole, every time.
+#[tokio::test]
+async fn a_migration_larger_than_one_push_goes_out_in_several() {
+    let relay = relay();
+    relay.lock().unwrap().max_body = Some(rein_mcp::sync::MAX_PUSH_BYTES + 64 * 1024);
+    let big = |n: usize| {
+        server(
+            &format!("srv-{n:03}"),
+            "npx",
+            Some(format!("tok-{n}-{}", "q9".repeat(20_000))),
+        )
+    };
+    let a = machine_with(&relay, "dev-a", (0..100).map(big).collect()).await;
+    let b = machine(&relay, "dev-b").await;
+    trust_all(&[&a, &b]).await;
+    a.sync.sync_now().await;
+    {
+        let relay = relay.lock().unwrap();
+        assert!(relay.pushes > 1, "several pushes");
+        assert_eq!(relay.entries.len(), 100, "all of them taken");
+    }
+    b.sync.sync_now().await;
+    assert_eq!(b.hub.registry().list().await.unwrap().len(), 100);
+    assert_eq!(
+        value_of(&b, "srv-042").await,
+        Some(format!("tok-42-{}", "q9".repeat(20_000)))
+    );
+    // Every push was answered: nothing is left to send.
+    let pushes = relay.lock().unwrap().pushes;
+    a.sync.sync_now().await;
+    assert_eq!(relay.lock().unwrap().pushes, pushes);
 }
 
 /// Rule 8 (ADR-136): a need nobody here can meet (a machine nobody
