@@ -2636,6 +2636,7 @@ class MockDaemon {
           account_limits: true,
           usage_prices: true,
           usage_hidden_models: true,
+          prompt_enhancement: true,
           memory: true,
           usage_model_merges: true,
           // The mock machine was started by hand, so it says to update it
@@ -2885,6 +2886,12 @@ class MockDaemon {
         }
         this.dictationSettings = body.settings;
         this.ok(frame.id, { type: "dictation_settings", settings: this.dictationSettings });
+        return;
+      case "enhance_prompt":
+        this.ok(frame.id, {
+          type: "prompt_enhanced",
+          text: `${body.prompt.trim()}\n\nExplain the changes and how to verify them.`,
+        });
         return;
       case "transcribe_audio":
         this.err(

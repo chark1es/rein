@@ -313,6 +313,10 @@ pub enum ResponseBody {
         #[serde(default)]
         #[ts(as = "Option<bool>", optional)]
         thread_extras: bool,
+        /// Whether the daemon can rewrite unsent drafts with `EnhancePrompt`.
+        #[serde(default)]
+        #[ts(as = "Option<bool>", optional)]
+        prompt_enhancement: bool,
         /// Whether turns running when this daemon restarts continue
         /// afterwards (ADR-117): the machine's **Continue threads after
         /// restarts** setting. Present only from a daemon that keeps such
@@ -1305,6 +1309,11 @@ pub enum ResponseBody {
     DictationSettings {
         /// Current settings.
         settings: crate::text_generation::DictationSettings,
+    },
+    /// An editable draft returned by [`crate::ClientRequest::EnhancePrompt`].
+    PromptEnhanced {
+        /// The rewritten prompt.
+        text: String,
     },
     /// The text of one recording, from [`crate::ClientRequest::TranscribeAudio`].
     Transcription {

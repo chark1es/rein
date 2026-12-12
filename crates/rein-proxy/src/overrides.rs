@@ -270,6 +270,14 @@ pub fn resolve_model(kind: HarnessKind, target: &ProxyTarget<'_>, provider: &str
     }
 }
 
+impl crate::ActiveOverride {
+    /// Model id for a direct request to this profile, without the provider
+    /// prefix used by OpenCode.
+    pub fn upstream_model(&self, model: &str) -> String {
+        strip_provider(model, &provider_id(self.profile.id.as_str()))
+    }
+}
+
 fn strip_provider(model: &str, provider: &str) -> String {
     model
         .strip_prefix(provider)

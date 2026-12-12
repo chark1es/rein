@@ -402,6 +402,12 @@ impl ProxyService {
         self.store.route_for(kind)
     }
 
+    /// The active endpoint and its selected access key in one snapshot, for
+    /// text-only requests that use the same route as a harness session.
+    pub fn text_route(&self, kind: HarnessKind) -> Option<crate::ActiveOverride> {
+        self.store.active_for(kind)
+    }
+
     /// The credential a new session of `kind` would use, as a person reads
     /// it (see [`AppliedOverride::credential_label`]), when a toggle routes
     /// it. Reads no secret.

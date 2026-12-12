@@ -5872,7 +5872,7 @@ async fn a_codex_thread_keeps_its_first_line_and_never_starts_codex() {
 }
 
 #[tokio::test]
-async fn a_provider_test_does_not_block_the_connection() {
+async fn provider_tests_and_prompt_enhancement_do_not_block_the_connection() {
     use rein_protocol::{TextGeneratorDraft, TextGeneratorKind};
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, ResponseTemplate};
@@ -5916,18 +5916,33 @@ async fn a_provider_test_does_not_block_the_connection() {
     .await;
 
     let mut client = Client::connect(&daemon).await;
-    client.hello().await;
+    assert!(matches!(
+        client.hello().await,
+        ResponseBody::Hello {
+            prompt_enhancement: true,
+            ..
+        }
+    ));
     let test_id = client
         .send(ClientRequest::TestTextGenerator {
             generator_id: generator.id.clone(),
             model: None,
         })
         .await;
+    let enhance_id = client
+        .send(ClientRequest::EnhancePrompt {
+            prompt: "rewrite this".into(),
+            instructions: "Keep it concise.".into(),
+            harness: HarnessKind::Codex,
+            model: "tiny-model".into(),
+            generator_id: Some(generator.id),
+        })
+        .await;
     let list_id = client.send(ClientRequest::ListHosts).await;
 
     let mut order = Vec::new();
     let mut report_ok = None;
-    while order.len() < 2 {
+    while order.len() < 3 {
         if let ServerFrame::Response { id, result } = client.read_frame().await {
             match id {
                 id if id == test_id => {
@@ -5940,6 +5955,13 @@ async fn a_provider_test_does_not_block_the_connection() {
                     }
                     order.push("test");
                 }
+                id if id == enhance_id => {
+                    assert!(matches!(
+                        result.expect("rewrite"),
+                        ResponseBody::PromptEnhanced { text } if text == "ok"
+                    ));
+                    order.push("enhance");
+                }
                 id if id == list_id => {
                     result.expect("hosts result");
                     order.push("hosts");
@@ -5949,9 +5971,8 @@ async fn a_provider_test_does_not_block_the_connection() {
         }
     }
     assert_eq!(
-        order,
-        vec!["hosts", "test"],
-        "a pending Test must not hold the read loop"
+        order[0], "hosts",
+        "pending generation must not hold the read loop"
     );
     assert_eq!(report_ok, Some(true));
     daemon.stop().await;

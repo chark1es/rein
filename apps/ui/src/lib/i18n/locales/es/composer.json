@@ -7,6 +7,17 @@
     "unreachable": "{{host}} no está accesible. Tu respuesta espera aquí y se envía cuando vuelva.",
     "attachOffline": "Los adjuntos necesitan que {{host}} esté conectado"
   },
+  "enhance": {
+    "label": "Mejorar el mensaje",
+    "busy": "Mejorando el mensaje…",
+    "undo": "Deshacer la mejora",
+    "failed": "No se pudo mejorar el mensaje. El borrador no ha cambiado.",
+    "retry": "Reintentar la mejora del mensaje",
+    "settings": "Ajustes del chat",
+    "disconnected": "El equipo está desconectado.",
+    "empty": "El modelo devolvió un mensaje vacío.",
+    "unchanged": "El modelo dejó el mensaje sin cambios."
+  },
   "send": {
     "sendLabel": "Enviar respuesta",
     "saveLabel": "Guardar mensaje en cola",

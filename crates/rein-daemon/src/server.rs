@@ -1193,12 +1193,12 @@ impl Connection {
         );
     }
 
-    /// Runs one provider Test off the read loop.
+    /// Runs one text generation request off the read loop.
     ///
     /// The provider may take its whole timeout to answer, and the connection
     /// must keep answering other requests meanwhile. The reply is framed here
     /// and sent when the work finishes; nothing about it depends on the loop.
-    fn spawn_text_generator_test(&self, id: u64, request: ClientRequest) {
+    fn spawn_text_generation(&self, id: u64, request: ClientRequest) {
         let state = self.state.clone();
         let origin = self.origin.clone();
         let tx = self.tx.clone();
@@ -1771,11 +1771,11 @@ impl Connection {
             return Some(error_frame(id, error));
         }
 
-        // A provider Test or a transcription can take tens of seconds. Run it in its own task so
+        // Text generation can take tens of seconds. Run it in its own task so
         // this connection keeps answering everything else, and send the framed
         // reply when it finishes.
         if handlers::text_generation::runs_off_loop(&body) {
-            self.spawn_text_generator_test(id, body);
+            self.spawn_text_generation(id, body);
             return None;
         }
 
@@ -1980,6 +1980,7 @@ impl Connection {
                             client_message_ids: true,
                             connect_sign_in: !self.origin.is_remote(),
                             thread_extras: true,
+                            prompt_enhancement: true,
                             continue_after_restart: Some(
                                 self.state
                                     .manager

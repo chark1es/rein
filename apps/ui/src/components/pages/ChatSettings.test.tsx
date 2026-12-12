@@ -3,6 +3,8 @@
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
+import { readPromptInstructions, readPromptModel } from "@/features/text-generation/promptModel";
+import { resetTextGenerationForTests } from "@/features/text-generation/textGenerationStore";
 import {
   followUpBehavior,
   multilineEnter,
@@ -22,12 +24,65 @@ beforeEach(() => {
 
 afterEach(() => {
   cleanup();
+  resetTextGenerationForTests();
   setFollowUpBehavior("queue");
   setMultilineEnter(false);
   setToolCallMode("all");
 });
 
 describe("chat settings", () => {
+  it("edits, persists and restores the enhancement prompt independently of the model", () => {
+    const view = render(<SettingsPage section="chat" />);
+    const editor = () =>
+      screen.getByRole<HTMLTextAreaElement>("textbox", { name: "Enhancement prompt" });
+    const original = editor().value;
+    expect(original).toContain("Generate an enhanced version");
+    expect(original.endsWith(`\n\n\${userinput}`)).toBe(true);
+    fireEvent.change(editor(), { target: { value: `\${userinput} \${userinput}` } });
+    expect(editor().getAttribute("aria-invalid")).toBe("true");
+    expect(screen.getByRole("alert").textContent).toContain("only once");
+    const custom = "Use short sentences.\nKeep file paths intact.";
+    fireEvent.change(editor(), { target: { value: custom } });
+    expect(readPromptInstructions(null)).toBe(custom);
+    expect(readPromptInstructions("another")).toBeNull();
+    expect(readPromptModel(null)).toBeNull();
+    view.unmount();
+    render(<SettingsPage section="chat" />);
+    expect(editor().value).toBe(custom);
+    fireEvent.click(screen.getByRole("button", { name: "Restore default prompt" }));
+    expect(editor().value).toBe(original);
+    expect(readPromptInstructions(null)).toBeNull();
+    fireEvent.change(editor(), { target: { value: "  " } });
+    fireEvent.blur(editor());
+    expect(editor().value).toBe(original);
+    expect(readPromptInstructions(null)).toBeNull();
+  });
+
+  it("pins a prompt model on this machine and can return to the current selection", async () => {
+    resetTextGenerationForTests({
+      generators: [
+        {
+          id: "gen",
+          name: "Local",
+          kind: "open_ai_compatible",
+          base_url: "http://localhost",
+          model: "writer",
+          has_api_key: false,
+        },
+      ],
+    });
+    render(<SettingsPage section="chat" />);
+    fireEvent.click(
+      screen.getByRole("combobox", { name: "Enhancement model: Current chat model" }),
+    );
+    fireEvent.click(await screen.findByRole("option", { name: /writer/ }));
+    expect(readPromptModel(null)).toEqual({ generator_id: "gen", model: "writer" });
+    expect(readPromptModel("another")).toBeNull();
+    fireEvent.click(screen.getByRole("combobox", { name: "Enhancement model: writer" }));
+    fireEvent.click(await screen.findByRole("option", { name: "Current chat model" }));
+    expect(readPromptModel(null)).toBeNull();
+  });
+
   it("remembers the follow-up behaviour this device sends with", () => {
     render(<SettingsPage section="chat" />);
 

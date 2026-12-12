@@ -7,6 +7,17 @@
     "unreachable": "{{host}} is unreachable. Your reply waits here and sends when it’s back.",
     "attachOffline": "Attachments need {{host}} to be connected"
   },
+  "enhance": {
+    "label": "Enhance prompt",
+    "busy": "Enhancing prompt…",
+    "undo": "Undo prompt enhancement",
+    "failed": "Couldn’t enhance prompt. Your draft is unchanged.",
+    "retry": "Retry prompt enhancement",
+    "settings": "Chat settings",
+    "disconnected": "The host is disconnected.",
+    "empty": "The model returned an empty prompt.",
+    "unchanged": "The model left your prompt unchanged."
+  },
   "send": {
     "sendLabel": "Send reply",
     "saveLabel": "Save queued message",

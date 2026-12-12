@@ -2109,7 +2109,27 @@ settings: TextGenerationSettingsUpdate, } | { "type": "get_dictation_settings" }
 /**
  * New settings.
  */
-settings: DictationSettings, } | { "type": "transcribe_audio", 
+settings: DictationSettings, } | { "type": "enhance_prompt", 
+/**
+ * The text in the composer.
+ */
+prompt: string, 
+/**
+ * Editable rewrite instructions, separate from the unsent draft.
+ */
+instructions: string, 
+/**
+ * The selected coding agent, unless a generator is explicitly chosen.
+ */
+harness: HarnessKind, 
+/**
+ * Model selected in the composer or pinned in Chat settings.
+ */
+model: string, 
+/**
+ * Explicit text generator in place of the coding agent.
+ */
+generator_id: TextGeneratorId | null, } | { "type": "transcribe_audio", 
 /**
  * Content address of the uploaded recording.
  */

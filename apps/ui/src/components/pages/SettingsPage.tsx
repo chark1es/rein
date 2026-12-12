@@ -58,6 +58,7 @@ import { useRemote } from "@/features/remote/remoteStore";
 import { LiveAccountForm, LiveHostsForm } from "@/features/remote/SettingsRemote";
 import { SchedulesSettings } from "@/features/schedules/SchedulesSettings";
 import { SourceControlSettings } from "@/features/source-control/SourceControlSettings";
+import { PromptModelSettings } from "@/features/text-generation/PromptModelSettings";
 import {
   TextGeneratorsSettings,
   ThreadSettings,
@@ -473,6 +474,7 @@ function ChatForm() {
           </div>
         </div>
       </div>
+      <PromptModelSettings />
       <div className="q-group">
         <h2>{t("chat.toolCalls")}</h2>
         <div className="q-field">
