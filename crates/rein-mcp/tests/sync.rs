@@ -47,6 +47,9 @@ struct Relay {
     /// What the relay decided for each edit: (server, edit) -> the
     /// (revision, version) it was stored as, or `None` when refused.
     decisions: BTreeMap<(String, String), Option<(i64, String)>>,
+    /// The answer of each edit refused because its name was taken, given
+    /// again to a retry of it (review round 4).
+    name_taken: BTreeMap<(String, String), McpSyncAck>,
     /// Every answer the relay gave a pushed definition.
     acks: Vec<McpSyncAck>,
     /// The next pull is served as of this sequence (its clock read before
@@ -65,7 +68,11 @@ impl Relay {
                 .map(|(entry, _)| entry.clone());
             let key = (entry.server_id.clone(), entry.edit_id.clone());
             match self.decisions.get(&key) {
-                // Decided once: refused stays refused.
+                // Decided once: refused stays refused, for the same reason.
+                Some(None) if self.name_taken.contains_key(&key) => {
+                    acks.push(self.name_taken[&key].clone());
+                    continue;
+                }
                 Some(None) => {
                     acks.push(McpSyncAck {
                         server_id: entry.server_id.clone(),
@@ -118,8 +125,7 @@ impl Relay {
                     !other.deleted && other.name == entry.name && other.server_id != entry.server_id
                 })
             {
-                self.decisions.entry(key).or_insert(None);
-                acks.push(McpSyncAck {
+                let ack = McpSyncAck {
                     server_id: entry.server_id.clone(),
                     revision: entry.revision,
                     edit_id: entry.edit_id.clone(),
@@ -128,7 +134,10 @@ impl Relay {
                     stored_revision: Some(other.revision),
                     stored_server_id: Some(other.server_id.clone()),
                     stored_version: Some(other.version.clone()),
-                });
+                };
+                self.decisions.entry(key.clone()).or_insert(None);
+                self.name_taken.insert(key, ack.clone());
+                acks.push(ack);
                 continue;
             }
             self.seq += 1;

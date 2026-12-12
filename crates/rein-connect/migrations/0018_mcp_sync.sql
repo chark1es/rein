@@ -88,15 +88,21 @@ CREATE INDEX IF NOT EXISTS mcp_sync_confirmations_recipient_idx
 -- revision, or refused. Every edit is decided once. A pull may ask what
 -- became of an edit whose answer its machine never got; one with no
 -- decision yet is refused there and then (under the account's push lock),
--- so a push of it still on its way is refused too. Kept for 30 days.
+-- so a push of it still on its way is refused too. Kept for 30 days. A
+-- refusal keeps its reason: refused because another server had the name
+-- (taken_*: that server's id, revision and version), or else stale; a retry
+-- of the edit gets the same answer (review round 4).
 CREATE TABLE IF NOT EXISTS mcp_sync_edits (
-    user_id    UUID NOT NULL REFERENCES users (id) ON DELETE CASCADE,
-    server_id  TEXT NOT NULL,
-    edit_id    TEXT NOT NULL,
-    accepted   BOOLEAN NOT NULL,
-    revision   BIGINT,
-    version    TEXT,
-    decided_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    user_id         UUID NOT NULL REFERENCES users (id) ON DELETE CASCADE,
+    server_id       TEXT NOT NULL,
+    edit_id         TEXT NOT NULL,
+    accepted        BOOLEAN NOT NULL,
+    revision        BIGINT,
+    version         TEXT,
+    taken_server_id TEXT,
+    taken_revision  BIGINT,
+    taken_version   TEXT,
+    decided_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
     PRIMARY KEY (user_id, server_id, edit_id)
 );
 CREATE INDEX IF NOT EXISTS mcp_sync_edits_decided_idx

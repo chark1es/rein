@@ -160,6 +160,10 @@ async fn send(state: &AppState, request: Request<Body>) -> (StatusCode, serde_js
 struct TestApi {
     state: AppState,
     actor: Actor,
+    /// The next push's answer is lost after the relay took it.
+    lose_answer: std::sync::atomic::AtomicBool,
+    /// The server id of every entry this machine pushed.
+    pushed: std::sync::Mutex<Vec<String>>,
 }
 
 impl TestApi {
@@ -223,13 +227,25 @@ impl McpSyncApi for TestApi {
         request: McpSyncPush,
         revision: Option<i64>,
     ) -> Result<McpSyncPushResponse, SyncError> {
-        self.call(
-            Method::POST,
-            "/v1/mcp/sync/push",
-            Some(serde_json::to_vec(&request).unwrap()),
-            revision,
-        )
-        .await
+        self.pushed
+            .lock()
+            .unwrap()
+            .extend(request.entries.iter().map(|entry| entry.server_id.clone()));
+        let answer = self
+            .call(
+                Method::POST,
+                "/v1/mcp/sync/push",
+                Some(serde_json::to_vec(&request).unwrap()),
+                revision,
+            )
+            .await?;
+        if self
+            .lose_answer
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(SyncError::Failed("the connection dropped".into()));
+        }
+        Ok(answer)
     }
 
     async fn pull(
@@ -280,6 +296,8 @@ async fn machine(state: &AppState, subject: &str, name: &str) -> Machine {
     let api = Arc::new(TestApi {
         state: state.clone(),
         actor,
+        lose_answer: std::sync::atomic::AtomicBool::new(false),
+        pushed: std::sync::Mutex::new(Vec::new()),
     });
     let sync = McpSync::open(
         Arc::clone(&hub),
@@ -1134,4 +1152,49 @@ async fn every_edit_is_decided_once_and_a_pull_can_ask_what_became_of_it() {
     assert_eq!(rows, 0);
     // The rival stays refused, even at a revision that would be newer.
     assert!(!push(raw_entry("srv_asked", 3, "rival")).await.accepted);
+}
+
+/// Review round 4: a refusal is replayed with its reason. B pushes its own
+/// "github" while A's is synced; rein-connect refuses it because the name is
+/// taken, and the answer is lost. B retries the same edit and gets the same
+/// answer, name taken by A's server, so it keeps a same-name conflict for the
+/// person and holds its server back, rather than a "changed elsewhere"
+/// conflict (a stale refusal) after which it pushed its never-synced server
+/// again.
+#[tokio::test]
+#[ignore = "requires REIN_TEST_DATABASE_URL (use ./scripts/test-connect.sh)"]
+async fn a_retried_name_conflict_gets_the_same_answer() {
+    let state = test_state().await;
+    let subject = format!("mcp-{}", Uuid::now_v7());
+    let a = machine(&state, &subject, "desk").await;
+    let b = machine(&state, &subject, "laptop").await;
+    a.hub.upsert(server("github", token("a"))).await.unwrap();
+    a.sync.sync_now().await;
+    b.hub.upsert(server("github", token("b"))).await.unwrap();
+    let b_id = b.hub.registry().get("github").await.unwrap().unwrap().id;
+    b.api
+        .lose_answer
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    b.sync.sync_now().await;
+    let status = b.sync.sync_now().await;
+    assert_eq!(status.conflicts.len(), 1, "{status:?}");
+    assert_eq!(
+        status.conflicts[0].kind,
+        rein_protocol::McpSyncConflictKind::SameName,
+        "{status:?}"
+    );
+    let pushes = |api: &TestApi| {
+        api.pushed
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|server| **server == b_id)
+            .count()
+    };
+    let before = pushes(&b.api);
+    for _ in 0..2 {
+        b.sync.sync_now().await;
+    }
+    assert_eq!(pushes(&b.api), before, "held back, not pushed again");
+    assert_eq!(value_of(&b, "github").await, Some(token("b")));
 }

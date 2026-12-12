@@ -175,16 +175,37 @@ async fn lock_account(tx: &mut Transaction<'_, Postgres>, user_id: Uuid) -> Resu
     Ok(())
 }
 
-/// What connect decided for `edit_id` of `server_id`, if anything:
-/// (accepted, revision, version).
+/// What connect decided for one edit ([`decision`]).
+#[derive(FromRow)]
+struct Decision {
+    accepted: bool,
+    /// Accepted as this revision and version.
+    revision: Option<i64>,
+    version: Option<String>,
+    /// Refused because this server (id, revision, version) had the name;
+    /// any other refusal is stale.
+    taken_server_id: Option<String>,
+    taken_revision: Option<i64>,
+    taken_version: Option<String>,
+}
+
+/// Why connect refused an edit, as [`decide`] records it.
+enum Refused<'a> {
+    Stale,
+    /// Another live server has the name: (its id, revision, version).
+    NameTaken(&'a str, i64, &'a str),
+}
+
+/// What connect decided for `edit_id` of `server_id`, if anything.
 async fn decision(
     tx: &mut Transaction<'_, Postgres>,
     user_id: Uuid,
     server_id: &str,
     edit_id: &str,
-) -> Result<Option<(bool, Option<i64>, Option<String>)>> {
-    Ok(sqlx::query_as::<_, (bool, Option<i64>, Option<String>)>(
-        "SELECT accepted, revision, version FROM mcp_sync_edits
+) -> Result<Option<Decision>> {
+    Ok(sqlx::query_as::<_, Decision>(
+        "SELECT accepted, revision, version, taken_server_id, taken_revision, taken_version
+           FROM mcp_sync_edits
           WHERE user_id = $1 AND server_id = $2 AND edit_id = $3",
     )
     .bind(user_id)
@@ -194,26 +215,37 @@ async fn decision(
     .await?)
 }
 
-/// Records what connect decided for an edit. An edit is decided once: a
-/// decision already recorded stays.
+/// Records what connect decided for an edit: accepted as (revision,
+/// version), or refused and why. An edit is decided once: a decision
+/// already recorded stays, its reason included, so a retry of the edit
+/// gets the same answer (review round 4).
 async fn decide(
     tx: &mut Transaction<'_, Postgres>,
     user_id: Uuid,
     server_id: &str,
     edit_id: &str,
-    accepted: Option<(i64, &str)>,
+    decided: std::result::Result<(i64, &str), Refused<'_>>,
 ) -> Result<()> {
+    let accepted = decided.as_ref().ok();
+    let taken = match &decided {
+        Err(Refused::NameTaken(server, revision, version)) => Some((*server, *revision, *version)),
+        _ => None,
+    };
     sqlx::query(
-        "INSERT INTO mcp_sync_edits (user_id, server_id, edit_id, accepted, revision, version)
-         VALUES ($1,$2,$3,$4,$5,$6)
+        "INSERT INTO mcp_sync_edits (user_id, server_id, edit_id, accepted, revision, version,
+                                     taken_server_id, taken_revision, taken_version)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)
          ON CONFLICT (user_id, server_id, edit_id) DO NOTHING",
     )
     .bind(user_id)
     .bind(server_id)
     .bind(edit_id)
     .bind(accepted.is_some())
-    .bind(accepted.map(|(revision, _)| revision))
-    .bind(accepted.map(|(_, version)| version))
+    .bind(accepted.map(|(revision, _)| *revision))
+    .bind(accepted.map(|(_, version)| *version))
+    .bind(taken.map(|(server, _, _)| server))
+    .bind(taken.map(|(_, revision, _)| revision))
+    .bind(taken.map(|(_, _, version)| version))
     .execute(&mut **tx)
     .await?;
     Ok(())
@@ -493,11 +525,34 @@ async fn push_entry(
         stored_revision,
         ..ack(false)
     };
+    let name_taken = |server: String, revision: i64, version: String| McpSyncAck {
+        refusal: Some(McpSyncRefusal::NameTaken),
+        stored_revision: Some(revision),
+        stored_server_id: Some(server),
+        stored_version: Some(version),
+        ..ack(false)
+    };
     match decision(tx, user_id, &entry.server_id, &entry.edit_id).await? {
-        Some((false, _, _)) => {
+        // Refused before: the same answer again, its reason included, so a
+        // machine whose answer was lost learns the name was taken, not
+        // that someone changed the server (review round 4).
+        Some(Decision {
+            accepted: false,
+            taken_server_id: Some(server),
+            taken_revision: Some(revision),
+            taken_version: Some(version),
+            ..
+        }) => return Ok((name_taken(server, revision, version), false)),
+        Some(Decision {
+            accepted: false, ..
+        }) => {
             return Ok((stale(stored.map(|(revision, _)| revision)), false));
         }
-        Some((true, Some(revision), _)) if revision == entry.revision => {
+        Some(Decision {
+            accepted: true,
+            revision: Some(revision),
+            ..
+        }) if revision == entry.revision => {
             return Ok((ack(true), false));
         }
         _ => {}
@@ -511,8 +566,12 @@ async fn push_entry(
         // one token are two edits, and only one of them is the revision
         // (ADR-136 rule 2).
         let same = stored_revision == entry.revision && stored_edit == entry.edit_id;
-        let accepted = same.then_some((entry.revision, entry.version.as_str()));
-        decide(tx, user_id, &entry.server_id, &entry.edit_id, accepted).await?;
+        let decided = if same {
+            Ok((entry.revision, entry.version.as_str()))
+        } else {
+            Err(Refused::Stale)
+        };
+        decide(tx, user_id, &entry.server_id, &entry.edit_id, decided).await?;
         return Ok((
             if same {
                 ack(true)
@@ -533,17 +592,15 @@ async fn push_entry(
         .fetch_optional(&mut **tx)
         .await?;
         if let Some((other, other_revision, other_version)) = other {
-            decide(tx, user_id, &entry.server_id, &entry.edit_id, None).await?;
-            return Ok((
-                McpSyncAck {
-                    refusal: Some(McpSyncRefusal::NameTaken),
-                    stored_revision: Some(other_revision),
-                    stored_server_id: Some(other),
-                    stored_version: Some(other_version),
-                    ..ack(false)
-                },
-                false,
-            ));
+            decide(
+                tx,
+                user_id,
+                &entry.server_id,
+                &entry.edit_id,
+                Err(Refused::NameTaken(&other, other_revision, &other_version)),
+            )
+            .await?;
+            return Ok((name_taken(other, other_revision, other_version), false));
         }
     }
     decide(
@@ -551,7 +608,7 @@ async fn push_entry(
         user_id,
         &entry.server_id,
         &entry.edit_id,
-        Some((entry.revision, &entry.version)),
+        Ok((entry.revision, &entry.version)),
     )
     .await?;
     let seq = next_seq(tx, user_id).await?;
@@ -937,7 +994,7 @@ async fn decide_asked(
     let mut decisions = Vec::with_capacity(queries.len());
     for query in queries {
         let decided = match decision(tx, user_id, &query.server_id, &query.edit_id).await? {
-            Some(decided) => decided,
+            Some(decided) => (decided.accepted, decided.revision, decided.version),
             None => {
                 let current = sqlx::query_as::<_, (i64, String)>(
                     "SELECT revision, version FROM mcp_sync_entries
@@ -955,7 +1012,8 @@ async fn decide_asked(
                     &query.edit_id,
                     current
                         .as_ref()
-                        .map(|(revision, version)| (*revision, version.as_str())),
+                        .map(|(revision, version)| (*revision, version.as_str()))
+                        .ok_or(Refused::Stale),
                 )
                 .await?;
                 match current {

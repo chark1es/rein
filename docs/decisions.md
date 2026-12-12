@@ -9628,7 +9628,12 @@ confirmed on one of the person's computers that already holds them.**
      server is answered. The edit id of every push is recorded before it goes out and cleared by
      its answer (review round 2). rein-connect records what it decided for every edit, by its
      id (`mcp_sync_edits`: accepted as revision `n`, or refused; kept 30 days), and every edit is
-     decided once: a refused edit is refused again whenever it comes back (review round 3). A
+     decided once: a refused edit is refused again whenever it comes back (review round 3), and
+     for the same reason: the record keeps why, and for a name already taken, which server had
+     it (its id, revision and version), so a machine whose answer was lost and that sends the
+     edit again keeps a same-name conflict and holds its server back, rather than reading a
+     stale refusal as "changed elsewhere" and sending its never-synced server again (review
+     round 4). A
      change or removal made here after a push whose answer never came waits for that answer: the
      next pull asks about the edit (`McpSyncPull.edits`), and rein-connect, under the lock every
      push takes, answers from its record, or, with no record yet, from the server's current row
