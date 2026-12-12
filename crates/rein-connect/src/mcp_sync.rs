@@ -21,7 +21,7 @@ use chrono::{DateTime, Utc};
 use rein_protocol::{
     LibrarySyncKind, McpEditDecision, McpEditQuery, McpPacketNeed, McpSealedConfirmation,
     McpSealedPacket, McpSyncAck, McpSyncDefinition, McpSyncEntry, McpSyncPull, McpSyncPullResponse,
-    McpSyncPush, McpSyncPushResponse, McpSyncRefusal,
+    McpSyncPush, McpSyncPushResponse, McpSyncRefusal, mcp_sync::MAX_EDIT_QUERIES,
 };
 use sqlx::{FromRow, Postgres, Transaction};
 use uuid::Uuid;
@@ -41,8 +41,6 @@ const MAX_PACKET: usize = 96 * 1024;
 const MAX_CONFIRMATION: usize = 4096;
 /// How many confirmation statements one push may carry.
 const MAX_CONFIRMATIONS: usize = 1024;
-/// How many edits one pull may ask about.
-const MAX_EDIT_QUERIES: usize = 1024;
 /// How long connect keeps what it decided for an edit, in days.
 const EDIT_DECISIONS_KEPT_DAYS: i32 = 30;
 
@@ -794,18 +792,7 @@ pub async fn pull_as(
         .map(str::trim)
         .and_then(|since| since.parse::<i64>().ok());
     let waiting: Vec<String> = request.waiting.into_iter().take(1024).collect();
-    let mut queries: Vec<McpEditQuery> = request
-        .edits
-        .into_iter()
-        .filter(|query| {
-            !query.server_id.is_empty()
-                && query.server_id.len() <= 128
-                && valid_edit(&query.edit_id)
-        })
-        .take(MAX_EDIT_QUERIES)
-        .collect();
-    queries.sort();
-    queries.dedup();
+    let queries = asked_edits(request.edits);
 
     let mut tx = state.store.pool.begin().await?;
     let (on, switch_revision) = sqlx::query_as::<_, (bool, i64)>(
@@ -1034,9 +1021,55 @@ async fn decide_asked(
     Ok(decisions)
 }
 
+/// The edits a pull answers: the valid ones, sorted and without repeats,
+/// then the first [`MAX_EDIT_QUERIES`] (review round 4). Sorting and
+/// removing repeats before cutting means repeats never crowd out an edit,
+/// and the answered window does not depend on the order asked; the daemon
+/// moves its window on from pull to pull, so every edit is answered.
+fn asked_edits(edits: Vec<McpEditQuery>) -> Vec<McpEditQuery> {
+    let mut queries: Vec<McpEditQuery> = edits
+        .into_iter()
+        .filter(|query| {
+            !query.server_id.is_empty()
+                && query.server_id.len() <= 128
+                && valid_edit(&query.edit_id)
+        })
+        .collect();
+    queries.sort();
+    queries.dedup();
+    queries.truncate(MAX_EDIT_QUERIES);
+    queries
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Review round 4: repeats never crowd an edit out of the answer, and
+    /// with more edits than the limit the first in sorted order are
+    /// answered, whatever order they were asked in.
+    #[test]
+    fn asked_edits_are_sorted_and_deduplicated_before_the_limit() {
+        let query = |server: &str| McpEditQuery {
+            server_id: server.to_owned(),
+            edit_id: format!("{:032x}", 7),
+        };
+        let mut asked = vec![query("srv_a"); MAX_EDIT_QUERIES];
+        asked.push(query("srv_b"));
+        assert_eq!(asked_edits(asked), vec![query("srv_a"), query("srv_b")]);
+
+        let mut many: Vec<McpEditQuery> = (0..MAX_EDIT_QUERIES + 300)
+            .map(|n| query(&format!("srv_{n:05}")))
+            .collect();
+        many.reverse();
+        let answered = asked_edits(many);
+        assert_eq!(answered.len(), MAX_EDIT_QUERIES);
+        assert_eq!(answered[0], query("srv_00000"));
+        assert_eq!(
+            answered[MAX_EDIT_QUERIES - 1],
+            query(&format!("srv_{:05}", MAX_EDIT_QUERIES - 1))
+        );
+    }
 
     #[test]
     fn a_waiting_machine_wakes_the_others_once_then_backs_off() {

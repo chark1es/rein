@@ -9638,7 +9638,10 @@ confirmed on one of the person's computers that already holds them.**
      next pull asks about the edit (`McpSyncPull.edits`), and rein-connect, under the lock every
      push takes, answers from its record, or, with no record yet, from the server's current row
      (accepted when that edit is it) or refuses it there and then, so a push of it still on its
-     way is refused when it lands. Accepted: this machine holds revision `n` as its own and the
+     way is refused when it lands. One pull asks about at most 1024 edits
+     (`MAX_EDIT_QUERIES`): rein-connect sorts them and drops repeats before it cuts, and a
+     machine with more moves its window on from pull to pull, wrapping round, so every edit is
+     answered in turn (review round 4). Accepted: this machine holds revision `n` as its own and the
      removal or change goes out as `n + 1`. Refused: a removal of a server that never synced is
      dropped; anything else goes out as its own next edit. Nothing is decided from whether a pull
      happened to show the server: a pull bounded by the clock can leave out a row another machine

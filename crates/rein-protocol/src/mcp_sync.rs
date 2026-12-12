@@ -204,10 +204,15 @@ pub struct McpSyncPull {
     pub waiting: Vec<String>,
     /// Edits this machine pushed and never got an answer for, that it has
     /// not pushed again since (it changed or removed the server meanwhile):
-    /// rein-connect answers what it decided for each ([`McpEditDecision`]).
+    /// rein-connect answers what it decided for each ([`McpEditDecision`]),
+    /// at most [`MAX_EDIT_QUERIES`] of them (the first in sorted order); a
+    /// machine with more asks about the rest in its next pulls.
     #[serde(default)]
     pub edits: Vec<McpEditQuery>,
 }
+
+/// How many edits one pull may ask about ([`McpSyncPull::edits`]).
+pub const MAX_EDIT_QUERIES: usize = 1024;
 
 /// "What happened to my edit?" (ADR-136 rule 5).
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]

@@ -43,6 +43,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use chrono::Utc;
 use rein_protocol::library_sync::{LibrarySwitch, LibrarySyncView};
+use rein_protocol::mcp_sync::MAX_EDIT_QUERIES;
 use rein_protocol::{
     McpEditDecision, McpEditQuery, McpPacketNeed, McpSealedConfirmation, McpSealedPacket,
     McpServerStatusKind, McpServerSync, McpServerView, McpSyncConflict, McpSyncConflictKind,
@@ -480,6 +481,10 @@ pub struct McpSync {
     /// The needs of the last pull this machine can meet: only these wake a
     /// sync.
     meetable: Mutex<BTreeSet<NeedKey>>,
+    /// The last server whose unanswered edit the last pull asked about, when
+    /// there were more than one pull may ask: the next asks from after it
+    /// ([`ask_window`]).
+    ask_after: Mutex<Option<String>>,
     /// Tests: the next registry commit is followed by a simulated crash.
     crash_after_commit: std::sync::atomic::AtomicBool,
 }
@@ -523,6 +528,7 @@ impl McpSync {
             held_back: Mutex::new(BTreeSet::new()),
             sealed_needs: Mutex::new(BTreeSet::new()),
             meetable: Mutex::new(BTreeSet::new()),
+            ask_after: Mutex::new(None),
             crash_after_commit: std::sync::atomic::AtomicBool::new(false),
         });
         // All sync state belongs to the session signed in now; any other
@@ -1515,7 +1521,7 @@ impl McpSync {
                     .await?;
             }
         }
-        let asked = self
+        let unanswered_edits: Vec<McpEditQuery> = self
             .store
             .metas()
             .await?
@@ -1527,6 +1533,17 @@ impl McpSync {
                 })
             })
             .collect();
+        let asked = {
+            let mut after = self
+                .ask_after
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let asked = ask_window(unanswered_edits.clone(), after.as_deref());
+            *after = (unanswered_edits.len() > asked.len())
+                .then(|| asked.last().map(|query| query.server_id.clone()))
+                .flatten();
+            asked
+        };
         Ok(Prepared {
             account,
             entries,
@@ -3062,6 +3079,21 @@ pub(crate) fn derive_trust(
     }
 }
 
+/// The unanswered edits one pull asks about (review round 4): at most
+/// [`MAX_EDIT_QUERIES`], starting after the server `after` the previous pull
+/// ended at and wrapping round, so with more than a pull may ask every edit
+/// is asked about in turn and none waits for good. `queries` are in server
+/// order, one per server; the window keeps the order it was taken in, so
+/// its last is where the next one starts after.
+fn ask_window(mut queries: Vec<McpEditQuery>, after: Option<&str>) -> Vec<McpEditQuery> {
+    if let Some(after) = after {
+        let start = queries.partition_point(|query| query.server_id.as_str() <= after);
+        queries.rotate_left(start);
+    }
+    queries.truncate(MAX_EDIT_QUERIES);
+    queries
+}
+
 /// Whether `values` for `entry` fit one packet ([`seal::MAX_PLAINTEXT`]).
 fn fits_a_packet(
     entry: &McpSyncEntry,
@@ -3176,6 +3208,33 @@ mod tests {
             receive_only: false,
             chain: Vec::new(),
         }
+    }
+
+    /// Review round 4: with more unanswered edits than one pull may ask
+    /// about, successive pulls move on and wrap round, so every edit is
+    /// asked about; none is left out for good.
+    #[test]
+    fn every_unanswered_edit_is_asked_about_in_turn() {
+        let all: Vec<McpEditQuery> = (0..3 * MAX_EDIT_QUERIES + 500)
+            .map(|n| McpEditQuery {
+                server_id: format!("srv_{n:05}"),
+                edit_id: format!("edit_{n}"),
+            })
+            .collect();
+        let mut after: Option<String> = None;
+        let mut asked = BTreeSet::new();
+        for _ in 0..4 {
+            let window = ask_window(all.clone(), after.as_deref());
+            assert_eq!(window.len(), MAX_EDIT_QUERIES);
+            after = window.last().map(|query| query.server_id.clone());
+            asked.extend(window);
+        }
+        assert_eq!(asked.len(), all.len(), "every edit asked within four pulls");
+        // Few enough: all of them, every time.
+        let few = all[..3].to_vec();
+        let mut window = ask_window(few.clone(), Some("srv_00001"));
+        window.sort();
+        assert_eq!(window, few);
     }
 
     #[test]
