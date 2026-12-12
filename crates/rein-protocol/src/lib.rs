@@ -45,7 +45,9 @@ mod ids;
 pub mod import;
 pub mod issues;
 pub mod legacy;
+pub mod library_sync;
 pub mod mcp;
+pub mod mcp_sync;
 pub mod memory;
 mod notifications;
 pub mod projects;
@@ -136,6 +138,13 @@ pub use mcp::{
     McpSharePolicy, McpShareView, McpTestCallResult, McpToolInfo, McpTransportInput,
     McpTransportView, OutsideAgentLevel, OutsideAgentSettings, OutsideAgentSignIn,
     OutsideAgentView,
+};
+pub use mcp_sync::{
+    McpEditDecision, McpEditQuery, McpPacketNeed, McpSealedConfirmation, McpSealedPacket,
+    McpServerSync, McpServerWait, McpSyncAck, McpSyncAsk, McpSyncConflict, McpSyncConflictKind,
+    McpSyncDefinition, McpSyncEntry, McpSyncHold, McpSyncMachine, McpSyncPull, McpSyncPullResponse,
+    McpSyncPush, McpSyncPushResponse, McpSyncRefusal, McpSyncResolution, McpSyncState,
+    McpSyncStatus,
 };
 pub use memory::{
     Memory, MemoryCategory, MemoryChangeReason, MemoryDeleteScope, MemoryDelivery, MemoryDraft,

@@ -2,6 +2,7 @@
 import type { HostId } from "./HostId";
 import type { McpEnabledMatrix } from "./McpEnabledMatrix";
 import type { McpServerStatusKind } from "./McpServerStatusKind";
+import type { McpServerSync } from "./McpServerSync";
 import type { McpTransportView } from "./McpTransportView";
 
 /**
@@ -57,4 +58,9 @@ imported_from: string | null,
 /**
  * Last configuration change.
  */
-updated_at: string, };
+updated_at: string, 
+/**
+ * How the server relates to sync between the account's machines
+ * (ADR-136); `None` when it does not sync.
+ */
+sync?: McpServerSync, };

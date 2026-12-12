@@ -1609,6 +1609,120 @@ impl rein_skills::SkillSyncApi for ConnectClient {
     }
 }
 
+/// An MCP sync failure as the sync reads it (ADR-136): the same states as
+/// skills, and a connect without the MCP routes is told apart.
+fn mcp_sync_error(error: &anyhow::Error) -> rein_mcp::sync::SyncError {
+    if error
+        .chain()
+        .any(|cause| cause.downcast_ref::<SessionChanged>().is_some())
+    {
+        return rein_mcp::sync::SyncError::SessionChanged;
+    }
+    let status = error
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<ConnectStatusError>());
+    match status {
+        Some(status) if status.code() == Some(rein_protocol::LIBRARY_SYNC_OFF) => {
+            rein_mcp::sync::SyncError::Off
+        }
+        Some(status)
+            if matches!(
+                status.status(),
+                reqwest::StatusCode::NOT_FOUND | reqwest::StatusCode::METHOD_NOT_ALLOWED
+            ) =>
+        {
+            rein_mcp::sync::SyncError::Unsupported
+        }
+        _ => rein_mcp::sync::SyncError::Failed(error.to_string()),
+    }
+}
+
+#[async_trait::async_trait]
+impl rein_mcp::sync::McpSyncApi for ConnectClient {
+    fn session(&self) -> Option<String> {
+        rein_skills::SkillSyncApi::session(self)
+    }
+
+    fn account(&self, session: &str) -> Option<rein_mcp::sync::SyncAccount> {
+        let credentials = self.credentials_of(session).ok()?;
+        Some(rein_mcp::sync::SyncAccount {
+            user_id: credentials.user_id.clone(),
+            device_id: credentials.device_id.clone(),
+        })
+    }
+
+    async fn devices(
+        &self,
+        session: &str,
+    ) -> std::result::Result<Vec<rein_mcp::sync::SyncDevice>, rein_mcp::sync::SyncError> {
+        let response = self
+            .authorized_as(session, Method::GET, "/v1/me", None, &[])
+            .await
+            .map_err(|error| mcp_sync_error(&error))?;
+        let me: ConnectMeResponse = decode(response, "the account")
+            .await
+            .map_err(|error| mcp_sync_error(&error))?;
+        Ok(rein_mcp::sync::sync_devices(me))
+    }
+
+    async fn library_sync(
+        &self,
+        session: &str,
+    ) -> std::result::Result<rein_skills::LibrarySwitch, rein_mcp::sync::SyncError> {
+        ConnectClient::library_sync(self, session)
+            .await
+            .map_err(|error| mcp_sync_error(&error))
+    }
+
+    async fn push(
+        &self,
+        session: &str,
+        request: rein_protocol::McpSyncPush,
+        revision: Option<i64>,
+    ) -> std::result::Result<rein_protocol::McpSyncPushResponse, rein_mcp::sync::SyncError> {
+        let body = serde_json::to_vec(&request)
+            .map_err(|error| rein_mcp::sync::SyncError::Local(error.to_string()))?;
+        let headers: Vec<(&'static str, String)> = revision
+            .map(|revision| {
+                (
+                    rein_protocol::LIBRARY_SYNC_REVISION_HEADER,
+                    revision.to_string(),
+                )
+            })
+            .into_iter()
+            .collect();
+        let response = self
+            .authorized_as(
+                session,
+                Method::POST,
+                "/v1/mcp/sync/push",
+                Some(body),
+                &headers,
+            )
+            .await
+            .map_err(|error| mcp_sync_error(&error))?;
+        decode(response, "the MCP push")
+            .await
+            .map_err(|error| mcp_sync_error(&error))
+    }
+
+    async fn pull(
+        &self,
+        session: &str,
+        request: rein_protocol::McpSyncPull,
+    ) -> std::result::Result<rein_protocol::McpSyncPullResponse, rein_mcp::sync::SyncError> {
+        let body = serde_json::to_vec(&request)
+            .map_err(|error| rein_mcp::sync::SyncError::Local(error.to_string()))?;
+        let response = self
+            .authorized_as(session, Method::POST, "/v1/mcp/sync/pull", Some(body), &[])
+            .await
+            .map_err(|error| mcp_sync_error(&error))?;
+        decode(response, "the MCP pull")
+            .await
+            .map_err(|error| mcp_sync_error(&error))
+    }
+}
+
 async fn decode<T: DeserializeOwned>(response: reqwest::Response, what: &str) -> Result<T> {
     if !response.status().is_success() {
         let status = response.status();

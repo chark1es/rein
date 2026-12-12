@@ -164,7 +164,7 @@ echo "--- starting postgres:17 on 127.0.0.1:${REIN_PG_PORT}"
 export REIN_TEST_DATABASE_URL="postgres://${REIN_PG_USER}:${REIN_PG_PASSWORD}@127.0.0.1:${REIN_PG_PORT}/${REIN_PG_DATABASE}"
 
 echo "--- running Postgres integration tests"
-cargo test -p rein-connect --test postgres --test skills -- --ignored --test-threads=1
+cargo test -p rein-connect --test postgres --test skills --test mcp_sync -- --ignored --test-threads=1
 
 if [[ "$ORBITID" == "1" ]]; then
   build_orbitid

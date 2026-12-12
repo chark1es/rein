@@ -119,6 +119,31 @@ impl HubError {
     }
 }
 
+/// What MCP sync between the account's machines (ADR-136) adds to the
+/// hub. The hub holds it weakly: sync owns the hub, not the other way round.
+#[async_trait::async_trait]
+pub trait SyncHook: Send + Sync {
+    /// The person changed (or removed) the server with this id on this
+    /// machine. Called with the hub's edit lock held, after the write.
+    async fn local_change(&self, server_id: &str);
+    /// Adds what sync knows to listed servers ("from another machine",
+    /// waiting for secrets), and appends the synced servers still waiting
+    /// for their secrets.
+    async fn annotate(&self, views: &mut Vec<McpServerView>);
+    /// Where sync stands, with its conflicts.
+    async fn status(&self) -> rein_protocol::McpSyncStatus;
+    /// Answers "Send MCP secrets to …?": trusts (or declines) the
+    /// machine's key, when it still has the fingerprint the person saw.
+    async fn confirm(&self, device_id: &str, fingerprint: &str, send: bool)
+    -> Result<(), HubError>;
+    /// Settles one conflict.
+    async fn resolve(
+        &self,
+        conflict_id: &str,
+        resolution: rein_protocol::McpSyncResolution,
+    ) -> Result<(), HubError>;
+}
+
 /// A runtime change the daemon forwards to its clients.
 #[derive(Clone, Debug)]
 pub enum HubEvent {
@@ -170,6 +195,11 @@ pub enum HubEvent {
         approval_id: String,
         /// What happened to it.
         decision: rein_protocol::ApprovalDecision,
+    },
+    /// MCP sync moved on (ADR-136); the server list may have changed too.
+    SyncChanged {
+        /// Where sync stands now.
+        status: rein_protocol::McpSyncStatus,
     },
 }
 
@@ -225,6 +255,12 @@ pub struct McpHub {
     /// cancels the cards it invalidates so no answer can run a revoked call.
     share_gate: RwLock<Option<Arc<dyn ConfirmationGate>>>,
     bridge: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
+    /// Serialises every change to the configured servers: the person's
+    /// edits here and what sync applies from another machine (ADR-136), so
+    /// neither writes over the other unseen.
+    edit: Mutex<()>,
+    /// MCP sync, when the daemon runs it.
+    sync: RwLock<Option<std::sync::Weak<dyn SyncHook>>>,
 }
 
 impl McpHub {
@@ -250,6 +286,8 @@ impl McpHub {
             grants: watch::channel(0).0,
             share_gate: RwLock::new(None),
             bridge: std::sync::Mutex::new(None),
+            edit: Mutex::new(()),
+            sync: RwLock::new(None),
         };
         hub.reload().await;
         Ok(hub)
@@ -387,6 +425,179 @@ impl McpHub {
         Arc::clone(&self.registry)
     }
 
+    /// The secret store values live in.
+    pub fn secrets(&self) -> Arc<dyn SecretStore> {
+        Arc::clone(&self.secrets)
+    }
+
+    /// Attaches MCP sync (ADR-136).
+    pub fn set_sync(&self, hook: std::sync::Weak<dyn SyncHook>) {
+        *self
+            .sync
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(hook);
+    }
+
+    fn sync_hook(&self) -> Option<Arc<dyn SyncHook>> {
+        self.sync
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .as_ref()
+            .and_then(std::sync::Weak::upgrade)
+    }
+
+    /// Holds every change to the configured servers off until dropped.
+    /// Sync takes it to read a consistent snapshot and to apply another
+    /// machine's change ([`Self::stage_synced`], [`Self::remove_synced`]).
+    pub async fn edit_lock(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.edit.lock().await
+    }
+
+    /// Writes the secret values a server sync brings names (keyed `env/NAME`
+    /// or `header/NAME`) under the references `record` names, which sync
+    /// makes new for every write so the values a server runs with are never
+    /// overwritten in place (ADR-136): the first step of applying it. The
+    /// caller then
+    /// commits the registry row together with its sync row
+    /// ([`crate::sync_store::SyncStore::commit_record`]) and calls
+    /// [`Self::synced_committed`]. A value the record names and `values`
+    /// lacks refuses the whole step. The caller holds [`Self::edit_lock`].
+    pub fn stage_synced(
+        &self,
+        record: &ServerRecord,
+        values: &BTreeMap<String, String>,
+    ) -> Result<(), HubError> {
+        // Every value is found before any is written: a packet that lacks
+        // one overwrites nothing, so the server keeps its values whole.
+        let mut writes = Vec::new();
+        for secret in record.transport.secrets() {
+            let key = format!("{}/{}", secret_kind(&record.transport), secret.name);
+            let Some(value) = values.get(&key) else {
+                return Err(HubError::Invalid(format!(
+                    "the synced secret for \"{}\" is missing",
+                    secret.name
+                )));
+            };
+            writes.push((&secret.secret_id, value));
+        }
+        for (secret_id, value) in writes {
+            self.secrets.put(secret_id, value)?;
+        }
+        Ok(())
+    }
+
+    /// After sync committed `record` in place of `previous` (the same id
+    /// before, or the server it replaced): (re)starts it with the values
+    /// just committed. Without a moment where neither runs or a value is
+    /// lost (ADR-136 rule 4): the new values were written first under
+    /// references of their own and the rows swapped in one transaction; sync
+    /// deletes the old values after this, and keeps any the secret store
+    /// will not delete for a later sweep, so the server never goes on
+    /// running with the old values because they could not be deleted
+    /// (review round 6). It runs with `values`, the values just staged and
+    /// committed (keyed `env/NAME` or `header/NAME`), not with what the
+    /// secret store gives back now: a keychain that fails a read right after
+    /// the commit never leaves the server stopped, or on the old token, with
+    /// its revision recorded and nothing left to retry (review round 7). When
+    /// `values` lacks one the record names (never, from sync) the server
+    /// stops rather than run with the old ones.
+    pub async fn synced_committed(
+        &self,
+        previous: Option<&ServerRecord>,
+        record: &ServerRecord,
+        values: &BTreeMap<String, String>,
+    ) -> Result<(), HubError> {
+        if let Some(previous) = previous {
+            if previous.name != record.name {
+                self.upstreams.remove(&previous.name).await;
+            }
+            if previous.id != record.id {
+                self.grants.send_modify(|version| *version += 1);
+            }
+        }
+        let kind = secret_kind(&record.transport);
+        let config = config_of(record, |stored| {
+            stored
+                .iter()
+                .map(|secret| {
+                    values
+                        .get(&format!("{kind}/{}", secret.name))
+                        .map(|value| (secret.name.clone(), value.clone()))
+                        .ok_or_else(|| {
+                            HubError::Invalid(format!(
+                                "the synced secret for \"{}\" is missing",
+                                secret.name
+                            ))
+                        })
+                })
+                .collect()
+        });
+        match config {
+            Ok(config) => self.upstreams.upsert(record.name.clone(), config).await,
+            Err(error) => {
+                self.upstreams.remove(&record.name).await;
+                return Err(error);
+            }
+        }
+        Ok(())
+    }
+
+    /// Removes the server with this id the way [`Self::remove`] does, for
+    /// sync: no change is reported back. The caller holds
+    /// [`Self::edit_lock`]. Returns its name when it existed.
+    pub async fn remove_synced(&self, server_id: &str) -> Result<Option<String>, HubError> {
+        let Some(record) = self
+            .registry
+            .list()
+            .await?
+            .into_iter()
+            .find(|record| record.id == server_id)
+        else {
+            return Ok(None);
+        };
+        self.remove_record(&record).await?;
+        Ok(Some(record.name))
+    }
+
+    async fn remove_record(&self, record: &ServerRecord) -> Result<(), HubError> {
+        for secret in record.transport.secrets() {
+            self.secrets.delete(&secret.secret_id)?;
+        }
+        self.registry.remove_shares_for(&record.id).await?;
+        self.registry.remove(&record.id).await?;
+        self.grants.send_modify(|version| *version += 1);
+        // Every grant for the server is gone; so is every card waiting on one.
+        self.invalidate_approvals(&ApprovalFilter::server(record.name.clone()));
+        self.upstreams.remove(&record.name).await;
+        Ok(())
+    }
+
+    /// Reads the secret values of a record, keyed `env/NAME` or
+    /// `header/NAME`; `None` when one of them is missing here.
+    pub fn secret_values(
+        &self,
+        record: &ServerRecord,
+    ) -> Result<Option<BTreeMap<String, String>>, HubError> {
+        let kind = secret_kind(&record.transport);
+        let mut values = BTreeMap::new();
+        for secret in record.transport.secrets() {
+            match self.secrets.get(&secret.secret_id)? {
+                Some(value) => {
+                    values.insert(format!("{kind}/{}", secret.name), value);
+                }
+                None => return Ok(None),
+            }
+        }
+        Ok(Some(values))
+    }
+
+    /// Tells sync the person changed this server here.
+    async fn changed(&self, server_id: &str) {
+        if let Some(hook) = self.sync_hook() {
+            hook.local_change(server_id).await;
+        }
+    }
+
     /// Mints a token for one harness session.
     pub fn issue_session(&self, scope: McpScope) -> IssuedToken {
         self.sessions.issue(scope)
@@ -467,27 +678,7 @@ impl McpHub {
             }
             Ok(values)
         };
-        Ok(Some(match &record.transport {
-            StoredTransport::Stdio {
-                command,
-                args,
-                cwd,
-                env,
-            } => UpstreamConfig::Stdio {
-                command: command.clone(),
-                args: args.clone(),
-                cwd: cwd.clone().map(PathBuf::from),
-                env: resolve(env)?,
-            },
-            StoredTransport::Http { url, headers } => UpstreamConfig::Http {
-                url: url.clone(),
-                headers: resolve(headers)?,
-            },
-            StoredTransport::Sse { url, headers } => UpstreamConfig::Sse {
-                url: url.clone(),
-                headers: resolve(headers)?,
-            },
-        }))
+        config_of(record, resolve).map(Some)
     }
 
     /// Registers a server that lives on another machine.
@@ -581,7 +772,11 @@ impl McpHub {
                 shared_to: Vec::new(),
                 imported_from: None,
                 updated_at: Utc::now(),
+                sync: None,
             });
+        }
+        if let Some(hook) = self.sync_hook() {
+            hook.annotate(&mut views).await;
         }
         views.sort_by(|left, right| left.name.cmp(&right.name));
         Ok(views)
@@ -606,6 +801,7 @@ impl McpHub {
                 .collect(),
             imported_from: record.imported_from.clone(),
             updated_at: record.updated_at,
+            sync: None,
         }
     }
 
@@ -618,11 +814,25 @@ impl McpHub {
             .await?
             .ok_or_else(|| HubError::NotFound(name.clone()))?;
         let shares = self.registry.list_shares().await?;
-        Ok(self.view_for(&record, &shares).await)
+        let view = self.view_for(&record, &shares).await;
+        Ok(self.annotated(view).await)
+    }
+
+    /// One view with what sync knows of it.
+    async fn annotated(&self, view: McpServerView) -> McpServerView {
+        let Some(hook) = self.sync_hook() else {
+            return view;
+        };
+        let id = view.id.clone();
+        let mut views = vec![view];
+        hook.annotate(&mut views).await;
+        let position = views.iter().position(|view| view.id == id).unwrap_or(0);
+        views.swap_remove(position)
     }
 
     /// Adds or updates a server.
     pub async fn upsert(&self, input: McpServerInput) -> Result<McpServerView, HubError> {
+        let _edit = self.edit.lock().await;
         let name = names::normalise_server_name(&input.name);
         let existing = self.registry.get(&name).await?;
         match names::validate_server_name(&name) {
@@ -632,12 +842,28 @@ impl McpHub {
             Err(names::NameError::Reserved(_)) if existing.is_some() => {}
             Err(error) => return Err(error.into()),
         }
+        // Values sync sealed whole (ADR-136): one server's must fit a packet.
+        let size: usize = match &input.transport {
+            McpTransportInput::Stdio { env, .. } => env.as_slice(),
+            McpTransportInput::Http { headers, .. } | McpTransportInput::Sse { headers, .. } => {
+                headers.as_slice()
+            }
+        }
+        .iter()
+        .map(|secret| secret.name.len() + secret.value.as_deref().map_or(0, str::len))
+        .sum();
+        if size > crate::seal::MAX_VALUES {
+            return Err(HubError::Invalid(format!(
+                "this server's secret values are too large ({} KiB at most)",
+                crate::seal::MAX_VALUES / 1024
+            )));
+        }
         let now = Utc::now();
         let record = if let Some(existing) = &existing {
             ServerRecord {
                 id: existing.id.clone(),
                 name: name.clone(),
-                transport: self.build_transport(&existing.id, &input.transport)?,
+                transport: self.build_transport(&existing.id, &input.transport, Some(existing))?,
                 tags: input.tags.clone(),
                 enabled: input.enabled.clone(),
                 imported_from: existing.imported_from.clone(),
@@ -646,7 +872,7 @@ impl McpHub {
             }
         } else {
             let id = format!("srv_{}", uuid::Uuid::now_v7());
-            let transport = self.build_transport(&id, &input.transport)?;
+            let transport = self.build_transport(&id, &input.transport, None)?;
             ServerRecord {
                 id,
                 name: name.clone(),
@@ -662,18 +888,32 @@ impl McpHub {
             self.delete_unreferenced_secrets(previous, &record.transport)?;
         }
         self.registry.put(&record).await?;
+        self.changed(&record.id).await;
         if let Some(config) = self.resolve_config(&record).await? {
             self.upstreams.upsert(record.name.clone(), config).await;
         }
         let shares = self.registry.list_shares().await?;
-        Ok(self.view_for(&record, &shares).await)
+        let view = self.view_for(&record, &shares).await;
+        drop(_edit);
+        Ok(self.annotated(view).await)
     }
 
+    /// The stored transport for `input`; a secret given no value keeps the
+    /// one `existing` holds under that name.
     fn build_transport(
         &self,
         server_id: &str,
         input: &McpTransportInput,
+        existing: Option<&ServerRecord>,
     ) -> Result<StoredTransport, HubError> {
+        let kind = match input {
+            McpTransportInput::Stdio { .. } => "env",
+            McpTransportInput::Http { .. } | McpTransportInput::Sse { .. } => "header",
+        };
+        let held = existing
+            .filter(|record| secret_kind(&record.transport) == kind)
+            .map(|record| record.transport.secrets())
+            .unwrap_or_default();
         Ok(match input {
             McpTransportInput::Stdio {
                 command,
@@ -688,16 +928,16 @@ impl McpHub {
                     command: command.clone(),
                     args: args.clone(),
                     cwd: cwd.clone(),
-                    env: self.store_secrets(server_id, "env", env),
+                    env: self.store_secrets(server_id, "env", env, &held),
                 }
             }
             McpTransportInput::Http { url, headers } => StoredTransport::Http {
                 url: required_url(url)?,
-                headers: self.store_secrets(server_id, "header", headers),
+                headers: self.store_secrets(server_id, "header", headers, &held),
             },
             McpTransportInput::Sse { url, headers } => StoredTransport::Sse {
                 url: required_url(url)?,
-                headers: self.store_secrets(server_id, "header", headers),
+                headers: self.store_secrets(server_id, "header", headers, &held),
             },
         })
     }
@@ -707,6 +947,7 @@ impl McpHub {
         server_id: &str,
         kind: &str,
         inputs: &[McpSecretInput],
+        held: &[&StoredSecret],
     ) -> Vec<StoredSecret> {
         let mut stored = BTreeMap::new();
         for input in inputs {
@@ -714,7 +955,7 @@ impl McpHub {
             if name.is_empty() {
                 continue;
             }
-            let reference = secret_id(server_id, kind, name);
+            let mut reference = secret_id(server_id, kind, name);
             match &input.value {
                 Some(value) if value.is_empty() => {
                     let _ = self.secrets.delete(&reference);
@@ -726,8 +967,13 @@ impl McpHub {
                     }
                 }
                 None => {
-                    // Keep the stored value when one exists. A missing value on
-                    // a new server is dropped rather than stored empty.
+                    // Keep the stored value when one exists, under the
+                    // reference it is held at (sync writes its own). A
+                    // missing value on a new server is dropped rather than
+                    // stored empty.
+                    if let Some(secret) = held.iter().find(|secret| secret.name == name) {
+                        reference.clone_from(&secret.secret_id);
+                    }
                     match self.secrets.get(&reference) {
                         Ok(Some(_)) => {}
                         Ok(None) => continue,
@@ -769,21 +1015,15 @@ impl McpHub {
 
     /// Removes one server and its secret values.
     pub async fn remove(&self, name: &str) -> Result<(), HubError> {
+        let _edit = self.edit.lock().await;
         let name = names::normalise_server_name(name);
         let record = self
             .registry
             .get(&name)
             .await?
             .ok_or_else(|| HubError::NotFound(name.clone()))?;
-        for secret in record.transport.secrets() {
-            self.secrets.delete(&secret.secret_id)?;
-        }
-        self.registry.remove_shares_for(&record.id).await?;
-        self.registry.remove(&record.id).await?;
-        self.grants.send_modify(|version| *version += 1);
-        // Every grant for the server is gone; so is every card waiting on one.
-        self.invalidate_approvals(&ApprovalFilter::server(name.clone()));
-        self.upstreams.remove(&name).await;
+        self.remove_record(&record).await?;
+        self.changed(&record.id).await;
         Ok(())
     }
 
@@ -800,6 +1040,7 @@ impl McpHub {
                 "set_enabled needs a harness or a machine".into(),
             ));
         }
+        let _edit = self.edit.lock().await;
         let name = names::normalise_server_name(name);
         let mut record = self
             .registry
@@ -814,8 +1055,11 @@ impl McpHub {
         }
         record.updated_at = Utc::now();
         self.registry.put(&record).await?;
+        self.changed(&record.id).await;
         let shares = self.registry.list_shares().await?;
-        Ok(self.view_for(&record, &shares).await)
+        let view = self.view_for(&record, &shares).await;
+        drop(_edit);
+        Ok(self.annotated(view).await)
     }
 
     /// Reads a harness's native configuration and previews an import.
@@ -1408,6 +1652,34 @@ impl McpHub {
                     duration_ms: started.elapsed().as_millis() as u64,
                 }))
             }
+            McpRequest::SyncStatus => match self.sync_hook() {
+                Some(hook) => Ok(McpReply::SyncStatus(hook.status().await)),
+                None => Ok(McpReply::SyncStatus(rein_protocol::McpSyncStatus {
+                    state: rein_protocol::McpSyncState::SignedOut,
+                    ..rein_protocol::McpSyncStatus::idle()
+                })),
+            },
+            McpRequest::ConfirmSyncMachine {
+                device_id,
+                fingerprint,
+                send,
+            } => {
+                let hook = self
+                    .sync_hook()
+                    .ok_or_else(|| HubError::NotFound(device_id.clone()))?;
+                hook.confirm(&device_id, &fingerprint, send).await?;
+                Ok(McpReply::SyncStatus(hook.status().await))
+            }
+            McpRequest::ResolveSync {
+                conflict_id,
+                resolution,
+            } => {
+                let hook = self
+                    .sync_hook()
+                    .ok_or_else(|| HubError::NotFound(conflict_id.clone()))?;
+                hook.resolve(&conflict_id, resolution).await?;
+                Ok(McpReply::SyncStatus(hook.status().await))
+            }
             // Outside-agent sign-ins are a daemon-level decision (they grant an
             // OAuth token), so the hub never answers them; the daemon's MCP
             // service handles both before the request reaches this match.
@@ -1461,8 +1733,48 @@ pub enum McpReply {
     },
     /// One diagnostic call.
     Call(rein_protocol::McpTestCallResult),
+    /// Where MCP sync stands (ADR-136).
+    SyncStatus(rein_protocol::McpSyncStatus),
     /// The request changed state but returns nothing.
     Ack,
+}
+
+/// The secret kind a transport's values are stored under: `env` for a
+/// child process, `header` for HTTP.
+pub fn secret_kind(transport: &StoredTransport) -> &'static str {
+    match transport {
+        StoredTransport::Stdio { .. } => "env",
+        StoredTransport::Http { .. } | StoredTransport::Sse { .. } => "header",
+    }
+}
+
+/// The upstream configuration of `record`, its secret values given by
+/// `resolve` (name to value, for the references it is handed).
+fn config_of(
+    record: &ServerRecord,
+    resolve: impl Fn(&[StoredSecret]) -> Result<BTreeMap<String, String>, HubError>,
+) -> Result<UpstreamConfig, HubError> {
+    Ok(match &record.transport {
+        StoredTransport::Stdio {
+            command,
+            args,
+            cwd,
+            env,
+        } => UpstreamConfig::Stdio {
+            command: command.clone(),
+            args: args.clone(),
+            cwd: cwd.clone().map(PathBuf::from),
+            env: resolve(env)?,
+        },
+        StoredTransport::Http { url, headers } => UpstreamConfig::Http {
+            url: url.clone(),
+            headers: resolve(headers)?,
+        },
+        StoredTransport::Sse { url, headers } => UpstreamConfig::Sse {
+            url: url.clone(),
+            headers: resolve(headers)?,
+        },
+    })
 }
 
 fn required_url(url: &str) -> Result<String, HubError> {
@@ -1628,6 +1940,59 @@ mod tests {
                 .unwrap()
                 .is_some()
         );
+    }
+
+    /// Review round 3: a synced packet that lacks one of the server's values
+    /// overwrites none of them.
+    #[tokio::test]
+    async fn a_synced_packet_missing_a_value_overwrites_nothing() {
+        let secrets = Arc::new(MemorySecretStore::new());
+        let hub = Arc::new(
+            McpHub::open(
+                HostId::new("host_a"),
+                Arc::new(MemoryRegistry::new()),
+                secrets.clone(),
+                UpstreamLimits::default(),
+            )
+            .await
+            .unwrap(),
+        );
+        let value = |tag: &str| format!("{tag}-{}", "k7".repeat(10));
+        let input = |name: &str| McpSecretInput {
+            name: name.into(),
+            value: Some(value(&format!("old-{name}"))),
+        };
+        hub.upsert(McpServerInput {
+            name: "two".into(),
+            transport: McpTransportInput::Stdio {
+                command: "npx".into(),
+                args: Vec::new(),
+                cwd: None,
+                env: vec![input("A_TOKEN"), input("B_TOKEN")],
+            },
+            tags: Vec::new(),
+            enabled: McpEnabledMatrix::default(),
+        })
+        .await
+        .unwrap();
+        let record = hub.registry().get("two").await.unwrap().unwrap();
+        let before: Vec<Option<String>> = record
+            .transport
+            .secrets()
+            .iter()
+            .map(|secret| secrets.get(&secret.secret_id).unwrap())
+            .collect();
+        // Only A_TOKEN in the packet (the first value the record names).
+        let packet: BTreeMap<String, String> =
+            [("env/A_TOKEN".to_owned(), value("new-A_TOKEN"))].into();
+        assert!(hub.stage_synced(&record, &packet).is_err());
+        let after: Vec<Option<String>> = record
+            .transport
+            .secrets()
+            .iter()
+            .map(|secret| secrets.get(&secret.secret_id).unwrap())
+            .collect();
+        assert_eq!(after, before);
     }
 
     #[tokio::test]

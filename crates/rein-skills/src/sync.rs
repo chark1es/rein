@@ -48,23 +48,8 @@ pub const RELAY_WITHOUT_ENABLEMENT_KEY: &str = "sync_relay_without_enablement";
 const CONTENT_ONLY: &str = "content:";
 
 /// The account's "Sync skills and MCP servers" switch as rein-connect has
-/// it (ADR-135).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct LibrarySwitch {
-    /// On or off.
-    pub on: bool,
-    /// Grows with every write of the switch; `None` from a relay that
-    /// predates it (which always syncs).
-    pub revision: Option<i64>,
-}
-
-impl LibrarySwitch {
-    /// What a relay without the switch amounts to: always on.
-    pub const ALWAYS_ON: Self = Self {
-        on: true,
-        revision: None,
-    };
-}
+/// it (ADR-135); shared with MCP sync (ADR-136).
+pub use rein_protocol::library_sync::LibrarySwitch;
 
 /// The small API the daemon implements on top of its connect client.
 ///

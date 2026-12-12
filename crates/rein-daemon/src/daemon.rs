@@ -826,6 +826,22 @@ impl DaemonBuilder {
         };
         mcp.set_devices(Arc::clone(&devices));
         mcp.peers().attach_devices(Arc::clone(&devices));
+        // MCP servers sync between the account's machines with their secret
+        // values sealed to each machine's Noise key (ADR-136), over the same
+        // connect client and session rules as skills: another session starts
+        // it over at once.
+        match mcp
+            .start_sync(
+                Arc::clone(&owner_client) as Arc<dyn rein_mcp::sync::McpSyncApi>,
+                *identity.noise_secret(),
+            )
+            .await
+        {
+            Ok(sync) => owner_client.observe_identity(Arc::new(move |_| sync.session_moved())),
+            Err(error) => {
+                tracing::warn!(%error, "MCP sync could not start; servers stay on this machine")
+            }
+        }
         // Peer daemons are admitted on, and revoked from, the same transport
         // that serves `/secure-mcp`.
         if let Some(service) = &secure {

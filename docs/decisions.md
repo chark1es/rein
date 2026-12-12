@@ -9458,6 +9458,364 @@ updated." It did not, quickly or completely:
   left for later.
 - The relay change needs a prod deploy after the release.
 
+## ADR-136: MCP servers sync between the account's machines; secret values only end-to-end encrypted, and only to computers the person confirmed
+
+**Status:** Accepted (2026-12-11), revised the same day after review round 1 (rules 1-9 and
+confirmed machines below) and review round 2 (the trust rule as an invariant, provenance and
+replaces in one transaction, lost push answers, consistent pulls, oversized values) and
+review round 3 (a decision per edit, serialized writes, vouch chains) and review round 4
+(ordered statements said before the push, bootstrap only from a direct confirmation, refusals
+replayed with their reason, edit queries that never starve), and simplified after review round 5
+(the person's decision: trust is local, nothing is passed on, values reach a machine through the
+machine that confirmed it; push answers, credential swaps and the bootstrap each in one write;
+pushes in batches), and narrowed after review round 6 (packets and receive lists bound to keys;
+exact receive lists; activation before cleanup; bounded requests), and after review round 7 the
+first-confirmer exception was removed (the person's decision, "confirm on both sides": trust is
+only what was confirmed on the machine, for that key; a machine's "I confirmed you" only makes
+the other ask; packets carry the key they were sealed with; definitions too large for a request
+are held back; activation from the values written). Amends ADR-037 ("the owning machine keeps the secret": values now
+also leave, end-to-end encrypted, to the account's own computers the person confirmed). Builds on
+ADR-135: same account switch, same notices, same session and switch rules.
+
+**Problem.** "If I update on one machine, the other machine should have it automatically
+updated", for MCP servers as for skills, with the secrets too (the person's decision, 2026-12-10:
+"secrets sync too, end-to-end encrypted"). Each daemon had its own `mcp.db` and keychain entries;
+nothing copied configuration between machines. Sharing (ADR-037) forwards calls to the one
+machine that runs a server; it does not copy it. Review round 1 found the cryptography sound and
+the identity and reconciliation around it not: a new key rein-connect listed was trusted at once,
+another account's values could be pushed to the next account, two token rotations could pass as
+one revision, a relay-written removal deleted a working server, and several races lost the
+person's intent. The person then decided (2026-12-11): **a new computer gets no secret until it is
+confirmed on one of the person's computers that already holds them**, and after review round 7:
+**confirm on both sides**, with no exception for a brand-new computer.
+
+**Decision.**
+
+- **Definitions sync like skills.** A server's definition (`McpSyncDefinition`: name, transport
+  with the *names* of its variables and headers, tags, on/off matrix) travels through
+  `POST /v1/mcp/sync/push` and `/pull`, for daemons only. rein-connect stores it sealed with its
+  own key (as it does a skill bundle) next to plaintext `name`, `revision`, `version` (BLAKE3 of
+  the definition's JSON, checked on push), `edit_id` and `deleted`. Every change, by any machine,
+  makes revision `n + 1`. Commit-ordered cursor from a per-account clock, as skills (ADR-035
+  round 2). The daemon keeps beside its registry what it holds as synced (`mcp_sync_meta`),
+  entries waiting to apply (`mcp_sync_pending`), conflicts, the cursor, what the person decided
+  here (`mcp_sync_trust`, one key per machine), the machines that said they confirmed it
+  (`mcp_sync_confirmers`, which grants nothing) and
+  the secret references a write in progress may leave behind (`mcp_sync_loose`); never a secret
+  value. Local edits
+  and applying another machine's change share the hub's edit lock.
+- **Secret values travel only as sealed packets.** For a server at a revision, a machine that
+  holds the values seals all of them (`{version, edit_id, values}`) once per recipient machine and
+  pushes the packets with the definition. The seal (`rein_mcp::seal`) is the authenticated shape
+  of HPKE (RFC 9180 `mode_auth`, DHKEM X25519), composed from primitives already in the tree
+  (x25519-dalek, hkdf + sha2, chacha20poly1305), not byte-compatible with RFC 9180: a fresh
+  ephemeral key `e`, `ikm = DH(e, R) || DH(S, R)` (both contributory), `key || nonce =
+  HKDF-SHA256(salt = e_pub || S_pub || R_pub, ikm, "rein mcp secrets seal v1")`,
+  ChaCha20-Poly1305 with the context as associated data. `R` is the recipient daemon's long-term
+  X25519 key and `S` the sender's: the Noise static key each daemon already registers with
+  rein-connect (ADR-031). The associated data starts with a purpose label (secrets, or a
+  confirmation statement, below), so neither can pass as the other.
+- **Confirmed machines, on both sides (the person's decisions, 2026-12-11).**
+  - *Confirmed here.* When another computer needs values this one holds, the MCP page asks
+    "Send MCP secrets to <computer>?" (`McpSyncAsk::Send`) and shows that computer's key
+    fingerprint (the first 80 bits of SHA-256 over a label and its X25519 key, as five groups of
+    four hex digits); every computer shows its own on the same page. The person compares the two
+    screens and sends, or answers "Not this computer" (declined, not asked again). The daemon
+    records the key for that device id in its own `mcp.db`, never on rein-connect, and only when
+    the fingerprint the person saw is still the listed key's. Only the computer's own app can
+    answer: the daemon refuses `ConfirmSyncMachine` from a remote client (an app rein-connect
+    vouches for must not decide whom this machine trusts).
+  - *"I confirmed you" makes the other side ask.* A machine tells each machine confirmed on it so,
+    once per key of each (the recipient's confirmed key and the sender's own key), sealed to that
+    machine alone with its own key (`McpSealedConfirmation`), through rein-connect, which can
+    neither read nor forge it. The statement is about its recipient only, is never passed on and
+    **grants nothing** (review round 7): its recipient asks the person "Accept MCP secrets from
+    <computer>?" (`McpSyncAsk::Accept`) with the sender's fingerprint. Confirming means the same on
+    either side: this machine seals to that key and opens what it seals. So values flow between two
+    machines once each was confirmed on the other, and either may be confirmed first; the second
+    is asked once the first's statement arrives. It is recorded (`told`, with the sender's own key)
+    when a push answer shows rein-connect took it, and sent again otherwise (rein-connect keeps one
+    per sender and recipient, so a repeat is harmless).
+    - *A statement that does not open yet is kept* (review round 8). rein-connect serves a
+      statement once, and its sender does not tell again. One that does not open with its sender's
+      key as listed now (this machine read the device list just before that machine's key changed,
+      or before it was listed) is kept (`mcp_sync_unopened`, the newest per sender, at most 64,
+      dropped on a new session, which pulls every statement again) and opened again once the
+      sender's listed key is another than the one it was tried with. What opens it is still only
+      the listed key, which the person compares before accepting.
+  - **The trust rule (`derive_trust`): trust is local, with no exception.** A machine seals values
+    and removals to, and opens packets and removals from, only machines the person confirmed *on
+    it*, while rein-connect lists them with the confirmed key. Nothing else counts: not what another
+    machine says about itself or a third one, not which machine spoke first, not whether this
+    machine synced before, and never what rein-connect lists or relays. Rounds 2-7 each found a hole
+    in some exception to this (vouch chains, forwarding, and from round 4 to round 7 the "first
+    confirmer" that let a brand-new computer start from the first statement it opened: a
+    relay-held key that spoke first could feed it servers, and limiting it to machines with no
+    sync history failed for a machine whose only server was held back, one whose history an
+    account switch erased, and revisions authenticated by a key the device later changed). The
+    person removed it after round 7.
+    - **A local "no" blocks the device id.** A machine the person declined here is trusted in no
+      way, whatever key it shows, and not asked about again.
+    - **A changed key is asked about again.** A machine listed with another key than the one
+      confirmed here is neither sent to nor heard from. Its new statement (it tells again under
+      its new key) makes this machine ask about it again, marked `key_changed`; one that needs
+      values this machine holds is asked about the same way. Confirming the new key records it in
+      place of the old.
+  - **Values reach a machine through a machine both trust** (rule 3 below). A machine that lacks
+    a server's current values is listed as a need; a machine that holds that revision unchanged
+    and trusts it seals them again. So when A and C confirmed each other and B (confirmed with A
+    on both sides, but not with C) rotates a token, B seals it to A, A applies it and seals it for C, and C
+    opens it from A. A seals for C only what it applied, and it applied only what came from
+    machines confirmed on A. A removal sealed for A is recorded there even when A never had the
+    server (review round 8), so A passes it on like any revision it applied: C may have had it
+    from a machine that is gone, with A now its only route to the remover. Each pull names whose packets the machine opens (`opens_from`: the
+    machines confirmed on it); rein-connect stores a packet for it only from one of those, counts
+    it as lacking the values until one of those sealed them, and tells each puller whether the
+    recipient opens its packets (`opens_yours`). So a packet the machine cannot open never stands
+    in for one it can, and a machine never seals what would only be dropped. This list only
+    decides whose packets rein-connect keeps; a machine decides itself what it opens.
+    - *The list is exact* (review round 6). An empty list opens nobody's packets (a machine
+      nobody is confirmed on yet); only a pull that names no list at all (an older daemon) takes
+      packets from anyone (`mcp_sync_receivers` records that a machine said one). A confirmation
+      here wakes a pull at once, which says the new list, and rein-connect wakes the account's
+      other machines whenever a list changes, so the machine it now opens seals what it lacks
+      within seconds instead of at its next timed sync.
+    - *Packets and lists follow keys* (reviews rounds 6 and 7). A daemon names both the recipient
+      key it sealed to (`McpSealedPacket.recipient_key`) and its own key it sealed with
+      (`sender_key`). rein-connect stores a packet only when the recipient key is the recipient's
+      now and the sender key is the pusher's now (one naming no sender key is dropped), with both
+      keys; it counts and serves a packet only while both machines still have those keys, and a
+      recipient opens one only when its sender key is the key it trusts for the sender. A list
+      counts only under the key it was said with, each machine on it with its key then
+      (`mcp_sync_opens_from`, migration 0018). So when a machine's key changes, what was sealed to
+      or by its old key no longer meets a need or is served (a packet sealed before the change and
+      pushed after it is refused, rather than recorded under the new key, review round 7), the
+      machines that confirmed the old key ask the person about the new fingerprint, and once
+      confirmed they seal to it.
+  - **What the page shows** (review round 7: the action that helps). While servers wait for
+    values, the page names what will bring them, first that applies:
+    - machines that confirmed this one and are not confirmed here (`accept_here`): "Waiting for
+      secrets — accept <machine> on this computer", the question above it;
+    - no machine confirmed this one (`awaiting_confirmation`): "Waiting for secrets — confirm this
+      computer on one of your others" with its fingerprint, or, when the person confirmed some
+      machines here, "accept this computer on <machine>" (`confirm_on`);
+    - machines confirmed on both sides (`waiting_on`): "Waiting for secrets — needs <machine>
+      online".
+    A machine asks about every machine that confirmed it and is not decided here, and about every
+    machine that needs values it holds, until that one has them. A machine that confirmed another
+    shows nothing pending for it.
+  - A device still waiting for approval (ADR-121) is never listed to sync: `/v1/me` names those
+    ids (`pending_approval`) and the daemon leaves them out, and rein-connect refuses packets and
+    statements for them.
+- **Rules for sealed values and reconciliation** (round 1's findings, as rules):
+  1. *Account provenance.* Each sync row records whether its server's definition or values came
+     from another machine of the account (kept through later edits here) and the account it was
+     written under. A server sync writes (applied from another machine, joined, restored, copied
+     by "Keep both") is written with that row in one SQLite transaction (`commit_record`): values
+     first, then the registry row and its sync row together, then the old values; a crash leaves
+     both or neither (review round 2). A conflict keeps the provenance of what it kept, and every
+     copy or restore of it carries it. The same account signed in again keeps what this machine
+     holds of it; signing out keeps everything; another account first removes every server
+     downloaded from the previous one, values from the keychain included, then drops all sync
+     rows, so only this machine's own servers go to the new account. Trust and conflicts are kept
+     per account and count only while that account is signed in.
+  2. *Edit identity.* Every change has an opaque edit id made by the machine whose change it is,
+     kept until its push is answered (a retry is the same edit). rein-connect accepts a revision
+     it already holds only for the same edit; packets, needs and acks name the edit, the seal binds
+     it, and a machine applies a packet only for exactly the edit it pulled. Two machines rotating
+     one token are two edits: one is the revision, the other is refused as stale and kept as a
+     conflict.
+  3. *Authenticated removals.* A removal travels like a definition, with a packet of no values per
+     recipient bound to its revision and edit. A machine deletes a server only after opening that
+     packet from a machine it hears from; a removal rein-connect wrote stays pending and deletes
+     nothing.
+  4. *Non-destructive conflicts.* Same-named servers whose definitions or values differ are both
+     kept: each machine runs its own and the person decides. Identical ones (definition and
+     values) join by themselves once the other's values open here. Every write of a server by
+     sync (a join, "Keep this computer's", the synced one taking over after "Use the synced one",
+     another machine's change) writes the new values first under secret references of their own,
+     new for that write, then swaps the rows (and moves share grants) in one registry
+     transaction, and deletes the old values last, so a keychain that fails halfway through a
+     rotation never leaves a server pointing at old and new values mixed (review round 5). Both
+     sets of references are recorded as loose before anything is written (`mcp_sync_loose`); right
+     after the swap, after a failed write, at every start and at every sync, the loose ones no
+     registry row references are deleted. The server is reconfigured with the committed values
+     before the old ones are deleted, and a value the secret store will not delete stays loose
+     for the next sweep, so a keychain that refuses a delete never leaves the server running with
+     the old token (review round 6). It is reconfigured from the values the write just staged,
+     not from what the secret store gives back, so a keychain that fails a read right after the
+     commit never leaves it stopped with its revision recorded and nothing to retry (review round
+     7). The registry swap commits together with
+     everything the choice changes in sync's own tables (the replacement's sync row, the
+     original's removed, the pending entry applied, the conflict settled), so after a crash past
+     that commit only the old values are left to delete; the replacement never goes out as a new
+     server (review round 2).
+  5. *Local intent survives in-flight pushes and pulls.* A removal made while a push is out stays a
+     removal (the answer records what the person did since, and a server never synced keeps its
+     row for the answer to land on), and nothing is joined, held or kept as a conflict for a
+     server changed since it was pushed. The answer to a push is one write per server: the edit
+     that was out cleared, the revision rein-connect decided and what the person did since (and,
+     for a refusal, the conflict it keeps, in the same transaction), so no crash between them can
+     leave a removal with no edit out and no revision, which the next sync would drop (review
+     round 5). A pulled removal is stored with the pending entries, not
+     skipped, so the cursor can move past it; it applies once a change of this machine's to the
+     server is answered. The edit id of every push is recorded before it goes out and cleared by
+     its answer (review round 2). rein-connect records what it decided for every edit, by its
+     id (`mcp_sync_edits`: accepted as revision `n`, or refused; kept 30 days), and every edit is
+     decided once: a refused edit is refused again whenever it comes back (review round 3), and
+     for the same reason: the record keeps why, and for a name already taken, which server had
+     it (its id, revision and version), so a machine whose answer was lost and that sends the
+     edit again keeps a same-name conflict and holds its server back, rather than reading a
+     stale refusal as "changed elsewhere" and sending its never-synced server again (review
+     round 4). A
+     change or removal made here after a push whose answer never came waits for that answer: the
+     next pull asks about the edit (`McpSyncPull.edits`), and rein-connect, under the lock every
+     push takes, answers from its record, or, with no record yet, from the server's current row
+     (accepted when that edit is it) or refuses it there and then, so a push of it still on its
+     way is refused when it lands. One pull asks about at most 1024 edits
+     (`MAX_EDIT_QUERIES`): rein-connect sorts them and drops repeats before it cuts, and a
+     machine with more moves its window on from pull to pull, wrapping round, so every edit is
+     answered in turn (review round 4). Accepted: this machine holds revision `n` as its own and the
+     removal or change goes out as `n + 1`. Refused: a removal of a server that never synced is
+     dropped; anything else goes out as its own next edit. Nothing is decided from whether a pull
+     happened to show the server: a pull bounded by the clock can leave out a row another machine
+     rewrote meanwhile. Every write of one account is decided under one lock
+     (`pg_advisory_xact_lock` over the account, taken before any server row is read, a missing
+     one included), so two first pushes of one server can never both be revision 1 (review
+     round 3); one lock per account, not per server, because a push writes several servers and
+     takes the account's clock with its first write, and per-server locks taken one by one could
+     deadlock against it.
+  6. *Revocation invalidates.* Revoking a device deletes, in the transaction that revokes it,
+     every packet sealed to or by it, every statement to or from it, and what it said or was said
+     about whose packets it opens (its receive list included). A push holds its
+     own device row for the whole push, so none of its writes outlive the revocation. A recipient
+     whose packet came from the revoked machine gets its need back, and a machine that holds the
+     values seals them again.
+  7. *Switch parity with ADR-135.* An MCP push must carry the switch revision it was prepared
+     under (`x-rein-library-sync-revision`; refused without it), and is decided in one transaction
+     holding the switch: it commits whole or not at all, so a switch write landing mid-push never
+     leaves a stored definition behind an answer that said the push failed. A sync runs only at a
+     revision it read itself: a newer notice landing while the read is out stops that sync.
+  8. *No busy loops.* A sync wakes the next one only for what it can send: a change here, or a
+     need it can meet (a machine it sends to, a revision it holds unchanged, every value here) and
+     has not sealed for already. Unmet needs are checked again by the next sync but wake nothing.
+     rein-connect tells the others a machine waits at most once per five minutes per machine. A
+     server whose value is missing here, or that does not fit a packet, is held back alone (never
+     pushed without its values) and the page says why (`McpServerSync.held_reason`); values above
+     48 KiB per server are refused when saved, and a definition larger than one push request
+     (`MAX_PUSH_BYTES`) is held back alone rather than sent alone in a request rein-connect would
+     refuse every time, which stopped every push after it and the pull (review round 7). The packet size is checked before a push even when no machine is confirmed to
+     seal to yet, and a need whose packet fails to seal holds the server back rather than staying
+     a need to meet (review round 2). What one sync sends goes out in pushes whose request body is
+     at most 4 MiB (`MAX_PUSH_BYTES`, well under rein-connect's 16 MiB body limit), one after
+     another: the statements first (at most `MAX_CONFIRMATIONS` a push), then each server's
+     definition followed by its packets, which spill into the next pushes when a server goes to
+     many machines (review round 6: the request is bounded, not the server). Packets of a
+     definition rein-connect refused are left out of later pushes. Each answer is recorded on its
+     own, and a push that fails stops the rest while what landed before it stays recorded; the
+     machines still lacking values get them as needs, so a first migration larger than one
+     request, or a near-limit server sealed to many machines, completes (review round 5).
+  9. *Rollback.* A machine never applies a revision older than, or equal to, the one it holds.
+  10. *Values only in the secret store.* Under the server's references (a sync write's own, rule
+      4); never in `mcp.db`, a log, a protocol view or the UI.
+- **ADR-135's rules, shared.** The account switch decides (relay-owned, with a revision); every
+  sync reads it once after preparing; every relay write re-checks the switch in its own
+  transaction; a pull is read in one transaction with the switch and names its revision, and is
+  applied only at the revision the sync read. Every cursor-bearing read of a pull (definitions,
+  packets, statements) is bounded by the account clock read first, and the cursor it answers is
+  that clock, so a push committing between two reads waits for the next pull instead of moving
+  the cursor past a definition the answer left out (review round 2). A push the relay accepted is recorded whatever
+  stopped the pull. A sync belongs to one Connect session from start to finish; a new session
+  starts the cursor, pending entries and name conflicts over, and tells the confirmed machines
+  again (rule 1 decides
+  what else). Notices (`SyncChanged { kind: mcp }`) carry the cursor or the switch revision and
+  session, and are checked and taken under the view lock; the session is checked again after any
+  await. A relay device notice wakes MCP sync for the session it came over. The switch view
+  (`LibrarySyncView`) lives in `rein-protocol::library_sync`, shared with skills.
+- **Migration.** Servers from before sync have no sync row: with the switch on, the first sync
+  pushes them as revision 1, and the name rule above sorts out what two machines both had. Every
+  computer that already existed asks once about each other computer that needs its values.
+- **Sharing stays.** A synced server runs locally on every machine. Sharing remains for a server
+  that must run on one machine: switch it off for the others (the machine switch syncs) and share
+  it from the machine that runs it.
+
+**Threat model.** What it guarantees, plainly: **rein-connect can neither read a secret value nor
+get one sent to a key the person did not confirm on the computer that sends it.** And a machine
+runs no definition, and deletes no server, that a machine confirmed on it did not seal for it:
+whatever rein-connect adds, lists or relays, and whatever another machine says, on a brand-new
+computer as on any other.
+
+- *rein-connect, or its database, compromised (read).* It sees definitions (it holds their key, as
+  for skills), the account's device list, and ciphertext; it has no daemon's X25519 secret, so it
+  opens nothing. It also sees the shape of the trust between machines: which machine told which
+  it confirmed it (`mcp_sync_confirmations` keeps sender and recipient device ids in the clear),
+  whose packets each machine opens (`mcp_sync_opens`, as each machine's pulls say), when, and
+  which machines exchange packets for which servers. It cannot read or forge a statement.
+- *rein-connect active and malicious.* It can add a device to the account (approval is
+  relay-enforced, ADR-121) or list another key for a known one; neither is sent anything nor heard
+  from, since nobody confirmed that key here. Such a device can seal an "I confirmed you" from its
+  own key: its recipient then asks the person "Accept MCP secrets from <device>?" with that key's
+  fingerprint, which no screen of the person's shows; nothing runs, is removed or is sent
+  meanwhile (review round 7 tests it on a brand-new machine, an established one, one whose only
+  server is held back and one back from another account). It cannot forge a packet or a statement
+  (sender authentication). It can withhold, delay or drop statements and packets, serve old ones
+  again, or lie about whose packets a machine opens; all of that only delays values (a machine
+  still opens only what it trusts). An old packet changes nothing: a machine applies one only for
+  exactly the edit it pulled, at a revision above the one it holds (rules 2 and 9), and only when
+  it names the sender key trusted now. An old "I confirmed you" says what the newest says, and
+  grants nothing either way.
+- *What remains.*
+  - A question the person answers without comparing. "Accept MCP secrets from …?" can come from a
+    device rein-connect added; the fingerprint is the check, as for "Send …?".
+  - A machine that declines a computer it confirmed before stops sending to it, but the "I
+    confirmed you" it sent stays: the declined computer may still ask to accept it. That is the
+    person's own machine; it sends nothing more.
+  - A machine depends on the machines confirmed on both sides with it being online to get what
+    the others change. Confirming two machines on each other removes that dependence between
+    them; the page names whom it waits on.
+  - A machine that stays away longer than rein-connect keeps its edit records (30 days) and
+    then asks about an edit that is no longer the server's current one gets it refused: a
+    removal it made of a server that first synced in that lost push is dropped, and removing it
+    again settles it.
+  - The confirmation is as good as the comparison. 80 bits leave no room to make a key with the
+    same fingerprint; a person who sends without comparing confirms whatever key is shown.
+  - Each machine's key is long-term. Whoever takes a confirmed machine's key can open every packet
+    still kept for it, and, as with any authenticated HPKE mode, seal packets that machine accepts
+    as coming from anyone (RFC 9180 §9.1, §9.1.1). Revoking it deletes its packets; the values it
+    already opened stay with it, so rotating the tokens at their providers is the real fix, and
+    the docs say so.
+  - The key is the daemon's Noise key. Every use derives through its own KDF with its own label
+    (Noise's protocol hash; "rein mcp secrets seal v1" with the purpose in the associated data
+    here), and neither exposes a raw DH output, so reusing one X25519 key across them is sound. A
+    separate key would need its own publication and its own confirmation, and the fingerprint
+    the person compares would then not be the key Noise pins (ADR-031); it adds nothing against
+    the threats above.
+  - A pull served before an off is stored may still apply (ADR-135's residual).
+
+**Consequences.**
+
+- A change reaches the other machines in a few seconds when both are online, or once a machine
+  confirmed on both sides with the recipient has applied it and sealed it again. A new machine
+  gets values once the person confirms it on one that holds them, accepts that one on it, and
+  that one is online; until then its servers show as waiting, and say what helps. Starting a new
+  computer takes one more answer than with the first-confirmer exception: the person's decision.
+- Review round 5 removed vouches and their chains, withdrawals, statement sequences, the
+  "said" record, receive-only links and the relay's storage for statements about third machines
+  (about 1,250 lines of code and tests), and the replace journal (now the loose-reference
+  journal). Review round 7 removed the first-confirmer exception: the bootstrap mark and its
+  one-write marking, the sync-history check, each revision's trust source and "bootstrap only"
+  flag, the hold-back of a change to such a revision and the page copy naming its machine
+  (`McpServerSync.held_for`), and the wake when statements changed whom a machine opens.
+- Two machines with intentionally different tokens for one server end up with the last one
+  written. Per-machine values would need per-machine overrides, left for later.
+- `McpServerView.sync`, `McpServerStatusKind::Waiting`, `McpSyncState::NeedsUpdate`,
+  `ConnectMeResponse.pending_approval` and the status' confirmation fields are additive; older
+  apps show what they know. `McpRequest::SyncStatus` / `ResolveSync` / `ConfirmSyncMachine` and
+  `Event::McpSyncChanged` are new.
+- The relay change (migration `0018_mcp_sync.sql`, two routes, the `/v1/me` field) needs a prod
+  deploy after the release; an older rein-connect answers 404, and the MCP page says it needs the
+  update.
+
 ## ADR-137: Windows drags its title bar by script, as Linux does, and no CSS `app-region` is used
 
 **Status:** Accepted (2026-12-11). Amends ADR-131.

@@ -35,6 +35,15 @@ pub(super) async fn handle(
     request: ClientRequest,
 ) -> Result<ResponseBody, ProtoError> {
     match request {
+        // Confirming another computer for MCP secrets (ADR-136) is done on
+        // this computer, in its own app: a remote client, which rein-connect
+        // vouches for, cannot decide whom this machine trusts.
+        ClientRequest::Mcp {
+            request: request @ McpRequest::ConfirmSyncMachine { .. },
+        } => {
+            refuse_remote_confirm(conn.origin.is_remote())?;
+            conn.state.mcp.handle(request).await
+        }
         ClientRequest::Mcp { request } => conn.state.mcp.handle(request).await,
         ClientRequest::McpList => conn.state.mcp.handle(McpRequest::ListServers).await,
         ClientRequest::McpUpsert { input } => {
@@ -45,6 +54,18 @@ pub(super) async fn handle(
         }
         other => Err(crate::server::not_implemented(&other)),
     }
+}
+
+/// Refuses a machine confirmation that did not come from this computer.
+fn refuse_remote_confirm(remote: bool) -> Result<(), ProtoError> {
+    if remote {
+        return Err(ProtoError::new(
+            rein_protocol::ProtoErrorCode::Forbidden,
+            "only this computer's own app can confirm another computer for MCP secrets",
+            "Open rein on this computer and confirm it there",
+        ));
+    }
+    Ok(())
 }
 
 /// Spawns this service's transient-event forwarder for one connection.
@@ -113,6 +134,7 @@ fn map_event(event: HubEvent, last: &AtomicU64) -> Option<ForwardFrame> {
             approval_id,
             decision,
         },
+        HubEvent::SyncChanged { status } => Event::McpSyncChanged { status },
         // Cache invalidation is internal; the UI learns the new list when it
         // asks for it.
         HubEvent::ToolsChanged { .. } => return None,
@@ -121,4 +143,16 @@ fn map_event(event: HubEvent, last: &AtomicU64) -> Option<ForwardFrame> {
         seq: last.load(Ordering::Relaxed),
         event,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_this_computers_app_confirms_a_machine_for_mcp_secrets() {
+        let refused = refuse_remote_confirm(true).unwrap_err();
+        assert_eq!(refused.code, rein_protocol::ProtoErrorCode::Forbidden);
+        assert!(refuse_remote_confirm(false).is_ok());
+    }
 }

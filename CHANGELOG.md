@@ -7,6 +7,33 @@ All notable changes to rein are recorded here. The format follows
 
 ### Added
 
+- **MCP servers sync between your computers, secrets included.** With Settings → Account → **Sync
+  skills and MCP servers** on, a server you add, change, switch on or off, or remove on one
+  computer shows up on your others within seconds. Its tokens and other secret values are
+  encrypted on your computer for each of your other computers you confirmed, so rein-connect
+  passes them along without being able to read them. Secrets flow between two computers once you
+  confirmed each on the other, comparing key fingerprints: the MCP page on a computer that has
+  them asks **Send MCP secrets to …?**, and the new computer then asks **Accept MCP secrets from
+  …?** (either may go first). Until then, and until the values arrive, the new computer lists the
+  server as **Waiting for secrets**, does not run it, and says what will help: accept a computer
+  here, confirm this one on another, or a computer to come online, naming the computers that
+  hold that server's change. A computer trusts only
+  computers you confirmed on it, with no exception; what another computer says only makes it ask
+  you, and a computer rein-connect adds on its own gets nothing and runs nothing. Changes from your
+  other computers reach a computer through one confirmed on both sides with it, removals included,
+  even through a computer that never had the server; a confirmation that arrives while this
+  computer still knows the other one's old key is kept, so the question still comes. A keychain that
+  fails halfway through an update never leaves a server with old and new values mixed, nor running
+  with the old ones, nor stopped; a computer whose key changes gets its values again once you
+  confirm its new fingerprint (what was encrypted with its old key no longer counts); a sync too
+  big for one request (a first sync, or a server sent to many computers) goes out in several; and
+  a server too large to sync is held back alone, with the reason on the page. The MCP page
+  says where a change came from, and when two computers changed the same server (even only its
+  token), or both already had one with the same name but different settings or tokens, nothing is
+  lost: both versions are kept until you choose. Signing in to another account removes the
+  servers that came from the previous one instead of sending them on. Revoking a computer deletes
+  what was encrypted for or by it. Needs the rein-connect update.
+
 - **Skills reach your other computers within seconds.** rein-connect now tells your other
   computers the moment one of them pushes a skill change, and they fetch it at once instead of
   on their next five-minute check. A hand edit or `npx skills update` is noticed about a second

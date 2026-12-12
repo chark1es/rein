@@ -21,6 +21,8 @@ import type {
   McpServerView,
   McpShareApproval,
   McpSharePolicy,
+  McpSyncResolution,
+  McpSyncStatus,
   McpTestCallResult,
   McpToolInfo,
   ProtoError,
@@ -51,6 +53,8 @@ export type McpState = {
   pending: Record<string, boolean>;
   /** Shared tool calls waiting for this machine's decision, oldest first. */
   approvals: McpShareApproval[];
+  /** MCP sync between the account's machines (ADR-136); null until read. */
+  sync: McpSyncStatus | null;
 };
 
 /** A request whose failure the MCP page shows in its error banner. */
@@ -82,6 +86,7 @@ const initialState: McpState = {
   activity: [],
   pending: {},
   approvals: [],
+  sync: null,
 };
 
 let state: McpState = initialState;
@@ -189,6 +194,80 @@ export async function loadMcpServers(options: { force?: boolean } = {}): Promise
     });
   } catch (error) {
     fail("listServers", error);
+  }
+}
+
+/**
+ * Reads where MCP sync stands. A daemon from before sync answers with an
+ * error; the page then shows nothing about sync.
+ */
+export async function loadMcpSync(): Promise<void> {
+  try {
+    const response = await send({ type: "sync_status" });
+    if (response.type === "mcp_sync_status") set({ sync: response.status });
+  } catch {
+    // Older daemon: no sync to show.
+  }
+}
+
+/** Settles one sync conflict; the list is read again after. */
+export async function resolveMcpSync(
+  conflictId: string,
+  resolution: McpSyncResolution,
+): Promise<boolean> {
+  const key = `${conflictId}:resolve`;
+  set({ pending: { ...state.pending, [key]: true } });
+  try {
+    const response = await send({ type: "resolve_sync", conflict_id: conflictId, resolution });
+    if (response.type === "mcp_sync_status") set({ sync: response.status });
+    void loadMcpServers({ force: true });
+    return true;
+  } catch (error) {
+    const proto = toProtoError(error);
+    pushToast({
+      title: i18n.t("library:mcp.sync.resolveFailed"),
+      description: joinSentences([proto.message, proto.hint]),
+      variant: "error",
+    });
+    return false;
+  } finally {
+    const { [key]: _, ...rest } = state.pending;
+    set({ pending: rest });
+  }
+}
+
+/**
+ * Answers "Send MCP secrets to …?" for one computer (ADR-136). The
+ * fingerprint is the one the person compared; the daemon refuses it when the
+ * computer's key changed since, and refuses any app but the computer's own.
+ */
+export async function confirmMcpMachine(
+  deviceId: string,
+  fingerprint: string,
+  trust: boolean,
+): Promise<boolean> {
+  const key = `${deviceId}:confirm`;
+  set({ pending: { ...state.pending, [key]: true } });
+  try {
+    const response = await send({
+      type: "confirm_sync_machine",
+      device_id: deviceId,
+      fingerprint,
+      send: trust,
+    });
+    if (response.type === "mcp_sync_status") set({ sync: response.status });
+    return true;
+  } catch (error) {
+    const proto = toProtoError(error);
+    pushToast({
+      title: i18n.t("library:mcp.sync.confirmFailed"),
+      description: joinSentences([proto.message, proto.hint]),
+      variant: "error",
+    });
+    return false;
+  } finally {
+    const { [key]: _, ...rest } = state.pending;
+    set({ pending: rest });
   }
 }
 
@@ -576,6 +655,7 @@ export function ensureMcpEvents(): void {
     // handshake the ready callback does the read.
     unsubscribeReady = client.onReady(() => {
       void loadMcpApprovals();
+      void loadMcpSync();
     });
   };
   attach(getClient());
@@ -586,10 +666,13 @@ export function ensureMcpEvents(): void {
   // has not answered yet shows none until its handshake reads them.
   unsubscribeClient = onClientChange((client) => {
     hubGeneration += 1;
-    set({ approvals: [] });
+    set({ approvals: [], sync: null });
     attach(client);
   });
-  if (getState().connection.status === "online") void loadMcpApprovals();
+  if (getState().connection.status === "online") {
+    void loadMcpApprovals();
+    void loadMcpSync();
+  }
 }
 
 export function stopMcpEvents(): void {
@@ -603,6 +686,15 @@ export function stopMcpEvents(): void {
 
 /** Applies one event; exported so tests do not need a socket. */
 export function applyMcpEvent(event: Event): void {
+  if (event.type === "mcp_sync_changed") {
+    set({ sync: event.status });
+    // A finished sync (or a settled conflict) may have brought, changed or
+    // removed servers.
+    if (event.status.state !== "syncing") {
+      void loadMcpServers({ force: true });
+    }
+    return;
+  }
   if (event.type === "mcp_server_status") {
     const server = state.servers.find((entry) => entry.name === event.server);
     if (!server) return;

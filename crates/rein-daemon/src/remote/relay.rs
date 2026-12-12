@@ -1667,6 +1667,12 @@ async fn serve_socket(
                                     tracing::info!(
                                         "ignoring devices from a rein-connect session this computer left"
                                     );
+                                } else if let Some(mcp) = state.mcp.sync() {
+                                    // A machine joined, was approved or was
+                                    // revoked: MCP sync looks at the account's
+                                    // machines again now (ADR-136), rather than
+                                    // at its next timed sync.
+                                    mcp.devices_changed(&session.sync_session());
                                 }
                                 continue;
                             }
@@ -1681,6 +1687,7 @@ async fn serve_socket(
                             } => {
                                 sync_notice(
                                     &state.skills,
+                                    state.mcp.sync().as_ref(),
                                     &session,
                                     kind,
                                     seq,
@@ -1938,9 +1945,10 @@ async fn handle_event(
 /// loop never waits on the registry. A notice that the account's sync
 /// switch moved is remembered at once, unless one with a newer revision
 /// already was: off, nothing is built or sent from then on. MCP servers
-/// sync from ADR-136 on; until then their notice has nothing to wake.
+/// follow the same notices (ADR-136).
 fn sync_notice(
     skills: &Arc<rein_skills::SkillsService>,
+    mcp: Option<&Arc<rein_mcp::sync::McpSync>>,
     session: &SessionIdentity,
     kind: rein_protocol::LibrarySyncKind,
     seq: Option<String>,
@@ -1955,13 +1963,26 @@ fn sync_notice(
                 revision,
             );
         }
+        rein_protocol::LibrarySyncKind::Mcp if library_sync.is_some() => {
+            if let Some(mcp) = mcp {
+                mcp.library_sync_changed(
+                    &session.sync_session(),
+                    library_sync == Some(true),
+                    revision,
+                );
+            }
+        }
         rein_protocol::LibrarySyncKind::Skills => {
             let skills = Arc::clone(skills);
             let session = session.sync_session();
             tokio::spawn(async move { skills.remote_changed(&session, seq.as_deref()).await });
         }
         rein_protocol::LibrarySyncKind::Mcp => {
-            tracing::debug!("rein-connect announced an MCP server change");
+            if let Some(mcp) = mcp {
+                let mcp = Arc::clone(mcp);
+                let session = session.sync_session();
+                tokio::spawn(async move { mcp.remote_changed(&session, seq.as_deref()).await });
+            }
         }
     }
 }
@@ -4673,6 +4694,7 @@ mod tests {
 
         sync_notice(
             &skills,
+            None,
             &session,
             rein_protocol::LibrarySyncKind::Skills,
             None,
@@ -4691,6 +4713,7 @@ mod tests {
         assert_eq!(pulls(), 1);
         sync_notice(
             &skills,
+            None,
             &session,
             rein_protocol::LibrarySyncKind::Mcp,
             None,
@@ -4699,6 +4722,7 @@ mod tests {
         );
         sync_notice(
             &skills,
+            None,
             &session,
             rein_protocol::LibrarySyncKind::Skills,
             Some("7".into()),
@@ -4712,6 +4736,7 @@ mod tests {
         // nothing is pulled; on again, it pulls at once.
         sync_notice(
             &skills,
+            None,
             &session,
             rein_protocol::LibrarySyncKind::Skills,
             None,
@@ -4727,6 +4752,7 @@ mod tests {
         assert_eq!(pulls(), 1, "off pulls nothing");
         sync_notice(
             &skills,
+            None,
             &session,
             rein_protocol::LibrarySyncKind::Skills,
             None,
@@ -4745,6 +4771,7 @@ mod tests {
         // socket still open across a sign-in) changes nothing here.
         sync_notice(
             &skills,
+            None,
             &notice_session("user-2"),
             rein_protocol::LibrarySyncKind::Skills,
             None,

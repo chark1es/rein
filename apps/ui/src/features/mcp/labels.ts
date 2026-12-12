@@ -78,6 +78,8 @@ export function serverStatus(server: McpServerView): {
       return status("starting", "warn");
     case "error":
       return status("error", "danger");
+    case "waiting":
+      return status("waiting", "warn");
     default:
       return status(server.status, "off");
   }

@@ -108,6 +108,109 @@ is an encrypted file (`mcp-secrets`, ChaCha20-Poly1305 with a `0600` sibling key
 protocol views nor `Debug` output nor status messages include values. A secret is deleted when it
 is removed from a server or the server itself is removed.
 
+Values leave a machine only end-to-end encrypted, and only to the account's own computers you
+confirmed (sync, below); rein-connect stores ciphertext it has no key for. ADR-037's "secrets never
+leave the machine" now reads that way.
+
+## Sync between your machines
+
+With the account's **Sync skills and MCP servers** switch on (Settings → Account, ADR-135), every
+server you add, change, switch or remove on one computer reaches your other computers within
+seconds, its secret values included (ADR-136). Each computer runs its own copy: a synced server
+is not a share.
+
+- **What syncs.** The definition: name, transport (command, arguments, working directory, URL),
+  the *names* of its environment variables and headers, tags, and the on/off matrix (by harness,
+  and by machine where you set one). rein-connect stores it sealed with its own key, as it does a
+  skill, and reads it to decide a push. Every change is a new revision and its own edit;
+  rein-connect stores a push only when it is newer than what it has, so when two computers change
+  the same server (even only its token) one change wins and the other is kept as a conflict.
+- **Secret values.** A computer that holds a server's values seals them once for each computer
+  it trusts, to that computer's daemon key (the X25519 key its Noise transport already uses), with
+  its own key as the sender. The packet is bound to the account, the server, the revision, version
+  and edit, the sender and the recipient. rein-connect stores one packet per server and recipient
+  and can neither open nor forge one. On arrival the values go into this computer's keychain (or
+  the encrypted `mcp-secrets` file), never into `mcp.db`, a log or the app.
+- **Confirm a new computer, on both computers.** A computer gets no secret value until you
+  confirm it on one of your computers that already has them, and accept that computer on it. The
+  MCP page there asks **Send MCP secrets to <computer>?** and shows that computer's key
+  fingerprint (five groups of four characters); the new computer shows its own fingerprint on its
+  MCP page. Send only if the two match. The new computer then asks **Accept MCP secrets from
+  <computer>?** with that computer's fingerprint, which it shows on its own page; accept only if
+  they match. Either computer may go first: the other one asks once it hears. Only the rein app on
+  that computer can answer, not a phone or the web app. **Not this computer** declines, and the
+  question does not come back. Computers still waiting for approval (Settings → Devices) are never
+  sent anything.
+- **Whom a computer trusts: only what you confirmed on it.** A computer sends secret values only
+  to computers you confirmed on it, for the key you compared, and takes servers, values and
+  removals only from those. There is no exception: not for a brand-new computer, not for the
+  first computer that says it confirmed it, not for a computer that synced before. A computer
+  saying "I confirmed you" only makes the other ask you. Nothing a computer says about a third one
+  counts, and nothing is passed on; never trust because rein-connect lists a computer. A computer
+  you declined, or whose key changed since you confirmed it, stays untrusted until you confirm it
+  again there (it is asked about again, marked as a changed key).
+- **Changes reach a computer through a computer both trust.** When A and C are confirmed on each
+  other and B on A only, a change B makes is sealed to A; A applies it and seals it again for C,
+  which takes it from A. If A is offline, C keeps running what it has and its page says **Waiting
+  for secrets — needs A online**. To remove that dependence, confirm C on B: C then asks **Accept
+  MCP secrets from B?**, and once you accept there too, B's changes reach C directly. Each computer
+  tells rein-connect exactly whose packets it opens (a computer with nobody confirmed on it opens
+  nobody's), so a packet it couldn't open never stands in for one it can; that list only decides
+  what rein-connect keeps. When the list changes, the computer says so at once and rein-connect
+  wakes your other computers, so the one it now opens sends what it lacks within seconds.
+- **What a waiting computer says.** The sync card names what the account lacks: **confirm this
+  computer on one of your others** (or **accept this computer on <computer>** when you confirmed
+  that one here) when no computer confirmed it yet. Each waiting server names what will bring the
+  secrets for the very revision it waits on, from the computer that wrote it (another one with a
+  packet for it may not have applied it, so it is not named): **accept <computer>
+  on this computer** when one confirmed it and you have not accepted it here; **needs <computer>
+  online** when it is confirmed on both sides; **accept this computer on <computer>** when this
+  computer is not confirmed there yet. When no computer is known to hold it, the server says only
+  that it waits.
+- **Waiting for secrets.** A computer runs another computer's definition only once it has opened
+  the packet for exactly that revision and edit. Until then the server is listed with the status
+  *Waiting for secrets* and does not run, and its switches are off limits; an update that waits
+  leaves the version this computer has running. A removal is sealed the same way: a server is
+  removed only when one of your computers removed it, never because rein-connect says so. A
+  computer never applies a revision older than, or equal to, the one it holds.
+- **Held back.** A server one of whose values is missing on this computer, whose values are too
+  large to seal (48 KiB per server at most; larger ones are refused when saved), or whose command,
+  arguments or URL are too large for one request to rein-connect, does not go out, even before any
+  other computer is confirmed; the page says which of these it is, and the rest of the sync goes
+  on. It syncs again once you enter its values or shorten it. A computer with more to send than fits one
+  request (its first sync, or a server sent to many computers) sends it in several, each answered
+  on its own: a server's definition first, its encrypted values in the requests after it; if one
+  fails, what went before it stays sent.
+- **Conflicts are kept.** If another computer changed a server first, its change is used and
+  yours is kept on this computer, with its values, until you choose *Keep this computer's*, *Use
+  the synced one* or *Keep both* on the MCP page. Two computers that each had a server with the
+  same name before syncing are joined only when the definition and the values are the same;
+  otherwise both are kept, each computer runs its own, and the page asks. Whatever you choose, the
+  replacement is written before the original goes, and share grants move with it. Values that
+  arrive by sync are written under keychain entries of their own and swapped in with the server,
+  so a keychain that fails halfway never leaves a server with old and new values mixed. The
+  server runs with the new values as soon as they are swapped in; old values the keychain will
+  not delete right away are deleted at the next sync or start. The server starts with the values
+  just written, not read back from the keychain, so a keychain that fails a read at that moment
+  doesn't leave it stopped.
+- **A computer's key changes** (a reinstall that kept the device): packets sealed to or by its old
+  key stop counting and are no longer served (each packet carries the key it was sealed with), so
+  it lacks those values again, and the computers that confirmed the old key ask you about the new
+  fingerprint, marked as a changed key; once confirmed, they exchange secrets with it again.
+- **Removing a computer.** Revoking a computer in Settings → Devices deletes every packet sealed
+  to or by it, and every "I confirmed you" it sent or was sent, in the same transaction. It cannot
+  take back values that computer already opened: if a device is lost, rotate the tokens themselves
+  at their providers, then update them here.
+- **Sync off, another account.** With the switch off nothing is sent or applied, and each
+  computer keeps its servers. Signing in again to the same account keeps what this computer has.
+  Signing in to another account first removes the servers (and their secret values) that came
+  from the previous account; that account then gets only this computer's own servers.
+- **An older rein-connect.** One without MCP sync answers 404; the MCP page says it needs the
+  update, and servers keep working on each computer.
+- **Sharing stays for one-machine servers.** A stdio server whose command exists on one computer
+  only can be switched off for the others (the machine switch, which syncs) and shared from the
+  computer that runs it.
+
 ## Cross-machine sharing
 
 A server can be shared with another machine with `Share { name, to_machine, policy }`. The policy

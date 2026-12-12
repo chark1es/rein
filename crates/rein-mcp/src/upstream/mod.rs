@@ -584,6 +584,15 @@ impl UpstreamManager {
             .and_then(|entry| entry.config.machine().cloned())
     }
 
+    /// The configuration a server runs with now, values included.
+    pub async fn config(&self, name: &str) -> Option<UpstreamConfig> {
+        self.entries
+            .read()
+            .await
+            .get(name)
+            .map(|entry| entry.config.clone())
+    }
+
     /// The transport kind (`stdio`, `http`, `sse`, `remote`).
     pub async fn transport_kind(&self, name: &str) -> Option<&'static str> {
         self.entries

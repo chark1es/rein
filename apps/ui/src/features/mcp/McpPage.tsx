@@ -55,6 +55,13 @@ import {
   McpToolsDialog,
 } from "./McpDialogs";
 import {
+  McpConfirmMachines,
+  McpSyncConflicts,
+  McpSyncLine,
+  McpWaitingBanner,
+  syncNote,
+} from "./McpSync";
+import {
   ensureMcpEvents,
   loadMcpServers,
   localHostId,
@@ -159,12 +166,14 @@ function matrixRows(server: McpServerView): MatrixRow[] {
       target: "harness",
       delivery: deliveryLabel(harness),
       enabled,
-      note: enabled
-        ? server.tool_count > 0
-          ? i18n.t("library:mcp.tools", { count: server.tool_count })
-          : i18n.t("library:mcp.where.ready")
-        : i18n.t("common:off"),
-      tone: enabled ? "ok" : "off",
+      note: !enabled
+        ? i18n.t("common:off")
+        : server.status === "waiting"
+          ? i18n.t("library:mcp.status.waiting")
+          : server.tool_count > 0
+            ? i18n.t("library:mcp.tools", { count: server.tool_count })
+            : i18n.t("library:mcp.where.ready"),
+      tone: !enabled ? "off" : server.status === "waiting" ? "warn" : "ok",
       busy: false,
       onToggle: () => undefined,
     });
@@ -331,14 +340,18 @@ function CredentialField({ server }: { server: McpServerView }) {
     <div className="q-field">
       <div className="lab">
         <div className="t">{t("mcp.credential.title")}</div>
-        <div className="s">{t("mcp.credential.hint")}</div>
+        <div className="s">
+          {server.sync ? t("mcp.credential.syncedHint") : t("mcp.credential.hint")}
+        </div>
       </div>
       <div className="ctl">
         {keys.length > 0 ? (
           <>
             <span className="q-secret">
               <KeyRoundIcon className="q-icon s14" aria-hidden />{" "}
-              {t("mcp.credential.storedOn", { host: remoteHost ?? hostName })}
+              {server.sync?.waiting && server.status === "waiting"
+                ? t("mcp.credential.notHereYet")
+                : t("mcp.credential.storedOn", { host: remoteHost ?? hostName })}
             </span>
             <span className="q-faint ms-auto" style={{ fontSize: 12 }}>
               {t(env ? "mcp.credential.env" : "mcp.credential.headers", { count: keys.length })}
@@ -594,6 +607,9 @@ function ServerList({
             style={BANNER_STYLE}
             onRetry={() => void loadMcpServers({ force: true })}
           />
+          <McpSyncLine />
+          <McpConfirmMachines />
+          <McpSyncConflicts />
 
           {loading && servers.length === 0 ? (
             <LoadingState label={t("mcp.loading")} bodyClassName="q-list">
@@ -803,8 +819,11 @@ export function McpPage() {
       ...row,
       hostName: host?.name ?? row.hostId,
       enabled,
-      busy: Boolean(pending[pendingKey]),
+      // A synced server waiting for its secrets is not here yet: its
+      // switches have nothing to change until it is (ADR-136).
+      busy: Boolean(pending[pendingKey]) || server.status === "waiting",
       onToggle: () => {
+        if (server.status === "waiting") return;
         if (machineRow) {
           void setMcpEnabled(server.name, { machine: row.hostId }, !enabled);
         } else {
@@ -820,6 +839,9 @@ export function McpPage() {
         <div className="q-page">
           <div className="q-form wide">
             {errorBanner}
+            {isPhone ? null : <McpSyncLine />}
+            {isPhone ? null : <McpConfirmMachines />}
+            {isPhone ? null : <McpSyncConflicts />}
 
             {isPhone ? (
               <button
@@ -842,6 +864,12 @@ export function McpPage() {
                   <span>{t("mcp.tools", { count: server.tool_count })}</span>
                   <span>·</span>
                   <span>{checkedLabel(checkedAt, now)}</span>
+                  {syncNote(server) ? (
+                    <>
+                      <span>·</span>
+                      <span>{syncNote(server)}</span>
+                    </>
+                  ) : null}
                   {refreshing ? <RefreshCwIcon className="q-icon s14 q-faint" aria-hidden /> : null}
                 </div>
               </div>
@@ -849,53 +877,58 @@ export function McpPage() {
               <span className="flex h-7 items-center">
                 <Health server={server} />
               </span>
-              <div className="hidden items-center gap-2 sm:flex">
-                <Button variant="secondary" onClick={() => setToolsServer(server)}>
-                  <RefreshCwIcon className="q-icon s14" aria-hidden /> {t("mcp.test")}
-                </Button>
-                <Button
-                  variant="secondary"
-                  onClick={() => {
-                    setEditing(server);
-                    setAddOpen(true);
-                  }}
-                >
-                  {t("common:edit")}
-                </Button>
-              </div>
-              <Menu>
-                <MenuTrigger className="q-ibtn" aria-label={t("mcp.actions")}>
-                  <MoreHorizontalIcon className="q-icon" aria-hidden />
-                </MenuTrigger>
-                <MenuContent align="end" className="w-48">
-                  <MenuItem icon={<WrenchIcon />} onSelect={() => setToolsServer(server)}>
-                    {t("mcp.menu.tools")}
-                  </MenuItem>
-                  <MenuItem
-                    icon={<PencilIcon />}
-                    onSelect={() => {
-                      setEditing(server);
-                      setAddOpen(true);
-                    }}
-                  >
-                    {t("mcp.menu.edit")}
-                  </MenuItem>
-                  {server.runs_on ? null : (
-                    <MenuItem icon={<Share2Icon />} onSelect={() => setShareServer(server)}>
-                      {t("mcp.menu.share")}
-                    </MenuItem>
-                  )}
-                  <MenuSeparator />
-                  <MenuItem
-                    icon={<Trash2Icon />}
-                    destructive
-                    onSelect={() => setRemoveServer(server)}
-                  >
-                    {t("mcp.menu.remove")}
-                  </MenuItem>
-                </MenuContent>
-              </Menu>
+              {server.status === "waiting" ? null : (
+                <>
+                  <div className="hidden items-center gap-2 sm:flex">
+                    <Button variant="secondary" onClick={() => setToolsServer(server)}>
+                      <RefreshCwIcon className="q-icon s14" aria-hidden /> {t("mcp.test")}
+                    </Button>
+                    <Button
+                      variant="secondary"
+                      onClick={() => {
+                        setEditing(server);
+                        setAddOpen(true);
+                      }}
+                    >
+                      {t("common:edit")}
+                    </Button>
+                  </div>
+                  <Menu>
+                    <MenuTrigger className="q-ibtn" aria-label={t("mcp.actions")}>
+                      <MoreHorizontalIcon className="q-icon" aria-hidden />
+                    </MenuTrigger>
+                    <MenuContent align="end" className="w-48">
+                      <MenuItem icon={<WrenchIcon />} onSelect={() => setToolsServer(server)}>
+                        {t("mcp.menu.tools")}
+                      </MenuItem>
+                      <MenuItem
+                        icon={<PencilIcon />}
+                        onSelect={() => {
+                          setEditing(server);
+                          setAddOpen(true);
+                        }}
+                      >
+                        {t("mcp.menu.edit")}
+                      </MenuItem>
+                      {server.runs_on ? null : (
+                        <MenuItem icon={<Share2Icon />} onSelect={() => setShareServer(server)}>
+                          {t("mcp.menu.share")}
+                        </MenuItem>
+                      )}
+                      <MenuSeparator />
+                      <MenuItem
+                        icon={<Trash2Icon />}
+                        destructive
+                        onSelect={() => setRemoveServer(server)}
+                      >
+                        {t("mcp.menu.remove")}
+                      </MenuItem>
+                    </MenuContent>
+                  </Menu>
+                </>
+              )}
             </div>
+            <McpWaitingBanner server={server} />
 
             {isPhone ? (
               <div className="mb-3 flex gap-2">

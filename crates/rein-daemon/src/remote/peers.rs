@@ -231,6 +231,7 @@ mod tests {
                 ),
             ],
             waiting: Vec::new(),
+            pending_approval: Vec::new(),
             require_device_approval: false,
             library_sync: Some(true),
             library_sync_revision: Some(0),
@@ -279,6 +280,7 @@ mod tests {
                 })
                 .collect(),
             waiting: Vec::new(),
+            pending_approval: Vec::new(),
             require_device_approval: false,
             library_sync: Some(true),
             library_sync_revision: Some(0),

@@ -3,4 +3,4 @@
 /**
  * Runtime state of one upstream server, as far as the hub knows it.
  */
-export type McpServerStatusKind = "disabled" | "stopped" | "starting" | "ready" | "error" | "remote";
+export type McpServerStatusKind = "disabled" | "stopped" | "starting" | "ready" | "error" | "remote" | "waiting";

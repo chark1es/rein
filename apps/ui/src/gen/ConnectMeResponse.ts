@@ -23,6 +23,13 @@ devices: Array<ConnectDevice>,
  */
 waiting?: Array<DeviceApproval>, 
 /**
+ * Ids (no codes) of the account's devices still waiting for approval
+ * (ADR-121), for every caller that is already in, so a computer can
+ * leave them out of what it trusts: MCP sync never seals a secret to a
+ * device nobody approved (ADR-136). Absent from older relays.
+ */
+pending_approval?: Array<string>, 
+/**
  * Whether the account asks for new devices to be approved by an
  * existing one (ADR-121). Absent (false) from older relays.
  */

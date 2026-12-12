@@ -41,6 +41,9 @@ import type {
   McpRequest,
   McpServerInput,
   McpServerView,
+  McpSyncConflict,
+  McpSyncMachine,
+  McpSyncStatus,
   McpTestCallResult,
   McpToolInfo,
   McpTransportView,
@@ -1147,6 +1150,26 @@ function buildMcpServers(): McpServerView[] {
       runs_on: null,
       shared_to: [],
       imported_from: "user",
+      sync: { from_machine: "orion", waiting: false, held_back: false },
+    }),
+    // Synced from another computer; its secrets have not arrived yet
+    // (ADR-136), so it does not run here.
+    mcpServer({
+      name: "notion",
+      transport: {
+        type: "http",
+        url: "https://mcp.notion.test/mcp",
+        header_keys: ["Authorization"],
+      },
+      tags: ["docs"],
+      enabled: { by_harness: [], by_machine: [] },
+      status: "waiting",
+      tool_count: 0,
+      last_error: null,
+      runs_on: null,
+      shared_to: [],
+      imported_from: null,
+      sync: { from_machine: "orion", waiting: true, held_back: false },
     }),
     mcpServer({
       name: "postgres-dev",
@@ -2332,6 +2355,27 @@ class MockDaemon {
     this.failLists = scenario === "error" && this.attempt > 0;
     this.failThread = scenario === "error";
     this.holdLists = scenario === "loading";
+    // A computer just signed in that nobody confirmed for MCP secrets yet
+    // (ADR-136): its synced servers wait and it asks about nobody.
+    if (scenario === "mcp-new-computer") {
+      this.mcpNewComputer = true;
+      this.mcpSyncAsks = [];
+      this.mcpSyncConflicts = [];
+    }
+    // orion confirmed this new computer; the person has not accepted orion
+    // here yet, so its synced server still waits (ADR-136, both sides).
+    if (scenario === "mcp-accept-computer") {
+      this.mcpSyncAsks = [
+        {
+          device_id: "dev_mock_orion",
+          name: "orion",
+          fingerprint: "A41D 0E77 5C2B 93F0 18D6",
+          ask: "accept",
+          key_changed: false,
+        },
+      ];
+      this.mcpSyncConflicts = [];
+    }
     this.blobs.set(DEMO_IMAGE_ID, {
       bytes: DEMO_IMAGE_BYTES,
       name: DEMO_IMAGE_NAME,
@@ -3645,7 +3689,7 @@ class MockDaemon {
         return;
       }
       case "mcp_list": {
-        this.ok(frame.id, { type: "mcp_servers", servers: this.mcpServers });
+        this.ok(frame.id, { type: "mcp_servers", servers: this.mcpViews() });
         return;
       }
       case "mcp_remove": {
@@ -4468,8 +4512,68 @@ class MockDaemon {
   // MCP
   // -------------------------------------------------------------------------
 
+  private mcpSyncConflicts: McpSyncConflict[] = [
+    {
+      id: "name_srv_sentry",
+      server: "sentry",
+      kind: "same_name",
+      mine: { type: "http", url: "http://127.0.0.1:8933/mcp", header_keys: [] },
+      theirs: { type: "http", url: "https://mcp.sentry.test/mcp", header_keys: ["Authorization"] },
+      at: iso(-HOUR),
+    },
+  ];
+
+  /** This computer waits to be confirmed for MCP secrets (ADR-136). */
+  private mcpNewComputer = false;
+
+  /** Computers asking for this one's MCP secrets, or that confirmed it (ADR-136). */
+  private mcpSyncAsks: McpSyncMachine[] = [
+    {
+      device_id: "dev_mock_studio",
+      name: "studio-mini",
+      fingerprint: "7C1E 40A9 D35B 8F02 6E7D",
+      ask: "send",
+      key_changed: false,
+    },
+  ];
+
+  private mcpSyncStatus(): McpSyncStatus {
+    const accepting = this.mcpSyncAsks.some((ask) => ask.ask === "accept");
+    return {
+      state: "synced",
+      last_sync: iso(-120_000),
+      message: null,
+      waiting: this.mcpServers.filter((server) => server.sync?.waiting).length,
+      conflicts: this.mcpSyncConflicts,
+      fingerprint: "3F2A 91C0 7BDE 1144 09AF",
+      awaiting_confirmation: this.mcpNewComputer,
+      // The synced server from orion waits on orion: accepted here, it is
+      // offline; not accepted yet, accepting it here is what helps (ADR-136).
+      waiting_on: this.mcpNewComputer || accepting ? [] : ["orion"],
+      accept_here: accepting ? ["orion"] : [],
+      confirm_on: [],
+      confirm: this.mcpSyncAsks,
+    };
+  }
+
   private sortedMcp(): McpServerView[] {
-    return [...this.mcpServers].sort((left, right) => left.name.localeCompare(right.name));
+    return this.mcpViews().sort((left, right) => left.name.localeCompare(right.name));
+  }
+
+  /**
+   * The servers as the page sees them: a waiting one says what its revision
+   * waits on (orion holds it), like the daemon (review round 8).
+   */
+  private mcpViews(): McpServerView[] {
+    const accepting = this.mcpSyncAsks.some((ask) => ask.ask === "accept");
+    const wait = {
+      accept_here: accepting ? ["orion"] : [],
+      confirm_on: this.mcpNewComputer && !accepting ? ["orion"] : [],
+      waiting_on: this.mcpNewComputer || accepting ? [] : ["orion"],
+    };
+    return this.mcpServers.map((server) =>
+      server.sync?.waiting ? { ...server, sync: { ...server.sync, wait } } : server,
+    );
   }
 
   // -------------------------------------------------------------------------
@@ -4496,6 +4600,22 @@ class MockDaemon {
     switch (request.type) {
       case "list_servers": {
         this.ok(id, { type: "mcp_servers", servers: this.sortedMcp() });
+        return;
+      }
+      case "sync_status": {
+        this.ok(id, { type: "mcp_sync_status", status: this.mcpSyncStatus() });
+        return;
+      }
+      case "confirm_sync_machine": {
+        this.mcpSyncAsks = this.mcpSyncAsks.filter((ask) => ask.device_id !== request.device_id);
+        this.ok(id, { type: "mcp_sync_status", status: this.mcpSyncStatus() });
+        return;
+      }
+      case "resolve_sync": {
+        this.mcpSyncConflicts = this.mcpSyncConflicts.filter(
+          (conflict) => conflict.id !== request.conflict_id,
+        );
+        this.ok(id, { type: "mcp_sync_status", status: this.mcpSyncStatus() });
         return;
       }
       case "upsert": {

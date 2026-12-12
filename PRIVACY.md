@@ -70,6 +70,18 @@ If you sign in to the rein service, the relay keeps the following:
 - **Skills you sync.** If you sync skills between computers, we store each
   skill's name, description and version, and its contents encrypted at rest.
   Your computer scans skills for secrets and refuses to upload any it finds.
+- **MCP servers you sync.** If you sync MCP servers between computers, we store
+  each server's name and settings (command, address, the names of its variables
+  and headers, which tools it is on for) encrypted at rest. Its secret values,
+  such as tokens, are encrypted by your computer to each of your other
+  computers that you confirmed, before they leave it; we store that ciphertext
+  (with the public keys of the computers it was encrypted by and for), and the
+  note each computer sends to a computer you confirmed on it ("I confirmed
+  you", which only makes that computer ask you), but have no key to read or
+  forge either. We can see which of
+  your computers sent such a note to which, and when, and which of your
+  computers each one takes encrypted values from, but not what a note says.
+  Removing a computer deletes what was encrypted for it or by it.
 - **Sign-in tokens.** We keep the refresh token from the sign-in service,
   encrypted at rest, so we can sign you out of it when you sign out of rein.
 

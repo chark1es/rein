@@ -98,58 +98,9 @@ enum PullStop {
     Failed(SkillError),
 }
 
-/// The account's sync switch as the daemon knows it (ADR-135), for the
-/// Connect session all sync state belongs to now. Another session starts
-/// it over ([`Self::reset`]): nothing one session said counts for another.
-#[derive(Clone, Debug, Default)]
-struct LibrarySyncView {
-    /// The session ([`SkillSyncApi::session`]) the daemon's sync state
-    /// belongs to; `None` while signed out.
-    session: Option<String>,
-    /// `None` until the daemon asked or was told, or after connect refused.
-    on: Option<bool>,
-    /// The newest switch revision the daemon has seen (rein-connect's,
-    /// growing with every write of the switch). A notice or answer older
-    /// than it is ignored.
-    revision: Option<i64>,
-    /// Moves whenever what the daemon knows of the switch changes, and
-    /// with every new session.
-    epoch: u64,
-}
-
-impl LibrarySyncView {
-    /// Takes what rein-connect said, unless it is older than what is
-    /// known. Returns whether anything changed.
-    fn accept(&mut self, switch: sync::LibrarySwitch) -> bool {
-        if let (Some(known), Some(said)) = (self.revision, switch.revision)
-            && said < known
-        {
-            return false;
-        }
-        if self.on == Some(switch.on) && self.revision == switch.revision {
-            return false;
-        }
-        self.on = Some(switch.on);
-        self.revision = switch.revision.or(self.revision);
-        self.epoch += 1;
-        true
-    }
-
-    /// Makes this the view of `session`, knowing nothing of its switch
-    /// yet. The epoch moves, so nothing a sync of the last session still
-    /// holds counts.
-    fn reset(&mut self, session: Option<String>) {
-        self.session = session;
-        self.on = None;
-        self.revision = None;
-        self.epoch += 1;
-    }
-
-    /// Whether this is the view of `session`.
-    fn is_of(&self, session: &str) -> bool {
-        self.session.as_deref() == Some(session)
-    }
-}
+/// The account's sync switch as the daemon knows it (ADR-135), shared
+/// with MCP sync (ADR-136).
+use rein_protocol::library_sync::LibrarySyncView;
 
 /// The skill service held in daemon `AppState`.
 pub struct SkillsService {
@@ -334,10 +285,7 @@ impl SkillsService {
             sync_gate: tokio::sync::Mutex::new(()),
             sync_wake: Notify::new(),
             pull_wake: Notify::new(),
-            library_sync: Mutex::new(LibrarySyncView {
-                session,
-                ..LibrarySyncView::default()
-            }),
+            library_sync: Mutex::new(LibrarySyncView::of(session)),
             npx: Mutex::new(None),
             content_keys: Mutex::new(HashMap::new()),
             exec_bits: model::EXEC_BITS,
@@ -1684,16 +1632,13 @@ impl SkillsService {
     /// Whether the switch is known on and has not moved since `epoch`
     /// (nor has the session: a new one moves the epoch too).
     fn library_sync_unchanged(&self, epoch: u64) -> bool {
-        let view = self.library_sync_view();
-        view.epoch == epoch && view.on == Some(true)
+        self.library_sync_view().unchanged_since(epoch)
     }
 
     /// Connect refused a sync as off: what the daemon knew is stale, and
     /// the switch is unknown until it is read again.
     fn library_sync_refused(&self) {
-        let mut view = self.library_sync_view();
-        view.on = None;
-        view.epoch += 1;
+        self.library_sync_view().refused();
     }
 
     /// Asks connect for the account's sync switch now, as `session`, and

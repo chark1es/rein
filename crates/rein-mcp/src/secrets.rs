@@ -65,6 +65,16 @@ impl MemorySecretStore {
     pub fn new() -> Self {
         Self::default()
     }
+
+    /// Every value held (tests check what is left behind).
+    pub fn values(&self) -> Vec<String> {
+        self.values
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .values()
+            .cloned()
+            .collect()
+    }
 }
 
 impl SecretStore for MemorySecretStore {
