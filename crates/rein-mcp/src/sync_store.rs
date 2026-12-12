@@ -19,7 +19,8 @@
 //! - `mcp_sync_confirmers`: the machines that said they confirmed this one
 //!   (a direct statement, opened with their key), per account, and which of
 //!   them is its first confirmer (`bootstrap`).
-//! - `mcp_sync_replace`: replaces in progress, finished or undone at start.
+//! - `mcp_sync_loose`: secret references a sync write in progress may leave
+//!   behind; the ones no registry row references are deleted at start.
 //! - `mcp_sync_state`: the Connect session and account all of it belongs
 //!   to, and the pull cursor.
 //!
@@ -193,15 +194,16 @@ const OWNER: &str = "owner";
 const SCHEMA: &str = "schema";
 /// The shape of the tables below. State from another shape (a build of
 /// this feature before it was released) is dropped, never adopted.
-const SCHEMA_VERSION: &str = "11";
+const SCHEMA_VERSION: &str = "12";
 const ACCOUNT: &str = "account";
 /// Every table sync has had, current or not: all are dropped when the
 /// shape changes.
-const TABLES: [&str; 9] = [
+const TABLES: [&str; 10] = [
     "mcp_sync_meta",
     "mcp_sync_pending",
     "mcp_sync_conflicts",
     "mcp_sync_state",
+    "mcp_sync_loose",
     "mcp_sync_replace",
     "mcp_sync_trust",
     "mcp_sync_confirmers",
@@ -278,10 +280,8 @@ impl SyncStore {
                 bootstrap INTEGER NOT NULL DEFAULT 0,\
                 PRIMARY KEY (account, device_id)\
             )",
-            "CREATE TABLE IF NOT EXISTS mcp_sync_replace (\
-                old_id TEXT PRIMARY KEY NOT NULL,\
-                old TEXT NOT NULL,\
-                new TEXT NOT NULL\
+            "CREATE TABLE IF NOT EXISTS mcp_sync_loose (\
+                secret_id TEXT PRIMARY KEY NOT NULL\
             )",
         ] {
             sqlx::query(statement).execute(&pool).await?;
@@ -829,45 +829,36 @@ impl SyncStore {
         Ok(())
     }
 
-    /// Journals a replace before it starts ([`crate::hub::McpHub::replace_synced`]).
-    pub async fn put_replace(
-        &self,
-        old: &ServerRecord,
-        new: &ServerRecord,
-    ) -> Result<(), RegistryError> {
-        sqlx::query(
-            "INSERT INTO mcp_sync_replace (old_id, old, new) VALUES (?, ?, ?) \
-             ON CONFLICT(old_id) DO UPDATE SET old = excluded.old, new = excluded.new",
-        )
-        .bind(&old.id)
-        .bind(serde_json::to_string(old)?)
-        .bind(serde_json::to_string(new)?)
-        .execute(&self.pool)
-        .await?;
+    /// Records secret references a sync write is about to leave behind
+    /// either way (the values it writes ahead under new references, and the
+    /// ones the server held before), before it writes anything: whichever
+    /// the registry does not reference after a crash is deleted at the next
+    /// start ([`Self::loose`]).
+    pub async fn put_loose(&self, ids: &[String]) -> Result<(), RegistryError> {
+        for id in ids {
+            sqlx::query("INSERT INTO mcp_sync_loose (secret_id) VALUES (?) ON CONFLICT DO NOTHING")
+                .bind(id)
+                .execute(&self.pool)
+                .await?;
+        }
         Ok(())
     }
 
-    /// Replaces journalled and not known to have finished: (old, new).
-    pub async fn replaces(&self) -> Result<Vec<(ServerRecord, ServerRecord)>, RegistryError> {
-        let rows = sqlx::query("SELECT old, new FROM mcp_sync_replace")
+    /// Secret references recorded by [`Self::put_loose`] and not settled yet.
+    pub async fn loose(&self) -> Result<Vec<String>, RegistryError> {
+        Ok(sqlx::query_scalar("SELECT secret_id FROM mcp_sync_loose")
             .fetch_all(&self.pool)
-            .await?;
-        rows.iter()
-            .map(|row| {
-                Ok((
-                    serde_json::from_str(&row.try_get::<String, _>("old")?)?,
-                    serde_json::from_str(&row.try_get::<String, _>("new")?)?,
-                ))
-            })
-            .collect()
+            .await?)
     }
 
-    /// A journalled replace finished (or was undone).
-    pub async fn remove_replace(&self, old_id: &str) -> Result<(), RegistryError> {
-        sqlx::query("DELETE FROM mcp_sync_replace WHERE old_id = ?")
-            .bind(old_id)
-            .execute(&self.pool)
-            .await?;
+    /// The sync write that recorded these references finished.
+    pub async fn remove_loose(&self, ids: &[String]) -> Result<(), RegistryError> {
+        for id in ids {
+            sqlx::query("DELETE FROM mcp_sync_loose WHERE secret_id = ?")
+                .bind(id)
+                .execute(&self.pool)
+                .await?;
+        }
         Ok(())
     }
 

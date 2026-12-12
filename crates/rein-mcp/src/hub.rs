@@ -454,7 +454,10 @@ impl McpHub {
     }
 
     /// Writes the secret values a server sync brings names (keyed `env/NAME`
-    /// or `header/NAME`), the first step of applying it: the caller then
+    /// or `header/NAME`) under the references `record` names, which sync
+    /// makes new for every write so the values a server runs with are never
+    /// overwritten in place (ADR-136): the first step of applying it. The
+    /// caller then
     /// commits the registry row together with its sync row
     /// ([`crate::sync_store::SyncStore::commit_record`]) and calls
     /// [`Self::synced_committed`]. A value the record names and `values`
@@ -861,7 +864,7 @@ impl McpHub {
             ServerRecord {
                 id: existing.id.clone(),
                 name: name.clone(),
-                transport: self.build_transport(&existing.id, &input.transport)?,
+                transport: self.build_transport(&existing.id, &input.transport, Some(existing))?,
                 tags: input.tags.clone(),
                 enabled: input.enabled.clone(),
                 imported_from: existing.imported_from.clone(),
@@ -870,7 +873,7 @@ impl McpHub {
             }
         } else {
             let id = format!("srv_{}", uuid::Uuid::now_v7());
-            let transport = self.build_transport(&id, &input.transport)?;
+            let transport = self.build_transport(&id, &input.transport, None)?;
             ServerRecord {
                 id,
                 name: name.clone(),
@@ -896,11 +899,22 @@ impl McpHub {
         Ok(self.annotated(view).await)
     }
 
+    /// The stored transport for `input`; a secret given no value keeps the
+    /// one `existing` holds under that name.
     fn build_transport(
         &self,
         server_id: &str,
         input: &McpTransportInput,
+        existing: Option<&ServerRecord>,
     ) -> Result<StoredTransport, HubError> {
+        let kind = match input {
+            McpTransportInput::Stdio { .. } => "env",
+            McpTransportInput::Http { .. } | McpTransportInput::Sse { .. } => "header",
+        };
+        let held = existing
+            .filter(|record| secret_kind(&record.transport) == kind)
+            .map(|record| record.transport.secrets())
+            .unwrap_or_default();
         Ok(match input {
             McpTransportInput::Stdio {
                 command,
@@ -915,16 +929,16 @@ impl McpHub {
                     command: command.clone(),
                     args: args.clone(),
                     cwd: cwd.clone(),
-                    env: self.store_secrets(server_id, "env", env),
+                    env: self.store_secrets(server_id, "env", env, &held),
                 }
             }
             McpTransportInput::Http { url, headers } => StoredTransport::Http {
                 url: required_url(url)?,
-                headers: self.store_secrets(server_id, "header", headers),
+                headers: self.store_secrets(server_id, "header", headers, &held),
             },
             McpTransportInput::Sse { url, headers } => StoredTransport::Sse {
                 url: required_url(url)?,
-                headers: self.store_secrets(server_id, "header", headers),
+                headers: self.store_secrets(server_id, "header", headers, &held),
             },
         })
     }
@@ -934,6 +948,7 @@ impl McpHub {
         server_id: &str,
         kind: &str,
         inputs: &[McpSecretInput],
+        held: &[&StoredSecret],
     ) -> Vec<StoredSecret> {
         let mut stored = BTreeMap::new();
         for input in inputs {
@@ -941,7 +956,7 @@ impl McpHub {
             if name.is_empty() {
                 continue;
             }
-            let reference = secret_id(server_id, kind, name);
+            let mut reference = secret_id(server_id, kind, name);
             match &input.value {
                 Some(value) if value.is_empty() => {
                     let _ = self.secrets.delete(&reference);
@@ -953,8 +968,13 @@ impl McpHub {
                     }
                 }
                 None => {
-                    // Keep the stored value when one exists. A missing value on
-                    // a new server is dropped rather than stored empty.
+                    // Keep the stored value when one exists, under the
+                    // reference it is held at (sync writes its own). A
+                    // missing value on a new server is dropped rather than
+                    // stored empty.
+                    if let Some(secret) = held.iter().find(|secret| secret.name == name) {
+                        reference.clone_from(&secret.secret_id);
+                    }
                     match self.secrets.get(&reference) {
                         Ok(Some(_)) => {}
                         Ok(None) => continue,

@@ -486,6 +486,9 @@ impl McpSyncApi for Api {
 struct Secrets {
     inner: MemorySecretStore,
     refuse_writes: std::sync::atomic::AtomicBool,
+    /// Writes taken before the store refuses the rest (a keychain that
+    /// fails partway); negative takes all.
+    writes_left: Mutex<i64>,
 }
 
 impl Secrets {
@@ -497,11 +500,24 @@ impl Secrets {
         self.refuse_writes
             .store(refuse, std::sync::atomic::Ordering::SeqCst);
     }
+
+    /// Takes `count` more writes, then refuses every one until called with
+    /// a negative count.
+    fn refuse_after(&self, count: i64) {
+        *self.writes_left.lock().unwrap() = count;
+    }
 }
 
 impl SecretStore for Secrets {
     fn put(&self, id: &str, value: &str) -> Result<(), rein_mcp::secrets::SecretError> {
-        if self.refuse_writes.load(std::sync::atomic::Ordering::SeqCst) {
+        let exhausted = {
+            let mut left = self.writes_left.lock().unwrap();
+            if *left > 0 {
+                *left -= 1;
+            }
+            *left == 0
+        };
+        if self.refuse_writes.load(std::sync::atomic::Ordering::SeqCst) || exhausted {
             return Err(rein_mcp::secrets::SecretError::Backend(
                 "the keychain refused the write".into(),
             ));
@@ -564,7 +580,10 @@ async fn machine_with(
             .await
             .unwrap(),
     );
-    let secrets = Arc::new(Secrets::default());
+    let secrets = Arc::new(Secrets {
+        writes_left: Mutex::new(-1),
+        ..Secrets::default()
+    });
     let hub = Arc::new(
         McpHub::open(
             HostId::new(format!("host_{device}")),
@@ -2086,7 +2105,9 @@ async fn keeping_this_computers_server_moves_its_shares_and_a_failed_write_loses
 
 /// Rule 4 (ADR-136): a replace a crash interrupted is finished or undone
 /// when sync starts again, so one of the two servers is always whole and
-/// no orphaned value stays behind.
+/// no orphaned value stays behind: both sides' references are recorded as
+/// loose before anything is written, and the ones no registry row
+/// references are deleted at start.
 #[tokio::test]
 async fn an_interrupted_replace_is_finished_or_undone_on_the_next_start() {
     let relay = relay();
@@ -2103,6 +2124,8 @@ async fn an_interrupted_replace_is_finished_or_undone_on_the_next_start() {
         Utc::now(),
     );
     let new_secret = new.transport.secrets()[0].secret_id.clone();
+    let old_secret = old.transport.secrets()[0].secret_id.clone();
+    let both = vec![new_secret.clone(), old_secret.clone()];
     let store = rein_mcp::sync_store::SyncStore::open(b.registry.pool())
         .await
         .unwrap();
@@ -2117,7 +2140,7 @@ async fn an_interrupted_replace_is_finished_or_undone_on_the_next_start() {
 
     // Crashed after writing the new value, before the registry step: the
     // original stays, the value written ahead goes.
-    store.put_replace(&old, &new).await.unwrap();
+    store.put_loose(&both).await.unwrap();
     b.secrets.put(&new_secret, &token("new")).unwrap();
     let _sync = reopen().await.unwrap();
     assert_eq!(
@@ -2126,11 +2149,11 @@ async fn an_interrupted_replace_is_finished_or_undone_on_the_next_start() {
     );
     assert_eq!(value_of(&b, "linear").await, Some(token("old")));
     assert_eq!(b.secrets.get(&new_secret).unwrap(), None);
-    assert!(store.replaces().await.unwrap().is_empty());
+    assert!(store.loose().await.unwrap().is_empty());
 
     // Crashed after the registry step, before the old value was deleted:
     // the new one stays, the old value goes.
-    store.put_replace(&old, &new).await.unwrap();
+    store.put_loose(&both).await.unwrap();
     b.secrets.put(&new_secret, &token("new")).unwrap();
     b.hub.registry().replace(&old.id, &new).await.unwrap();
     let _sync = reopen().await.unwrap();
@@ -2140,7 +2163,105 @@ async fn an_interrupted_replace_is_finished_or_undone_on_the_next_start() {
     );
     assert_eq!(value_of(&b, "linear").await, Some(token("new")));
     assert!(!b.secrets.values().contains(&token("old")));
-    assert!(store.replaces().await.unwrap().is_empty());
+    assert!(store.loose().await.unwrap().is_empty());
+}
+
+/// A server with two secret values, `TOKEN` and `OTHER`, both from `tag`.
+fn two_values(tag: &str) -> McpServerInput {
+    McpServerInput {
+        transport: McpTransportInput::Stdio {
+            command: "npx".into(),
+            args: Vec::new(),
+            cwd: None,
+            env: ["TOKEN", "OTHER"]
+                .into_iter()
+                .map(|name| McpSecretInput {
+                    name: name.into(),
+                    value: Some(token(&format!("{tag}-{name}"))),
+                })
+                .collect(),
+        },
+        ..server("github", "npx", None)
+    }
+}
+
+/// The values of every secret of the server named `name` on `machine`.
+async fn values_of(machine: &Machine, name: &str) -> Vec<Option<String>> {
+    let record = machine.hub.registry().get(name).await.unwrap().unwrap();
+    record
+        .transport
+        .secrets()
+        .iter()
+        .map(|secret| machine.secrets.get(&secret.secret_id).unwrap())
+        .collect()
+}
+
+/// Review round 5: credentials never mix. B runs github with two values;
+/// A rotates both. B's keychain takes the first write and refuses the
+/// second: B keeps running the old pair, whole, and nothing written ahead
+/// stays behind after a restart. Once the keychain works, B gets the new
+/// pair. Before, sync wrote into the references the server runs with: B ran
+/// with the new TOKEN and the old OTHER.
+#[tokio::test]
+async fn a_rotation_the_keychain_refuses_halfway_never_mixes_values() {
+    let relay = relay();
+    let a = machine(&relay, "dev-a").await;
+    let mut b = machine(&relay, "dev-b").await;
+    trust_all(&[&a, &b]).await;
+    a.hub.upsert(two_values("one")).await.unwrap();
+    a.sync.sync_now().await;
+    b.sync.sync_now().await;
+    let old = values_of(&b, "github").await;
+    assert_eq!(
+        old,
+        vec![Some(token("one-OTHER")), Some(token("one-TOKEN"))],
+        "env is kept sorted by name"
+    );
+
+    a.hub.upsert(two_values("two")).await.unwrap();
+    a.sync.sync_now().await;
+    b.secrets.refuse_after(1);
+    b.sync.sync_now().await;
+    assert_eq!(values_of(&b, "github").await, old, "the old pair, whole");
+    b.secrets.refuse_after(-1);
+    restart(&mut b).await;
+    let held = b.secrets.values();
+    assert!(
+        !held.contains(&token("two-OTHER")) && !held.contains(&token("two-TOKEN")),
+        "nothing written ahead stays"
+    );
+    b.sync.sync_now().await;
+    assert_eq!(
+        values_of(&b, "github").await,
+        vec![Some(token("two-OTHER")), Some(token("two-TOKEN"))]
+    );
+    // Only the pair in use is held: the old values went.
+    assert_eq!(b.secrets.values().len(), 2);
+
+    // Edited on B with the values kept: they stay, wherever sync put them.
+    b.hub
+        .upsert(McpServerInput {
+            tags: vec!["work".into()],
+            transport: McpTransportInput::Stdio {
+                command: "npx".into(),
+                args: Vec::new(),
+                cwd: None,
+                env: ["TOKEN", "OTHER"]
+                    .into_iter()
+                    .map(|name| McpSecretInput {
+                        name: name.into(),
+                        value: None,
+                    })
+                    .collect(),
+            },
+            ..two_values("unused")
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        values_of(&b, "github").await,
+        vec![Some(token("two-OTHER")), Some(token("two-TOKEN"))]
+    );
 }
 
 /// Rule 8 (ADR-136): a need nobody here can meet (a machine nobody

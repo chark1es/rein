@@ -1625,18 +1625,20 @@ impl McpSync {
     /// Writes `record` with its `values`, as sync's every write of a server
     /// does (applying another machine's change, a join, a conflict settled):
     ///
-    /// 1. the values go to the secret store;
-    /// 2. one transaction writes the registry row (in place of
-    ///    `commit.replaces`, moving its share grants) and every sync row
-    ///    change that goes with it: provenance, revision and edit, the rows,
-    ///    pending entries and conflicts it settles (ADR-136 rules 1 and 4);
-    /// 3. the values `previous` named that `record` does not are deleted and
-    ///    the server (re)starts.
+    /// 1. the values go to the secret store under references of their own,
+    ///    new for this write, so the values the server runs with now are
+    ///    never touched (review round 5);
+    /// 2. one transaction writes the registry row with those references (in
+    ///    place of `commit.replaces`, moving its share grants) and every sync
+    ///    row change that goes with it: provenance, revision and edit, the
+    ///    rows, pending entries and conflicts it settles (ADR-136 rules 1 and
+    ///    4);
+    /// 3. the values `previous` named are deleted and the server (re)starts.
     ///
-    /// A replace is journalled before step 1, so a crash anywhere leaves one
-    /// side whole: before the transaction the original stays and the values
-    /// written ahead go, after it the new one stays with everything it
-    /// settled and the old values go ([`Self::recover`]).
+    /// Before step 1 both sets of references are recorded as loose, so a
+    /// failure or crash anywhere leaves one side whole: before the
+    /// transaction the original stays and the values written ahead go, after
+    /// it the new one stays and the old values go ([`Self::recover`]).
     async fn apply_record(
         &self,
         previous: Option<&ServerRecord>,
@@ -1644,24 +1646,34 @@ impl McpSync {
         values: &BTreeMap<String, String>,
         commit: Commit,
     ) -> Result<(), HubError> {
-        let journalled = match (previous, commit.replaces.as_deref()) {
-            (Some(old), Some(replaces)) if old.id == replaces => Some(old),
-            _ => None,
-        };
-        if let Some(old) = journalled {
-            self.store.put_replace(old, record).await?;
+        let staged = format!("mcp/{}/sync-{}", record.id, uuid::Uuid::now_v7().simple());
+        let record = rekeyed(record, &record.id, Some(&staged));
+        let loose: Vec<String> = record
+            .transport
+            .secrets()
+            .into_iter()
+            .chain(
+                previous
+                    .map(|old| old.transport.secrets())
+                    .unwrap_or_default(),
+            )
+            .map(|secret| secret.secret_id.clone())
+            .collect();
+        self.store.put_loose(&loose).await?;
+        if let Err(error) = self.hub.stage_synced(&record, values) {
+            // Nothing references what was written ahead: it goes now, or at
+            // the next start.
+            let _ = self.recover().await;
+            return Err(error);
         }
-        self.hub.stage_synced(record, values)?;
-        self.store.commit_record(record, &commit).await?;
+        self.store.commit_record(&record, &commit).await?;
         if self.crashed() {
             return Err(HubError::Invalid(
                 "simulated crash after the registry commit".into(),
             ));
         }
-        self.hub.synced_committed(previous, record).await?;
-        if let Some(old) = journalled {
-            self.store.remove_replace(&old.id).await?;
-        }
+        self.hub.synced_committed(previous, &record).await?;
+        self.store.remove_loose(&loose).await?;
         Ok(())
     }
 
@@ -1674,21 +1686,25 @@ impl McpSync {
             .store(true, std::sync::atomic::Ordering::SeqCst);
     }
 
-    /// Finishes or undoes replaces a crash interrupted: when the new row is
-    /// in the registry (its sync rows, provenance and settled conflicts
-    /// committed with it) the old server's leftover values go; otherwise the
-    /// new one's values written ahead go and the old server stays as it
-    /// was. The caller holds the edit lock.
+    /// Deletes the values of loose references ([`SyncStore::put_loose`])
+    /// that no registry row references: what a sync write that failed or was
+    /// cut short by a crash left behind, on either side. The caller holds the
+    /// edit lock.
     async fn recover(&self) -> Result<(), SyncError> {
         let records = self.hub.registry().list().await?;
-        for (old, new) in self.store.replaces().await? {
-            if records.iter().any(|record| record.id == new.id) {
-                self.hub.forget_values(&old, &new.transport)?;
-            } else {
-                self.hub.forget_values(&new, &old.transport)?;
+        let referenced: BTreeSet<&str> = records
+            .iter()
+            .flat_map(|record| record.transport.secrets())
+            .map(|secret| secret.secret_id.as_str())
+            .collect();
+        let loose = self.store.loose().await?;
+        let secrets = self.hub.secrets();
+        for id in &loose {
+            if !referenced.contains(id.as_str()) {
+                secrets.delete(id)?;
             }
-            self.store.remove_replace(&old.id).await?;
         }
+        self.store.remove_loose(&loose).await?;
         Ok(())
     }
 
