@@ -9536,6 +9536,13 @@ confirmed on one of the person's computers that already holds them**, and after 
     is asked once the first's statement arrives. It is recorded (`told`, with the sender's own key)
     when a push answer shows rein-connect took it, and sent again otherwise (rein-connect keeps one
     per sender and recipient, so a repeat is harmless).
+    - *A statement that does not open yet is kept* (review round 8). rein-connect serves a
+      statement once, and its sender does not tell again. One that does not open with its sender's
+      key as listed now (this machine read the device list just before that machine's key changed,
+      or before it was listed) is kept (`mcp_sync_unopened`, the newest per sender, at most 64,
+      dropped on a new session, which pulls every statement again) and opened again once the
+      sender's listed key is another than the one it was tried with. What opens it is still only
+      the listed key, which the person compares before accepting.
   - **The trust rule (`derive_trust`): trust is local, with no exception.** A machine seals values
     and removals to, and opens packets and removals from, only machines the person confirmed *on
     it*, while rein-connect lists them with the confirmed key. Nothing else counts: not what another
@@ -9559,7 +9566,9 @@ confirmed on one of the person's computers that already holds them**, and after 
     and trusts it seals them again. So when A and C confirmed each other and B (confirmed with A
     on both sides, but not with C) rotates a token, B seals it to A, A applies it and seals it for C, and C
     opens it from A. A seals for C only what it applied, and it applied only what came from
-    machines confirmed on A. Each pull names whose packets the machine opens (`opens_from`: the
+    machines confirmed on A. A removal sealed for A is recorded there even when A never had the
+    server (review round 8), so A passes it on like any revision it applied: C may have had it
+    from a machine that is gone, with A now its only route to the remover. Each pull names whose packets the machine opens (`opens_from`: the
     machines confirmed on it); rein-connect stores a packet for it only from one of those, counts
     it as lacking the values until one of those sealed them, and tells each puller whether the
     recipient opens its packets (`opens_yours`). So a packet the machine cannot open never stands

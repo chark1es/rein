@@ -158,11 +158,14 @@ is not a share.
   nobody's), so a packet it couldn't open never stands in for one it can; that list only decides
   what rein-connect keeps. When the list changes, the computer says so at once and rein-connect
   wakes your other computers, so the one it now opens sends what it lacks within seconds.
-- **What a waiting computer says.** The page names what will bring the secrets: **accept
-  <computer> on this computer** when one confirmed it and you have not accepted it here; **confirm
-  this computer on one of your others** (or **accept this computer on <computer>** when you
-  confirmed that one here) when no computer confirmed it yet; **needs <computer> online** when
-  computers confirmed on both sides hold them.
+- **What a waiting computer says.** The sync card names what the account lacks: **confirm this
+  computer on one of your others** (or **accept this computer on <computer>** when you confirmed
+  that one here) when no computer confirmed it yet. Each waiting server names what will bring the
+  secrets for the very revision it waits on, from the computers that hold it: **accept <computer>
+  on this computer** when one confirmed it and you have not accepted it here; **needs <computer>
+  online** when it is confirmed on both sides; **accept this computer on <computer>** when this
+  computer is not confirmed there yet. When no computer is known to hold it, the server says only
+  that it waits.
 - **Waiting for secrets.** A computer runs another computer's definition only once it has opened
   the packet for exactly that revision and edit. Until then the server is listed with the status
   *Waiting for secrets* and does not run, and its switches are off limits; an update that waits

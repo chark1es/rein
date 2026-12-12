@@ -16,10 +16,13 @@ All notable changes to rein are recorded here. The format follows
   them asks **Send MCP secrets to …?**, and the new computer then asks **Accept MCP secrets from
   …?** (either may go first). Until then, and until the values arrive, the new computer lists the
   server as **Waiting for secrets**, does not run it, and says what will help: accept a computer
-  here, confirm this one on another, or a computer to come online. A computer trusts only
+  here, confirm this one on another, or a computer to come online, naming the computers that
+  hold that server's change. A computer trusts only
   computers you confirmed on it, with no exception; what another computer says only makes it ask
   you, and a computer rein-connect adds on its own gets nothing and runs nothing. Changes from your
-  other computers reach a computer through one confirmed on both sides with it. A keychain that
+  other computers reach a computer through one confirmed on both sides with it, removals included,
+  even through a computer that never had the server; a confirmation that arrives while this
+  computer still knows the other one's old key is kept, so the question still comes. A keychain that
   fails halfway through an update never leaves a server with old and new values mixed, nor running
   with the old ones, nor stopped; a computer whose key changes gets its values again once you
   confirm its new fingerprint (what was encrypted with its old key no longer counts); a sync too
