@@ -524,7 +524,6 @@ jobs:
           cache: false
       - uses: Swatinem/rust-cache@v2
         with:
-          shared-key: mobile-android
           workspaces: apps/mobile/src-tauri
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - uses: actions/setup-java@v4
@@ -610,7 +609,6 @@ jobs:
           cache: false
       - uses: Swatinem/rust-cache@v2
         with:
-          shared-key: mobile-ios
           workspaces: apps/mobile/src-tauri
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - uses: oven-sh/setup-bun@v2

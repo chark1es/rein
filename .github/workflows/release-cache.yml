@@ -10,6 +10,7 @@ name: Release cache
 #   release-<target>       root workspace (the daemon, and the desktop sidecar)
 #   desktop-<target>       apps/desktop/src-tauri (the Tauri shell)
 #   mobile-android-release apps/mobile/src-tauri (all three Android release ABIs)
+#   mobile-ios-release     apps/mobile/src-tauri (aarch64-apple-ios device build)
 #
 # It also warms the Ruby/fastlane gem caches (`fastlane-android-*` and
 # `fastlane-ios-*`) so tag releases skip resolving and installing ~80 gems.
@@ -347,18 +348,60 @@ jobs:
           path: packaging/fastlane/android/vendor/bundle
           key: fastlane-android-${{ runner.os }}-${{ hashFiles('packaging/fastlane/android/Gemfile') }}
 
-  # Warms the fastlane gem bundle for TestFlight uploads. The iOS release Rust
-  # build is not warmed here: it is a signed device build, Tauri compiles the
-  # Rust side from inside `tauri ios build`, and this workflow never gets the
-  # signing secrets (ADR-082).
+  # Warms the iOS release Rust dependencies (aarch64-apple-ios) and the
+  # fastlane gem bundle for TestFlight uploads. The release job archives a
+  # signed device build; Tauri compiles the Rust side from inside that
+  # `tauri ios build`, and this workflow never gets signing secrets (ADR-082).
+  # So the generated project has code signing switched off and the archive
+  # runs unsigned: the Rust build phase runs before signing would, and only
+  # the export after it is expected to fail.
   mobile-ios:
-    name: Mobile iOS fastlane gems
+    name: Mobile iOS deps
     runs-on: macos-latest
-    timeout-minutes: 15
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
+      - uses: actions-rust-lang/setup-rust-toolchain@v1
         with:
-          sparse-checkout: packaging/fastlane/ios
+          target: aarch64-apple-ios
+          cache: false
+      - id: rust-cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: mobile-ios-release
+          workspaces: apps/mobile/src-tauri
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - uses: oven-sh/setup-bun@v2
+        if: github.event_name == 'pull_request' || steps.rust-cache.outputs.cache-hit != 'true'
+        with:
+          bun-version: 1.4.4
+      - if: github.event_name == 'pull_request' || steps.rust-cache.outputs.cache-hit != 'true'
+        run: bun install --frozen-lockfile
+      - name: Initialise the iOS project without code signing
+        if: github.event_name == 'pull_request' || steps.rust-cache.outputs.cache-hit != 'true'
+        run: |
+          bun run --cwd apps/mobile tauri ios init --ci
+          python3 - apps/mobile/src-tauri/gen/apple/rein-mobile.xcodeproj/project.pbxproj <<'PY'
+          import re, sys
+          path = sys.argv[1]
+          text = open(path, encoding="utf-8").read()
+          off = 'CODE_SIGNING_ALLOWED = NO; CODE_SIGNING_REQUIRED = NO; CODE_SIGN_IDENTITY = ""; '
+          text, n = re.subn(r"(buildSettings = \{[^}]*?)(\n\t+\};)", lambda m: m.group(1) + "\n\t\t\t\t" + off + m.group(2), text)
+          print(f"code signing switched off in {n} build configurations")
+          open(path, "w", encoding="utf-8").write(text)
+          PY
+      # Same command as release.yml's signed archive, minus the export method
+      # and build number. The archive's export step fails without signing,
+      # after the Rust build phase has filled the cache.
+      - name: Build iOS release Rust dependencies
+        if: github.event_name == 'pull_request' || steps.rust-cache.outputs.cache-hit != 'true'
+        continue-on-error: true
+        run: bun run --cwd apps/mobile tauri ios build --ci --target aarch64
+      - name: Check the Rust build ran
+        if: github.event_name == 'pull_request' || steps.rust-cache.outputs.cache-hit != 'true'
+        run: |
+          ls apps/mobile/src-tauri/target/aarch64-apple-ios/release/deps | head -n 3
+          test -n "$(ls apps/mobile/src-tauri/target/aarch64-apple-ios/release/deps)"
       - name: Restore fastlane gem cache
         id: fastlane-cache
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0

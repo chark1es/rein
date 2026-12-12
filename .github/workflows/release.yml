@@ -203,8 +203,10 @@ jobs:
         run: bash packaging/scripts/stage-sidecar.sh "${{ matrix.target }}"
         shell: bash
       # On a dry run (pull_request / workflow_dispatch), REIN_UPDATER_PUBKEY is
-      # empty in both desktop and daemon, so the sidecar binary just built is
-      # identical to the standalone daemon binary. Package/upload it here so
+      # empty in both desktop and daemon, so the sidecar binary just built
+      # matches the standalone daemon apart from REIN_REPOSITORY, which only
+      # `daemon` sets (the daemon then falls back to the same workspace
+      # `repository`). Dry-run archives are never published. Package/upload it here so
       # dry runs skip rebuilding rein-daemon a second time for all four desktop
       # targets (and keep concurrent macOS runners at 3 instead of 5).
       - name: Package standalone daemon archive (dry run)
@@ -711,9 +713,14 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions-rust-lang/setup-rust-toolchain@v1
         with:
+          target: aarch64-apple-ios
           cache: false
+      # Restores the aarch64-apple-ios release dependencies warmed by
+      # release-cache.yml for the signed archive (dry runs build the
+      # simulator instead and gain little from it).
       - uses: Swatinem/rust-cache@v2
         with:
+          shared-key: mobile-ios-release
           workspaces: apps/mobile/src-tauri
           save-if: false
       - uses: oven-sh/setup-bun@v2
