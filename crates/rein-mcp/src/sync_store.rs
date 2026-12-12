@@ -28,6 +28,7 @@ use std::collections::BTreeMap;
 
 use chrono::{DateTime, Utc};
 use rein_protocol::{McpSyncConflictKind, McpSyncEntry};
+use serde::{Deserialize, Serialize};
 use sqlx::{Row, SqlitePool};
 
 use crate::registry::{RegistryError, ServerRecord};
@@ -189,6 +190,20 @@ pub struct Heard {
     /// confirmer, or vouched for by one): the subject is at most heard from
     /// here, never sent to, whoever the sender is.
     pub receive_only: bool,
+    /// The machines between the sender's own decision and the subject, as
+    /// the sender trusts them (empty when the sender decided about the
+    /// subject itself): every one must still be live here for the
+    /// statement to count (review round 3).
+    pub chain: Vec<Link>,
+}
+
+/// One machine a vouch passed through, with the key it was trusted with.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct Link {
+    /// Its connect device id.
+    pub device: String,
+    /// Its X25519 key, base64url.
+    pub key: String,
 }
 
 /// What this machine decided about one machine's key: the roots of
@@ -229,7 +244,7 @@ const OWNER: &str = "owner";
 const SCHEMA: &str = "schema";
 /// The shape of the tables below. State from another shape (a build of
 /// this feature before it was released) is dropped, never adopted.
-const SCHEMA_VERSION: &str = "8";
+const SCHEMA_VERSION: &str = "9";
 const ACCOUNT: &str = "account";
 const TABLES: [&str; 8] = [
     "mcp_sync_meta",
@@ -310,6 +325,7 @@ impl SyncStore {
                 subject TEXT NOT NULL,\
                 key TEXT NOT NULL,\
                 receive_only INTEGER NOT NULL DEFAULT 0,\
+                chain TEXT NOT NULL DEFAULT '[]',\
                 PRIMARY KEY (account, sender, subject)\
             )",
             "CREATE TABLE IF NOT EXISTS mcp_sync_said (\
@@ -548,7 +564,7 @@ impl SyncStore {
     /// account.
     pub async fn heard(&self) -> Result<Vec<Heard>, RegistryError> {
         let rows = sqlx::query(
-            "SELECT sender, sender_key, subject, key, receive_only FROM mcp_sync_heard \
+            "SELECT sender, sender_key, subject, key, receive_only, chain FROM mcp_sync_heard \
               WHERE account IS (SELECT value FROM mcp_sync_state WHERE key = 'account')",
         )
         .fetch_all(&self.pool)
@@ -561,6 +577,7 @@ impl SyncStore {
                     subject: row.try_get("subject")?,
                     key: row.try_get("key")?,
                     receive_only: row.try_get::<i64, _>("receive_only")? != 0,
+                    chain: serde_json::from_str(&row.try_get::<String, _>("chain")?)?,
                 })
             })
             .collect()
@@ -569,17 +586,32 @@ impl SyncStore {
     /// Keeps a statement this machine opened.
     pub async fn put_heard(&self, heard: &Heard) -> Result<(), RegistryError> {
         sqlx::query(
-            "INSERT INTO mcp_sync_heard (account, sender, sender_key, subject, key, receive_only) \
-             SELECT value, ?, ?, ?, ?, ? FROM mcp_sync_state WHERE key = 'account' \
+            "INSERT INTO mcp_sync_heard \
+                (account, sender, sender_key, subject, key, receive_only, chain) \
+             SELECT value, ?, ?, ?, ?, ?, ? FROM mcp_sync_state WHERE key = 'account' \
              ON CONFLICT(account, sender, subject) DO UPDATE SET \
                 sender_key = excluded.sender_key, key = excluded.key, \
-                receive_only = excluded.receive_only",
+                receive_only = excluded.receive_only, chain = excluded.chain",
         )
         .bind(&heard.sender)
         .bind(&heard.sender_key)
         .bind(&heard.subject)
         .bind(&heard.key)
         .bind(i64::from(heard.receive_only))
+        .bind(serde_json::to_string(&heard.chain)?)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Forgets what `sender` said about `subject`: it withdrew it.
+    pub async fn remove_heard(&self, sender: &str, subject: &str) -> Result<(), RegistryError> {
+        sqlx::query(
+            "DELETE FROM mcp_sync_heard WHERE sender = ? AND subject = ? \
+               AND account IS (SELECT value FROM mcp_sync_state WHERE key = 'account')",
+        )
+        .bind(sender)
+        .bind(subject)
         .execute(&self.pool)
         .await?;
         Ok(())

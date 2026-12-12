@@ -199,6 +199,19 @@ impl Relay {
         }
     }
 
+    /// The account revokes `device`: it is no longer listed, and every
+    /// packet and statement to, from or about it goes with it (rule 6).
+    fn revoke(&mut self, device: &str) {
+        self.devices.remove(device);
+        self.packets.retain(|(_, recipient), (packet, _)| {
+            recipient != device && packet.sender_device_id != device
+        });
+        self.confirmations
+            .retain(|(sender, recipient, subject), _| {
+                sender != device && recipient != device && subject != device
+            });
+    }
+
     fn pull(&mut self, device: &str, request: McpSyncPull) -> McpSyncPullResponse {
         self.pulls += 1;
         let since: i64 = request
@@ -1272,6 +1285,118 @@ async fn confirmations_travel_along_receive_only_links() {
     b.sync.sync_now().await;
     a.sync.sync_now().await;
     assert!(a.hub.registry().get("notion").await.unwrap().is_none());
+}
+
+/// Review round 3: a vouch carries the chain it rests on. A trusts C
+/// because B, whom the person confirmed on A, confirmed C; A passes that on
+/// to D, which the person confirmed A on. Revoking B ends D's trust in C as
+/// well as A's: D finds B in the chain A named and no longer listed, so it
+/// stops sending to C. Before, A's statement named only C, and D kept
+/// sending to C for good. A need not even be online for it.
+#[tokio::test]
+async fn revoking_the_machine_a_vouch_came_through_ends_it_everywhere() {
+    let relay = relay();
+    let a = machine(&relay, "dev-a").await;
+    let b = machine(&relay, "dev-b").await;
+    let c = machine(&relay, "dev-c").await;
+    let d = machine(&relay, "dev-d").await;
+    confirm(&a, &b).await;
+    confirm(&b, &a).await;
+    confirm(&b, &c).await;
+    confirm(&a, &d).await;
+    confirm(&d, &a).await;
+    for _ in 0..2 {
+        b.sync.sync_now().await;
+        a.sync.sync_now().await;
+        d.sync.sync_now().await;
+    }
+    let sealed_to_c = |server: &str| {
+        let id = relay
+            .lock()
+            .unwrap()
+            .entries
+            .values()
+            .find(|(entry, _)| entry.name == server)
+            .map(|(entry, _)| entry.server_id.clone())
+            .unwrap();
+        relay
+            .lock()
+            .unwrap()
+            .packets
+            .get(&(id, "dev-c".to_owned()))
+            .is_some_and(|(packet, _)| packet.sender_device_id == "dev-d")
+    };
+    d.hub
+        .upsert(server("linear", "npx", Some(token("l"))))
+        .await
+        .unwrap();
+    d.sync.sync_now().await;
+    assert!(sealed_to_c("linear"), "D trusts C through A and B");
+
+    // A is away: D decides from the chain alone.
+    relay.lock().unwrap().revoke("dev-b");
+    d.hub
+        .upsert(server("notion", "npx", Some(token("n"))))
+        .await
+        .unwrap();
+    d.sync.sync_now().await;
+    d.sync.sync_now().await;
+    assert!(!sealed_to_c("notion"), "nothing new is sealed to C");
+    let status = d.sync.sync_now().await;
+    assert!(
+        status.confirm.iter().any(|ask| ask.device_id == "dev-c"),
+        "D asks the person about C instead: {status:?}"
+    );
+}
+
+/// Review round 3: a machine takes back what it no longer stands behind.
+/// A told D it confirmed C; the person then answers "Not this computer"
+/// about C on A. A withdraws its statement, and D, which trusted C only
+/// because of A, stops sending to C.
+#[tokio::test]
+async fn a_machine_takes_back_a_vouch_it_no_longer_stands_behind() {
+    let relay = relay();
+    let a = machine(&relay, "dev-a").await;
+    let c = machine(&relay, "dev-c").await;
+    let d = machine(&relay, "dev-d").await;
+    confirm(&a, &c).await;
+    confirm(&a, &d).await;
+    confirm(&d, &a).await;
+    a.sync.sync_now().await;
+    d.sync.sync_now().await;
+    let sealed_to_c = |server: &str| {
+        let relay = relay.lock().unwrap();
+        relay.entries.values().any(|(entry, _)| {
+            entry.name == server
+                && relay
+                    .packets
+                    .get(&(entry.server_id.clone(), "dev-c".to_owned()))
+                    .is_some_and(|(packet, _)| packet.sender_device_id == "dev-d")
+        })
+    };
+    d.hub
+        .upsert(server("linear", "npx", Some(token("l"))))
+        .await
+        .unwrap();
+    d.sync.sync_now().await;
+    assert!(sealed_to_c("linear"), "D trusts C through A");
+
+    a.hub
+        .handle_request(rein_protocol::McpRequest::ConfirmSyncMachine {
+            device_id: "dev-c".into(),
+            fingerprint: rein_protocol::mcp_sync::fingerprint(&c.public),
+            send: false,
+        })
+        .await
+        .unwrap();
+    a.sync.sync_now().await;
+    d.sync.sync_now().await;
+    d.hub
+        .upsert(server("notion", "npx", Some(token("n"))))
+        .await
+        .unwrap();
+    d.sync.sync_now().await;
+    assert!(!sealed_to_c("notion"), "A took it back");
 }
 
 /// "Confirm this computer on one of your others" stays until another

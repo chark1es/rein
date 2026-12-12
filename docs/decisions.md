@@ -9528,6 +9528,19 @@ confirmed on one of the person's computers that already holds them.**
     - What a machine this one sends to *confirmed* is sent to and heard from; what a machine it
       only hears from vouches for, and anything a statement says its sender only hears from, is
       only heard from. Nothing reached through a receive-only link is ever sent to.
+    - **A vouch carries its chain, and every link must be live** (review round 3). A statement
+      names the machines between its sender's own decision and the subject, each with the key
+      it was trusted with (`Link`; at most 16, or it is not passed on). The receiver counts it
+      only while every one of them is still listed by rein-connect with that key and not
+      declined or rekeyed here; the subject's chain here is the sender's chain, the sender, then
+      the statement's. So revoking a machine (rein-connect stops listing it) ends, on every
+      machine, every trust that came only through it, even while the machines that passed the
+      vouch on are offline. The receiver cannot check the original confirmer's own statement (a
+      statement opens only for its recipient); it relies on the sender it already trusts for
+      that, as it does for the vouch itself. A machine also takes back what it no longer stands
+      behind: a statement it sent about a machine it no longer tells that recipient about (the
+      person declined it, or its chain broke) is followed by a sealed withdrawal, and the
+      recipient forgets it.
     - **The one exception is the bootstrap.** While a machine has no root at all in the account
       (the person decided nothing on it and it has no bootstrap yet), it takes the first sender
       of a statement naming its own key, opened with that sender's listed key, as its bootstrap

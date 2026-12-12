@@ -36,8 +36,9 @@ use crate::store::Store;
 
 /// The longest sealed packet connect stores.
 const MAX_PACKET: usize = 96 * 1024;
-/// The longest sealed confirmation statement connect stores.
-const MAX_CONFIRMATION: usize = 1024;
+/// The longest sealed confirmation statement connect stores: one names up
+/// to 16 machines of the chain it rests on (ADR-136, review round 3).
+const MAX_CONFIRMATION: usize = 4096;
 /// How many confirmation statements one push may carry.
 const MAX_CONFIRMATIONS: usize = 1024;
 /// How many edits one pull may ask about.

@@ -146,8 +146,11 @@ is not a share.
   because rein-connect lists it. The one exception is a computer that has no such choice yet (a
   new one): it takes the first computer that confirmed it as the one it receives from, once, and
   sends it nothing. A computer you declined, or whose key changed since you confirmed it, stays
-  untrusted whatever another computer says, until you confirm it again there. rein-connect sees
-  which computer told which about which (not what), and when.
+  untrusted whatever another computer says, until you confirm it again there. Trust passed from
+  computer to computer names every computer it came through, and lasts only while each of them is
+  still one of your computers with the same key: removing a computer ends every trust that came
+  only through it, everywhere. A computer that stops trusting one tells the others it passed that
+  trust to. rein-connect sees which computer told which about which (not what), and when.
 - **Waiting for secrets.** A computer runs another computer's definition only once it has opened
   the packet for exactly that revision and edit. Until then the server is listed with the status
   *Waiting for secrets* and does not run, and its switches are off limits; an update that waits
