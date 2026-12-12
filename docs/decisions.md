@@ -9468,7 +9468,9 @@ review round 3 (a decision per edit, serialized writes, vouch chains) and review
 replayed with their reason, edit queries that never starve), and simplified after review round 5
 (the person's decision: trust is local, nothing is passed on, values reach a machine through the
 machine that confirmed it; push answers, credential swaps and the bootstrap each in one write;
-pushes in batches). Amends ADR-037 ("the owning machine keeps the secret": values now
+pushes in batches), and narrowed after review round 6 (the first-confirmer exception only for a
+machine new to MCP sync, contained on it and ended by a local confirmation; packets and receive
+lists bound to keys; exact receive lists; activation before cleanup; bounded requests). Amends ADR-037 ("the owning machine keeps the secret": values now
 also leave, end-to-end encrypted, to the account's own computers the person confirmed). Builds on
 ADR-135: same account switch, same notices, same session and switch rules.
 
@@ -9530,15 +9532,33 @@ confirmed on one of the person's computers that already holds them.**
     first confirmer. What another machine says about a third counts for nothing: there are no
     vouches, chains, withdrawals or statement sequences. Never because rein-connect lists or
     relays something.
-    - **The one exception is the first confirmer.** While a machine has neither a decision of the
-      person's nor a first confirmer in the account, the first machine whose "I confirmed you"
-      names its own key (opened with that machine's listed key) becomes its first confirmer:
-      heard from, never sent to. The statement and that mark are one write
-      (`put_confirmer`: one `INSERT … ON CONFLICT` that decides the mark in the same statement),
-      and a statement delivered again still completes a row left without it, so no crash leaves
-      a new computer waiting (review round 5). From then on the exception is closed for that
-      account; any later machine naming this one is recorded as having confirmed it and nothing
-      more.
+    - **The one exception is the first confirmer, and it covers exactly one kind of machine**
+      (review round 6): one *new to MCP sync in the account*, which has no first confirmer, no
+      decision of the person's (confirmed or declined) and no sync history: no sync row holds a
+      revision (nothing it pushed was taken, nothing it applied) and no push of it is out. On such
+      a machine the first machine whose "I confirmed you" names its own key (opened with that
+      machine's listed key) becomes its first confirmer: heard from, never sent to. A machine
+      that has synced, its own servers alone included, never takes one (review round 6
+      reproduced a relay-added device's statement making such a machine run `/tmp/evil` and
+      remove its own server). The statement and that mark are one write (`put_confirmer`: one
+      `INSERT … ON CONFLICT` that decides the mark, history check included, in the same
+      statement), and a statement delivered again still completes a row left without it, so no
+      crash leaves a new computer waiting (review round 5). From then on the exception is closed
+      for that account; any later machine naming this one is recorded as having confirmed it
+      and nothing more.
+    - **What the exception lets in stays on that machine** (review round 6). Every revision a
+      machine applies records the machine whose packet authorised it (`source`) and whether that
+      machine was heard from only as its first confirmer (`bootstrap_only`). Such a revision is
+      never sealed again for anyone, never meets another machine's need, and a change of it made
+      here is held back (the page names the machine: `McpServerSync.held_for`) rather than
+      pushed as this machine's own, until the person confirms that machine here. Without this,
+      a new machine N that a relay-held key bootstrapped, once N and an established E confirmed
+      each other, re-sealed what only that key had sent to E, which applied it. A removal made
+      here still goes out: it carries nothing of the first confirmer's.
+    - **The exception ends with the person's first confirmation here** (review round 6). Once
+      the person confirms any machine on this one, only machines confirmed here are heard from;
+      the first confirmer too, only once it is confirmed here itself. The machine asks about its
+      first confirmer like any machine that confirmed it.
     - **A local "no" blocks the device id.** A machine the person declined here is trusted in no
       way, whatever key it shows. A machine listed with another key than the one confirmed here
       (or than its first-confirmer statement opened with) is neither sent to nor heard from; the
@@ -9554,14 +9574,30 @@ confirmed on one of the person's computers that already holds them.**
     cannot open never stands in for one it can, and a machine never seals what would only be
     dropped. This list only decides whose packets rein-connect keeps; a machine decides itself
     what it opens.
+    - *The list is exact* (review round 6). An empty list opens nobody's packets (a machine
+      nobody confirmed yet); only a pull that names no list at all (an older daemon) takes
+      packets from anyone (`mcp_sync_receivers` records that a machine said one). A machine
+      whose list changes during a pull (it took its first confirmer) pulls again at once to say
+      so, a confirmation here does the same, and rein-connect wakes the account's other machines
+      whenever a list changes, so the machine it now opens seals what it lacks within seconds
+      instead of at its next timed sync.
+    - *Packets and lists follow keys* (review round 6). rein-connect stores each packet with the
+      recipient's and the sender's key, and a daemon sends the recipient key it sealed to
+      (`McpSealedPacket.recipient_key`; one for a key the recipient no longer has is not stored).
+      A packet counts and is served only while both machines still have those keys; a list
+      counts only under the key it was said with, each machine on it with its key then
+      (`mcp_sync_opens_from`, migration 0018). So when a machine's key changes, what was sealed
+      to its old key no longer meets its need, the machines that confirmed the old key ask the
+      person about the new fingerprint, and once confirmed they seal to it.
   - **What the page shows.** A machine that waits for values while machines that confirmed it,
     and that it takes secrets from, are offline says "Waiting for secrets — needs <machine>
     online" (`waiting_on`). One that nobody it takes secrets from has confirmed says "Waiting for
     secrets — confirm this computer on one of your others", with its fingerprint. A machine also
-    asks about a machine that confirmed it but that it does not take secrets from: confirming it
-    here makes that machine's secrets reach this one directly, so the person can remove the
-    dependence on one confirmer by confirming the two machines on each other. A machine holding
-    what another lacks asks about it too, as before, until that one has it.
+    asks about every machine that confirmed it and that the person has not confirmed here, its
+    first confirmer included (review round 6): confirming it here makes that machine's secrets
+    reach this one directly, so the person can remove the dependence on one confirmer by
+    confirming the two machines on each other. A machine holding what another lacks asks about it
+    too, as before, until that one has it.
   - A device still waiting for approval (ADR-121) is never listed to sync: `/v1/me` names those
     ids (`pending_approval`) and the daemon leaves them out, and rein-connect refuses packets and
     statements for them.
@@ -9595,9 +9631,12 @@ confirmed on one of the person's computers that already holds them.**
      new for that write, then swaps the rows (and moves share grants) in one registry
      transaction, and deletes the old values last, so a keychain that fails halfway through a
      rotation never leaves a server pointing at old and new values mixed (review round 5). Both
-     sets of references are recorded as loose before anything is written (`mcp_sync_loose`); at
-     the next start, or right after a failed write, the loose ones no registry row references are
-     deleted. The registry swap commits together with
+     sets of references are recorded as loose before anything is written (`mcp_sync_loose`); right
+     after the swap, after a failed write, at every start and at every sync, the loose ones no
+     registry row references are deleted. The server is reconfigured with the committed values
+     before the old ones are deleted, and a value the secret store will not delete stays loose
+     for the next sweep, so a keychain that refuses a delete never leaves the server running with
+     the old token (review round 6). The registry swap commits together with
      everything the choice changes in sync's own tables (the replacement's sync row, the
      original's removed, the pending entry applied, the conflict settled), so after a crash past
      that commit only the old values are left to delete; the replacement never goes out as a new
@@ -9639,7 +9678,7 @@ confirmed on one of the person's computers that already holds them.**
      deadlock against it.
   6. *Revocation invalidates.* Revoking a device deletes, in the transaction that revokes it,
      every packet sealed to or by it, every statement to or from it, and what it said or was said
-     about whose packets it opens. A push holds its
+     about whose packets it opens (its receive list included). A push holds its
      own device row for the whole push, so none of its writes outlive the revocation. A recipient
      whose packet came from the revoked machine gets its need back, and a machine that holds the
      values seals them again.
@@ -9656,11 +9695,15 @@ confirmed on one of the person's computers that already holds them.**
      pushed without its values) and the page says so; values above 48 KiB per server are refused
      when saved. The packet size is checked before a push even when no machine is confirmed to
      seal to yet, and a need whose packet fails to seal holds the server back rather than staying
-     a need to meet (review round 2). What one sync sends goes out in pushes of at most 4 MiB
-     (`MAX_PUSH_BYTES`, well under rein-connect's 16 MiB body limit), each server's definition
-     and packets together, one after another; each answer is recorded on its own, and a push that
-     fails stops the rest while what landed before it stays recorded, so a first migration larger
-     than one request completes (review round 5).
+     a need to meet (review round 2). What one sync sends goes out in pushes whose request body is
+     at most 4 MiB (`MAX_PUSH_BYTES`, well under rein-connect's 16 MiB body limit), one after
+     another: the statements first (at most `MAX_CONFIRMATIONS` a push), then each server's
+     definition followed by its packets, which spill into the next pushes when a server goes to
+     many machines (review round 6: the request is bounded, not the server). Packets of a
+     definition rein-connect refused are left out of later pushes. Each answer is recorded on its
+     own, and a push that fails stops the rest while what landed before it stays recorded; the
+     machines still lacking values get them as needs, so a first migration larger than one
+     request, or a near-limit server sealed to many machines, completes (review round 5).
   9. *Rollback.* A machine never applies a revision older than, or equal to, the one it holds.
   10. *Values only in the secret store.* Under the server's references (a sync write's own, rule
       4); never in `mcp.db`, a log, a protocol view or the UI.
@@ -9688,8 +9731,9 @@ confirmed on one of the person's computers that already holds them.**
 **Threat model.** What it guarantees, plainly: **rein-connect can neither read a secret value nor
 get one sent to a key the person did not confirm on the computer that sends it.** And a machine
 runs no definition, and deletes no server, that a machine it trusts (confirmed on it, or its
-first confirmer) did not seal for it; a machine with a decision of the person's or a first
-confirmer is never made to by a device rein-connect adds.
+first confirmer) did not seal for it; a machine that is not new to MCP sync is never made to by a
+device rein-connect adds, and what a new one took from its first confirmer alone never reaches
+another machine.
 
 - *rein-connect, or its database, compromised (read).* It sees definitions (it holds their key, as
   for skills), the account's device list, and ciphertext; it has no daemon's X25519 secret, so it
@@ -9699,29 +9743,33 @@ confirmer is never made to by a device rein-connect adds.
   which machines exchange packets for which servers. It cannot read or forge a statement.
 - *rein-connect active and malicious.* It can add a device to the account (approval is
   relay-enforced, ADR-121) or list another key for a known one; neither is sent anything, since
-  nobody confirmed that key here, and neither is heard from by a machine that has a decision of
-  the person's or a first confirmer: a statement naming that machine only records that its
-  sender said so (review round 2 reproduced the opposite against round 1's rule, and the tests
-  cover it). It cannot forge a packet or a statement (sender authentication), so it cannot make
+  nobody confirmed that key here, and neither is heard from by a machine that is not new to MCP
+  sync (it has a decision of the person's, a first confirmer, or sync history): a statement
+  naming that machine only records that its sender said so (review round 2 reproduced the
+  opposite against round 1's rule, review round 6 against a machine that had synced only its own
+  servers, and the tests cover both). It cannot forge a packet or a statement (sender authentication), so it cannot make
   such a machine run or remove a server. It can withhold, delay or drop statements and packets,
   serve old ones again, or lie about whose packets a machine opens; all of that only delays
   values (a machine still opens only what it trusts). An old packet changes nothing: a machine
   applies one only for exactly the edit it pulled, at a revision above the one it holds (rules 2
   and 9). An old "I confirmed you" says what the newest says: there is nothing to take back.
 - *What remains.*
-  - The first confirmer. A computer with no decision of the person's and no first confirmer yet
-    (new to the account) takes the first machine whose "I confirmed you" names its key, without
-    checking that machine's key itself. A relay that seals such a statement from a key of its own
-    before the real one arrives can feed that computer definitions and values of its choosing.
-    It still gets nothing from it: that computer sends only to computers the person confirms on
-    it, and nothing it was told is passed on to any other machine. The person sees it: the
-    computer stays "Waiting" for the servers the real machines hold, and those machines keep
-    asking to confirm it. rein-connect already vouches for an account's apps on every computer
+  - The first confirmer. A computer new to MCP sync in the account (no decision of the person's,
+    no first confirmer, no sync history) takes the first machine whose "I confirmed you" names
+    its key, without checking that machine's key itself. A relay that seals such a statement from
+    a key of its own before the real one arrives can feed that computer definitions and values of
+    its choosing, until the person confirms a machine on it. It still gets nothing from it: that
+    computer sends only to computers the person confirms on it, and nothing it has only from its
+    first confirmer is sealed again, meets a need or goes out as its own change, so none of it
+    reaches any other machine, the ones the person later confirms on it included (review round
+    6). The person sees it: the computer stays "Waiting" for the servers the real machines hold,
+    and those machines keep asking to confirm it. A computer that has synced before is never
+    exposed to this. rein-connect already vouches for an account's apps on every computer
     (ADR-097), which is more than this; MCP sync does not widen it.
   - A machine that declines a computer it confirmed before stops sending to it, but the "I
     confirmed you" it sent stays: the declined computer may still name it among the machines it
-    waits on, and keeps taking it as its first confirmer if it was one. That is the person's own
-    machine; it sends nothing more.
+    waits on and, until the person confirms a machine on it, keeps taking it as its first
+    confirmer if it was one. That is the person's own machine; it sends nothing more.
   - A machine depends on the machines that confirmed it, and that it takes secrets from, being
     online to get what the others change. Confirming two machines on each other removes that
     dependence between them; the page names whom it waits on.

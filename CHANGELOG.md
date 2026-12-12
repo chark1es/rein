@@ -16,15 +16,18 @@ All notable changes to rein are recorded here. The format follows
   the new computer's key fingerprint, which the new computer shows too. Until then, and until the
   values arrive, it lists the server as **Waiting for secrets** and does not run it. A computer
   trusts only computers you confirmed on it; what another computer says counts for nothing, and a
-  computer rein-connect adds on its own gets nothing. The exception is a brand-new computer: it
-  takes the first computer that *says* it confirmed it as the one it hears from. It sends that
-  computer nothing, but takes its definitions and removals, so a rein-connect that got there first
-  could feed it servers; it would keep waiting for your real servers' secrets while your other
-  computers keep asking to confirm it. Changes from your other computers reach a computer through
-  the one that confirmed it; while that one is offline the page says **Waiting for secrets —
-  needs <computer> online**, and confirming the two computers on each other removes that wait. A
-  keychain that fails halfway through an update never leaves a server with old and new values
-  mixed, and a first sync too big for one request goes out in several. The MCP page
+  computer rein-connect adds on its own gets nothing. The exception is a computer new to MCP sync:
+  until you confirm anything on it, it takes the first computer that *says* it confirmed it as the
+  one it hears from. It sends that computer nothing, but takes its definitions and removals, so a
+  rein-connect that got there first could feed it servers; nothing of that ever leaves that
+  computer, it keeps waiting for your real servers' secrets, and your other computers keep asking
+  to confirm it. A computer that has synced before never takes one. Changes from your other
+  computers reach a computer through the one that confirmed it; while that one is offline the page
+  says **Waiting for secrets — needs <computer> online**, and confirming the two computers on each
+  other removes that wait. A keychain that fails halfway through an update never leaves a server
+  with old and new values mixed, nor running with the old ones; a computer whose key changes gets
+  its values again once you confirm its new fingerprint; and a sync too big for one request (a
+  first sync, or a server sent to many computers) goes out in several. The MCP page
   says where a change came from, and when two computers changed the same server (even only its
   token), or both already had one with the same name but different settings or tokens, nothing is
   lost: both versions are kept until you choose. Signing in to another account removes the
