@@ -902,7 +902,9 @@ async fn relay_only_mcp_sharing_and_revocation() {
         .issue_session(McpScope::client(b_host.clone()))
         .token;
     let http = reqwest::Client::new();
-    let mut discovered = false;
+    // Account sync can also install a local copy on B. Exercise the grant
+    // through its actual remote alias, even if the local copy got the name first.
+    let mut discovered = None;
     for _ in 0..200 {
         let listed: Value = http
             .post(&endpoint)
@@ -914,19 +916,19 @@ async fn relay_only_mcp_sharing_and_revocation() {
             .json()
             .await
             .expect("JSON");
-        if listed["result"]["tools"]
+        if let Some((alias, _)) = listed["result"]["tools"]
             .as_array()
-            .is_some_and(|tools| tools.iter().any(|tool| tool["name"] == "local__echo"))
+            .into_iter()
+            .flatten()
+            .filter_map(|tool| rein_mcp::names::split_qualified(tool["name"].as_str()?))
+            .find(|(server, tool)| *tool == "echo" && b.mcp.hub().is_remote(server))
         {
-            discovered = true;
+            discovered = Some(alias.to_owned());
             break;
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    assert!(
-        discovered,
-        "B never received the grant over the relay-only path"
-    );
+    let alias = discovered.expect("B never received the grant over the relay-only path");
 
     let called: Value = http
         .post(&endpoint)
@@ -935,7 +937,7 @@ async fn relay_only_mcp_sharing_and_revocation() {
             "jsonrpc": "2.0",
             "id": 2,
             "method": "tools/call",
-            "params": {"name": "local__echo", "arguments": {"message": "over the relay"}}
+            "params": {"name": rein_mcp::names::qualified(&alias, "echo"), "arguments": {"message": "over the relay"}}
         }))
         .send()
         .await
@@ -956,19 +958,10 @@ async fn relay_only_mcp_sharing_and_revocation() {
         })
         .await
         .expect("unshare");
-    let mut revoked = false;
-    for _ in 0..200 {
-        let servers = b.mcp.hub().list_servers().await.expect("list on B");
-        if !servers.iter().any(|server| server.name == "local") {
-            revoked = true;
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-    assert!(
-        revoked,
-        "revoking the share must unregister B's relay-only tunnel"
-    );
+    wait_for("B's relay-only tunnel to be unregistered", || {
+        (!b.mcp.hub().is_remote(&alias)).then_some(())
+    })
+    .await;
 
     b.stop().await;
     a.stop().await;

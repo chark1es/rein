@@ -1247,7 +1247,12 @@ jobs:
   ota:
     name: Publish the phone interface update
     needs: [prepare, android, ios, publish]
-    if: github.event_name == 'push' && needs.prepare.outputs.prerelease == 'false'
+    # A tag skips publish's dry-run-only dependency. Check publication
+    # explicitly so that skipped ancestor doesn't suppress a stable update.
+    if: >-
+      ${{ !cancelled() && github.event_name == 'push'
+          && needs.prepare.outputs.prerelease == 'false'
+          && needs.publish.result == 'success' }}
     environment: release
     runs-on: ubuntu-latest
     timeout-minutes: 20
