@@ -241,7 +241,7 @@ describe("confirming another computer for MCP secrets (ADR-136)", () => {
     expect(text).toContain("Accept MCP secrets from desk?");
     expect(text).not.toContain("Send MCP secrets to desk?");
     expect(text).toContain("Its key changed since you confirmed it here.");
-    expect(text).toContain("Waiting for secrets — accept desk on this computer.");
+    expect(text).toContain("Waiting for secrets — accept desk on this computer, above.");
     expect(text).toContain("accept desk here");
     fireEvent.click(screen.getByRole("button", { name: "Accept secrets" }));
     await act(async () => undefined);
@@ -362,6 +362,54 @@ describe("a waiting server names who holds its revision (review round 8)", () =>
     const text = banner();
     expect(text).toContain("Waiting for secrets — accept this computer on studio.");
     expect(text).not.toContain("desk");
+  });
+
+  it("asks to accept several computers in words that fit more than one", async () => {
+    setMcpRequesterForTests(() =>
+      Promise.resolve({
+        type: "mcp_servers",
+        servers: [waitingFor({ accept_here: ["desk", "studio"] })],
+      } as ResponseBody),
+    );
+    await loadMcpServers();
+    render(<McpPage />);
+    act(() => applyMcpEvent({ type: "mcp_sync_changed", status }));
+    expect(banner()).toContain(
+      "Waiting for secrets — accept desk or studio on this computer, above. The secrets arrive once you do.",
+    );
+  });
+
+  it("in Japanese, a changed key is that computer's, not this one's", async () => {
+    await setLocalePreference("ja");
+    try {
+      setMcpRequesterForTests(() =>
+        Promise.resolve({ type: "mcp_servers", servers: [waiting] } as ResponseBody),
+      );
+      await loadMcpServers();
+      render(<McpPage />);
+      act(() =>
+        applyMcpEvent({
+          type: "mcp_sync_changed",
+          status: {
+            ...status,
+            confirm: [
+              {
+                device_id: "dev_desk",
+                name: "desk",
+                fingerprint: "A41D 0E77 5C2B 93F0 18D6",
+                ask: "accept" as const,
+                key_changed: true,
+              },
+            ],
+          },
+        }),
+      );
+      const text = screen.getByRole("main").textContent ?? "";
+      expect(text).toContain("そのコンピューターの鍵が変わりました");
+      expect(text).not.toContain("このコンピューターの鍵が変わりました");
+    } finally {
+      await setLocalePreference("en");
+    }
   });
 
   it("says only that it waits when no computer is known to hold it", async () => {
