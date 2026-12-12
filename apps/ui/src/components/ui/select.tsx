@@ -43,8 +43,8 @@ const selectTriggerVariants = cva(
   {
     variants: {
       size: {
-        default: "h-7 w-full px-2.5 text-sm phone:h-11 phone:px-3 phone:text-lg",
-        chip: "h-6 max-w-56 gap-1.5 px-1.5 text-xs font-medium phone:h-11 phone:px-3 phone:text-base",
+        default: "h-7 w-full px-2.5 text-sm phone:h-11 phone:rounded-lg phone:px-3 phone:text-lg",
+        chip: "h-6 max-w-56 gap-1.5 px-1.5 text-xs font-medium phone:h-11 phone:rounded-lg phone:px-3 phone:text-base",
       },
     },
     defaultVariants: { size: "default" },
@@ -85,7 +85,7 @@ function SelectTrigger({
           />
         </>
       )}
-      <ChevronDownIcon className="size-3.5 text-muted-foreground" aria-hidden="true" />
+      <ChevronDownIcon className="size-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />
     </SelectTriggerPrimitive>
   );
 }
@@ -142,7 +142,7 @@ function SelectItem<T = string>({
       {description ? (
         <span className="flex min-w-0 flex-1 flex-col">
           <span className="truncate">{children}</span>
-          <span className="truncate text-xs text-muted-foreground in-data-highlighted:text-current/70">
+          <span className="truncate text-xs text-muted-foreground in-data-highlighted:text-muted-foreground">
             {description}
           </span>
         </span>
@@ -160,7 +160,7 @@ function SelectGroupLabel({
   return (
     <SelectGroupLabelPrimitive
       className={cn(
-        "flex h-6 min-w-0 items-center truncate px-2 text-xs font-medium text-muted-foreground phone:h-8",
+        "flex h-7 min-w-0 items-center truncate px-2 text-xs font-medium text-muted-foreground phone:h-8",
         className,
       )}
       {...props}
@@ -173,7 +173,7 @@ function SelectSeparator({
   ...props
 }: WithClassName<React.ComponentProps<typeof SelectSeparatorPrimitive>>) {
   return (
-    <SelectSeparatorPrimitive className={cn("-mx-1 my-1 h-px bg-border", className)} {...props} />
+    <SelectSeparatorPrimitive className={cn("mx-2 my-1 h-px bg-border", className)} {...props} />
   );
 }
 

@@ -20,7 +20,7 @@ button {
 /* Browser surfaces belong to the system: scrollbars, caret, selection. */
 * {
   scrollbar-width: thin;
-  scrollbar-color: var(--line) transparent;
+  scrollbar-color: var(--line-2) transparent;
 }
 
 ::-webkit-scrollbar {
@@ -33,7 +33,7 @@ button {
 }
 
 ::-webkit-scrollbar-thumb {
-  background: var(--line);
+  background: var(--line-2);
   border: 3px solid transparent;
   background-clip: content-box;
   border-radius: 999px;
@@ -69,10 +69,6 @@ button {
      the one before. Headings keep their own larger top margin below. */
   .stream-prose :where(p) {
     margin: 0;
-  }
-
-  .stream-prose > * + * {
-    margin-top: 12px;
   }
 
   .stream-prose h1,
@@ -213,7 +209,8 @@ button {
   .stream-prose th,
   .stream-prose td {
     border: 1px solid var(--line);
-    padding: 0.25rem 0.5rem;
+    padding: 6px 10px;
+    vertical-align: top;
     text-align: left;
   }
 
@@ -348,7 +345,7 @@ button {
 
   .stream-prose :not(pre) > code {
     font-family: var(--mono);
-    font-size: 12px;
+    font-size: 0.9em;
     background: var(--fill);
     border-radius: 4px;
     padding: 1px 5px;
@@ -366,6 +363,11 @@ button {
     font-family: var(--mono);
     font-size: 12px;
     line-height: 1.6;
+  }
+
+  /* Preserve the paragraph rhythm around lists, quotes and code as well. */
+  .stream-prose > :where(* + *):not(h1, h2, h3) {
+    margin-top: 12px;
   }
 
   .shiki,

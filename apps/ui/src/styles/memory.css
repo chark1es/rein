@@ -65,10 +65,10 @@
 .q-mem-wrap {
   max-width: 880px;
   margin: 0 auto;
-  padding: 20px 24px 64px;
+  padding: 24px 24px 64px;
 }
 .q-mem-views {
-  margin-bottom: 14px;
+  margin-bottom: 16px;
 }
 .q-mem-views-scroll .q-mem-views {
   margin-bottom: 0;
@@ -117,7 +117,7 @@
   align-items: flex-start;
   gap: 8px;
   width: 100%;
-  padding: 9px 10px 9px 8px;
+  padding: 10px 8px;
   border: 0;
   border-radius: 8px;
   background: none;
@@ -152,7 +152,7 @@
 .q-mem-row .body {
   display: flex;
   flex-direction: column;
-  gap: 2px;
+  gap: 4px;
   flex: 1;
   min-width: 0;
 }
@@ -476,7 +476,7 @@
 .q-mem-pin .txt {
   display: flex;
   flex-direction: column;
-  gap: 2px;
+  gap: 4px;
   flex: 1;
   min-width: 0;
 }

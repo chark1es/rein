@@ -6,8 +6,8 @@ import { cn } from "@/lib/utils";
 
 const buttonVariants = cva(
   [
-    "hit-area relative inline-flex shrink-0 cursor-default items-center justify-center gap-2 whitespace-nowrap rounded-md text-sm font-medium select-none",
-    "transition-[background-color,color,box-shadow,opacity] duration-micro ease-enter",
+    "hit-area relative inline-flex shrink-0 cursor-default items-center justify-center gap-1.5 whitespace-nowrap rounded-md text-sm font-medium select-none",
+    "transition-[background-color,border-color,color,opacity] duration-micro ease-enter",
     "outline-none focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-ring",
     "data-disabled:pointer-events-none data-disabled:opacity-45 data-pending:cursor-progress",
     "[&_svg]:pointer-events-none [&_svg]:shrink-0 [&_svg:not([class*='size-'])]:size-4",
@@ -16,7 +16,8 @@ const buttonVariants = cva(
     variants: {
       variant: {
         default: "bg-primary text-primary-foreground hover:bg-accent-hi active:bg-accent-hi",
-        secondary: "border border-line-2 bg-card text-foreground hover:bg-hover active:bg-fill",
+        secondary:
+          "border border-line-2 bg-card text-foreground hover:border-input hover:bg-hover active:bg-fill",
         outline:
           "border border-line-2 bg-transparent text-foreground hover:bg-accent active:bg-fill-2",
         ghost: "text-muted-foreground hover:bg-accent hover:text-foreground active:bg-fill-2",

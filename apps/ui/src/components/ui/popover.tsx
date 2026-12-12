@@ -19,7 +19,7 @@ const popupMotionClassName = cn(
 );
 
 const popupSurfaceClassName = cn(
-  "rounded-lg border border-border bg-popover text-sm text-popover-foreground shadow-popup outline-none",
+  "rounded-xl border border-border bg-popover text-sm text-popover-foreground shadow-popup outline-none",
   popupMotionClassName,
 );
 
@@ -46,7 +46,7 @@ function PopoverContent({
       collisionPadding={collisionPadding}
       className={cn(
         popupSurfaceClassName,
-        "max-h-(--available-height) w-80 max-w-[calc(100vw-1rem)] overflow-y-auto p-3.5",
+        "max-h-(--available-height) w-80 max-w-[calc(100vw-1rem)] overflow-y-auto overscroll-contain p-4",
         className,
       )}
       {...props}
@@ -74,7 +74,10 @@ function PopoverDescription({
 }) {
   return (
     <PopoverDescriptionPrimitive
-      className={cn("m-0 text-xs text-muted-foreground", className)}
+      className={cn(
+        "m-0 text-xs leading-4.5 text-pretty text-muted-foreground wrap-anywhere",
+        className,
+      )}
       {...props}
     />
   );

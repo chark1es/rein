@@ -107,7 +107,7 @@ export function InboxStart() {
           >
             <h2
               id="inbox-start-title"
-              className="m-0 text-2xl font-normal tracking-[-0.02em] text-fg sm:text-3xl"
+              className="m-0 text-2xl font-medium tracking-[-0.02em] text-balance text-fg wrap-anywhere sm:text-3xl"
             >
               {t("dialogs:newThread.hero.chat")}
             </h2>

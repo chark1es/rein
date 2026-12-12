@@ -50,20 +50,22 @@ struct GlanceRowView: View {
   var compact = false
 
   var body: some View {
-    HStack(alignment: .firstTextBaseline, spacing: 6) {
+    HStack(alignment: .firstTextBaseline, spacing: 8) {
       GlanceMark(state: row.state)
         .alignmentGuide(.firstTextBaseline) { dimensions in dimensions[VerticalAlignment.center] + 4 }
-      VStack(alignment: .leading, spacing: 1) {
+      VStack(alignment: .leading, spacing: 2) {
         Text(row.title)
           .font(.system(size: compact ? 13 : 14, weight: .medium))
           .lineLimit(1)
         Text(row.detail)
+          .monospacedDigit()
           .font(.system(size: compact ? 11 : 12))
           .foregroundStyle(.secondary)
           .lineLimit(1)
       }
       Spacer(minLength: 0)
     }
+    .accessibilityElement(children: .combine)
   }
 }
 

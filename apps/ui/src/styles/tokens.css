@@ -66,6 +66,8 @@
   --mono: "Geist Mono Variable", "Geist Mono", ui-monospace, "SF Mono", Menlo, Consolas, monospace;
 
   --radius: 8px;
+  /* The selected segment is a surface, not a text input. */
+  --segment-thumb: inset 0 0 0 1px var(--line-2), 0 1px 2px oklch(0.2 0.01 260 / 0.08);
 
   /* Exits run at about two thirds of the entrance, on an ease-in curve. */
   --duration-micro: 120ms;
@@ -124,7 +126,7 @@
   --fg-2: oklch(0.76 0.005 260);
   --fg-3: oklch(0.64 0.006 260);
   --accent: oklch(0.56 0.17 258);
-  --accent-hi: oklch(0.61 0.17 258);
+  --accent-hi: oklch(0.515 0.17 258);
   --accent-fg: oklch(0.995 0 0);
   --accent-tx: oklch(0.76 0.12 258);
   --accent-soft: oklch(0.275 0.05 258);
@@ -174,7 +176,7 @@
     --fg-2: oklch(0.76 0.005 260);
     --fg-3: oklch(0.64 0.006 260);
     --accent: oklch(0.56 0.17 258);
-    --accent-hi: oklch(0.61 0.17 258);
+    --accent-hi: oklch(0.515 0.17 258);
     --accent-fg: oklch(0.995 0 0);
     --accent-tx: oklch(0.76 0.12 258);
     --accent-soft: oklch(0.275 0.05 258);
@@ -284,7 +286,7 @@
 @theme static {
   /* Settings: one column edge; form pages cap their content narrower inside it. */
   --container-settings: 68rem;
-  --container-form: none;
+  --container-form: 55rem;
   --header-height: 60px;
 
   --text-xs: 12px;
@@ -293,6 +295,9 @@
   --text-sm--line-height: 18px;
   --text-base: 14px;
   --text-base--line-height: 20px;
+  --text-dialog: 17px;
+  --text-dialog--line-height: 22px;
+  --text-dialog--letter-spacing: -0.01em;
   --text-lg: 16px;
   --text-lg--line-height: 22px;
   --text-lg--letter-spacing: -0.01em;
@@ -371,7 +376,6 @@
   :focus-visible {
     outline: 2px solid var(--focus);
     outline-offset: 2px;
-    border-radius: 6px;
   }
 
   code,

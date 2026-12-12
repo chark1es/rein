@@ -41,7 +41,7 @@ type WithClassName<P> = Omit<P, "className" | "children" | "disabled"> & {
  * shadow and hairline, scaled from the trigger side, with a faster exit.
  */
 const popupSurface = [
-  "min-w-40 max-w-80 overflow-y-auto overscroll-contain rounded-lg border border-border bg-popover p-1 text-sm text-popover-foreground shadow-popup outline-none",
+  "min-w-40 max-w-80 overflow-y-auto overscroll-contain rounded-xl border border-border bg-popover p-1.5 text-sm text-popover-foreground shadow-popup outline-none",
   "max-h-[min(var(--available-height),--spacing(120))]",
   "origin-(--transform-origin) transition-[opacity,scale] duration-popup ease-enter",
   "data-starting-style:scale-96 data-starting-style:opacity-0",
@@ -56,7 +56,7 @@ const popupSurface = [
  */
 const sheetSurface = [
   "data-[presentation=sheet]:max-h-[80dvh] data-[presentation=sheet]:w-full data-[presentation=sheet]:max-w-none",
-  "data-[presentation=sheet]:rounded-none data-[presentation=sheet]:rounded-t-xl data-[presentation=sheet]:border-x-0 data-[presentation=sheet]:border-b-0",
+  "data-[presentation=sheet]:rounded-none data-[presentation=sheet]:rounded-t-2xl data-[presentation=sheet]:border-x-0 data-[presentation=sheet]:border-b-0",
   "data-[presentation=sheet]:p-2 data-[presentation=sheet]:pb-[max(--spacing(2),env(safe-area-inset-bottom))] data-[presentation=sheet]:shadow-modal",
   "data-[presentation=sheet]:transition-none",
   "data-[presentation=sheet]:data-starting-style:scale-100 data-[presentation=sheet]:data-starting-style:opacity-100",
@@ -64,16 +64,16 @@ const sheetSurface = [
 ];
 
 /**
- * Rows are 28 px with a 14 px leading column. When any row in the popup has
+ * Rows are 32 px with a 14 px leading column. When any row in the popup has
  * an icon or a check, rows without one indent to the same label edge.
  */
 const itemRow = [
-  "relative flex h-7 min-w-0 cursor-default items-center gap-2 rounded-sm px-2 outline-none select-none",
+  "relative flex h-8 min-w-0 cursor-default items-center gap-2 rounded-md px-2 outline-none select-none",
   "data-highlighted:bg-accent data-highlighted:text-accent-foreground",
   "data-disabled:pointer-events-none data-disabled:opacity-45 data-pending:cursor-progress",
   "data-destructive:text-destructive data-destructive:data-highlighted:bg-danger-soft",
   "in-data-has-icons:not-data-has-icon:ps-7.5",
-  "data-has-description:h-auto data-has-description:min-h-7 data-has-description:py-1",
+  "data-has-description:h-auto data-has-description:min-h-8 data-has-description:py-1.5",
   "phone:h-11 phone:text-base in-data-[presentation=sheet]:h-11 in-data-[presentation=sheet]:text-base",
   "[&_svg]:pointer-events-none [&_svg]:shrink-0 [&_svg:not([class*='size-'])]:size-3.5",
 ];
@@ -162,7 +162,7 @@ function MenuItemLabel({
   return (
     <span className="flex min-w-0 flex-1 flex-col">
       <span className="truncate">{children}</span>
-      <span className="truncate text-xs text-muted-foreground in-data-highlighted:text-current/70">
+      <span className="truncate text-xs text-muted-foreground in-data-highlighted:text-muted-foreground">
         {description}
       </span>
     </span>
@@ -275,7 +275,7 @@ function MenuGroupLabel({
   return (
     <MenuGroupLabelPrimitive
       className={cn(
-        "flex h-6 min-w-0 items-center truncate px-2 text-xs font-medium text-muted-foreground phone:h-8",
+        "flex h-7 min-w-0 items-center truncate px-2 text-xs font-medium text-muted-foreground phone:h-8",
         className,
       )}
       {...props}
@@ -288,7 +288,7 @@ function MenuSeparator({
   ...props
 }: WithClassName<React.ComponentProps<typeof MenuSeparatorPrimitive>>) {
   return (
-    <MenuSeparatorPrimitive className={cn("-mx-1 my-1 h-px bg-border", className)} {...props} />
+    <MenuSeparatorPrimitive className={cn("mx-2 my-1 h-px bg-border", className)} {...props} />
   );
 }
 

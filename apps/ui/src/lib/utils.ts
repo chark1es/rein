@@ -4,6 +4,19 @@ import { extendTailwindMerge } from "tailwind-merge";
 const twMerge = extendTailwindMerge({
   extend: {
     theme: {
+      // Keep type roles alongside text colors instead of merging them away.
+      text: [
+        "dialog",
+        "page",
+        "heading",
+        "title",
+        "headline",
+        "label",
+        "compact",
+        "small",
+        "caption",
+        "code",
+      ],
       shadow: ["popup", "modal"],
       ease: ["enter", "exit"],
     },

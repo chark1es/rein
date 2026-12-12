@@ -55,13 +55,13 @@ const backdropClassName = cn(
 /** The modal surface both dialogs and alert dialogs share. */
 const modalSurfaceClassName = cn(
   "flex flex-col overflow-hidden bg-popover text-sm text-popover-foreground outline-none",
-  "border border-border shadow-modal",
+  "shadow-modal",
 );
 
 const dialogContentVariants = cva(
   [
     modalSurfaceClassName,
-    "fixed inset-0 m-auto h-fit max-h-[calc(100dvh-4rem)] w-[calc(100%-2rem)] rounded-xl",
+    "fixed inset-0 m-auto h-fit max-h-[calc(100dvh-4rem)] w-[calc(100%-2rem)] rounded-2xl",
     "transition-[opacity,translate] duration-modal ease-enter",
     "data-starting-style:translate-y-2 data-starting-style:opacity-0",
     "data-ending-style:translate-y-1 data-ending-style:opacity-0 data-ending-style:duration-modal-exit data-ending-style:ease-exit",
@@ -82,7 +82,7 @@ const dialogContentVariants = cva(
 
 const sheetContentClassName = cn(
   modalSurfaceClassName,
-  "max-h-[92dvh] w-full rounded-t-xl border-x-0 border-b-0 pb-safe [--sheet-backdrop:var(--scrim)]",
+  "max-h-[92dvh] w-full rounded-t-2xl pb-safe [--sheet-backdrop:var(--scrim)]",
 );
 
 type DialogContentProps = Omit<React.ComponentProps<typeof DialogContentPrimitive>, "className"> &
@@ -158,7 +158,7 @@ function DialogContent({
 function SheetGrabber() {
   return (
     <div data-slot="sheet-grabber" aria-hidden="true" className="flex shrink-0 justify-center pt-2">
-      <div className="h-1 w-9 rounded-full bg-fill-2" />
+      <div className="h-1 w-9 rounded-full bg-line-2" />
     </div>
   );
 }
@@ -169,7 +169,7 @@ function DialogCloseIcon({ className }: { className?: string }) {
     <DialogClosePrimitive
       aria-label={t("close")}
       className={cn(
-        "hit-area relative -mt-1 -mr-1.5 inline-flex size-8 shrink-0 cursor-default items-center justify-center rounded-md text-muted-foreground",
+        "hit-area relative -mt-1 -me-2 inline-flex size-8 shrink-0 cursor-default items-center justify-center rounded-md text-muted-foreground",
         "transition-colors duration-micro ease-enter hover:bg-accent hover:text-foreground",
         "outline-none focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-ring",
         className,
@@ -194,7 +194,7 @@ function DialogHeader({ className, children, ...props }: React.ComponentProps<"d
       )}
       {...props}
     >
-      <div className="flex min-w-0 flex-1 flex-col gap-1">{children}</div>
+      <div className="flex min-w-0 flex-1 flex-col gap-1.5">{children}</div>
       {showClose ? <DialogCloseIcon /> : null}
     </div>
   );
@@ -207,7 +207,7 @@ function DialogBody({ className, ...props }: React.ComponentProps<"div">) {
     <div
       data-slot="dialog-body"
       className={cn(
-        "flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto overscroll-contain px-5 pt-1 pb-5",
+        "flex min-h-0 flex-1 flex-col gap-4 overflow-y-auto overscroll-contain px-5 pt-1 pb-5",
         sheet && "px-4 pb-4",
         className,
       )}
@@ -223,8 +223,9 @@ function DialogFooter({ className, ...props }: React.ComponentProps<"div">) {
     <div
       data-slot="dialog-footer"
       className={cn(
-        "flex shrink-0 items-center justify-end gap-2 border-t border-border px-5 py-3",
-        sheet && "gap-3 px-4 [&>button]:h-11 [&>button]:flex-1 [&>button]:justify-center",
+        "flex shrink-0 items-center flex-wrap justify-end gap-2 border-t border-border bg-bg-sunk px-5 py-3 [&>button]:min-h-8",
+        sheet &&
+          "gap-3 bg-popover px-4 [&>button]:h-11 [&>button]:flex-1 [&>button]:justify-center",
         className,
       )}
       {...props}
@@ -238,7 +239,10 @@ function DialogTitle({
 }: Omit<React.ComponentProps<typeof DialogTitlePrimitive>, "className"> & { className?: string }) {
   return (
     <DialogTitlePrimitive
-      className={cn("m-0 text-lg font-semibold text-foreground", className)}
+      className={cn(
+        "m-0 text-dialog font-semibold text-balance text-foreground wrap-anywhere",
+        className,
+      )}
       {...props}
     />
   );
@@ -252,7 +256,10 @@ function DialogDescription({
 }) {
   return (
     <DialogDescriptionPrimitive
-      className={cn("m-0 text-sm text-muted-foreground", className)}
+      className={cn(
+        "m-0 text-sm leading-5 text-pretty text-muted-foreground wrap-anywhere phone:text-base",
+        className,
+      )}
       {...props}
     />
   );

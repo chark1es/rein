@@ -31,46 +31,48 @@ export function Hero({ theme, release }: { theme: Theme; release: Release }) {
     <section className="s-hero" aria-labelledby="hero-title">
       <div className="s-wrap">
         <div className="s-hero-copy">
-          <h1 id="hero-title">One inbox for every coding agent, on every machine you&nbsp;own.</h1>
-          <p className="s-lead">
-            rein runs Claude Code, Codex, OpenCode and Antigravity on your workstation, laptop, WSL
-            distro or server. Every thread lands in one place, on your desk and on your phone, and
-            the only thing that asks for you is the thing that needs you.
-          </p>
-          <div className="s-actions">
-            <a
-              className="s-btn s-btn-primary"
-              href={primary.asset ? release.url(primary.asset) : "#download"}
-            >
-              {primary.label}
-            </a>
-            <a className="s-btn s-btn-quiet" href="#demo" data-demo-open>
-              <Play size={14} strokeWidth={2} aria-hidden="true" />
-              Try the live demo
-            </a>
+          <div>
+            <h1 id="hero-title">
+              One inbox for every coding agent, on every machine you&nbsp;own.
+            </h1>
+            <ul className="s-harnesses" aria-label="Works with">
+              {HARNESSES.map((h) => (
+                <li key={h.name}>
+                  <Blobatar name={h.seed} size={20} background={false} aria-hidden="true" />
+                  {h.name}
+                </li>
+              ))}
+              <li className="s-harness-more">and any local ACP agent</li>
+            </ul>
           </div>
-          <p className="s-hero-meta">
-            <span className="num">v{release.version}</span>
-            <span aria-hidden="true">·</span>
-            <a href="#download">macOS, Windows, Linux and Android</a>
-            <span aria-hidden="true">·</span>
-            <a href={WEB_APP}>Open in browser</a>
-            <span aria-hidden="true">·</span>
-            <a href={RELEASES}>
-              Release notes
-              <ArrowUpRight size={12} strokeWidth={2} aria-hidden="true" />
-            </a>
-          </p>
+          <div>
+            <p className="s-lead">
+              rein runs Claude Code, Codex, OpenCode and Antigravity on your workstation, laptop,
+              WSL distro or server. Every thread lands in one place, on your desk and on your phone,
+              and the only thing that asks for you is the thing that needs you.
+            </p>
+            <div className="s-actions">
+              <a
+                className="s-btn s-btn-primary"
+                href={primary.asset ? release.url(primary.asset) : "#download"}
+              >
+                {primary.label}
+              </a>
+              <a className="s-btn s-btn-quiet" href="#demo" data-demo-open>
+                <Play size={14} strokeWidth={2} aria-hidden="true" />
+                Try the live demo
+              </a>
+            </div>
+            <p className="s-hero-meta">
+              <a href="#download">macOS, Windows, Linux and Android</a>
+              <a href={WEB_APP}>Open in browser</a>
+              <a href={RELEASES}>
+                v{release.version} release notes
+                <ArrowUpRight size={12} strokeWidth={2} aria-hidden="true" />
+              </a>
+            </p>
+          </div>
         </div>
-        <ul className="s-harnesses" aria-label="Works with">
-          {HARNESSES.map((h) => (
-            <li key={h.name}>
-              <Blobatar name={h.seed} size={20} background={false} aria-hidden="true" />
-              {h.name}
-            </li>
-          ))}
-          <li className="s-harness-more">and any local ACP agent</li>
-        </ul>
         <ProductFrame theme={theme} />
       </div>
     </section>
@@ -89,7 +91,7 @@ function ProductFrame({ theme }: { theme: Theme }) {
       if (!target) return;
       event.preventDefault();
       setMode("live");
-      frameRef.current?.scrollIntoView({ behavior: "smooth", block: "center" });
+      frameRef.current?.scrollIntoView({ block: "center" });
     };
     document.addEventListener("click", open);
     return () => document.removeEventListener("click", open);
@@ -173,6 +175,27 @@ export function SegButton({
       type="button"
       role="radio"
       aria-checked={active}
+      tabIndex={active ? 0 : -1}
+      onKeyDown={(event) => {
+        const radios =
+          event.currentTarget.parentElement?.querySelectorAll<HTMLButtonElement>('[role="radio"]');
+        if (!radios?.length) return;
+        const index = Array.from(radios).indexOf(event.currentTarget);
+        const next: Record<string, number> = {
+          ArrowRight: index + 1,
+          ArrowDown: index + 1,
+          ArrowLeft: index - 1,
+          ArrowUp: index - 1,
+          Home: 0,
+          End: radios.length - 1,
+        };
+        const target = next[event.key];
+        if (target === undefined) return;
+        event.preventDefault();
+        const radio = radios[(target + radios.length) % radios.length];
+        radio?.focus();
+        radio?.click();
+      }}
       className="s-seg-btn"
       onClick={onClick}
     >

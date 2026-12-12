@@ -22,6 +22,11 @@ type LegalPageProps = {
 
 function LegalPage({ title, date, toc, summary, children }: LegalPageProps) {
   const { pref, cycle } = useTheme();
+  const links = toc.map((entry) => (
+    <a key={entry.id} href={`#${entry.id}`}>
+      {entry.title}
+    </a>
+  ));
   return (
     <>
       <a className="s-skip" href="#main">
@@ -31,15 +36,15 @@ function LegalPage({ title, date, toc, summary, children }: LegalPageProps) {
       <main id="main" className="s-wrap s-legal">
         <nav className="s-legal-toc" aria-label="On this page">
           <p>On this page</p>
-          {toc.map((entry) => (
-            <a key={entry.id} href={`#${entry.id}`}>
-              {entry.title}
-            </a>
-          ))}
+          {links}
         </nav>
         <article>
           <h1>{title}</h1>
           <p className="s-legal-date">{date}</p>
+          <details className="s-legal-jump">
+            <summary>On this page</summary>
+            <nav aria-label="On this page">{links}</nav>
+          </details>
           {summary && <div className="s-legal-summary">{summary}</div>}
           {children}
         </article>

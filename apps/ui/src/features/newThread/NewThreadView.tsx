@@ -1513,7 +1513,7 @@ export function NewThreadView() {
         >
           <div className="q-col flex w-full flex-col" style={{ gap: 8 }}>
             <div className="mb-6 flex flex-col items-center gap-2 text-center">
-              <h2 className="m-0 max-w-full text-2xl font-normal tracking-[-0.02em] text-fg sm:text-3xl">
+              <h2 className="m-0 max-w-full text-2xl font-medium tracking-[-0.02em] text-balance text-fg wrap-anywhere sm:text-3xl">
                 {chat || !preset ? (
                   t("newThread.hero.chat")
                 ) : (

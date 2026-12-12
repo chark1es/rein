@@ -53,7 +53,7 @@ colors:
     fg-2: "oklch(0.760 0.005 260)"
     fg-3: "oklch(0.640 0.006 260)"
     accent: "oklch(0.560 0.170 258)"
-    accent-hi: "oklch(0.610 0.170 258)"
+    accent-hi: "oklch(0.515 0.170 258)"
     accent-fg: "oklch(0.995 0 0)"
     accent-tx: "oklch(0.760 0.120 258)"
     accent-soft: "oklch(0.275 0.050 258)"

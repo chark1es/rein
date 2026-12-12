@@ -86,9 +86,9 @@ function Kbd({ className, children, ...props }: React.ComponentProps<"kbd">) {
       data-slot="kbd"
       aria-label={text === null ? undefined : keyLabel(text)}
       className={cn(
-        "pointer-events-none inline-flex h-4.5 min-w-4.5 shrink-0 items-center justify-center gap-0.5 rounded-sm border border-border px-1 font-sans text-xs leading-none font-medium whitespace-nowrap text-muted-foreground tabular-nums select-none",
+        "pointer-events-none inline-flex h-4.5 min-w-4.5 shrink-0 items-center justify-center gap-0.5 rounded-sm border border-line-2 bg-card px-1 font-sans text-xs leading-none font-medium whitespace-nowrap text-muted-foreground tabular-nums select-none",
         "[&_svg]:size-3 [&_svg]:shrink-0",
-        "in-[[data-slot=button][data-variant=default]]:border-primary-foreground/30 in-[[data-slot=button][data-variant=default]]:text-primary-foreground",
+        "in-[[data-slot=button][data-variant=default]]:bg-transparent in-[[data-slot=button][data-variant=default]]:border-primary-foreground/30 in-[[data-slot=button][data-variant=default]]:text-primary-foreground",
         className,
       )}
       {...props}

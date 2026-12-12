@@ -23,7 +23,7 @@ function isImage(mime: string): boolean {
 function SavedAttachment({ attachment }: { attachment: Attachment }) {
   const { t } = useTranslation("thread");
   return (
-    <div className="flex h-12 w-full items-center gap-2 rounded-lg border border-line bg-bg-side px-2 sm:h-9">
+    <div className="flex min-h-12 w-full items-center gap-2 rounded-lg border border-line bg-bg-sunk px-3 py-2">
       <FileTextIcon className="size-4 shrink-0 text-fg-3" aria-hidden />
       <div className="min-w-0 flex-1">
         <p className="truncate text-small font-medium text-fg">{attachment.name}</p>
@@ -64,7 +64,7 @@ function DownloadButton({ attachment, className }: { attachment: Attachment; cla
         onClick={() => void download()}
         aria-label={t("attachments.download", { name: attachment.name })}
         className={cn(
-          "flex size-10 shrink-0 items-center justify-center rounded-md text-fg-3 transition-colors duration-micro hover:bg-bg hover:text-fg focus-visible:ring-2 focus-visible:ring-focus focus-visible:outline-none disabled:opacity-60 sm:size-7",
+          "flex size-11 shrink-0 items-center justify-center rounded-md text-fg-3 transition-colors duration-micro hover:bg-bg hover:text-fg focus-visible:ring-2 focus-visible:ring-focus focus-visible:outline-none disabled:opacity-60 sm:size-7",
           className,
         )}
         disabled={busy}
@@ -113,7 +113,7 @@ function Thumbnail({ attachment, onOpen }: { attachment: Attachment; onOpen: () 
           className="size-full object-cover transition-transform duration-popup ease-enter group-hover:scale-[1.015]"
         />
       )}
-      <span className="absolute inset-x-0 bottom-0 truncate bg-[var(--scrim)] px-1.5 py-0.5 text-left text-small text-fg">
+      <span className="absolute inset-x-0 bottom-0 truncate border-t border-line bg-bg-raised px-2 py-1 text-start text-small text-fg">
         {attachment.name}
       </span>
     </button>

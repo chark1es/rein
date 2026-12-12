@@ -44,7 +44,7 @@ function SheetContent({ className, size = "auto", children, ...props }: SheetCon
         data-size={size}
         className={cn(
           modalSurfaceClassName,
-          "w-full rounded-t-xl border-x-0 border-b-0 pb-safe",
+          "w-full rounded-t-2xl pb-safe",
           size === "large" ? "h-[calc(100dvh-env(safe-area-inset-top)-0.5rem)]" : "max-h-[92dvh]",
           className,
         )}
@@ -86,7 +86,7 @@ function SheetFooter({ className, ...props }: React.ComponentProps<"div">) {
       data-slot="sheet-footer"
       className={cn(
         // Equal columns: flex-1 would still give a bordered button its border.
-        "grid shrink-0 grid-flow-col auto-cols-fr items-center gap-3 px-4 pt-3 [&>button]:h-11 [&>button]:justify-center",
+        "grid shrink-0 grid-flow-col auto-cols-fr items-center gap-3 border-t border-border px-4 pt-3 [&>button]:h-11 [&>button]:justify-center",
         className,
       )}
       {...props}
@@ -100,7 +100,10 @@ function SheetTitle({
 }: Omit<React.ComponentProps<typeof DrawerTitlePrimitive>, "className"> & { className?: string }) {
   return (
     <DrawerTitlePrimitive
-      className={cn("m-0 text-lg font-semibold text-foreground", className)}
+      className={cn(
+        "m-0 text-dialog font-semibold text-balance text-foreground wrap-anywhere",
+        className,
+      )}
       {...props}
     />
   );
@@ -114,7 +117,10 @@ function SheetDescription({
 }) {
   return (
     <DrawerDescriptionPrimitive
-      className={cn("m-0 text-sm text-muted-foreground", className)}
+      className={cn(
+        "m-0 text-sm leading-5 text-pretty text-muted-foreground wrap-anywhere phone:text-base",
+        className,
+      )}
       {...props}
     />
   );

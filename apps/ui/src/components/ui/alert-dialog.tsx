@@ -30,7 +30,7 @@ function AlertDialogContent({
       <AlertDialogContentPrimitive
         className={cn(
           modalSurfaceClassName,
-          "fixed inset-0 m-auto h-fit max-h-[calc(100dvh-4rem)] w-[calc(100%-2rem)] max-w-100 rounded-xl",
+          "fixed inset-0 m-auto h-fit max-h-[calc(100dvh-4rem)] w-[calc(100%-2rem)] max-w-100 rounded-2xl",
           "transition-[opacity,translate] duration-modal ease-enter",
           "data-starting-style:translate-y-2 data-starting-style:opacity-0",
           "data-ending-style:translate-y-1 data-ending-style:opacity-0 data-ending-style:duration-modal-exit data-ending-style:ease-exit",
@@ -49,7 +49,10 @@ function AlertDialogHeader({ className, ...props }: React.ComponentProps<"div">)
   return (
     <div
       data-slot="alert-dialog-header"
-      className={cn("flex flex-col gap-1 px-5 pt-5 pb-4", className)}
+      className={cn(
+        "flex min-h-0 flex-col gap-1.5 overflow-y-auto overscroll-contain px-5 py-5 phone:px-4",
+        className,
+      )}
       {...props}
     />
   );
@@ -60,7 +63,7 @@ function AlertDialogFooter({ className, ...props }: React.ComponentProps<"div">)
     <div
       data-slot="alert-dialog-footer"
       className={cn(
-        "flex items-center justify-end gap-2 border-t border-border px-5 py-3",
+        "flex shrink-0 flex-wrap items-center justify-end gap-2 border-t border-border bg-bg-sunk px-5 py-3 [&>button]:min-h-8",
         "phone:gap-3 phone:px-4 phone:[&>button]:h-11 phone:[&>button]:flex-1",
         className,
       )}
@@ -77,7 +80,10 @@ function AlertDialogTitle({
 }) {
   return (
     <AlertDialogTitlePrimitive
-      className={cn("m-0 text-lg font-semibold text-foreground", className)}
+      className={cn(
+        "m-0 text-dialog font-semibold text-balance text-foreground wrap-anywhere",
+        className,
+      )}
       {...props}
     />
   );
@@ -91,7 +97,10 @@ function AlertDialogDescription({
 }) {
   return (
     <AlertDialogDescriptionPrimitive
-      className={cn("m-0 text-sm text-muted-foreground", className)}
+      className={cn(
+        "m-0 text-sm leading-5 text-pretty text-muted-foreground wrap-anywhere phone:text-base",
+        className,
+      )}
       {...props}
     />
   );

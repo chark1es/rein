@@ -27,9 +27,10 @@ struct AgentsLiveActivity: Widget {
         }
         DynamicIslandExpandedRegion(.trailing) {
           Text(context.isStale ? context.state.stale : context.state.headline)
-            .font(.system(size: 12))
+            .font(.system(size: 12).monospacedDigit())
             .foregroundStyle(.secondary)
             .lineLimit(1)
+            .minimumScaleFactor(0.9)
             .padding(.trailing, 4)
         }
         DynamicIslandExpandedRegion(.bottom) {
@@ -66,7 +67,7 @@ struct AgentsActivityBanner: View {
       HStack(alignment: .firstTextBaseline, spacing: 8) {
         GlanceWordmark()
         Text(stale ? state.stale : state.headline)
-          .font(.system(size: 15, weight: .semibold))
+          .font(.system(size: 15, weight: .semibold).monospacedDigit())
           .lineLimit(1)
         Spacer(minLength: 0)
       }
@@ -74,6 +75,6 @@ struct AgentsActivityBanner: View {
         GlanceRowView(row: lead)
       }
     }
-    .opacity(stale ? 0.6 : 1)
+    .opacity(stale ? 0.8 : 1)
   }
 }

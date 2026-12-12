@@ -89,7 +89,7 @@ struct AgentsWidgetView: View {
         Text(snapshot.updatedAt, style: .time)
       }
     }
-    .font(.system(size: 11))
+    .font(.caption2.monospacedDigit())
     .foregroundStyle(.secondary)
     .lineLimit(1)
   }
@@ -105,6 +105,7 @@ struct AgentsWidgetView: View {
         }
       }
       Text(snapshot.isEmpty ? snapshot.words.empty : snapshot.headline)
+        .monospacedDigit()
         .font(.system(size: 15, weight: .semibold))
         .lineLimit(3)
         .foregroundStyle(snapshot.isEmpty ? .secondary : .primary)
@@ -117,21 +118,22 @@ struct AgentsWidgetView: View {
       }
       footer(snapshot)
     }
-    .opacity(entry.stale ? 0.6 : 1)
+    .opacity(entry.stale ? 0.8 : 1)
     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
   }
 
   private func list(_ snapshot: GlanceSnapshot, rows: Int) -> some View {
     VStack(alignment: .leading, spacing: 8) {
-      HStack(alignment: .firstTextBaseline) {
+      HStack(alignment: .firstTextBaseline, spacing: 8) {
         Text(snapshot.words.title)
           .font(.system(size: 13, weight: .semibold))
         Text(snapshot.isEmpty ? snapshot.words.empty : snapshot.headline)
-          .font(.system(size: 12))
+          .font(.system(size: 12).monospacedDigit())
           .foregroundStyle(.secondary)
           .lineLimit(1)
         Spacer(minLength: 0)
         footer(snapshot)
+          .layoutPriority(1)
       }
       ForEach(snapshot.rows.prefix(rows)) { row in
         if let link = row.link {
@@ -142,14 +144,14 @@ struct AgentsWidgetView: View {
       }
       Spacer(minLength: 0)
     }
-    .opacity(entry.stale ? 0.6 : 1)
+    .opacity(entry.stale ? 0.8 : 1)
     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
   }
 
   private func lockScreen(_ snapshot: GlanceSnapshot) -> some View {
-    VStack(alignment: .leading, spacing: 1) {
+    VStack(alignment: .leading, spacing: 2) {
       Text(entry.stale ? snapshot.words.stale : snapshot.isEmpty ? snapshot.words.empty : snapshot.headline)
-        .font(.system(size: 14, weight: .semibold))
+        .font(.system(size: 14, weight: .semibold).monospacedDigit())
         .lineLimit(1)
       if let lead = snapshot.lead, !entry.stale {
         Text(lead.title).lineLimit(1)
