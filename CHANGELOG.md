@@ -11,23 +11,20 @@ All notable changes to rein are recorded here. The format follows
   skills and MCP servers** on, a server you add, change, switch on or off, or remove on one
   computer shows up on your others within seconds. Its tokens and other secret values are
   encrypted on your computer for each of your other computers you confirmed, so rein-connect
-  passes them along without being able to read them. A new computer gets no secret until you
-  confirm it: the MCP page on a computer that has them asks **Send MCP secrets to …?** and shows
-  the new computer's key fingerprint, which the new computer shows too. Until then, and until the
-  values arrive, it lists the server as **Waiting for secrets** and does not run it. A computer
-  trusts only computers you confirmed on it; what another computer says counts for nothing, and a
-  computer rein-connect adds on its own gets nothing. The exception is a computer new to MCP sync:
-  until you confirm anything on it, it takes the first computer that *says* it confirmed it as the
-  one it hears from. It sends that computer nothing, but takes its definitions and removals, so a
-  rein-connect that got there first could feed it servers; nothing of that ever leaves that
-  computer, it keeps waiting for your real servers' secrets, and your other computers keep asking
-  to confirm it. A computer that has synced before never takes one. Changes from your other
-  computers reach a computer through the one that confirmed it; while that one is offline the page
-  says **Waiting for secrets — needs <computer> online**, and confirming the two computers on each
-  other removes that wait. A keychain that fails halfway through an update never leaves a server
-  with old and new values mixed, nor running with the old ones; a computer whose key changes gets
-  its values again once you confirm its new fingerprint; and a sync too big for one request (a
-  first sync, or a server sent to many computers) goes out in several. The MCP page
+  passes them along without being able to read them. Secrets flow between two computers once you
+  confirmed each on the other, comparing key fingerprints: the MCP page on a computer that has
+  them asks **Send MCP secrets to …?**, and the new computer then asks **Accept MCP secrets from
+  …?** (either may go first). Until then, and until the values arrive, the new computer lists the
+  server as **Waiting for secrets**, does not run it, and says what will help: accept a computer
+  here, confirm this one on another, or a computer to come online. A computer trusts only
+  computers you confirmed on it, with no exception; what another computer says only makes it ask
+  you, and a computer rein-connect adds on its own gets nothing and runs nothing. Changes from your
+  other computers reach a computer through one confirmed on both sides with it. A keychain that
+  fails halfway through an update never leaves a server with old and new values mixed, nor running
+  with the old ones, nor stopped; a computer whose key changes gets its values again once you
+  confirm its new fingerprint (what was encrypted with its old key no longer counts); a sync too
+  big for one request (a first sync, or a server sent to many computers) goes out in several; and
+  a server too large to sync is held back alone, with the reason on the page. The MCP page
   says where a change came from, and when two computers changed the same server (even only its
   token), or both already had one with the same name but different settings or tokens, nothing is
   lost: both versions are kept until you choose. Signing in to another account removes the
