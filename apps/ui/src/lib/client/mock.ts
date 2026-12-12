@@ -2355,6 +2355,13 @@ class MockDaemon {
     this.failLists = scenario === "error" && this.attempt > 0;
     this.failThread = scenario === "error";
     this.holdLists = scenario === "loading";
+    // A computer just signed in that nobody confirmed for MCP secrets yet
+    // (ADR-136): its synced servers wait and it asks about nobody.
+    if (scenario === "mcp-new-computer") {
+      this.mcpNewComputer = true;
+      this.mcpSyncAsks = [];
+      this.mcpSyncConflicts = [];
+    }
     this.blobs.set(DEMO_IMAGE_ID, {
       bytes: DEMO_IMAGE_BYTES,
       name: DEMO_IMAGE_NAME,
@@ -4502,6 +4509,9 @@ class MockDaemon {
     },
   ];
 
+  /** This computer waits to be confirmed for MCP secrets (ADR-136). */
+  private mcpNewComputer = false;
+
   /** Computers asking for this one's MCP secrets (ADR-136). */
   private mcpSyncAsks: McpSyncMachine[] = [
     {
@@ -4519,7 +4529,7 @@ class MockDaemon {
       waiting: this.mcpServers.filter((server) => server.sync?.waiting).length,
       conflicts: this.mcpSyncConflicts,
       fingerprint: "3F2A 91C0 7BDE 1144 09AF",
-      awaiting_confirmation: false,
+      awaiting_confirmation: this.mcpNewComputer,
       confirm: this.mcpSyncAsks,
     };
   }
