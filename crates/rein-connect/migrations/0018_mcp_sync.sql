@@ -66,23 +66,37 @@ CREATE TABLE IF NOT EXISTS mcp_sync_packets (
 CREATE INDEX IF NOT EXISTS mcp_sync_packets_recipient_idx
     ON mcp_sync_packets (recipient_device_id, sync_seq);
 
--- "I confirmed this machine's key": statements one machine seals to another
--- of the account's machines, so each learns which machines the person
--- confirmed without trusting connect's device list. Connect cannot read or
--- forge one; it deletes those to, from or about a revoked machine in the
--- revocation's transaction.
+-- "I confirmed your key": a statement one machine seals to another of the
+-- account's machines that the person confirmed on it, about that machine
+-- alone; a brand-new machine takes the first one as the machine it hears
+-- from (ADR-136). One per (sender, recipient), never passed on. Connect
+-- cannot read or forge one; it deletes those to or from a revoked machine
+-- in the revocation's transaction.
 CREATE TABLE IF NOT EXISTS mcp_sync_confirmations (
     user_id             UUID NOT NULL REFERENCES users (id) ON DELETE CASCADE,
     sender_device_id    UUID NOT NULL REFERENCES devices (id) ON DELETE CASCADE,
     recipient_device_id UUID NOT NULL REFERENCES devices (id) ON DELETE CASCADE,
-    subject_device_id   UUID NOT NULL REFERENCES devices (id) ON DELETE CASCADE,
     sealed              BYTEA NOT NULL,
     sync_seq            BIGINT NOT NULL,
     created_at          TIMESTAMPTZ NOT NULL DEFAULT now(),
-    PRIMARY KEY (user_id, sender_device_id, recipient_device_id, subject_device_id)
+    PRIMARY KEY (user_id, sender_device_id, recipient_device_id)
 );
 CREATE INDEX IF NOT EXISTS mcp_sync_confirmations_recipient_idx
     ON mcp_sync_confirmations (recipient_device_id, sync_seq);
+
+-- Whose packets each machine opens, as its last pull said (the machines the
+-- person confirmed on it, and its first confirmer). A packet for a machine
+-- is stored only from one of them, and a machine lacks a server's values
+-- until one of them sealed them, so a packet it cannot open never stands in
+-- for one it can. A machine that named none takes packets from any. Only
+-- whom packets are kept from depends on it: a machine decides itself what
+-- it opens.
+CREATE TABLE IF NOT EXISTS mcp_sync_opens (
+    user_id          UUID NOT NULL REFERENCES users (id) ON DELETE CASCADE,
+    device_id        UUID NOT NULL REFERENCES devices (id) ON DELETE CASCADE,
+    sender_device_id UUID NOT NULL REFERENCES devices (id) ON DELETE CASCADE,
+    PRIMARY KEY (user_id, device_id, sender_device_id)
+);
 
 -- What connect decided for each pushed edit (ADR-136 rule 5): accepted as a
 -- revision, or refused. Every edit is decided once. A pull may ask what

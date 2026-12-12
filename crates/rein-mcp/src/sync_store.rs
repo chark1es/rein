@@ -13,13 +13,12 @@
 //!   machine has not applied yet, because its packet has not arrived, a
 //!   local change is still out, or its name is still taken here.
 //! - `mcp_sync_conflicts`: what waits for the person, per account.
-//! - `mcp_sync_trust` and `mcp_sync_heard`: the machines the person
-//!   confirmed or declined here, and the newest confirmation statement (or
-//!   withdrawal) this machine opened from each sender about each subject,
-//!   per account; whom it trusts is derived from both.
-//! - `mcp_sync_said`: what this machine said (or is about to say) to each
-//!   machine about each other, recorded before the push, and whether
-//!   rein-connect took it.
+//! - `mcp_sync_trust`: the machines the person confirmed or declined here,
+//!   per account, and whether rein-connect took this machine's "I confirmed
+//!   you" for each confirmed one (`told`).
+//! - `mcp_sync_confirmers`: the machines that said they confirmed this one
+//!   (a direct statement, opened with their key), per account, and which of
+//!   them is its first confirmer (`bootstrap`).
 //! - `mcp_sync_replace`: replaces in progress, finished or undone at start.
 //! - `mcp_sync_state`: the Connect session and account all of it belongs
 //!   to, and the pull cursor.
@@ -31,7 +30,6 @@ use std::collections::BTreeMap;
 
 use chrono::{DateTime, Utc};
 use rein_protocol::{McpSyncConflictKind, McpSyncEntry};
-use serde::{Deserialize, Serialize};
 use sqlx::{Row, SqlitePool};
 
 use crate::registry::{RegistryError, ServerRecord};
@@ -120,26 +118,14 @@ pub fn new_edit() -> String {
     uuid::Uuid::now_v7().simple().to_string()
 }
 
-/// How far this machine trusts another machine's key (ADR-136).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+/// What the person decided here about another machine's key (ADR-136).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TrustLevel {
-    /// The person declined to send secrets to it here: neither sent to
-    /// nor heard from, and not asked again for this key.
+    /// The person declined to exchange secrets with it here: neither sent
+    /// to nor heard from, and not asked again, whatever key it shows.
     Declined,
-    /// Vouched for by a machine this one only receives from: heard from,
-    /// never sent to.
-    VouchedReceive,
-    /// This machine's bootstrap identity: the first machine whose direct
-    /// statement (no chain) named this machine's own key while this machine had no root at all
-    /// ([`SyncStore::put_bootstrap`]). Heard from, never sent to: this
-    /// machine did nothing to check its key, so it gets nothing of this
-    /// machine's.
-    Confirmer,
-    /// Vouched for by a machine this one sends to (whom the person
-    /// confirmed here, or one vouched by such a machine): sent to and heard
-    /// from.
-    Vouched,
-    /// The person confirmed it here, comparing its fingerprint.
+    /// The person confirmed it here, comparing its fingerprint: sent to and
+    /// heard from while it shows that key.
     Confirmed,
 }
 
@@ -147,9 +133,6 @@ impl TrustLevel {
     fn as_str(self) -> &'static str {
         match self {
             Self::Declined => "declined",
-            Self::VouchedReceive => "vouched_receive",
-            Self::Confirmer => "confirmer",
-            Self::Vouched => "vouched",
             Self::Confirmed => "confirmed",
         }
     }
@@ -157,74 +140,37 @@ impl TrustLevel {
     fn parse(value: &str) -> Option<Self> {
         Some(match value {
             "declined" => Self::Declined,
-            "vouched_receive" => Self::VouchedReceive,
-            "confirmer" => Self::Confirmer,
-            "vouched" => Self::Vouched,
             "confirmed" => Self::Confirmed,
             _ => return None,
         })
     }
-
-    /// Secrets may be sealed to it.
-    pub fn sends(self) -> bool {
-        matches!(self, Self::Vouched | Self::Confirmed)
-    }
-
-    /// Its packets and statements are opened.
-    pub fn receives(self) -> bool {
-        !matches!(self, Self::Declined)
-    }
 }
 
-/// "`sender` confirmed `subject`'s key `key`" (or, `receive_only`, "`sender`
-/// hears from it"), as this machine opened it with `sender`'s key
-/// `sender_key`.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Heard {
-    /// The machine that sealed it.
-    pub sender: String,
-    /// The key it opened with, base64url.
-    pub sender_key: String,
-    /// The machine vouched for (this one, when it confirmed this machine).
-    pub subject: String,
-    /// The key vouched for, base64url.
-    pub key: String,
-    /// The sender only hears from the subject (it is the sender's first
-    /// confirmer, or vouched for by one): the subject is at most heard from
-    /// here, never sent to, whoever the sender is.
-    pub receive_only: bool,
-    /// The machines between the sender's own decision and the subject, as
-    /// the sender trusts them (empty when the sender decided about the
-    /// subject itself): every one must still be live here for the
-    /// statement to count (review round 3).
-    pub chain: Vec<Link>,
-}
-
-/// One machine a vouch passed through, with the key it was trusted with.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-pub struct Link {
-    /// Its connect device id.
-    pub device: String,
-    /// Its X25519 key, base64url.
-    pub key: String,
-}
-
-/// What this machine decided about one machine's key: the roots of
-/// everything it trusts. [`TrustLevel::Confirmed`] or
-/// [`TrustLevel::Declined`] are the person's decisions here;
-/// [`TrustLevel::Confirmer`] is the one bootstrap identity
-/// ([`SyncStore::put_bootstrap`]). The other levels are derived each sync
-/// from these and the statements heard, never stored.
+/// What the person decided here about one machine's key.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Trust {
     /// Its connect device id.
     pub device_id: String,
-    /// The X25519 key trusted, base64url.
+    /// The X25519 key decided about, base64url.
     pub key: String,
-    /// How far.
+    /// The decision.
     pub level: TrustLevel,
-    /// The machine whose statement it came from, when vouched.
-    pub via: Option<String>,
+    /// rein-connect took this machine's "I confirmed you" for this key.
+    pub told: bool,
+}
+
+/// A machine that said it confirmed this one, in a statement this machine
+/// opened with that machine's key.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Confirmer {
+    /// Its connect device id.
+    pub device_id: String,
+    /// The key its statement opened with, base64url.
+    pub key: String,
+    /// This machine's key it named, base64url.
+    pub named: String,
+    /// It is this machine's first confirmer ([`SyncStore::put_confirmer`]).
+    pub bootstrap: bool,
 }
 
 /// What following a new Connect session does ([`SyncStore::follow_plan`]).
@@ -247,34 +193,22 @@ const OWNER: &str = "owner";
 const SCHEMA: &str = "schema";
 /// The shape of the tables below. State from another shape (a build of
 /// this feature before it was released) is dropped, never adopted.
-const SCHEMA_VERSION: &str = "10";
+const SCHEMA_VERSION: &str = "11";
 const ACCOUNT: &str = "account";
-const TABLES: [&str; 8] = [
+/// Every table sync has had, current or not: all are dropped when the
+/// shape changes.
+const TABLES: [&str; 9] = [
     "mcp_sync_meta",
     "mcp_sync_pending",
     "mcp_sync_conflicts",
     "mcp_sync_state",
     "mcp_sync_replace",
     "mcp_sync_trust",
+    "mcp_sync_confirmers",
     "mcp_sync_said",
     "mcp_sync_heard",
 ];
 const CURSOR: &str = "cursor";
-/// The last sequence this machine gave a statement it sealed.
-const STATEMENT_SEQ: &str = "statement_seq";
-
-/// What this machine said to one machine about another
-/// ([`SyncStore::said`]).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Said {
-    /// What it said: the subject's key, whether only heard from and the
-    /// chain, or that it took it back.
-    pub said_as: String,
-    /// The statement's sequence.
-    pub seq: i64,
-    /// rein-connect took it (the push answer came back).
-    pub landed: bool,
-}
 
 impl SyncStore {
     /// Opens the tables in the registry's database.
@@ -332,29 +266,17 @@ impl SyncStore {
                 device_id TEXT NOT NULL,\
                 key TEXT NOT NULL,\
                 level TEXT NOT NULL,\
-                via TEXT,\
+                told INTEGER NOT NULL DEFAULT 0,\
                 at TEXT NOT NULL,\
                 PRIMARY KEY (account, device_id)\
             )",
-            "CREATE TABLE IF NOT EXISTS mcp_sync_heard (\
+            "CREATE TABLE IF NOT EXISTS mcp_sync_confirmers (\
                 account TEXT NOT NULL,\
-                sender TEXT NOT NULL,\
-                sender_key TEXT NOT NULL,\
-                subject TEXT NOT NULL,\
+                device_id TEXT NOT NULL,\
                 key TEXT NOT NULL,\
-                receive_only INTEGER NOT NULL DEFAULT 0,\
-                chain TEXT NOT NULL DEFAULT '[]',\
-                seq INTEGER NOT NULL,\
-                withdrawn INTEGER NOT NULL DEFAULT 0,\
-                PRIMARY KEY (account, sender, subject)\
-            )",
-            "CREATE TABLE IF NOT EXISTS mcp_sync_said (\
-                recipient TEXT NOT NULL,\
-                subject TEXT NOT NULL,\
-                key TEXT NOT NULL,\
-                seq INTEGER NOT NULL,\
-                landed INTEGER NOT NULL DEFAULT 0,\
-                PRIMARY KEY (recipient, subject)\
+                named TEXT NOT NULL,\
+                bootstrap INTEGER NOT NULL DEFAULT 0,\
+                PRIMARY KEY (account, device_id)\
             )",
             "CREATE TABLE IF NOT EXISTS mcp_sync_replace (\
                 old_id TEXT PRIMARY KEY NOT NULL,\
@@ -473,28 +395,20 @@ impl SyncStore {
         sqlx::query("DELETE FROM mcp_sync_pending")
             .execute(&mut *tx)
             .await?;
-        // What this machine told the others goes out again to the new
-        // session's relay, and what it no longer stands behind is still
-        // taken back; whom it trusts stays with the account. Another
-        // account's machines are told nothing of this one's.
-        sqlx::query(if plan.same_account {
-            "UPDATE mcp_sync_said SET landed = 0"
-        } else {
-            "DELETE FROM mcp_sync_said"
-        })
-        .execute(&mut *tx)
-        .await?;
+        // Whom this machine trusts stays with the account; its "I confirmed
+        // you" goes out again through the new session.
+        sqlx::query("UPDATE mcp_sync_trust SET told = 0")
+            .execute(&mut *tx)
+            .await?;
         sqlx::query("DELETE FROM mcp_sync_conflicts WHERE kind = 'same_name'")
             .execute(&mut *tx)
             .await?;
         sqlx::query("UPDATE mcp_sync_meta SET held = 0")
             .execute(&mut *tx)
             .await?;
-        sqlx::query(
-            "DELETE FROM mcp_sync_state WHERE key NOT IN ('schema', 'account', 'statement_seq')",
-        )
-        .execute(&mut *tx)
-        .await?;
+        sqlx::query("DELETE FROM mcp_sync_state WHERE key NOT IN ('schema', 'account')")
+            .execute(&mut *tx)
+            .await?;
         if let Some(session) = session {
             sqlx::query("INSERT INTO mcp_sync_state (key, value) VALUES (?, ?)")
                 .bind(OWNER)
@@ -526,10 +440,10 @@ impl SyncStore {
         self.set_state(CURSOR, cursor).await
     }
 
-    /// Whom this machine trusts in the signed-in account, by device id.
+    /// What the person decided here in the signed-in account, by device id.
     pub async fn trusts(&self) -> Result<BTreeMap<String, Trust>, RegistryError> {
         let rows = sqlx::query(
-            "SELECT device_id, key, level, via FROM mcp_sync_trust \
+            "SELECT device_id, key, level, told FROM mcp_sync_trust \
               WHERE account IS (SELECT value FROM mcp_sync_state WHERE key = 'account')",
         )
         .fetch_all(&self.pool)
@@ -543,184 +457,103 @@ impl SyncStore {
                 device_id: row.try_get("device_id")?,
                 key: row.try_get("key")?,
                 level,
-                via: row.try_get("via")?,
+                told: row.try_get::<i64, _>("told")? != 0,
             };
             out.insert(trust.device_id.clone(), trust);
         }
         Ok(out)
     }
 
-    /// Records whom this machine trusts, for the signed-in account.
+    /// Records the person's decision about a machine's key, for the
+    /// signed-in account. A confirmation is told to that machine again.
     pub async fn put_trust(&self, trust: &Trust) -> Result<(), RegistryError> {
         sqlx::query(
-            "INSERT INTO mcp_sync_trust (account, device_id, key, level, via, at) \
-             SELECT value, ?, ?, ?, ?, ? FROM mcp_sync_state WHERE key = 'account' \
+            "INSERT INTO mcp_sync_trust (account, device_id, key, level, told, at) \
+             SELECT value, ?, ?, ?, 0, ? FROM mcp_sync_state WHERE key = 'account' \
              ON CONFLICT(account, device_id) DO UPDATE SET key = excluded.key, \
-                level = excluded.level, via = excluded.via, at = excluded.at",
+                level = excluded.level, told = 0, at = excluded.at",
         )
         .bind(&trust.device_id)
         .bind(&trust.key)
         .bind(trust.level.as_str())
-        .bind(&trust.via)
         .bind(Utc::now())
         .execute(&self.pool)
         .await?;
         Ok(())
     }
 
-    /// Records `trust` (a [`TrustLevel::Confirmer`]: the machine whose
-    /// statement first named this machine's own key) as this machine's one
-    /// bootstrap identity, only while it has no trust row at all in the
-    /// signed-in account: no decision of the person's here and no bootstrap
-    /// yet. Returns whether it was recorded. From then on the exception is
-    /// closed for good (ADR-136, trust rule).
-    pub async fn put_bootstrap(&self, trust: &Trust) -> Result<bool, RegistryError> {
-        let done = sqlx::query(
-            "INSERT INTO mcp_sync_trust (account, device_id, key, level, via, at) \
-             SELECT value, ?, ?, 'confirmer', NULL, ? FROM mcp_sync_state \
-              WHERE key = 'account' AND NOT EXISTS (\
-                SELECT 1 FROM mcp_sync_trust \
-                 WHERE account IS (SELECT value FROM mcp_sync_state WHERE key = 'account'))",
-        )
-        .bind(&trust.device_id)
-        .bind(&trust.key)
-        .bind(Utc::now())
-        .execute(&self.pool)
-        .await?;
-        Ok(done.rows_affected() > 0)
+    /// rein-connect took this machine's "I confirmed you" for these
+    /// (device, key) pairs; one decided again since is told again.
+    pub async fn told(&self, told: &[(String, String)]) -> Result<(), RegistryError> {
+        for (device_id, key) in told {
+            sqlx::query(
+                "UPDATE mcp_sync_trust SET told = 1 \
+                  WHERE device_id = ? AND key = ? AND level = 'confirmed' \
+                    AND account IS (SELECT value FROM mcp_sync_state WHERE key = 'account')",
+            )
+            .bind(device_id)
+            .bind(key)
+            .execute(&self.pool)
+            .await?;
+        }
+        Ok(())
     }
 
-    /// Every confirmation statement this machine opened in the signed-in
-    /// account and that its sender has not taken back since.
-    pub async fn heard(&self) -> Result<Vec<Heard>, RegistryError> {
+    /// Records that `device_id`, with key `key`, said it confirmed this
+    /// machine's key `named`, for the signed-in account. In the same
+    /// statement, so a crash can never record one without the other (review
+    /// round 5), it becomes this machine's first confirmer when this machine
+    /// has none and the person decided nothing here yet: the one exception
+    /// to "trust only what was confirmed here" (ADR-136). Once there is a
+    /// first confirmer, or any decision here, that is closed for good. A
+    /// statement delivered again changes nothing but can still complete it.
+    /// A statement with another key for a machine already recorded is not
+    /// taken: what was recorded stays bound to the key it was made with.
+    pub async fn put_confirmer(
+        &self,
+        device_id: &str,
+        key: &str,
+        named: &str,
+    ) -> Result<(), RegistryError> {
+        sqlx::query(
+            "INSERT INTO mcp_sync_confirmers (account, device_id, key, named, bootstrap) \
+             SELECT s.value, ?1, ?2, ?3, \
+                NOT EXISTS (SELECT 1 FROM mcp_sync_trust t WHERE t.account = s.value) \
+                AND NOT EXISTS (SELECT 1 FROM mcp_sync_confirmers c \
+                                 WHERE c.account = s.value AND c.bootstrap = 1) \
+               FROM mcp_sync_state s WHERE s.key = 'account' \
+             ON CONFLICT(account, device_id) DO UPDATE SET \
+                named = excluded.named, \
+                bootstrap = mcp_sync_confirmers.bootstrap OR excluded.bootstrap \
+              WHERE mcp_sync_confirmers.key = excluded.key",
+        )
+        .bind(device_id)
+        .bind(key)
+        .bind(named)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Every machine that said it confirmed this one, in the signed-in
+    /// account.
+    pub async fn confirmers(&self) -> Result<Vec<Confirmer>, RegistryError> {
         let rows = sqlx::query(
-            "SELECT sender, sender_key, subject, key, receive_only, chain FROM mcp_sync_heard \
-              WHERE withdrawn = 0 \
-                AND account IS (SELECT value FROM mcp_sync_state WHERE key = 'account')",
+            "SELECT device_id, key, named, bootstrap FROM mcp_sync_confirmers \
+              WHERE account IS (SELECT value FROM mcp_sync_state WHERE key = 'account')",
         )
         .fetch_all(&self.pool)
         .await?;
         rows.iter()
             .map(|row| {
-                Ok(Heard {
-                    sender: row.try_get("sender")?,
-                    sender_key: row.try_get("sender_key")?,
-                    subject: row.try_get("subject")?,
+                Ok(Confirmer {
+                    device_id: row.try_get("device_id")?,
                     key: row.try_get("key")?,
-                    receive_only: row.try_get::<i64, _>("receive_only")? != 0,
-                    chain: serde_json::from_str(&row.try_get::<String, _>("chain")?)?,
+                    named: row.try_get("named")?,
+                    bootstrap: row.try_get::<i64, _>("bootstrap")? != 0,
                 })
             })
             .collect()
-    }
-
-    /// Keeps a statement this machine opened, sequence `seq` of its
-    /// sender's about its subject (`withdrawn`: the sender took back what it
-    /// said), only when it is newer than the one kept: a statement the relay
-    /// serves again after a newer one changes nothing (ADR-136). Returns
-    /// whether it was kept.
-    pub async fn put_heard(
-        &self,
-        heard: &Heard,
-        seq: i64,
-        withdrawn: bool,
-    ) -> Result<bool, RegistryError> {
-        let done = sqlx::query(
-            "INSERT INTO mcp_sync_heard \
-                (account, sender, sender_key, subject, key, receive_only, chain, seq, withdrawn) \
-             SELECT value, ?, ?, ?, ?, ?, ?, ?, ? FROM mcp_sync_state WHERE key = 'account' \
-             ON CONFLICT(account, sender, subject) DO UPDATE SET \
-                sender_key = excluded.sender_key, key = excluded.key, \
-                receive_only = excluded.receive_only, chain = excluded.chain, \
-                seq = excluded.seq, withdrawn = excluded.withdrawn \
-              WHERE excluded.seq > mcp_sync_heard.seq",
-        )
-        .bind(&heard.sender)
-        .bind(&heard.sender_key)
-        .bind(&heard.subject)
-        .bind(&heard.key)
-        .bind(i64::from(heard.receive_only))
-        .bind(serde_json::to_string(&heard.chain)?)
-        .bind(seq)
-        .bind(i64::from(withdrawn))
-        .execute(&self.pool)
-        .await?;
-        Ok(done.rows_affected() > 0)
-    }
-
-    /// The sequence for the next statement this machine seals: above every
-    /// one it gave before, and never below the clock in microseconds, so it
-    /// keeps rising even after these tables were dropped and made again.
-    pub async fn next_statement_seq(&self) -> Result<i64, RegistryError> {
-        let last = self
-            .state(STATEMENT_SEQ)
-            .await?
-            .and_then(|last| last.parse::<i64>().ok())
-            .unwrap_or(0);
-        let seq = (last + 1).max(Utc::now().timestamp_micros());
-        self.set_state(STATEMENT_SEQ, &seq.to_string()).await?;
-        Ok(seq)
-    }
-
-    /// What this machine said, or is about to say, to each machine about
-    /// each other: (recipient, subject) to [`Said`].
-    pub async fn said(&self) -> Result<BTreeMap<(String, String), Said>, RegistryError> {
-        let rows = sqlx::query("SELECT recipient, subject, key, seq, landed FROM mcp_sync_said")
-            .fetch_all(&self.pool)
-            .await?;
-        rows.iter()
-            .map(|row| {
-                Ok((
-                    (row.try_get("recipient")?, row.try_get("subject")?),
-                    Said {
-                        said_as: row.try_get("key")?,
-                        seq: row.try_get("seq")?,
-                        landed: row.try_get::<i64, _>("landed")? != 0,
-                    },
-                ))
-            })
-            .collect()
-    }
-
-    /// Records statements about to go out (recipient, subject, what, seq),
-    /// before the push: one whose answer is lost is still known to have
-    /// been said, so it can be taken back (ADR-136).
-    pub async fn put_said(
-        &self,
-        said: &[(String, String, String, i64)],
-    ) -> Result<(), RegistryError> {
-        for (recipient, subject, key, seq) in said {
-            sqlx::query(
-                "INSERT INTO mcp_sync_said (recipient, subject, key, seq, landed) \
-                 VALUES (?, ?, ?, ?, 0) \
-                 ON CONFLICT(recipient, subject) DO UPDATE SET key = excluded.key, \
-                    seq = excluded.seq, landed = 0",
-            )
-            .bind(recipient)
-            .bind(subject)
-            .bind(key)
-            .bind(seq)
-            .execute(&self.pool)
-            .await?;
-        }
-        Ok(())
-    }
-
-    /// rein-connect took these statements (recipient, subject, seq); one said
-    /// again since keeps waiting for its own answer.
-    pub async fn said_landed(&self, said: &[(String, String, i64)]) -> Result<(), RegistryError> {
-        for (recipient, subject, seq) in said {
-            sqlx::query(
-                "UPDATE mcp_sync_said SET landed = 1 \
-                  WHERE recipient = ? AND subject = ? AND seq = ?",
-            )
-            .bind(recipient)
-            .bind(subject)
-            .bind(seq)
-            .execute(&self.pool)
-            .await?;
-        }
-        Ok(())
     }
 
     fn meta_of(row: &sqlx::sqlite::SqliteRow) -> Result<Meta, RegistryError> {

@@ -91,6 +91,7 @@ describe("MCP sync on the MCP page (ADR-136)", () => {
           ],
           fingerprint: null,
           awaiting_confirmation: false,
+          waiting_on: [],
           confirm: [],
         },
       }),
@@ -122,6 +123,7 @@ describe("confirming another computer for MCP secrets (ADR-136)", () => {
     conflicts: [],
     fingerprint: "3F2A 91C0 7BDE 1144 09AF",
     awaiting_confirmation: false,
+    waiting_on: [],
     confirm: [{ device_id: "dev_studio", name: "studio", fingerprint: "7C1E 40A9 D35B 8F02 6E7D" }],
   };
 
@@ -218,6 +220,7 @@ describe("what the MCP page says and allows while syncing (ADR-136 rule 9)", () 
     conflicts: [],
     fingerprint: null,
     awaiting_confirmation: false,
+    waiting_on: [],
     confirm: [],
   };
 

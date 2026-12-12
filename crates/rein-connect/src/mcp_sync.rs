@@ -36,9 +36,9 @@ use crate::store::Store;
 
 /// The longest sealed packet connect stores.
 const MAX_PACKET: usize = 96 * 1024;
-/// The longest sealed confirmation statement connect stores: one names up
-/// to 16 machines of the chain it rests on (ADR-136, review round 3).
-const MAX_CONFIRMATION: usize = 4096;
+/// The longest sealed confirmation statement connect stores: one names a
+/// single key (ADR-136).
+const MAX_CONFIRMATION: usize = 1024;
 /// How many confirmation statements one push may carry.
 const MAX_CONFIRMATIONS: usize = 1024;
 /// How long connect keeps what it decided for an edit, in days.
@@ -64,7 +64,6 @@ struct EntryRow {
 struct ConfirmationRow {
     sender_device_id: Uuid,
     recipient_device_id: Uuid,
-    subject_device_id: Uuid,
     sealed: Vec<u8>,
 }
 
@@ -355,8 +354,8 @@ pub(crate) async fn push(
             changed = true;
         }
     }
-    for (recipient, subject, sealed) in confirmations.iter().flatten() {
-        if push_confirmation(&mut tx, user_id, device_id, *recipient, *subject, sealed).await? {
+    for (recipient, sealed) in confirmations.iter().flatten() {
+        if push_confirmation(&mut tx, user_id, device_id, *recipient, sealed).await? {
             changed = true;
         }
     }
@@ -402,11 +401,9 @@ fn decode_packet(packet: &McpSealedPacket) -> Result<Option<Vec<u8>>> {
         .then_some(sealed))
 }
 
-/// A confirmation's recipient, subject and sealed bytes; `None` when its ids
-/// are not device ids.
-fn decode_confirmation(
-    confirmation: &McpSealedConfirmation,
-) -> Result<Option<(Uuid, Uuid, Vec<u8>)>> {
+/// A confirmation's recipient and sealed bytes; `None` when its recipient
+/// is not a device id.
+fn decode_confirmation(confirmation: &McpSealedConfirmation) -> Result<Option<(Uuid, Vec<u8>)>> {
     let sealed = URL_SAFE_NO_PAD
         .decode(confirmation.sealed.trim())
         .map_err(|_| {
@@ -421,13 +418,9 @@ fn decode_confirmation(
             "a confirmation is empty or too large",
         ));
     }
-    let (Ok(recipient), Ok(subject)) = (
-        Uuid::parse_str(&confirmation.recipient_device_id),
-        Uuid::parse_str(&confirmation.subject_device_id),
-    ) else {
-        return Ok(None);
-    };
-    Ok(Some((recipient, subject, sealed)))
+    Ok(Uuid::parse_str(&confirmation.recipient_device_id)
+        .ok()
+        .map(|recipient| (recipient, sealed)))
 }
 
 /// Whether `device` is an approved, unrevoked daemon of the account, holding
@@ -451,36 +444,33 @@ async fn approved_daemon(
     .await?)
 }
 
-/// Stores one confirmation statement inside the push's transaction, when
-/// its recipient and subject are approved, unrevoked daemons of the account
-/// and the recipient is not the pusher. Returns whether it was stored.
+/// Stores one "I confirmed you" inside the push's transaction, when its
+/// recipient is an approved, unrevoked daemon of the account other than the
+/// pusher. One per (sender, recipient): it says the same every time, so a
+/// newer one simply takes the place of the older. Returns whether it was
+/// stored.
 async fn push_confirmation(
     tx: &mut Transaction<'_, Postgres>,
     user_id: Uuid,
     sender: Uuid,
     recipient: Uuid,
-    subject: Uuid,
     sealed: &[u8],
 ) -> Result<bool> {
-    if recipient == sender
-        || !approved_daemon(tx, user_id, recipient).await?
-        || !approved_daemon(tx, user_id, subject).await?
-    {
+    if recipient == sender || !approved_daemon(tx, user_id, recipient).await? {
         return Ok(false);
     }
     let seq = next_seq(tx, user_id).await?;
     sqlx::query(
         "INSERT INTO mcp_sync_confirmations
-            (user_id, sender_device_id, recipient_device_id, subject_device_id, sealed, sync_seq)
-         VALUES ($1,$2,$3,$4,$5,$6)
-         ON CONFLICT (user_id, sender_device_id, recipient_device_id, subject_device_id)
+            (user_id, sender_device_id, recipient_device_id, sealed, sync_seq)
+         VALUES ($1,$2,$3,$4,$5)
+         ON CONFLICT (user_id, sender_device_id, recipient_device_id)
          DO UPDATE SET sealed = excluded.sealed, sync_seq = excluded.sync_seq,
             created_at = now()",
     )
     .bind(user_id)
     .bind(sender)
     .bind(recipient)
-    .bind(subject)
     .bind(sealed)
     .bind(seq)
     .execute(&mut **tx)
@@ -656,9 +646,10 @@ async fn push_entry(
 
 /// Stores one packet inside the push's transaction, when it is for the
 /// server's current revision, version and edit (a removal's too: it is
-/// authenticated the same way) and its recipient is an approved,
-/// unrevoked daemon of the same account other than the pusher. Returns
-/// whether it was stored.
+/// authenticated the same way), its recipient is an approved, unrevoked
+/// daemon of the same account other than the pusher, and the recipient opens
+/// the pusher's packets ([`opens_from`]): one it could not open would only
+/// take the place of one it can. Returns whether it was stored.
 async fn push_packet(
     tx: &mut Transaction<'_, Postgres>,
     user_id: Uuid,
@@ -687,7 +678,7 @@ async fn push_packet(
     .fetch_one(&mut **tx)
     .await?;
     let approved = approved_daemon(tx, user_id, recipient).await?;
-    if !current || !approved {
+    if !current || !approved || !opens_from(tx, user_id, recipient, device_id).await? {
         return Ok(false);
     }
     let seq = next_seq(tx, user_id).await?;
@@ -713,6 +704,53 @@ async fn push_packet(
     .execute(&mut **tx)
     .await?;
     Ok(true)
+}
+
+/// Whether `recipient` opens packets `sender` seals: it named `sender` in
+/// its last pull, or named nobody (ADR-136 rule 3).
+async fn opens_from(
+    tx: &mut Transaction<'_, Postgres>,
+    user_id: Uuid,
+    recipient: Uuid,
+    sender: Uuid,
+) -> Result<bool> {
+    Ok(sqlx::query_scalar::<_, bool>(
+        "SELECT NOT EXISTS (SELECT 1 FROM mcp_sync_opens WHERE user_id = $1 AND device_id = $2)
+             OR EXISTS (SELECT 1 FROM mcp_sync_opens
+                         WHERE user_id = $1 AND device_id = $2 AND sender_device_id = $3)",
+    )
+    .bind(user_id)
+    .bind(recipient)
+    .bind(sender)
+    .fetch_one(&mut **tx)
+    .await?)
+}
+
+/// Records whose packets `device` opens, as its pull says: the account's
+/// machines among `senders`, in place of what it said before.
+async fn set_opens(
+    tx: &mut Transaction<'_, Postgres>,
+    user_id: Uuid,
+    device: Uuid,
+    senders: &[Uuid],
+) -> Result<()> {
+    sqlx::query("DELETE FROM mcp_sync_opens WHERE user_id = $1 AND device_id = $2")
+        .bind(user_id)
+        .bind(device)
+        .execute(&mut **tx)
+        .await?;
+    sqlx::query(
+        "INSERT INTO mcp_sync_opens (user_id, device_id, sender_device_id)
+         SELECT $1, $2, d.id FROM devices d
+          WHERE d.user_id = $1 AND d.id = ANY($3) AND d.id <> $2
+         ON CONFLICT DO NOTHING",
+    )
+    .bind(user_id)
+    .bind(device)
+    .bind(senders)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
 }
 
 /// How long a machine that keeps waiting for values goes between telling the
@@ -793,6 +831,13 @@ pub async fn pull_as(
         .and_then(|since| since.parse::<i64>().ok());
     let waiting: Vec<String> = request.waiting.into_iter().take(1024).collect();
     let queries = asked_edits(request.edits);
+    let opens: Option<Vec<Uuid>> = request.opens_from.map(|senders| {
+        senders
+            .iter()
+            .take(rein_protocol::mcp_sync::MAX_OPENS_FROM)
+            .filter_map(|sender| Uuid::parse_str(sender).ok())
+            .collect()
+    });
 
     let mut tx = state.store.pool.begin().await?;
     let (on, switch_revision) = sqlx::query_as::<_, (bool, i64)>(
@@ -805,6 +850,9 @@ pub async fn pull_as(
         return Err(crate::store::library_sync_refused());
     }
     let edits = decide_asked(&mut tx, user_id, &queries).await?;
+    if let Some(opens) = &opens {
+        set_opens(&mut tx, user_id, device_id, opens).await?;
+    }
     // Every sequence up to this one is committed: the clock row is locked
     // from a write's first sequence until it commits. Every read below is
     // bounded by it, so later commits (higher sequences) wait for the next
@@ -847,7 +895,7 @@ pub async fn pull_as(
     .fetch_all(&mut *tx)
     .await?;
     let confirmations = sqlx::query_as::<_, ConfirmationRow>(
-        "SELECT sender_device_id, recipient_device_id, subject_device_id, sealed
+        "SELECT sender_device_id, recipient_device_id, sealed
            FROM mcp_sync_confirmations
           WHERE user_id = $1 AND recipient_device_id = $2
             AND ($3::bigint IS NULL OR sync_seq > $3) AND sync_seq <= $4
@@ -859,11 +907,22 @@ pub async fn pull_as(
     .bind(clock_seq)
     .fetch_all(&mut *tx)
     .await?;
-    let needs = sqlx::query_as::<_, (String, i64, String, String, Uuid)>(
-        "SELECT e.server_id, e.revision, e.version, e.edit_id, d.id
+    // A machine lacks a server's values until a machine it opens packets
+    // from sealed them; each need says whether that includes the puller.
+    let needs = sqlx::query_as::<_, (String, i64, String, String, Uuid, bool)>(
+        "WITH opens AS (
+            SELECT d.id AS device,
+                   NOT EXISTS (SELECT 1 FROM mcp_sync_opens o
+                                WHERE o.user_id = $1 AND o.device_id = d.id) AS any
+              FROM devices d WHERE d.user_id = $1)
+         SELECT e.server_id, e.revision, e.version, e.edit_id, d.id,
+                op.any OR EXISTS (SELECT 1 FROM mcp_sync_opens o
+                                   WHERE o.user_id = $1 AND o.device_id = d.id
+                                     AND o.sender_device_id = $2)
            FROM mcp_sync_entries e
            JOIN devices d ON d.user_id = e.user_id AND d.kind = 'daemon'
                 AND d.revoked_at IS NULL AND d.noise_static_public_key IS NOT NULL
+           JOIN opens op ON op.device = d.id
           WHERE e.user_id = $1
             AND d.id IS DISTINCT FROM e.updated_by_device
             AND NOT EXISTS (SELECT 1 FROM device_approvals a WHERE a.device_id = d.id)
@@ -871,10 +930,15 @@ pub async fn pull_as(
                 SELECT 1 FROM mcp_sync_packets p
                  WHERE p.user_id = e.user_id AND p.server_id = e.server_id
                    AND p.recipient_device_id = d.id AND p.revision = e.revision
-                   AND p.edit_id = e.edit_id)
+                   AND p.edit_id = e.edit_id
+                   AND (op.any OR EXISTS (
+                        SELECT 1 FROM mcp_sync_opens o
+                         WHERE o.user_id = $1 AND o.device_id = d.id
+                           AND o.sender_device_id = p.sender_device_id)))
           ORDER BY e.server_id, d.id",
     )
     .bind(user_id)
+    .bind(device_id)
     .fetch_all(&mut *tx)
     .await?;
     tx.commit().await?;
@@ -884,7 +948,7 @@ pub async fn pull_as(
     let own = device_id;
     if needs
         .iter()
-        .any(|(_, _, _, _, recipient)| *recipient == own)
+        .any(|(_, _, _, _, recipient, _)| *recipient == own)
         && waiting_announce_due(own)
     {
         announce_library_change(state, user_id, Some(own), LibrarySyncKind::Mcp, None, None);
@@ -936,19 +1000,19 @@ pub async fn pull_as(
         needs: needs
             .into_iter()
             .map(
-                |(server_id, revision, version, edit_id, recipient)| McpPacketNeed {
+                |(server_id, revision, version, edit_id, recipient, opens_yours)| McpPacketNeed {
                     server_id,
                     revision,
                     version,
                     edit_id,
                     recipient_device_id: recipient.to_string(),
+                    opens_yours,
                 },
             )
             .collect(),
         confirmations: confirmations
             .into_iter()
             .map(|confirmation| McpSealedConfirmation {
-                subject_device_id: confirmation.subject_device_id.to_string(),
                 recipient_device_id: confirmation.recipient_device_id.to_string(),
                 sender_device_id: confirmation.sender_device_id.to_string(),
                 sealed: URL_SAFE_NO_PAD.encode(confirmation.sealed),

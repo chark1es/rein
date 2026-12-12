@@ -25,10 +25,13 @@
 //!    holds: an old definition or packet cannot roll a server back.
 //! 3. Only a machine that holds a server's current revision, unchanged,
 //!    seals it for another machine (a new one, or one that missed it).
-//! 4. A machine seals only to machines the person confirmed on it (comparing
-//!    a key fingerprint) or that such a machine vouched for, and opens
-//!    packets, removals and statements only from machines it hears from
-//!    (`derive_trust`); never because rein-connect lists a key.
+//! 4. Trust is local: a machine seals only to machines the person confirmed
+//!    on it (comparing a key fingerprint), and opens packets and removals
+//!    only from those and from its one first confirmer (`derive_trust`);
+//!    never because rein-connect lists a key, and never because another
+//!    machine said so. Values reach a machine that the writer does not send
+//!    to through a machine that confirmed it, which seals again what it
+//!    holds (rule 3).
 //! 5. A removal deletes nothing until a machine it hears from sealed it.
 //! 6. Values go only to the secret store, never to `mcp.db`, a log or the
 //!    UI. A synced server whose packet has not arrived shows as waiting and
@@ -61,7 +64,7 @@ use crate::registry::{RegistryError, ServerRecord, SqliteRegistry, StoredSecret,
 use crate::seal::{self, Purpose, SealContext};
 use crate::secrets::{SecretError, secret_id};
 use crate::sync_store::{
-    Commit, ConflictRow, Heard, Link, Meta, SyncStore, Trust, TrustLevel, new_edit,
+    Commit, Confirmer, ConflictRow, Meta, SyncStore, Trust, TrustLevel, new_edit,
 };
 
 /// How long after a change here the daemon waits before syncing, so a burst
@@ -350,69 +353,38 @@ fn unanswered(meta: &Meta) -> Option<&str> {
         .filter(|pushed| meta.local_edit.as_deref() != Some(*pushed))
 }
 
-/// The plaintext of a confirmation statement: "I confirmed `subject`'s
-/// `key`", or with `receive_only`, "I hear from it" (it is my first
-/// confirmer, or vouched for by one), which never makes it a machine to
-/// send to.
-///
-/// It names the chain it rests on: the machines between the sender's own
-/// decision and the subject, each with its key ([`Link`]). The recipient
-/// counts it only while every one of them is still an approved machine with
-/// that key that it has not declined (review round 3), so revoking a machine
-/// ends every trust that came only through it, on every machine. With
-/// `withdrawn` it takes back what the sender said about the subject before.
-///
-/// `seq` orders what one sender says about one subject (review round 4): it
-/// is in the body and in the associated data, and a recipient keeps only the
-/// newest per (sender, subject), so a statement rein-connect serves again
-/// after a newer one (a vouch after its withdrawal) changes nothing.
+/// The plaintext of a confirmation statement: "I confirmed your key `key`".
+/// A machine says it only to a machine the person confirmed on it, about
+/// that machine itself; nobody passes one on.
 #[derive(Serialize, Deserialize)]
 struct StatementBody {
-    #[serde(default)]
-    seq: i64,
-    subject: String,
     key: String,
-    #[serde(default)]
-    receive_only: bool,
-    #[serde(default)]
-    chain: Vec<Link>,
-    #[serde(default)]
-    withdrawn: bool,
 }
 
-/// What `mcp_sync_said` records for a statement taken back.
-const WITHDRAWN: &str = "withdrawn";
-
-/// The longest chain a statement carries: trust that passed through more
-/// machines than this is not passed on.
-const MAX_CHAIN: usize = 16;
-
 /// The account's machines as this one sees them for one sync: each
-/// approved daemon rein-connect lists, and how far this machine trusts the
-/// key it is listed with (ADR-136).
+/// approved daemon rein-connect lists, and what this machine's own trust
+/// makes of it (ADR-136).
 #[derive(Clone, Default)]
 struct Peers {
     listed: BTreeMap<String, SyncDevice>,
-    trust: BTreeMap<String, TrustLevel>,
-    /// The chain each trusted machine's trust rests on ([`TrustView`]).
-    chains: BTreeMap<String, Vec<Link>>,
-    /// A machine this one trusts confirmed this machine ([`TrustView`]).
-    confirmed_me: bool,
+    trust: TrustView,
 }
 
 impl Peers {
-    fn level(&self, device_id: &str) -> Option<TrustLevel> {
-        self.trust.get(device_id).copied()
-    }
-
     /// Secrets may be sealed to it.
     fn sends(&self, device_id: &str) -> bool {
-        self.level(device_id).is_some_and(TrustLevel::sends)
+        self.trust.sends.contains(device_id)
     }
 
-    /// Its packets and statements are opened.
+    /// Its packets are opened.
     fn receives(&self, device_id: &str) -> bool {
-        self.level(device_id).is_some_and(TrustLevel::receives)
+        self.trust.receives.contains(device_id)
+    }
+
+    /// The person decided about it here (for the key it shows now, or
+    /// declined it for any key): it is not asked about.
+    fn decided(&self, device_id: &str) -> bool {
+        self.sends(device_id) || self.trust.declined.contains(device_id)
     }
 }
 
@@ -423,11 +395,10 @@ struct Prepared {
     packets: Vec<McpSealedPacket>,
     /// The needs this push seals for.
     sealed_needs: BTreeSet<NeedKey>,
-    /// Statements for the others, recorded as said before the push; and
-    /// each one's (recipient, subject, seq), marked landed when the push is
-    /// answered.
+    /// "I confirmed you" for each confirmed machine not told yet, and each
+    /// one's (device, key), marked told when the push is answered.
     confirmations: Vec<McpSealedConfirmation>,
-    said: Vec<(String, String, i64)>,
+    told: Vec<(String, String)>,
     /// The `changed` counter of every pushed server at the snapshot.
     changed: BTreeMap<String, i64>,
     cursor: Option<String>,
@@ -470,6 +441,8 @@ pub struct McpSync {
     asks: Mutex<Vec<McpSyncMachine>>,
     /// Servers here wait for secrets and no machine has confirmed this one.
     awaiting: std::sync::atomic::AtomicBool,
+    /// The machines (names) this one waits on for its secrets.
+    waiting_on: Mutex<Vec<String>>,
     /// Servers held back from the push because one of their values is
     /// missing here or they do not fit a packet: shown, never retried on
     /// their own (ADR-136 rule 8).
@@ -525,6 +498,7 @@ impl McpSync {
             me: Mutex::new(None),
             asks: Mutex::new(Vec::new()),
             awaiting: std::sync::atomic::AtomicBool::new(false),
+            waiting_on: Mutex::new(Vec::new()),
             held_back: Mutex::new(BTreeSet::new()),
             sealed_needs: Mutex::new(BTreeSet::new()),
             meetable: Mutex::new(BTreeSet::new()),
@@ -970,16 +944,13 @@ impl McpSync {
             names.insert(device.device_id.clone(), device.name.clone());
             peers.listed.insert(device.device_id.clone(), device);
         }
-        let view = derive_trust(
+        peers.trust = derive_trust(
             &account.device_id,
             &self.my_key(),
             &peers.listed,
             &self.store.trusts().await?,
-            &self.store.heard().await?,
+            &self.store.confirmers().await?,
         );
-        peers.trust = view.levels;
-        peers.chains = view.chains;
-        peers.confirmed_me = view.confirmed_me;
         *self
             .names
             .lock()
@@ -995,19 +966,12 @@ impl McpSync {
         URL_SAFE_NO_PAD.encode(seal::public_key(&self.noise_secret))
     }
 
-    /// Opens the confirmation statements addressed to this machine, keeps
-    /// them, and works out again whom this machine trusts. A statement is
-    /// kept whoever sealed it (a listed machine, opened with its listed
-    /// key); it counts only while its sender is trusted with that key
-    /// ([`derive_trust`]), so a statement that arrives before its sender is
-    /// trusted counts from when it is.
-    ///
-    /// The one exception is the bootstrap: while this machine has no root
-    /// at all (the person decided nothing here and no machine was taken as
-    /// its first confirmer yet), the first direct statement naming this
-    /// machine's own key (its sender confirmed it, no chain) makes its
-    /// sender the bootstrap identity, heard from and never sent to. That is recorded once; any later machine naming this one
-    /// counts for nothing unless the chain already trusts it.
+    /// Opens the confirmation statements addressed to this machine ("I
+    /// confirmed your key") and records who sent each, with the key it
+    /// opened with; the first one, on a machine with no trust of its own
+    /// yet, makes its sender this machine's first confirmer
+    /// ([`SyncStore::put_confirmer`]). Then works out again whom this
+    /// machine trusts.
     async fn take_statements(
         &self,
         prepared: &Prepared,
@@ -1016,30 +980,17 @@ impl McpSync {
         let me = &prepared.account.device_id;
         let my_key = self.my_key();
         for statement in statements {
-            if statement.recipient_device_id != *me {
+            if statement.recipient_device_id != *me || statement.sender_device_id == *me {
                 continue;
             }
             let Some(sender) = prepared.peers.listed.get(&statement.sender_device_id) else {
                 continue;
             };
-            let Some((seq, sealed)) =
-                URL_SAFE_NO_PAD
-                    .decode(&statement.sealed)
-                    .ok()
-                    .and_then(|framed| {
-                        let (seq, sealed) = framed.split_at_checked(8)?;
-                        Some((i64::from_be_bytes(seq.try_into().ok()?), sealed.to_vec()))
-                    })
-            else {
+            let Ok(sealed) = URL_SAFE_NO_PAD.decode(&statement.sealed) else {
                 continue;
             };
-            let context = statement_context(
-                &prepared.account.user_id,
-                &statement.subject_device_id,
-                &statement.sender_device_id,
-                me,
-                seq,
-            );
+            let context =
+                statement_context(&prepared.account.user_id, &statement.sender_device_id, me);
             let Ok(plaintext) =
                 seal::open(&self.noise_secret, &sender.noise_public, &context, &sealed)
             else {
@@ -1049,66 +1000,25 @@ impl McpSync {
             let Ok(body) = serde_json::from_slice::<StatementBody>(&plaintext) else {
                 continue;
             };
-            if body.subject != statement.subject_device_id || body.seq != seq {
+            if body.key != my_key {
                 continue;
             }
-            let sender_key = URL_SAFE_NO_PAD.encode(sender.noise_public);
-            // Only the newest statement of this sender's about this subject
-            // counts; an older one served again changes nothing, a
-            // withdrawal included (review round 4).
-            let newest = self
-                .store
-                .put_heard(
-                    &Heard {
-                        sender: statement.sender_device_id.clone(),
-                        sender_key: sender_key.clone(),
-                        subject: body.subject.clone(),
-                        key: body.key.clone(),
-                        receive_only: body.receive_only,
-                        chain: body.chain.clone(),
-                    },
-                    seq,
-                    body.withdrawn,
+            self.store
+                .put_confirmer(
+                    &statement.sender_device_id,
+                    &URL_SAFE_NO_PAD.encode(sender.noise_public),
+                    &my_key,
                 )
                 .await?;
-            if !newest || body.withdrawn {
-                continue;
-            }
-            // Only a direct confirmation (its sender confirmed this machine
-            // itself, chain length 0) can be the bootstrap: a vouch passed on
-            // rests on machines this one cannot check yet (review round 4).
-            if body.subject == *me
-                && body.key == my_key
-                && !body.receive_only
-                && body.chain.is_empty()
-                && statement.sender_device_id != *me
-                && self
-                    .store
-                    .put_bootstrap(&Trust {
-                        device_id: statement.sender_device_id.clone(),
-                        key: sender_key.clone(),
-                        level: TrustLevel::Confirmer,
-                        via: None,
-                    })
-                    .await?
-            {
-                tracing::info!(
-                    sender = %statement.sender_device_id,
-                    "this machine's first confirmer for MCP secrets"
-                );
-            }
         }
         let mut peers = prepared.peers.clone();
-        let view = derive_trust(
+        peers.trust = derive_trust(
             me,
             &my_key,
             &peers.listed,
             &self.store.trusts().await?,
-            &self.store.heard().await?,
+            &self.store.confirmers().await?,
         );
-        peers.trust = view.levels;
-        peers.chains = view.chains;
-        peers.confirmed_me = view.confirmed_me;
         Ok(peers)
     }
 
@@ -1156,7 +1066,7 @@ impl McpSync {
                     } else {
                         TrustLevel::Declined
                     },
-                    via: None,
+                    told: false,
                 })
                 .await?;
             self.asks
@@ -1219,9 +1129,8 @@ impl McpSync {
         let mut changed = BTreeMap::new();
         let mut held_back = BTreeSet::new();
         let mut sealed_needs = BTreeSet::new();
-        // Sealed only to machines the person confirmed here, or that one of
-        // those vouched for (ADR-136): never to a key rein-connect merely
-        // lists.
+        // Sealed only to machines the person confirmed here (ADR-136): never
+        // to a key rein-connect merely lists, or another machine vouches for.
         let recipients: Vec<&SyncDevice> = peers
             .listed
             .values()
@@ -1342,7 +1251,9 @@ impl McpSync {
             let Some(device) = peers.listed.get(&need.recipient_device_id) else {
                 continue;
             };
-            if !peers.sends(&device.device_id) {
+            // Only to a machine confirmed here, and that opens what this one
+            // seals: rein-connect would not keep it otherwise.
+            if !peers.sends(&device.device_id) || !need.opens_yours {
                 continue;
             }
             let Some(meta) = metas.get(&need.server_id) else {
@@ -1397,117 +1308,24 @@ impl McpSync {
             .held_back
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = held_back;
-        // Tell every machine this one trusts at all (sends to, or only hears
-        // from) whom it sends to, the recipient itself included, once per
-        // session and key. A statement carries no secret and grants its
-        // recipient nothing from this machine; it lets a machine this one
-        // only hears from (its first confirmer, say) learn whom this one
-        // confirmed, and so confirmations travel along receive-only links
-        // too. The recipient counts it only if it already trusts this
-        // machine ([`derive_trust`]).
-        let said = self.store.said().await?;
+        // Every machine confirmed here is told so once, sealed to it: a
+        // brand-new machine takes the first such statement's sender as the
+        // one it hears from, and a machine that waits shows whom it waits on.
+        // It is about the recipient alone and goes nowhere else.
+        let trusts = self.store.trusts().await?;
         let mut confirmations = Vec::new();
-        let mut saying = Vec::new();
-        let told: Vec<&SyncDevice> = peers
-            .listed
-            .values()
-            .filter(|device| {
-                device.device_id != account.device_id && peers.receives(&device.device_id)
-            })
-            .collect();
-        let mut telling = BTreeSet::new();
-        for recipient in &told {
-            for subject in &told {
-                // What this machine only hears from it passes on as such, and
-                // only to machines it sends to: they get what it applied from
-                // there anyway, re-sealed, so hearing from that source widens
-                // nothing. Telling a machine this one hears from it says
-                // nothing it needs.
-                let receive_only = !peers.sends(&subject.device_id);
-                if receive_only
-                    && (subject.device_id == recipient.device_id
-                        || !peers.sends(&recipient.device_id))
-                {
-                    continue;
-                }
-                // The chain this machine's trust in the subject rests on, as
-                // the recipient must find it live (review round 3).
-                let chain = peers
-                    .chains
-                    .get(&subject.device_id)
-                    .cloned()
-                    .unwrap_or_default();
-                if chain.len() > MAX_CHAIN {
-                    continue;
-                }
-                let pair = (recipient.device_id.clone(), subject.device_id.clone());
-                telling.insert(pair.clone());
-                let key = URL_SAFE_NO_PAD.encode(subject.noise_public);
-                let said_as = serde_json::to_string(&(&key, receive_only, &chain))?;
-                if said
-                    .get(&pair)
-                    .is_some_and(|said| said.said_as == said_as && said.landed)
-                {
-                    continue;
-                }
-                let seq = self.store.next_statement_seq().await?;
-                confirmations.push(self.seal_statement(
-                    &account,
-                    recipient,
-                    subject,
-                    StatementBody {
-                        seq,
-                        subject: subject.device_id.clone(),
-                        key,
-                        receive_only,
-                        chain,
-                        withdrawn: false,
-                    },
-                )?);
-                saying.push((pair.0, pair.1, said_as, seq));
-            }
-        }
-        // What this machine said before and no longer stands behind (the
-        // person declined the subject here, or the chain it came through
-        // broke) is taken back from every machine it still tells. That
-        // includes a statement whose push answer never came: it may have
-        // landed. Taking back one that never did changes nothing there.
-        for ((recipient, subject), said) in &said {
-            let pair = (recipient.clone(), subject.clone());
-            if telling.contains(&pair) || (said.said_as == WITHDRAWN && said.landed) {
+        let mut told = Vec::new();
+        for device in peers.listed.values() {
+            let key = URL_SAFE_NO_PAD.encode(device.noise_public);
+            let untold = trusts
+                .get(&device.device_id)
+                .is_some_and(|trust| !trust.told && trust.key == key);
+            if device.device_id == account.device_id || !peers.sends(&device.device_id) || !untold {
                 continue;
             }
-            let (Some(recipient), Some(subject)) = (
-                told.iter().find(|device| device.device_id == *recipient),
-                peers.listed.get(subject),
-            ) else {
-                continue;
-            };
-            let seq = self.store.next_statement_seq().await?;
-            confirmations.push(self.seal_statement(
-                &account,
-                recipient,
-                subject,
-                StatementBody {
-                    seq,
-                    subject: subject.device_id.clone(),
-                    key: URL_SAFE_NO_PAD.encode(subject.noise_public),
-                    receive_only: false,
-                    chain: Vec::new(),
-                    withdrawn: true,
-                },
-            )?);
-            saying.push((pair.0, pair.1, WITHDRAWN.to_owned(), seq));
+            confirmations.push(self.seal_statement(&account, device)?);
+            told.push((device.device_id.clone(), key));
         }
-        // Everything about to be said is recorded before it goes out, like
-        // an edit (rule 5): if the answer is lost, this machine still knows
-        // it may have said it, and takes it back when it no longer stands
-        // behind it (review round 4).
-        self.store.put_said(&saying).await?;
-        let saying = saying
-            .into_iter()
-            .map(|(recipient, subject, _, seq)| (recipient, subject, seq))
-            .collect();
         // Every edit about to go out is recorded before it does: if the
         // answer is lost, the next pull tells whether rein-connect took it
         // (ADR-136 rule 5).
@@ -1550,7 +1368,7 @@ impl McpSync {
             packets,
             sealed_needs,
             confirmations,
-            said: saying,
+            told,
             changed,
             cursor: self.store.cursor().await?,
             waiting: self.store.pending().await?.into_keys().collect(),
@@ -1559,35 +1377,22 @@ impl McpSync {
         })
     }
 
-    /// A statement about `subject` ("I confirmed its key", "I hear from
-    /// it", or "I take that back"), sealed to `recipient`: its sequence
-    /// (8 bytes, big-endian, also in the associated data and the body), then
-    /// the seal.
+    /// "I confirmed your key", sealed to `recipient` with this machine's key.
     fn seal_statement(
         &self,
         account: &SyncAccount,
         recipient: &SyncDevice,
-        subject: &SyncDevice,
-        body: StatementBody,
     ) -> Result<McpSealedConfirmation, SyncError> {
-        let seq = body.seq;
-        let body = serde_json::to_vec(&body)?;
-        let context = statement_context(
-            &account.user_id,
-            &subject.device_id,
-            &account.device_id,
-            &recipient.device_id,
-            seq,
-        );
+        let body = serde_json::to_vec(&StatementBody {
+            key: URL_SAFE_NO_PAD.encode(recipient.noise_public),
+        })?;
+        let context = statement_context(&account.user_id, &account.device_id, &recipient.device_id);
         let sealed = seal::seal(&self.noise_secret, &recipient.noise_public, &context, &body)
             .map_err(|error| SyncError::Local(error.to_string()))?;
-        let mut framed = seq.to_be_bytes().to_vec();
-        framed.extend_from_slice(&sealed);
         Ok(McpSealedConfirmation {
-            subject_device_id: subject.device_id.clone(),
             recipient_device_id: recipient.device_id.clone(),
             sender_device_id: account.device_id.clone(),
-            sealed: URL_SAFE_NO_PAD.encode(framed),
+            sealed: URL_SAFE_NO_PAD.encode(sealed),
         })
     }
 
@@ -1632,7 +1437,7 @@ impl McpSync {
         prepared: &Prepared,
         push: &McpSyncPushResponse,
     ) -> Result<(), SyncError> {
-        self.store.said_landed(&prepared.said).await?;
+        self.store.told(&prepared.told).await?;
         self.sealed_needs
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -2012,10 +1817,9 @@ impl McpSync {
             if packet.recipient_device_id != prepared.account.device_id {
                 continue;
             }
-            // Only from a machine this one hears from: one the person
-            // confirmed here, one that confirmed this machine, or one such a
-            // machine vouched for. A key rein-connect merely lists is not
-            // enough to make this machine run anything.
+            // Only from a machine the person confirmed here, or this
+            // machine's first confirmer. A key rein-connect merely lists, or
+            // another machine's word, is not enough to make it run anything.
             if !peers.receives(&packet.sender_device_id) {
                 continue;
             }
@@ -2238,6 +2042,7 @@ impl McpSync {
         for need in needs {
             if need.recipient_device_id == prepared.account.device_id
                 || !peers.sends(&need.recipient_device_id)
+                || !need.opens_yours
                 || held_back.contains(&need.server_id)
             {
                 continue;
@@ -2266,10 +2071,16 @@ impl McpSync {
         Ok(out)
     }
 
-    /// Works out which machines to ask the person about: each that needs a
-    /// server this machine holds (unchanged, values here) and that the
-    /// person has neither confirmed nor declined here. Also whether this
-    /// machine waits for a confirmation itself.
+    /// Works out which machines to ask the person about, each with its
+    /// fingerprint, among those the person decided nothing about here:
+    ///
+    /// - each that needs a server this machine holds (unchanged, values
+    ///   here);
+    /// - each that confirmed this machine but that this one does not take
+    ///   secrets from: confirming it here is how its secrets reach this one
+    ///   directly.
+    ///
+    /// Also whether this machine waits to be confirmed, or on whom.
     async fn ask_about(
         &self,
         prepared: &Prepared,
@@ -2279,6 +2090,11 @@ impl McpSync {
         let metas = self.store.metas().await?;
         let records = self.hub.registry().list().await?;
         let mut asks: BTreeMap<String, McpSyncMachine> = BTreeMap::new();
+        let ask = |device: &SyncDevice| McpSyncMachine {
+            device_id: device.device_id.clone(),
+            name: device.name.clone(),
+            fingerprint: rein_protocol::mcp_sync::fingerprint(&device.noise_public),
+        };
         for need in needs {
             if need.recipient_device_id == prepared.account.device_id
                 || asks.contains_key(&need.recipient_device_id)
@@ -2288,9 +2104,7 @@ impl McpSync {
             let Some(device) = peers.listed.get(&need.recipient_device_id) else {
                 continue;
             };
-            if peers.sends(&device.device_id)
-                || peers.level(&device.device_id) == Some(TrustLevel::Declined)
-            {
+            if peers.decided(&device.device_id) {
                 continue;
             }
             let Some(meta) = metas.get(&need.server_id) else {
@@ -2309,27 +2123,45 @@ impl McpSync {
             if self.hub.secret_values(record)?.is_none() {
                 continue;
             }
-            asks.insert(
-                device.device_id.clone(),
-                McpSyncMachine {
-                    device_id: device.device_id.clone(),
-                    name: device.name.clone(),
-                    fingerprint: rein_protocol::mcp_sync::fingerprint(&device.noise_public),
-                },
-            );
+            asks.insert(device.device_id.clone(), ask(device));
+        }
+        for device_id in &peers.trust.confirmed_me {
+            if peers.receives(device_id) || peers.decided(device_id) {
+                continue;
+            }
+            if let Some(device) = peers.listed.get(device_id) {
+                asks.insert(device_id.clone(), ask(device));
+            }
         }
         *self
             .asks
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = asks.into_values().collect();
-        // Only another machine saying it confirmed this one ends the wait: a
-        // machine the person confirmed here sends nothing to this one for
-        // that alone.
+        // Only a machine that confirmed this one, and that this one takes
+        // secrets from, ends the wait for a confirmation: it sends here and
+        // is heard. While servers wait, those are the machines they wait on.
         let waiting = waiting_count(&self.store.pending().await?) > 0;
+        let serving: Vec<String> = peers
+            .trust
+            .confirmed_me
+            .iter()
+            .filter(|device_id| peers.receives(device_id))
+            .filter_map(|device_id| {
+                peers
+                    .listed
+                    .get(device_id)
+                    .map(|device| device.name.clone())
+            })
+            .collect();
         self.awaiting.store(
-            waiting && !peers.confirmed_me,
+            waiting && serving.is_empty(),
             std::sync::atomic::Ordering::SeqCst,
         );
+        *self
+            .waiting_on
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) =
+            if waiting { serving } else { Vec::new() };
         Ok(())
     }
 
@@ -2347,6 +2179,14 @@ impl McpSync {
             .clone();
         status.awaiting_confirmation =
             status.waiting > 0 && self.awaiting.load(std::sync::atomic::Ordering::SeqCst);
+        status.waiting_on = if status.waiting > 0 && !status.awaiting_confirmation {
+            self.waiting_on
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone()
+        } else {
+            Vec::new()
+        };
         status
     }
 
@@ -2891,6 +2731,7 @@ async fn exchange(
                     since: prepared.cursor.clone(),
                     waiting: prepared.waiting.clone(),
                     edits: prepared.asked.clone(),
+                    opens_from: Some(prepared.peers.trust.receives.iter().cloned().collect()),
                 },
             )
             .await
@@ -2913,170 +2754,88 @@ async fn exchange(
     }
 }
 
-/// Whom this machine trusts, as [`derive_trust`] works it out.
+/// Whom this machine trusts, as [`derive_trust`] works it out, by device id.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct TrustView {
-    /// How far each machine is trusted, by device id.
-    pub(crate) levels: BTreeMap<String, TrustLevel>,
-    /// The machines each one's trust rests on, between this machine's own
-    /// decision and it: empty for a decision made here.
-    pub(crate) chains: BTreeMap<String, Vec<Link>>,
-    /// A machine this one trusts said it confirmed this machine's own key:
-    /// the only thing that ends "confirm this computer on one of your
-    /// others".
-    pub(crate) confirmed_me: bool,
+    /// Confirmed here, with the key it shows: sealed to.
+    pub(crate) sends: BTreeSet<String>,
+    /// Confirmed here, or this machine's first confirmer, with the key it
+    /// shows: its packets and removals are opened.
+    pub(crate) receives: BTreeSet<String>,
+    /// Declined here, whatever key it shows.
+    pub(crate) declined: BTreeSet<String>,
+    /// Said it confirmed this machine's own key, with the key it shows.
+    pub(crate) confirmed_me: BTreeSet<String>,
 }
 
-/// Whom this machine trusts, and how far (ADR-136's trust rule), for the
-/// machines rein-connect lists now. Trust is a chain from this machine's
-/// own decisions (`roots`), never from what rein-connect lists or relays:
+/// Whom this machine trusts (ADR-136's trust rule), for the machines
+/// rein-connect lists now. Trust is local: it comes only from what the
+/// person decided here (`trusts`), plus the one first confirmer
+/// (`confirmers`, recorded by [`SyncStore::put_confirmer`]). What another
+/// machine says about a third one counts for nothing, and nothing is passed
+/// on.
 ///
-/// - A root is a decision made here: a machine the person confirmed
-///   ([`TrustLevel::Confirmed`]) or declined ([`TrustLevel::Declined`]), or
-///   the one bootstrap identity ([`TrustLevel::Confirmer`]), recorded when
-///   this machine had no root yet ([`SyncStore::put_bootstrap`]).
-/// - Every key must be the one listed. A machine declined here, or whose
-///   listed key is not the key decided for it, is blocked by its device id:
-///   no statement can bring it back; only the person, here, can.
-/// - A statement counts only when it was sealed by a machine already trusted
-///   here, with the key it is trusted with. What a machine this one sends to
-///   confirmed is sent to and heard from ([`TrustLevel::Vouched`]); what a
-///   machine it only hears from vouches for, and what any machine says it
-///   only hears from (`receive_only`), is only heard from
-///   ([`TrustLevel::VouchedReceive`]).
-/// - A statement counts only while every machine of the chain it names
-///   ([`Link`]) is listed with the key named and not blocked here; the
-///   subject's chain here is the sender's chain, the sender, then the
-///   statement's own. So trust that came through a machine ends everywhere
-///   when that machine is revoked or changes key (review round 3).
-/// - A statement naming this machine's own key adds no one: it only tells
-///   this machine that it was confirmed (`confirmed_me`), when its sender is
-///   trusted. Its sender becomes trusted only as the bootstrap identity,
-///   before any root exists, and that is decided where statements are taken
-///   ([`McpSync::take_statements`]), once.
+/// - A machine the person declined here is neither sent to nor heard from,
+///   whatever key it shows.
+/// - A machine confirmed here is sent to and heard from while rein-connect
+///   lists it with the key that was confirmed. Listed with another key, it
+///   is neither (its first-confirmer row included); the person decides about
+///   the new key here.
+/// - The first confirmer is heard from, never sent to, while it is listed
+///   with the key its statement opened with.
 pub(crate) fn derive_trust(
     me: &str,
     my_key: &str,
     listed: &BTreeMap<String, SyncDevice>,
-    roots: &BTreeMap<String, Trust>,
-    heard: &[Heard],
+    trusts: &BTreeMap<String, Trust>,
+    confirmers: &[Confirmer],
 ) -> TrustView {
     let key_of = |device: &str| {
         listed
             .get(device)
             .map(|device| URL_SAFE_NO_PAD.encode(device.noise_public))
     };
-    let mut levels = BTreeMap::new();
-    let mut chains: BTreeMap<String, Vec<Link>> = BTreeMap::new();
-    let mut fixed = BTreeSet::new();
+    let mut view = TrustView::default();
     // Declined here, or listed with another key than the one decided here.
     let mut blocked = BTreeSet::new();
-    for (device, trust) in roots {
+    for (device, trust) in trusts {
         if device == me {
             continue;
         }
-        if trust.level == TrustLevel::Declined {
-            // The person's "no" holds for the device, whatever key it shows.
-            levels.insert(device.clone(), TrustLevel::Declined);
-            fixed.insert(device.clone());
-            blocked.insert(device.clone());
-            continue;
-        }
-        match key_of(device) {
-            Some(key) if key == trust.key => {
-                levels.insert(device.clone(), trust.level);
-                chains.insert(device.clone(), Vec::new());
-                if trust.level == TrustLevel::Confirmed {
-                    fixed.insert(device.clone());
-                }
+        match (trust.level, key_of(device)) {
+            (TrustLevel::Declined, _) => {
+                view.declined.insert(device.clone());
+                blocked.insert(device.clone());
             }
-            Some(_) => {
+            (TrustLevel::Confirmed, Some(key)) if key == trust.key => {
+                view.sends.insert(device.clone());
+                view.receives.insert(device.clone());
+            }
+            (TrustLevel::Confirmed, Some(_)) => {
                 tracing::warn!(
                     device = %device,
                     "a machine's key is not the one confirmed for it; MCP secrets are not exchanged with it"
                 );
-                fixed.insert(device.clone());
                 blocked.insert(device.clone());
             }
-            None => {}
+            (TrustLevel::Confirmed, None) => {}
         }
     }
-    // A machine a chain passes through is live: this machine itself, or one
-    // rein-connect lists now with that key and that is not blocked here.
-    let live = |link: &Link| {
-        if link.device == me {
-            return link.key == my_key;
+    for confirmer in confirmers {
+        if confirmer.device_id == me
+            || blocked.contains(&confirmer.device_id)
+            || key_of(&confirmer.device_id).as_deref() != Some(confirmer.key.as_str())
+        {
+            continue;
         }
-        !blocked.contains(&link.device) && key_of(&link.device).as_deref() == Some(&link.key)
-    };
-    let trusted_sender = |levels: &BTreeMap<String, TrustLevel>, statement: &Heard| {
-        let level = levels.get(&statement.sender).copied()?;
-        (level.receives()
-            && key_of(&statement.sender).as_deref() == Some(statement.sender_key.as_str())
-            && statement.chain.iter().all(live))
-        .then_some(level)
-    };
-    loop {
-        let mut progress = false;
-        for statement in heard {
-            if statement.subject == me || statement.sender == me {
-                continue;
-            }
-            let Some(sender) = trusted_sender(&levels, statement) else {
-                continue;
-            };
-            if key_of(&statement.subject).as_deref() != Some(statement.key.as_str())
-                || fixed.contains(&statement.subject)
-                || statement
-                    .chain
-                    .iter()
-                    .any(|link| link.device == statement.subject)
-            {
-                continue;
-            }
-            let level = if sender.sends() && !statement.receive_only {
-                TrustLevel::Vouched
-            } else {
-                TrustLevel::VouchedReceive
-            };
-            let mut chain = chains.get(&statement.sender).cloned().unwrap_or_default();
-            chain.push(Link {
-                device: statement.sender.clone(),
-                key: statement.sender_key.clone(),
-            });
-            chain.extend(statement.chain.iter().cloned());
-            if chain.len() > MAX_CHAIN {
-                continue;
-            }
-            let better = match levels.get(&statement.subject) {
-                None => true,
-                Some(held) if *held < level => true,
-                Some(held) if *held == level => chains
-                    .get(&statement.subject)
-                    .is_some_and(|held| held.len() > chain.len()),
-                Some(_) => false,
-            };
-            if better {
-                levels.insert(statement.subject.clone(), level);
-                chains.insert(statement.subject.clone(), chain);
-                progress = true;
-            }
+        if confirmer.bootstrap {
+            view.receives.insert(confirmer.device_id.clone());
         }
-        if !progress {
-            break;
+        if confirmer.named == my_key {
+            view.confirmed_me.insert(confirmer.device_id.clone());
         }
     }
-    let confirmed_me = heard.iter().any(|statement| {
-        statement.subject == me
-            && statement.key == my_key
-            && !statement.receive_only
-            && trusted_sender(&levels, statement).is_some()
-    });
-    TrustView {
-        levels,
-        chains,
-        confirmed_me,
-    }
+    view
 }
 
 /// The unanswered edits one pull asks about (review round 4): at most
@@ -3107,20 +2866,13 @@ fn fits_a_packet(
     Ok(body.len() <= seal::MAX_PLAINTEXT)
 }
 
-/// The associated data of a confirmation statement about `subject`, its
-/// sender's `seq`-th.
-fn statement_context<'a>(
-    user_id: &'a str,
-    subject: &'a str,
-    sender: &'a str,
-    recipient: &'a str,
-    seq: i64,
-) -> SealContext<'a> {
+/// The associated data of `sender`'s confirmation statement to `recipient`.
+fn statement_context<'a>(user_id: &'a str, sender: &'a str, recipient: &'a str) -> SealContext<'a> {
     SealContext {
         purpose: Purpose::Confirmation,
         user_id,
-        server_id: subject,
-        revision: seq,
+        server_id: recipient,
+        revision: 0,
         version: "",
         edit_id: "",
         sender_device_id: sender,
@@ -3187,26 +2939,24 @@ mod tests {
             .collect()
     }
 
-    fn root(id: &str, key: u8, level: TrustLevel) -> (String, Trust) {
+    fn decided(id: &str, key: u8, level: TrustLevel) -> (String, Trust) {
         (
             id.to_owned(),
             Trust {
                 device_id: id.into(),
                 key: key_of(key),
                 level,
-                via: None,
+                told: false,
             },
         )
     }
 
-    fn heard(sender: &str, sender_key: u8, subject: &str, key: u8) -> Heard {
-        Heard {
-            sender: sender.into(),
-            sender_key: key_of(sender_key),
-            subject: subject.into(),
+    fn confirmer(id: &str, key: u8, named: u8, bootstrap: bool) -> Confirmer {
+        Confirmer {
+            device_id: id.into(),
             key: key_of(key),
-            receive_only: false,
-            chain: Vec::new(),
+            named: key_of(named),
+            bootstrap,
         }
     }
 
@@ -3250,181 +3000,98 @@ mod tests {
         );
     }
 
-    fn levels(
-        listed: &BTreeMap<String, SyncDevice>,
-        roots: &BTreeMap<String, Trust>,
-        heard: &[Heard],
-    ) -> BTreeMap<String, TrustLevel> {
-        derive_trust("me", &key_of(1), listed, roots, heard).levels
+    fn set(ids: &[&str]) -> BTreeSet<String> {
+        ids.iter().map(|id| (*id).to_owned()).collect()
     }
 
+    /// ADR-136, trust rule: nothing is trusted that the person did not
+    /// confirm here. A machine saying it confirmed this one is recorded, but
+    /// makes its sender trusted only as the first confirmer.
     #[test]
-    fn nothing_is_trusted_that_the_person_did_not_confirm_somewhere() {
+    fn only_what_was_confirmed_here_is_trusted() {
         let listed = listed(&[("me", 1), ("a", 2), ("b", 3)]);
-        // Listed, but nobody confirmed anyone.
-        assert!(levels(&listed, &BTreeMap::new(), &[]).is_empty());
-        // A statement from a machine nobody trusts counts for nothing, nor
-        // does one naming this machine: only the bootstrap row, recorded
-        // once where statements are taken, makes its sender trusted.
+        let view = derive_trust("me", &key_of(1), &listed, &BTreeMap::new(), &[]);
+        assert_eq!(view, TrustView::default());
+        // A said it confirmed this machine, but is not its first confirmer:
+        // known to have confirmed it, neither sent to nor heard from.
         let view = derive_trust(
             "me",
             &key_of(1),
             &listed,
             &BTreeMap::new(),
-            &[heard("a", 2, "b", 3), heard("a", 2, "me", 1)],
+            &[confirmer("a", 2, 1, false)],
         );
-        assert!(view.levels.is_empty());
-        assert!(!view.confirmed_me);
-    }
-
-    #[test]
-    fn a_bootstrap_confirmer_is_heard_from_and_what_it_vouches_for_too_but_never_sent_to() {
-        let listed = listed(&[("me", 1), ("a", 2), ("b", 3)]);
-        let roots: BTreeMap<_, _> = [root("a", 2, TrustLevel::Confirmer)].into_iter().collect();
-        let view = derive_trust(
-            "me",
-            &key_of(1),
-            &listed,
-            &roots,
-            &[heard("a", 2, "me", 1), heard("a", 2, "b", 3)],
-        );
-        assert_eq!(view.levels.get("a"), Some(&TrustLevel::Confirmer));
-        assert_eq!(view.levels.get("b"), Some(&TrustLevel::VouchedReceive));
-        assert!(view.levels.values().all(|level| !level.sends()));
-        assert!(view.confirmed_me);
-        // A statement naming another key for this machine is not a
-        // confirmation of it.
-        let view = derive_trust("me", &key_of(1), &listed, &roots, &[heard("a", 2, "me", 9)]);
-        assert!(!view.confirmed_me);
-    }
-
-    #[test]
-    fn only_a_trusted_machine_saying_so_means_this_one_was_confirmed() {
-        let listed = listed(&[("me", 1), ("a", 2), ("x", 5)]);
-        // The person confirmed A here; that alone is not A confirming this
-        // machine, and X (trusted by nobody) saying so counts for nothing.
-        let roots: BTreeMap<_, _> = [root("a", 2, TrustLevel::Confirmed)].into_iter().collect();
-        let view = derive_trust("me", &key_of(1), &listed, &roots, &[heard("x", 5, "me", 1)]);
-        assert!(!view.confirmed_me);
-        assert!(!view.levels.contains_key("x"));
-        let view = derive_trust("me", &key_of(1), &listed, &roots, &[heard("a", 2, "me", 1)]);
-        assert!(view.confirmed_me);
-    }
-
-    #[test]
-    fn what_a_trusted_machine_only_hears_from_is_only_heard_from_here() {
-        let listed = listed(&[("me", 1), ("a", 2), ("g", 3)]);
-        let roots: BTreeMap<_, _> = [root("a", 2, TrustLevel::Confirmed)].into_iter().collect();
-        let heard_only = |sender: &str, sender_key: u8, subject: &str, key: u8| Heard {
-            receive_only: true,
-            ..heard(sender, sender_key, subject, key)
-        };
-        // A, confirmed here, hears from G (its first confirmer): G is heard
-        // from here too, never sent to.
-        let view = derive_trust(
-            "me",
-            &key_of(1),
-            &listed,
-            &roots,
-            &[heard_only("a", 2, "g", 3), heard_only("a", 2, "me", 1)],
-        );
-        assert_eq!(view.levels.get("g"), Some(&TrustLevel::VouchedReceive));
+        assert_eq!(view.confirmed_me, set(&["a"]));
+        assert!(view.receives.is_empty() && view.sends.is_empty());
+        // Confirmed here: sent to and heard from.
+        let trusts: BTreeMap<_, _> = [decided("b", 3, TrustLevel::Confirmed)]
+            .into_iter()
+            .collect();
+        let view = derive_trust("me", &key_of(1), &listed, &trusts, &[]);
+        assert_eq!(view.sends, set(&["b"]));
+        assert_eq!(view.receives, set(&["b"]));
         assert!(
-            !view.confirmed_me,
-            "hearing from this machine is not confirming it"
+            view.confirmed_me.is_empty(),
+            "confirming B is not B confirming this one"
         );
     }
 
     #[test]
-    fn confirming_one_machine_here_extends_to_what_it_vouches_for() {
-        let listed = listed(&[("me", 1), ("a", 2), ("b", 3), ("c", 4)]);
-        let roots: BTreeMap<_, _> = [root("a", 2, TrustLevel::Confirmed)].into_iter().collect();
-        let levels = levels(
-            &listed,
-            &roots,
-            &[heard("a", 2, "b", 3), heard("b", 3, "c", 4)],
-        );
-        assert_eq!(levels.get("a"), Some(&TrustLevel::Confirmed));
-        assert_eq!(levels.get("b"), Some(&TrustLevel::Vouched));
-        assert_eq!(
-            levels.get("c"),
-            Some(&TrustLevel::Vouched),
-            "a chain counts"
-        );
-    }
-
-    #[test]
-    fn a_vouch_counts_only_while_every_machine_of_its_chain_is_live() {
-        let link = |device: &str, key: u8| Link {
-            device: device.into(),
-            key: key_of(key),
-        };
-        let via = |chain: Vec<Link>, statement: Heard| Heard { chain, ..statement };
-        let roots: BTreeMap<_, _> = [root("a", 2, TrustLevel::Confirmed)].into_iter().collect();
-        // A, confirmed here, says it trusts C because B confirmed it.
-        let through_b = [via(vec![link("b", 3)], heard("a", 2, "c", 4))];
+    fn the_first_confirmer_is_heard_from_and_never_sent_to() {
+        let listed = listed(&[("me", 1), ("a", 2)]);
         let view = derive_trust(
             "me",
             &key_of(1),
-            &listed(&[("me", 1), ("a", 2), ("b", 3), ("c", 4)]),
-            &roots,
-            &through_b,
+            &listed,
+            &BTreeMap::new(),
+            &[confirmer("a", 2, 1, true)],
         );
-        assert_eq!(view.levels.get("c"), Some(&TrustLevel::Vouched));
-        assert_eq!(view.chains["c"], vec![link("a", 2), link("b", 3)]);
-        // B revoked (no longer listed), rekeyed, or declined here: C is not
-        // trusted through it.
-        let revoked = listed(&[("me", 1), ("a", 2), ("c", 4)]);
-        assert!(!levels(&revoked, &roots, &through_b).contains_key("c"));
-        let rekeyed = listed(&[("me", 1), ("a", 2), ("b", 9), ("c", 4)]);
-        assert!(!levels(&rekeyed, &roots, &through_b).contains_key("c"));
-        let mut declined = roots.clone();
-        declined.extend([root("b", 3, TrustLevel::Declined)]);
-        let listed_all = listed(&[("me", 1), ("a", 2), ("b", 3), ("c", 4)]);
-        assert!(!levels(&listed_all, &declined, &through_b).contains_key("c"));
-        // Another live chain to C still counts, and the shorter one is kept.
-        let both = [through_b[0].clone(), heard("a", 2, "c", 4)];
-        let view = derive_trust("me", &key_of(1), &listed_all, &roots, &both);
-        assert_eq!(view.chains["c"], vec![link("a", 2)]);
-        let view = derive_trust("me", &key_of(1), &revoked, &roots, &both);
-        assert_eq!(view.levels.get("c"), Some(&TrustLevel::Vouched));
+        assert_eq!(view.receives, set(&["a"]));
+        assert!(view.sends.is_empty());
+        assert_eq!(view.confirmed_me, set(&["a"]));
+        // It named a key this machine no longer has: still heard from (the
+        // person's machine), but it did not confirm this key.
+        let view = derive_trust(
+            "me",
+            &key_of(1),
+            &listed,
+            &BTreeMap::new(),
+            &[confirmer("a", 2, 9, true)],
+        );
+        assert_eq!(view.receives, set(&["a"]));
+        assert!(view.confirmed_me.is_empty());
     }
 
     #[test]
-    fn a_changed_key_or_a_decline_here_blocks_the_device_against_any_statement() {
-        let roots: BTreeMap<_, _> = [
-            root("a", 2, TrustLevel::Confirmed),
-            root("b", 3, TrustLevel::Declined),
-            root("t", 6, TrustLevel::Confirmed),
+    fn a_changed_key_or_a_decline_here_blocks_the_device() {
+        let trusts: BTreeMap<_, _> = [
+            decided("a", 2, TrustLevel::Confirmed),
+            decided("b", 3, TrustLevel::Declined),
         ]
         .into_iter()
         .collect();
-        // rein-connect now lists other keys for A and C than were confirmed
-        // or vouched for.
-        let swapped = listed(&[("me", 1), ("a", 7), ("b", 3), ("c", 8), ("t", 6)]);
-        let found = levels(&swapped, &roots, &[heard("a", 2, "c", 4)]);
-        assert!(
-            !found.contains_key("a"),
-            "a key not confirmed is not trusted"
+        // rein-connect now lists another key for A; B is declined whatever
+        // key it shows, and its being a first confirmer changes nothing.
+        let swapped = listed(&[("me", 1), ("a", 7), ("b", 8)]);
+        let view = derive_trust(
+            "me",
+            &key_of(1),
+            &swapped,
+            &trusts,
+            &[confirmer("a", 7, 1, true), confirmer("b", 8, 1, true)],
         );
-        assert!(!found.contains_key("c"));
-        // A trusted machine vouching for A's new key does not bring A back:
-        // the person decided about A here, with another key.
-        let found = levels(&swapped, &roots, &[heard("t", 6, "a", 7)]);
-        assert!(
-            !found.contains_key("a"),
-            "a local mismatch blocks the device"
+        assert!(view.sends.is_empty() && view.receives.is_empty());
+        assert!(view.confirmed_me.is_empty());
+        assert_eq!(view.declined, set(&["b"]));
+        // A first confirmer listed with another key than it confirmed with.
+        let view = derive_trust(
+            "me",
+            &key_of(1),
+            &listed(&[("me", 1), ("c", 9)]),
+            &BTreeMap::new(),
+            &[confirmer("c", 4, 1, true)],
         );
-        // A decline here holds against a vouch, whatever key B shows.
-        let listed_now = listed(&[("me", 1), ("a", 2), ("b", 3), ("t", 6)]);
-        let found = levels(&listed_now, &roots, &[heard("a", 2, "b", 3)]);
-        assert_eq!(found.get("b"), Some(&TrustLevel::Declined));
-        let rekeyed = listed(&[("me", 1), ("a", 2), ("b", 9), ("t", 6)]);
-        let found = levels(&rekeyed, &roots, &[heard("a", 2, "b", 9)]);
-        assert_eq!(found.get("b"), Some(&TrustLevel::Declined));
-        // A declined machine's own statements count for nothing.
-        let found = levels(&listed_now, &roots, &[heard("b", 3, "c", 4)]);
-        assert!(!found.contains_key("c"));
+        assert!(view.receives.is_empty());
     }
 
     #[test]

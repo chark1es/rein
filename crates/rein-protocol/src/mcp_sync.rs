@@ -109,16 +109,15 @@ pub struct McpSealedPacket {
     pub sealed: String,
 }
 
-/// "I confirmed this machine's key": a statement one machine seals to
-/// another of the account's machines (ADR-136). The person confirmed the
-/// subject on the sender, or on a machine the sender trusts; the recipient
-/// opens it with the sender's key, so rein-connect, which forwards it, can
-/// neither read nor forge one.
+/// "I confirmed your key": a statement one machine seals to another of the
+/// account's machines that the person confirmed on it (ADR-136). The
+/// recipient opens it with the sender's key, so rein-connect, which forwards
+/// it, can neither read nor forge one. It is never passed on: it tells only
+/// its recipient that its sender confirmed it, which a brand-new machine takes
+/// as its one first confirmer and every machine shows while it waits.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct McpSealedConfirmation {
-    /// The machine whose key is vouched for (it may be the recipient).
-    pub subject_device_id: String,
-    /// The machine that can open it.
+    /// The machine confirmed, and the only one that can open it.
     pub recipient_device_id: String,
     /// The machine that sealed it; rein-connect sets it to the pusher.
     #[serde(default)]
@@ -209,7 +208,17 @@ pub struct McpSyncPull {
     /// machine with more asks about the rest in its next pulls.
     #[serde(default)]
     pub edits: Vec<McpEditQuery>,
+    /// The machines whose packets this one opens: the ones the person
+    /// confirmed here, and its first confirmer. rein-connect stores a packet
+    /// for this machine only from one of them, and counts this machine as
+    /// lacking a server's values until one of them sealed them. `None` (an
+    /// older daemon) or empty takes packets from any machine of the account.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub opens_from: Option<Vec<String>>,
 }
+
+/// How many machines [`McpSyncPull::opens_from`] may name.
+pub const MAX_OPENS_FROM: usize = 1024;
 
 /// How many edits one pull may ask about ([`McpSyncPull::edits`]).
 pub const MAX_EDIT_QUERIES: usize = 1024;
@@ -258,6 +267,16 @@ pub struct McpPacketNeed {
     pub edit_id: String,
     /// The machine (its daemon's connect device id) that lacks it.
     pub recipient_device_id: String,
+    /// The recipient opens packets the pulling machine seals
+    /// ([`McpSyncPull::opens_from`]): only then is this need one the pulling
+    /// machine can meet. A machine it does not open from still asks the
+    /// person about it.
+    #[serde(default = "opens_by_default")]
+    pub opens_yours: bool,
+}
+
+fn opens_by_default() -> bool {
+    true
 }
 
 /// The answer to a pull.
@@ -396,11 +415,17 @@ pub struct McpSyncStatus {
     /// computer shows when it asks to send secrets here.
     pub fingerprint: Option<String>,
     /// Servers here wait for secrets and none of the account's other
-    /// computers has confirmed this one yet: the person confirms it on one
-    /// of them.
+    /// computers this one takes secrets from has confirmed it yet: the
+    /// person confirms it on one of them.
     pub awaiting_confirmation: bool,
-    /// Computers that need secrets this one holds and that the person has
-    /// not confirmed here: each is a "Send MCP secrets to …?" question.
+    /// Servers here wait for secrets that only these computers (by name)
+    /// send it: computers that confirmed this one and that it takes secrets
+    /// from. The secrets arrive once one of them is online.
+    #[serde(default)]
+    pub waiting_on: Vec<String>,
+    /// Computers the person has not decided about here that need secrets
+    /// this one holds, or that confirmed this one: each is a "Send MCP
+    /// secrets to …?" question.
     pub confirm: Vec<McpSyncMachine>,
 }
 
@@ -415,6 +440,7 @@ impl McpSyncStatus {
             conflicts: Vec::new(),
             fingerprint: None,
             awaiting_confirmation: false,
+            waiting_on: Vec::new(),
             confirm: Vec::new(),
         }
     }

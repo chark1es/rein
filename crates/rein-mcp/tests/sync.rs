@@ -33,8 +33,11 @@ struct Relay {
     entries: BTreeMap<String, (McpSyncEntry, i64)>,
     /// (server id, recipient) -> (packet, seq)
     packets: BTreeMap<(String, String), (McpSealedPacket, i64)>,
-    /// (sender, recipient, subject) -> (statement, seq)
-    confirmations: BTreeMap<(String, String, String), (McpSealedConfirmation, i64)>,
+    /// (sender, recipient) -> ("I confirmed you", seq)
+    confirmations: BTreeMap<(String, String), (McpSealedConfirmation, i64)>,
+    /// Whose packets each machine opens, as its last pull said; none said
+    /// (or empty) takes any.
+    opens: BTreeMap<String, std::collections::BTreeSet<String>>,
     /// Approved daemons: device id -> (name, key).
     devices: BTreeMap<String, (String, [u8; 32])>,
     on: bool,
@@ -170,7 +173,10 @@ impl Relay {
                     && entry.version == packet.version
                     && entry.edit_id == packet.edit_id
             });
-            if !fits || !self.devices.contains_key(&packet.recipient_device_id) {
+            if !fits
+                || !self.devices.contains_key(&packet.recipient_device_id)
+                || !self.opens_from(&packet.recipient_device_id, device)
+            {
                 continue;
             }
             packet.sender_device_id = device.to_owned();
@@ -184,18 +190,13 @@ impl Relay {
         for mut confirmation in request.confirmations {
             if confirmation.recipient_device_id == device
                 || !self.devices.contains_key(&confirmation.recipient_device_id)
-                || !self.devices.contains_key(&confirmation.subject_device_id)
             {
                 continue;
             }
             confirmation.sender_device_id = device.to_owned();
             self.seq += 1;
             self.confirmations.insert(
-                (
-                    device.to_owned(),
-                    confirmation.recipient_device_id.clone(),
-                    confirmation.subject_device_id.clone(),
-                ),
+                (device.to_owned(), confirmation.recipient_device_id.clone()),
                 (confirmation, self.seq),
             );
         }
@@ -208,21 +209,30 @@ impl Relay {
         }
     }
 
+    /// Whether `recipient` opens packets `sender` seals.
+    fn opens_from(&self, recipient: &str, sender: &str) -> bool {
+        self.opens
+            .get(recipient)
+            .is_none_or(|opens| opens.is_empty() || opens.contains(sender))
+    }
+
     /// The account revokes `device`: it is no longer listed, and every
-    /// packet and statement to, from or about it goes with it (rule 6).
+    /// packet and statement to or from it goes with it (rule 6).
     fn revoke(&mut self, device: &str) {
         self.devices.remove(device);
         self.packets.retain(|(_, recipient), (packet, _)| {
             recipient != device && packet.sender_device_id != device
         });
         self.confirmations
-            .retain(|(sender, recipient, subject), _| {
-                sender != device && recipient != device && subject != device
-            });
+            .retain(|(sender, recipient), _| sender != device && recipient != device);
     }
 
     fn pull(&mut self, device: &str, request: McpSyncPull) -> McpSyncPullResponse {
         self.pulls += 1;
+        if let Some(opens) = &request.opens_from {
+            self.opens
+                .insert(device.to_owned(), opens.iter().cloned().collect());
+        }
         let since: i64 = request
             .since
             .as_deref()
@@ -276,7 +286,9 @@ impl Relay {
                     .packets
                     .get(&(entry.server_id.clone(), recipient.clone()))
                     .is_some_and(|(packet, _)| {
-                        packet.revision == entry.revision && packet.edit_id == entry.edit_id
+                        packet.revision == entry.revision
+                            && packet.edit_id == entry.edit_id
+                            && self.opens_from(recipient, &packet.sender_device_id)
                     });
                 if !has {
                     needs.push(McpPacketNeed {
@@ -285,6 +297,7 @@ impl Relay {
                         version: entry.version.clone(),
                         edit_id: entry.edit_id.clone(),
                         recipient_device_id: recipient.clone(),
+                        opens_yours: self.opens_from(recipient, device),
                     });
                 }
             }
@@ -655,23 +668,18 @@ impl Forger {
         }
     }
 
-    /// "I confirmed `subject`", sealed to `to` and stored on the relay.
-    fn say(&self, relay: &Arc<Mutex<Relay>>, to: &Machine, subject: &str, subject_key: [u8; 32]) {
-        let seq = Utc::now().timestamp_micros();
-        let body = serde_json::to_vec(&serde_json::json!({
-            "seq": seq,
-            "subject": subject,
-            "key": base64_url(&subject_key),
-        }))
-        .unwrap();
+    /// "I confirmed you", sealed to `to` and stored on the relay.
+    fn say(&self, relay: &Arc<Mutex<Relay>>, to: &Machine) {
+        let body =
+            serde_json::to_vec(&serde_json::json!({ "key": base64_url(&to.public) })).unwrap();
         let sealed = rein_mcp::seal::seal(
             &self.secret,
             &to.public,
             &rein_mcp::seal::SealContext {
                 purpose: rein_mcp::seal::Purpose::Confirmation,
                 user_id: USER,
-                server_id: subject,
-                revision: seq,
+                server_id: &to.api.device,
+                revision: 0,
                 version: "",
                 edit_id: "",
                 sender_device_id: &self.id,
@@ -680,15 +688,13 @@ impl Forger {
             &body,
         )
         .unwrap();
-        let sealed = [seq.to_be_bytes().as_slice(), &sealed].concat();
         let mut relay = relay.lock().unwrap();
         relay.seq += 1;
         let seq = relay.seq;
         relay.confirmations.insert(
-            (self.id.clone(), to.api.device.clone(), subject.to_owned()),
+            (self.id.clone(), to.api.device.clone()),
             (
                 McpSealedConfirmation {
-                    subject_device_id: subject.to_owned(),
                     recipient_device_id: to.api.device.clone(),
                     sender_device_id: self.id.clone(),
                     sealed: base64_url(&sealed),
@@ -919,10 +925,11 @@ async fn a_server_and_its_secret_reach_the_other_machine() {
 
 /// The person's decision (2026-12-11): a new machine receives no secret
 /// until the person confirms it on a machine that holds them, comparing its
-/// key fingerprint on both screens. The confirming machine then tells the
-/// others, sealed with its own key, so they send to it too without asking;
-/// the new machine hears from them but sends its own servers' secrets only
-/// to machines the person confirmed on it.
+/// key fingerprint on both screens. Trust stays local (review round 5): the
+/// confirming machine tells only the new machine, which takes it as its
+/// first confirmer; what the others change reaches the new machine through
+/// it, and the new machine sends its own servers' secrets only to machines
+/// the person confirmed on it.
 #[tokio::test]
 async fn a_new_machine_gets_no_secrets_until_the_person_confirms_it() {
     let relay = relay();
@@ -987,17 +994,30 @@ async fn a_new_machine_gets_no_secrets_until_the_person_confirms_it() {
     assert!(!status.awaiting_confirmation);
     assert_eq!(value_of(&c, "linear").await, Some(token("lin")));
 
-    // B learns from A's statement that C is confirmed: it stops asking and
-    // sends its own new server to C.
-    let status = b.sync.sync_now().await;
-    assert!(status.confirm.is_empty(), "{status:?}");
+    // B confirmed nothing about C: its new server is sealed to A only, and
+    // reaches C through A, which seals again what it applied.
     b.hub
         .upsert(server("github", "npx", Some(token("gh"))))
         .await
         .unwrap();
     b.sync.sync_now().await;
+    a.sync.sync_now().await;
+    a.sync.sync_now().await;
     c.sync.sync_now().await;
     assert_eq!(value_of(&c, "github").await, Some(token("gh")));
+    assert!(
+        relay
+            .lock()
+            .unwrap()
+            .packets
+            .values()
+            .all(|(packet, _)| packet.sender_device_id != "dev-b"
+                || packet.recipient_device_id != "dev-c"),
+        "B seals nothing to C"
+    );
+    // Once C holds it, B has nothing to ask about C.
+    let status = b.sync.sync_now().await;
+    assert!(status.confirm.is_empty(), "{status:?}");
 
     // C's own server goes only where the person confirmed on C: it asks
     // about A and B first.
@@ -1015,9 +1035,10 @@ async fn a_new_machine_gets_no_secrets_until_the_person_confirms_it() {
     assert_eq!(asked, vec!["dev-a", "dev-b"], "{status:?}");
     a.sync.sync_now().await;
     assert!(a.hub.registry().get("notion").await.unwrap().is_none());
-    // Confirming A on C is enough for B too: A vouches for B.
+    // Confirming A on C is enough for B too: B gets it through A.
     confirm(&c, &a).await;
     c.sync.sync_now().await;
+    a.sync.sync_now().await;
     a.sync.sync_now().await;
     b.sync.sync_now().await;
     assert_eq!(value_of(&a, "notion").await, Some(token("no")));
@@ -1069,7 +1090,7 @@ async fn a_machine_rein_connect_adds_gets_nothing_and_counts_for_nothing() {
         id: "dev-x".into(),
         secret: forger,
     };
-    forger_machine.say(&relay, &b, "dev-b", b.public);
+    forger_machine.say(&relay, &b);
     {
         let mut relay = relay.lock().unwrap();
         let (mut forged, _) = relay.entries.values().next().unwrap().clone();
@@ -1157,7 +1178,7 @@ async fn a_relay_added_machine_naming_an_established_one_makes_it_run_and_remove
     assert_eq!(value_of(&b, "github").await, Some(token("a")));
 
     let x = Forger::new(&relay, "dev-x");
-    x.say(&relay, &b, "dev-b", b.public);
+    x.say(&relay, &b);
     x.evil(&relay, &b);
     x.remove(&relay, &b, "github").await;
     for _ in 0..3 {
@@ -1190,7 +1211,7 @@ async fn after_its_first_confirmer_a_new_machine_ignores_any_other_naming_it() {
     assert_eq!(value_of(&c, "linear").await, Some(token("lin")));
 
     let x = Forger::new(&relay, "dev-x");
-    x.say(&relay, &c, "dev-c", c.public);
+    x.say(&relay, &c);
     x.evil(&relay, &c);
     for _ in 0..3 {
         c.sync.sync_now().await;
@@ -1199,14 +1220,12 @@ async fn after_its_first_confirmer_a_new_machine_ignores_any_other_naming_it() {
     assert_eq!(value_of(&c, "linear").await, Some(token("lin")));
 }
 
-/// Review round 4: only a direct confirmation bootstraps a new machine. B
-/// confirms the new D; A trusts B and passes that on to D, naming B in the
-/// chain. B is revoked before D's first pull, so rein-connect drops B's own
-/// statement and keeps A's. D must not take A as its first confirmer from a
-/// vouch whose chain it cannot check: it trusts nobody and applies nothing.
-/// Before, D took A as its bootstrap and ran A's server.
+/// Review round 5 (trust simplification): a confirmation is never passed
+/// on. B confirms the new D; A, which trusts B, tells D nothing about it. B
+/// is revoked before D's first pull, so rein-connect drops B's statement: D
+/// trusts nobody and applies nothing.
 #[tokio::test]
-async fn a_vouch_passed_on_never_bootstraps_a_new_machine() {
+async fn a_confirmation_is_never_passed_on() {
     let relay = relay();
     let a = machine(&relay, "dev-a").await;
     let b = machine(&relay, "dev-b").await;
@@ -1224,12 +1243,13 @@ async fn a_vouch_passed_on_never_bootstraps_a_new_machine() {
         a.sync.sync_now().await;
     }
     assert!(
-        relay.lock().unwrap().confirmations.contains_key(&(
-            "dev-a".to_owned(),
-            "dev-d".to_owned(),
-            "dev-d".to_owned()
-        )),
-        "A passed B's confirmation of D on to D"
+        relay
+            .lock()
+            .unwrap()
+            .confirmations
+            .keys()
+            .all(|(sender, recipient)| sender != "dev-a" || recipient != "dev-d"),
+        "A says nothing to D"
     );
 
     relay.lock().unwrap().revoke("dev-b");
@@ -1243,9 +1263,9 @@ async fn a_vouch_passed_on_never_bootstraps_a_new_machine() {
 }
 
 /// A machine the person declined here stays declined: another machine
-/// confirming it and saying so sends it nothing from here.
+/// confirming it changes nothing here.
 #[tokio::test]
-async fn a_machine_declined_here_cannot_be_vouched_in() {
+async fn a_machine_declined_here_gets_nothing_from_it() {
     let relay = relay();
     let a = machine(&relay, "dev-a").await;
     let b = machine(&relay, "dev-b").await;
@@ -1267,7 +1287,7 @@ async fn a_machine_declined_here_cannot_be_vouched_in() {
         })
         .await
         .unwrap();
-    // B confirms C and tells A so.
+    // B confirms C.
     b.sync.sync_now().await;
     confirm(&b, &c).await;
     b.sync.sync_now().await;
@@ -1291,292 +1311,90 @@ async fn a_machine_declined_here_cannot_be_vouched_in() {
     );
 }
 
-/// Confirmations travel along receive-only links (review round 2): A
-/// confirms B, B confirms C. B only hears from A, yet it tells A whom it
-/// confirmed, and tells C it hears from A, so when A rotates the token C
-/// gets it straight from A, with nobody asked again and without waiting for
-/// B. A still gets nothing of B's for it.
+/// ADR-136 rule 3 (review round 5): a machine gets the values the others
+/// change from the machine that confirmed it. A confirms C; B, which trusts
+/// A but not C, rotates its token: sealed to A only, A seals again what it
+/// applied, and C opens it from A. With A offline C waits and says it waits
+/// on A. Confirming C on B and B on C (which C asks about once B said it
+/// confirmed it) ends the wait without A.
 #[tokio::test]
-async fn confirmations_travel_along_receive_only_links() {
+async fn a_machine_gets_values_through_the_machine_that_confirmed_it() {
     let relay = relay();
     let a = machine(&relay, "dev-a").await;
-    a.hub
-        .upsert(server("linear", "npx", Some(token("one"))))
-        .await
-        .unwrap();
-    a.sync.sync_now().await;
     let b = machine(&relay, "dev-b").await;
-    b.sync.sync_now().await;
-    a.sync.sync_now().await;
-    confirm(&a, &b).await;
-    a.sync.sync_now().await;
-    b.sync.sync_now().await;
-    assert_eq!(value_of(&b, "linear").await, Some(token("one")));
-
-    let c = machine(&relay, "dev-c").await;
-    c.sync.sync_now().await;
-    let status = b.sync.sync_now().await;
-    assert_eq!(status.confirm.len(), 1, "{status:?}");
-    confirm(&b, &c).await;
-    b.sync.sync_now().await;
-    c.sync.sync_now().await;
-    assert_eq!(value_of(&c, "linear").await, Some(token("one")));
-
-    // A learns of C from B and does not ask.
-    let status = a.sync.sync_now().await;
-    assert!(status.confirm.is_empty(), "{status:?}");
-    a.hub
-        .upsert(server("linear", "npx", Some(token("two"))))
-        .await
-        .unwrap();
-    a.sync.sync_now().await;
-    c.sync.sync_now().await;
-    assert_eq!(value_of(&c, "linear").await, Some(token("two")));
-    // B tells A whom it confirmed, but A is still only heard from by B.
+    trust_all(&[&a, &b]).await;
     b.hub
-        .upsert(server("notion", "npx", Some(token("no"))))
+        .upsert(server("github", "npx", Some(token("one"))))
         .await
         .unwrap();
     b.sync.sync_now().await;
     a.sync.sync_now().await;
-    assert!(a.hub.registry().get("notion").await.unwrap().is_none());
-}
-
-/// Review round 3: a vouch carries the chain it rests on. A trusts C
-/// because B, whom the person confirmed on A, confirmed C; A passes that on
-/// to D, which the person confirmed A on. Revoking B ends D's trust in C as
-/// well as A's: D finds B in the chain A named and no longer listed, so it
-/// stops sending to C. Before, A's statement named only C, and D kept
-/// sending to C for good. A need not even be online for it.
-#[tokio::test]
-async fn revoking_the_machine_a_vouch_came_through_ends_it_everywhere() {
-    let relay = relay();
-    let a = machine(&relay, "dev-a").await;
-    let b = machine(&relay, "dev-b").await;
     let c = machine(&relay, "dev-c").await;
-    let d = machine(&relay, "dev-d").await;
-    confirm(&a, &b).await;
-    confirm(&b, &a).await;
-    confirm(&b, &c).await;
-    confirm(&a, &d).await;
-    confirm(&d, &a).await;
-    for _ in 0..2 {
-        b.sync.sync_now().await;
-        a.sync.sync_now().await;
-        d.sync.sync_now().await;
-    }
-    let sealed_to_c = |server: &str| {
-        let id = relay
-            .lock()
-            .unwrap()
-            .entries
-            .values()
-            .find(|(entry, _)| entry.name == server)
-            .map(|(entry, _)| entry.server_id.clone())
-            .unwrap();
-        relay
-            .lock()
-            .unwrap()
-            .packets
-            .get(&(id, "dev-c".to_owned()))
-            .is_some_and(|(packet, _)| packet.sender_device_id == "dev-d")
-    };
-    d.hub
-        .upsert(server("linear", "npx", Some(token("l"))))
-        .await
-        .unwrap();
-    d.sync.sync_now().await;
-    assert!(sealed_to_c("linear"), "D trusts C through A and B");
+    c.sync.sync_now().await;
+    a.sync.sync_now().await;
+    confirm(&a, &c).await;
+    a.sync.sync_now().await;
+    c.sync.sync_now().await;
+    assert_eq!(value_of(&c, "github").await, Some(token("one")));
+    c.sync.sync_now().await;
 
-    // A is away: D decides from the chain alone.
-    relay.lock().unwrap().revoke("dev-b");
-    d.hub
-        .upsert(server("notion", "npx", Some(token("n"))))
+    // B rotates the token: nothing of it is sealed to C by B.
+    let b_sealed_to_c = || {
+        relay.lock().unwrap().packets.values().any(|(packet, _)| {
+            packet.sender_device_id == "dev-b" && packet.recipient_device_id == "dev-c"
+        })
+    };
+    b.hub
+        .upsert(server("github", "npx", Some(token("two"))))
         .await
         .unwrap();
-    d.sync.sync_now().await;
-    d.sync.sync_now().await;
-    assert!(!sealed_to_c("notion"), "nothing new is sealed to C");
-    let status = d.sync.sync_now().await;
+    b.sync.sync_now().await;
+    assert!(!b_sealed_to_c());
+    a.sync.sync_now().await;
+    a.sync.sync_now().await;
+    c.sync.sync_now().await;
+    assert_eq!(
+        value_of(&c, "github").await,
+        Some(token("two")),
+        "through A"
+    );
+
+    // A is offline: B rotates again; C keeps running the version it has and
+    // says whom it waits on.
+    b.hub
+        .upsert(server("github", "npx", Some(token("three"))))
+        .await
+        .unwrap();
+    b.sync.sync_now().await;
+    let status = c.sync.sync_now().await;
+    assert_eq!(status.waiting, 1, "{status:?}");
+    assert!(!status.awaiting_confirmation, "{status:?}");
+    assert_eq!(status.waiting_on, vec!["dev-a laptop".to_owned()]);
+    assert_eq!(value_of(&c, "github").await, Some(token("two")));
+
+    // B asks about C, which lacks what B holds; the person confirms C on B.
+    let status = b.sync.sync_now().await;
     assert!(
         status.confirm.iter().any(|ask| ask.device_id == "dev-c"),
-        "D asks the person about C instead: {status:?}"
+        "{status:?}"
     );
-}
-
-/// Review round 3: a machine takes back what it no longer stands behind.
-/// A told D it confirmed C; the person then answers "Not this computer"
-/// about C on A. A withdraws its statement, and D, which trusted C only
-/// because of A, stops sending to C.
-#[tokio::test]
-async fn a_machine_takes_back_a_vouch_it_no_longer_stands_behind() {
-    let relay = relay();
-    let a = machine(&relay, "dev-a").await;
-    let c = machine(&relay, "dev-c").await;
-    let d = machine(&relay, "dev-d").await;
-    confirm(&a, &c).await;
-    confirm(&a, &d).await;
-    confirm(&d, &a).await;
-    a.sync.sync_now().await;
-    d.sync.sync_now().await;
-    let sealed_to_c = |server: &str| {
-        let relay = relay.lock().unwrap();
-        relay.entries.values().any(|(entry, _)| {
-            entry.name == server
-                && relay
-                    .packets
-                    .get(&(entry.server_id.clone(), "dev-c".to_owned()))
-                    .is_some_and(|(packet, _)| packet.sender_device_id == "dev-d")
-        })
-    };
-    d.hub
-        .upsert(server("linear", "npx", Some(token("l"))))
-        .await
-        .unwrap();
-    d.sync.sync_now().await;
-    assert!(sealed_to_c("linear"), "D trusts C through A");
-
-    a.hub
-        .handle_request(rein_protocol::McpRequest::ConfirmSyncMachine {
-            device_id: "dev-c".into(),
-            fingerprint: rein_protocol::mcp_sync::fingerprint(&c.public),
-            send: false,
-        })
-        .await
-        .unwrap();
-    a.sync.sync_now().await;
-    d.sync.sync_now().await;
-    d.hub
-        .upsert(server("notion", "npx", Some(token("n"))))
-        .await
-        .unwrap();
-    d.sync.sync_now().await;
-    assert!(!sealed_to_c("notion"), "A took it back");
-}
-
-/// Whether D sealed the server named `server` to C.
-fn d_sealed_to_c(relay: &Arc<Mutex<Relay>>, server: &str) -> bool {
-    let relay = relay.lock().unwrap();
-    relay.entries.values().any(|(entry, _)| {
-        entry.name == server
-            && relay
-                .packets
-                .get(&(entry.server_id.clone(), "dev-c".to_owned()))
-                .is_some_and(|(packet, _)| packet.sender_device_id == "dev-d")
-    })
-}
-
-/// Review round 4: what a machine says is recorded before the push, like an
-/// edit. A tells D it confirmed C; rein-connect takes it but the answer is
-/// lost. The person then declines C on A: A still knows it may have said
-/// it, takes it back, and D stops sending to C. Before, A recorded a
-/// statement only from the push answer, so it had nothing to take back and
-/// D kept sending to C for good.
-#[tokio::test]
-async fn a_vouch_whose_push_answer_was_lost_can_still_be_taken_back() {
-    let relay = relay();
-    let a = machine(&relay, "dev-a").await;
-    let c = machine(&relay, "dev-c").await;
-    let d = machine(&relay, "dev-d").await;
-    confirm(&a, &c).await;
-    confirm(&a, &d).await;
-    confirm(&d, &a).await;
-    a.api
-        .lose_answer
-        .store(true, std::sync::atomic::Ordering::SeqCst);
-    a.sync.sync_now().await;
-    d.sync.sync_now().await;
-    d.hub
-        .upsert(server("linear", "npx", Some(token("l"))))
-        .await
-        .unwrap();
-    d.sync.sync_now().await;
-    assert!(d_sealed_to_c(&relay, "linear"), "D trusts C through A");
-
-    a.hub
-        .handle_request(rein_protocol::McpRequest::ConfirmSyncMachine {
-            device_id: "dev-c".into(),
-            fingerprint: rein_protocol::mcp_sync::fingerprint(&c.public),
-            send: false,
-        })
-        .await
-        .unwrap();
-    a.sync.sync_now().await;
-    d.sync.sync_now().await;
-    d.hub
-        .upsert(server("notion", "npx", Some(token("n"))))
-        .await
-        .unwrap();
-    d.sync.sync_now().await;
-    assert!(!d_sealed_to_c(&relay, "notion"), "A took it back");
-}
-
-/// Review round 4: statements are ordered. After A takes back its vouch for
-/// C, rein-connect serves D the old vouch again; D keeps only the newest
-/// statement of A's about C, so it still sends nothing to C. Before, the
-/// replayed vouch overwrote the withdrawal and D trusted C again.
-#[tokio::test]
-async fn an_old_vouch_served_again_after_its_withdrawal_counts_for_nothing() {
-    let relay = relay();
-    let a = machine(&relay, "dev-a").await;
-    let c = machine(&relay, "dev-c").await;
-    let d = machine(&relay, "dev-d").await;
-    confirm(&a, &c).await;
-    confirm(&a, &d).await;
-    confirm(&d, &a).await;
-    a.sync.sync_now().await;
-    d.sync.sync_now().await;
-    let vouch = relay.lock().unwrap().confirmations
-        [&("dev-a".to_owned(), "dev-d".to_owned(), "dev-c".to_owned())]
-        .0
-        .clone();
-
-    a.hub
-        .handle_request(rein_protocol::McpRequest::ConfirmSyncMachine {
-            device_id: "dev-c".into(),
-            fingerprint: rein_protocol::mcp_sync::fingerprint(&c.public),
-            send: false,
-        })
-        .await
-        .unwrap();
-    a.sync.sync_now().await;
-    d.sync.sync_now().await;
-    // The relay serves the old vouch again, as if new; then again with its
-    // sequence rewritten to look newer than the withdrawal (the sequence is
-    // in the associated data, so that one does not even open).
-    let mut bumped = {
-        use base64::Engine as _;
-        base64::engine::general_purpose::URL_SAFE_NO_PAD
-            .decode(&vouch.sealed)
-            .unwrap()
-    };
-    bumped[..8].copy_from_slice(&i64::MAX.to_be_bytes());
-    let bumped = McpSealedConfirmation {
-        sealed: base64_url(&bumped),
-        ..vouch.clone()
-    };
-    for served in [vouch, bumped] {
-        {
-            let mut relay = relay.lock().unwrap();
-            relay.seq += 1;
-            let seq = relay.seq;
-            relay.confirmations.insert(
-                ("dev-a".to_owned(), "dev-d".to_owned(), "dev-c".to_owned()),
-                (served, seq),
-            );
-        }
-        d.sync.sync_now().await;
-    }
-    d.hub
-        .upsert(server("notion", "npx", Some(token("n"))))
-        .await
-        .unwrap();
-    d.sync.sync_now().await;
-    d.sync.sync_now().await;
+    confirm(&b, &c).await;
+    b.sync.sync_now().await;
+    assert!(!b_sealed_to_c(), "C does not open B's packets yet");
+    // C learns B confirmed it, and asks about B: confirmed, C opens B's.
+    let status = c.sync.sync_now().await;
     assert!(
-        !d_sealed_to_c(&relay, "notion"),
-        "the replay changed nothing"
+        status.confirm.iter().any(|ask| ask.device_id == "dev-b"),
+        "{status:?}"
     );
+    confirm(&c, &b).await;
+    c.sync.sync_now().await;
+    b.sync.sync_now().await;
+    b.sync.sync_now().await;
+    let status = c.sync.sync_now().await;
+    assert_eq!(value_of(&c, "github").await, Some(token("three")), "from B");
+    assert_eq!(status.waiting, 0, "{status:?}");
+    assert!(status.waiting_on.is_empty());
 }
 
 /// "Confirm this computer on one of your others" stays until another

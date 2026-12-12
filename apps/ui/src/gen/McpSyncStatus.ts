@@ -34,12 +34,19 @@ conflicts: Array<McpSyncConflict>,
 fingerprint: string | null, 
 /**
  * Servers here wait for secrets and none of the account's other
- * computers has confirmed this one yet: the person confirms it on one
- * of them.
+ * computers this one takes secrets from has confirmed it yet: the
+ * person confirms it on one of them.
  */
 awaiting_confirmation: boolean, 
 /**
- * Computers that need secrets this one holds and that the person has
- * not confirmed here: each is a "Send MCP secrets to …?" question.
+ * Servers here wait for secrets that only these computers (by name)
+ * send it: computers that confirmed this one and that it takes secrets
+ * from. The secrets arrive once one of them is online.
+ */
+waiting_on: Array<string>, 
+/**
+ * Computers the person has not decided about here that need secrets
+ * this one holds, or that confirmed this one: each is a "Send MCP
+ * secrets to …?" question.
  */
 confirm: Array<McpSyncMachine>, };

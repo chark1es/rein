@@ -20,6 +20,7 @@ function status(patch: Partial<McpSyncStatus> = {}): McpSyncStatus {
     conflicts: [],
     fingerprint: null,
     awaiting_confirmation: false,
+    waiting_on: [],
     confirm: [],
     ...patch,
   };

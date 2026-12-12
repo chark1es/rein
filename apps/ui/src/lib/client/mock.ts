@@ -4530,6 +4530,7 @@ class MockDaemon {
       conflicts: this.mcpSyncConflicts,
       fingerprint: "3F2A 91C0 7BDE 1144 09AF",
       awaiting_confirmation: this.mcpNewComputer,
+      waiting_on: [],
       confirm: this.mcpSyncAsks,
     };
   }

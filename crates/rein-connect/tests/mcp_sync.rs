@@ -530,6 +530,58 @@ async fn a_new_machine_gets_its_values_resealed_and_a_revoked_one_loses_them() {
     assert_eq!(revision, 1, "nothing stored while off");
 }
 
+/// ADR-136 rule 3 (review round 5): rein-connect keeps a packet for a
+/// machine only from a machine it opens packets from, and counts the machine
+/// as lacking the values until one of those sealed them. A confirms C (C's
+/// first confirmer); B confirms C too, but C did not confirm B. B rotates:
+/// its packet for C is not kept, so the need stays, A seals it again, and C
+/// gets the token from A. Before, B's packet, which C cannot open, met the
+/// need and C waited for good.
+#[tokio::test]
+#[ignore = "requires REIN_TEST_DATABASE_URL (use ./scripts/test-connect.sh)"]
+async fn a_packet_a_machine_does_not_open_never_stands_in_for_one_it_does() {
+    let state = test_state().await;
+    let subject = format!("mcp-{}", Uuid::now_v7());
+    let a = machine(&state, &subject, "desk").await;
+    let b = machine(&state, &subject, "studio").await;
+    trust_all(&[&a, &b]).await;
+    b.hub.upsert(server("github", token("one"))).await.unwrap();
+    b.sync.sync_now().await;
+    a.sync.sync_now().await;
+    let c = machine(&state, &subject, "new-laptop").await;
+    c.sync.sync_now().await;
+    a.sync.sync_now().await;
+    confirm(&a, &c).await;
+    confirm(&b, &c).await;
+    a.sync.sync_now().await;
+    c.sync.sync_now().await;
+    c.sync.sync_now().await;
+    assert_eq!(value_of(&c, "github").await, Some(token("one")));
+
+    b.hub.upsert(server("github", token("two"))).await.unwrap();
+    b.sync.sync_now().await;
+    let pool = pool().await;
+    let from_b: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM mcp_sync_packets
+          WHERE recipient_device_id = $1 AND sender_device_id = $2",
+    )
+    .bind(c.api.actor.device_id)
+    .bind(b.api.actor.device_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(from_b, 0, "C does not open B's packets");
+    a.sync.sync_now().await;
+    a.sync.sync_now().await;
+    let status = c.sync.sync_now().await;
+    assert_eq!(
+        value_of(&c, "github").await,
+        Some(token("two")),
+        "{status:?}"
+    );
+    assert_eq!(status.waiting, 0);
+}
+
 /// Rule 7 (ADR-136): an MCP push without the switch revision it was
 /// prepared under is refused, and every write of a push commits together:
 /// a switch change racing it never leaves a stored definition behind a push
@@ -839,8 +891,7 @@ async fn a_device_waiting_for_approval_is_never_sealed_to() {
         async move {
             sqlx::query_scalar::<_, i64>(
                 "SELECT count(*) FROM mcp_sync_confirmations
-                  WHERE recipient_device_id = $1 OR sender_device_id = $1
-                     OR subject_device_id = $1",
+                  WHERE recipient_device_id = $1 OR sender_device_id = $1",
             )
             .bind(device)
             .fetch_one(&pool)
@@ -1109,6 +1160,7 @@ async fn every_edit_is_decided_once_and_a_pull_can_ask_what_became_of_it() {
                 edit_id: (*edit_id).to_owned(),
             })
             .collect(),
+        opens_from: None,
     };
     let user = a.api.actor.user_id;
     let device = a.api.actor.device_id;
