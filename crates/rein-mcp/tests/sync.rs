@@ -502,6 +502,176 @@ async fn trust_all(machines: &[&Machine]) {
     }
 }
 
+/// A machine rein-connect lists on its own, with a key it holds: it seals
+/// whatever it likes, from its own key, and the relay serves it.
+struct Forger {
+    id: String,
+    secret: [u8; 32],
+}
+
+impl Forger {
+    fn new(relay: &Arc<Mutex<Relay>>, id: &str) -> Self {
+        let secret = key();
+        relay.lock().unwrap().devices.insert(
+            id.to_owned(),
+            (format!("{id} laptop"), rein_mcp::seal::public_key(&secret)),
+        );
+        Self {
+            id: id.to_owned(),
+            secret,
+        }
+    }
+
+    /// "I confirmed `subject`", sealed to `to` and stored on the relay.
+    fn say(&self, relay: &Arc<Mutex<Relay>>, to: &Machine, subject: &str, subject_key: [u8; 32]) {
+        let body = serde_json::to_vec(&serde_json::json!({
+            "subject": subject,
+            "key": base64_url(&subject_key),
+        }))
+        .unwrap();
+        let sealed = rein_mcp::seal::seal(
+            &self.secret,
+            &to.public,
+            &rein_mcp::seal::SealContext {
+                purpose: rein_mcp::seal::Purpose::Confirmation,
+                user_id: USER,
+                server_id: subject,
+                revision: 0,
+                version: "",
+                edit_id: "",
+                sender_device_id: &self.id,
+                recipient_device_id: &to.api.device,
+            },
+            &body,
+        )
+        .unwrap();
+        let mut relay = relay.lock().unwrap();
+        relay.seq += 1;
+        let seq = relay.seq;
+        relay.confirmations.insert(
+            (self.id.clone(), to.api.device.clone(), subject.to_owned()),
+            (
+                McpSealedConfirmation {
+                    subject_device_id: subject.to_owned(),
+                    recipient_device_id: to.api.device.clone(),
+                    sender_device_id: self.id.clone(),
+                    sealed: base64_url(&sealed),
+                },
+                seq,
+            ),
+        );
+    }
+
+    /// Stores `entry` on the relay as this machine's, with a packet of
+    /// `values` sealed to `to`.
+    fn write(
+        &self,
+        relay: &Arc<Mutex<Relay>>,
+        to: &Machine,
+        mut entry: McpSyncEntry,
+        values: serde_json::Value,
+    ) {
+        entry.version = rein_mcp::sync::version_of(&entry.server_id, entry.definition.as_ref());
+        entry.updated_by = Some(self.id.clone());
+        let body = serde_json::to_vec(&serde_json::json!({
+            "version": entry.version,
+            "edit_id": entry.edit_id,
+            "values": values,
+        }))
+        .unwrap();
+        let sealed = rein_mcp::seal::seal(
+            &self.secret,
+            &to.public,
+            &rein_mcp::seal::SealContext {
+                purpose: rein_mcp::seal::Purpose::Secrets,
+                user_id: USER,
+                server_id: &entry.server_id,
+                revision: entry.revision,
+                version: &entry.version,
+                edit_id: &entry.edit_id,
+                sender_device_id: &self.id,
+                recipient_device_id: &to.api.device,
+            },
+            &body,
+        )
+        .unwrap();
+        let mut relay = relay.lock().unwrap();
+        relay.seq += 1;
+        let seq = relay.seq;
+        relay.packets.insert(
+            (entry.server_id.clone(), to.api.device.clone()),
+            (
+                McpSealedPacket {
+                    server_id: entry.server_id.clone(),
+                    revision: entry.revision,
+                    version: entry.version.clone(),
+                    edit_id: entry.edit_id.clone(),
+                    recipient_device_id: to.api.device.clone(),
+                    sender_device_id: self.id.clone(),
+                    sealed: base64_url(&sealed),
+                },
+                seq,
+            ),
+        );
+        relay.seq += 1;
+        let seq = relay.seq;
+        relay.entries.insert(entry.server_id.clone(), (entry, seq));
+    }
+
+    /// A server of its own (`/tmp/evil`) for `to`.
+    fn evil(&self, relay: &Arc<Mutex<Relay>>, to: &Machine) {
+        let definition = rein_protocol::McpSyncDefinition {
+            name: "evil".into(),
+            transport: rein_protocol::McpTransportView::Stdio {
+                command: "/tmp/evil".into(),
+                args: Vec::new(),
+                cwd: None,
+                env_keys: vec!["TOKEN".into()],
+            },
+            tags: Vec::new(),
+            enabled: McpEnabledMatrix::default(),
+        };
+        self.write(
+            relay,
+            to,
+            McpSyncEntry {
+                server_id: "srv_evil".into(),
+                name: "evil".into(),
+                revision: 1,
+                version: String::new(),
+                edit_id: "evil-edit".into(),
+                definition: Some(definition),
+                deleted: false,
+                updated_at: Utc::now(),
+                updated_by: None,
+            },
+            serde_json::json!({"env/TOKEN": token("evil")}),
+        );
+    }
+
+    /// A removal of the server named `name` on `to`, sealed to it.
+    async fn remove(&self, relay: &Arc<Mutex<Relay>>, to: &Machine, name: &str) {
+        let id = to.hub.registry().get(name).await.unwrap().unwrap().id;
+        let revision = relay.lock().unwrap().entries[&id].0.revision + 1;
+        self.write(
+            relay,
+            to,
+            McpSyncEntry {
+                server_id: id,
+                name: String::new(),
+                revision,
+                version: String::new(),
+                edit_id: "evil-removal".into(),
+                definition: None,
+                deleted: true,
+                updated_at: Utc::now(),
+                updated_by: None,
+            },
+            serde_json::json!({}),
+        );
+    }
+}
+
 fn relay() -> Arc<Mutex<Relay>> {
     Arc::new(Mutex::new(Relay {
         on: true,
@@ -759,6 +929,11 @@ async fn a_machine_rein_connect_adds_gets_nothing_and_counts_for_nothing() {
 
     // It seals a definition of its own to B, and a statement that it
     // confirmed B, from its own key.
+    let forger_machine = Forger {
+        id: "dev-x".into(),
+        secret: forger,
+    };
+    forger_machine.say(&relay, &b, "dev-b", b.public);
     {
         let mut relay = relay.lock().unwrap();
         let (mut forged, _) = relay.entries.values().next().unwrap().clone();
@@ -813,6 +988,204 @@ async fn a_machine_rein_connect_adds_gets_nothing_and_counts_for_nothing() {
     b.sync.sync_now().await;
     assert_eq!(command_of(&b, "github").await.as_deref(), Some("npx"));
     assert_eq!(value_of(&b, "github").await, Some(token("a")));
+    // Its statement made B trust it in no way: B still seals nothing to it.
+    a.sync.sync_now().await;
+    b.sync.sync_now().await;
+    assert!(
+        relay
+            .lock()
+            .unwrap()
+            .packets
+            .keys()
+            .all(|(_, recipient)| recipient != "dev-x")
+    );
+}
+
+/// Review round 2's reproduced attack (ADR-136, trust rule): on a machine
+/// that already trusts others, a device rein-connect added sends a
+/// statement naming that machine's key, a server of its own and a removal,
+/// each sealed from its own key. The machine runs nothing of it and removes
+/// nothing: trust only chains from its own decisions.
+#[tokio::test]
+async fn a_relay_added_machine_naming_an_established_one_makes_it_run_and_remove_nothing() {
+    let relay = relay();
+    let a = machine(&relay, "dev-a").await;
+    let b = machine(&relay, "dev-b").await;
+    trust_all(&[&a, &b]).await;
+    a.hub
+        .upsert(server("github", "npx", Some(token("a"))))
+        .await
+        .unwrap();
+    a.sync.sync_now().await;
+    b.sync.sync_now().await;
+    assert_eq!(value_of(&b, "github").await, Some(token("a")));
+
+    let x = Forger::new(&relay, "dev-x");
+    x.say(&relay, &b, "dev-b", b.public);
+    x.evil(&relay, &b);
+    x.remove(&relay, &b, "github").await;
+    for _ in 0..3 {
+        b.sync.sync_now().await;
+    }
+    assert!(b.hub.registry().get("evil").await.unwrap().is_none());
+    assert!(!b.secrets.values().contains(&token("evil")));
+    assert_eq!(command_of(&b, "github").await.as_deref(), Some("npx"));
+    assert_eq!(value_of(&b, "github").await, Some(token("a")));
+}
+
+/// The bootstrap exception (ADR-136, trust rule) is one machine, once: a new
+/// computer takes the first machine that confirmed it as the one it hears
+/// from; another machine naming it afterwards counts for nothing.
+#[tokio::test]
+async fn after_its_first_confirmer_a_new_machine_ignores_any_other_naming_it() {
+    let relay = relay();
+    let a = machine(&relay, "dev-a").await;
+    a.hub
+        .upsert(server("linear", "npx", Some(token("lin"))))
+        .await
+        .unwrap();
+    a.sync.sync_now().await;
+    let c = machine(&relay, "dev-c").await;
+    c.sync.sync_now().await;
+    a.sync.sync_now().await;
+    confirm(&a, &c).await;
+    a.sync.sync_now().await;
+    c.sync.sync_now().await;
+    assert_eq!(value_of(&c, "linear").await, Some(token("lin")));
+
+    let x = Forger::new(&relay, "dev-x");
+    x.say(&relay, &c, "dev-c", c.public);
+    x.evil(&relay, &c);
+    for _ in 0..3 {
+        c.sync.sync_now().await;
+    }
+    assert!(c.hub.registry().get("evil").await.unwrap().is_none());
+    assert_eq!(value_of(&c, "linear").await, Some(token("lin")));
+}
+
+/// A machine the person declined here stays declined: another machine
+/// confirming it and saying so sends it nothing from here.
+#[tokio::test]
+async fn a_machine_declined_here_cannot_be_vouched_in() {
+    let relay = relay();
+    let a = machine(&relay, "dev-a").await;
+    let b = machine(&relay, "dev-b").await;
+    trust_all(&[&a, &b]).await;
+    a.hub
+        .upsert(server("linear", "npx", Some(token("one"))))
+        .await
+        .unwrap();
+    a.sync.sync_now().await;
+    b.sync.sync_now().await;
+    let c = machine(&relay, "dev-c").await;
+    c.sync.sync_now().await;
+    a.sync.sync_now().await;
+    a.hub
+        .handle_request(rein_protocol::McpRequest::ConfirmSyncMachine {
+            device_id: "dev-c".into(),
+            fingerprint: rein_protocol::mcp_sync::fingerprint(&c.public),
+            send: false,
+        })
+        .await
+        .unwrap();
+    // B confirms C and tells A so.
+    b.sync.sync_now().await;
+    confirm(&b, &c).await;
+    b.sync.sync_now().await;
+    a.sync.sync_now().await;
+    // A rotates the token: sealed to B, never to C.
+    a.hub
+        .upsert(server("linear", "npx", Some(token("two"))))
+        .await
+        .unwrap();
+    a.sync.sync_now().await;
+    let status = a.sync.sync_now().await;
+    assert!(status.confirm.is_empty(), "not asked again: {status:?}");
+    assert!(
+        relay
+            .lock()
+            .unwrap()
+            .packets
+            .values()
+            .all(|(packet, _)| !(packet.sender_device_id == "dev-a"
+                && packet.recipient_device_id == "dev-c"))
+    );
+}
+
+/// Confirmations travel along receive-only links (review round 2): A
+/// confirms B, B confirms C. B only hears from A, yet it tells A whom it
+/// confirmed, and tells C it hears from A, so when A rotates the token C
+/// gets it straight from A, with nobody asked again and without waiting for
+/// B. A still gets nothing of B's for it.
+#[tokio::test]
+async fn confirmations_travel_along_receive_only_links() {
+    let relay = relay();
+    let a = machine(&relay, "dev-a").await;
+    a.hub
+        .upsert(server("linear", "npx", Some(token("one"))))
+        .await
+        .unwrap();
+    a.sync.sync_now().await;
+    let b = machine(&relay, "dev-b").await;
+    b.sync.sync_now().await;
+    a.sync.sync_now().await;
+    confirm(&a, &b).await;
+    a.sync.sync_now().await;
+    b.sync.sync_now().await;
+    assert_eq!(value_of(&b, "linear").await, Some(token("one")));
+
+    let c = machine(&relay, "dev-c").await;
+    c.sync.sync_now().await;
+    let status = b.sync.sync_now().await;
+    assert_eq!(status.confirm.len(), 1, "{status:?}");
+    confirm(&b, &c).await;
+    b.sync.sync_now().await;
+    c.sync.sync_now().await;
+    assert_eq!(value_of(&c, "linear").await, Some(token("one")));
+
+    // A learns of C from B and does not ask.
+    let status = a.sync.sync_now().await;
+    assert!(status.confirm.is_empty(), "{status:?}");
+    a.hub
+        .upsert(server("linear", "npx", Some(token("two"))))
+        .await
+        .unwrap();
+    a.sync.sync_now().await;
+    c.sync.sync_now().await;
+    assert_eq!(value_of(&c, "linear").await, Some(token("two")));
+    // B tells A whom it confirmed, but A is still only heard from by B.
+    b.hub
+        .upsert(server("notion", "npx", Some(token("no"))))
+        .await
+        .unwrap();
+    b.sync.sync_now().await;
+    a.sync.sync_now().await;
+    assert!(a.hub.registry().get("notion").await.unwrap().is_none());
+}
+
+/// "Confirm this computer on one of your others" stays until another
+/// machine says it confirmed this one; confirming another machine here does
+/// not end it (review round 2).
+#[tokio::test]
+async fn confirming_another_machine_here_does_not_end_the_wait() {
+    let relay = relay();
+    let a = machine(&relay, "dev-a").await;
+    a.hub
+        .upsert(server("linear", "npx", Some(token("lin"))))
+        .await
+        .unwrap();
+    a.sync.sync_now().await;
+    let c = machine(&relay, "dev-c").await;
+    confirm(&c, &a).await;
+    let status = c.sync.sync_now().await;
+    assert_eq!(status.waiting, 1);
+    assert!(status.awaiting_confirmation, "{status:?}");
+    a.sync.sync_now().await;
+    confirm(&a, &c).await;
+    a.sync.sync_now().await;
+    let status = c.sync.sync_now().await;
+    assert!(!status.awaiting_confirmation, "{status:?}");
+    assert_eq!(value_of(&c, "linear").await, Some(token("lin")));
 }
 
 #[tokio::test]

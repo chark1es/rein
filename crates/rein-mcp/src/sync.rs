@@ -336,11 +336,16 @@ fn edit_of(meta: Option<&Meta>) -> String {
         .unwrap_or_else(new_edit)
 }
 
-/// The plaintext of a confirmation statement.
+/// The plaintext of a confirmation statement: "I confirmed `subject`'s
+/// `key`", or with `receive_only`, "I hear from it" (it is my first
+/// confirmer, or vouched for by one), which never makes it a machine to
+/// send to.
 #[derive(Serialize, Deserialize)]
 struct StatementBody {
     subject: String,
     key: String,
+    #[serde(default)]
+    receive_only: bool,
 }
 
 /// The account's machines as this one sees them for one sync: each
@@ -350,6 +355,8 @@ struct StatementBody {
 struct Peers {
     listed: BTreeMap<String, SyncDevice>,
     trust: BTreeMap<String, TrustLevel>,
+    /// A machine this one trusts confirmed this machine ([`TrustView`]).
+    confirmed_me: bool,
 }
 
 impl Peers {
@@ -910,13 +917,15 @@ impl McpSync {
             names.insert(device.device_id.clone(), device.name.clone());
             peers.listed.insert(device.device_id.clone(), device);
         }
-        peers.trust = derive_trust(
+        let view = derive_trust(
             &account.device_id,
-            &URL_SAFE_NO_PAD.encode(seal::public_key(&self.noise_secret)),
+            &self.my_key(),
             &peers.listed,
             &self.store.trusts().await?,
             &self.store.heard().await?,
         );
+        peers.trust = view.levels;
+        peers.confirmed_me = view.confirmed_me;
         *self
             .names
             .lock()
@@ -928,18 +937,30 @@ impl McpSync {
         Ok(peers)
     }
 
+    fn my_key(&self) -> String {
+        URL_SAFE_NO_PAD.encode(seal::public_key(&self.noise_secret))
+    }
+
     /// Opens the confirmation statements addressed to this machine, keeps
     /// them, and works out again whom this machine trusts. A statement is
     /// kept whoever sealed it (a listed machine, opened with its listed
     /// key); it counts only while its sender is trusted with that key
     /// ([`derive_trust`]), so a statement that arrives before its sender is
     /// trusted counts from when it is.
+    ///
+    /// The one exception is the bootstrap: while this machine has no root
+    /// at all (the person decided nothing here and no machine was taken as
+    /// its first confirmer yet), the first statement naming this machine's
+    /// own key makes its sender the bootstrap identity, heard from and never
+    /// sent to. That is recorded once; any later machine naming this one
+    /// counts for nothing unless the chain already trusts it.
     async fn take_statements(
         &self,
         prepared: &Prepared,
         statements: &[McpSealedConfirmation],
     ) -> Result<Peers, SyncError> {
         let me = &prepared.account.device_id;
+        let my_key = self.my_key();
         for statement in statements {
             if statement.recipient_device_id != *me {
                 continue;
@@ -968,23 +989,46 @@ impl McpSync {
             if body.subject != statement.subject_device_id {
                 continue;
             }
+            let sender_key = URL_SAFE_NO_PAD.encode(sender.noise_public);
+            if body.subject == *me
+                && body.key == my_key
+                && !body.receive_only
+                && statement.sender_device_id != *me
+                && self
+                    .store
+                    .put_bootstrap(&Trust {
+                        device_id: statement.sender_device_id.clone(),
+                        key: sender_key.clone(),
+                        level: TrustLevel::Confirmer,
+                        via: None,
+                    })
+                    .await?
+            {
+                tracing::info!(
+                    sender = %statement.sender_device_id,
+                    "this machine's first confirmer for MCP secrets"
+                );
+            }
             self.store
                 .put_heard(&Heard {
                     sender: statement.sender_device_id.clone(),
-                    sender_key: URL_SAFE_NO_PAD.encode(sender.noise_public),
+                    sender_key,
                     subject: body.subject,
                     key: body.key,
+                    receive_only: body.receive_only,
                 })
                 .await?;
         }
         let mut peers = prepared.peers.clone();
-        peers.trust = derive_trust(
+        let view = derive_trust(
             me,
-            &URL_SAFE_NO_PAD.encode(seal::public_key(&self.noise_secret)),
+            &my_key,
             &peers.listed,
             &self.store.trusts().await?,
             &self.store.heard().await?,
         );
+        peers.trust = view.levels;
+        peers.confirmed_me = view.confirmed_me;
         Ok(peers)
     }
 
@@ -1257,20 +1301,50 @@ impl McpSync {
             .held_back
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = held_back;
-        // Tell every machine this one sends to whom it trusts that way,
-        // itself included, once per session and key.
+        // Tell every machine this one trusts at all (sends to, or only hears
+        // from) whom it sends to, the recipient itself included, once per
+        // session and key. A statement carries no secret and grants its
+        // recipient nothing from this machine; it lets a machine this one
+        // only hears from (its first confirmer, say) learn whom this one
+        // confirmed, and so confirmations travel along receive-only links
+        // too. The recipient counts it only if it already trusts this
+        // machine ([`derive_trust`]).
         let said = self.store.said().await?;
         let mut confirmations = Vec::new();
         let mut saying = Vec::new();
-        for recipient in &recipients {
-            for subject in &recipients {
-                let key = URL_SAFE_NO_PAD.encode(subject.noise_public);
-                let pair = (recipient.device_id.clone(), subject.device_id.clone());
-                if said.get(&pair) == Some(&key) {
+        let told: Vec<&SyncDevice> = peers
+            .listed
+            .values()
+            .filter(|device| {
+                device.device_id != account.device_id && peers.receives(&device.device_id)
+            })
+            .collect();
+        for recipient in &told {
+            for subject in &told {
+                // What this machine only hears from it passes on as such;
+                // telling a machine that this one hears from it says nothing
+                // it needs.
+                let receive_only = !peers.sends(&subject.device_id);
+                if receive_only && subject.device_id == recipient.device_id {
                     continue;
                 }
-                confirmations.push(self.seal_statement(&account, recipient, subject)?);
-                saying.push((pair.0, pair.1, key));
+                let key = URL_SAFE_NO_PAD.encode(subject.noise_public);
+                let said_as = if receive_only {
+                    format!("heard:{key}")
+                } else {
+                    key
+                };
+                let pair = (recipient.device_id.clone(), subject.device_id.clone());
+                if said.get(&pair) == Some(&said_as) {
+                    continue;
+                }
+                confirmations.push(self.seal_statement(
+                    &account,
+                    recipient,
+                    subject,
+                    receive_only,
+                )?);
+                saying.push((pair.0, pair.1, said_as));
             }
         }
         Ok(Prepared {
@@ -1287,16 +1361,19 @@ impl McpSync {
         })
     }
 
-    /// "I confirmed `subject`'s key", sealed to `recipient`.
+    /// "I confirmed `subject`'s key" (or, `receive_only`, "I hear from
+    /// it"), sealed to `recipient`.
     fn seal_statement(
         &self,
         account: &SyncAccount,
         recipient: &SyncDevice,
         subject: &SyncDevice,
+        receive_only: bool,
     ) -> Result<McpSealedConfirmation, SyncError> {
         let body = serde_json::to_vec(&StatementBody {
             subject: subject.device_id.clone(),
             key: URL_SAFE_NO_PAD.encode(subject.noise_public),
+            receive_only,
         })?;
         let context = statement_context(
             &account.user_id,
@@ -1925,13 +2002,14 @@ impl McpSync {
             .asks
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = asks.into_values().collect();
+        // Only another machine saying it confirmed this one ends the wait: a
+        // machine the person confirmed here sends nothing to this one for
+        // that alone.
         let waiting = waiting_count(&self.store.pending().await?) > 0;
-        let heard = peers
-            .trust
-            .iter()
-            .any(|(device, level)| *device != prepared.account.device_id && level.receives());
-        self.awaiting
-            .store(waiting && !heard, std::sync::atomic::Ordering::SeqCst);
+        self.awaiting.store(
+            waiting && !peers.confirmed_me,
+            std::sync::atomic::Ordering::SeqCst,
+        );
         Ok(())
     }
 
@@ -2458,85 +2536,126 @@ async fn exchange(
     }
 }
 
-/// Whom this machine trusts, and how far (ADR-136), from what the person
-/// decided here (`roots`) and the statements it opened (`heard`), for the
-/// machines rein-connect lists now. Every key must be the one listed: a
-/// machine whose listed key is not the key decided or vouched for gets
-/// nothing from it.
+/// Whom this machine trusts, as [`derive_trust`] works it out.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct TrustView {
+    /// How far each machine is trusted, by device id.
+    pub(crate) levels: BTreeMap<String, TrustLevel>,
+    /// A machine this one trusts said it confirmed this machine's own key:
+    /// the only thing that ends "confirm this computer on one of your
+    /// others".
+    pub(crate) confirmed_me: bool,
+}
+
+/// Whom this machine trusts, and how far (ADR-136's trust rule), for the
+/// machines rein-connect lists now. Trust is a chain from this machine's
+/// own decisions (`roots`), never from what rein-connect lists or relays:
 ///
-/// - Confirmed here, or declined here: as decided.
-/// - A machine that confirmed this one's own key is heard from
-///   ([`TrustLevel::Confirmer`]), not sent to: this machine checked nothing.
-/// - What a machine this one sends to vouches for is sent to and heard from
-///   ([`TrustLevel::Vouched`]); what a machine it only hears from vouches
-///   for is only heard from ([`TrustLevel::VouchedReceive`]).
-/// - A decision here is never overridden by a statement.
+/// - A root is a decision made here: a machine the person confirmed
+///   ([`TrustLevel::Confirmed`]) or declined ([`TrustLevel::Declined`]), or
+///   the one bootstrap identity ([`TrustLevel::Confirmer`]), recorded when
+///   this machine had no root yet ([`SyncStore::put_bootstrap`]).
+/// - Every key must be the one listed. A machine declined here, or whose
+///   listed key is not the key decided for it, is blocked by its device id:
+///   no statement can bring it back; only the person, here, can.
+/// - A statement counts only when it was sealed by a machine already trusted
+///   here, with the key it is trusted with. What a machine this one sends to
+///   confirmed is sent to and heard from ([`TrustLevel::Vouched`]); what a
+///   machine it only hears from vouches for, and what any machine says it
+///   only hears from (`receive_only`), is only heard from
+///   ([`TrustLevel::VouchedReceive`]).
+/// - A statement naming this machine's own key adds no one: it only tells
+///   this machine that it was confirmed (`confirmed_me`), when its sender is
+///   trusted. Its sender becomes trusted only as the bootstrap identity,
+///   before any root exists, and that is decided where statements are taken
+///   ([`McpSync::take_statements`]), once.
 pub(crate) fn derive_trust(
     me: &str,
     my_key: &str,
     listed: &BTreeMap<String, SyncDevice>,
     roots: &BTreeMap<String, Trust>,
     heard: &[Heard],
-) -> BTreeMap<String, TrustLevel> {
+) -> TrustView {
     let key_of = |device: &str| {
         listed
             .get(device)
             .map(|device| URL_SAFE_NO_PAD.encode(device.noise_public))
     };
     let mut levels = BTreeMap::new();
+    let mut fixed = BTreeSet::new();
     for (device, trust) in roots {
         if device == me {
+            continue;
+        }
+        if trust.level == TrustLevel::Declined {
+            // The person's "no" holds for the device, whatever key it shows.
+            levels.insert(device.clone(), TrustLevel::Declined);
+            fixed.insert(device.clone());
             continue;
         }
         match key_of(device) {
             Some(key) if key == trust.key => {
                 levels.insert(device.clone(), trust.level);
+                if trust.level == TrustLevel::Confirmed {
+                    fixed.insert(device.clone());
+                }
             }
-            Some(_) => tracing::warn!(
-                device = %device,
-                "a machine's key is not the one confirmed for it; MCP secrets are not exchanged with it"
-            ),
+            Some(_) => {
+                tracing::warn!(
+                    device = %device,
+                    "a machine's key is not the one confirmed for it; MCP secrets are not exchanged with it"
+                );
+                fixed.insert(device.clone());
+            }
             None => {}
         }
     }
-    let decided: Vec<String> = levels.keys().cloned().collect();
+    let trusted_sender = |levels: &BTreeMap<String, TrustLevel>, statement: &Heard| {
+        let level = levels.get(&statement.sender).copied()?;
+        (level.receives()
+            && key_of(&statement.sender).as_deref() == Some(statement.sender_key.as_str()))
+        .then_some(level)
+    };
     loop {
         let mut progress = false;
         for statement in heard {
-            if key_of(&statement.sender).as_deref() != Some(statement.sender_key.as_str()) {
+            if statement.subject == me || statement.sender == me {
                 continue;
             }
-            let sender = levels.get(&statement.sender).copied();
-            let (subject, level) = if statement.subject == me {
-                if statement.key != my_key || statement.sender == me {
-                    continue;
-                }
-                (statement.sender.clone(), TrustLevel::Confirmer)
-            } else {
-                if key_of(&statement.subject).as_deref() != Some(statement.key.as_str()) {
-                    continue;
-                }
-                match sender {
-                    Some(level) if level.sends() => {
-                        (statement.subject.clone(), TrustLevel::Vouched)
-                    }
-                    Some(level) if level.receives() => {
-                        (statement.subject.clone(), TrustLevel::VouchedReceive)
-                    }
-                    _ => continue,
-                }
+            let Some(sender) = trusted_sender(&levels, statement) else {
+                continue;
             };
-            if subject == me || decided.contains(&subject) {
+            if key_of(&statement.subject).as_deref() != Some(statement.key.as_str())
+                || fixed.contains(&statement.subject)
+            {
                 continue;
             }
-            if levels.get(&subject).is_none_or(|held| *held < level) {
-                levels.insert(subject, level);
+            let level = if sender.sends() && !statement.receive_only {
+                TrustLevel::Vouched
+            } else {
+                TrustLevel::VouchedReceive
+            };
+            if levels
+                .get(&statement.subject)
+                .is_none_or(|held| *held < level)
+            {
+                levels.insert(statement.subject.clone(), level);
                 progress = true;
             }
         }
         if !progress {
-            return levels;
+            break;
         }
+    }
+    let confirmed_me = heard.iter().any(|statement| {
+        statement.subject == me
+            && statement.key == my_key
+            && !statement.receive_only
+            && trusted_sender(&levels, statement).is_some()
+    });
+    TrustView {
+        levels,
+        confirmed_me,
     }
 }
 
@@ -2636,6 +2755,7 @@ mod tests {
             sender_key: key_of(sender_key),
             subject: subject.into(),
             key: key_of(key),
+            receive_only: false,
         }
     }
 
@@ -2652,54 +2772,96 @@ mod tests {
         );
     }
 
+    fn levels(
+        listed: &BTreeMap<String, SyncDevice>,
+        roots: &BTreeMap<String, Trust>,
+        heard: &[Heard],
+    ) -> BTreeMap<String, TrustLevel> {
+        derive_trust("me", &key_of(1), listed, roots, heard).levels
+    }
+
     #[test]
     fn nothing_is_trusted_that_the_person_did_not_confirm_somewhere() {
         let listed = listed(&[("me", 1), ("a", 2), ("b", 3)]);
         // Listed, but nobody confirmed anyone.
-        assert!(derive_trust("me", &key_of(1), &listed, &BTreeMap::new(), &[]).is_empty());
-        // A statement from a machine nobody trusts counts for nothing.
-        let levels = derive_trust(
+        assert!(levels(&listed, &BTreeMap::new(), &[]).is_empty());
+        // A statement from a machine nobody trusts counts for nothing, nor
+        // does one naming this machine: only the bootstrap row, recorded
+        // once where statements are taken, makes its sender trusted.
+        let view = derive_trust(
             "me",
             &key_of(1),
             &listed,
             &BTreeMap::new(),
-            &[heard("a", 2, "b", 3)],
+            &[heard("a", 2, "b", 3), heard("a", 2, "me", 1)],
         );
-        assert!(levels.is_empty());
+        assert!(view.levels.is_empty());
+        assert!(!view.confirmed_me);
     }
 
     #[test]
-    fn a_confirmer_is_heard_from_and_what_it_vouches_for_too_but_never_sent_to() {
+    fn a_bootstrap_confirmer_is_heard_from_and_what_it_vouches_for_too_but_never_sent_to() {
         let listed = listed(&[("me", 1), ("a", 2), ("b", 3)]);
-        let levels = derive_trust(
+        let roots: BTreeMap<_, _> = [root("a", 2, TrustLevel::Confirmer)].into_iter().collect();
+        let view = derive_trust(
             "me",
             &key_of(1),
             &listed,
-            &BTreeMap::new(),
+            &roots,
             &[heard("a", 2, "me", 1), heard("a", 2, "b", 3)],
         );
-        assert_eq!(levels.get("a"), Some(&TrustLevel::Confirmer));
-        assert_eq!(levels.get("b"), Some(&TrustLevel::VouchedReceive));
-        assert!(levels.values().all(|level| !level.sends()));
+        assert_eq!(view.levels.get("a"), Some(&TrustLevel::Confirmer));
+        assert_eq!(view.levels.get("b"), Some(&TrustLevel::VouchedReceive));
+        assert!(view.levels.values().all(|level| !level.sends()));
+        assert!(view.confirmed_me);
         // A statement naming another key for this machine is not a
         // confirmation of it.
-        let levels = derive_trust(
+        let view = derive_trust("me", &key_of(1), &listed, &roots, &[heard("a", 2, "me", 9)]);
+        assert!(!view.confirmed_me);
+    }
+
+    #[test]
+    fn only_a_trusted_machine_saying_so_means_this_one_was_confirmed() {
+        let listed = listed(&[("me", 1), ("a", 2), ("x", 5)]);
+        // The person confirmed A here; that alone is not A confirming this
+        // machine, and X (trusted by nobody) saying so counts for nothing.
+        let roots: BTreeMap<_, _> = [root("a", 2, TrustLevel::Confirmed)].into_iter().collect();
+        let view = derive_trust("me", &key_of(1), &listed, &roots, &[heard("x", 5, "me", 1)]);
+        assert!(!view.confirmed_me);
+        assert!(!view.levels.contains_key("x"));
+        let view = derive_trust("me", &key_of(1), &listed, &roots, &[heard("a", 2, "me", 1)]);
+        assert!(view.confirmed_me);
+    }
+
+    #[test]
+    fn what_a_trusted_machine_only_hears_from_is_only_heard_from_here() {
+        let listed = listed(&[("me", 1), ("a", 2), ("g", 3)]);
+        let roots: BTreeMap<_, _> = [root("a", 2, TrustLevel::Confirmed)].into_iter().collect();
+        let heard_only = |sender: &str, sender_key: u8, subject: &str, key: u8| Heard {
+            receive_only: true,
+            ..heard(sender, sender_key, subject, key)
+        };
+        // A, confirmed here, hears from G (its first confirmer): G is heard
+        // from here too, never sent to.
+        let view = derive_trust(
             "me",
             &key_of(1),
             &listed,
-            &BTreeMap::new(),
-            &[heard("a", 2, "me", 9)],
+            &roots,
+            &[heard_only("a", 2, "g", 3), heard_only("a", 2, "me", 1)],
         );
-        assert!(levels.is_empty());
+        assert_eq!(view.levels.get("g"), Some(&TrustLevel::VouchedReceive));
+        assert!(
+            !view.confirmed_me,
+            "hearing from this machine is not confirming it"
+        );
     }
 
     #[test]
     fn confirming_one_machine_here_extends_to_what_it_vouches_for() {
         let listed = listed(&[("me", 1), ("a", 2), ("b", 3), ("c", 4)]);
         let roots: BTreeMap<_, _> = [root("a", 2, TrustLevel::Confirmed)].into_iter().collect();
-        let levels = derive_trust(
-            "me",
-            &key_of(1),
+        let levels = levels(
             &listed,
             &roots,
             &[heard("a", 2, "b", 3), heard("b", 3, "c", 4)],
@@ -2714,26 +2876,40 @@ mod tests {
     }
 
     #[test]
-    fn a_changed_key_or_a_decline_here_beats_any_statement() {
+    fn a_changed_key_or_a_decline_here_blocks_the_device_against_any_statement() {
         let roots: BTreeMap<_, _> = [
             root("a", 2, TrustLevel::Confirmed),
             root("b", 3, TrustLevel::Declined),
+            root("t", 6, TrustLevel::Confirmed),
         ]
         .into_iter()
         .collect();
         // rein-connect now lists other keys for A and C than were confirmed
         // or vouched for.
-        let swapped = listed(&[("me", 1), ("a", 7), ("b", 3), ("c", 8)]);
-        let levels = derive_trust("me", &key_of(1), &swapped, &roots, &[heard("a", 2, "c", 4)]);
+        let swapped = listed(&[("me", 1), ("a", 7), ("b", 3), ("c", 8), ("t", 6)]);
+        let found = levels(&swapped, &roots, &[heard("a", 2, "c", 4)]);
         assert!(
-            !levels.contains_key("a"),
+            !found.contains_key("a"),
             "a key not confirmed is not trusted"
         );
-        assert!(!levels.contains_key("c"));
-        // A decline here holds against a vouch.
-        let listed = listed(&[("me", 1), ("a", 2), ("b", 3)]);
-        let levels = derive_trust("me", &key_of(1), &listed, &roots, &[heard("a", 2, "b", 3)]);
-        assert_eq!(levels.get("b"), Some(&TrustLevel::Declined));
+        assert!(!found.contains_key("c"));
+        // A trusted machine vouching for A's new key does not bring A back:
+        // the person decided about A here, with another key.
+        let found = levels(&swapped, &roots, &[heard("t", 6, "a", 7)]);
+        assert!(
+            !found.contains_key("a"),
+            "a local mismatch blocks the device"
+        );
+        // A decline here holds against a vouch, whatever key B shows.
+        let listed_now = listed(&[("me", 1), ("a", 2), ("b", 3), ("t", 6)]);
+        let found = levels(&listed_now, &roots, &[heard("a", 2, "b", 3)]);
+        assert_eq!(found.get("b"), Some(&TrustLevel::Declined));
+        let rekeyed = listed(&[("me", 1), ("a", 2), ("b", 9), ("t", 6)]);
+        let found = levels(&rekeyed, &roots, &[heard("a", 2, "b", 9)]);
+        assert_eq!(found.get("b"), Some(&TrustLevel::Declined));
+        // A declined machine's own statements count for nothing.
+        let found = levels(&listed_now, &roots, &[heard("b", 3, "c", 4)]);
+        assert!(!found.contains_key("c"));
     }
 
     #[test]

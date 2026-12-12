@@ -101,9 +101,11 @@ pub enum TrustLevel {
     /// Vouched for by a machine this one only receives from: heard from,
     /// never sent to.
     VouchedReceive,
-    /// It confirmed this machine (a statement naming this machine's own
-    /// key): heard from, never sent to. This machine did nothing to check
-    /// its key, so it gets nothing of this machine's.
+    /// This machine's bootstrap identity: the first machine whose statement
+    /// named this machine's own key while this machine had no root at all
+    /// ([`SyncStore::put_bootstrap`]). Heard from, never sent to: this
+    /// machine did nothing to check its key, so it gets nothing of this
+    /// machine's.
     Confirmer,
     /// Vouched for by a machine this one sends to (whom the person
     /// confirmed here, or one vouched by such a machine): sent to and heard
@@ -146,8 +148,9 @@ impl TrustLevel {
     }
 }
 
-/// "`sender` confirmed `subject`'s key `key`", as this machine opened it
-/// with `sender`'s key `sender_key`.
+/// "`sender` confirmed `subject`'s key `key`" (or, `receive_only`, "`sender`
+/// hears from it"), as this machine opened it with `sender`'s key
+/// `sender_key`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Heard {
     /// The machine that sealed it.
@@ -158,12 +161,18 @@ pub struct Heard {
     pub subject: String,
     /// The key vouched for, base64url.
     pub key: String,
+    /// The sender only hears from the subject (it is the sender's first
+    /// confirmer, or vouched for by one): the subject is at most heard from
+    /// here, never sent to, whoever the sender is.
+    pub receive_only: bool,
 }
 
-/// What the person decided here about one machine's key: the roots of
-/// everything this machine trusts ([`TrustLevel::Confirmed`] or
-/// [`TrustLevel::Declined`]; the other levels are derived each sync from
-/// these and the statements heard).
+/// What this machine decided about one machine's key: the roots of
+/// everything it trusts. [`TrustLevel::Confirmed`] or
+/// [`TrustLevel::Declined`] are the person's decisions here;
+/// [`TrustLevel::Confirmer`] is the one bootstrap identity
+/// ([`SyncStore::put_bootstrap`]). The other levels are derived each sync
+/// from these and the statements heard, never stored.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Trust {
     /// Its connect device id.
@@ -196,7 +205,7 @@ const OWNER: &str = "owner";
 const SCHEMA: &str = "schema";
 /// The shape of the tables below. State from another shape (a build of
 /// this feature before it was released) is dropped, never adopted.
-const SCHEMA_VERSION: &str = "6";
+const SCHEMA_VERSION: &str = "7";
 const ACCOUNT: &str = "account";
 const TABLES: [&str; 8] = [
     "mcp_sync_meta",
@@ -273,6 +282,7 @@ impl SyncStore {
                 sender_key TEXT NOT NULL,\
                 subject TEXT NOT NULL,\
                 key TEXT NOT NULL,\
+                receive_only INTEGER NOT NULL DEFAULT 0,\
                 PRIMARY KEY (account, sender, subject)\
             )",
             "CREATE TABLE IF NOT EXISTS mcp_sync_said (\
@@ -474,11 +484,33 @@ impl SyncStore {
         Ok(())
     }
 
+    /// Records `trust` (a [`TrustLevel::Confirmer`]: the machine whose
+    /// statement first named this machine's own key) as this machine's one
+    /// bootstrap identity, only while it has no trust row at all in the
+    /// signed-in account: no decision of the person's here and no bootstrap
+    /// yet. Returns whether it was recorded. From then on the exception is
+    /// closed for good (ADR-136, trust rule).
+    pub async fn put_bootstrap(&self, trust: &Trust) -> Result<bool, RegistryError> {
+        let done = sqlx::query(
+            "INSERT INTO mcp_sync_trust (account, device_id, key, level, via, at) \
+             SELECT value, ?, ?, 'confirmer', NULL, ? FROM mcp_sync_state \
+              WHERE key = 'account' AND NOT EXISTS (\
+                SELECT 1 FROM mcp_sync_trust \
+                 WHERE account IS (SELECT value FROM mcp_sync_state WHERE key = 'account'))",
+        )
+        .bind(&trust.device_id)
+        .bind(&trust.key)
+        .bind(Utc::now())
+        .execute(&self.pool)
+        .await?;
+        Ok(done.rows_affected() > 0)
+    }
+
     /// Every confirmation statement this machine opened in the signed-in
     /// account.
     pub async fn heard(&self) -> Result<Vec<Heard>, RegistryError> {
         let rows = sqlx::query(
-            "SELECT sender, sender_key, subject, key FROM mcp_sync_heard \
+            "SELECT sender, sender_key, subject, key, receive_only FROM mcp_sync_heard \
               WHERE account IS (SELECT value FROM mcp_sync_state WHERE key = 'account')",
         )
         .fetch_all(&self.pool)
@@ -490,6 +522,7 @@ impl SyncStore {
                     sender_key: row.try_get("sender_key")?,
                     subject: row.try_get("subject")?,
                     key: row.try_get("key")?,
+                    receive_only: row.try_get::<i64, _>("receive_only")? != 0,
                 })
             })
             .collect()
@@ -498,15 +531,17 @@ impl SyncStore {
     /// Keeps a statement this machine opened.
     pub async fn put_heard(&self, heard: &Heard) -> Result<(), RegistryError> {
         sqlx::query(
-            "INSERT INTO mcp_sync_heard (account, sender, sender_key, subject, key) \
-             SELECT value, ?, ?, ?, ? FROM mcp_sync_state WHERE key = 'account' \
+            "INSERT INTO mcp_sync_heard (account, sender, sender_key, subject, key, receive_only) \
+             SELECT value, ?, ?, ?, ?, ? FROM mcp_sync_state WHERE key = 'account' \
              ON CONFLICT(account, sender, subject) DO UPDATE SET \
-                sender_key = excluded.sender_key, key = excluded.key",
+                sender_key = excluded.sender_key, key = excluded.key, \
+                receive_only = excluded.receive_only",
         )
         .bind(&heard.sender)
         .bind(&heard.sender_key)
         .bind(&heard.subject)
         .bind(&heard.key)
+        .bind(i64::from(heard.receive_only))
         .execute(&self.pool)
         .await?;
         Ok(())
