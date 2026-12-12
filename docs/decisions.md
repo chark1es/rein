@@ -9463,7 +9463,9 @@ updated." It did not, quickly or completely:
 **Status:** Accepted (2026-12-11), revised the same day after review round 1 (rules 1-9 and
 confirmed machines below) and review round 2 (the trust rule as an invariant, provenance and
 replaces in one transaction, lost push answers, consistent pulls, oversized values) and
-review round 3 (a decision per edit, serialized writes, vouch chains). Amends ADR-037 ("the owning machine keeps the secret": values now
+review round 3 (a decision per edit, serialized writes, vouch chains) and review round 4
+(ordered statements said before the push, bootstrap only from a direct confirmation, refusals
+replayed with their reason, edit queries that never starve). Amends ADR-037 ("the owning machine keeps the secret": values now
 also leave, end-to-end encrypted, to the account's own computers the person confirmed). Builds on
 ADR-135: same account switch, same notices, same session and switch rules.
 
@@ -9541,6 +9543,18 @@ confirmed on one of the person's computers that already holds them.**
       behind: a statement it sent about a machine it no longer tells that recipient about (the
       person declined it, or its chain broke) is followed by a sealed withdrawal, and the
       recipient forgets it.
+    - **Statements are ordered, and what a machine says is recorded before it says it** (review
+      round 4). Every statement a machine seals, a vouch or a withdrawal, carries a sequence that
+      only rises (above every one it sealed before, and never below its clock in microseconds,
+      so it keeps rising after its sync tables were made again), in its body and in the
+      associated data; the sealed bytes start with it so the recipient can build that data. The
+      recipient keeps only the newest statement per (sender, subject), a withdrawal as a
+      tombstone, so an older one served again after it, a vouch after its withdrawal included,
+      changes nothing; one whose sequence was rewritten does not open. The sender records each
+      statement (`mcp_sync_said`) before the push and marks it taken when the answer comes; one
+      not marked goes out again. So a statement whose answer was lost is still known to have
+      been said and is taken back like any other; taking back one that never landed is a
+      tombstone the recipient keeps and that changes nothing there.
     - **The one exception is the bootstrap.** While a machine has no root at all in the account
       (the person decided nothing on it and it has no bootstrap yet), it takes the first sender
       of a statement naming its own key, opened with that sender's listed key, as its bootstrap
@@ -9687,8 +9701,11 @@ took that device as its own bootstrap (below).
   statement from it naming that machine is no root, and it is in no chain (review round 2
   reproduced the opposite against round 1's rule, and the tests now cover it). It cannot forge a
   packet or a statement (sender authentication), so it cannot make such a machine run or remove
-  a server. It can withhold, delay or replay (rules 2 and 9 refuse an old one), or drop
-  statements and packets.
+  a server. It can withhold, delay or drop statements and packets, and serve old ones again. An
+  old packet changes nothing: a machine applies one only for exactly the edit it pulled, at a
+  revision above the one it holds (rules 2 and 9). An old statement changes nothing either: only
+  the newest per sender and subject counts (the ordering rule above). Withholding a withdrawal
+  keeps the vouch it takes back in force on that recipient until it arrives.
 - *What remains.*
   - The bootstrap. A computer with no root yet (new to the account, or one that never confirmed
     anyone and was never confirmed) takes the first machine whose statement names its key as its

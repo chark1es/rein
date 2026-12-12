@@ -360,8 +360,15 @@ fn unanswered(meta: &Meta) -> Option<&str> {
 /// that key that it has not declined (review round 3), so revoking a machine
 /// ends every trust that came only through it, on every machine. With
 /// `withdrawn` it takes back what the sender said about the subject before.
+///
+/// `seq` orders what one sender says about one subject (review round 4): it
+/// is in the body and in the associated data, and a recipient keeps only the
+/// newest per (sender, subject), so a statement rein-connect serves again
+/// after a newer one (a vouch after its withdrawal) changes nothing.
 #[derive(Serialize, Deserialize)]
 struct StatementBody {
+    #[serde(default)]
+    seq: i64,
     subject: String,
     key: String,
     #[serde(default)]
@@ -415,10 +422,11 @@ struct Prepared {
     packets: Vec<McpSealedPacket>,
     /// The needs this push seals for.
     sealed_needs: BTreeSet<NeedKey>,
-    /// Statements for the others, and what each says: (recipient,
-    /// subject, subject key).
+    /// Statements for the others, recorded as said before the push; and
+    /// each one's (recipient, subject, seq), marked landed when the push is
+    /// answered.
     confirmations: Vec<McpSealedConfirmation>,
-    said: Vec<(String, String, String)>,
+    said: Vec<(String, String, i64)>,
     /// The `changed` counter of every pushed server at the snapshot.
     changed: BTreeMap<String, i64>,
     cursor: Option<String>,
@@ -1008,7 +1016,14 @@ impl McpSync {
             let Some(sender) = prepared.peers.listed.get(&statement.sender_device_id) else {
                 continue;
             };
-            let Ok(sealed) = URL_SAFE_NO_PAD.decode(&statement.sealed) else {
+            let Some((seq, sealed)) = URL_SAFE_NO_PAD
+                .decode(&statement.sealed)
+                .ok()
+                .and_then(|framed| {
+                    let (seq, sealed) = framed.split_at_checked(8)?;
+                    Some((i64::from_be_bytes(seq.try_into().ok()?), sealed.to_vec()))
+                })
+            else {
                 continue;
             };
             let context = statement_context(
@@ -1016,6 +1031,7 @@ impl McpSync {
                 &statement.subject_device_id,
                 &statement.sender_device_id,
                 me,
+                seq,
             );
             let Ok(plaintext) =
                 seal::open(&self.noise_secret, &sender.noise_public, &context, &sealed)
@@ -1026,16 +1042,31 @@ impl McpSync {
             let Ok(body) = serde_json::from_slice::<StatementBody>(&plaintext) else {
                 continue;
             };
-            if body.subject != statement.subject_device_id {
-                continue;
-            }
-            if body.withdrawn {
-                self.store
-                    .remove_heard(&statement.sender_device_id, &body.subject)
-                    .await?;
+            if body.subject != statement.subject_device_id || body.seq != seq {
                 continue;
             }
             let sender_key = URL_SAFE_NO_PAD.encode(sender.noise_public);
+            // Only the newest statement of this sender's about this subject
+            // counts; an older one served again changes nothing, a
+            // withdrawal included (review round 4).
+            let newest = self
+                .store
+                .put_heard(
+                    &Heard {
+                        sender: statement.sender_device_id.clone(),
+                        sender_key: sender_key.clone(),
+                        subject: body.subject.clone(),
+                        key: body.key.clone(),
+                        receive_only: body.receive_only,
+                        chain: body.chain.clone(),
+                    },
+                    seq,
+                    body.withdrawn,
+                )
+                .await?;
+            if !newest || body.withdrawn {
+                continue;
+            }
             if body.subject == *me
                 && body.key == my_key
                 && !body.receive_only
@@ -1055,16 +1086,6 @@ impl McpSync {
                     "this machine's first confirmer for MCP secrets"
                 );
             }
-            self.store
-                .put_heard(&Heard {
-                    sender: statement.sender_device_id.clone(),
-                    sender_key,
-                    subject: body.subject,
-                    key: body.key,
-                    receive_only: body.receive_only,
-                    chain: body.chain,
-                })
-                .await?;
         }
         let mut peers = prepared.peers.clone();
         let view = derive_trust(
@@ -1412,14 +1433,19 @@ impl McpSync {
                 telling.insert(pair.clone());
                 let key = URL_SAFE_NO_PAD.encode(subject.noise_public);
                 let said_as = serde_json::to_string(&(&key, receive_only, &chain))?;
-                if said.get(&pair) == Some(&said_as) {
+                if said
+                    .get(&pair)
+                    .is_some_and(|said| said.said_as == said_as && said.landed)
+                {
                     continue;
                 }
+                let seq = self.store.next_statement_seq().await?;
                 confirmations.push(self.seal_statement(
                     &account,
                     recipient,
                     subject,
                     StatementBody {
+                        seq,
                         subject: subject.device_id.clone(),
                         key,
                         receive_only,
@@ -1427,15 +1453,17 @@ impl McpSync {
                         withdrawn: false,
                     },
                 )?);
-                saying.push((pair.0, pair.1, said_as));
+                saying.push((pair.0, pair.1, said_as, seq));
             }
         }
         // What this machine said before and no longer stands behind (the
         // person declined the subject here, or the chain it came through
-        // broke) is taken back from every machine it still tells.
-        for ((recipient, subject), said_as) in &said {
+        // broke) is taken back from every machine it still tells. That
+        // includes a statement whose push answer never came: it may have
+        // landed. Taking back one that never did changes nothing there.
+        for ((recipient, subject), said) in &said {
             let pair = (recipient.clone(), subject.clone());
-            if telling.contains(&pair) || said_as == WITHDRAWN {
+            if telling.contains(&pair) || (said.said_as == WITHDRAWN && said.landed) {
                 continue;
             }
             let (Some(recipient), Some(subject)) = (
@@ -1444,11 +1472,13 @@ impl McpSync {
             ) else {
                 continue;
             };
+            let seq = self.store.next_statement_seq().await?;
             confirmations.push(self.seal_statement(
                 &account,
                 recipient,
                 subject,
                 StatementBody {
+                    seq,
                     subject: subject.device_id.clone(),
                     key: URL_SAFE_NO_PAD.encode(subject.noise_public),
                     receive_only: false,
@@ -1456,8 +1486,17 @@ impl McpSync {
                     withdrawn: true,
                 },
             )?);
-            saying.push((pair.0, pair.1, WITHDRAWN.to_owned()));
+            saying.push((pair.0, pair.1, WITHDRAWN.to_owned(), seq));
         }
+        // Everything about to be said is recorded before it goes out, like
+        // an edit (rule 5): if the answer is lost, this machine still knows
+        // it may have said it, and takes it back when it no longer stands
+        // behind it (review round 4).
+        self.store.put_said(&saying).await?;
+        let saying = saying
+            .into_iter()
+            .map(|(recipient, subject, _, seq)| (recipient, subject, seq))
+            .collect();
         // Every edit about to go out is recorded before it does: if the
         // answer is lost, the next pull tells whether rein-connect took it
         // (ADR-136 rule 5).
@@ -1499,7 +1538,9 @@ impl McpSync {
     }
 
     /// A statement about `subject` ("I confirmed its key", "I hear from
-    /// it", or "I take that back"), sealed to `recipient`.
+    /// it", or "I take that back"), sealed to `recipient`: its sequence
+    /// (8 bytes, big-endian, also in the associated data and the body), then
+    /// the seal.
     fn seal_statement(
         &self,
         account: &SyncAccount,
@@ -1507,20 +1548,24 @@ impl McpSync {
         subject: &SyncDevice,
         body: StatementBody,
     ) -> Result<McpSealedConfirmation, SyncError> {
+        let seq = body.seq;
         let body = serde_json::to_vec(&body)?;
         let context = statement_context(
             &account.user_id,
             &subject.device_id,
             &account.device_id,
             &recipient.device_id,
+            seq,
         );
         let sealed = seal::seal(&self.noise_secret, &recipient.noise_public, &context, &body)
             .map_err(|error| SyncError::Local(error.to_string()))?;
+        let mut framed = seq.to_be_bytes().to_vec();
+        framed.extend_from_slice(&sealed);
         Ok(McpSealedConfirmation {
             subject_device_id: subject.device_id.clone(),
             recipient_device_id: recipient.device_id.clone(),
             sender_device_id: account.device_id.clone(),
-            sealed: URL_SAFE_NO_PAD.encode(sealed),
+            sealed: URL_SAFE_NO_PAD.encode(framed),
         })
     }
 
@@ -1565,7 +1610,7 @@ impl McpSync {
         prepared: &Prepared,
         push: &McpSyncPushResponse,
     ) -> Result<(), SyncError> {
-        self.store.put_said(&prepared.said).await?;
+        self.store.said_landed(&prepared.said).await?;
         self.sealed_needs
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -3025,18 +3070,20 @@ fn fits_a_packet(
     Ok(body.len() <= seal::MAX_PLAINTEXT)
 }
 
-/// The associated data of a confirmation statement about `subject`.
+/// The associated data of a confirmation statement about `subject`, its
+/// sender's `seq`-th.
 fn statement_context<'a>(
     user_id: &'a str,
     subject: &'a str,
     sender: &'a str,
     recipient: &'a str,
+    seq: i64,
 ) -> SealContext<'a> {
     SealContext {
         purpose: Purpose::Confirmation,
         user_id,
         server_id: subject,
-        revision: 0,
+        revision: seq,
         version: "",
         edit_id: "",
         sender_device_id: sender,

@@ -648,7 +648,9 @@ impl Forger {
 
     /// "I confirmed `subject`", sealed to `to` and stored on the relay.
     fn say(&self, relay: &Arc<Mutex<Relay>>, to: &Machine, subject: &str, subject_key: [u8; 32]) {
+        let seq = Utc::now().timestamp_micros();
         let body = serde_json::to_vec(&serde_json::json!({
+            "seq": seq,
             "subject": subject,
             "key": base64_url(&subject_key),
         }))
@@ -660,7 +662,7 @@ impl Forger {
                 purpose: rein_mcp::seal::Purpose::Confirmation,
                 user_id: USER,
                 server_id: subject,
-                revision: 0,
+                revision: seq,
                 version: "",
                 edit_id: "",
                 sender_device_id: &self.id,
@@ -669,6 +671,7 @@ impl Forger {
             &body,
         )
         .unwrap();
+        let sealed = [seq.to_be_bytes().as_slice(), &sealed].concat();
         let mut relay = relay.lock().unwrap();
         relay.seq += 1;
         let seq = relay.seq;
@@ -1397,6 +1400,128 @@ async fn a_machine_takes_back_a_vouch_it_no_longer_stands_behind() {
         .unwrap();
     d.sync.sync_now().await;
     assert!(!sealed_to_c("notion"), "A took it back");
+}
+
+/// Whether D sealed the server named `server` to C.
+fn d_sealed_to_c(relay: &Arc<Mutex<Relay>>, server: &str) -> bool {
+    let relay = relay.lock().unwrap();
+    relay.entries.values().any(|(entry, _)| {
+        entry.name == server
+            && relay
+                .packets
+                .get(&(entry.server_id.clone(), "dev-c".to_owned()))
+                .is_some_and(|(packet, _)| packet.sender_device_id == "dev-d")
+    })
+}
+
+/// Review round 4: what a machine says is recorded before the push, like an
+/// edit. A tells D it confirmed C; rein-connect takes it but the answer is
+/// lost. The person then declines C on A: A still knows it may have said
+/// it, takes it back, and D stops sending to C. Before, A recorded a
+/// statement only from the push answer, so it had nothing to take back and
+/// D kept sending to C for good.
+#[tokio::test]
+async fn a_vouch_whose_push_answer_was_lost_can_still_be_taken_back() {
+    let relay = relay();
+    let a = machine(&relay, "dev-a").await;
+    let c = machine(&relay, "dev-c").await;
+    let d = machine(&relay, "dev-d").await;
+    confirm(&a, &c).await;
+    confirm(&a, &d).await;
+    confirm(&d, &a).await;
+    a.api
+        .lose_answer
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    a.sync.sync_now().await;
+    d.sync.sync_now().await;
+    d.hub
+        .upsert(server("linear", "npx", Some(token("l"))))
+        .await
+        .unwrap();
+    d.sync.sync_now().await;
+    assert!(d_sealed_to_c(&relay, "linear"), "D trusts C through A");
+
+    a.hub
+        .handle_request(rein_protocol::McpRequest::ConfirmSyncMachine {
+            device_id: "dev-c".into(),
+            fingerprint: rein_protocol::mcp_sync::fingerprint(&c.public),
+            send: false,
+        })
+        .await
+        .unwrap();
+    a.sync.sync_now().await;
+    d.sync.sync_now().await;
+    d.hub
+        .upsert(server("notion", "npx", Some(token("n"))))
+        .await
+        .unwrap();
+    d.sync.sync_now().await;
+    assert!(!d_sealed_to_c(&relay, "notion"), "A took it back");
+}
+
+/// Review round 4: statements are ordered. After A takes back its vouch for
+/// C, rein-connect serves D the old vouch again; D keeps only the newest
+/// statement of A's about C, so it still sends nothing to C. Before, the
+/// replayed vouch overwrote the withdrawal and D trusted C again.
+#[tokio::test]
+async fn an_old_vouch_served_again_after_its_withdrawal_counts_for_nothing() {
+    let relay = relay();
+    let a = machine(&relay, "dev-a").await;
+    let c = machine(&relay, "dev-c").await;
+    let d = machine(&relay, "dev-d").await;
+    confirm(&a, &c).await;
+    confirm(&a, &d).await;
+    confirm(&d, &a).await;
+    a.sync.sync_now().await;
+    d.sync.sync_now().await;
+    let vouch = relay.lock().unwrap().confirmations
+        [&("dev-a".to_owned(), "dev-d".to_owned(), "dev-c".to_owned())]
+        .0
+        .clone();
+
+    a.hub
+        .handle_request(rein_protocol::McpRequest::ConfirmSyncMachine {
+            device_id: "dev-c".into(),
+            fingerprint: rein_protocol::mcp_sync::fingerprint(&c.public),
+            send: false,
+        })
+        .await
+        .unwrap();
+    a.sync.sync_now().await;
+    d.sync.sync_now().await;
+    // The relay serves the old vouch again, as if new; then again with its
+    // sequence rewritten to look newer than the withdrawal (the sequence is
+    // in the associated data, so that one does not even open).
+    let mut bumped = {
+        use base64::Engine as _;
+        base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .decode(&vouch.sealed)
+            .unwrap()
+    };
+    bumped[..8].copy_from_slice(&i64::MAX.to_be_bytes());
+    let bumped = McpSealedConfirmation {
+        sealed: base64_url(&bumped),
+        ..vouch.clone()
+    };
+    for served in [vouch, bumped] {
+        {
+            let mut relay = relay.lock().unwrap();
+            relay.seq += 1;
+            let seq = relay.seq;
+            relay.confirmations.insert(
+                ("dev-a".to_owned(), "dev-d".to_owned(), "dev-c".to_owned()),
+                (served, seq),
+            );
+        }
+        d.sync.sync_now().await;
+    }
+    d.hub
+        .upsert(server("notion", "npx", Some(token("n"))))
+        .await
+        .unwrap();
+    d.sync.sync_now().await;
+    d.sync.sync_now().await;
+    assert!(!d_sealed_to_c(&relay, "notion"), "the replay changed nothing");
 }
 
 /// "Confirm this computer on one of your others" stays until another

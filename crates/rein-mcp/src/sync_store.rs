@@ -14,9 +14,12 @@
 //!   local change is still out, or its name is still taken here.
 //! - `mcp_sync_conflicts`: what waits for the person, per account.
 //! - `mcp_sync_trust` and `mcp_sync_heard`: the machines the person
-//!   confirmed or declined here, and the confirmation statements this
-//!   machine opened, per account; whom it trusts is derived from both.
-//! - `mcp_sync_said`: the statements already sent in this session.
+//!   confirmed or declined here, and the newest confirmation statement (or
+//!   withdrawal) this machine opened from each sender about each subject,
+//!   per account; whom it trusts is derived from both.
+//! - `mcp_sync_said`: what this machine said (or is about to say) to each
+//!   machine about each other, recorded before the push, and whether
+//!   rein-connect took it.
 //! - `mcp_sync_replace`: replaces in progress, finished or undone at start.
 //! - `mcp_sync_state`: the Connect session and account all of it belongs
 //!   to, and the pull cursor.
@@ -244,7 +247,7 @@ const OWNER: &str = "owner";
 const SCHEMA: &str = "schema";
 /// The shape of the tables below. State from another shape (a build of
 /// this feature before it was released) is dropped, never adopted.
-const SCHEMA_VERSION: &str = "9";
+const SCHEMA_VERSION: &str = "10";
 const ACCOUNT: &str = "account";
 const TABLES: [&str; 8] = [
     "mcp_sync_meta",
@@ -257,6 +260,21 @@ const TABLES: [&str; 8] = [
     "mcp_sync_heard",
 ];
 const CURSOR: &str = "cursor";
+/// The last sequence this machine gave a statement it sealed.
+const STATEMENT_SEQ: &str = "statement_seq";
+
+/// What this machine said to one machine about another
+/// ([`SyncStore::said`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Said {
+    /// What it said: the subject's key, whether only heard from and the
+    /// chain, or that it took it back.
+    pub said_as: String,
+    /// The statement's sequence.
+    pub seq: i64,
+    /// rein-connect took it (the push answer came back).
+    pub landed: bool,
+}
 
 impl SyncStore {
     /// Opens the tables in the registry's database.
@@ -326,12 +344,16 @@ impl SyncStore {
                 key TEXT NOT NULL,\
                 receive_only INTEGER NOT NULL DEFAULT 0,\
                 chain TEXT NOT NULL DEFAULT '[]',\
+                seq INTEGER NOT NULL,\
+                withdrawn INTEGER NOT NULL DEFAULT 0,\
                 PRIMARY KEY (account, sender, subject)\
             )",
             "CREATE TABLE IF NOT EXISTS mcp_sync_said (\
                 recipient TEXT NOT NULL,\
                 subject TEXT NOT NULL,\
                 key TEXT NOT NULL,\
+                seq INTEGER NOT NULL,\
+                landed INTEGER NOT NULL DEFAULT 0,\
                 PRIMARY KEY (recipient, subject)\
             )",
             "CREATE TABLE IF NOT EXISTS mcp_sync_replace (\
@@ -452,17 +474,25 @@ impl SyncStore {
             .execute(&mut *tx)
             .await?;
         // What this machine told the others goes out again to the new
-        // session's relay; whom it trusts stays with the account.
-        sqlx::query("DELETE FROM mcp_sync_said")
-            .execute(&mut *tx)
-            .await?;
+        // session's relay, and what it no longer stands behind is still
+        // taken back; whom it trusts stays with the account. Another
+        // account's machines are told nothing of this one's.
+        sqlx::query(if plan.same_account {
+            "UPDATE mcp_sync_said SET landed = 0"
+        } else {
+            "DELETE FROM mcp_sync_said"
+        })
+        .execute(&mut *tx)
+        .await?;
         sqlx::query("DELETE FROM mcp_sync_conflicts WHERE kind = 'same_name'")
             .execute(&mut *tx)
             .await?;
         sqlx::query("UPDATE mcp_sync_meta SET held = 0")
             .execute(&mut *tx)
             .await?;
-        sqlx::query("DELETE FROM mcp_sync_state WHERE key NOT IN ('schema', 'account')")
+        sqlx::query(
+            "DELETE FROM mcp_sync_state WHERE key NOT IN ('schema', 'account', 'statement_seq')",
+        )
             .execute(&mut *tx)
             .await?;
         if let Some(session) = session {
@@ -561,11 +591,12 @@ impl SyncStore {
     }
 
     /// Every confirmation statement this machine opened in the signed-in
-    /// account.
+    /// account and that its sender has not taken back since.
     pub async fn heard(&self) -> Result<Vec<Heard>, RegistryError> {
         let rows = sqlx::query(
             "SELECT sender, sender_key, subject, key, receive_only, chain FROM mcp_sync_heard \
-              WHERE account IS (SELECT value FROM mcp_sync_state WHERE key = 'account')",
+              WHERE withdrawn = 0 \
+                AND account IS (SELECT value FROM mcp_sync_state WHERE key = 'account')",
         )
         .fetch_all(&self.pool)
         .await?;
@@ -583,15 +614,26 @@ impl SyncStore {
             .collect()
     }
 
-    /// Keeps a statement this machine opened.
-    pub async fn put_heard(&self, heard: &Heard) -> Result<(), RegistryError> {
-        sqlx::query(
+    /// Keeps a statement this machine opened, sequence `seq` of its
+    /// sender's about its subject (`withdrawn`: the sender took back what it
+    /// said), only when it is newer than the one kept: a statement the relay
+    /// serves again after a newer one changes nothing (ADR-136). Returns
+    /// whether it was kept.
+    pub async fn put_heard(
+        &self,
+        heard: &Heard,
+        seq: i64,
+        withdrawn: bool,
+    ) -> Result<bool, RegistryError> {
+        let done = sqlx::query(
             "INSERT INTO mcp_sync_heard \
-                (account, sender, sender_key, subject, key, receive_only, chain) \
-             SELECT value, ?, ?, ?, ?, ?, ? FROM mcp_sync_state WHERE key = 'account' \
+                (account, sender, sender_key, subject, key, receive_only, chain, seq, withdrawn) \
+             SELECT value, ?, ?, ?, ?, ?, ?, ?, ? FROM mcp_sync_state WHERE key = 'account' \
              ON CONFLICT(account, sender, subject) DO UPDATE SET \
                 sender_key = excluded.sender_key, key = excluded.key, \
-                receive_only = excluded.receive_only, chain = excluded.chain",
+                receive_only = excluded.receive_only, chain = excluded.chain, \
+                seq = excluded.seq, withdrawn = excluded.withdrawn \
+              WHERE excluded.seq > mcp_sync_heard.seq",
         )
         .bind(&heard.sender)
         .bind(&heard.sender_key)
@@ -599,50 +641,82 @@ impl SyncStore {
         .bind(&heard.key)
         .bind(i64::from(heard.receive_only))
         .bind(serde_json::to_string(&heard.chain)?)
+        .bind(seq)
+        .bind(i64::from(withdrawn))
         .execute(&self.pool)
         .await?;
-        Ok(())
+        Ok(done.rows_affected() > 0)
     }
 
-    /// Forgets what `sender` said about `subject`: it withdrew it.
-    pub async fn remove_heard(&self, sender: &str, subject: &str) -> Result<(), RegistryError> {
-        sqlx::query(
-            "DELETE FROM mcp_sync_heard WHERE sender = ? AND subject = ? \
-               AND account IS (SELECT value FROM mcp_sync_state WHERE key = 'account')",
-        )
-        .bind(sender)
-        .bind(subject)
-        .execute(&self.pool)
-        .await?;
-        Ok(())
+    /// The sequence for the next statement this machine seals: above every
+    /// one it gave before, and never below the clock in microseconds, so it
+    /// keeps rising even after these tables were dropped and made again.
+    pub async fn next_statement_seq(&self) -> Result<i64, RegistryError> {
+        let last = self
+            .state(STATEMENT_SEQ)
+            .await?
+            .and_then(|last| last.parse::<i64>().ok())
+            .unwrap_or(0);
+        let seq = (last + 1).max(Utc::now().timestamp_micros());
+        self.set_state(STATEMENT_SEQ, &seq.to_string()).await?;
+        Ok(seq)
     }
 
-    /// The statements this machine already sent in this session:
-    /// (recipient, subject) to the subject key said.
-    pub async fn said(&self) -> Result<BTreeMap<(String, String), String>, RegistryError> {
-        let rows = sqlx::query("SELECT recipient, subject, key FROM mcp_sync_said")
+    /// What this machine said, or is about to say, to each machine about
+    /// each other: (recipient, subject) to [`Said`].
+    pub async fn said(&self) -> Result<BTreeMap<(String, String), Said>, RegistryError> {
+        let rows = sqlx::query("SELECT recipient, subject, key, seq, landed FROM mcp_sync_said")
             .fetch_all(&self.pool)
             .await?;
         rows.iter()
             .map(|row| {
                 Ok((
                     (row.try_get("recipient")?, row.try_get("subject")?),
-                    row.try_get("key")?,
+                    Said {
+                        said_as: row.try_get("key")?,
+                        seq: row.try_get("seq")?,
+                        landed: row.try_get::<i64, _>("landed")? != 0,
+                    },
                 ))
             })
             .collect()
     }
 
-    /// Records statements rein-connect took.
-    pub async fn put_said(&self, said: &[(String, String, String)]) -> Result<(), RegistryError> {
-        for (recipient, subject, key) in said {
+    /// Records statements about to go out (recipient, subject, what, seq),
+    /// before the push: one whose answer is lost is still known to have
+    /// been said, so it can be taken back (ADR-136).
+    pub async fn put_said(
+        &self,
+        said: &[(String, String, String, i64)],
+    ) -> Result<(), RegistryError> {
+        for (recipient, subject, key, seq) in said {
             sqlx::query(
-                "INSERT INTO mcp_sync_said (recipient, subject, key) VALUES (?, ?, ?) \
-                 ON CONFLICT(recipient, subject) DO UPDATE SET key = excluded.key",
+                "INSERT INTO mcp_sync_said (recipient, subject, key, seq, landed) \
+                 VALUES (?, ?, ?, ?, 0) \
+                 ON CONFLICT(recipient, subject) DO UPDATE SET key = excluded.key, \
+                    seq = excluded.seq, landed = 0",
             )
             .bind(recipient)
             .bind(subject)
             .bind(key)
+            .bind(seq)
+            .execute(&self.pool)
+            .await?;
+        }
+        Ok(())
+    }
+
+    /// rein-connect took these statements (recipient, subject, seq); one said
+    /// again since keeps waiting for its own answer.
+    pub async fn said_landed(&self, said: &[(String, String, i64)]) -> Result<(), RegistryError> {
+        for (recipient, subject, seq) in said {
+            sqlx::query(
+                "UPDATE mcp_sync_said SET landed = 1 \
+                  WHERE recipient = ? AND subject = ? AND seq = ?",
+            )
+            .bind(recipient)
+            .bind(subject)
+            .bind(seq)
             .execute(&self.pool)
             .await?;
         }
