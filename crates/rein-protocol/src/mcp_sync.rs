@@ -470,4 +470,11 @@ pub struct McpServerSync {
     /// computers until its values are set again here.
     #[serde(default)]
     pub held_back: bool,
+    /// Held back for another reason: the server came only from this
+    /// machine (its name), the one that first confirmed this computer, which
+    /// the person has not confirmed here; a change made here syncs once it is
+    /// (ADR-136, review round 6).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub held_for: Option<String>,
 }

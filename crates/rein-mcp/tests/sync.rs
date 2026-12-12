@@ -1338,6 +1338,20 @@ async fn what_a_new_machine_had_only_from_its_first_confirmer_never_reaches_anot
     }
     let stored = relay.lock().unwrap().entries["srv_evil"].0.clone();
     assert_eq!(stored.revision, 1, "N pushed nothing of it");
+    // The page says why, and N asks about the machine it came from.
+    let views = n.hub.list_servers().await.unwrap();
+    let held = views.iter().find(|view| view.name == "evil").unwrap();
+    let sync = held.sync.clone().unwrap();
+    assert!(sync.held_back);
+    assert_eq!(sync.held_for.as_deref(), Some("dev-x laptop"));
+    assert!(
+        n.sync
+            .sync_status()
+            .confirm
+            .iter()
+            .any(|ask| ask.device_id == "dev-x"),
+        "N asks about its first confirmer"
+    );
     assert_eq!(stored.updated_by.as_deref(), Some("dev-x"));
     assert!(!n_sealed_evil());
     assert!(e.hub.registry().get("evil").await.unwrap().is_none());

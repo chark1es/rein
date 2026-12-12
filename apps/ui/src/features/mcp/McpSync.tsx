@@ -219,12 +219,15 @@ export function McpWaitingBanner({ server }: { server: McpServerView }) {
   const awaiting = useMcp((state) => Boolean(state.sync?.awaiting_confirmation));
   const waitingOn = useWaitingOn();
   if (server.sync?.held_back) {
+    const heldFor = server.sync.held_for;
     return (
       <div className="q-banner" style={{ margin: "0 0 16px" }} role="status">
         <span className="ic">
           <TriangleAlertIcon className="q-icon s14" aria-hidden />
         </span>
-        <span className="grow">{t("mcp.sync.heldBack")}</span>
+        <span className="grow">
+          {heldFor ? t("mcp.sync.heldFor", { machine: heldFor }) : t("mcp.sync.heldBack")}
+        </span>
       </div>
     );
   }

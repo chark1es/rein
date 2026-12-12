@@ -18,4 +18,11 @@ waiting: boolean,
  * they are too large to seal: the server does not go out to the other
  * computers until its values are set again here.
  */
-held_back: boolean, };
+held_back: boolean, 
+/**
+ * Held back for another reason: the server came only from this
+ * machine (its name), the one that first confirmed this computer, which
+ * the person has not confirmed here; a change made here syncs once it is
+ * (ADR-136, review round 6).
+ */
+held_for?: string, };

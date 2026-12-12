@@ -578,6 +578,10 @@ pub struct McpSync {
     /// missing here or they do not fit a packet: shown, never retried on
     /// their own (ADR-136 rule 8).
     held_back: Mutex<BTreeSet<String>>,
+    /// Of those, the ones held back because they came only from this
+    /// machine's first confirmer, which the person has not confirmed here:
+    /// server id to that machine's device id (review round 6).
+    held_for: Mutex<BTreeMap<String, String>>,
     /// Needs a push already sealed for: one still listed afterwards (the
     /// relay dropped the packet) waits for the timed sync instead of waking
     /// one at once, so nothing loops.
@@ -631,6 +635,7 @@ impl McpSync {
             awaiting: std::sync::atomic::AtomicBool::new(false),
             waiting_on: Mutex::new(Vec::new()),
             held_back: Mutex::new(BTreeSet::new()),
+            held_for: Mutex::new(BTreeMap::new()),
             sealed_needs: Mutex::new(BTreeSet::new()),
             meetable: Mutex::new(BTreeSet::new()),
             ask_after: Mutex::new(None),
@@ -1262,6 +1267,7 @@ impl McpSync {
         let mut packets = Vec::new();
         let mut changed = BTreeMap::new();
         let mut held_back = BTreeSet::new();
+        let mut held_for = BTreeMap::new();
         let mut sealed_needs = BTreeSet::new();
         // Sealed only to machines the person confirmed here (ADR-136): never
         // to a key rein-connect merely lists, or another machine vouches for.
@@ -1287,12 +1293,15 @@ impl McpSync {
             // machine is not this machine's to publish: its definition and
             // values are that machine's (review round 6). Held back until the
             // person confirms that machine here.
-            if meta.is_some_and(|meta| !peers.relays(meta)) {
+            if let Some(meta) = meta.filter(|meta| !peers.relays(meta)) {
                 tracing::warn!(
                     server = %record.name,
                     "this MCP server came only from the machine that first confirmed this one; a change of it here does not sync until that machine is confirmed here"
                 );
                 held_back.insert(record.id.clone());
+                if let Some(source) = &meta.source {
+                    held_for.insert(record.id.clone(), source.clone());
+                }
                 continue;
             }
             let definition = definition_of(record);
@@ -1455,6 +1464,10 @@ impl McpSync {
             .held_back
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = held_back;
+        *self
+            .held_for
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = held_for;
         // Every machine confirmed here is told so once, sealed to it: a
         // brand-new machine takes the first such statement's sender as the
         // one it hears from, and a machine that waits shows whom it waits on.
@@ -2294,9 +2307,11 @@ impl McpSync {
     ///
     /// - each that needs a server this machine holds (unchanged, values
     ///   here);
-    /// - each that confirmed this machine but that this one does not take
-    ///   secrets from: confirming it here is how its secrets reach this one
-    ///   directly.
+    /// - each that confirmed this machine and that the person has not
+    ///   confirmed here, its first confirmer included: confirming it here is
+    ///   how its secrets reach this one directly, how this machine's own
+    ///   servers reach it, and (for the first confirmer) what lets a change
+    ///   made here of what came from it sync (review round 6).
     ///
     /// Also whether this machine waits to be confirmed, or on whom.
     async fn ask_about(
@@ -2345,7 +2360,7 @@ impl McpSync {
             asks.insert(device.device_id.clone(), ask(device));
         }
         for device_id in &peers.trust.confirmed_me {
-            if peers.receives(device_id) || peers.decided(device_id) {
+            if peers.decided(device_id) {
                 continue;
             }
             if let Some(device) = peers.listed.get(device_id) {
@@ -2815,6 +2830,11 @@ impl SyncHook for McpSync {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone();
+        let held_for = self
+            .held_for
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
         let me = self
             .me
             .lock()
@@ -2836,6 +2856,10 @@ impl SyncHook for McpSync {
                 from_machine: from(meta.and_then(|meta| meta.from_device.as_ref())),
                 waiting,
                 held_back: held,
+                held_for: held
+                    .then(|| held_for.get(&view.id))
+                    .flatten()
+                    .and_then(|device| names.get(device).cloned()),
             });
         }
         for (server_id, entry) in &pending {
@@ -2865,6 +2889,7 @@ impl SyncHook for McpSync {
                     from_machine: from(entry.updated_by.as_ref()),
                     waiting: true,
                     held_back: false,
+                    held_for: None,
                 }),
             });
         }

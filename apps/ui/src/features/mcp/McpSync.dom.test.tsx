@@ -240,6 +240,23 @@ describe("a server held back from sync (ADR-136 rule 8)", () => {
       "This server doesn't sync to your other computers",
     );
   });
+
+  it("names the machine to confirm when the server came only from it", async () => {
+    const held: McpServerView = {
+      ...waiting,
+      status: "ready",
+      tool_count: 3,
+      sync: { from_machine: "desk", waiting: false, held_back: true, held_for: "desk" },
+    };
+    setMcpRequesterForTests(() =>
+      Promise.resolve({ type: "mcp_servers", servers: [held] } as ResponseBody),
+    );
+    await loadMcpServers();
+    render(<McpPage />);
+    const text = screen.getByRole("main").textContent ?? "";
+    expect(text).toContain("it came from desk, which isn't confirmed on this computer");
+    expect(text).not.toContain("one of its secret values is missing");
+  });
 });
 
 describe("what the MCP page says and allows while syncing (ADR-136 rule 9)", () => {
