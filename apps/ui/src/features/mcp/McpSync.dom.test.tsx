@@ -2,7 +2,7 @@
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
-import type { McpRequest, McpServerView, ResponseBody } from "@/gen";
+import type { McpRequest, McpServerView, McpServerWait, ResponseBody } from "@/gen";
 
 const mock = vi.hoisted(() => ({
   /** The app runs on the computer whose daemon it talks to. */
@@ -48,6 +48,29 @@ const waiting: McpServerView = {
   updated_at: "2026-12-11T10:00:00.000Z",
   sync: { from_machine: "desk", waiting: true, held_back: false },
 };
+
+/** `waiting`, with what its revision waits on (review round 8). */
+function waitingFor(wait: Partial<McpServerWait>): McpServerView {
+  return {
+    ...waiting,
+    sync: {
+      from_machine: "desk",
+      waiting: true,
+      held_back: false,
+      wait: { accept_here: [], confirm_on: [], waiting_on: [], ...wait },
+    },
+  };
+}
+
+/** The waiting server's banner. */
+function banner(): string {
+  const found = screen
+    .getAllByRole("status")
+    .map((node) => node.textContent ?? "")
+    .filter((text) => text.startsWith("Waiting for secrets"));
+  expect(found.length).toBeGreaterThan(0);
+  return found.join("\n");
+}
 
 beforeAll(async () => {
   await setLocalePreference("en");
@@ -206,7 +229,10 @@ describe("confirming another computer for MCP secrets (ADR-136)", () => {
     };
     setMcpRequesterForTests((request) => {
       sent.push(request);
-      return Promise.resolve({ type: "mcp_servers", servers: [waiting] } as ResponseBody);
+      return Promise.resolve({
+        type: "mcp_servers",
+        servers: [waitingFor({ accept_here: ["desk"] })],
+      } as ResponseBody);
     });
     await loadMcpServers();
     render(<McpPage />);
@@ -229,7 +255,10 @@ describe("confirming another computer for MCP secrets (ADR-136)", () => {
 
   it("a computer that confirmed another first says to accept it there", async () => {
     setMcpRequesterForTests(() =>
-      Promise.resolve({ type: "mcp_servers", servers: [waiting] } as ResponseBody),
+      Promise.resolve({
+        type: "mcp_servers",
+        servers: [waitingFor({ confirm_on: ["desk"] })],
+      } as ResponseBody),
     );
     await loadMcpServers();
     render(<McpPage />);
@@ -271,7 +300,10 @@ describe("confirming another computer for MCP secrets (ADR-136)", () => {
 describe("a computer that waits on the computers that confirmed it (ADR-136 rule 3)", () => {
   it("names them on the waiting server and the sync line", async () => {
     setMcpRequesterForTests(() =>
-      Promise.resolve({ type: "mcp_servers", servers: [waiting] } as ResponseBody),
+      Promise.resolve({
+        type: "mcp_servers",
+        servers: [waitingFor({ waiting_on: ["desk", "studio"] })],
+      } as ResponseBody),
     );
     await loadMcpServers();
     render(<McpPage />);
@@ -297,6 +329,52 @@ describe("a computer that waits on the computers that confirmed it (ADR-136 rule
     expect(text).toContain("Waiting for secrets — needs desk or studio online.");
     expect(text).toContain("needs desk or studio online");
     expect(text).not.toContain("confirm this computer on one of your others");
+  });
+});
+
+describe("a waiting server names who holds its revision (review round 8)", () => {
+  const status = {
+    state: "synced" as const,
+    last_sync: null,
+    message: null,
+    waiting: 1,
+    conflicts: [],
+    fingerprint: null,
+    awaiting_confirmation: false,
+    // Account-wide: desk is confirmed both ways, so the sync line says it
+    // needs to come online.
+    waiting_on: ["desk"],
+    accept_here: [],
+    confirm_on: ["studio"],
+    confirm: [],
+  };
+
+  it("says to accept this computer on the computer that holds it, not to wait for another", async () => {
+    setMcpRequesterForTests(() =>
+      Promise.resolve({
+        type: "mcp_servers",
+        servers: [waitingFor({ confirm_on: ["studio"] })],
+      } as ResponseBody),
+    );
+    await loadMcpServers();
+    render(<McpPage />);
+    act(() => applyMcpEvent({ type: "mcp_sync_changed", status }));
+    const text = banner();
+    expect(text).toContain("Waiting for secrets — accept this computer on studio.");
+    expect(text).not.toContain("desk");
+  });
+
+  it("says only that it waits when no computer is known to hold it", async () => {
+    setMcpRequesterForTests(() =>
+      Promise.resolve({ type: "mcp_servers", servers: [waiting] } as ResponseBody),
+    );
+    await loadMcpServers();
+    render(<McpPage />);
+    act(() => applyMcpEvent({ type: "mcp_sync_changed", status }));
+    const text = banner();
+    expect(text).toContain("Waiting for secrets from another machine.");
+    expect(text).not.toContain("desk");
+    expect(text).not.toContain("studio");
   });
 });
 

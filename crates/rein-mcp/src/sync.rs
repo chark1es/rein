@@ -50,7 +50,7 @@ use rein_protocol::library_sync::{LibrarySwitch, LibrarySyncView};
 use rein_protocol::mcp_sync::MAX_EDIT_QUERIES;
 use rein_protocol::{
     McpEditDecision, McpEditQuery, McpPacketNeed, McpSealedConfirmation, McpSealedPacket,
-    McpServerStatusKind, McpServerSync, McpServerView, McpSyncAsk, McpSyncConflict,
+    McpServerStatusKind, McpServerSync, McpServerView, McpServerWait, McpSyncAsk, McpSyncConflict,
     McpSyncConflictKind, McpSyncDefinition, McpSyncEntry, McpSyncHold, McpSyncMachine, McpSyncPull,
     McpSyncPullResponse, McpSyncPush, McpSyncPushResponse, McpSyncRefusal, McpSyncResolution,
     McpSyncState, McpSyncStatus, McpTransportView,
@@ -566,6 +566,9 @@ pub struct McpSync {
     asks: Mutex<Vec<McpSyncMachine>>,
     /// What servers waiting for secrets wait on, as the last pull showed.
     waits: Mutex<Waits>,
+    /// What each waiting server's revision waits on, by server id, as the
+    /// last pull showed (review round 8).
+    server_waits: Mutex<BTreeMap<String, McpServerWait>>,
     /// Servers held back from the push, each with why when known (a value
     /// missing here, values too large to seal, a definition too large for a
     /// request): shown, never retried on their own (ADR-136 rule 8).
@@ -621,6 +624,7 @@ impl McpSync {
             me: Mutex::new(None),
             asks: Mutex::new(Vec::new()),
             waits: Mutex::new(Waits::default()),
+            server_waits: Mutex::new(BTreeMap::new()),
             held_back: Mutex::new(BTreeMap::new()),
             sealed_needs: Mutex::new(BTreeSet::new()),
             meetable: Mutex::new(BTreeSet::new()),
@@ -763,6 +767,10 @@ impl McpSync {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clear();
         self.asks
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clear();
+        self.server_waits
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clear();
@@ -2369,7 +2377,8 @@ impl McpSync {
             .asks
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = asks.into_values().collect();
-        let waiting = waiting_count(&self.store.pending().await?) > 0;
+        let pending = self.store.pending().await?;
+        let waiting = waiting_count(&pending) > 0;
         *self
             .waits
             .lock()
@@ -2378,6 +2387,11 @@ impl McpSync {
         } else {
             Waits::default()
         };
+        *self
+            .server_waits
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) =
+            server_waits_of(&prepared.account.device_id, peers, &pending, needs);
         Ok(())
     }
 
@@ -2811,6 +2825,11 @@ impl SyncHook for McpSync {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone();
+        let server_waits = self
+            .server_waits
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
         let from = |device: Option<&String>| {
             device
                 .filter(|device| me.as_ref() != Some(*device))
@@ -2828,6 +2847,9 @@ impl SyncHook for McpSync {
                 waiting,
                 held_back: held.is_some(),
                 held_reason: held.copied().flatten(),
+                wait: waiting
+                    .then(|| server_waits.get(&view.id).cloned())
+                    .flatten(),
             });
         }
         for (server_id, entry) in &pending {
@@ -2858,6 +2880,7 @@ impl SyncHook for McpSync {
                     waiting: true,
                     held_back: false,
                     held_reason: None,
+                    wait: server_waits.get(server_id).cloned(),
                 }),
             });
         }
@@ -3091,6 +3114,56 @@ fn waits_of(peers: &Peers) -> Waits {
         ),
         confirm_on: names(&mut trust.trusted.difference(&trust.confirmed_me)),
     }
+}
+
+/// What each server waiting here waits on, for the revision it waits for
+/// (review round 8): the account's other computers that hold that revision
+/// (rein-connect lists no need of theirs for it: they made it, or have a
+/// packet for it they open), each by what is missing before it sends it
+/// here. A computer declined here helps nothing and is left out; a server
+/// no known computer holds gets no entry, and the page says only that it
+/// waits.
+fn server_waits_of(
+    me: &str,
+    peers: &Peers,
+    pending: &BTreeMap<String, McpSyncEntry>,
+    needs: &[McpPacketNeed],
+) -> BTreeMap<String, McpServerWait> {
+    let trust = &peers.trust;
+    let mut out = BTreeMap::new();
+    for (server_id, entry) in pending {
+        if entry.deleted {
+            continue;
+        }
+        let mut wait = McpServerWait::default();
+        for (device_id, device) in &peers.listed {
+            if device_id == me || trust.declined.contains(device_id) {
+                continue;
+            }
+            let lacks = needs.iter().any(|need| {
+                need.server_id == *server_id
+                    && need.revision == entry.revision
+                    && need.edit_id == entry.edit_id
+                    && need.recipient_device_id == *device_id
+            });
+            if lacks {
+                continue;
+            }
+            let confirmed_me = trust.confirmed_me.contains(device_id);
+            let list = if confirmed_me && trust.trusted.contains(device_id) {
+                &mut wait.waiting_on
+            } else if confirmed_me {
+                &mut wait.accept_here
+            } else {
+                &mut wait.confirm_on
+            };
+            list.push(device.name.clone());
+        }
+        if wait != McpServerWait::default() {
+            out.insert(server_id.clone(), wait);
+        }
+    }
+    out
 }
 
 /// The most one push element may weigh: a push with nothing else in it
@@ -3448,6 +3521,88 @@ mod tests {
             listed: peers.listed,
         };
         assert!(waits_of(&peers).awaiting);
+    }
+
+    /// Review round 8 (GPT P2 McpSync.tsx:278): a waiting server names the
+    /// computers that hold the very revision it waits for, by what each
+    /// lacks, not the account's machines at large. Here A is confirmed both
+    /// ways but lacks revision 2; B holds it and has not confirmed this
+    /// computer: what helps is accepting this computer on B.
+    #[test]
+    fn a_waiting_server_names_who_holds_its_revision() {
+        let listed = listed(&[("me", 1), ("a", 2), ("b", 3), ("c", 4), ("x", 5)]);
+        let trusts: BTreeMap<_, _> = [
+            decided("a", 2, TrustLevel::Confirmed),
+            decided("b", 3, TrustLevel::Confirmed),
+            decided("x", 5, TrustLevel::Declined),
+        ]
+        .into();
+        let peers = Peers {
+            trust: derive_trust(
+                "me",
+                &key_of(1),
+                &listed,
+                &trusts,
+                &[confirmer("a", 2, 1), confirmer("c", 4, 1)],
+            ),
+            listed,
+        };
+        let entry = |server: &str, revision| McpSyncEntry {
+            server_id: server.into(),
+            name: server.into(),
+            revision,
+            version: "v".into(),
+            edit_id: format!("edit-{revision}"),
+            definition: None,
+            deleted: false,
+            updated_at: Utc::now(),
+            updated_by: Some("b".into()),
+        };
+        let need = |server: &str, revision, recipient: &str| McpPacketNeed {
+            server_id: server.into(),
+            revision,
+            version: "v".into(),
+            edit_id: format!("edit-{revision}"),
+            recipient_device_id: recipient.into(),
+            opens_yours: true,
+        };
+        let pending: BTreeMap<_, _> = [
+            ("s".to_owned(), entry("s", 2)),
+            ("t".to_owned(), entry("t", 1)),
+        ]
+        .into();
+        let needs = [
+            need("s", 2, "me"),
+            need("s", 2, "a"),
+            need("s", 2, "c"),
+            // A holds revision 1 of t, which is not what s waits for.
+            need("t", 1, "me"),
+            need("t", 1, "a"),
+            need("t", 1, "b"),
+            need("t", 1, "c"),
+            need("t", 1, "x"),
+        ];
+        let waits = server_waits_of("me", &peers, &pending, &needs);
+        assert_eq!(
+            waits.get("s"),
+            Some(&McpServerWait {
+                accept_here: Vec::new(),
+                confirm_on: vec!["b".to_owned()],
+                waiting_on: Vec::new(),
+            }),
+            "B holds it; x (declined) is left out"
+        );
+        assert_eq!(waits.get("t"), None, "nobody holds it");
+        // A and C get revision 2 too: A sends once online, C once accepted.
+        let waits = server_waits_of("me", &peers, &pending, &needs[..1]);
+        assert_eq!(
+            waits.get("s"),
+            Some(&McpServerWait {
+                accept_here: vec!["c".to_owned()],
+                confirm_on: vec!["b".to_owned()],
+                waiting_on: vec!["a".to_owned()],
+            })
+        );
     }
 
     #[test]

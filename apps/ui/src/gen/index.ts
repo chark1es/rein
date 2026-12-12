@@ -228,6 +228,7 @@ export type * from "./McpServerInput";
 export type * from "./McpServerStatusKind";
 export type * from "./McpServerSync";
 export type * from "./McpServerView";
+export type * from "./McpServerWait";
 export type * from "./McpShareApproval";
 export type * from "./McpSharePolicy";
 export type * from "./McpSyncAsk";

@@ -1751,6 +1751,11 @@ async fn either_computer_may_confirm_the_other_first() {
     assert_eq!(status.waiting, 1);
     assert!(status.awaiting_confirmation, "{status:?}");
     assert_eq!(status.confirm_on, vec!["dev-a laptop".to_owned()]);
+    // The waiting server names A, which holds its revision (review round 8).
+    let views = c.hub.list_servers().await.unwrap();
+    let wait = views[0].sync.clone().unwrap().wait.unwrap();
+    assert_eq!(wait.confirm_on, vec!["dev-a laptop".to_owned()]);
+    assert!(wait.accept_here.is_empty() && wait.waiting_on.is_empty());
     let status = a.sync.sync_now().await;
     let asks: Vec<_> = status
         .confirm

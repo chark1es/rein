@@ -247,18 +247,21 @@ const HELD_KEYS = {
   definition_too_large: "mcp.sync.heldDefinitionTooLarge",
 } as const satisfies Record<McpSyncHold, string>;
 
+/** The names in one of a waiting server's lists, as one phrase. */
+function namesOf(list: readonly string[] | undefined): string | null {
+  return list && list.length > 0 ? formatList(list, "disjunction") : null;
+}
+
 /**
- * A server synced here whose secrets have not arrived from another computer
- * (naming what helps: accepting a computer here, a computer coming online,
- * or this computer being accepted on another), or one of this computer's
- * that does not sync, and why.
+ * A server synced here whose secrets have not arrived from another computer,
+ * or one of this computer's that does not sync, and why. A waiting server
+ * names what helps for the very revision it waits on (review round 8): the
+ * computers that hold it, by what each lacks (accepting one here, one coming
+ * online, or this computer being accepted on one). Without that, it says
+ * only that it waits; the sync card above says what the account lacks.
  */
 export function McpWaitingBanner({ server }: { server: McpServerView }) {
   const { t } = useTranslation(["library"]);
-  const awaiting = useMcp((state) => Boolean(state.sync?.awaiting_confirmation));
-  const waitingOn = useNames("waiting_on");
-  const acceptHere = useNames("accept_here");
-  const confirmOn = useNames("confirm_on");
   if (server.sync?.held_back) {
     const reason = server.sync.held_reason;
     return (
@@ -271,13 +274,16 @@ export function McpWaitingBanner({ server }: { server: McpServerView }) {
     );
   }
   if (!server.sync?.waiting) return null;
+  const wait = server.sync.wait;
+  const acceptHere = namesOf(wait?.accept_here);
+  const waitingOn = namesOf(wait?.waiting_on);
+  const confirmOn = namesOf(wait?.confirm_on);
   const running = server.status !== "waiting";
   let text: string;
   if (running) text = t("mcp.sync.updateWaiting");
   else if (acceptHere) text = t("mcp.sync.waitingAccept", { machines: acceptHere });
-  else if (awaiting && confirmOn) text = t("mcp.sync.waitingConfirmOn", { machines: confirmOn });
-  else if (awaiting) text = t("mcp.sync.waitingConfirm");
   else if (waitingOn) text = t("mcp.sync.waitingOn", { machines: waitingOn });
+  else if (confirmOn) text = t("mcp.sync.waitingConfirmOn", { machines: confirmOn });
   else text = t("mcp.sync.waitingBody");
   return (
     <div className="q-banner" style={{ margin: "0 0 16px" }} role="status">

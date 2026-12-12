@@ -516,6 +516,27 @@ pub struct McpServerSync {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub held_reason: Option<McpSyncHold>,
+    /// What this waiting server's revision waits on (review round 8): the
+    /// account's computers that hold that revision, by what is missing for
+    /// each. `None` when no computer is known to hold it, or the server
+    /// does not wait.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub wait: Option<McpServerWait>,
+}
+
+/// The account's computers that hold the revision a server waits for, by
+/// what is missing before one of them sends it here (names as rein-connect
+/// lists them). A computer declined here is in none of them.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct McpServerWait {
+    /// It confirmed this computer; the person has not accepted it here.
+    pub accept_here: Vec<String>,
+    /// This computer is not confirmed on it yet (it may not be accepted
+    /// here either).
+    pub confirm_on: Vec<String>,
+    /// Both computers confirmed each other: it sends once it is online.
+    pub waiting_on: Vec<String>,
 }
 
 /// Why a server of this computer's does not sync (ADR-136 rule 8). Only that

@@ -3689,7 +3689,7 @@ class MockDaemon {
         return;
       }
       case "mcp_list": {
-        this.ok(frame.id, { type: "mcp_servers", servers: this.mcpServers });
+        this.ok(frame.id, { type: "mcp_servers", servers: this.mcpViews() });
         return;
       }
       case "mcp_remove": {
@@ -4557,7 +4557,23 @@ class MockDaemon {
   }
 
   private sortedMcp(): McpServerView[] {
-    return [...this.mcpServers].sort((left, right) => left.name.localeCompare(right.name));
+    return this.mcpViews().sort((left, right) => left.name.localeCompare(right.name));
+  }
+
+  /**
+   * The servers as the page sees them: a waiting one says what its revision
+   * waits on (orion holds it), like the daemon (review round 8).
+   */
+  private mcpViews(): McpServerView[] {
+    const accepting = this.mcpSyncAsks.some((ask) => ask.ask === "accept");
+    const wait = {
+      accept_here: accepting ? ["orion"] : [],
+      confirm_on: this.mcpNewComputer && !accepting ? ["orion"] : [],
+      waiting_on: this.mcpNewComputer || accepting ? [] : ["orion"],
+    };
+    return this.mcpServers.map((server) =>
+      server.sync?.waiting ? { ...server, sync: { ...server.sync, wait } } : server,
+    );
   }
 
   // -------------------------------------------------------------------------
