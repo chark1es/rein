@@ -1338,11 +1338,16 @@ impl McpSync {
             .collect();
         for recipient in &told {
             for subject in &told {
-                // What this machine only hears from it passes on as such;
-                // telling a machine that this one hears from it says nothing
-                // it needs.
+                // What this machine only hears from it passes on as such, and
+                // only to machines it sends to: they get what it applied from
+                // there anyway, re-sealed, so hearing from that source widens
+                // nothing. Telling a machine this one hears from it says
+                // nothing it needs.
                 let receive_only = !peers.sends(&subject.device_id);
-                if receive_only && subject.device_id == recipient.device_id {
+                if receive_only
+                    && (subject.device_id == recipient.device_id
+                        || !peers.sends(&recipient.device_id))
+                {
                     continue;
                 }
                 let key = URL_SAFE_NO_PAD.encode(subject.noise_public);

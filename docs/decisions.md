@@ -9461,7 +9461,8 @@ updated." It did not, quickly or completely:
 ## ADR-136: MCP servers sync between the account's machines; secret values only end-to-end encrypted, and only to computers the person confirmed
 
 **Status:** Accepted (2026-12-11), revised the same day after review round 1 (rules 1-9 and
-confirmed machines below). Amends ADR-037 ("the owning machine keeps the secret": values now
+confirmed machines below) and review round 2 (the trust rule as an invariant, provenance and
+replaces in one transaction, lost push answers, consistent pulls, oversized values). Amends ADR-037 ("the owning machine keeps the secret": values now
 also leave, end-to-end encrypted, to the account's own computers the person confirmed). Builds on
 ADR-135: same account switch, same notices, same session and switch rules.
 
@@ -9511,28 +9512,54 @@ confirmed on one of the person's computers that already holds them.**
     fingerprint the person saw is still the listed key's. Only the computer's own app can answer:
     the daemon refuses `ConfirmSyncMachine` from a remote client (an app rein-connect vouches for
     must not decide whom this machine trusts).
-  - *Vouched.* A machine that trusts others to send to seals to each of them a statement per
-    trusted machine ("I confirmed this key", `McpSealedConfirmation`), with its own key, through
-    rein-connect, which can neither read nor forge one. Each machine keeps every statement it
-    opened and works out whom it trusts every sync (`derive_trust`), from its own decisions and
-    those statements, for the keys listed now: what a machine it sends to vouches for, it sends
-    to as well; a statement that names this machine's own key makes its sender one it hears from
-    (it confirmed this machine) but never sends to, since this machine checked nothing; what such
-    a machine vouches for, it also only hears from. A decision made here always wins, and a key
-    that is not the one decided or vouched for gets nothing.
+  - *Vouched.* A machine seals to each machine it trusts at all (sends to, or only hears from) a
+    statement per machine it sends to ("I confirmed this key", `McpSealedConfirmation`), and to
+    each machine it sends to one per machine it only hears from ("I hear from this key"), with its
+    own key, through rein-connect, which can neither read nor forge one. A statement carries no secret and grants its recipient
+    nothing from the sender; sending it along receive-only links (to the machine's first
+    confirmer, say) is how a confirmation made on one machine reaches the ones that confirmed it
+    (review round 2: A confirms B, B confirms C; B tells A, so A sends to C at its next change
+    without asking).
+  - **The trust rule (an invariant; `derive_trust`).** A machine trusts a key only if (a) the
+    person decided about it *here* (confirmed it, comparing its fingerprint), or (b) a statement
+    vouching for it was sealed by a key this machine already trusts, with that key: a chain back
+    to this machine's own decisions. Never because rein-connect lists or relays something.
+    - What a machine this one sends to *confirmed* is sent to and heard from; what a machine it
+      only hears from vouches for, and anything a statement says its sender only hears from, is
+      only heard from. Nothing reached through a receive-only link is ever sent to.
+    - **The one exception is the bootstrap.** While a machine has no root at all in the account
+      (the person decided nothing on it and it has no bootstrap yet), it takes the first sender
+      of a statement naming its own key, opened with that sender's listed key, as its bootstrap
+      identity (`mcp_sync_trust`, level `confirmer`): heard from, never sent to. It is recorded
+      once, in the same statement that inserts it only when no trust row exists; from then on
+      the exception is closed for that account. A later, different machine naming this one
+      counts for nothing unless the chain already trusts it.
+    - **A local "no" blocks the device id.** A machine the person declined here, or whose listed
+      key is not the key decided for it here (a confirmation or the bootstrap), is trusted in no
+      way, and no statement can bring it back: only the person, here, by confirming its key.
+    - **Receiving needs the same trust as sending.** Packets, removals and statements are opened
+      only from machines the rule trusts; a definition runs, and a removal deletes, only once
+      such a machine's packet for exactly that revision and edit opened.
+    - A statement naming this machine's own key adds no one. It only ends "Waiting for secrets —
+      confirm this computer on one of your others", and only when a machine this one trusts
+      sealed it; a machine the person confirmed here, alone, does not end it.
   - So a new computer receives nothing until the person confirms it on a computer that holds the
-    values; the others learn of it from that computer's statement and send to it without asking.
-    The new computer runs what those computers send, and its own servers' values go only where
-    the person confirms on it (one confirmation there extends to what that machine vouches for).
-    Until it is confirmed, it lists its servers as "Waiting for secrets — confirm this computer
-    on one of your others", with its fingerprint.
+    values; it hears from that computer, the others learn of it from that computer's statement
+    and send to it without asking. Its own servers' values go only where the person confirms on
+    it (one confirmation there extends to what that machine confirmed). Until it is confirmed it
+    lists its servers as "Waiting for secrets — confirm this computer on one of your others",
+    with its fingerprint.
   - A device still waiting for approval (ADR-121) is never listed to sync: `/v1/me` names those
     ids (`pending_approval`) and the daemon leaves them out, and rein-connect refuses packets and
     statements for them.
 - **Rules for sealed values and reconciliation** (round 1's findings, as rules):
   1. *Account provenance.* Each sync row records whether its server's definition or values came
-     from another machine of the account (kept through later edits here), and the store records
-     which account its rows belong to. The same account signed in again keeps what this machine
+     from another machine of the account (kept through later edits here) and the account it was
+     written under. A server sync writes (applied from another machine, joined, restored, copied
+     by "Keep both") is written with that row in one SQLite transaction (`commit_record`): values
+     first, then the registry row and its sync row together, then the old values; a crash leaves
+     both or neither (review round 2). A conflict keeps the provenance of what it kept, and every
+     copy or restore of it carries it. The same account signed in again keeps what this machine
      holds of it; signing out keeps everything; another account first removes every server
      downloaded from the previous one, values from the keychain included, then drops all sync
      rows, so only this machine's own servers go to the new account. Trust and conflicts are kept
@@ -9553,13 +9580,21 @@ confirmed on one of the person's computers that already holds them.**
      this computer's", the synced one taking over after "Use the synced one") writes the
      replacement's values first, then swaps the rows and moves share grants in one registry
      transaction, and deletes the old values last; the step is journalled (ids and records, never
-     values) and finished or undone on the next start.
+     values) and finished or undone on the next start. The registry swap commits together with
+     everything the choice changes in sync's own tables (the replacement's sync row, the
+     original's removed, the pending entry applied, the conflict settled), so after a crash past
+     that commit only the old values are left to delete; the replacement never goes out as a new
+     server (review round 2).
   5. *Local intent survives in-flight pushes and pulls.* A removal made while a push is out stays a
      removal (the answer records what the person did since, and a server never synced keeps its
      row for the answer to land on), and nothing is joined, held or kept as a conflict for a
      server changed since it was pushed. A pulled removal is stored with the pending entries, not
      skipped, so the cursor can move past it; it applies once a change of this machine's to the
-     server is answered.
+     server is answered. The edit id of every push is recorded before it goes out and cleared by
+     its answer (review round 2): a server removed here at revision 0 whose push was never
+     answered is kept, not dropped as "never synced", until the next pull shows whether
+     rein-connect took it (no pull ran since the push failed, so the cursor is still before it).
+     Taken: the removal goes out as the next revision. Not taken: it is dropped.
   6. *Revocation invalidates.* Revoking a device deletes, in the transaction that revokes it,
      every packet sealed to or by it and every statement to, from or about it. A push holds its
      own device row for the whole push, so none of its writes outlive the revocation. A recipient
@@ -9576,14 +9611,19 @@ confirmed on one of the person's computers that already holds them.**
      rein-connect tells the others a machine waits at most once per five minutes per machine. A
      server whose value is missing here, or that does not fit a packet, is held back alone (never
      pushed without its values) and the page says so; values above 48 KiB per server are refused
-     when saved.
+     when saved. The packet size is checked before a push even when no machine is confirmed to
+     seal to yet, and a need whose packet fails to seal holds the server back rather than staying
+     a need to meet (review round 2).
   9. *Rollback.* A machine never applies a revision older than, or equal to, the one it holds.
   10. *Values only in the secret store.* Under the server's usual references; never in `mcp.db`, a
       log, a protocol view or the UI.
 - **ADR-135's rules, shared.** The account switch decides (relay-owned, with a revision); every
   sync reads it once after preparing; every relay write re-checks the switch in its own
   transaction; a pull is read in one transaction with the switch and names its revision, and is
-  applied only at the revision the sync read. A push the relay accepted is recorded whatever
+  applied only at the revision the sync read. Every cursor-bearing read of a pull (definitions,
+  packets, statements) is bounded by the account clock read first, and the cursor it answers is
+  that clock, so a push committing between two reads waits for the next pull instead of moving
+  the cursor past a definition the answer left out (review round 2). A push the relay accepted is recorded whatever
   stopped the pull. A sync belongs to one Connect session from start to finish; a new session
   starts the cursor, pending entries, name conflicts and sent statements over (rule 1 decides
   what else). Notices (`SyncChanged { kind: mcp }`) carry the cursor or the switch revision and
@@ -9599,24 +9639,42 @@ confirmed on one of the person's computers that already holds them.**
 
 **Threat model.** What it guarantees, plainly: **rein-connect can neither read a secret value nor
 get one sent to a key the person did not confirm** (on that computer, or on a computer it trusts
-to send to). And a machine runs no definition, and deletes no server, that no computer it hears
-from sealed for it.
+to send to). And a machine runs no definition, and deletes no server, that no computer it trusts
+by the trust rule sealed for it; a machine that already has a root (a decision of the person's,
+or its bootstrap) is never made to by a device rein-connect adds, unless a machine it trusts
+took that device as its own bootstrap (below).
 
 - *rein-connect, or its database, compromised (read).* It sees definitions (it holds their key, as
-  for skills), the account's device list, which machines exchange packets and when, and
-  ciphertext; it has no daemon's X25519 secret, so it opens nothing.
+  for skills), the account's device list, and ciphertext; it has no daemon's X25519 secret, so it
+  opens nothing. It also sees the shape of the trust between machines: which machine sent a
+  confirmation statement to which and about which machine (`mcp_sync_confirmations` keeps the
+  sender, recipient and subject device ids in the clear, `0018_mcp_sync.sql`), when, and which
+  machines exchange packets for which servers. It cannot read or forge what a statement says
+  (confirmed or only heard from, and the key).
 - *rein-connect active and malicious.* It can add a device to the account (approval is
   relay-enforced, ADR-121) or list another key for a known one; neither is sent anything, since
-  nobody confirmed that key, and neither is heard from. It cannot forge a packet or a statement
-  (sender authentication), so it cannot make a machine run or remove a server. It can withhold,
-  delay or replay (rules 2 and 9 refuse an old one), or drop statements and packets.
+  nobody confirmed that key, and neither is heard from by any machine that has a root: a
+  statement from it naming that machine is no root, and it is in no chain (review round 2
+  reproduced the opposite against round 1's rule, and the tests now cover it). It cannot forge a
+  packet or a statement (sender authentication), so it cannot make such a machine run or remove
+  a server. It can withhold, delay or replay (rules 2 and 9 refuse an old one), or drop
+  statements and packets.
 - *What remains.*
-  - A brand-new computer hears from the first machine whose statement names its own key, without
-    checking that machine's key itself. A relay that seals such a statement from a key of its own
-    before the real one arrives can feed that new computer definitions and values of its choosing.
-    It still gets nothing from it: the new computer sends only to computers the person confirms
-    on it. rein-connect already vouches for an account's apps on every computer (ADR-097), which
-    is more than this; MCP sync does not widen it.
+  - The bootstrap. A computer with no root yet (new to the account, or one that never confirmed
+    anyone and was never confirmed) takes the first machine whose statement names its key as its
+    one bootstrap identity, without checking that machine's key itself. A relay that seals such a
+    statement from a key of its own before the real one arrives can feed that computer
+    definitions and values of its choosing. It still gets nothing from it: that computer sends
+    only to computers the person confirms on it. The person sees it: the computer stays
+    "Waiting" for the servers the real machines hold, and those machines keep asking to confirm
+    it. Through that computer's statements ("I hear from …") the relay's key is heard from only
+    by machines that computer sends to, which its own re-sealing of what it applied reaches
+    already. rein-connect already vouches for an
+    account's apps on every computer (ADR-097), which is more than this; MCP sync does not widen
+    it.
+  - A push whose answer is lost and which rein-connect commits only after the next pull (a
+    request still running on the relay seconds later) can leave a removal made meanwhile
+    dropped (rule 5); the next change of that server, or removing it again, settles it.
   - The confirmation is as good as the comparison. 80 bits leave no room to make a key with the
     same fingerprint; a person who sends without comparing confirms whatever key is shown.
   - Each machine's key is long-term. Whoever takes a confirmed machine's key can open every packet

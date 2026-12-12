@@ -76,8 +76,9 @@ If you sign in to the rein service, the relay keeps the following:
   such as tokens, are encrypted by your computer to each of your other
   computers that you confirmed, before they leave it; we store that ciphertext,
   and your computers' notes about which computers you confirmed, but have no key
-  to read or forge either. Removing a computer deletes what was encrypted for it
-  or by it.
+  to read or forge either. We can see which of your computers sent such a note
+  to which, about which computer, and when, but not what it says. Removing a
+  computer deletes what was encrypted for it or by it.
 - **Sign-in tokens.** We keep the refresh token from the sign-in service,
   encrypted at rest, so we can sign you out of it when you sign out of rein.
 

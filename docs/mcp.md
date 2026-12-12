@@ -141,6 +141,13 @@ is not a share.
   computers once you confirm one of them on it. **Not this computer** declines, and the question
   does not come back for that key. Computers still waiting for approval (Settings → Devices) are
   never sent anything.
+- **Whom a computer trusts.** Only computers you confirmed on it, and computers that one of those
+  says it confirmed, in a chain back to your own choices on that computer; never a computer just
+  because rein-connect lists it. The one exception is a computer that has no such choice yet (a
+  new one): it takes the first computer that confirmed it as the one it receives from, once, and
+  sends it nothing. A computer you declined, or whose key changed since you confirmed it, stays
+  untrusted whatever another computer says, until you confirm it again there. rein-connect sees
+  which computer told which about which (not what), and when.
 - **Waiting for secrets.** A computer runs another computer's definition only once it has opened
   the packet for exactly that revision and edit. Until then the server is listed with the status
   *Waiting for secrets* and does not run, and its switches are off limits; an update that waits
@@ -148,8 +155,9 @@ is not a share.
   removed only when one of your computers removed it, never because rein-connect says so. A
   computer never applies a revision older than, or equal to, the one it holds.
 - **Held back.** A server one of whose values is missing on this computer, or whose values are too
-  large to seal (48 KiB per server at most; larger ones are refused when saved), does not go out;
-  the page says so, and it syncs again once you enter its values.
+  large to seal (48 KiB per server at most; larger ones are refused when saved), does not go out,
+  even before any other computer is confirmed; the page says so, and it syncs again once you enter
+  its values.
 - **Conflicts are kept.** If another computer changed a server first, its change is used and
   yours is kept on this computer, with its values, until you choose *Keep this computer's*, *Use
   the synced one* or *Keep both* on the MCP page. Two computers that each had a server with the

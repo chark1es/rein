@@ -14,7 +14,9 @@ All notable changes to rein are recorded here. The format follows
   passes them along without being able to read them. A new computer gets no secret until you
   confirm it: the MCP page on a computer that has them asks **Send MCP secrets to …?** and shows
   the new computer's key fingerprint, which the new computer shows too. Until then, and until the
-  values arrive, it lists the server as **Waiting for secrets** and does not run it. The MCP page
+  values arrive, it lists the server as **Waiting for secrets** and does not run it. A computer
+  trusts another only because you confirmed it there or because a computer it already trusts says
+  so, so a computer rein-connect adds on its own can't make yours run or remove anything. The MCP page
   says where a change came from, and when two computers changed the same server (even only its
   token), or both already had one with the same name but different settings or tokens, nothing is
   lost: both versions are kept until you choose. Signing in to another account removes the
