@@ -43,6 +43,13 @@ permissions:
 env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1
+  # Must match release-cache.yml's profile env vars identically so
+  # Swatinem/rust-cache restores the warmed third-party dependency caches.
+  # Size-optimised release codegen without thin-local LTO cuts rein-protocol
+  # and rein-daemon release compile time ~2.3-2.7x with equivalent, ~10%
+  # smaller binaries.
+  CARGO_PROFILE_RELEASE_OPT_LEVEL: "s"
+  CARGO_PROFILE_RELEASE_LTO: "off"
   IMAGE: ghcr.io/${{ github.repository_owner }}/rein-connect
   # CI's `ui` job already typechecks apps/ui; skip repeating ~55-85s of
   # `tsc --noEmit` in every desktop, mobile and OTA bundle build. Not a
@@ -71,6 +78,7 @@ jobs:
       version: ${{ steps.version.outputs.version }}
       prerelease: ${{ steps.version.outputs.prerelease }}
       release_id: ${{ steps.release.outputs.release_id }}
+      daemon_matrix: ${{ steps.version.outputs.daemon_matrix }}
     steps:
       - uses: actions/checkout@v4
       - name: Resolve version
@@ -94,6 +102,16 @@ jobs:
           [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+- ]] && prerelease=true
           echo "version=$version" >> "$GITHUB_OUTPUT"
           echo "prerelease=$prerelease" >> "$GITHUB_OUTPUT"
+          # On tag pushes `daemon` builds every non-macOS target with
+          # REIN_UPDATER_PUBKEY baked in. On dry runs `desktop` already builds
+          # and archives the identical unsigned Linux x64 and Windows x64
+          # binaries, so `daemon` only needs the cross and musl targets.
+          if [[ "${EVENT}" == "push" ]]; then
+            daemon_matrix='{"include":[{"os":"ubuntu-22.04","target":"x86_64-unknown-linux-gnu","cross":false,"musl":false},{"os":"ubuntu-22.04","target":"aarch64-unknown-linux-gnu","cross":true,"musl":false},{"os":"ubuntu-22.04","target":"x86_64-unknown-linux-musl","cross":false,"musl":true},{"os":"windows-latest","target":"x86_64-pc-windows-msvc","cross":false,"musl":false}]}'
+          else
+            daemon_matrix='{"include":[{"os":"ubuntu-22.04","target":"aarch64-unknown-linux-gnu","cross":true,"musl":false},{"os":"ubuntu-22.04","target":"x86_64-unknown-linux-musl","cross":false,"musl":true}]}'
+          fi
+          echo "daemon_matrix=${daemon_matrix}" >> "$GITHUB_OUTPUT"
           echo "version ${version}, prerelease ${prerelease}, publishing $([[ "${EVENT}" == "push" ]] && echo yes || echo 'no (dry run)')"
       - name: Require the signing key when the updater key is configured
         env:
@@ -159,17 +177,63 @@ jobs:
       TAURI_SIGNING_PRIVATE_KEY: ${{ github.event_name == 'push' && secrets.TAURI_SIGNING_PRIVATE_KEY || '' }}
       TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ github.event_name == 'push' && secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD || '' }}
     steps:
+      - name: Exclude workspace and Cargo paths from Windows Defender
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          Add-MpPreference -ExclusionPath "${{ github.workspace }}", "$env:USERPROFILE\.cargo", "${{ runner.temp }}"
       - uses: actions/checkout@v4
       - uses: actions-rust-lang/setup-rust-toolchain@v1
         with:
           target: ${{ matrix.target }}
           cache: false
       # The sidecar's dependencies (root workspace), shared with the daemon
-      # job for the same target.
+      # job for the same target. Build the sidecar immediately after restoring
+      # this cache — before restoring the desktop shell's rust-cache, installing
+      # Python/Bun or apt packages — so nothing alters ~/.cargo or PATH and
+      # forces aws-lc-sys / rustls / sqlx to recompile.
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: release-${{ matrix.target }}
           save-if: false
+      # The sidecar is compiled here, not taken from the daemon job: on a tag
+      # push the standalone daemon has the updater key compiled in, while the
+      # bundled sidecar does not (the app updates it with the bundle).
+      - name: Build the reind sidecar
+        run: bash packaging/scripts/stage-sidecar.sh "${{ matrix.target }}"
+        shell: bash
+      # On a dry run (pull_request / workflow_dispatch), REIN_UPDATER_PUBKEY is
+      # empty in both desktop and daemon, so the sidecar binary just built
+      # matches the standalone daemon apart from REIN_REPOSITORY, which only
+      # `daemon` sets (the daemon then falls back to the same workspace
+      # `repository`). Dry-run archives are never published. Package/upload it here so
+      # dry runs skip rebuilding rein-daemon a second time for all four desktop
+      # targets (and keep concurrent macOS runners at 3 instead of 5).
+      - name: Package standalone daemon archive (dry run)
+        if: github.event_name != 'push' && runner.os != 'macOS'
+        shell: bash
+        env:
+          REIN_VERSION: ${{ needs.prepare.outputs.version }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          exe=""
+          [[ "${TARGET}" == *windows* ]] && exe=".exe"
+          REIN_DAEMON_BINARY="target/${TARGET}/release/reind${exe}" \
+            bash packaging/scripts/build-daemon-archives.sh "${TARGET}" dist/daemon
+      - uses: actions/upload-artifact@v4
+        if: github.event_name != 'push' && runner.os != 'macOS'
+        with:
+          name: daemon-${{ matrix.target }}
+          path: dist/daemon/*
+          if-no-files-found: error
+          retention-days: 7
+      - uses: actions/upload-artifact@v4
+        if: github.event_name != 'push' && runner.os == 'macOS'
+        with:
+          name: reind-bin-${{ matrix.target }}
+          path: target/${{ matrix.target }}/release/reind
+          if-no-files-found: error
+          retention-days: 1
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: desktop-${{ matrix.target }}
@@ -188,12 +252,6 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf
-      # The sidecar is compiled here, not taken from the daemon job: the
-      # standalone daemon has the updater key compiled in, the bundled one
-      # does not (the app updates it with the bundle).
-      - name: Build the reind sidecar
-        run: bash packaging/scripts/stage-sidecar.sh "${{ matrix.target }}"
-        shell: bash
       - name: Generate the release Tauri config
         shell: bash
         env:
@@ -331,18 +389,7 @@ jobs:
     needs: prepare
     strategy:
       fail-fast: false
-      matrix:
-        include:
-          - os: ubuntu-22.04
-            target: x86_64-unknown-linux-gnu
-          - os: ubuntu-22.04
-            target: aarch64-unknown-linux-gnu
-            cross: true
-          - os: ubuntu-22.04
-            target: x86_64-unknown-linux-musl
-            musl: true
-          - os: windows-latest
-            target: x86_64-pc-windows-msvc
+      matrix: ${{ fromJSON(needs.prepare.outputs.daemon_matrix) }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     env:
@@ -353,6 +400,11 @@ jobs:
       REIN_UPDATER_PUBKEY: ${{ github.event_name == 'push' && (secrets.REIN_UPDATER_PUBKEY || secrets.H4RN_UPDATER_PUBKEY) || '' }}
       REIN_REPOSITORY: ${{ github.server_url }}/${{ github.repository }}
     steps:
+      - name: Exclude workspace and Cargo paths from Windows Defender
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          Add-MpPreference -ExclusionPath "${{ github.workspace }}", "$env:USERPROFILE\.cargo", "${{ runner.temp }}"
       - uses: actions/checkout@v4
       - uses: actions-rust-lang/setup-rust-toolchain@v1
         with:
@@ -385,9 +437,12 @@ jobs:
 
   # The two halves of the universal macOS daemon, built side by side instead of
   # one after the other. Both run on the arm64 runner; x86_64 is a cross-compile.
+  # Tag pushes only: dry runs reuse the identical unsigned binaries `desktop`
+  # builds, keeping macOS concurrency at 3 instead of 5.
   daemon-macos-arch:
     name: Daemon (${{ matrix.target }})
     needs: prepare
+    if: github.event_name == 'push'
     strategy:
       fail-fast: false
       matrix:
@@ -423,6 +478,7 @@ jobs:
   daemon-macos:
     name: Daemon (universal-apple-darwin)
     needs: [prepare, daemon-macos-arch]
+    if: github.event_name == 'push'
     runs-on: macos-latest
     timeout-minutes: 10
     steps:
@@ -452,6 +508,41 @@ jobs:
           path: dist/daemon/*
           if-no-files-found: error
 
+  # Dry-run counterpart of `daemon-macos`, lipoing the unsigned macOS binaries
+  # uploaded by `desktop` without delaying tag pushes' `daemon-macos` on
+  # `desktop`.
+  daemon-macos-dry-run:
+    name: Daemon (universal-apple-darwin, dry run)
+    needs: [prepare, desktop]
+    if: github.event_name != 'push'
+    runs-on: macos-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: reind-bin-aarch64-apple-darwin
+          path: target/aarch64-apple-darwin/release
+      - uses: actions/download-artifact@v4
+        with:
+          name: reind-bin-x86_64-apple-darwin
+          path: target/x86_64-apple-darwin/release
+      - name: Build the universal daemon archive
+        env:
+          REIN_VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          chmod +x target/aarch64-apple-darwin/release/reind target/x86_64-apple-darwin/release/reind
+          bash packaging/scripts/build-daemon-archives.sh universal-apple-darwin dist/daemon
+          tar -xzOf dist/daemon/reind-v"${REIN_VERSION}"-universal-apple-darwin.tar.gz \
+            "reind-v${REIN_VERSION}-universal-apple-darwin/reind" >"${RUNNER_TEMP}/reind"
+          lipo "${RUNNER_TEMP}/reind" -verify_arch arm64 x86_64
+          lipo -info "${RUNNER_TEMP}/reind"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: daemon-universal-apple-darwin
+          path: dist/daemon/*
+          if-no-files-found: error
+
   android:
     name: Android release
     needs: prepare
@@ -460,15 +551,15 @@ jobs:
     environment: ${{ github.event_name == 'push' && 'release' || '' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 60
-    env:
-      PLAY_STORE_JSON_KEY: ${{ github.event_name == 'push' && secrets.PLAY_STORE_JSON_KEY || '' }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions-rust-lang/setup-rust-toolchain@v1
         with:
           cache: false
+      # Restores all three Android release ABIs warmed by release-cache.yml.
       - uses: Swatinem/rust-cache@v2
         with:
+          shared-key: mobile-android-release
           workspaces: apps/mobile/src-tauri
           save-if: false
       - uses: actions/setup-java@v4
@@ -557,16 +648,45 @@ jobs:
           name: android
           path: dist/android/*
           if-no-files-found: error
+
+  # Uploads the signed AAB to Google Play in parallel with `publish` so store
+  # submission does not sit on the serial path ahead of GitHub Release
+  # publication. Tag pushes only (`environment: release`).
+  android-upload:
+    name: Android Play upload
+    needs: [prepare, android]
+    if: github.event_name == 'push'
+    environment: release
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      PLAY_STORE_JSON_KEY: ${{ secrets.PLAY_STORE_JSON_KEY }}
+    steps:
+      - uses: actions/checkout@v4
+        if: env.PLAY_STORE_JSON_KEY != ''
+        with:
+          sparse-checkout: packaging/fastlane/android
+      - uses: actions/download-artifact@v4
+        if: env.PLAY_STORE_JSON_KEY != ''
+        with:
+          name: android
+          path: dist/android
+      - name: Restore fastlane gem cache
+        if: env.PLAY_STORE_JSON_KEY != ''
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: packaging/fastlane/android/vendor/bundle
+          key: fastlane-android-${{ runner.os }}-${{ hashFiles('packaging/fastlane/android/Gemfile') }}
       # The runner's system Ruby is not writable, so fastlane gets its own.
-      - uses: ruby/setup-ruby@v1
-        if: github.event_name == 'push' && env.PLAY_STORE_JSON_KEY != ''
+      - uses: ruby/setup-ruby@d04e0ade5751d863a3a446549819cebffb0a6973 # v1.349.0
+        if: env.PLAY_STORE_JSON_KEY != ''
         with:
           ruby-version: "3.3"
       # The track is the repository variable REIN_PLAY_TRACK (`internal` when
       # unset; `alpha` is Play's default closed track). A completed release on
       # a reviewed track is sent for review when the edit is committed.
       - name: Upload to Google Play
-        if: github.event_name == 'push' && env.PLAY_STORE_JSON_KEY != ''
+        if: env.PLAY_STORE_JSON_KEY != ''
         env:
           REIN_AAB_PATH: ${{ github.workspace }}/dist/android/app-release.aab
           REIN_PLAY_TRACK: ${{ vars.REIN_PLAY_TRACK || 'internal' }}
@@ -575,7 +695,8 @@ jobs:
           REIN_PLAY_RELEASE_STATUS: ${{ vars.REIN_PLAY_RELEASE_STATUS || 'completed' }}
         working-directory: packaging/fastlane/android
         run: |
-          bundle install
+          bundle config set --local path vendor/bundle
+          bundle install --jobs 4
           bundle exec fastlane internal
 
   ios:
@@ -585,14 +706,21 @@ jobs:
     # tag can use; a dry run takes no environment and sees no secret.
     environment: ${{ github.event_name == 'push' && 'release' || '' }}
     runs-on: macos-latest
-    timeout-minutes: 120
+    timeout-minutes: 60
+    outputs:
+      has_apple_signing: ${{ steps.signing.outputs.has_apple_signing }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions-rust-lang/setup-rust-toolchain@v1
         with:
+          target: aarch64-apple-ios
           cache: false
+      # Restores the aarch64-apple-ios release dependencies warmed by
+      # release-cache.yml for the signed archive (dry runs build the
+      # simulator instead and gain little from it).
       - uses: Swatinem/rust-cache@v2
         with:
+          shared-key: mobile-ios-release
           workspaces: apps/mobile/src-tauri
           save-if: false
       - uses: oven-sh/setup-bun@v2
@@ -612,6 +740,7 @@ jobs:
       # Group `group.dev.spwnd.rein` must exist first, and the app's profile
       # must then include that App Group.
       - name: Detect Apple signing credentials
+        id: signing
         env:
           IOS_CERTIFICATE: ${{ github.event_name == 'push' && secrets.IOS_CERTIFICATE || '' }}
           IOS_CERTIFICATE_PASSWORD: ${{ github.event_name == 'push' && secrets.IOS_CERTIFICATE_PASSWORD || '' }}
@@ -633,8 +762,10 @@ jobs:
                 && -n "${ASC_KEY}" && -n "${ASC_KEY_ID}" && -n "${ASC_ISSUER}" \
                 && -n "${IOS_APP_PROFILE}" && -n "${IOS_NSE_PROFILE}" ]]; then
             echo "REIN_HAS_APPLE_SIGNING=true" >>"$GITHUB_ENV"
+            echo "has_apple_signing=true" >>"$GITHUB_OUTPUT"
           else
             echo "REIN_HAS_APPLE_SIGNING=false" >>"$GITHUB_ENV"
+            echo "has_apple_signing=false" >>"$GITHUB_OUTPUT"
             echo "iOS signing secrets are incomplete; only the simulator build will run"
           fi
       - name: Initialise the iOS project
@@ -790,9 +921,47 @@ jobs:
           name: ios
           path: dist/ios/*
           if-no-files-found: error
+
+  # Uploads the signed IPA to TestFlight (and waits for App Store Connect
+  # processing when REIN_TESTFLIGHT_EXTERNAL=true) in parallel with `publish`
+  # and `ota` so Apple's processing wait does not sit serially before the
+  # GitHub Release and OTA publication. Tag pushes only (`environment: release`).
+  ios-upload:
+    name: iOS TestFlight upload
+    needs: [prepare, ios]
+    if: github.event_name == 'push' && needs.ios.outputs.has_apple_signing == 'true'
+    environment: release
+    runs-on: macos-latest
+    timeout-minutes: 100
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: packaging/fastlane/ios
+      - uses: actions/download-artifact@v4
+        with:
+          name: ios
+          path: dist/ios
+      - name: Write the App Store Connect API key
+        env:
+          ASC_KEY: ${{ secrets.APPLE_API_KEY }}
+          ASC_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          ASC_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+        run: |
+          key="${RUNNER_TEMP}/AuthKey_${ASC_KEY_ID}.p8"
+          (umask 077; printf '%s\n' "${ASC_KEY}" >"${key}")
+          {
+            echo "APPLE_API_KEY=${ASC_KEY_ID}"
+            echo "APPLE_API_KEY_ID=${ASC_KEY_ID}"
+            echo "APPLE_API_ISSUER=${ASC_ISSUER}"
+            echo "APPLE_API_KEY_PATH=${key}"
+          } >>"$GITHUB_ENV"
+      - name: Restore fastlane gem cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: packaging/fastlane/ios/vendor/bundle
+          key: fastlane-ios-${{ runner.os }}-${{ hashFiles('packaging/fastlane/ios/Gemfile') }}
       # The runner's system Ruby is not writable, so fastlane gets its own.
-      - uses: ruby/setup-ruby@v1
-        if: github.event_name == 'push' && env.REIN_HAS_APPLE_SIGNING == 'true'
+      - uses: ruby/setup-ruby@d04e0ade5751d863a3a446549819cebffb0a6973 # v1.349.0
         with:
           ruby-version: "3.3"
       # REIN_TESTFLIGHT_GROUPS (repository variable, comma-separated) names
@@ -800,8 +969,8 @@ jobs:
       # processing, goes to those external groups and is submitted to Beta App
       # Review; otherwise it is only uploaded, for internal testers.
       - name: Upload to TestFlight
-        if: github.event_name == 'push' && env.REIN_HAS_APPLE_SIGNING == 'true'
         env:
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
           REIN_IPA_PATH: ${{ github.workspace }}/dist/ios/rein-${{ github.run_number }}.ipa
           REIN_TESTFLIGHT_CHANGELOG: rein ${{ needs.prepare.outputs.version }}. Full notes at https://github.com/${{ github.repository }}/releases/tag/${{ github.ref_name }}
           REIN_TESTFLIGHT_GROUPS: ${{ vars.REIN_TESTFLIGHT_GROUPS }}
@@ -809,7 +978,8 @@ jobs:
           REIN_IOS_USES_NON_EXEMPT_ENCRYPTION: ${{ vars.REIN_IOS_USES_NON_EXEMPT_ENCRYPTION }}
         working-directory: packaging/fastlane/ios
         run: |
-          bundle install
+          bundle config set --local path vendor/bundle
+          bundle install --jobs 4
           bundle exec fastlane beta
 
   # Each architecture builds natively on its own runner (the arm64 half used
@@ -923,13 +1093,25 @@ jobs:
 
   publish:
     name: Publish release assets
-    needs: [prepare, desktop, daemon, daemon-macos-arch, daemon-macos, android, ios, connect-image, connect-image-merge]
-    # connect-image-merge is skipped in a dry run; everything else must pass.
+    needs: [prepare, desktop, daemon, daemon-macos-arch, daemon-macos, daemon-macos-dry-run, android, ios, connect-image, connect-image-merge]
+    # On a tag push, every build and merge job must succeed (only
+    # daemon-macos-dry-run is skipped). On a dry run, daemon-macos-arch,
+    # daemon-macos and connect-image-merge are skipped while
+    # daemon-macos-dry-run produces the universal macOS daemon archive.
     if: >-
       ${{ !cancelled()
-          && !contains(needs.*.result, 'failure')
-          && !contains(needs.*.result, 'cancelled')
-          && (github.event_name != 'push' || !contains(needs.*.result, 'skipped')) }}
+          && needs.prepare.result == 'success'
+          && needs.desktop.result == 'success'
+          && needs.daemon.result == 'success'
+          && needs.android.result == 'success'
+          && needs.ios.result == 'success'
+          && needs.connect-image.result == 'success'
+          && ((github.event_name == 'push'
+               && needs.daemon-macos-arch.result == 'success'
+               && needs.daemon-macos.result == 'success'
+               && needs.connect-image-merge.result == 'success')
+              || (github.event_name != 'push'
+                  && needs.daemon-macos-dry-run.result == 'success')) }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:

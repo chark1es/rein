@@ -333,6 +333,10 @@ jobs:
       # otherwise only surface as a failure on this job.
       RUSTFLAGS: -D warnings
     steps:
+      - name: Exclude workspace and Cargo paths from Windows Defender
+        shell: pwsh
+        run: |
+          Add-MpPreference -ExclusionPath "${{ github.workspace }}", "$env:USERPROFILE\.cargo", "${{ runner.temp }}"
       - uses: actions/checkout@v4
       - uses: actions-rust-lang/setup-rust-toolchain@v1
         with:
