@@ -776,6 +776,7 @@ impl Forger {
                     version: entry.version.clone(),
                     edit_id: entry.edit_id.clone(),
                     recipient_device_id: to.api.device.clone(),
+                    recipient_key: None,
                     sender_device_id: self.id.clone(),
                     sealed: base64_url(&sealed),
                 },
@@ -1164,6 +1165,7 @@ async fn a_machine_rein_connect_adds_gets_nothing_and_counts_for_nothing() {
             version: forged.version.clone(),
             edit_id: forged.edit_id.clone(),
             recipient_device_id: "dev-b".into(),
+            recipient_key: None,
             sender_device_id: "dev-x".into(),
             sealed: base64_url(&sealed),
         });

@@ -267,6 +267,7 @@ struct Machine {
     _dir: tempfile::TempDir,
     /// This machine's X25519 public key.
     public: [u8; 32],
+    registry: Arc<SqliteRegistry>,
     hub: Arc<McpHub>,
     secrets: Arc<MemorySecretStore>,
     sync: Arc<McpSync>,
@@ -310,11 +311,32 @@ async fn machine(state: &AppState, subject: &str, name: &str) -> Machine {
     Machine {
         _dir: dir,
         public: rein_mcp::seal::public_key(&secret),
+        registry,
         hub,
         secrets,
         sync,
         api,
     }
+}
+
+/// The machine's daemon comes back with a new X25519 key (a reinstall that
+/// kept its device), registered with rein-connect as daemons do.
+async fn rekey(state: &AppState, machine: &mut Machine) {
+    let secret: [u8; 32] = random_bytes(32).as_slice().try_into().unwrap();
+    machine.public = rein_mcp::seal::public_key(&secret);
+    state
+        .store
+        .set_device_noise_key(machine.api.actor.device_id, &machine.public)
+        .await
+        .unwrap();
+    machine.sync = McpSync::open(
+        Arc::clone(&machine.hub),
+        &machine.registry,
+        Some(Arc::clone(&machine.api) as Arc<dyn McpSyncApi>),
+        secret,
+    )
+    .await
+    .unwrap();
 }
 
 // Built at runtime: the repository holds no secret-shaped literal.
@@ -448,6 +470,7 @@ async fn values_reach_only_the_accounts_machines_and_only_as_ciphertext() {
                         version: entry_revision.1,
                         edit_id: entry_revision.3,
                         recipient_device_id: stranger.api.actor.device_id.to_string(),
+                        recipient_key: None,
                         sender_device_id: String::new(),
                         sealed: "AAAA".into(),
                     }],
@@ -582,6 +605,50 @@ async fn a_packet_a_machine_does_not_open_never_stands_in_for_one_it_does() {
     assert_eq!(status.waiting, 0);
 }
 
+/// Review round 6 (GPT P1): packets follow keys. A packet sealed to a key
+/// its machine no longer has never counts as delivered: B changes its key
+/// before it pulls the packet A sealed to its old one, so B lacks the values
+/// again, A asks the person about B's new key, and once it is confirmed the
+/// values reach B under it.
+#[tokio::test]
+#[ignore = "requires REIN_TEST_DATABASE_URL (use ./scripts/test-connect.sh)"]
+async fn a_packet_sealed_to_an_old_key_never_counts_and_the_new_key_gets_the_values() {
+    let state = test_state().await;
+    let subject = format!("mcp-{}", Uuid::now_v7());
+    let a = machine(&state, &subject, "desk").await;
+    let mut b = machine(&state, &subject, "studio").await;
+    trust_all(&[&a, &b]).await;
+    a.hub.upsert(server("github", token("one"))).await.unwrap();
+    a.sync.sync_now().await;
+    b.sync.sync_now().await;
+    assert_eq!(value_of(&b, "github").await, Some(token("one")));
+
+    // A rotates: sealed to B's key. B changes its key before it pulls.
+    a.hub.upsert(server("github", token("two"))).await.unwrap();
+    a.sync.sync_now().await;
+    rekey(&state, &mut b).await;
+    let status = b.sync.sync_now().await;
+    assert_eq!(status.waiting, 1, "{status:?}");
+    assert_eq!(value_of(&b, "github").await, Some(token("one")));
+
+    // B lacks it again: A, which confirmed B's old key, asks about the new.
+    let status = a.sync.sync_now().await;
+    let fingerprint = rein_protocol::mcp_sync::fingerprint(&b.public);
+    assert!(
+        status
+            .confirm
+            .iter()
+            .any(|ask| ask.device_id == b.api.actor.device_id.to_string()
+                && ask.fingerprint == fingerprint),
+        "{status:?}"
+    );
+    confirm(&a, &b).await;
+    a.sync.sync_now().await;
+    let status = b.sync.sync_now().await;
+    assert_eq!(value_of(&b, "github").await, Some(token("two")), "{status:?}");
+    assert_eq!(status.waiting, 0);
+}
+
 /// Rule 7 (ADR-136): an MCP push without the switch revision it was
 /// prepared under is refused, and every write of a push commits together:
 /// a switch change racing it never leaves a stored definition behind a push
@@ -631,6 +698,7 @@ async fn a_push_needs_the_switch_revision_and_commits_whole() {
                     version: entry.version.clone(),
                     edit_id: entry.edit_id.clone(),
                     recipient_device_id: b.api.actor.device_id.to_string(),
+                    recipient_key: None,
                     sender_device_id: String::new(),
                     sealed: "AAAA".into(),
                 })
@@ -1008,6 +1076,7 @@ fn raw_push(entries: &[rein_protocol::McpSyncEntry], recipient: Uuid) -> Vec<u8>
                 version: entry.version.clone(),
                 edit_id: entry.edit_id.clone(),
                 recipient_device_id: recipient.to_string(),
+                recipient_key: None,
                 sender_device_id: String::new(),
                 sealed: "AAAA".into(),
             })

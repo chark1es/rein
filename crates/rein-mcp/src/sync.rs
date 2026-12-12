@@ -1560,6 +1560,7 @@ impl McpSync {
             version: entry.version.clone(),
             edit_id: entry.edit_id.clone(),
             recipient_device_id: device.device_id.clone(),
+            recipient_key: Some(URL_SAFE_NO_PAD.encode(device.noise_public)),
             sender_device_id: account.device_id.clone(),
             sealed: URL_SAFE_NO_PAD.encode(sealed),
         })

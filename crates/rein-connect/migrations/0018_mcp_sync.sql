@@ -47,7 +47,10 @@ CREATE INDEX IF NOT EXISTS mcp_sync_entries_seq_idx
 -- server's current revision (a removal has packets too, with no values, so
 -- only a machine of the account can remove a server). Packets sealed to or by
 -- a revoked machine are deleted in the transaction that revokes it; a new
--- revision deletes the older packets.
+-- revision deletes the older packets. Each records the recipient's and the
+-- sender's key when it was stored: a packet counts, and is served, only while
+-- both machines still have those keys, so one sealed to a key its machine no
+-- longer has never stands in for one it can open (review round 6).
 CREATE TABLE IF NOT EXISTS mcp_sync_packets (
     user_id             UUID NOT NULL REFERENCES users (id) ON DELETE CASCADE,
     server_id           TEXT NOT NULL,
@@ -56,6 +59,8 @@ CREATE TABLE IF NOT EXISTS mcp_sync_packets (
     revision            BIGINT NOT NULL,
     version             TEXT NOT NULL,
     edit_id             TEXT NOT NULL,
+    recipient_key       BYTEA NOT NULL,
+    sender_key          BYTEA NOT NULL,
     sealed              BYTEA NOT NULL,
     sync_seq            BIGINT NOT NULL,
     created_at          TIMESTAMPTZ NOT NULL DEFAULT now(),
@@ -88,15 +93,47 @@ CREATE INDEX IF NOT EXISTS mcp_sync_confirmations_recipient_idx
 -- person confirmed on it, and its first confirmer). A packet for a machine
 -- is stored only from one of them, and a machine lacks a server's values
 -- until one of them sealed them, so a packet it cannot open never stands in
--- for one it can. A machine that named none takes packets from any. Only
--- whom packets are kept from depends on it: a machine decides itself what
--- it opens.
+-- for one it can. Only whom packets are kept from depends on it: a machine
+-- decides itself what it opens.
+--
+-- `mcp_sync_receivers` records that a machine said it, and under which of its
+-- keys; `mcp_sync_opens` holds the machines it named, each with the key it had
+-- then. Both count only while those keys are current (review round 6): a list
+-- said under a key the machine no longer has, or naming a machine that has
+-- changed its key since, says nothing.
+CREATE TABLE IF NOT EXISTS mcp_sync_receivers (
+    user_id    UUID NOT NULL REFERENCES users (id) ON DELETE CASCADE,
+    device_id  UUID NOT NULL REFERENCES devices (id) ON DELETE CASCADE,
+    device_key BYTEA NOT NULL,
+    PRIMARY KEY (user_id, device_id)
+);
 CREATE TABLE IF NOT EXISTS mcp_sync_opens (
     user_id          UUID NOT NULL REFERENCES users (id) ON DELETE CASCADE,
     device_id        UUID NOT NULL REFERENCES devices (id) ON DELETE CASCADE,
     sender_device_id UUID NOT NULL REFERENCES devices (id) ON DELETE CASCADE,
+    sender_key       BYTEA NOT NULL,
     PRIMARY KEY (user_id, device_id, sender_device_id)
 );
+
+-- Whether `recipient` opens packets `sender` seals, with both machines' keys
+-- as they are now. A machine whose current list names nobody (or that never
+-- said, an older daemon) takes packets from any machine of the account.
+CREATE OR REPLACE FUNCTION mcp_sync_opens_from(p_user UUID, p_recipient UUID, p_sender UUID)
+RETURNS BOOLEAN LANGUAGE sql STABLE AS $$
+    SELECT CASE WHEN EXISTS (
+                SELECT 1 FROM mcp_sync_receivers r
+                  JOIN devices d ON d.id = r.device_id
+                  JOIN mcp_sync_opens o ON o.user_id = r.user_id AND o.device_id = r.device_id
+                 WHERE r.user_id = p_user AND r.device_id = p_recipient
+                   AND r.device_key = d.noise_static_public_key)
+           THEN EXISTS (
+                SELECT 1 FROM mcp_sync_opens o
+                  JOIN devices s ON s.id = o.sender_device_id
+                 WHERE o.user_id = p_user AND o.device_id = p_recipient
+                   AND o.sender_device_id = p_sender
+                   AND o.sender_key = s.noise_static_public_key)
+           ELSE true END
+$$;
 
 -- What connect decided for each pushed edit (ADR-136 rule 5): accepted as a
 -- revision, or refused. Every edit is decided once. A pull may ask what

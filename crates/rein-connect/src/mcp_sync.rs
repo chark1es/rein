@@ -71,6 +71,7 @@ struct ConfirmationRow {
 struct PacketRow {
     server_id: String,
     recipient_device_id: Uuid,
+    recipient_key: Vec<u8>,
     sender_device_id: Uuid,
     revision: i64,
     version: String,
@@ -324,20 +325,20 @@ pub(crate) async fn push(
     // The pusher's own row, held for the whole push: revoking it waits for
     // the push, and a push after the revocation finds it revoked, so no
     // packet it sent outlives the transaction that revoked it (ADR-136).
-    let live = sqlx::query_scalar::<_, bool>(
-        "SELECT revoked_at IS NULL FROM devices WHERE id = $1 AND user_id = $2 FOR SHARE",
+    let live = sqlx::query_as::<_, (bool, Option<Vec<u8>>)>(
+        "SELECT revoked_at IS NULL, noise_static_public_key FROM devices
+          WHERE id = $1 AND user_id = $2 FOR SHARE",
     )
     .bind(device_id)
     .bind(user_id)
     .fetch_optional(&mut *tx)
-    .await?
-    .unwrap_or(false);
-    if !live {
+    .await?;
+    let Some((true, sender_key)) = live else {
         return Err(AppError::forbidden(
             "device_revoked",
             "this machine was removed from the account",
         ));
-    }
+    };
     let mut acks = Vec::with_capacity(request.entries.len());
     let mut changed = false;
     for (entry, sealed) in request.entries.iter().zip(&sealed) {
@@ -348,7 +349,8 @@ pub(crate) async fn push(
     let mut stored = 0;
     for (packet, bytes) in request.packets.iter().zip(&packets) {
         if let Some(bytes) = bytes
-            && push_packet(&mut tx, user_id, device_id, packet, bytes).await?
+            && let Some(sender_key) = &sender_key
+            && push_packet(&mut tx, user_id, device_id, sender_key, packet, bytes).await?
         {
             stored += 1;
             changed = true;
@@ -423,24 +425,24 @@ fn decode_confirmation(confirmation: &McpSealedConfirmation) -> Result<Option<(U
         .map(|recipient| (recipient, sealed)))
 }
 
-/// Whether `device` is an approved, unrevoked daemon of the account, holding
-/// its row against a revocation until the transaction ends.
+/// The key of `device` when it is an approved, unrevoked daemon of the
+/// account, holding its row against a revocation (and a key change) until
+/// the transaction ends.
 async fn approved_daemon(
     tx: &mut Transaction<'_, Postgres>,
     user_id: Uuid,
     device: Uuid,
-) -> Result<bool> {
-    Ok(sqlx::query_scalar::<_, bool>(
-        "SELECT EXISTS (
-            SELECT 1 FROM devices d
-             WHERE d.id = $1 AND d.user_id = $2 AND d.kind = 'daemon'
-               AND d.revoked_at IS NULL AND d.noise_static_public_key IS NOT NULL
-               AND NOT EXISTS (SELECT 1 FROM device_approvals a WHERE a.device_id = d.id)
-             FOR SHARE OF d)",
+) -> Result<Option<Vec<u8>>> {
+    Ok(sqlx::query_scalar::<_, Vec<u8>>(
+        "SELECT d.noise_static_public_key FROM devices d
+          WHERE d.id = $1 AND d.user_id = $2 AND d.kind = 'daemon'
+            AND d.revoked_at IS NULL AND d.noise_static_public_key IS NOT NULL
+            AND NOT EXISTS (SELECT 1 FROM device_approvals a WHERE a.device_id = d.id)
+          FOR SHARE OF d",
     )
     .bind(device)
     .bind(user_id)
-    .fetch_one(&mut **tx)
+    .fetch_optional(&mut **tx)
     .await?)
 }
 
@@ -456,7 +458,7 @@ async fn push_confirmation(
     recipient: Uuid,
     sealed: &[u8],
 ) -> Result<bool> {
-    if recipient == sender || !approved_daemon(tx, user_id, recipient).await? {
+    if recipient == sender || approved_daemon(tx, user_id, recipient).await?.is_none() {
         return Ok(false);
     }
     let seq = next_seq(tx, user_id).await?;
@@ -647,13 +649,16 @@ async fn push_entry(
 /// Stores one packet inside the push's transaction, when it is for the
 /// server's current revision, version and edit (a removal's too: it is
 /// authenticated the same way), its recipient is an approved, unrevoked
-/// daemon of the same account other than the pusher, and the recipient opens
-/// the pusher's packets ([`opens_from`]): one it could not open would only
-/// take the place of one it can. Returns whether it was stored.
+/// daemon of the same account other than the pusher, sealed to the key the
+/// recipient has now, and the recipient opens the pusher's packets
+/// ([`opens_from`]): one it could not open would only take the place of one
+/// it can. Stored with both keys, so it stops counting once either machine's
+/// key changes (review round 6). Returns whether it was stored.
 async fn push_packet(
     tx: &mut Transaction<'_, Postgres>,
     user_id: Uuid,
     device_id: Uuid,
+    sender_key: &[u8],
     packet: &McpSealedPacket,
     sealed: &[u8],
 ) -> Result<bool> {
@@ -677,20 +682,32 @@ async fn push_packet(
     .bind(&packet.edit_id)
     .fetch_one(&mut **tx)
     .await?;
-    let approved = approved_daemon(tx, user_id, recipient).await?;
-    if !current || !approved || !opens_from(tx, user_id, recipient, device_id).await? {
+    let Some(recipient_key) = approved_daemon(tx, user_id, recipient).await? else {
+        return Ok(false);
+    };
+    // Sealed to a key the recipient no longer has (it changed while the
+    // packet was being made): it could never open it.
+    let sealed_to = packet
+        .recipient_key
+        .as_deref()
+        .map(|key| URL_SAFE_NO_PAD.decode(key.trim()));
+    if sealed_to.is_some_and(|key| key.ok().as_deref() != Some(recipient_key.as_slice())) {
+        return Ok(false);
+    }
+    if !current || !opens_from(tx, user_id, recipient, device_id).await? {
         return Ok(false);
     }
     let seq = next_seq(tx, user_id).await?;
     sqlx::query(
         "INSERT INTO mcp_sync_packets
             (user_id, server_id, recipient_device_id, sender_device_id, revision, version,
-             sealed, sync_seq, edit_id)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)
+             sealed, sync_seq, edit_id, recipient_key, sender_key)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)
          ON CONFLICT (user_id, server_id, recipient_device_id) DO UPDATE SET
             sender_device_id = excluded.sender_device_id, revision = excluded.revision,
             version = excluded.version, edit_id = excluded.edit_id, sealed = excluded.sealed,
-            sync_seq = excluded.sync_seq, created_at = now()",
+            sync_seq = excluded.sync_seq, recipient_key = excluded.recipient_key,
+            sender_key = excluded.sender_key, created_at = now()",
     )
     .bind(user_id)
     .bind(&packet.server_id)
@@ -701,13 +718,16 @@ async fn push_packet(
     .bind(sealed)
     .bind(seq)
     .bind(&packet.edit_id)
+    .bind(&recipient_key)
+    .bind(sender_key)
     .execute(&mut **tx)
     .await?;
     Ok(true)
 }
 
-/// Whether `recipient` opens packets `sender` seals: it named `sender` in
-/// its last pull, or named nobody (ADR-136 rule 3).
+/// Whether `recipient` opens packets `sender` seals, with both machines'
+/// keys as they are now (`mcp_sync_opens_from`, migration 0018; ADR-136
+/// rule 3).
 async fn opens_from(
     tx: &mut Transaction<'_, Postgres>,
     user_id: Uuid,
@@ -715,9 +735,7 @@ async fn opens_from(
     sender: Uuid,
 ) -> Result<bool> {
     Ok(sqlx::query_scalar::<_, bool>(
-        "SELECT NOT EXISTS (SELECT 1 FROM mcp_sync_opens WHERE user_id = $1 AND device_id = $2)
-             OR EXISTS (SELECT 1 FROM mcp_sync_opens
-                         WHERE user_id = $1 AND device_id = $2 AND sender_device_id = $3)",
+        "SELECT mcp_sync_opens_from($1, $2, $3)",
     )
     .bind(user_id)
     .bind(recipient)
@@ -727,22 +745,34 @@ async fn opens_from(
 }
 
 /// Records whose packets `device` opens, as its pull says: the account's
-/// machines among `senders`, in place of what it said before.
+/// machines among `senders`, in place of what it said before, each with the
+/// key it has now, under `device`'s own key now (review round 6).
 async fn set_opens(
     tx: &mut Transaction<'_, Postgres>,
     user_id: Uuid,
     device: Uuid,
     senders: &[Uuid],
 ) -> Result<()> {
+    sqlx::query(
+        "INSERT INTO mcp_sync_receivers (user_id, device_id, device_key)
+         SELECT $1, d.id, d.noise_static_public_key FROM devices d
+          WHERE d.id = $2 AND d.user_id = $1 AND d.noise_static_public_key IS NOT NULL
+         ON CONFLICT (user_id, device_id) DO UPDATE SET device_key = excluded.device_key",
+    )
+    .bind(user_id)
+    .bind(device)
+    .execute(&mut **tx)
+    .await?;
     sqlx::query("DELETE FROM mcp_sync_opens WHERE user_id = $1 AND device_id = $2")
         .bind(user_id)
         .bind(device)
         .execute(&mut **tx)
         .await?;
     sqlx::query(
-        "INSERT INTO mcp_sync_opens (user_id, device_id, sender_device_id)
-         SELECT $1, $2, d.id FROM devices d
+        "INSERT INTO mcp_sync_opens (user_id, device_id, sender_device_id, sender_key)
+         SELECT $1, $2, d.id, d.noise_static_public_key FROM devices d
           WHERE d.user_id = $1 AND d.id = ANY($3) AND d.id <> $2
+            AND d.noise_static_public_key IS NOT NULL
          ON CONFLICT DO NOTHING",
     )
     .bind(user_id)
@@ -877,12 +907,14 @@ pub async fn pull_as(
     .await?;
     between.await;
     let packets = sqlx::query_as::<_, PacketRow>(
-        "SELECT p.server_id, p.recipient_device_id, p.sender_device_id, p.revision, p.version,
-                p.edit_id, p.sealed
+        "SELECT p.server_id, p.recipient_device_id, p.recipient_key, p.sender_device_id,
+                p.revision, p.version, p.edit_id, p.sealed
            FROM mcp_sync_packets p
            JOIN mcp_sync_entries e ON e.user_id = p.user_id AND e.server_id = p.server_id
+           JOIN devices r ON r.id = p.recipient_device_id
           WHERE p.user_id = $1 AND p.recipient_device_id = $2
             AND p.revision = e.revision AND p.edit_id = e.edit_id
+            AND p.recipient_key = r.noise_static_public_key
             AND p.sync_seq <= $5
             AND ($3::bigint IS NULL OR p.sync_seq > $3 OR p.server_id = ANY($4))
           ORDER BY p.sync_seq",
@@ -908,33 +940,26 @@ pub async fn pull_as(
     .fetch_all(&mut *tx)
     .await?;
     // A machine lacks a server's values until a machine it opens packets
-    // from sealed them; each need says whether that includes the puller.
+    // from sealed them to the key it has now, from the key that machine has
+    // now; each need says whether the puller is one it opens.
     let needs = sqlx::query_as::<_, (String, i64, String, String, Uuid, bool)>(
-        "WITH opens AS (
-            SELECT d.id AS device,
-                   NOT EXISTS (SELECT 1 FROM mcp_sync_opens o
-                                WHERE o.user_id = $1 AND o.device_id = d.id) AS any
-              FROM devices d WHERE d.user_id = $1)
-         SELECT e.server_id, e.revision, e.version, e.edit_id, d.id,
-                op.any OR EXISTS (SELECT 1 FROM mcp_sync_opens o
-                                   WHERE o.user_id = $1 AND o.device_id = d.id
-                                     AND o.sender_device_id = $2)
+        "SELECT e.server_id, e.revision, e.version, e.edit_id, d.id,
+                mcp_sync_opens_from($1, d.id, $2)
            FROM mcp_sync_entries e
            JOIN devices d ON d.user_id = e.user_id AND d.kind = 'daemon'
                 AND d.revoked_at IS NULL AND d.noise_static_public_key IS NOT NULL
-           JOIN opens op ON op.device = d.id
           WHERE e.user_id = $1
             AND d.id IS DISTINCT FROM e.updated_by_device
             AND NOT EXISTS (SELECT 1 FROM device_approvals a WHERE a.device_id = d.id)
             AND NOT EXISTS (
                 SELECT 1 FROM mcp_sync_packets p
+                  JOIN devices s ON s.id = p.sender_device_id
                  WHERE p.user_id = e.user_id AND p.server_id = e.server_id
                    AND p.recipient_device_id = d.id AND p.revision = e.revision
                    AND p.edit_id = e.edit_id
-                   AND (op.any OR EXISTS (
-                        SELECT 1 FROM mcp_sync_opens o
-                         WHERE o.user_id = $1 AND o.device_id = d.id
-                           AND o.sender_device_id = p.sender_device_id)))
+                   AND p.recipient_key = d.noise_static_public_key
+                   AND p.sender_key = s.noise_static_public_key
+                   AND mcp_sync_opens_from($1, d.id, p.sender_device_id))
           ORDER BY e.server_id, d.id",
     )
     .bind(user_id)
@@ -993,6 +1018,7 @@ pub async fn pull_as(
                 version: packet.version,
                 edit_id: packet.edit_id,
                 recipient_device_id: packet.recipient_device_id.to_string(),
+                recipient_key: Some(URL_SAFE_NO_PAD.encode(packet.recipient_key)),
                 sender_device_id: packet.sender_device_id.to_string(),
                 sealed: URL_SAFE_NO_PAD.encode(packet.sealed),
             })

@@ -101,6 +101,13 @@ pub struct McpSealedPacket {
     pub edit_id: String,
     /// Connect device id of the machine that can open it.
     pub recipient_device_id: String,
+    /// The recipient's X25519 key it was sealed to, base64url: rein-connect
+    /// keeps a packet only while that is the recipient's key, so a packet
+    /// sealed to a key the machine no longer has never counts as delivered
+    /// (review round 6). `None` from an older daemon (taken as the key
+    /// listed when it is stored).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recipient_key: Option<String>,
     /// Connect device id of the machine that sealed it. rein-connect sets it
     /// to the pushing device; the recipient checks it against the seal.
     #[serde(default)]
