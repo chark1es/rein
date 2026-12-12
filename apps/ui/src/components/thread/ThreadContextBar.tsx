@@ -1,13 +1,13 @@
 import { CheckIcon, GitBranchIcon } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
-
 import { EntityAvatar } from "@/components/agent/EntityAvatar";
 import { Tip, TruncatedText } from "@/components/ui/tooltip";
 import { ThreadMemory } from "@/features/memory/ThreadMemory";
 import { useProjects } from "@/features/projects/store";
 import type { HostSummary, ThreadSummary } from "@/gen";
-import { harnessSeed, machineSeed, threadHarnessLabel } from "@/lib/entities";
+import { useHostSeed } from "@/hooks/use-host-seed";
+import { harnessSeed, threadHarnessLabel } from "@/lib/entities";
 import { projectName } from "@/lib/grouping";
 import { HarnessSwitch } from "./HarnessSwitch";
 
@@ -42,6 +42,7 @@ export function ThreadContextBar({
 }) {
   const { t } = useTranslation(["thread", "common"]);
   const hostName = host?.name ?? summary.host;
+  const hostFace = useHostSeed(host, summary.host);
   const [copied, setCopied] = useState(false);
   const timer = useRef<number | null>(null);
   useEffect(
@@ -61,7 +62,7 @@ export function ThreadContextBar({
   return (
     <div className="q-ctx-foot">
       <span className="hst">
-        <EntityAvatar seed={machineSeed(summary.host)} kind="machine" label={hostName} size={14} />
+        <EntityAvatar seed={hostFace} kind="machine" label={hostName} size={18} />
         <TruncatedText>{hostName}</TruncatedText>
       </span>
       <span className="q-sep" aria-hidden>

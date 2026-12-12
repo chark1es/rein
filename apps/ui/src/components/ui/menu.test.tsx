@@ -88,7 +88,7 @@ describe("Menu", () => {
     expect(pin.hasAttribute("data-has-icon")).toBe(false);
     expect(pin.getAttribute("aria-keyshortcuts")).toMatch(/^(Control|Meta)\+Alt\+P$/);
     const hint = pin.querySelector('[data-slot="menu-shortcut"]');
-    expect(hint?.querySelector('[data-slot="kbd"]')).toBeNull();
+    expect(hint?.querySelectorAll('[data-slot="kbd"]')).toHaveLength(3);
     expect(hint?.textContent).toMatch(/P$/);
     const check = screen.getByRole("menuitemcheckbox", { name: "Word wrap" });
     expect(check.hasAttribute("data-has-icon")).toBe(true);

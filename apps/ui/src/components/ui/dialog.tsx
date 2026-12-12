@@ -223,7 +223,7 @@ function DialogFooter({ className, ...props }: React.ComponentProps<"div">) {
     <div
       data-slot="dialog-footer"
       className={cn(
-        "flex shrink-0 items-center flex-wrap justify-end gap-2 border-t border-border bg-bg-sunk px-5 py-3 [&>button]:min-h-8",
+        "flex shrink-0 items-center flex-wrap justify-end gap-2 border-t border-border px-5 py-3 [&>button]:min-h-8",
         sheet &&
           "gap-3 bg-popover px-4 [&>button]:h-11 [&>button]:flex-1 [&>button]:justify-center",
         className,

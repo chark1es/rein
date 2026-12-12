@@ -1,16 +1,5 @@
 import { Blobatar } from "@blobatar/react";
-import {
-  AppWindow,
-  ArrowUpRight,
-  Check,
-  Copy,
-  KeyRound,
-  Laptop,
-  QrCode,
-  Server,
-  ShieldCheck,
-  Smartphone,
-} from "lucide-react";
+import { AppWindow, ArrowUpRight, Check, Copy, Laptop, Server, Smartphone } from "lucide-react";
 import { useEffect, useState } from "react";
 
 import {
@@ -40,29 +29,18 @@ export function Phone({ theme, release }: { theme: Theme; release: Release }) {
     { id: "phone-thread", alt: "A thread on the phone with its host, harness and pull request." },
   ];
   return (
-    <section className="s-section s-section-tint" id="phone" aria-labelledby="phone-title">
+    <section className="s-section" id="phone" aria-labelledby="phone-title">
       <div className="s-wrap s-phone">
         <div className="s-phone-copy">
-          <h2 id="phone-title">Answer from your phone.</h2>
+          <h2 id="phone-title">Review a command from your phone</h2>
           <p>
-            Away from the desk, the question is short: is anything stuck, did it finish, does it
-            need me. The phone app answers it in thumb reach. Approve from a sheet that shows the
-            exact command, reply, snooze, or settle, then put the phone away.
+            Check the folder and command before you approve. Reply, inspect the diff or snooze the
+            thread until you’re back at your desk.
           </p>
-          <ul className="s-checks">
-            <li>
-              <Check size={14} strokeWidth={2} aria-hidden="true" />
-              Alerts when a thread needs you or finishes, off until you turn them on.
-            </li>
-            <li>
-              <Check size={14} strokeWidth={2} aria-hidden="true" />
-              Pair with a QR code from the desktop app. Revoke a lost phone from anywhere.
-            </li>
-            <li>
-              <Check size={14} strokeWidth={2} aria-hidden="true" />
-              The same threads, terminal, changes and pull requests as the desktop.
-            </li>
-          </ul>
+          <p>
+            Pair by QR code and choose which alerts to receive. You can revoke a lost phone from
+            another device.
+          </p>
           <div className="s-actions">
             <a className="s-btn s-btn-quiet" href={release.url("android")}>
               <Smartphone size={14} strokeWidth={1.75} aria-hidden="true" />
@@ -119,7 +97,7 @@ export function Routes() {
     <section className="s-section" aria-labelledby="routes-title">
       <div className="s-wrap">
         <div className="s-section-head">
-          <h2 id="routes-title">Your machines, from anywhere. Nothing readable in between.</h2>
+          <h2 id="routes-title">How your devices connect</h2>
           <p>
             Agents run on machines you own. Your desktop, phone and browser reach them over the best
             path available, and every path carries the same end-to-end encrypted session.
@@ -214,38 +192,11 @@ export function Routes() {
             </ul>
           </div>
 
-          <ul className="s-facts">
-            <li>
-              <ShieldCheck size={16} strokeWidth={1.75} aria-hidden="true" />
-              <div>
-                <h3>Encrypted end to end</h3>
-                <p>
-                  Each client runs a Noise session with the daemon, keyed at pairing. The relay
-                  forwards it without reading it: prompts, code and terminal output stay inside.
-                </p>
-              </div>
-            </li>
-            <li>
-              <QrCode size={16} strokeWidth={1.75} aria-hidden="true" />
-              <div>
-                <h3>Paired, not shared</h3>
-                <p>
-                  A device joins by scanning a QR code with the scopes you pick. Any device can be
-                  revoked, and the list shows when each one was last seen.
-                </p>
-              </div>
-            </li>
-            <li>
-              <KeyRound size={16} strokeWidth={1.75} aria-hidden="true" />
-              <div>
-                <h3>Secrets stay on the host</h3>
-                <p>
-                  API keys, harness logins and MCP credentials live on the machine that uses them.
-                  Other devices see that a credential exists, never its value.
-                </p>
-              </div>
-            </li>
-          </ul>
+          <p className="s-route-note">
+            Pair each device with a QR code and choose what it can access. The relay forwards
+            encrypted messages. Prompts, code and terminal output stay private to the paired
+            devices.
+          </p>
           <p className="s-fine">
             If you turn on phone alerts, a thread's title and project name travel through the relay
             to Apple or Google so the notification can say which thread needs you.{" "}
@@ -278,9 +229,9 @@ const SUBS = [
 export function Harnesses() {
   return (
     <section className="s-section" aria-labelledby="subs-title">
-      <div className="s-wrap s-split">
-        <div className="s-split-copy">
-          <h2 id="subs-title">Bring the subscriptions you already pay for.</h2>
+      <div className="s-wrap s-accounts">
+        <div className="s-section-head">
+          <h2 id="subs-title">Use your existing agent accounts</h2>
           <p>
             rein drives the agent CLIs installed on each host, signed in the way they already are.
             It doesn't resell tokens, and your keys never leave the host they're on.
@@ -342,10 +293,10 @@ function CopyButton({ text, label }: { text: string; label: string }) {
 
 export function SelfHost() {
   return (
-    <section className="s-section s-section-tint" id="self-host" aria-labelledby="host-title">
+    <section className="s-section" id="self-host" aria-labelledby="host-title">
       <div className="s-wrap s-split">
         <div className="s-split-copy">
-          <h2 id="host-title">Run your own relay, or none at all.</h2>
+          <h2 id="host-title">Run your own relay</h2>
           <p>
             The hosted relay at <code>rein.spwnd.dev</code> is there so the apps work out of the
             box. You never need it on a LAN or a tailnet, and rein-connect is the same image we run:
@@ -448,7 +399,7 @@ export function Downloads({ release }: { release: Release }) {
     <section className="s-section s-close" id="download" aria-labelledby="download-title">
       <div className="s-wrap">
         <div className="s-section-head">
-          <h2 id="download-title">Leave the desk. Nothing gets stuck.</h2>
+          <h2 id="download-title">Download rein</h2>
           <p>
             Install the desktop app on any machine that should run agents; it brings its own daemon.
             Then pair your phone.

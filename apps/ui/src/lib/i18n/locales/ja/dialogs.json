@@ -96,7 +96,7 @@
     "changeProjectNamed": "プロジェクトを変更（{{name}}）",
     "chooseProject": "プロジェクトを選択",
     "chooseFirst": "先にプロジェクトを選択してください。",
-    "chatPlaceholder": "何でも聞いてください。画像の貼り付けやドロップもできます。",
+    "chatPlaceholder": "タスクの内容や質問を入力してください。",
     "composer": "新しいスレッドのメッセージ",
     "fetching": "リモートを取得中…",
     "branch": {
@@ -106,7 +106,7 @@
       "fromOrigin": "リモートから",
       "fromOriginLabel": "リモートのデフォルトブランチから worktree を作成",
       "fromOriginHint": "先にリモートを取得し、そのデフォルトブランチ（origin/main など）からブランチを作成するので、スレッドは今公開されている内容から始まります。オフのときはローカルのチェックアウトからブランチを作成します。",
-      "chatFolder": "専用の新しいフォルダーで実行します。チャットにはブランチや worktree がありません。",
+      "chatFolder": "新しいフォルダーで実行します。",
       "fixed": "このエージェントは常に {{path}} で実行されます。",
       "plain": "{{path}} で実行します。"
     },

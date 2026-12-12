@@ -50,16 +50,16 @@ const ICONS: ToastIcons = {
 
 const CLASS_NAMES: ToastClassnames = {
   toast: cn(
-    "group/toast flex w-(--width) items-start gap-3 rounded-xl border border-border bg-popover py-3.5 pe-11 ps-4 font-sans text-sm text-popover-foreground shadow-popup",
+    "group/toast flex w-(--width) items-start gap-2.5 rounded-lg border border-border bg-popover py-2.5 pe-10 ps-3 font-sans text-sm text-popover-foreground shadow-popup",
     "focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-ring",
   ),
   icon: "relative flex h-4.5 w-4 shrink-0 items-center justify-center",
-  content: "flex min-w-0 flex-1 flex-col gap-1 wrap-anywhere",
-  title: cn("font-semibold text-pretty text-foreground phone:text-base"),
+  content: "flex min-w-0 flex-1 flex-col gap-0.5 wrap-anywhere",
+  title: cn("font-medium text-pretty text-foreground phone:text-base"),
   description: cn("text-sm text-pretty text-muted-foreground"),
   actionButton: cn(buttonVariants({ variant: "secondary", size: "sm" }), "self-center"),
   cancelButton: cn(buttonVariants({ variant: "ghost", size: "sm" }), "self-center"),
-  closeButton: cn(buttonVariants({ variant: "ghost", size: "icon-sm" }), "absolute top-3 end-2.5"),
+  closeButton: cn(buttonVariants({ variant: "ghost", size: "icon-sm" }), "absolute top-2 end-2"),
 };
 
 /**
@@ -169,9 +169,9 @@ function Toaster(props: ToasterProps) {
         left: "1rem",
         right: "1rem",
       }}
-      visibleToasts={3}
+      visibleToasts={2}
       duration={4500}
-      gap={12}
+      gap={6}
       closeButton
       icons={ICONS}
       customAriaLabel={t("toasts.region")}

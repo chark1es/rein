@@ -2085,6 +2085,19 @@ describe("NewThreadView drafts", () => {
     await waitFor(() => expect(screen.queryByRole("alert")).toBeNull());
   });
 
+  it("shows one project picker with the centered home draft", async () => {
+    mock.state.ui.route = { kind: "inbox" };
+    mock.state.hosts = { host_a: host("host_a", "atlas") };
+    mock.state.localHostId = "host_a";
+    mock.state.ui.newThreadPreset = { host: "host_a", chat: true, auto: true };
+
+    render(<NewThreadView />);
+    await waitFor(() => expect(textarea().disabled).toBe(false));
+    expect(screen.getByRole("heading", { level: 1, name: "What should we work on?" })).toBeTruthy();
+    expect(screen.getAllByRole("button", { name: /Change project/ })).toHaveLength(1);
+    expect(screen.queryByText("New chat")).toBeNull();
+  });
+
   it("starts a chat with no folder and no branch controls", async () => {
     mock.createThread.mockResolvedValue(true);
     mock.state.hosts = { host_a: host("host_a", "atlas") };
@@ -2096,9 +2109,7 @@ describe("NewThreadView drafts", () => {
     await waitFor(() => expect(textarea().disabled).toBe(false));
     expect(screen.getByRole("heading", { name: "New chat" })).toBeTruthy();
     expect(screen.queryByRole("radio", { name: "New worktree" })).toBeNull();
-    expect(
-      screen.getByText("Runs in its own new folder. A chat has no branch or worktree."),
-    ).toBeTruthy();
+    expect(screen.getByText("Runs in a new folder.")).toBeTruthy();
 
     fireEvent.change(textarea(), { target: { value: "plan a trip" } });
     fireEvent.click(screen.getByRole("button", { name: "Start" }));

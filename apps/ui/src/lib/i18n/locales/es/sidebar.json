@@ -335,7 +335,7 @@
     "undo": "Deshacer",
     "moveTitle": "Mover a proyecto",
     "moveDescription": "La conversación pasa a otro proyecto de este equipo. Su siguiente turno se ejecuta en la carpeta de ese proyecto.",
-    "noOtherProjects": "Este equipo aún no tiene otro proyecto. Añade uno desde la barra lateral.",
+    "noOtherProjects": "Este equipo aún no tiene otro proyecto. Añade uno desde el selector de proyectos.",
     "moveTo": "Proyecto",
     "pickProject": "Elige un proyecto",
     "moveNote": "Los archivos se quedan donde están, incluido un worktree que creó el hilo. El siguiente turno abre allí una sesión nueva con la conversación hasta ahora.",

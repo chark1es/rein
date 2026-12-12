@@ -19,12 +19,11 @@ import {
 import { CheckIcon, ChevronRightIcon } from "lucide-react";
 import type * as React from "react";
 
-import { KeyGlyphs } from "@/components/ui/kbd";
+import { ShortcutCaps } from "@/components/ui/kbd";
 import {
   ariaKeyShortcut,
   bindingFor,
   type CommandId,
-  chordText,
   useKeybindingsVersion,
 } from "@/lib/keybindings";
 import { sheetSurfaceRef } from "@/lib/sheet-motion";
@@ -292,9 +291,8 @@ function MenuSeparator({
   );
 }
 
-/** A command's keys as plain muted text, right-aligned; follows rebinding live. */
+/** A command's keys as muted keycaps, right-aligned; follows rebinding live. */
 function MenuShortcut({ command, className }: { command: CommandId; className?: string }) {
-  useKeybindingsVersion();
   return (
     <span
       aria-hidden="true"
@@ -304,7 +302,7 @@ function MenuShortcut({ command, className }: { command: CommandId; className?: 
         className,
       )}
     >
-      <KeyGlyphs value={chordText(bindingFor(command))} />
+      <ShortcutCaps command={command} />
     </span>
   );
 }

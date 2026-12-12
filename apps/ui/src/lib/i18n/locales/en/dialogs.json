@@ -98,7 +98,7 @@
     "changeProjectNamed": "Change project ({{name}})",
     "chooseProject": "Choose a project",
     "chooseFirst": "Choose a project first.",
-    "chatPlaceholder": "Ask anything. Paste or drop images too.",
+    "chatPlaceholder": "Describe a task or ask a question.",
     "composer": "New thread message",
     "fetching": "Fetching the remote…",
     "branch": {
@@ -108,7 +108,7 @@
       "fromOrigin": "From origin",
       "fromOriginLabel": "Start the worktree from the remote's default branch",
       "fromOriginHint": "Fetches the remote first and branches from its default branch (like origin/main), so the thread starts on what is published now. Off: branches from your local checkout.",
-      "chatFolder": "Runs in its own new folder. A chat has no branch or worktree.",
+      "chatFolder": "Runs in a new folder.",
       "fixed": "This agent always runs in {{path}}.",
       "plain": "Runs in {{path}}."
     },

@@ -285,8 +285,13 @@ describe("the thread view in another language", () => {
 });
 
 const hostFixture = {
+  platform: "linux",
+  harnesses: [],
+  latency_ms: null,
+  path: null,
+  enabled: true,
   host_id: "host_1",
   name: "atlas",
   online: true,
   last_seen: "2026-01-01T00:00:00Z",
-} as unknown as Parameters<typeof ThreadHeader>[0]["host"] & object;
+} satisfies NonNullable<Parameters<typeof ThreadHeader>[0]["host"]>;

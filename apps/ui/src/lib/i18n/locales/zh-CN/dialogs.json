@@ -96,7 +96,7 @@
     "changeProjectNamed": "更换项目（{{name}}）",
     "chooseProject": "选择项目",
     "chooseFirst": "请先选择项目。",
-    "chatPlaceholder": "随便问。也可以粘贴或拖入图片。",
+    "chatPlaceholder": "描述任务或提出问题。",
     "composer": "新对话消息",
     "fetching": "正在获取远程仓库…",
     "branch": {
@@ -106,7 +106,7 @@
       "fromOrigin": "从远程开始",
       "fromOriginLabel": "从远程仓库的默认分支创建 worktree",
       "fromOriginHint": "先获取远程仓库，再从它的默认分支（例如 origin/main）创建分支，让对话从当前已发布的内容开始。关闭时从你的本地检出创建分支。",
-      "chatFolder": "在自己的新文件夹中运行。聊天没有分支或 worktree。",
+      "chatFolder": "在新文件夹中运行。",
       "fixed": "此智能体始终在 {{path}} 中运行。",
       "plain": "在 {{path}} 中运行。"
     },

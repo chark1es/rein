@@ -104,10 +104,10 @@ describe("ThreadRow branch", () => {
     expect(document.querySelector(".q-row-branch")).toBeNull();
   });
 
-  it("names the harness by its logo, not in the meta text", () => {
+  it("keeps the harness separate from the project and host", () => {
     renderRow("rein/fix-the-login-loop");
     expect(screen.getByRole("img", { name: "Claude Code" })).not.toBeNull();
-    expect(document.querySelector(".q-row-meta")?.textContent ?? "").not.toContain("Claude Code");
+    expect(document.querySelector(".q-row-provider")?.textContent).toBe("Claude Code");
   });
 });
 

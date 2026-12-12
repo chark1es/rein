@@ -135,11 +135,12 @@ describe("ThreadHeader menu on phone", () => {
     stubPhoneLayout(false);
   });
 
-  it("keeps Toggle theme and hides only Open in IDE", async () => {
+  it("keeps the menu scoped to thread actions", async () => {
     stubPhoneLayout(true);
     renderHeader([turn()]);
     await openMenu();
-    expect(await screen.findByRole("menuitem", { name: /Toggle theme/ })).toBeTruthy();
+    expect(await screen.findByRole("menuitem", { name: /Rename/ })).toBeTruthy();
+    expect(screen.queryByRole("menuitem", { name: /Toggle theme|Open hosts/ })).toBeNull();
     expect(screen.queryByRole("menuitem", { name: /Open in IDE/ })).toBeNull();
   });
 });
@@ -155,7 +156,8 @@ describe("ThreadHeader menu for a chat", () => {
 
     renderHeader([turn()], { ...summary, chat: true });
     await openMenu();
-    expect(await screen.findByRole("menuitem", { name: /Toggle theme/ })).toBeTruthy();
+    expect(await screen.findByRole("menuitem", { name: /Rename/ })).toBeTruthy();
+    expect(screen.queryByRole("menuitem", { name: /Toggle theme|Open hosts/ })).toBeNull();
     expect(screen.queryByRole("menuitem", { name: /Commit, push and PR/ })).toBeNull();
   });
 });

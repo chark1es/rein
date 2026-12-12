@@ -1,4 +1,3 @@
-import { Blobatar } from "@blobatar/react";
 import { ArrowUpRight, Play } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 
@@ -15,13 +14,6 @@ import type { Theme } from "../shared/theme";
 /** The real app in mock mode: the dev server locally, the bundled build in production. */
 export const DEMO_URL = import.meta.env.DEV ? "http://127.0.0.1:1420/" : "/demo/";
 
-export const HARNESSES = [
-  { name: "Claude Code", seed: "harness:atlas:claude_code" },
-  { name: "Codex", seed: "harness:atlas:codex" },
-  { name: "OpenCode", seed: "harness:atlas:opencode" },
-  { name: "Antigravity", seed: "harness:atlas:antigravity" },
-] as const;
-
 export function Hero({ theme, release }: { theme: Theme; release: Release }) {
   const [platform, setPlatform] = useState<Platform>("other");
   useEffect(() => setPlatform(detectPlatform()), []);
@@ -31,49 +23,35 @@ export function Hero({ theme, release }: { theme: Theme; release: Release }) {
     <section className="s-hero" aria-labelledby="hero-title">
       <div className="s-wrap">
         <div className="s-hero-copy">
-          <div>
-            <h1 id="hero-title">
-              One inbox for every coding agent, on every machine you&nbsp;own.
-            </h1>
-            <ul className="s-harnesses" aria-label="Works with">
-              {HARNESSES.map((h) => (
-                <li key={h.name}>
-                  <Blobatar name={h.seed} size={20} background={false} aria-hidden="true" />
-                  {h.name}
-                </li>
-              ))}
-              <li className="s-harness-more">and any local ACP agent</li>
-            </ul>
-          </div>
-          <div>
-            <p className="s-lead">
-              rein runs Claude Code, Codex, OpenCode and Antigravity on your workstation, laptop,
-              WSL distro or server. Every thread lands in one place, on your desk and on your phone,
-              and the only thing that asks for you is the thing that needs you.
-            </p>
-            <div className="s-actions">
-              <a
-                className="s-btn s-btn-primary"
-                href={primary.asset ? release.url(primary.asset) : "#download"}
-              >
-                {primary.label}
-              </a>
-              <a className="s-btn s-btn-quiet" href="#demo" data-demo-open>
-                <Play size={14} strokeWidth={2} aria-hidden="true" />
-                Try the live demo
-              </a>
-            </div>
-            <p className="s-hero-meta">
-              <a href="#download">macOS, Windows, Linux and Android</a>
-              <a href={WEB_APP}>Open in browser</a>
-              <a href={RELEASES}>
-                v{release.version} release notes
-                <ArrowUpRight size={12} strokeWidth={2} aria-hidden="true" />
-              </a>
-            </p>
+          <h1 id="hero-title">One inbox for your coding agents.</h1>
+          <p className="s-lead">
+            Run Claude Code, Codex, OpenCode and Antigravity on your own machines. Pick up any
+            thread from your desk or your phone.
+          </p>
+          <div className="s-actions">
+            <a
+              className="s-btn s-btn-primary"
+              href={primary.asset ? release.url(primary.asset) : "#download"}
+            >
+              {primary.label}
+            </a>
+            <a className="s-btn s-btn-quiet" href="#demo" data-demo-open>
+              <Play size={14} strokeWidth={2} aria-hidden="true" />
+              Try the live demo
+            </a>
+            <a className="s-open" href={WEB_APP}>
+              Open in browser <ArrowUpRight size={14} aria-hidden="true" />
+            </a>
           </div>
         </div>
         <ProductFrame theme={theme} />
+        <p className="s-hero-meta">
+          <a href="#download">macOS, Windows, Linux and Android</a>
+          <a href={RELEASES}>
+            v{release.version} release notes{" "}
+            <ArrowUpRight size={12} strokeWidth={2} aria-hidden="true" />
+          </a>
+        </p>
       </div>
     </section>
   );
@@ -106,9 +84,15 @@ function ProductFrame({ theme }: { theme: Theme }) {
     <div className="s-frame-block" id="demo" ref={frameRef}>
       <div className="s-frame-bar">
         <p className="s-frame-caption">
-          {mode === "shot"
-            ? "rein on demo data: a thread waiting for approval, with its changes open."
-            : "The real app on demo data. Click anything; nothing runs and nothing leaves your browser."}
+          {mode === "shot" ? (
+            <>
+              <span className="s-you-mark" aria-hidden="true" />
+              <strong>Blue means you.</strong> Claude Code needs permission to run the test on
+              atlas.
+            </>
+          ) : (
+            "The real app on demo data. Click anything; nothing runs and nothing leaves your browser."
+          )}
         </p>
         <div className="s-seg" role="radiogroup" aria-label="Product view">
           <SegButton active={mode === "shot"} onClick={() => setMode("shot")}>

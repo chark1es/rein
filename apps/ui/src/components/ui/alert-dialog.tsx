@@ -63,7 +63,7 @@ function AlertDialogFooter({ className, ...props }: React.ComponentProps<"div">)
     <div
       data-slot="alert-dialog-footer"
       className={cn(
-        "flex shrink-0 flex-wrap items-center justify-end gap-2 border-t border-border bg-bg-sunk px-5 py-3 [&>button]:min-h-8",
+        "flex shrink-0 flex-wrap items-center justify-end gap-2 border-t border-border px-5 py-3 [&>button]:min-h-8",
         "phone:gap-3 phone:px-4 phone:[&>button]:h-11 phone:[&>button]:flex-1",
         className,
       )}
