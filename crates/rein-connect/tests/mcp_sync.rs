@@ -391,6 +391,17 @@ async fn trust_all(machines: &[&Machine]) {
     }
 }
 
+/// `new` takes `confirmer`, which confirmed it, as its first confirmer and
+/// says at once that it opens its packets (it wakes itself); rein-connect
+/// wakes `confirmer`, which sees the need and seals for it with the sync
+/// that wakes (review round 6: until then `new` opens nobody's).
+async fn takes_first_confirmer(new: &Machine, confirmer: &Machine) {
+    new.sync.sync_now().await;
+    new.sync.sync_now().await;
+    confirmer.sync.sync_now().await;
+    confirmer.sync.sync_now().await;
+}
+
 async fn pool() -> sqlx::PgPool {
     sqlx::PgPool::connect(&database_url()).await.unwrap()
 }
@@ -510,6 +521,7 @@ async fn a_new_machine_gets_its_values_resealed_and_a_revoked_one_loses_them() {
     assert_eq!(c.sync.sync_now().await.waiting, 1);
     confirm(&a, &c).await;
     a.sync.sync_now().await;
+    takes_first_confirmer(&c, &a).await;
     let status = c.sync.sync_now().await;
     assert_eq!(status.waiting, 0, "{status:?}");
     assert_eq!(value_of(&c, "linear").await, Some(token("lin")));
@@ -577,7 +589,7 @@ async fn a_packet_a_machine_does_not_open_never_stands_in_for_one_it_does() {
     confirm(&a, &c).await;
     confirm(&b, &c).await;
     a.sync.sync_now().await;
-    c.sync.sync_now().await;
+    takes_first_confirmer(&c, &a).await;
     c.sync.sync_now().await;
     assert_eq!(value_of(&c, "github").await, Some(token("one")));
 
@@ -603,6 +615,97 @@ async fn a_packet_a_machine_does_not_open_never_stands_in_for_one_it_does() {
         "{status:?}"
     );
     assert_eq!(status.waiting, 0);
+}
+
+/// A daemon socket of `actor`'s on the relay, to see the notices it gets.
+async fn socket(state: &AppState, actor: &Actor) -> rein_connect::relay::outbox::Outbox {
+    let (tx, rx) = rein_connect::relay::outbox(1 << 20, 64);
+    state
+        .relay
+        .register(rein_connect::relay::Peer {
+            device_id: actor.device_id,
+            connection_id: Uuid::now_v7(),
+            announces_hello: false,
+            user_id: actor.user_id,
+            machine_id: None,
+            kind: "daemon".to_string(),
+            tx,
+            connected_at: Utc::now(),
+        })
+        .await;
+    rx
+}
+
+/// Review round 6 (GPT P1, DeepSeek P2): whose packets a machine opens is
+/// exact. A new machine C that said it opens nobody's (nobody confirmed it
+/// yet) gets nothing kept for it; A and B confirm C, B first to push, and
+/// B's packet never stands in for A's: C takes A as its first confirmer,
+/// says so at once, rein-connect wakes A (the other machines) right then,
+/// and A seals for C.
+#[tokio::test]
+#[ignore = "requires REIN_TEST_DATABASE_URL (use ./scripts/test-connect.sh)"]
+async fn an_empty_receive_list_opens_nobody_and_a_new_one_wakes_the_others() {
+    let state = test_state().await;
+    let subject = format!("mcp-{}", Uuid::now_v7());
+    let a = machine(&state, &subject, "desk").await;
+    let b = machine(&state, &subject, "studio").await;
+    trust_all(&[&a, &b]).await;
+    b.hub.upsert(server("github", token("one"))).await.unwrap();
+    b.sync.sync_now().await;
+    a.sync.sync_now().await;
+    let c = machine(&state, &subject, "new-laptop").await;
+    c.sync.sync_now().await;
+    a.sync.sync_now().await;
+    b.sync.sync_now().await;
+    confirm(&a, &c).await;
+    a.sync.sync_now().await;
+    confirm(&b, &c).await;
+    b.sync.sync_now().await;
+    b.sync.sync_now().await;
+    let pool = pool().await;
+    let packets_for_c = |sender: Uuid| {
+        let pool = pool.clone();
+        let recipient = c.api.actor.device_id;
+        async move {
+            sqlx::query_scalar::<_, i64>(
+                "SELECT count(*) FROM mcp_sync_packets
+                  WHERE recipient_device_id = $1 AND sender_device_id = $2",
+            )
+            .bind(recipient)
+            .bind(sender)
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+        }
+    };
+    assert_eq!(packets_for_c(b.api.actor.device_id).await, 0, "C opens nobody's yet");
+
+    // C takes A as its first confirmer, then says it opens A's: A hears of
+    // it at once.
+    let mut a_socket = socket(&state, &a.api.actor).await;
+    c.sync.sync_now().await;
+    while a_socket.try_recv().is_ok() {}
+    c.sync.sync_now().await;
+    let notice = tokio::time::timeout(std::time::Duration::from_secs(3), a_socket.recv())
+        .await
+        .ok()
+        .flatten();
+    assert!(
+        matches!(
+            notice,
+            Some(rein_protocol::RelayServerEvent::SyncChanged {
+                kind: rein_protocol::LibrarySyncKind::Mcp,
+                ..
+            })
+        ),
+        "A was not woken: {notice:?}"
+    );
+    a.sync.sync_now().await;
+    a.sync.sync_now().await;
+    let status = c.sync.sync_now().await;
+    assert_eq!(value_of(&c, "github").await, Some(token("one")), "{status:?}");
+    assert_eq!(packets_for_c(a.api.actor.device_id).await, 1, "from A");
+    assert_eq!(packets_for_c(b.api.actor.device_id).await, 0);
 }
 
 /// Review round 6 (GPT P1): packets follow keys. A packet sealed to a key
@@ -950,6 +1053,7 @@ async fn a_device_waiting_for_approval_is_never_sealed_to() {
     a.sync.sync_now().await;
     confirm(&a, &c).await;
     a.sync.sync_now().await;
+    takes_first_confirmer(&c, &a).await;
     c.sync.sync_now().await;
     assert_eq!(value_of(&c, "github").await, Some(token("a")));
 

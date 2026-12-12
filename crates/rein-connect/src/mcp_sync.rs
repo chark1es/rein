@@ -746,13 +746,15 @@ async fn opens_from(
 
 /// Records whose packets `device` opens, as its pull says: the account's
 /// machines among `senders`, in place of what it said before, each with the
-/// key it has now, under `device`'s own key now (review round 6).
+/// key it has now, under `device`'s own key now (review round 6). Returns
+/// whether that changed what rein-connect keeps for it.
 async fn set_opens(
     tx: &mut Transaction<'_, Postgres>,
     user_id: Uuid,
     device: Uuid,
     senders: &[Uuid],
-) -> Result<()> {
+) -> Result<bool> {
+    let before = receive_list(tx, user_id, device).await?;
     sqlx::query(
         "INSERT INTO mcp_sync_receivers (user_id, device_id, device_key)
          SELECT $1, d.id, d.noise_static_public_key FROM devices d
@@ -780,7 +782,29 @@ async fn set_opens(
     .bind(senders)
     .execute(&mut **tx)
     .await?;
-    Ok(())
+    Ok(receive_list(tx, user_id, device).await? != before)
+}
+
+/// What `device` last said about whose packets it opens: the key it said it
+/// under, and each machine it named with that machine's key then.
+type ReceiveList = Vec<(Option<Vec<u8>>, Option<Uuid>, Option<Vec<u8>>)>;
+
+async fn receive_list(
+    tx: &mut Transaction<'_, Postgres>,
+    user_id: Uuid,
+    device: Uuid,
+) -> Result<ReceiveList> {
+    Ok(sqlx::query_as(
+        "SELECT r.device_key, o.sender_device_id, o.sender_key
+           FROM mcp_sync_receivers r
+           LEFT JOIN mcp_sync_opens o ON o.user_id = r.user_id AND o.device_id = r.device_id
+          WHERE r.user_id = $1 AND r.device_id = $2
+          ORDER BY o.sender_device_id",
+    )
+    .bind(user_id)
+    .bind(device)
+    .fetch_all(&mut **tx)
+    .await?)
 }
 
 /// How long a machine that keeps waiting for values goes between telling the
@@ -880,9 +904,12 @@ pub async fn pull_as(
         return Err(crate::store::library_sync_refused());
     }
     let edits = decide_asked(&mut tx, user_id, &queries).await?;
-    if let Some(opens) = &opens {
-        set_opens(&mut tx, user_id, device_id, opens).await?;
-    }
+    // An empty list is exact too: this machine opens nobody's packets yet.
+    // Only a pull that says nothing (an older daemon) leaves it as it was.
+    let opens_changed = match &opens {
+        Some(opens) => set_opens(&mut tx, user_id, device_id, opens).await?,
+        None => false,
+    };
     // Every sequence up to this one is committed: the clock row is locked
     // from a write's first sequence until it commits. Every read below is
     // bounded by it, so later commits (higher sequences) wait for the next
@@ -970,12 +997,15 @@ pub async fn pull_as(
     // This machine waits for values another machine holds (it is new, or
     // missed a revision): tell the others, so one that holds them seals
     // them for it now rather than at its next timed sync.
+    // Whose packets it opens changed (it was confirmed, took its first
+    // confirmer, or confirmed a machine): a machine it opens now may hold
+    // what it lacks, so the others hear of it now rather than at their next
+    // timed sync (review round 6).
     let own = device_id;
-    if needs
+    let waits = needs
         .iter()
-        .any(|(_, _, _, _, recipient, _)| *recipient == own)
-        && waiting_announce_due(own)
-    {
+        .any(|(_, _, _, _, recipient, _)| *recipient == own);
+    if opens_changed || (waits && waiting_announce_due(own)) {
         announce_library_change(state, user_id, Some(own), LibrarySyncKind::Mcp, None, None);
     }
 

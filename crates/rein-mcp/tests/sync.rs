@@ -8,6 +8,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use chrono::Utc;
@@ -35,8 +36,8 @@ struct Relay {
     packets: BTreeMap<(String, String), (McpSealedPacket, i64)>,
     /// (sender, recipient) -> ("I confirmed you", seq)
     confirmations: BTreeMap<(String, String), (McpSealedConfirmation, i64)>,
-    /// Whose packets each machine opens, as its last pull said; none said
-    /// (or empty) takes any.
+    /// Whose packets each machine opens, as its last pull said; one that
+    /// never said takes any, an empty list none.
     opens: BTreeMap<String, std::collections::BTreeSet<String>>,
     /// Approved daemons: device id -> (name, key).
     devices: BTreeMap<String, (String, [u8; 32])>,
@@ -215,7 +216,7 @@ impl Relay {
     fn opens_from(&self, recipient: &str, sender: &str) -> bool {
         self.opens
             .get(recipient)
-            .is_none_or(|opens| opens.is_empty() || opens.contains(sender))
+            .is_none_or(|opens| opens.contains(sender))
     }
 
     /// The account revokes `device`: it is no longer listed, and every
@@ -1017,6 +1018,13 @@ async fn a_new_machine_gets_no_secrets_until_the_person_confirms_it() {
     confirm(&a, &c).await;
     assert!(a.sync.sync_status().confirm.is_empty());
     a.sync.sync_now().await;
+    // C takes A as its first confirmer and, woken at once, says it opens
+    // A's packets now; rein-connect wakes A, which seals for C (review
+    // round 6: until then C opens nobody's).
+    c.sync.sync_now().await;
+    c.sync.sync_now().await;
+    a.sync.sync_now().await;
+    a.sync.sync_now().await;
     let status = c.sync.sync_now().await;
     assert_eq!(status.waiting, 0, "{status:?}");
     assert!(!status.awaiting_confirmation);
@@ -1236,6 +1244,13 @@ async fn after_its_first_confirmer_a_new_machine_ignores_any_other_naming_it() {
     a.sync.sync_now().await;
     confirm(&a, &c).await;
     a.sync.sync_now().await;
+    // C takes A as its first confirmer and, woken at once, says it opens
+    // A's packets now; rein-connect wakes A, which seals for C (review
+    // round 6: until then C opens nobody's).
+    c.sync.sync_now().await;
+    c.sync.sync_now().await;
+    a.sync.sync_now().await;
+    a.sync.sync_now().await;
     c.sync.sync_now().await;
     assert_eq!(value_of(&c, "linear").await, Some(token("lin")));
 
@@ -1353,10 +1368,12 @@ async fn after_a_confirmation_here_the_first_confirmer_alone_is_not_heard() {
     n.sync.sync_now().await;
     a.sync.sync_now().await;
     confirm(&a, &n).await;
-    for _ in 0..2 {
-        a.sync.sync_now().await;
-        n.sync.sync_now().await;
-    }
+    a.sync.sync_now().await;
+    n.sync.sync_now().await;
+    n.sync.sync_now().await;
+    a.sync.sync_now().await;
+    a.sync.sync_now().await;
+    n.sync.sync_now().await;
     assert_eq!(value_of(&n, "linear").await, Some(token("one")));
 
     // The person confirms another machine on N.
@@ -1385,6 +1402,41 @@ async fn after_a_confirmation_here_the_first_confirmer_alone_is_not_heard() {
     }
     n.sync.sync_now().await;
     assert_eq!(value_of(&n, "linear").await, Some(token("two")));
+}
+
+/// Review round 6 (GPT P1, DeepSeek P2): a new machine that takes its first
+/// confirmer says whose packets it opens at once, with the sync it wakes
+/// right away, not at the next timed sync five minutes later: until it does,
+/// rein-connect keeps nothing for it (an empty list opens nobody's).
+#[tokio::test]
+async fn a_new_machine_says_whose_packets_it_opens_right_after_its_first_confirmer() {
+    let relay = relay();
+    let a = machine(&relay, "dev-a").await;
+    a.hub
+        .upsert(server("linear", "npx", Some(token("lin"))))
+        .await
+        .unwrap();
+    a.sync.sync_now().await;
+    let c = machine(&relay, "dev-c").await;
+    c.sync.sync_now().await;
+    let opens = |relay: &Arc<Mutex<Relay>>| relay.lock().unwrap().opens.get("dev-c").cloned();
+    assert_eq!(opens(&relay), Some(Default::default()), "C opens nobody's yet");
+    a.sync.sync_now().await;
+    confirm(&a, &c).await;
+    a.sync.sync_now().await;
+
+    let running = tokio::spawn(Arc::clone(&c.sync).run());
+    let said = tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            if opens(&relay).is_some_and(|opens| opens.contains("dev-a")) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await;
+    running.abort();
+    assert!(said.is_ok(), "C said it opens A's packets without waiting");
 }
 
 /// Review round 5 (trust simplification): a confirmation is never passed
@@ -1500,6 +1552,13 @@ async fn a_machine_gets_values_through_the_machine_that_confirmed_it() {
     c.sync.sync_now().await;
     a.sync.sync_now().await;
     confirm(&a, &c).await;
+    a.sync.sync_now().await;
+    // C takes A as its first confirmer and, woken at once, says it opens
+    // A's packets now; rein-connect wakes A, which seals for C (review
+    // round 6: until then C opens nobody's).
+    c.sync.sync_now().await;
+    c.sync.sync_now().await;
+    a.sync.sync_now().await;
     a.sync.sync_now().await;
     c.sync.sync_now().await;
     assert_eq!(value_of(&c, "github").await, Some(token("one")));
@@ -2474,8 +2533,14 @@ async fn an_unmet_need_or_a_waiting_machine_does_not_keep_syncing() {
     assert_eq!(relay.lock().unwrap().pulls, pulls + 2);
     assert!(!a.sync.has_unsent().await);
 
-    // Once the person confirms C, A has something to send, and sends it.
+    // Once the person confirms C (and C opens A's packets), A has something
+    // to send, and sends it.
     confirm(&a, &c).await;
+    a.sync.sync_now().await;
+    c.sync.sync_now().await;
+    c.sync.sync_now().await;
+    a.sync.sync_now().await;
+    assert!(a.sync.has_unsent().await, "C opens A's packets now");
     a.sync.sync_now().await;
     c.sync.sync_now().await;
     assert_eq!(value_of(&c, "linear").await, Some(token("lin")));
@@ -2957,6 +3022,9 @@ async fn an_oversized_server_is_held_back_even_with_nobody_to_send_to() {
     c.sync.sync_now().await;
     a.sync.sync_now().await;
     confirm(&a, &c).await;
+    a.sync.sync_now().await;
+    c.sync.sync_now().await;
+    c.sync.sync_now().await;
     a.sync.sync_now().await;
     a.sync.sync_now().await;
     assert!(

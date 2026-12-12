@@ -1879,6 +1879,14 @@ impl McpSync {
             self.store.put_pending(entry).await?;
         }
         let peers = self.take_statements(prepared, &pull.confirmations).await?;
+        // This pull said whose packets this machine opens as it was before
+        // the statements: when that changed (it took its first confirmer),
+        // the next pull says so at once, so rein-connect keeps and asks for
+        // packets from it now rather than at the next timed sync (review
+        // round 6). A confirmation here wakes one the same way.
+        if peers.trust.receives != prepared.peers.trust.receives {
+            self.pull_wake.notify_one();
+        }
         let opened = self.open_packets(prepared, &peers, &pull.packets);
         self.settle(&peers, &opened).await?;
         self.ask_about(prepared, &peers, &pull.needs).await?;

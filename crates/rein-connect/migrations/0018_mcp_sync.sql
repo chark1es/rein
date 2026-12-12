@@ -116,23 +116,27 @@ CREATE TABLE IF NOT EXISTS mcp_sync_opens (
 );
 
 -- Whether `recipient` opens packets `sender` seals, with both machines' keys
--- as they are now. A machine whose current list names nobody (or that never
--- said, an older daemon) takes packets from any machine of the account.
+-- as they are now. Exact (review round 6): a machine that said its list opens
+-- only from the machines on it, and one that said none opens from nobody; a
+-- list said under a key the machine no longer has opens from nobody until it
+-- says it again. Only a machine that never said one (an older daemon) takes
+-- packets from any machine of the account.
 CREATE OR REPLACE FUNCTION mcp_sync_opens_from(p_user UUID, p_recipient UUID, p_sender UUID)
 RETURNS BOOLEAN LANGUAGE sql STABLE AS $$
-    SELECT CASE WHEN EXISTS (
+    SELECT CASE WHEN NOT EXISTS (
+                SELECT 1 FROM mcp_sync_receivers r
+                 WHERE r.user_id = p_user AND r.device_id = p_recipient)
+           THEN true
+           ELSE EXISTS (
                 SELECT 1 FROM mcp_sync_receivers r
                   JOIN devices d ON d.id = r.device_id
                   JOIN mcp_sync_opens o ON o.user_id = r.user_id AND o.device_id = r.device_id
-                 WHERE r.user_id = p_user AND r.device_id = p_recipient
-                   AND r.device_key = d.noise_static_public_key)
-           THEN EXISTS (
-                SELECT 1 FROM mcp_sync_opens o
                   JOIN devices s ON s.id = o.sender_device_id
-                 WHERE o.user_id = p_user AND o.device_id = p_recipient
+                 WHERE r.user_id = p_user AND r.device_id = p_recipient
+                   AND r.device_key = d.noise_static_public_key
                    AND o.sender_device_id = p_sender
                    AND o.sender_key = s.noise_static_public_key)
-           ELSE true END
+           END
 $$;
 
 -- What connect decided for each pushed edit (ADR-136 rule 5): accepted as a

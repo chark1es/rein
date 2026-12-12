@@ -218,8 +218,9 @@ pub struct McpSyncPull {
     /// The machines whose packets this one opens: the ones the person
     /// confirmed here, and its first confirmer. rein-connect stores a packet
     /// for this machine only from one of them, and counts this machine as
-    /// lacking a server's values until one of them sealed them. `None` (an
-    /// older daemon) or empty takes packets from any machine of the account.
+    /// lacking a server's values until one of them sealed them. Empty opens
+    /// nobody's (a machine nobody confirmed yet); only `None` (an older
+    /// daemon) takes packets from any machine of the account.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub opens_from: Option<Vec<String>>,
 }
