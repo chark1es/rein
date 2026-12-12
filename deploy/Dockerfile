@@ -44,8 +44,9 @@ COPY crates/rein-vt/Cargo.toml crates/rein-vt/Cargo.toml
 
 # Pre-build rein-connect's third-party dependencies against empty stubs.
 # Removing the stub workspace artifacts afterwards guarantees Cargo compiles
-# the real sources once copied in below; pruning downloaded `.crate` tarballs
-# keeps the exported BuildKit GHA cache layer small and fast to upload.
+# the real sources once copied in below. Keep the registry's `.crate` archives:
+# Cargo needs them to resolve packages, so deleting them makes the final build
+# download every crate again (checked with `cargo build --offline`).
 RUN for dir in crates/*; do \
       mkdir -p "$dir/src" && : > "$dir/src/lib.rs"; \
     done \
@@ -59,7 +60,6 @@ RUN for dir in crates/*; do \
               target/release/deps/rein_connect* target/release/deps/librein_* \
               target/release/.fingerprint/rein-* \
               target/release/incremental \
-              /usr/local/cargo/registry/cache \
               crates/rein-protocol/src crates/rein-skills/src crates/rein-connect/src
 
 # Copy only the workspace crates rein-connect compiles (protocol, skills, connect).
