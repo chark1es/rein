@@ -103,7 +103,10 @@ pub struct McpService {
     /// The registry itself: MCP sync keeps its tables in the same file.
     sqlite: Arc<SqliteRegistry>,
     /// MCP sync between the account's machines (ADR-136), once started.
-    sync: std::sync::OnceLock<(Arc<rein_mcp::sync::McpSync>, JoinHandle<()>)>,
+    /// Only one start opens and runs it: a concurrent one waits for it
+    /// (review round 8), so no second sync runs detached over the same
+    /// tables.
+    sync: tokio::sync::OnceCell<(Arc<rein_mcp::sync::McpSync>, JoinHandle<()>)>,
 }
 
 impl McpService {
@@ -177,7 +180,7 @@ impl McpService {
             outside: std::sync::OnceLock::new(),
             agent_tools: std::sync::OnceLock::new(),
             sqlite,
-            sync: std::sync::OnceLock::new(),
+            sync: tokio::sync::OnceCell::new(),
         };
         service.start_background();
         Ok(service)
@@ -190,25 +193,22 @@ impl McpService {
         api: Arc<dyn rein_mcp::sync::McpSyncApi>,
         noise_secret: [u8; KEY_LEN],
     ) -> anyhow::Result<Arc<rein_mcp::sync::McpSync>> {
-        if let Some((sync, _)) = self.sync.get() {
-            return Ok(Arc::clone(sync));
-        }
-        let sync = rein_mcp::sync::McpSync::open(
-            Arc::clone(&self.hub),
-            &self.sqlite,
-            Some(api),
-            noise_secret,
-        )
-        .await
-        .map_err(|error| anyhow::anyhow!("open MCP sync: {error}"))?;
-        let task = tokio::spawn(Arc::clone(&sync).run());
-        if self.sync.set((Arc::clone(&sync), task)).is_err() {
-            // Another caller started it meanwhile; theirs runs.
-            if let Some((sync, _)) = self.sync.get() {
-                return Ok(Arc::clone(sync));
-            }
-        }
-        Ok(sync)
+        let (sync, _) = self
+            .sync
+            .get_or_try_init(|| async {
+                let sync = rein_mcp::sync::McpSync::open(
+                    Arc::clone(&self.hub),
+                    &self.sqlite,
+                    Some(api),
+                    noise_secret,
+                )
+                .await
+                .map_err(|error| anyhow::anyhow!("open MCP sync: {error}"))?;
+                let task = tokio::spawn(Arc::clone(&sync).run());
+                anyhow::Ok((sync, task))
+            })
+            .await?;
+        Ok(Arc::clone(sync))
     }
 
     /// MCP sync, once started.
@@ -1359,6 +1359,82 @@ mod tests {
             reply_to_protocol(McpReply::Ack),
             ResponseBody::Ack
         ));
+    }
+
+    /// Signed out for good: sync opens and waits, and never reaches out.
+    struct SignedOut;
+
+    #[async_trait::async_trait]
+    impl rein_mcp::sync::McpSyncApi for SignedOut {
+        fn session(&self) -> Option<String> {
+            None
+        }
+
+        fn account(&self, _session: &str) -> Option<rein_mcp::sync::SyncAccount> {
+            None
+        }
+
+        async fn devices(
+            &self,
+            _session: &str,
+        ) -> Result<Vec<rein_mcp::sync::SyncDevice>, rein_mcp::sync::SyncError> {
+            Err(rein_mcp::sync::SyncError::Off)
+        }
+
+        async fn library_sync(
+            &self,
+            _session: &str,
+        ) -> Result<rein_protocol::library_sync::LibrarySwitch, rein_mcp::sync::SyncError> {
+            Err(rein_mcp::sync::SyncError::Off)
+        }
+
+        async fn push(
+            &self,
+            _session: &str,
+            _request: rein_protocol::McpSyncPush,
+            _revision: Option<i64>,
+        ) -> Result<rein_protocol::McpSyncPushResponse, rein_mcp::sync::SyncError> {
+            Err(rein_mcp::sync::SyncError::Off)
+        }
+
+        async fn pull(
+            &self,
+            _session: &str,
+            _request: rein_protocol::McpSyncPull,
+        ) -> Result<rein_protocol::McpSyncPullResponse, rein_mcp::sync::SyncError> {
+            Err(rein_mcp::sync::SyncError::Off)
+        }
+    }
+
+    /// Review round 8 (DeepSeek P2 mcp.rs:203): two starts at once open
+    /// and run one sync. Before, both opened one and spawned its loop, and
+    /// the loser's loop ran on, detached, over the same tables.
+    #[tokio::test]
+    async fn two_starts_at_once_run_one_sync() {
+        let data = tempfile::tempdir().expect("data dir");
+        let config = Config {
+            data_dir: data.path().to_path_buf(),
+            bind: "127.0.0.1:0".parse().expect("bind"),
+            extra_bind: None,
+            log_level: "off".to_owned(),
+            tailscale: crate::remote::TailscaleMode::Auto,
+            network_access: None,
+            network_port: 0,
+        };
+        let service = McpService::open(&config, HostId::new("host_test"), None, None)
+            .await
+            .expect("service");
+        let api: Arc<dyn rein_mcp::sync::McpSyncApi> = Arc::new(SignedOut);
+        let (first, second) = tokio::join!(
+            service.start_sync(Arc::clone(&api), [7; KEY_LEN]),
+            service.start_sync(Arc::clone(&api), [7; KEY_LEN]),
+        );
+        let (first, second) = (first.expect("first"), second.expect("second"));
+        assert!(Arc::ptr_eq(&first, &second));
+        drop((first, second));
+        // This test's handle and the one sync's: nothing else holds the API.
+        assert_eq!(Arc::strong_count(&api), 2);
+        service.shutdown().await;
     }
 
     #[test]
