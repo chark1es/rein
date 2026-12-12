@@ -9558,7 +9558,11 @@ confirmed on one of the person's computers that already holds them.**
     - **The one exception is the bootstrap.** While a machine has no root at all in the account
       (the person decided nothing on it and it has no bootstrap yet), it takes the first sender
       of a statement naming its own key, opened with that sender's listed key, as its bootstrap
-      identity (`mcp_sync_trust`, level `confirmer`): heard from, never sent to. It is recorded
+      identity (`mcp_sync_trust`, level `confirmer`): heard from, never sent to. Only a direct
+      confirmation counts: the sender confirmed this machine itself (the statement's chain is
+      empty). A vouch passed on rests on machines this one cannot check yet, so it never
+      bootstraps (review round 4: B confirms D, A passes that on naming B, B is revoked before
+      D's first pull; D takes nobody and applies nothing). It is recorded
       once, in the same statement that inserts it only when no trust row exists; from then on
       the exception is closed for that account. A later, different machine naming this one
       counts for nothing unless the chain already trusts it.
@@ -9708,8 +9712,8 @@ took that device as its own bootstrap (below).
   keeps the vouch it takes back in force on that recipient until it arrives.
 - *What remains.*
   - The bootstrap. A computer with no root yet (new to the account, or one that never confirmed
-    anyone and was never confirmed) takes the first machine whose statement names its key as its
-    one bootstrap identity, without checking that machine's key itself. A relay that seals such a
+    anyone and was never confirmed) takes the first machine whose direct statement names its key
+    as its one bootstrap identity, without checking that machine's key itself. A relay that seals such a
     statement from a key of its own before the real one arrives can feed that computer
     definitions and values of its choosing. It still gets nothing from it: that computer sends
     only to computers the person confirms on it. The person sees it: the computer stays

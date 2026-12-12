@@ -129,8 +129,8 @@ pub enum TrustLevel {
     /// Vouched for by a machine this one only receives from: heard from,
     /// never sent to.
     VouchedReceive,
-    /// This machine's bootstrap identity: the first machine whose statement
-    /// named this machine's own key while this machine had no root at all
+    /// This machine's bootstrap identity: the first machine whose direct
+    /// statement (no chain) named this machine's own key while this machine had no root at all
     /// ([`SyncStore::put_bootstrap`]). Heard from, never sent to: this
     /// machine did nothing to check its key, so it gets nothing of this
     /// machine's.
@@ -493,8 +493,8 @@ impl SyncStore {
         sqlx::query(
             "DELETE FROM mcp_sync_state WHERE key NOT IN ('schema', 'account', 'statement_seq')",
         )
-            .execute(&mut *tx)
-            .await?;
+        .execute(&mut *tx)
+        .await?;
         if let Some(session) = session {
             sqlx::query("INSERT INTO mcp_sync_state (key, value) VALUES (?, ?)")
                 .bind(OWNER)

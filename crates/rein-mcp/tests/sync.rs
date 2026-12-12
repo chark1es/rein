@@ -1190,6 +1190,49 @@ async fn after_its_first_confirmer_a_new_machine_ignores_any_other_naming_it() {
     assert_eq!(value_of(&c, "linear").await, Some(token("lin")));
 }
 
+/// Review round 4: only a direct confirmation bootstraps a new machine. B
+/// confirms the new D; A trusts B and passes that on to D, naming B in the
+/// chain. B is revoked before D's first pull, so rein-connect drops B's own
+/// statement and keeps A's. D must not take A as its first confirmer from a
+/// vouch whose chain it cannot check: it trusts nobody and applies nothing.
+/// Before, D took A as its bootstrap and ran A's server.
+#[tokio::test]
+async fn a_vouch_passed_on_never_bootstraps_a_new_machine() {
+    let relay = relay();
+    let a = machine(&relay, "dev-a").await;
+    let b = machine(&relay, "dev-b").await;
+    trust_all(&[&a, &b]).await;
+    a.hub
+        .upsert(server("linear", "npx", Some(token("lin"))))
+        .await
+        .unwrap();
+    a.sync.sync_now().await;
+    b.sync.sync_now().await;
+    let d = machine(&relay, "dev-d").await;
+    confirm(&b, &d).await;
+    for _ in 0..2 {
+        b.sync.sync_now().await;
+        a.sync.sync_now().await;
+    }
+    assert!(
+        relay.lock().unwrap().confirmations.contains_key(&(
+            "dev-a".to_owned(),
+            "dev-d".to_owned(),
+            "dev-d".to_owned()
+        )),
+        "A passed B's confirmation of D on to D"
+    );
+
+    relay.lock().unwrap().revoke("dev-b");
+    let mut status = d.sync.sync_now().await;
+    for _ in 0..2 {
+        status = d.sync.sync_now().await;
+    }
+    assert!(status.awaiting_confirmation, "D trusts nobody: {status:?}");
+    assert!(d.hub.registry().get("linear").await.unwrap().is_none());
+    assert_eq!(value_of(&d, "linear").await, None);
+}
+
 /// A machine the person declined here stays declined: another machine
 /// confirming it and saying so sends it nothing from here.
 #[tokio::test]
@@ -1521,7 +1564,10 @@ async fn an_old_vouch_served_again_after_its_withdrawal_counts_for_nothing() {
         .unwrap();
     d.sync.sync_now().await;
     d.sync.sync_now().await;
-    assert!(!d_sealed_to_c(&relay, "notion"), "the replay changed nothing");
+    assert!(
+        !d_sealed_to_c(&relay, "notion"),
+        "the replay changed nothing"
+    );
 }
 
 /// "Confirm this computer on one of your others" stays until another

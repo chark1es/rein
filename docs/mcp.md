@@ -144,8 +144,8 @@ is not a share.
 - **Whom a computer trusts.** Only computers you confirmed on it, and computers that one of those
   says it confirmed, in a chain back to your own choices on that computer; never a computer just
   because rein-connect lists it. The one exception is a computer that has no such choice yet (a
-  new one): it takes the first computer that *says* it confirmed it as the one it receives from,
-  once, without being able to check that computer's key itself. It sends that computer nothing, but
+  new one): it takes the first computer that *says* it confirmed it itself (a computer passing on
+  another one's confirmation does not count) as the one it receives from, once, without being able to check that computer's key itself. It sends that computer nothing, but
   it takes that computer's definitions and removals, so a rein-connect that sealed such a statement
   before your real computer did could feed the new computer servers of its choosing. You would see
   it: the new computer keeps waiting for the secrets of your real servers, and your other computers

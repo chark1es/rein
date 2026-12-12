@@ -998,9 +998,9 @@ impl McpSync {
     ///
     /// The one exception is the bootstrap: while this machine has no root
     /// at all (the person decided nothing here and no machine was taken as
-    /// its first confirmer yet), the first statement naming this machine's
-    /// own key makes its sender the bootstrap identity, heard from and never
-    /// sent to. That is recorded once; any later machine naming this one
+    /// its first confirmer yet), the first direct statement naming this
+    /// machine's own key (its sender confirmed it, no chain) makes its
+    /// sender the bootstrap identity, heard from and never sent to. That is recorded once; any later machine naming this one
     /// counts for nothing unless the chain already trusts it.
     async fn take_statements(
         &self,
@@ -1016,13 +1016,14 @@ impl McpSync {
             let Some(sender) = prepared.peers.listed.get(&statement.sender_device_id) else {
                 continue;
             };
-            let Some((seq, sealed)) = URL_SAFE_NO_PAD
-                .decode(&statement.sealed)
-                .ok()
-                .and_then(|framed| {
-                    let (seq, sealed) = framed.split_at_checked(8)?;
-                    Some((i64::from_be_bytes(seq.try_into().ok()?), sealed.to_vec()))
-                })
+            let Some((seq, sealed)) =
+                URL_SAFE_NO_PAD
+                    .decode(&statement.sealed)
+                    .ok()
+                    .and_then(|framed| {
+                        let (seq, sealed) = framed.split_at_checked(8)?;
+                        Some((i64::from_be_bytes(seq.try_into().ok()?), sealed.to_vec()))
+                    })
             else {
                 continue;
             };
@@ -1067,9 +1068,13 @@ impl McpSync {
             if !newest || body.withdrawn {
                 continue;
             }
+            // Only a direct confirmation (its sender confirmed this machine
+            // itself, chain length 0) can be the bootstrap: a vouch passed on
+            // rests on machines this one cannot check yet (review round 4).
             if body.subject == *me
                 && body.key == my_key
                 && !body.receive_only
+                && body.chain.is_empty()
                 && statement.sender_device_id != *me
                 && self
                     .store

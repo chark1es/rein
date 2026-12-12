@@ -17,7 +17,8 @@ All notable changes to rein are recorded here. The format follows
   values arrive, it lists the server as **Waiting for secrets** and does not run it. A computer
   trusts another only because you confirmed it there or because a computer it already trusts says
   so; a computer rein-connect adds on its own gets nothing. The exception is a brand-new computer:
-  it takes the first computer that *says* it confirmed it as the one it hears from. It sends that
+  it takes the first computer that *says* it confirmed it itself (not one passing on another's
+  confirmation) as the one it hears from. It sends that
   computer nothing, but takes its definitions and removals, so a rein-connect that got there first
   could feed it servers (and your computers that send to it would hear from that source too); it
   would keep waiting for your real servers' secrets while your other computers keep asking to
