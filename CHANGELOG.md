@@ -3,10 +3,18 @@
 All notable changes to rein are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses semantic versioning.
 
-## Unreleased
+## 2.6.0 — 2026-12-12
+
+One sidebar now groups projects by repository across your computers. Skills and MCP servers
+sync within seconds, and you choose which computers can share encrypted MCP secrets. You can
+rewrite a draft before sending it and drag the desktop window again on Windows and macOS.
 
 ### Added
 
+- **Enhance a draft before sending it.** Use the wand in a new thread or a reply to rewrite the
+  text. Review the result, edit it or undo the rewrite. If you keep typing while the model works,
+  your edits win. Choose the model and customize the template in **Settings → Chat → Prompt
+  enhancement**. The request leaves out attachments and chat history.
 - **MCP servers sync between your computers, secrets included.** With Settings → Account → **Sync
   skills and MCP servers** on, a server you add, change, switch on or off, or remove on one
   computer shows up on your others within seconds. Its tokens and other secret values are
@@ -68,6 +76,8 @@ All notable changes to rein are recorded here. The format follows
 
 ### Changed
 
+- **Threads, dialogs and settings are easier to read on desktop and phone.** Approval buttons
+  stay visible on smaller screens, and the start screen has a single project picker.
 - **Every computer's projects in one sidebar, like T3 Code.** With several computers connected,
   the sidebar and the phone's inbox list all their projects, not only the one in use, and a
   repository you have on two computers is one project whose threads say which computer they are
@@ -185,11 +195,11 @@ All notable changes to rein are recorded here. The format follows
   imported and sent to your other computers without the bit. rein now matches the folder to the
   version it holds, the bit aside.
 
-### Needs
+### Upgrading rein-connect
 
-- The relay change needs the next release deployed to rein-connect before computers get the
-  instant notices and the switch. Until then they sync every five minutes, as before, and on/off
-  choices wait on each computer and go out once the updated relay answers.
+- If you self-host, upgrade rein-connect to 2.6.0 for MCP server sync, instant skill updates and
+  the account sync switch. Until then, skills sync every five minutes and each computer keeps
+  its on/off changes until the updated relay is available.
 
 ## 2.5.0 — 2026-12-10
 

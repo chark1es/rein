@@ -2626,7 +2626,7 @@ class MockDaemon {
         this.ok(frame.id, {
           type: "hello",
           protocol_version: 1,
-          server_version: "2.5.0-mock",
+          server_version: "2.6.0-mock",
           device_id: "mock-device",
           daemon_machine_id: this.computer?.machineId ?? null,
           local_host: this.computer?.host ?? "atlas",
