@@ -353,6 +353,10 @@ struct Api {
     /// relay takes it only when the test lands it ([`Api::land_held`]).
     hold_push: std::sync::atomic::AtomicBool,
     held: Mutex<Option<McpSyncPush>>,
+    /// Pushes this machine sent.
+    pushes_sent: std::sync::atomic::AtomicU32,
+    /// The push with this number (from 1) never reaches the relay.
+    fail_push: std::sync::atomic::AtomicU32,
 }
 
 impl Api {
@@ -443,6 +447,13 @@ impl McpSyncApi for Api {
         {
             *self.held.lock().unwrap() = Some(request);
             return Err(SyncError::Failed("the request timed out".into()));
+        }
+        let sent = self
+            .pushes_sent
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+            + 1;
+        if self.fail_push.load(std::sync::atomic::Ordering::SeqCst) == sent {
+            return Err(SyncError::Failed("the connection dropped".into()));
         }
         let answer = {
             let relay = self.relay();
@@ -624,6 +635,8 @@ async fn machine_with(
         lose_answer: std::sync::atomic::AtomicBool::new(false),
         hold_push: std::sync::atomic::AtomicBool::new(false),
         held: Mutex::new(None),
+        pushes_sent: std::sync::atomic::AtomicU32::new(0),
+        fail_push: std::sync::atomic::AtomicU32::new(0),
     });
     let sync = McpSync::open(
         Arc::clone(&hub),
@@ -2526,6 +2539,75 @@ async fn a_change_runs_even_when_its_old_values_cannot_be_deleted_yet() {
     b.sync.sync_now().await;
     assert!(!b.secrets.values().contains(&token("one")), "deleted later");
     assert_eq!(b.secrets.values(), vec![token("two")]);
+}
+
+/// Review round 6 (GPT P1 sync.rs:469): a server whose values are near the
+/// limit, sealed to many machines, is more than one request: its definition
+/// goes first and its packets in the pushes after it, each within the
+/// relay's limit. When a later push fails, what the earlier ones carried
+/// stays recorded (the definition is not sent again) and the machines still
+/// lacking the values get them as needs.
+#[tokio::test]
+async fn a_server_sealed_to_many_machines_goes_out_in_several_pushes() {
+    let relay = relay();
+    relay.lock().unwrap().max_body = Some(rein_mcp::sync::MAX_PUSH_BYTES);
+    let a = machine(&relay, "dev-a").await;
+    let machines: Vec<String> = (0..80).map(|n| format!("dev-{n:02}")).collect();
+    for id in &machines {
+        let public = rein_mcp::seal::public_key(&key());
+        relay
+            .lock()
+            .unwrap()
+            .devices
+            .insert(id.clone(), (format!("{id} laptop"), public));
+        a.hub
+            .handle_request(rein_protocol::McpRequest::ConfirmSyncMachine {
+                device_id: id.clone(),
+                fingerprint: rein_protocol::mcp_sync::fingerprint(&public),
+                send: true,
+            })
+            .await
+            .unwrap();
+    }
+    a.hub
+        .upsert(server(
+            "big",
+            "npx",
+            Some(format!("tok-big-{}", "q9".repeat(22_000))),
+        ))
+        .await
+        .unwrap();
+    let id = a.hub.registry().get("big").await.unwrap().unwrap().id;
+    a.api
+        .fail_push
+        .store(2, std::sync::atomic::Ordering::SeqCst);
+    a.sync.sync_now().await;
+    let sealed_to = |relay: &Arc<Mutex<Relay>>| {
+        relay
+            .lock()
+            .unwrap()
+            .packets
+            .keys()
+            .filter(|(server, _)| *server == id)
+            .count()
+    };
+    let first = sealed_to(&relay);
+    assert!(
+        relay.lock().unwrap().entries.contains_key(&id),
+        "the definition went in the first push"
+    );
+    assert!(first > 0 && first < machines.len(), "{first} packets so far");
+
+    for _ in 0..3 {
+        a.sync.sync_now().await;
+    }
+    assert_eq!(sealed_to(&relay), machines.len(), "every machine has it");
+    let relay = relay.lock().unwrap();
+    assert_eq!(
+        relay.acks.iter().filter(|ack| ack.server_id == id).count(),
+        1,
+        "the definition went once"
+    );
 }
 
 #[tokio::test]

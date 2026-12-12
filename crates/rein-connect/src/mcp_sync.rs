@@ -21,7 +21,8 @@ use chrono::{DateTime, Utc};
 use rein_protocol::{
     LibrarySyncKind, McpEditDecision, McpEditQuery, McpPacketNeed, McpSealedConfirmation,
     McpSealedPacket, McpSyncAck, McpSyncDefinition, McpSyncEntry, McpSyncPull, McpSyncPullResponse,
-    McpSyncPush, McpSyncPushResponse, McpSyncRefusal, mcp_sync::MAX_EDIT_QUERIES,
+    McpSyncPush, McpSyncPushResponse, McpSyncRefusal,
+    mcp_sync::{MAX_CONFIRMATIONS, MAX_EDIT_QUERIES},
 };
 use sqlx::{FromRow, Postgres, Transaction};
 use uuid::Uuid;
@@ -39,8 +40,6 @@ const MAX_PACKET: usize = 96 * 1024;
 /// The longest sealed confirmation statement connect stores: one names a
 /// single key (ADR-136).
 const MAX_CONFIRMATION: usize = 1024;
-/// How many confirmation statements one push may carry.
-const MAX_CONFIRMATIONS: usize = 1024;
 /// How long connect keeps what it decided for an edit, in days.
 const EDIT_DECISIONS_KEPT_DAYS: i32 = 30;
 

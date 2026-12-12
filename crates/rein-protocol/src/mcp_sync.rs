@@ -228,6 +228,9 @@ pub struct McpSyncPull {
 /// How many machines [`McpSyncPull::opens_from`] may name.
 pub const MAX_OPENS_FROM: usize = 1024;
 
+/// How many confirmation statements one [`McpSyncPush`] may carry.
+pub const MAX_CONFIRMATIONS: usize = 1024;
+
 /// How many edits one pull may ask about ([`McpSyncPull::edits`]).
 pub const MAX_EDIT_QUERIES: usize = 1024;
 

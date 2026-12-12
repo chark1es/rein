@@ -77,10 +77,11 @@ pub const SYNC_PERIOD: Duration = Duration::from_secs(5 * 60);
 pub const SYNC_FIRST_BACKOFF: Duration = Duration::from_secs(30);
 /// Longest wait between retries while offline.
 pub const SYNC_MAX_BACKOFF: Duration = Duration::from_secs(10 * 60);
-/// The most one push carries, well under rein-connect's request body limit
-/// (16 MiB): more goes out as several pushes, each answered on its own
-/// (review round 5). A single server's definition and packets always travel
-/// together.
+/// The largest request body one push carries, well under rein-connect's
+/// request body limit (16 MiB): more goes out as several pushes, each
+/// answered on its own (review round 5). A server sealed to many machines is
+/// split too: its definition first, its packets in the pushes after it
+/// (review round 6).
 pub const MAX_PUSH_BYTES: usize = 4 * 1024 * 1024;
 
 /// Why a sync step failed.
@@ -438,9 +439,15 @@ struct Batch {
     told: Vec<(String, String)>,
 }
 
-/// Splits what a sync sends into pushes of at most [`MAX_PUSH_BYTES`]: each
-/// server's definition and packets together, the statements with the
-/// first. A server too large for a push of its own still goes alone.
+/// Splits what a sync sends into pushes whose request body is at most
+/// [`MAX_PUSH_BYTES`] (review round 6: the request is bounded, not the
+/// server): the statements first, at most
+/// [`rein_protocol::mcp_sync::MAX_CONFIRMATIONS`] a push, then each server's
+/// definition followed by its packets. Packets that do not fit go in the
+/// next push, after the one carrying their definition: rein-connect stores a
+/// packet only for a definition it holds, and [`exchange`] leaves them out
+/// once that definition is refused. Only an element larger than a push on
+/// its own goes alone.
 fn batches(
     entries: &[McpSyncEntry],
     packets: Vec<McpSealedPacket>,
@@ -448,67 +455,42 @@ fn batches(
     confirmations: Vec<McpSealedConfirmation>,
     told: Vec<(String, String)>,
 ) -> Result<Vec<Batch>, SyncError> {
-    let mut by_server: BTreeMap<&str, (Vec<McpSyncEntry>, Vec<McpSealedPacket>)> = BTreeMap::new();
+    let mut by_server: BTreeMap<String, (Vec<McpSyncEntry>, Vec<McpSealedPacket>)> =
+        BTreeMap::new();
     for entry in entries {
         by_server
-            .entry(entry.server_id.as_str())
+            .entry(entry.server_id.clone())
             .or_default()
             .0
             .push(entry.clone());
     }
-    let mut loose = Vec::new();
     for packet in packets {
-        match by_server.get_mut(packet.server_id.as_str()) {
-            Some(group) => group.1.push(packet),
-            None => loose.push(packet),
-        }
-    }
-    let mut groups: Vec<(Vec<McpSyncEntry>, Vec<McpSealedPacket>)> =
-        by_server.into_values().collect();
-    let mut by_need: BTreeMap<String, Vec<McpSealedPacket>> = BTreeMap::new();
-    for packet in loose {
-        by_need
+        by_server
             .entry(packet.server_id.clone())
             .or_default()
+            .1
             .push(packet);
     }
-    groups.extend(by_need.into_values().map(|packets| (Vec::new(), packets)));
-    let first = Batch {
-        sealed_needs: BTreeSet::new(),
-        told,
-        push: McpSyncPush {
-            entries: Vec::new(),
-            packets: Vec::new(),
-            confirmations,
-        },
+    let mut packer = Packer {
+        out: Vec::new(),
+        size: 0,
+        empty: serde_json::to_vec(&McpSyncPush::default())?.len(),
     };
-    let mut size = serde_json::to_vec(&first.push)?.len();
-    let mut out = vec![first];
-    for (entries, packets) in groups {
-        let weight = entries
-            .iter()
-            .map(|entry| serde_json::to_vec(entry).map(|bytes| bytes.len()))
-            .chain(
-                packets
-                    .iter()
-                    .map(|packet| serde_json::to_vec(packet).map(|bytes| bytes.len())),
-            )
-            .sum::<Result<usize, _>>()?;
-        let batch = out.last_mut().expect("one batch at least");
-        let empty = batch.push.entries.is_empty()
-            && batch.push.packets.is_empty()
-            && batch.push.confirmations.is_empty();
-        if !empty && size + weight > MAX_PUSH_BYTES {
-            out.push(Batch {
-                push: McpSyncPush::default(),
-                sealed_needs: BTreeSet::new(),
-                told: Vec::new(),
-            });
-            size = 0;
+    for (confirmation, told) in confirmations.into_iter().zip(told) {
+        let full = packer.out.last().is_some_and(|batch| {
+            batch.push.confirmations.len() >= rein_protocol::mcp_sync::MAX_CONFIRMATIONS
+        });
+        let batch = packer.place(weight(&confirmation)?, full);
+        batch.push.confirmations.push(confirmation);
+        batch.told.push(told);
+    }
+    for (entries, packets) in by_server.into_values() {
+        for entry in entries {
+            let batch = packer.place(weight(&entry)?, false);
+            batch.push.entries.push(entry);
         }
-        let batch = out.last_mut().expect("one batch at least");
-        size += weight;
-        for packet in &packets {
+        for packet in packets {
+            let batch = packer.place(weight(&packet)?, false);
             let key = (
                 packet.server_id.clone(),
                 packet.recipient_device_id.clone(),
@@ -518,16 +500,43 @@ fn batches(
             if sealed_needs.contains(&key) {
                 batch.sealed_needs.insert(key);
             }
+            batch.push.packets.push(packet);
         }
-        batch.push.entries.extend(entries);
-        batch.push.packets.extend(packets);
     }
-    out.retain(|batch| {
-        !(batch.push.entries.is_empty()
-            && batch.push.packets.is_empty()
-            && batch.push.confirmations.is_empty())
-    });
-    Ok(out)
+    Ok(packer.out)
+}
+
+/// The bytes one element adds to a push's body: its JSON and a comma.
+fn weight(element: &impl Serialize) -> Result<usize, SyncError> {
+    Ok(serde_json::to_vec(element)?.len() + 1)
+}
+
+/// Fills pushes one element at a time ([`batches`]).
+struct Packer {
+    out: Vec<Batch>,
+    /// The body size of the last push so far.
+    size: usize,
+    /// The body size of a push with nothing in it.
+    empty: usize,
+}
+
+impl Packer {
+    /// The push an element of `weight` bytes goes in: the last one, unless
+    /// that would take it over [`MAX_PUSH_BYTES`] (or `full` says it holds
+    /// as many of its kind as a push may), when a new one starts.
+    fn place(&mut self, weight: usize, full: bool) -> &mut Batch {
+        let fits = self.size + weight <= MAX_PUSH_BYTES;
+        if self.out.is_empty() || full || !fits {
+            self.out.push(Batch {
+                push: McpSyncPush::default(),
+                sealed_needs: BTreeSet::new(),
+                told: Vec::new(),
+            });
+            self.size = self.empty;
+        }
+        self.size += weight;
+        self.out.last_mut().expect("a push was just started")
+    }
 }
 
 /// What came back.
@@ -2930,13 +2939,36 @@ async fn exchange(
     };
     let mut pushes = Vec::new();
     let mut stopped = None;
+    // Definitions rein-connect refused: their packets in a later push would
+    // only be dropped there (review round 6).
+    let mut refused: BTreeSet<(String, i64, String)> = BTreeSet::new();
     for (index, batch) in prepared.batches.iter().enumerate() {
+        let mut push = batch.push.clone();
+        push.packets.retain(|packet| {
+            !refused.contains(&(
+                packet.server_id.clone(),
+                packet.revision,
+                packet.edit_id.clone(),
+            ))
+        });
+        if push.entries.is_empty() && push.packets.is_empty() && push.confirmations.is_empty() {
+            continue;
+        }
         let pushed = match go() {
-            Ok(()) => api.push(session, batch.push.clone(), revision).await,
+            Ok(()) => api.push(session, push, revision).await,
             Err(error) => Err(error),
         };
         match pushed {
-            Ok(answer) => pushes.push((index, answer)),
+            Ok(answer) => {
+                refused.extend(
+                    answer
+                        .acks
+                        .iter()
+                        .filter(|ack| !ack.accepted)
+                        .map(|ack| (ack.server_id.clone(), ack.revision, ack.edit_id.clone())),
+                );
+                pushes.push((index, answer));
+            }
             Err(error) => {
                 stopped = Some(error);
                 break;
@@ -3191,6 +3223,83 @@ mod tests {
     /// Review round 4: with more unanswered edits than one pull may ask
     /// about, successive pulls move on and wrap round, so every edit is
     /// asked about; none is left out for good.
+    /// Review round 6 (GPT P1 sync.rs:469): every push fits, however many
+    /// machines one server is sealed to and however many statements go out:
+    /// the definition goes first, its packets in the pushes after it.
+    #[test]
+    fn every_push_fits_however_many_machines_a_server_is_sealed_to() {
+        let entry = McpSyncEntry {
+            server_id: "srv".into(),
+            name: String::new(),
+            revision: 2,
+            version: version_of("srv", None),
+            edit_id: "edit".into(),
+            definition: None,
+            deleted: true,
+            updated_at: Utc::now(),
+            updated_by: None,
+        };
+        let sealed = "A".repeat(seal::MAX_PLAINTEXT + 4096);
+        let packets: Vec<McpSealedPacket> = (0..100)
+            .map(|n| McpSealedPacket {
+                server_id: "srv".into(),
+                revision: 2,
+                version: entry.version.clone(),
+                edit_id: "edit".into(),
+                recipient_device_id: format!("dev-{n:03}"),
+                recipient_key: None,
+                sender_device_id: String::new(),
+                sealed: sealed.clone(),
+            })
+            .collect();
+        let statements = rein_protocol::mcp_sync::MAX_CONFIRMATIONS + 500;
+        let confirmations: Vec<McpSealedConfirmation> = (0..statements)
+            .map(|n| McpSealedConfirmation {
+                recipient_device_id: format!("dev-{n:04}"),
+                sender_device_id: String::new(),
+                sealed: "B".repeat(200),
+            })
+            .collect();
+        let told: Vec<(String, String)> = (0..statements)
+            .map(|n| (format!("dev-{n:04}"), "key".to_owned()))
+            .collect();
+        let out = batches(
+            std::slice::from_ref(&entry),
+            packets,
+            &BTreeSet::new(),
+            confirmations,
+            told,
+        )
+        .unwrap();
+        assert!(out.len() > 2, "{} pushes", out.len());
+        for batch in &out {
+            let body = serde_json::to_vec(&batch.push).unwrap().len();
+            assert!(body <= MAX_PUSH_BYTES, "a push of {body} bytes");
+            assert!(batch.push.confirmations.len() <= rein_protocol::mcp_sync::MAX_CONFIRMATIONS);
+            let said: Vec<&str> = batch
+                .push
+                .confirmations
+                .iter()
+                .map(|confirmation| confirmation.recipient_device_id.as_str())
+                .collect();
+            let marked: Vec<&str> = batch.told.iter().map(|(device, _)| device.as_str()).collect();
+            assert_eq!(said, marked, "told with the push that carries it");
+        }
+        let with_entry = out
+            .iter()
+            .position(|batch| !batch.push.entries.is_empty())
+            .unwrap();
+        let first_packet = out
+            .iter()
+            .position(|batch| !batch.push.packets.is_empty())
+            .unwrap();
+        assert!(with_entry <= first_packet, "the definition goes first");
+        let count = |of: fn(&Batch) -> usize| out.iter().map(of).sum::<usize>();
+        assert_eq!(count(|batch| batch.push.packets.len()), 100);
+        assert_eq!(count(|batch| batch.push.entries.len()), 1);
+        assert_eq!(count(|batch| batch.push.confirmations.len()), statements);
+    }
+
     #[test]
     fn every_unanswered_edit_is_asked_about_in_turn() {
         let all: Vec<McpEditQuery> = (0..3 * MAX_EDIT_QUERIES + 500)
