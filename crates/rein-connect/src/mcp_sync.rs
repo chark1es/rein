@@ -55,7 +55,6 @@ struct EntryRow {
     ciphertext: Vec<u8>,
     updated_at: DateTime<Utc>,
     updated_by_device: Option<Uuid>,
-    sync_seq: i64,
 }
 
 #[derive(FromRow)]
@@ -64,7 +63,6 @@ struct ConfirmationRow {
     recipient_device_id: Uuid,
     subject_device_id: Uuid,
     sealed: Vec<u8>,
-    sync_seq: i64,
 }
 
 #[derive(FromRow)]
@@ -76,7 +74,6 @@ struct PacketRow {
     version: String,
     edit_id: String,
     sealed: Vec<u8>,
-    sync_seq: i64,
 }
 
 fn definition_aad(user_id: Uuid, server_id: &str, revision: i64, version: &str) -> Vec<u8> {
@@ -598,7 +595,38 @@ pub(crate) async fn pull(
     require_daemon(&authed)?;
     require_enabled_daemon(&state, &authed).await?;
     require_library_sync(&authed, None)?;
-    let user_id = authed.user.id;
+    pull_as(
+        &state,
+        authed.user.id,
+        authed.device.id,
+        request,
+        std::future::ready(()),
+    )
+    .await
+    .map(Json)
+}
+
+/// The pull for an authenticated daemon `device_id` of `user_id`.
+///
+/// Every cursor-bearing read (definitions, packets, statements) is bounded
+/// by the account's clock read first, and the cursor it answers is that
+/// clock (ADR-136, review round 2): every sequence up to it was committed
+/// before the read, and anything committed later has a higher one and comes
+/// with the next pull. Without the bound, each read saw whatever had
+/// committed by the time it ran, so a push landing between the definitions
+/// read and the packets read could move the cursor past a definition this
+/// answer left out, for good.
+///
+/// `between` runs after the definitions are read and before the rest: tests
+/// commit a push there. The route passes a future that does nothing.
+#[doc(hidden)]
+pub async fn pull_as(
+    state: &AppState,
+    user_id: Uuid,
+    device_id: Uuid,
+    request: McpSyncPull,
+    between: impl std::future::Future<Output = ()>,
+) -> Result<McpSyncPullResponse> {
     let since = request
         .since
         .as_deref()
@@ -616,50 +644,58 @@ pub(crate) async fn pull(
     if !on {
         return Err(crate::store::library_sync_refused());
     }
-    // Every sequence up to this one is committed and visible below: the
-    // clock row is locked until each write commits.
-    let clock_seq: Option<i64> =
+    // Every sequence up to this one is committed: the clock row is locked
+    // from a write's first sequence until it commits. Every read below is
+    // bounded by it, so later commits (higher sequences) wait for the next
+    // pull rather than slipping into one read and not another.
+    let clock_seq: i64 =
         sqlx::query_scalar("SELECT last_seq FROM mcp_sync_clock WHERE user_id = $1")
             .bind(user_id)
             .fetch_optional(&mut *tx)
-            .await?;
+            .await?
+            .unwrap_or(0);
     let rows = sqlx::query_as::<_, EntryRow>(
         "SELECT server_id, name, revision, version, edit_id, deleted, dek_nonce, wrapped_dek,
-                nonce, ciphertext, updated_at, updated_by_device, sync_seq
+                nonce, ciphertext, updated_at, updated_by_device
            FROM mcp_sync_entries
-          WHERE user_id = $1 AND ($2::bigint IS NULL OR sync_seq > $2)
+          WHERE user_id = $1 AND ($2::bigint IS NULL OR sync_seq > $2) AND sync_seq <= $3
           ORDER BY sync_seq",
     )
     .bind(user_id)
     .bind(since)
+    .bind(clock_seq)
     .fetch_all(&mut *tx)
     .await?;
+    between.await;
     let packets = sqlx::query_as::<_, PacketRow>(
         "SELECT p.server_id, p.recipient_device_id, p.sender_device_id, p.revision, p.version,
-                p.edit_id, p.sealed, p.sync_seq
+                p.edit_id, p.sealed
            FROM mcp_sync_packets p
            JOIN mcp_sync_entries e ON e.user_id = p.user_id AND e.server_id = p.server_id
           WHERE p.user_id = $1 AND p.recipient_device_id = $2
             AND p.revision = e.revision AND p.edit_id = e.edit_id
+            AND p.sync_seq <= $5
             AND ($3::bigint IS NULL OR p.sync_seq > $3 OR p.server_id = ANY($4))
           ORDER BY p.sync_seq",
     )
     .bind(user_id)
-    .bind(authed.device.id)
+    .bind(device_id)
     .bind(since)
     .bind(&waiting)
+    .bind(clock_seq)
     .fetch_all(&mut *tx)
     .await?;
     let confirmations = sqlx::query_as::<_, ConfirmationRow>(
-        "SELECT sender_device_id, recipient_device_id, subject_device_id, sealed, sync_seq
+        "SELECT sender_device_id, recipient_device_id, subject_device_id, sealed
            FROM mcp_sync_confirmations
           WHERE user_id = $1 AND recipient_device_id = $2
-            AND ($3::bigint IS NULL OR sync_seq > $3)
+            AND ($3::bigint IS NULL OR sync_seq > $3) AND sync_seq <= $4
           ORDER BY sync_seq",
     )
     .bind(user_id)
-    .bind(authed.device.id)
+    .bind(device_id)
     .bind(since)
+    .bind(clock_seq)
     .fetch_all(&mut *tx)
     .await?;
     let needs = sqlx::query_as::<_, (String, i64, String, String, Uuid)>(
@@ -684,27 +720,18 @@ pub(crate) async fn pull(
     // This machine waits for values another machine holds (it is new, or
     // missed a revision): tell the others, so one that holds them seals
     // them for it now rather than at its next timed sync.
-    let own = authed.device.id;
+    let own = device_id;
     if needs
         .iter()
         .any(|(_, _, _, _, recipient)| *recipient == own)
         && waiting_announce_due(own)
     {
-        announce_library_change(&state, user_id, Some(own), LibrarySyncKind::Mcp, None, None);
+        announce_library_change(state, user_id, Some(own), LibrarySyncKind::Mcp, None, None);
     }
 
-    let cursor = rows
-        .iter()
-        .map(|row| row.sync_seq)
-        .chain(packets.iter().map(|packet| packet.sync_seq))
-        .chain(
-            confirmations
-                .iter()
-                .map(|confirmation| confirmation.sync_seq),
-        )
-        .chain(clock_seq)
-        .chain(since)
-        .max();
+    // The clock read first: never past a sequence a read above could not
+    // see. `since` may be ahead of a fresh account's clock (0).
+    let cursor = Some(since.map_or(clock_seq, |since| since.max(clock_seq)));
     let mut entries = Vec::with_capacity(rows.len());
     for row in rows {
         let sealed = SealedSecret {
@@ -731,7 +758,7 @@ pub(crate) async fn pull(
             updated_by: row.updated_by_device.map(|device| device.to_string()),
         });
     }
-    Ok(Json(McpSyncPullResponse {
+    Ok(McpSyncPullResponse {
         entries,
         packets: packets
             .into_iter()
@@ -772,7 +799,7 @@ pub(crate) async fn pull(
             library_sync: true,
             revision: switch_revision,
         }),
-    }))
+    })
 }
 
 #[cfg(test)]

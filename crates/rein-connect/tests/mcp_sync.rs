@@ -838,3 +838,64 @@ async fn a_device_waiting_for_approval_is_never_sealed_to() {
         .unwrap();
     assert_eq!(statements(c.api.actor.device_id).await, 0);
 }
+
+/// Review round 2: a pull's cursor never moves past a definition it left
+/// out. A push commits after the pull read the definitions and before it
+/// read the packets (the definitions are out of the answer, the push's
+/// packet would be in it); the answer's cursor still stops short of both,
+/// so the next pull brings the definition.
+#[tokio::test]
+#[ignore = "requires REIN_TEST_DATABASE_URL (use ./scripts/test-connect.sh)"]
+async fn a_push_between_a_pulls_reads_is_never_skipped() {
+    let state = test_state().await;
+    let subject = format!("mcp-{}", Uuid::now_v7());
+    let a = machine(&state, &subject, "desk").await;
+    let b = machine(&state, &subject, "laptop").await;
+    trust_all(&[&a, &b]).await;
+    a.hub.upsert(server("github", token("a"))).await.unwrap();
+    a.sync.sync_now().await;
+    b.sync.sync_now().await;
+
+    let user = b.api.actor.user_id;
+    let device = b.api.actor.device_id;
+    let pull = |since: Option<String>| McpSyncPull {
+        since,
+        waiting: Vec::new(),
+    };
+    let first = rein_connect::mcp_sync::pull_as(&state, user, device, pull(None), async {})
+        .await
+        .unwrap();
+    a.hub.upsert(server("linear", token("l"))).await.unwrap();
+    let raced =
+        rein_connect::mcp_sync::pull_as(&state, user, device, pull(first.etag.clone()), async {
+            a.sync.sync_now().await;
+        })
+        .await
+        .unwrap();
+    let next =
+        rein_connect::mcp_sync::pull_as(&state, user, device, pull(raced.etag.clone()), async {})
+            .await
+            .unwrap();
+    let linear = raced
+        .entries
+        .iter()
+        .chain(&next.entries)
+        .find(|entry| entry.name == "linear");
+    let Some(linear) = linear else {
+        panic!(
+            "the definition was skipped: {:?} then {:?}",
+            raced.entries, next.entries
+        );
+    };
+    // Its packet comes with it, in the same answer or the next.
+    assert!(
+        raced
+            .packets
+            .iter()
+            .chain(&next.packets)
+            .any(|packet| packet.server_id == linear.server_id)
+    );
+    // And the daemon ends with it.
+    b.sync.sync_now().await;
+    assert_eq!(value_of(&b, "linear").await, Some(token("l")));
+}
