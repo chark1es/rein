@@ -75,8 +75,9 @@ CREATE INDEX IF NOT EXISTS mcp_sync_packets_recipient_idx
 
 -- "I confirmed your key": a statement one machine seals to another of the
 -- account's machines that the person confirmed on it, about that machine
--- alone; a brand-new machine takes the first one as the machine it hears
--- from (ADR-136). One per (sender, recipient), never passed on. Connect
+-- alone. It grants nothing: its recipient only asks the person whether to
+-- accept the sender too (ADR-136, review round 7: confirmation on both
+-- sides). One per (sender, recipient), never passed on. Connect
 -- cannot read or forge one; it deletes those to or from a revoked machine
 -- in the revocation's transaction.
 CREATE TABLE IF NOT EXISTS mcp_sync_confirmations (
@@ -92,7 +93,7 @@ CREATE INDEX IF NOT EXISTS mcp_sync_confirmations_recipient_idx
     ON mcp_sync_confirmations (recipient_device_id, sync_seq);
 
 -- Whose packets each machine opens, as its last pull said (the machines the
--- person confirmed on it, and its first confirmer). A packet for a machine
+-- person confirmed on it). A packet for a machine
 -- is stored only from one of them, and a machine lacks a server's values
 -- until one of them sealed them, so a packet it cannot open never stands in
 -- for one it can. Only whom packets are kept from depends on it: a machine

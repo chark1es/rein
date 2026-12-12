@@ -14,11 +14,12 @@
 //!   local change is still out, or its name is still taken here.
 //! - `mcp_sync_conflicts`: what waits for the person, per account.
 //! - `mcp_sync_trust`: the machines the person confirmed or declined here,
-//!   per account, and whether rein-connect took this machine's "I confirmed
-//!   you" for each confirmed one (`told`).
+//!   per account, each for one key, and the key of this machine's own that
+//!   rein-connect took its "I confirmed you" under (`told`).
 //! - `mcp_sync_confirmers`: the machines that said they confirmed this one
-//!   (a direct statement, opened with their key), per account, and which of
-//!   them is its first confirmer (`bootstrap`).
+//!   (a direct statement, opened with their key), per account. A statement
+//!   grants nothing: it only makes this machine ask the person about its
+//!   sender (ADR-136, review round 7).
 //! - `mcp_sync_loose`: secret references a sync write in progress may leave
 //!   behind; the ones no registry row references are deleted at start.
 //! - `mcp_sync_state`: the Connect session and account all of it belongs
@@ -74,15 +75,6 @@ pub struct Meta {
     /// removal of a server never synced is still sent, not dropped, since
     /// rein-connect may hold that push.
     pub pushed_edit: Option<String>,
-    /// The machine whose packet authorised the revision held here, when it
-    /// came from another machine (review round 6).
-    pub source: Option<String>,
-    /// That machine was trusted here only as this machine's first confirmer
-    /// when the revision was applied: the revision is never sealed again for
-    /// anyone, never meets another machine's need, and a change of it here
-    /// never goes out as this machine's own, until the person confirms that
-    /// machine here (ADR-136, the first confirmer).
-    pub bootstrap_only: bool,
 }
 
 /// What [`SyncStore::commit_record`] writes with a registry row.
@@ -165,8 +157,10 @@ pub struct Trust {
     pub key: String,
     /// The decision.
     pub level: TrustLevel,
-    /// rein-connect took this machine's "I confirmed you" for this key.
-    pub told: bool,
+    /// This machine's own key under which rein-connect took its "I confirmed
+    /// you" for this key; `None` until then. A machine whose own key changed
+    /// tells again.
+    pub told: Option<String>,
 }
 
 /// A machine that said it confirmed this one, in a statement this machine
@@ -179,8 +173,6 @@ pub struct Confirmer {
     pub key: String,
     /// This machine's key it named, base64url.
     pub named: String,
-    /// It is this machine's first confirmer ([`SyncStore::put_confirmer`]).
-    pub bootstrap: bool,
 }
 
 /// What following a new Connect session does ([`SyncStore::follow_plan`]).
@@ -203,7 +195,7 @@ const OWNER: &str = "owner";
 const SCHEMA: &str = "schema";
 /// The shape of the tables below. State from another shape (a build of
 /// this feature before it was released) is dropped, never adopted.
-const SCHEMA_VERSION: &str = "13";
+const SCHEMA_VERSION: &str = "14";
 const ACCOUNT: &str = "account";
 /// Every table sync has had, current or not: all are dropped when the
 /// shape changes.
@@ -252,8 +244,6 @@ impl SyncStore {
                 downloaded INTEGER NOT NULL DEFAULT 0,\
                 yield_to TEXT,\
                 pushed_edit TEXT,\
-                source TEXT,\
-                bootstrap_only INTEGER NOT NULL DEFAULT 0,\
                 account TEXT\
             )",
             "CREATE TABLE IF NOT EXISTS mcp_sync_pending (\
@@ -279,7 +269,7 @@ impl SyncStore {
                 device_id TEXT NOT NULL,\
                 key TEXT NOT NULL,\
                 level TEXT NOT NULL,\
-                told INTEGER NOT NULL DEFAULT 0,\
+                told TEXT,\
                 at TEXT NOT NULL,\
                 PRIMARY KEY (account, device_id)\
             )",
@@ -288,7 +278,6 @@ impl SyncStore {
                 device_id TEXT NOT NULL,\
                 key TEXT NOT NULL,\
                 named TEXT NOT NULL,\
-                bootstrap INTEGER NOT NULL DEFAULT 0,\
                 PRIMARY KEY (account, device_id)\
             )",
             "CREATE TABLE IF NOT EXISTS mcp_sync_loose (\
@@ -408,7 +397,7 @@ impl SyncStore {
             .await?;
         // Whom this machine trusts stays with the account; its "I confirmed
         // you" goes out again through the new session.
-        sqlx::query("UPDATE mcp_sync_trust SET told = 0")
+        sqlx::query("UPDATE mcp_sync_trust SET told = NULL")
             .execute(&mut *tx)
             .await?;
         sqlx::query("DELETE FROM mcp_sync_conflicts WHERE kind = 'same_name'")
@@ -468,7 +457,7 @@ impl SyncStore {
                 device_id: row.try_get("device_id")?,
                 key: row.try_get("key")?,
                 level,
-                told: row.try_get::<i64, _>("told")? != 0,
+                told: row.try_get("told")?,
             };
             out.insert(trust.device_id.clone(), trust);
         }
@@ -480,9 +469,9 @@ impl SyncStore {
     pub async fn put_trust(&self, trust: &Trust) -> Result<(), RegistryError> {
         sqlx::query(
             "INSERT INTO mcp_sync_trust (account, device_id, key, level, told, at) \
-             SELECT value, ?, ?, ?, 0, ? FROM mcp_sync_state WHERE key = 'account' \
+             SELECT value, ?, ?, ?, NULL, ? FROM mcp_sync_state WHERE key = 'account' \
              ON CONFLICT(account, device_id) DO UPDATE SET key = excluded.key, \
-                level = excluded.level, told = 0, at = excluded.at",
+                level = excluded.level, told = NULL, at = excluded.at",
         )
         .bind(&trust.device_id)
         .bind(&trust.key)
@@ -493,15 +482,17 @@ impl SyncStore {
         Ok(())
     }
 
-    /// rein-connect took this machine's "I confirmed you" for these
-    /// (device, key) pairs; one decided again since is told again.
-    pub async fn told(&self, told: &[(String, String)]) -> Result<(), RegistryError> {
+    /// rein-connect took this machine's "I confirmed you", sealed with its
+    /// own key `mine`, for these (device, key) pairs; one decided again
+    /// since, or a key of this machine's that changed since, is told again.
+    pub async fn told(&self, mine: &str, told: &[(String, String)]) -> Result<(), RegistryError> {
         for (device_id, key) in told {
             sqlx::query(
-                "UPDATE mcp_sync_trust SET told = 1 \
+                "UPDATE mcp_sync_trust SET told = ? \
                   WHERE device_id = ? AND key = ? AND level = 'confirmed' \
                     AND account IS (SELECT value FROM mcp_sync_state WHERE key = 'account')",
             )
+            .bind(mine)
             .bind(device_id)
             .bind(key)
             .execute(&self.pool)
@@ -511,19 +502,11 @@ impl SyncStore {
     }
 
     /// Records that `device_id`, with key `key`, said it confirmed this
-    /// machine's key `named`, for the signed-in account. In the same
-    /// statement, so a crash can never record one without the other (review
-    /// round 5), it becomes this machine's first confirmer when this machine
-    /// is new to MCP sync in the account: the one exception to "trust only
-    /// what was confirmed here" (ADR-136). New means no first confirmer yet,
-    /// no decision of the person's here, and no sync history: nothing this
-    /// machine pushed was taken or is out, and nothing it applied (review
-    /// round 6: a machine that synced its own servers, alone or not, never
-    /// takes one). Once closed, it stays closed. A statement delivered again
-    /// changes nothing but can still complete a row an older build left
-    /// without the mark. A statement with another key for a machine already
-    /// recorded is not taken: what was recorded stays bound to the key it was
-    /// made with.
+    /// machine's key `named`, for the signed-in account; the newest statement
+    /// from a machine takes the place of the one before. It grants nothing
+    /// (review round 7: there is no first confirmer): this machine trusts
+    /// only what the person confirmed here, and a statement only makes it ask
+    /// the person about its sender ("Accept MCP secrets from …?").
     pub async fn put_confirmer(
         &self,
         device_id: &str,
@@ -531,18 +514,10 @@ impl SyncStore {
         named: &str,
     ) -> Result<(), RegistryError> {
         sqlx::query(
-            "INSERT INTO mcp_sync_confirmers (account, device_id, key, named, bootstrap) \
-             SELECT s.value, ?1, ?2, ?3, \
-                NOT EXISTS (SELECT 1 FROM mcp_sync_trust t WHERE t.account = s.value) \
-                AND NOT EXISTS (SELECT 1 FROM mcp_sync_confirmers c \
-                                 WHERE c.account = s.value AND c.bootstrap = 1) \
-                AND NOT EXISTS (SELECT 1 FROM mcp_sync_meta m \
-                                 WHERE m.revision > 0 OR m.pushed_edit IS NOT NULL) \
-               FROM mcp_sync_state s WHERE s.key = 'account' \
+            "INSERT INTO mcp_sync_confirmers (account, device_id, key, named) \
+             SELECT value, ?, ?, ? FROM mcp_sync_state WHERE key = 'account' \
              ON CONFLICT(account, device_id) DO UPDATE SET \
-                named = excluded.named, \
-                bootstrap = mcp_sync_confirmers.bootstrap OR excluded.bootstrap \
-              WHERE mcp_sync_confirmers.key = excluded.key",
+                key = excluded.key, named = excluded.named",
         )
         .bind(device_id)
         .bind(key)
@@ -556,7 +531,7 @@ impl SyncStore {
     /// account.
     pub async fn confirmers(&self) -> Result<Vec<Confirmer>, RegistryError> {
         let rows = sqlx::query(
-            "SELECT device_id, key, named, bootstrap FROM mcp_sync_confirmers \
+            "SELECT device_id, key, named FROM mcp_sync_confirmers \
               WHERE account IS (SELECT value FROM mcp_sync_state WHERE key = 'account')",
         )
         .fetch_all(&self.pool)
@@ -567,7 +542,6 @@ impl SyncStore {
                     device_id: row.try_get("device_id")?,
                     key: row.try_get("key")?,
                     named: row.try_get("named")?,
-                    bootstrap: row.try_get::<i64, _>("bootstrap")? != 0,
                 })
             })
             .collect()
@@ -587,8 +561,6 @@ impl SyncStore {
             downloaded: row.try_get::<i64, _>("downloaded")? != 0,
             yield_to: row.try_get("yield_to")?,
             pushed_edit: row.try_get("pushed_edit")?,
-            source: row.try_get("source")?,
-            bootstrap_only: row.try_get::<i64, _>("bootstrap_only")? != 0,
         })
     }
 
@@ -626,8 +598,8 @@ impl SyncStore {
         sqlx::query(
             "INSERT INTO mcp_sync_meta \
                 (server_id, revision, version, edit_id, deleted, changed, local_edit, held, \
-                 from_device, downloaded, yield_to, pushed_edit, source, bootstrap_only, account) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, \
+                 from_device, downloaded, yield_to, pushed_edit, account) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, \
                 (SELECT value FROM mcp_sync_state WHERE key = 'account')) \
              ON CONFLICT(server_id) DO UPDATE SET revision = excluded.revision, \
                 version = excluded.version, edit_id = excluded.edit_id, \
@@ -635,7 +607,6 @@ impl SyncStore {
                 local_edit = excluded.local_edit, held = excluded.held, \
                 from_device = excluded.from_device, downloaded = excluded.downloaded, \
                 yield_to = excluded.yield_to, pushed_edit = excluded.pushed_edit, \
-                source = excluded.source, bootstrap_only = excluded.bootstrap_only, \
                 account = excluded.account",
         )
         .bind(&meta.server_id)
@@ -650,8 +621,6 @@ impl SyncStore {
         .bind(i64::from(meta.downloaded))
         .bind(&meta.yield_to)
         .bind(&meta.pushed_edit)
-        .bind(&meta.source)
-        .bind(i64::from(meta.bootstrap_only))
         .execute(&mut *conn)
         .await?;
         Ok(())
@@ -729,8 +698,6 @@ impl SyncStore {
                     downloaded: false,
                     yield_to: None,
                     pushed_edit: None,
-                    source: None,
-                    bootstrap_only: false,
                 })
                 .await
             }
@@ -916,90 +883,67 @@ mod tests {
         (registry, store)
     }
 
-    fn bootstrap_of(confirmers: &[Confirmer]) -> Vec<&str> {
-        confirmers
-            .iter()
-            .filter(|confirmer| confirmer.bootstrap)
-            .map(|confirmer| confirmer.device_id.as_str())
-            .collect()
-    }
-
-    /// Review round 5: a confirmation and the first-confirmer mark are one
-    /// write, so no crash can leave one without the other; and a statement
-    /// delivered again still completes a row an older build (or a crash
-    /// between two writes) left without the mark.
+    /// Review round 7: a statement grants nothing and has no first-comer
+    /// mark; the newest one from a machine is what is recorded, whatever
+    /// this machine synced or decided before.
     #[tokio::test]
-    async fn the_first_confirmer_is_recorded_with_its_confirmation_in_one_write() {
+    async fn a_statement_is_recorded_as_said_and_nothing_more() {
         let (_registry, store) = fresh().await;
         store.put_confirmer("a", "key-a", "me").await.unwrap();
         store.put_confirmer("b", "key-b", "me").await.unwrap();
-        assert_eq!(bootstrap_of(&store.confirmers().await.unwrap()), vec!["a"]);
-        // Delivered again, or with another key for A: nothing changes.
-        store.put_confirmer("a", "key-a", "me").await.unwrap();
-        store.put_confirmer("a", "key-x", "me").await.unwrap();
+        // A again, with another key (it changed): the newest counts.
+        store.put_confirmer("a", "key-a2", "me").await.unwrap();
         let confirmers = store.confirmers().await.unwrap();
-        assert_eq!(bootstrap_of(&confirmers), vec!["a"]);
-        assert!(confirmers.iter().all(|confirmer| confirmer.key != "key-x"));
-
-        // A row left without the mark, nothing else recorded: the statement
-        // delivered again makes its sender the first confirmer.
-        let (_registry, store) = fresh().await;
-        sqlx::query(
-            "INSERT INTO mcp_sync_confirmers (account, device_id, key, named, bootstrap) \
-             VALUES ('user', 'a', 'key-a', 'me', 0)",
-        )
-        .execute(&store.pool)
-        .await
-        .unwrap();
-        store.put_confirmer("a", "key-a", "me").await.unwrap();
-        assert_eq!(bootstrap_of(&store.confirmers().await.unwrap()), vec!["a"]);
+        assert_eq!(
+            confirmers,
+            vec![
+                Confirmer {
+                    device_id: "a".into(),
+                    key: "key-a2".into(),
+                    named: "me".into(),
+                },
+                Confirmer {
+                    device_id: "b".into(),
+                    key: "key-b".into(),
+                    named: "me".into(),
+                },
+            ]
+        );
+        assert!(store.trusts().await.unwrap().is_empty(), "nobody trusted");
     }
 
-    /// Review round 6 (DeepSeek reproduced it): a machine with sync history
-    /// in the account (a push taken or out, a revision applied) never takes
-    /// a first confirmer, even with no decision of the person's here: one
-    /// that synced its own servers alone is not new.
+    /// A confirmation is told under this machine's own key: a key of its own
+    /// that changed since tells it again.
     #[tokio::test]
-    async fn a_machine_with_sync_history_never_takes_a_first_confirmer() {
-        for (revision, pushed_edit) in [(1, None), (0, Some("edit".to_owned()))] {
-            let (_registry, store) = fresh().await;
-            store
-                .put_meta(&Meta {
-                    server_id: "srv".into(),
-                    revision,
-                    pushed_edit,
-                    ..Meta::default()
-                })
-                .await
-                .unwrap();
-            store.put_confirmer("x", "key-x", "me").await.unwrap();
-            let confirmers = store.confirmers().await.unwrap();
-            assert_eq!(confirmers.len(), 1, "recorded");
-            assert!(bootstrap_of(&confirmers).is_empty(), "{revision}");
-        }
-        // A server here that never went out is no history.
-        let (_registry, store) = fresh().await;
-        store.mark_changed("srv", false).await.unwrap();
-        store.put_confirmer("a", "key-a", "me").await.unwrap();
-        assert_eq!(bootstrap_of(&store.confirmers().await.unwrap()), vec!["a"]);
-    }
-
-    /// A decision of the person's here closes the first-confirmer exception.
-    #[tokio::test]
-    async fn after_a_decision_here_no_machine_becomes_the_first_confirmer() {
+    async fn a_confirmation_is_told_under_this_machines_own_key() {
         let (_registry, store) = fresh().await;
         store
             .put_trust(&Trust {
                 device_id: "c".into(),
                 key: "key-c".into(),
-                level: TrustLevel::Declined,
-                told: false,
+                level: TrustLevel::Confirmed,
+                told: None,
             })
             .await
             .unwrap();
-        store.put_confirmer("a", "key-a", "me").await.unwrap();
-        let confirmers = store.confirmers().await.unwrap();
-        assert_eq!(confirmers.len(), 1);
-        assert!(bootstrap_of(&confirmers).is_empty());
+        store
+            .told("mine-1", &[("c".into(), "key-c".into())])
+            .await
+            .unwrap();
+        assert_eq!(
+            store.trusts().await.unwrap()["c"].told.as_deref(),
+            Some("mine-1")
+        );
+        // Decided again: told again.
+        store
+            .put_trust(&Trust {
+                device_id: "c".into(),
+                key: "key-c".into(),
+                level: TrustLevel::Confirmed,
+                told: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(store.trusts().await.unwrap()["c"].told, None);
     }
 }

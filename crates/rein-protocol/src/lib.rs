@@ -141,8 +141,8 @@ pub use mcp::{
 };
 pub use mcp_sync::{
     McpEditDecision, McpEditQuery, McpPacketNeed, McpSealedConfirmation, McpSealedPacket,
-    McpServerSync, McpSyncAck, McpSyncConflict, McpSyncConflictKind, McpSyncDefinition,
-    McpSyncEntry, McpSyncMachine, McpSyncPull, McpSyncPullResponse, McpSyncPush,
+    McpServerSync, McpSyncAck, McpSyncAsk, McpSyncConflict, McpSyncConflictKind, McpSyncDefinition,
+    McpSyncEntry, McpSyncHold, McpSyncMachine, McpSyncPull, McpSyncPullResponse, McpSyncPush,
     McpSyncPushResponse, McpSyncRefusal, McpSyncResolution, McpSyncState, McpSyncStatus,
 };
 pub use memory::{

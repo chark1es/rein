@@ -128,9 +128,10 @@ pub struct McpSealedPacket {
 /// "I confirmed your key": a statement one machine seals to another of the
 /// account's machines that the person confirmed on it (ADR-136). The
 /// recipient opens it with the sender's key, so rein-connect, which forwards
-/// it, can neither read nor forge one. It is never passed on: it tells only
-/// its recipient that its sender confirmed it, which a brand-new machine takes
-/// as its one first confirmer and every machine shows while it waits.
+/// it, can neither read nor forge one. It is never passed on, and it grants
+/// nothing (review round 7): it only makes its recipient ask the person
+/// "Accept MCP secrets from <sender>?", so confirmation happens on both
+/// sides.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct McpSealedConfirmation {
     /// The machine confirmed, and the only one that can open it.
@@ -225,7 +226,7 @@ pub struct McpSyncPull {
     #[serde(default)]
     pub edits: Vec<McpEditQuery>,
     /// The machines whose packets this one opens: the ones the person
-    /// confirmed here, and its first confirmer. rein-connect stores a packet
+    /// confirmed here, with the key confirmed. rein-connect stores a packet
     /// for this machine only from one of them, and counts this machine as
     /// lacking a server's values until one of them sealed them. Empty opens
     /// nobody's (a machine nobody confirmed yet); only `None` (an older
@@ -345,6 +346,20 @@ pub enum McpSyncState {
     NeedsUpdate,
 }
 
+/// Why the MCP page asks about another computer (ADR-136). Either way,
+/// confirming it here means the same: this computer sends it the MCP secrets
+/// it holds and takes secrets from it, for the key whose fingerprint was
+/// shown. Secrets flow once each of the two computers confirmed the other.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum McpSyncAsk {
+    /// It needs secrets this computer holds: "Send MCP secrets to <it>?".
+    #[default]
+    Send,
+    /// It confirmed this computer: "Accept MCP secrets from <it>?".
+    Accept,
+}
+
 /// One of the account's other computers as MCP sync's confirmation shows it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct McpSyncMachine {
@@ -355,6 +370,13 @@ pub struct McpSyncMachine {
     /// Its key's fingerprint, the same on both screens
     /// ([`fingerprint`]).
     pub fingerprint: String,
+    /// Which question it is.
+    #[serde(default)]
+    pub ask: McpSyncAsk,
+    /// The person confirmed this computer here before, with another key: its
+    /// key changed, so it is asked about again.
+    #[serde(default)]
+    pub key_changed: bool,
 }
 
 /// A machine key's fingerprint: the first 80 bits of SHA-256 over a label
@@ -434,18 +456,28 @@ pub struct McpSyncStatus {
     /// This computer's key fingerprint, to compare with the one another
     /// computer shows when it asks to send secrets here.
     pub fingerprint: Option<String>,
-    /// Servers here wait for secrets and none of the account's other
-    /// computers this one takes secrets from has confirmed it yet: the
-    /// person confirms it on one of them.
+    /// Servers here wait for secrets and no other computer has confirmed
+    /// this one yet: the person confirms it on one of them (on
+    /// [`Self::confirm_on`] when this one confirmed some).
     pub awaiting_confirmation: bool,
-    /// Servers here wait for secrets that only these computers (by name)
-    /// send it: computers that confirmed this one and that it takes secrets
-    /// from. The secrets arrive once one of them is online.
+    /// Servers here wait for secrets, and these computers (by name)
+    /// confirmed this one and are confirmed here: the secrets arrive once one
+    /// of them is online.
     #[serde(default)]
     pub waiting_on: Vec<String>,
-    /// Computers the person has not decided about here that need secrets
-    /// this one holds, or that confirmed this one: each is a "Send MCP
-    /// secrets to …?" question.
+    /// Servers here wait for secrets, and these computers (by name)
+    /// confirmed this one but are not confirmed here yet: accepting one of
+    /// them here is what brings the secrets.
+    #[serde(default)]
+    pub accept_here: Vec<String>,
+    /// Servers here wait for secrets, and these computers (by name) are
+    /// confirmed here but have not confirmed this one yet: the person
+    /// accepts this computer on one of them.
+    #[serde(default)]
+    pub confirm_on: Vec<String>,
+    /// Computers the person has not decided about here (for the key they
+    /// show) that need secrets this one holds, or that confirmed this one:
+    /// each is a question ([`McpSyncAsk`]).
     pub confirm: Vec<McpSyncMachine>,
 }
 
@@ -461,6 +493,8 @@ impl McpSyncStatus {
             fingerprint: None,
             awaiting_confirmation: false,
             waiting_on: Vec::new(),
+            accept_here: Vec::new(),
+            confirm_on: Vec::new(),
             confirm: Vec::new(),
         }
     }
@@ -474,16 +508,26 @@ pub struct McpServerSync {
     /// The synced definition is here, but its secrets have not arrived from
     /// another machine yet: it does not run.
     pub waiting: bool,
-    /// One of this server's secret values is missing on this computer, or
-    /// they are too large to seal: the server does not go out to the other
-    /// computers until its values are set again here.
+    /// The server does not go out to the other computers
+    /// ([`Self::held_reason`] says why, when known).
     #[serde(default)]
     pub held_back: bool,
-    /// Held back for another reason: the server came only from this
-    /// machine (its name), the one that first confirmed this computer, which
-    /// the person has not confirmed here; a change made here syncs once it is
-    /// (ADR-136, review round 6).
+    /// Why it is held back.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
-    pub held_for: Option<String>,
+    pub held_reason: Option<McpSyncHold>,
+}
+
+/// Why a server of this computer's does not sync (ADR-136 rule 8). Only that
+/// server is held back; the rest of the sync goes on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum McpSyncHold {
+    /// One of its secret values is missing here: set it again.
+    MissingValue,
+    /// Its secret values are too large to seal (48 KiB a server).
+    ValuesTooLarge,
+    /// Its definition (command, arguments, URL, variable names) is too large
+    /// for one request to rein-connect.
+    DefinitionTooLarge,
 }

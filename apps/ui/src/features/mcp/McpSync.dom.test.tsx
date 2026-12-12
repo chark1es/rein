@@ -92,6 +92,8 @@ describe("MCP sync on the MCP page (ADR-136)", () => {
           fingerprint: null,
           awaiting_confirmation: false,
           waiting_on: [],
+          accept_here: [],
+          confirm_on: [],
           confirm: [],
         },
       }),
@@ -124,7 +126,17 @@ describe("confirming another computer for MCP secrets (ADR-136)", () => {
     fingerprint: "3F2A 91C0 7BDE 1144 09AF",
     awaiting_confirmation: false,
     waiting_on: [],
-    confirm: [{ device_id: "dev_studio", name: "studio", fingerprint: "7C1E 40A9 D35B 8F02 6E7D" }],
+    accept_here: [],
+    confirm_on: [],
+    confirm: [
+      {
+        device_id: "dev_studio",
+        name: "studio",
+        fingerprint: "7C1E 40A9 D35B 8F02 6E7D",
+        ask: "send" as const,
+        key_changed: false,
+      },
+    ],
   };
 
   it("asks with the other computer's fingerprint and sends what the person saw", async () => {
@@ -175,6 +187,69 @@ describe("confirming another computer for MCP secrets (ADR-136)", () => {
     mock.local = true;
   });
 
+  it("a computer that confirmed this one asks to be accepted here, and the wait names it", async () => {
+    mock.local = true;
+    const sent: McpRequest[] = [];
+    const accepting = {
+      ...asking,
+      waiting: 1,
+      accept_here: ["desk"],
+      confirm: [
+        {
+          device_id: "dev_desk",
+          name: "desk",
+          fingerprint: "A41D 0E77 5C2B 93F0 18D6",
+          ask: "accept" as const,
+          key_changed: true,
+        },
+      ],
+    };
+    setMcpRequesterForTests((request) => {
+      sent.push(request);
+      return Promise.resolve({ type: "mcp_servers", servers: [waiting] } as ResponseBody);
+    });
+    await loadMcpServers();
+    render(<McpPage />);
+    act(() => applyMcpEvent({ type: "mcp_sync_changed", status: accepting }));
+    const text = screen.getByRole("main").textContent ?? "";
+    expect(text).toContain("Accept MCP secrets from desk?");
+    expect(text).not.toContain("Send MCP secrets to desk?");
+    expect(text).toContain("Its key changed since you confirmed it here.");
+    expect(text).toContain("Waiting for secrets — accept desk on this computer.");
+    expect(text).toContain("accept desk here");
+    fireEvent.click(screen.getByRole("button", { name: "Accept secrets" }));
+    await act(async () => undefined);
+    expect(sent).toContainEqual({
+      type: "confirm_sync_machine",
+      device_id: "dev_desk",
+      fingerprint: "A41D 0E77 5C2B 93F0 18D6",
+      send: true,
+    });
+  });
+
+  it("a computer that confirmed another first says to accept it there", async () => {
+    setMcpRequesterForTests(() =>
+      Promise.resolve({ type: "mcp_servers", servers: [waiting] } as ResponseBody),
+    );
+    await loadMcpServers();
+    render(<McpPage />);
+    act(() =>
+      applyMcpEvent({
+        type: "mcp_sync_changed",
+        status: {
+          ...asking,
+          waiting: 1,
+          awaiting_confirmation: true,
+          confirm_on: ["desk"],
+          confirm: [],
+        },
+      }),
+    );
+    const text = screen.getByRole("main").textContent ?? "";
+    expect(text).toContain("Waiting for secrets — accept this computer on desk");
+    expect(text).not.toContain("confirm this computer on one of your others");
+  });
+
   it("a computer nobody confirmed yet says where to confirm it, with its fingerprint", async () => {
     setMcpRequesterForTests(() =>
       Promise.resolve({ type: "mcp_servers", servers: [waiting] } as ResponseBody),
@@ -212,6 +287,8 @@ describe("a computer that waits on the computers that confirmed it (ADR-136 rule
           fingerprint: null,
           awaiting_confirmation: false,
           waiting_on: ["desk", "studio"],
+          accept_here: [],
+          confirm_on: [],
           confirm: [],
         },
       }),
@@ -241,21 +318,28 @@ describe("a server held back from sync (ADR-136 rule 8)", () => {
     );
   });
 
-  it("names the machine to confirm when the server came only from it", async () => {
-    const held: McpServerView = {
-      ...waiting,
-      status: "ready",
-      tool_count: 3,
-      sync: { from_machine: "desk", waiting: false, held_back: true, held_for: "desk" },
-    };
-    setMcpRequesterForTests(() =>
-      Promise.resolve({ type: "mcp_servers", servers: [held] } as ResponseBody),
-    );
-    await loadMcpServers();
-    render(<McpPage />);
-    const text = screen.getByRole("main").textContent ?? "";
-    expect(text).toContain("it came from desk, which isn't confirmed on this computer");
-    expect(text).not.toContain("one of its secret values is missing");
+  it("names the reason when it is known", async () => {
+    const cases = [
+      ["missing_value", "one of its secret values is missing here"],
+      ["values_too_large", "its secret values are too large to send"],
+      ["definition_too_large", "its command, arguments or URL are too large to send"],
+    ] as const;
+    for (const [reason, says] of cases) {
+      const held: McpServerView = {
+        ...waiting,
+        status: "ready",
+        tool_count: 3,
+        sync: { from_machine: null, waiting: false, held_back: true, held_reason: reason },
+      };
+      setMcpRequesterForTests(() =>
+        Promise.resolve({ type: "mcp_servers", servers: [held] } as ResponseBody),
+      );
+      await loadMcpServers();
+      render(<McpPage />);
+      expect(screen.getByRole("main").textContent ?? "").toContain(says);
+      cleanup();
+      resetMcpStore();
+    }
   });
 });
 
@@ -268,6 +352,8 @@ describe("what the MCP page says and allows while syncing (ADR-136 rule 9)", () 
     fingerprint: null,
     awaiting_confirmation: false,
     waiting_on: [],
+    accept_here: [],
+    confirm_on: [],
     confirm: [],
   };
 

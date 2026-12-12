@@ -2362,6 +2362,20 @@ class MockDaemon {
       this.mcpSyncAsks = [];
       this.mcpSyncConflicts = [];
     }
+    // orion confirmed this new computer; the person has not accepted orion
+    // here yet, so its synced server still waits (ADR-136, both sides).
+    if (scenario === "mcp-accept-computer") {
+      this.mcpSyncAsks = [
+        {
+          device_id: "dev_mock_orion",
+          name: "orion",
+          fingerprint: "A41D 0E77 5C2B 93F0 18D6",
+          ask: "accept",
+          key_changed: false,
+        },
+      ];
+      this.mcpSyncConflicts = [];
+    }
     this.blobs.set(DEMO_IMAGE_ID, {
       bytes: DEMO_IMAGE_BYTES,
       name: DEMO_IMAGE_NAME,
@@ -4512,16 +4526,19 @@ class MockDaemon {
   /** This computer waits to be confirmed for MCP secrets (ADR-136). */
   private mcpNewComputer = false;
 
-  /** Computers asking for this one's MCP secrets (ADR-136). */
+  /** Computers asking for this one's MCP secrets, or that confirmed it (ADR-136). */
   private mcpSyncAsks: McpSyncMachine[] = [
     {
       device_id: "dev_mock_studio",
       name: "studio-mini",
       fingerprint: "7C1E 40A9 D35B 8F02 6E7D",
+      ask: "send",
+      key_changed: false,
     },
   ];
 
   private mcpSyncStatus(): McpSyncStatus {
+    const accepting = this.mcpSyncAsks.some((ask) => ask.ask === "accept");
     return {
       state: "synced",
       last_sync: iso(-120_000),
@@ -4530,9 +4547,11 @@ class MockDaemon {
       conflicts: this.mcpSyncConflicts,
       fingerprint: "3F2A 91C0 7BDE 1144 09AF",
       awaiting_confirmation: this.mcpNewComputer,
-      // The synced server from orion waits on orion, which confirmed this
-      // computer (ADR-136 rule 3).
-      waiting_on: this.mcpNewComputer ? [] : ["orion"],
+      // The synced server from orion waits on orion: accepted here, it is
+      // offline; not accepted yet, accepting it here is what helps (ADR-136).
+      waiting_on: this.mcpNewComputer || accepting ? [] : ["orion"],
+      accept_here: accepting ? ["orion"] : [],
+      confirm_on: [],
       confirm: this.mcpSyncAsks,
     };
   }

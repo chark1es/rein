@@ -391,12 +391,14 @@ async fn trust_all(machines: &[&Machine]) {
     }
 }
 
-/// `new` takes `confirmer`, which confirmed it, as its first confirmer and
-/// says at once that it opens its packets (it wakes itself); rein-connect
-/// wakes `confirmer`, which sees the need and seals for it with the sync
-/// that wakes (review round 6: until then `new` opens nobody's).
-async fn takes_first_confirmer(new: &Machine, confirmer: &Machine) {
+/// The person accepts `confirmer` on `new`, which `confirmer` confirmed
+/// (review round 7: confirmation on both sides): `new` hears of it and asks,
+/// the person accepts, and `new` says at once that it opens `confirmer`'s
+/// packets; rein-connect wakes `confirmer`, which sees the need and seals
+/// for it with the sync that wakes (until then `new` opens nobody's).
+async fn accepts(new: &Machine, confirmer: &Machine) {
     new.sync.sync_now().await;
+    confirm(new, confirmer).await;
     new.sync.sync_now().await;
     confirmer.sync.sync_now().await;
     confirmer.sync.sync_now().await;
@@ -522,7 +524,7 @@ async fn a_new_machine_gets_its_values_resealed_and_a_revoked_one_loses_them() {
     assert_eq!(c.sync.sync_now().await.waiting, 1);
     confirm(&a, &c).await;
     a.sync.sync_now().await;
-    takes_first_confirmer(&c, &a).await;
+    accepts(&c, &a).await;
     let status = c.sync.sync_now().await;
     assert_eq!(status.waiting, 0, "{status:?}");
     assert_eq!(value_of(&c, "linear").await, Some(token("lin")));
@@ -568,8 +570,8 @@ async fn a_new_machine_gets_its_values_resealed_and_a_revoked_one_loses_them() {
 
 /// ADR-136 rule 3 (review round 5): rein-connect keeps a packet for a
 /// machine only from a machine it opens packets from, and counts the machine
-/// as lacking the values until one of those sealed them. A confirms C (C's
-/// first confirmer); B confirms C too, but C did not confirm B. B rotates:
+/// as lacking the values until one of those sealed them. A and C confirm
+/// each other; B confirms C too, but C did not confirm B. B rotates:
 /// its packet for C is not kept, so the need stays, A seals it again, and C
 /// gets the token from A. Before, B's packet, which C cannot open, met the
 /// need and C waited for good.
@@ -590,7 +592,7 @@ async fn a_packet_a_machine_does_not_open_never_stands_in_for_one_it_does() {
     confirm(&a, &c).await;
     confirm(&b, &c).await;
     a.sync.sync_now().await;
-    takes_first_confirmer(&c, &a).await;
+    accepts(&c, &a).await;
     c.sync.sync_now().await;
     assert_eq!(value_of(&c, "github").await, Some(token("one")));
 
@@ -640,9 +642,9 @@ async fn socket(state: &AppState, actor: &Actor) -> rein_connect::relay::outbox:
 /// Review round 6 (GPT P1, DeepSeek P2): whose packets a machine opens is
 /// exact. A new machine C that said it opens nobody's (nobody confirmed it
 /// yet) gets nothing kept for it; A and B confirm C, B first to push, and
-/// B's packet never stands in for A's: C takes A as its first confirmer,
-/// says so at once, rein-connect wakes A (the other machines) right then,
-/// and A seals for C.
+/// B's packet never stands in for A's: the person accepts A on C, C says so
+/// at once, rein-connect wakes A (the other machines) right then, and A
+/// seals for C.
 #[tokio::test]
 #[ignore = "requires REIN_TEST_DATABASE_URL (use ./scripts/test-connect.sh)"]
 async fn an_empty_receive_list_opens_nobody_and_a_new_one_wakes_the_others() {
@@ -685,11 +687,17 @@ async fn an_empty_receive_list_opens_nobody_and_a_new_one_wakes_the_others() {
         "C opens nobody's yet"
     );
 
-    // C takes A as its first confirmer, then says it opens A's: A hears of
-    // it at once.
+    // The person accepts A on C, and C says it opens A's: A hears of it at
+    // once.
     let mut a_socket = socket(&state, &a.api.actor).await;
     c.sync.sync_now().await;
+    assert_eq!(
+        packets_for_c(b.api.actor.device_id).await,
+        0,
+        "statements alone open nothing"
+    );
     while a_socket.try_recv().is_ok() {}
+    confirm(&c, &a).await;
     c.sync.sync_now().await;
     let notice = tokio::time::timeout(std::time::Duration::from_secs(3), a_socket.recv())
         .await
@@ -1183,7 +1191,7 @@ async fn a_device_waiting_for_approval_is_never_sealed_to() {
     a.sync.sync_now().await;
     confirm(&a, &c).await;
     a.sync.sync_now().await;
-    takes_first_confirmer(&c, &a).await;
+    accepts(&c, &a).await;
     c.sync.sync_now().await;
     assert_eq!(value_of(&c, "github").await, Some(token("a")));
 

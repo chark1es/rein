@@ -33,20 +33,32 @@ conflicts: Array<McpSyncConflict>,
  */
 fingerprint: string | null, 
 /**
- * Servers here wait for secrets and none of the account's other
- * computers this one takes secrets from has confirmed it yet: the
- * person confirms it on one of them.
+ * Servers here wait for secrets and no other computer has confirmed
+ * this one yet: the person confirms it on one of them (on
+ * [`Self::confirm_on`] when this one confirmed some).
  */
 awaiting_confirmation: boolean, 
 /**
- * Servers here wait for secrets that only these computers (by name)
- * send it: computers that confirmed this one and that it takes secrets
- * from. The secrets arrive once one of them is online.
+ * Servers here wait for secrets, and these computers (by name)
+ * confirmed this one and are confirmed here: the secrets arrive once one
+ * of them is online.
  */
 waiting_on: Array<string>, 
 /**
- * Computers the person has not decided about here that need secrets
- * this one holds, or that confirmed this one: each is a "Send MCP
- * secrets to …?" question.
+ * Servers here wait for secrets, and these computers (by name)
+ * confirmed this one but are not confirmed here yet: accepting one of
+ * them here is what brings the secrets.
+ */
+accept_here: Array<string>, 
+/**
+ * Servers here wait for secrets, and these computers (by name) are
+ * confirmed here but have not confirmed this one yet: the person
+ * accepts this computer on one of them.
+ */
+confirm_on: Array<string>, 
+/**
+ * Computers the person has not decided about here (for the key they
+ * show) that need secrets this one holds, or that confirmed this one:
+ * each is a question ([`McpSyncAsk`]).
  */
 confirm: Array<McpSyncMachine>, };
