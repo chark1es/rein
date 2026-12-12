@@ -10,7 +10,6 @@ name: Release cache
 #   release-<target>       root workspace (the daemon, and the desktop sidecar)
 #   desktop-<target>       apps/desktop/src-tauri (the Tauri shell)
 #   mobile-android-release apps/mobile/src-tauri (all three Android release ABIs)
-#   mobile-ios-release     apps/mobile/src-tauri (aarch64-apple-ios device build)
 #
 # It also warms the Ruby/fastlane gem caches (`fastlane-android-*` and
 # `fastlane-ios-*`) so tag releases skip resolving and installing ~80 gems.
@@ -265,8 +264,11 @@ jobs:
             --no-bundle
 
   # Warms the Android release Rust dependencies for all three release ABIs
-  # (aarch64, armv7, x86_64) via Tauri's own `android-studio-script` (no Gradle
-  # or APK/AAB packaging), plus the fastlane gem bundle for Play uploads.
+  # (aarch64, armv7, x86_64) by running the release job's own unsigned
+  # `scripts/mobile-android.sh build-release`. Tauri compiles the Rust side
+  # from inside Gradle (`android-studio-script` needs a running `tauri android
+  # build`), so the whole build runs; it only happens when the mobile lock
+  # file or toolchain changes. Also warms the fastlane gem bundle for Play.
   mobile-android:
     name: Mobile Android deps
     runs-on: ubuntu-24.04
@@ -295,25 +297,33 @@ jobs:
         if: github.event_name == 'pull_request' || steps.rust-cache.outputs.cache-hit != 'true'
         with:
           bun-version: 1.4.4
-      - name: Install Android NDK and Rust targets
+      # Read-only, like release.yml: ci.yml owns the Gradle cache entry.
+      - name: Restore Gradle cache
+        if: github.event_name == 'pull_request' || steps.rust-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.gradle/wrapper/dists
+            ~/.gradle/caches/modules-2
+          key: gradle-android-${{ runner.os }}-${{ hashFiles('apps/mobile/native/android/**', 'apps/mobile/src-tauri/Cargo.lock') }}
+          restore-keys: |
+            gradle-android-${{ runner.os }}-
+      - name: Install Android SDK packages
         if: github.event_name == 'pull_request' || steps.rust-cache.outputs.cache-hit != 'true'
         run: |
           yes | sdkmanager --licenses >/dev/null
-          sdkmanager "platform-tools" "ndk;27.1.12297006"
-          rustup target add aarch64-linux-android armv7-linux-androideabi x86_64-linux-android
+          sdkmanager "platform-tools" "platforms;android-37.0" "build-tools;37.0.0" "ndk;27.1.12297006"
       - if: github.event_name == 'pull_request' || steps.rust-cache.outputs.cache-hit != 'true'
         run: bun install --frozen-lockfile
+      # Maven Central rate-limits hosted runners (429); see the script.
+      - name: Resolve Maven Central through Google's mirror
+        if: github.event_name == 'pull_request' || steps.rust-cache.outputs.cache-hit != 'true'
+        run: scripts/gradle-maven-mirror.sh
+      # Unsigned (debug-signed) and without the updater key: nothing built
+      # here is kept except third-party dependencies, which rust-cache saves.
       - name: Build Android release Rust dependencies
         if: github.event_name == 'pull_request' || steps.rust-cache.outputs.cache-hit != 'true'
-        run: |
-          export ANDROID_SDK_ROOT="${ANDROID_HOME}"
-          export NDK_HOME="${ANDROID_HOME}/ndk/27.1.12297006"
-          mkdir -p apps/ui/dist
-          printf '<!doctype html>\n' > apps/ui/dist/index.html
-          bun run --cwd apps/mobile tauri android init --ci
-          for target in aarch64 armv7 x86_64; do
-            bun run --cwd apps/mobile tauri android android-studio-script --release --target "${target}"
-          done
+        run: scripts/mobile-android.sh build-release
       - name: Restore fastlane gem cache
         id: fastlane-cache
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -337,47 +347,18 @@ jobs:
           path: packaging/fastlane/android/vendor/bundle
           key: fastlane-android-${{ runner.os }}-${{ hashFiles('packaging/fastlane/android/Gemfile') }}
 
-  # Warms the iOS release Rust dependencies (aarch64-apple-ios) using the same
-  # unsigned xcodebuild invocation Tauri runs before archive/export, plus the
-  # fastlane gem bundle for TestFlight uploads.
+  # Warms the fastlane gem bundle for TestFlight uploads. The iOS release Rust
+  # build is not warmed here: it is a signed device build, Tauri compiles the
+  # Rust side from inside `tauri ios build`, and this workflow never gets the
+  # signing secrets (ADR-082).
   mobile-ios:
-    name: Mobile iOS deps
+    name: Mobile iOS fastlane gems
     runs-on: macos-latest
-    timeout-minutes: 45
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
-      - uses: actions-rust-lang/setup-rust-toolchain@v1
         with:
-          target: aarch64-apple-ios
-          cache: false
-      - id: rust-cache
-        uses: Swatinem/rust-cache@v2
-        with:
-          shared-key: mobile-ios-release
-          workspaces: apps/mobile/src-tauri
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-      - uses: oven-sh/setup-bun@v2
-        if: github.event_name == 'pull_request' || steps.rust-cache.outputs.cache-hit != 'true'
-        with:
-          bun-version: 1.4.4
-      - if: github.event_name == 'pull_request' || steps.rust-cache.outputs.cache-hit != 'true'
-        run: bun install --frozen-lockfile
-      - name: Build iOS release Rust dependencies
-        if: github.event_name == 'pull_request' || steps.rust-cache.outputs.cache-hit != 'true'
-        run: |
-          mkdir -p apps/ui/dist
-          printf '<!doctype html>\n' > apps/ui/dist/index.html
-          bun run --cwd apps/mobile tauri ios init --ci
-          xcodebuild \
-            -project apps/mobile/src-tauri/gen/apple/rein-mobile.xcodeproj \
-            -scheme rein-mobile_iOS \
-            -configuration release \
-            -sdk iphoneos \
-            -arch arm64 \
-            CODE_SIGNING_ALLOWED=NO \
-            CODE_SIGNING_REQUIRED=NO \
-            CODE_SIGN_IDENTITY="" \
-            build
+          sparse-checkout: packaging/fastlane/ios
       - name: Restore fastlane gem cache
         id: fastlane-cache
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
