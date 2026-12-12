@@ -678,7 +678,11 @@ async fn an_empty_receive_list_opens_nobody_and_a_new_one_wakes_the_others() {
             .unwrap()
         }
     };
-    assert_eq!(packets_for_c(b.api.actor.device_id).await, 0, "C opens nobody's yet");
+    assert_eq!(
+        packets_for_c(b.api.actor.device_id).await,
+        0,
+        "C opens nobody's yet"
+    );
 
     // C takes A as its first confirmer, then says it opens A's: A hears of
     // it at once.
@@ -703,7 +707,11 @@ async fn an_empty_receive_list_opens_nobody_and_a_new_one_wakes_the_others() {
     a.sync.sync_now().await;
     a.sync.sync_now().await;
     let status = c.sync.sync_now().await;
-    assert_eq!(value_of(&c, "github").await, Some(token("one")), "{status:?}");
+    assert_eq!(
+        value_of(&c, "github").await,
+        Some(token("one")),
+        "{status:?}"
+    );
     assert_eq!(packets_for_c(a.api.actor.device_id).await, 1, "from A");
     assert_eq!(packets_for_c(b.api.actor.device_id).await, 0);
 }
@@ -748,7 +756,11 @@ async fn a_packet_sealed_to_an_old_key_never_counts_and_the_new_key_gets_the_val
     confirm(&a, &b).await;
     a.sync.sync_now().await;
     let status = b.sync.sync_now().await;
-    assert_eq!(value_of(&b, "github").await, Some(token("two")), "{status:?}");
+    assert_eq!(
+        value_of(&b, "github").await,
+        Some(token("two")),
+        "{status:?}"
+    );
     assert_eq!(status.waiting, 0);
 }
 

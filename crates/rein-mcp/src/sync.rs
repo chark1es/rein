@@ -401,7 +401,11 @@ impl Peers {
     /// the person confirms that machine here (review round 6): the
     /// exception that lets a new computer start stays on that computer.
     fn relays(&self, meta: &Meta) -> bool {
-        !meta.bootstrap_only || meta.source.as_deref().is_some_and(|source| self.sends(source))
+        !meta.bootstrap_only
+            || meta
+                .source
+                .as_deref()
+                .is_some_and(|source| self.sends(source))
     }
 
     /// Whether a revision applied from `sender`'s packet was authorised only
@@ -3307,7 +3311,11 @@ mod tests {
                 .iter()
                 .map(|confirmation| confirmation.recipient_device_id.as_str())
                 .collect();
-            let marked: Vec<&str> = batch.told.iter().map(|(device, _)| device.as_str()).collect();
+            let marked: Vec<&str> = batch
+                .told
+                .iter()
+                .map(|(device, _)| device.as_str())
+                .collect();
             assert_eq!(said, marked, "told with the push that carries it");
         }
         let with_entry = out

@@ -733,14 +733,14 @@ async fn opens_from(
     recipient: Uuid,
     sender: Uuid,
 ) -> Result<bool> {
-    Ok(sqlx::query_scalar::<_, bool>(
-        "SELECT mcp_sync_opens_from($1, $2, $3)",
+    Ok(
+        sqlx::query_scalar::<_, bool>("SELECT mcp_sync_opens_from($1, $2, $3)")
+            .bind(user_id)
+            .bind(recipient)
+            .bind(sender)
+            .fetch_one(&mut **tx)
+            .await?,
     )
-    .bind(user_id)
-    .bind(recipient)
-    .bind(sender)
-    .fetch_one(&mut **tx)
-    .await?)
 }
 
 /// Records whose packets `device` opens, as its pull says: the account's

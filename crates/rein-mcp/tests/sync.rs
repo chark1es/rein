@@ -552,7 +552,10 @@ impl SecretStore for Secrets {
     }
 
     fn delete(&self, id: &str) -> Result<(), rein_mcp::secrets::SecretError> {
-        if self.refuse_deletes.load(std::sync::atomic::Ordering::SeqCst) {
+        if self
+            .refuse_deletes
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
             return Err(rein_mcp::secrets::SecretError::Backend(
                 "the keychain refused the delete".into(),
             ));
@@ -1319,11 +1322,12 @@ async fn what_a_new_machine_had_only_from_its_first_confirmer_never_reaches_anot
         e.sync.sync_now().await;
     }
     assert_eq!(value_of(&n, "linear").await, Some(token("lin")));
-    let n_sealed_evil = || {
-        relay.lock().unwrap().packets.values().any(|(packet, _)| {
-            packet.server_id == "srv_evil" && packet.sender_device_id == "dev-n"
-        })
-    };
+    let n_sealed_evil =
+        || {
+            relay.lock().unwrap().packets.values().any(|(packet, _)| {
+                packet.server_id == "srv_evil" && packet.sender_device_id == "dev-n"
+            })
+        };
     assert!(!n_sealed_evil(), "N seals nothing of it");
     assert!(e.hub.registry().get("evil").await.unwrap().is_none());
 
@@ -1454,7 +1458,11 @@ async fn a_new_machine_says_whose_packets_it_opens_right_after_its_first_confirm
     let c = machine(&relay, "dev-c").await;
     c.sync.sync_now().await;
     let opens = |relay: &Arc<Mutex<Relay>>| relay.lock().unwrap().opens.get("dev-c").cloned();
-    assert_eq!(opens(&relay), Some(Default::default()), "C opens nobody's yet");
+    assert_eq!(
+        opens(&relay),
+        Some(Default::default()),
+        "C opens nobody's yet"
+    );
     a.sync.sync_now().await;
     confirm(&a, &c).await;
     a.sync.sync_now().await;
@@ -2528,7 +2536,9 @@ async fn a_change_runs_even_when_its_old_values_cannot_be_deleted_yet() {
     b.sync.sync_now().await;
     let running = || async {
         match b.hub.upstreams().config("github").await {
-            Some(rein_mcp::upstream::UpstreamConfig::Stdio { env, .. }) => env.get("TOKEN").cloned(),
+            Some(rein_mcp::upstream::UpstreamConfig::Stdio { env, .. }) => {
+                env.get("TOKEN").cloned()
+            }
             _ => None,
         }
     };
@@ -2544,8 +2554,15 @@ async fn a_change_runs_even_when_its_old_values_cannot_be_deleted_yet() {
         .store(true, std::sync::atomic::Ordering::SeqCst);
     b.sync.sync_now().await;
     assert_eq!(value_of(&b, "github").await, Some(token("two")));
-    assert_eq!(running().await, Some(token("two")), "runs with the new token");
-    assert!(b.secrets.values().contains(&token("one")), "not deleted yet");
+    assert_eq!(
+        running().await,
+        Some(token("two")),
+        "runs with the new token"
+    );
+    assert!(
+        b.secrets.values().contains(&token("one")),
+        "not deleted yet"
+    );
 
     b.secrets
         .refuse_deletes
@@ -2610,7 +2627,10 @@ async fn a_server_sealed_to_many_machines_goes_out_in_several_pushes() {
         relay.lock().unwrap().entries.contains_key(&id),
         "the definition went in the first push"
     );
-    assert!(first > 0 && first < machines.len(), "{first} packets so far");
+    assert!(
+        first > 0 && first < machines.len(),
+        "{first} packets so far"
+    );
 
     for _ in 0..3 {
         a.sync.sync_now().await;
