@@ -1453,12 +1453,16 @@ impl McpSync {
             let Some(meta) = self.store.meta(&entry.server_id).await? else {
                 continue;
             };
-            // Answered: the push's outcome is known now.
+            // Answered: the push's outcome is known now. Clearing the edit
+            // that was out, recording what rein-connect decided and keeping
+            // what the person did since are one write (with its conflict,
+            // one transaction), so no crash can leave a removal with no
+            // edit out and no revision, which the next sync would drop
+            // (review round 5).
             let meta = Meta {
                 pushed_edit: None,
                 ..meta
             };
-            self.store.put_meta(&meta).await?;
             let snapshot = prepared.changed.get(&entry.server_id).copied().unwrap_or(0);
             // A change made here while the push was out still goes, as its
             // own edit, and a removal made meanwhile stays a removal: the
@@ -1488,6 +1492,9 @@ impl McpSync {
                         pushed_edit: None,
                     })
                     .await?;
+                if self.crashed() {
+                    return Err(SyncError::Local("simulated crash".into()));
+                }
                 continue;
             }
             if moved_on {
@@ -1495,6 +1502,7 @@ impl McpSync {
                 // next push carries that, and is decided then. Nothing is
                 // joined, held or kept as a conflict for a server that is no
                 // longer what was pushed.
+                self.store.put_meta(&meta).await?;
                 continue;
             }
             match ack.refusal {
@@ -1502,26 +1510,34 @@ impl McpSync {
                 // Another machine changed it first: theirs is in use, this
                 // machine's change is kept for the person to restore.
                 _ => {
-                    if !entry.deleted {
-                        self.keep_as_conflict(&entry.server_id).await?;
+                    let settled = Meta {
+                        changed: 0,
+                        local_edit: None,
+                        deleted: false,
+                        ..meta
+                    };
+                    if entry.deleted {
+                        self.store.put_meta(&settled).await?;
+                    } else {
+                        self.keep_as_conflict(&settled).await?;
                     }
-                    self.store
-                        .put_meta(&Meta {
-                            changed: 0,
-                            local_edit: None,
-                            deleted: false,
-                            ..meta
-                        })
-                        .await?;
                 }
             }
         }
         Ok(())
     }
 
+    /// Tests: a simulated crash was asked for ([`Self::crash_after_next_commit`]).
+    fn crashed(&self) -> bool {
+        self.crash_after_commit
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
+    }
+
     /// Keeps this machine's version of a server (and its values, under the
-    /// conflict's own secret ids) for the person to restore.
-    async fn keep_as_conflict(&self, server_id: &str) -> Result<(), SyncError> {
+    /// conflict's own secret ids) for the person to restore, and writes the
+    /// server's sync row `meta` in the same transaction.
+    async fn keep_as_conflict(&self, meta: &Meta) -> Result<(), SyncError> {
+        let server_id = meta.server_id.as_str();
         let Some(record) = self
             .hub
             .registry()
@@ -1530,13 +1546,10 @@ impl McpSync {
             .into_iter()
             .find(|record| record.id == server_id)
         else {
+            self.store.put_meta(meta).await?;
             return Ok(());
         };
-        let downloaded = self
-            .store
-            .meta(server_id)
-            .await?
-            .is_some_and(|meta| meta.downloaded);
+        let downloaded = meta.downloaded;
         let id = format!("changed_{}", uuid::Uuid::now_v7().simple());
         let prefix = format!("mcp-conflict/{id}");
         let kept = rekeyed(&record, server_id, Some(&prefix));
@@ -1550,15 +1563,18 @@ impl McpSync {
             }
         }
         self.store
-            .put_conflict(&ConflictRow {
-                id,
-                server_id: server_id.to_owned(),
-                kind: McpSyncConflictKind::ChangedElsewhere,
-                record: kept,
-                other_server_id: None,
-                created_at: Utc::now(),
-                downloaded,
-            })
+            .put_meta_with_conflict(
+                meta,
+                &ConflictRow {
+                    id,
+                    server_id: server_id.to_owned(),
+                    kind: McpSyncConflictKind::ChangedElsewhere,
+                    record: kept,
+                    other_server_id: None,
+                    created_at: Utc::now(),
+                    downloaded,
+                },
+            )
             .await?;
         Ok(())
     }
@@ -1583,24 +1599,25 @@ impl McpSync {
             .into_iter()
             .find(|record| record.id == entry.server_id)
         else {
+            self.store.put_meta(meta).await?;
             return Ok(());
         };
         self.store
-            .put_meta(&Meta {
-                held: true,
-                ..meta.clone()
-            })
-            .await?;
-        self.store
-            .put_conflict(&ConflictRow {
-                id: format!("name_{}", record.id),
-                server_id: record.id.clone(),
-                kind: McpSyncConflictKind::SameName,
-                record,
-                other_server_id: (!other.is_empty()).then_some(other),
-                created_at: Utc::now(),
-                downloaded: meta.downloaded,
-            })
+            .put_meta_with_conflict(
+                &Meta {
+                    held: true,
+                    ..meta.clone()
+                },
+                &ConflictRow {
+                    id: format!("name_{}", record.id),
+                    server_id: record.id.clone(),
+                    kind: McpSyncConflictKind::SameName,
+                    record,
+                    other_server_id: (!other.is_empty()).then_some(other),
+                    created_at: Utc::now(),
+                    downloaded: meta.downloaded,
+                },
+            )
             .await?;
         Ok(())
     }
@@ -1636,10 +1653,7 @@ impl McpSync {
         }
         self.hub.stage_synced(record, values)?;
         self.store.commit_record(record, &commit).await?;
-        if self
-            .crash_after_commit
-            .swap(false, std::sync::atomic::Ordering::SeqCst)
-        {
+        if self.crashed() {
             return Err(HubError::Invalid(
                 "simulated crash after the registry commit".into(),
             ));

@@ -787,8 +787,24 @@ impl SyncStore {
             .collect()
     }
 
-    /// Records a conflict.
-    pub async fn put_conflict(&self, conflict: &ConflictRow) -> Result<(), RegistryError> {
+    /// Writes a server's sync row and records a conflict about it, in one
+    /// transaction.
+    pub async fn put_meta_with_conflict(
+        &self,
+        meta: &Meta,
+        conflict: &ConflictRow,
+    ) -> Result<(), RegistryError> {
+        let mut tx = self.pool.begin().await?;
+        Self::put_meta_on(&mut tx, meta).await?;
+        Self::put_conflict_on(&mut tx, conflict).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    async fn put_conflict_on(
+        conn: &mut sqlx::SqliteConnection,
+        conflict: &ConflictRow,
+    ) -> Result<(), RegistryError> {
         let kind = match conflict.kind {
             McpSyncConflictKind::SameName => "same_name",
             McpSyncConflictKind::ChangedElsewhere => "changed_elsewhere",
@@ -808,7 +824,7 @@ impl SyncStore {
         .bind(&conflict.other_server_id)
         .bind(conflict.created_at)
         .bind(i64::from(conflict.downloaded))
-        .execute(&self.pool)
+        .execute(&mut *conn)
         .await?;
         Ok(())
     }

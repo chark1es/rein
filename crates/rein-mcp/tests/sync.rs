@@ -1784,6 +1784,47 @@ async fn a_removal_made_while_the_push_is_out_still_reaches_the_others() {
     assert_eq!(relay.lock().unwrap().pushes, pushes);
 }
 
+/// Review round 5: a push's answer is recorded in one write. A removes a
+/// server while its first push is out; rein-connect takes the push, and A
+/// crashes right after recording the answer. The removal still goes out
+/// after the restart. Before, A cleared the edit that was out in one write
+/// and recorded the revision in another: a crash between them left a
+/// removal of a server that never synced, with nothing out, which the next
+/// sync dropped, so B went on to run the server.
+#[tokio::test]
+async fn a_removal_survives_a_crash_while_its_push_answer_is_recorded() {
+    let relay = relay();
+    let mut a = machine(&relay, "dev-a").await;
+    let b = machine(&relay, "dev-b").await;
+    trust_all(&[&a, &b]).await;
+    a.hub
+        .upsert(server("github", "npx", Some(token("a"))))
+        .await
+        .unwrap();
+    let hub = Arc::clone(&a.hub);
+    a.api.during_push(Box::new(move || {
+        Box::pin(async move { hub.remove("github").await.unwrap() })
+    }));
+    a.sync.crash_after_next_commit();
+    a.sync.sync_now().await;
+    restart(&mut a).await;
+    a.sync.sync_now().await;
+    a.sync.sync_now().await;
+    b.sync.sync_now().await;
+    assert!(
+        b.hub.registry().get("github").await.unwrap().is_none(),
+        "the removal reached B"
+    );
+    assert!(
+        relay
+            .lock()
+            .unwrap()
+            .entries
+            .values()
+            .all(|(entry, _)| entry.deleted)
+    );
+}
+
 /// Rule 5 (ADR-136): a removal pulled while a change of this machine's is
 /// still unsent is kept, not dropped as the cursor moves past it: once that
 /// change is answered (refused as stale, and kept as a conflict) the removal
