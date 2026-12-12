@@ -366,7 +366,7 @@ button {
   }
 
   /* Preserve the paragraph rhythm around lists, quotes and code as well. */
-  .stream-prose > :where(* + *):not(h1, h2, h3) {
+  .stream-prose > :where(* + *):not(h1, h2, h3, hr) {
     margin-top: 12px;
   }
 

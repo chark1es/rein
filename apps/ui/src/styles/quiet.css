@@ -3081,6 +3081,12 @@ dl.q-tool-io-in {
   transition:
     opacity var(--duration-popup) var(--ease-enter),
     transform var(--duration-popup) var(--ease-enter);
+}
+/* Scroll long commands independently of the decision buttons. The card
+   itself can still scroll if wrapped options exceed the available height. */
+.q-ask:has(> .q-cmd) {
+  display: flex;
+  flex-direction: column;
   max-height: 45dvh;
   overflow-y: auto;
   overscroll-behavior: contain;
@@ -3111,6 +3117,11 @@ dl.q-tool-io-in {
   white-space: pre-wrap;
   overflow-wrap: anywhere;
   margin-top: 12px;
+}
+.q-ask > .q-cmd {
+  min-height: 40px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
 }
 .dark .q-ask .q-cmd {
   background: var(--bg-sunk);
@@ -10891,11 +10902,11 @@ button.q-upd-notes {
   flex: 1 1 0;
   container: branch / inline-size;
 }
-/* Let the machine name win when there is room for only a branch icon
-   and an ellipsis. The full branch remains in the thread's footer. */
+/* Clip an unreadably short branch while keeping its full name available
+   to screen readers. The tooltip belongs to the visible text only. */
 @container branch (max-width: 56px) {
   .q-row-branch > * {
-    display: none;
+    clip-path: inset(50%);
   }
 }
 .q-inbox .q-row-status {

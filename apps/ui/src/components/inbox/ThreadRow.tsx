@@ -356,9 +356,11 @@ export function ThreadRow({
                 </span>
               ) : null}
               {layout.branch && thread.branch ? (
-                <span className="q-row-branch" title={thread.branch}>
+                <span className="q-row-branch">
                   <GitBranchIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
-                  <span className="q-mono">{thread.branch}</span>
+                  <span className="q-mono" title={thread.branch}>
+                    {thread.branch}
+                  </span>
                 </span>
               ) : null}
               {/* While dragged, the row shows what the drop does instead of its
