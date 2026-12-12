@@ -83,3 +83,21 @@ CREATE TABLE IF NOT EXISTS mcp_sync_confirmations (
 );
 CREATE INDEX IF NOT EXISTS mcp_sync_confirmations_recipient_idx
     ON mcp_sync_confirmations (recipient_device_id, sync_seq);
+
+-- What connect decided for each pushed edit (ADR-136 rule 5): accepted as a
+-- revision, or refused. Every edit is decided once. A pull may ask what
+-- became of an edit whose answer its machine never got; one with no
+-- decision yet is refused there and then (under the account's push lock),
+-- so a push of it still on its way is refused too. Kept for 30 days.
+CREATE TABLE IF NOT EXISTS mcp_sync_edits (
+    user_id    UUID NOT NULL REFERENCES users (id) ON DELETE CASCADE,
+    server_id  TEXT NOT NULL,
+    edit_id    TEXT NOT NULL,
+    accepted   BOOLEAN NOT NULL,
+    revision   BIGINT,
+    version    TEXT,
+    decided_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    PRIMARY KEY (user_id, server_id, edit_id)
+);
+CREATE INDEX IF NOT EXISTS mcp_sync_edits_decided_idx
+    ON mcp_sync_edits (user_id, decided_at);

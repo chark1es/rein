@@ -19,9 +19,9 @@ use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use chrono::{DateTime, Utc};
 use rein_protocol::{
-    LibrarySyncKind, McpPacketNeed, McpSealedConfirmation, McpSealedPacket, McpSyncAck,
-    McpSyncDefinition, McpSyncEntry, McpSyncPull, McpSyncPullResponse, McpSyncPush,
-    McpSyncPushResponse, McpSyncRefusal,
+    LibrarySyncKind, McpEditDecision, McpEditQuery, McpPacketNeed, McpSealedConfirmation,
+    McpSealedPacket, McpSyncAck, McpSyncDefinition, McpSyncEntry, McpSyncPull, McpSyncPullResponse,
+    McpSyncPush, McpSyncPushResponse, McpSyncRefusal,
 };
 use sqlx::{FromRow, Postgres, Transaction};
 use uuid::Uuid;
@@ -40,6 +40,10 @@ const MAX_PACKET: usize = 96 * 1024;
 const MAX_CONFIRMATION: usize = 1024;
 /// How many confirmation statements one push may carry.
 const MAX_CONFIRMATIONS: usize = 1024;
+/// How many edits one pull may ask about.
+const MAX_EDIT_QUERIES: usize = 1024;
+/// How long connect keeps what it decided for an edit, in days.
+const EDIT_DECISIONS_KEPT_DAYS: i32 = 30;
 
 #[derive(FromRow)]
 struct EntryRow {
@@ -151,6 +155,69 @@ async fn next_seq(tx: &mut Transaction<'_, Postgres>, user_id: Uuid) -> Result<i
     .await?)
 }
 
+/// Serializes every MCP write of one account, and every pull that asks
+/// what became of an edit (ADR-136 rule 5, review round 3).
+///
+/// Taken before a push reads any server row, including one that does not
+/// exist yet: two first pushes of one server (a push that timed out and is
+/// still running, and the change made after it) can no longer both read "no
+/// row" and both be accepted as revision 1. One lock per account rather than
+/// per server: a push writes several servers and takes the account's clock
+/// row with its first write, so per-server locks taken one by one could
+/// deadlock against it; taken first and alone, this one cannot. Released
+/// when the transaction ends.
+async fn lock_account(tx: &mut Transaction<'_, Postgres>, user_id: Uuid) -> Result<()> {
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+        .bind(format!("rein-connect mcp sync {user_id}"))
+        .execute(&mut **tx)
+        .await?;
+    Ok(())
+}
+
+/// What connect decided for `edit_id` of `server_id`, if anything:
+/// (accepted, revision, version).
+async fn decision(
+    tx: &mut Transaction<'_, Postgres>,
+    user_id: Uuid,
+    server_id: &str,
+    edit_id: &str,
+) -> Result<Option<(bool, Option<i64>, Option<String>)>> {
+    Ok(sqlx::query_as::<_, (bool, Option<i64>, Option<String>)>(
+        "SELECT accepted, revision, version FROM mcp_sync_edits
+          WHERE user_id = $1 AND server_id = $2 AND edit_id = $3",
+    )
+    .bind(user_id)
+    .bind(server_id)
+    .bind(edit_id)
+    .fetch_optional(&mut **tx)
+    .await?)
+}
+
+/// Records what connect decided for an edit. An edit is decided once: a
+/// decision already recorded stays.
+async fn decide(
+    tx: &mut Transaction<'_, Postgres>,
+    user_id: Uuid,
+    server_id: &str,
+    edit_id: &str,
+    accepted: Option<(i64, &str)>,
+) -> Result<()> {
+    sqlx::query(
+        "INSERT INTO mcp_sync_edits (user_id, server_id, edit_id, accepted, revision, version)
+         VALUES ($1,$2,$3,$4,$5,$6)
+         ON CONFLICT (user_id, server_id, edit_id) DO NOTHING",
+    )
+    .bind(user_id)
+    .bind(server_id)
+    .bind(edit_id)
+    .bind(accepted.is_some())
+    .bind(accepted.map(|(revision, _)| revision))
+    .bind(accepted.map(|(_, version)| version))
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
+
 /// `POST /v1/mcp/sync/push`.
 ///
 /// The push must carry the switch revision the daemon read
@@ -215,6 +282,15 @@ pub(crate) async fn push(
 
     let mut tx = state.store.pool.begin().await?;
     Store::library_sync_gate_in(&mut tx, user_id, Some(revision)).await?;
+    lock_account(&mut tx, user_id).await?;
+    sqlx::query(
+        "DELETE FROM mcp_sync_edits
+          WHERE user_id = $1 AND decided_at < now() - make_interval(days => $2)",
+    )
+    .bind(user_id)
+    .bind(EDIT_DECISIONS_KEPT_DAYS)
+    .execute(&mut *tx)
+    .await?;
     // The pusher's own row, held for the whole push: revoking it waits for
     // the push, and a push after the revocation finds it revoked, so no
     // packet it sent outlives the transaction that revoked it (ADR-136).
@@ -383,7 +459,9 @@ async fn push_confirmation(
 
 /// Decides one definition inside the push's transaction: stored only when
 /// newer than what connect has, and only under a name no other live server
-/// has.
+/// has. The decision is recorded by its edit id ([`decide`]), and an edit
+/// decided before is answered the same way again: a refused one (a pull
+/// asked about it first, say) is never stored later.
 async fn push_entry(
     tx: &mut Transaction<'_, Postgres>,
     user_id: Uuid,
@@ -409,6 +487,20 @@ async fn push_entry(
     .bind(&entry.server_id)
     .fetch_optional(&mut **tx)
     .await?;
+    let stale = |stored_revision: Option<i64>| McpSyncAck {
+        refusal: Some(McpSyncRefusal::Stale),
+        stored_revision,
+        ..ack(false)
+    };
+    match decision(tx, user_id, &entry.server_id, &entry.edit_id).await? {
+        Some((false, _, _)) => {
+            return Ok((stale(stored.map(|(revision, _)| revision)), false));
+        }
+        Some((true, Some(revision), _)) if revision == entry.revision => {
+            return Ok((ack(true), false));
+        }
+        _ => {}
+    }
     if let Some((stored_revision, stored_edit)) = stored
         && entry.revision <= stored_revision
     {
@@ -418,11 +510,13 @@ async fn push_entry(
         // one token are two edits, and only one of them is the revision
         // (ADR-136 rule 2).
         let same = stored_revision == entry.revision && stored_edit == entry.edit_id;
+        let accepted = same.then_some((entry.revision, entry.version.as_str()));
+        decide(tx, user_id, &entry.server_id, &entry.edit_id, accepted).await?;
         return Ok((
-            McpSyncAck {
-                refusal: (!same).then_some(McpSyncRefusal::Stale),
-                stored_revision: Some(stored_revision),
-                ..ack(same)
+            if same {
+                ack(true)
+            } else {
+                stale(Some(stored_revision))
             },
             false,
         ));
@@ -438,6 +532,7 @@ async fn push_entry(
         .fetch_optional(&mut **tx)
         .await?;
         if let Some((other, other_revision, other_version)) = other {
+            decide(tx, user_id, &entry.server_id, &entry.edit_id, None).await?;
             return Ok((
                 McpSyncAck {
                     refusal: Some(McpSyncRefusal::NameTaken),
@@ -450,6 +545,14 @@ async fn push_entry(
             ));
         }
     }
+    decide(
+        tx,
+        user_id,
+        &entry.server_id,
+        &entry.edit_id,
+        Some((entry.revision, &entry.version)),
+    )
+    .await?;
     let seq = next_seq(tx, user_id).await?;
     sqlx::query(
         "INSERT INTO mcp_sync_entries
@@ -633,6 +736,18 @@ pub async fn pull_as(
         .map(str::trim)
         .and_then(|since| since.parse::<i64>().ok());
     let waiting: Vec<String> = request.waiting.into_iter().take(1024).collect();
+    let mut queries: Vec<McpEditQuery> = request
+        .edits
+        .into_iter()
+        .filter(|query| {
+            !query.server_id.is_empty()
+                && query.server_id.len() <= 128
+                && valid_edit(&query.edit_id)
+        })
+        .take(MAX_EDIT_QUERIES)
+        .collect();
+    queries.sort();
+    queries.dedup();
 
     let mut tx = state.store.pool.begin().await?;
     let (on, switch_revision) = sqlx::query_as::<_, (bool, i64)>(
@@ -644,6 +759,7 @@ pub async fn pull_as(
     if !on {
         return Err(crate::store::library_sync_refused());
     }
+    let edits = decide_asked(&mut tx, user_id, &queries).await?;
     // Every sequence up to this one is committed: the clock row is locked
     // from a write's first sequence until it commits. Every read below is
     // bounded by it, so later commits (higher sequences) wait for the next
@@ -793,6 +909,7 @@ pub async fn pull_as(
                 sealed: URL_SAFE_NO_PAD.encode(confirmation.sealed),
             })
             .collect(),
+        edits,
         etag: cursor.map(|seq| seq.to_string()),
         server_time: Utc::now(),
         library_sync: Some(rein_protocol::LibrarySyncResponse {
@@ -800,6 +917,62 @@ pub async fn pull_as(
             revision: switch_revision,
         }),
     })
+}
+
+/// The decision for every edit a pull asks about (ADR-136 rule 5). Taken
+/// under the lock every push takes, so each answer is final: an edit with no
+/// decision yet is the server's current one (stored by a push, accepted), or
+/// it is refused now, and a push of it that arrives later is refused too.
+/// The daemon never has to guess from what a pull happened to show.
+async fn decide_asked(
+    tx: &mut Transaction<'_, Postgres>,
+    user_id: Uuid,
+    queries: &[McpEditQuery],
+) -> Result<Vec<McpEditDecision>> {
+    if queries.is_empty() {
+        return Ok(Vec::new());
+    }
+    lock_account(tx, user_id).await?;
+    let mut decisions = Vec::with_capacity(queries.len());
+    for query in queries {
+        let decided = match decision(tx, user_id, &query.server_id, &query.edit_id).await? {
+            Some(decided) => decided,
+            None => {
+                let current = sqlx::query_as::<_, (i64, String)>(
+                    "SELECT revision, version FROM mcp_sync_entries
+                      WHERE user_id = $1 AND server_id = $2 AND edit_id = $3",
+                )
+                .bind(user_id)
+                .bind(&query.server_id)
+                .bind(&query.edit_id)
+                .fetch_optional(&mut **tx)
+                .await?;
+                decide(
+                    tx,
+                    user_id,
+                    &query.server_id,
+                    &query.edit_id,
+                    current
+                        .as_ref()
+                        .map(|(revision, version)| (*revision, version.as_str())),
+                )
+                .await?;
+                match current {
+                    Some((revision, version)) => (true, Some(revision), Some(version)),
+                    None => (false, None, None),
+                }
+            }
+        };
+        let (accepted, revision, version) = decided;
+        decisions.push(McpEditDecision {
+            server_id: query.server_id.clone(),
+            edit_id: query.edit_id.clone(),
+            accepted,
+            revision: revision.filter(|_| accepted),
+            version: version.filter(|_| accepted),
+        });
+    }
+    Ok(decisions)
 }
 
 #[cfg(test)]

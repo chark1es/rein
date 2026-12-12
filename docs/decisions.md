@@ -9462,7 +9462,8 @@ updated." It did not, quickly or completely:
 
 **Status:** Accepted (2026-12-11), revised the same day after review round 1 (rules 1-9 and
 confirmed machines below) and review round 2 (the trust rule as an invariant, provenance and
-replaces in one transaction, lost push answers, consistent pulls, oversized values). Amends ADR-037 ("the owning machine keeps the secret": values now
+replaces in one transaction, lost push answers, consistent pulls, oversized values) and
+review round 3 (a decision per edit, serialized writes, vouch chains). Amends ADR-037 ("the owning machine keeps the secret": values now
 also leave, end-to-end encrypted, to the account's own computers the person confirmed). Builds on
 ADR-135: same account switch, same notices, same session and switch rules.
 
@@ -9591,10 +9592,23 @@ confirmed on one of the person's computers that already holds them.**
      server changed since it was pushed. A pulled removal is stored with the pending entries, not
      skipped, so the cursor can move past it; it applies once a change of this machine's to the
      server is answered. The edit id of every push is recorded before it goes out and cleared by
-     its answer (review round 2): a server removed here at revision 0 whose push was never
-     answered is kept, not dropped as "never synced", until the next pull shows whether
-     rein-connect took it (no pull ran since the push failed, so the cursor is still before it).
-     Taken: the removal goes out as the next revision. Not taken: it is dropped.
+     its answer (review round 2). rein-connect records what it decided for every edit, by its
+     id (`mcp_sync_edits`: accepted as revision `n`, or refused; kept 30 days), and every edit is
+     decided once: a refused edit is refused again whenever it comes back (review round 3). A
+     change or removal made here after a push whose answer never came waits for that answer: the
+     next pull asks about the edit (`McpSyncPull.edits`), and rein-connect, under the lock every
+     push takes, answers from its record, or, with no record yet, from the server's current row
+     (accepted when that edit is it) or refuses it there and then, so a push of it still on its
+     way is refused when it lands. Accepted: this machine holds revision `n` as its own and the
+     removal or change goes out as `n + 1`. Refused: a removal of a server that never synced is
+     dropped; anything else goes out as its own next edit. Nothing is decided from whether a pull
+     happened to show the server: a pull bounded by the clock can leave out a row another machine
+     rewrote meanwhile. Every write of one account is decided under one lock
+     (`pg_advisory_xact_lock` over the account, taken before any server row is read, a missing
+     one included), so two first pushes of one server can never both be revision 1 (review
+     round 3); one lock per account, not per server, because a push writes several servers and
+     takes the account's clock with its first write, and per-server locks taken one by one could
+     deadlock against it.
   6. *Revocation invalidates.* Revoking a device deletes, in the transaction that revokes it,
      every packet sealed to or by it and every statement to, from or about it. A push holds its
      own device row for the whole push, so none of its writes outlive the revocation. A recipient
@@ -9672,9 +9686,10 @@ took that device as its own bootstrap (below).
     already. rein-connect already vouches for an
     account's apps on every computer (ADR-097), which is more than this; MCP sync does not widen
     it.
-  - A push whose answer is lost and which rein-connect commits only after the next pull (a
-    request still running on the relay seconds later) can leave a removal made meanwhile
-    dropped (rule 5); the next change of that server, or removing it again, settles it.
+  - A machine that stays away longer than rein-connect keeps its edit records (30 days) and
+    then asks about an edit that is no longer the server's current one gets it refused: a
+    removal it made of a server that first synced in that lost push is dropped, and removing it
+    again settles it.
   - The confirmation is as good as the comparison. 80 bits leave no room to make a key with the
     same fingerprint; a person who sends without comparing confirms whatever key is shown.
   - Each machine's key is long-term. Whoever takes a confirmed machine's key can open every packet

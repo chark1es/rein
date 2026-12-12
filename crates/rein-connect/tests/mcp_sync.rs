@@ -860,7 +860,7 @@ async fn a_push_between_a_pulls_reads_is_never_skipped() {
     let device = b.api.actor.device_id;
     let pull = |since: Option<String>| McpSyncPull {
         since,
-        waiting: Vec::new(),
+        ..McpSyncPull::default()
     };
     let first = rein_connect::mcp_sync::pull_as(&state, user, device, pull(None), async {})
         .await
@@ -898,4 +898,240 @@ async fn a_push_between_a_pulls_reads_is_never_skipped() {
     // And the daemon ends with it.
     b.sync.sync_now().await;
     assert_eq!(value_of(&b, "linear").await, Some(token("l")));
+}
+
+/// A definition of `server_id` at `revision` as edit `edit_id`, pushed raw.
+fn raw_entry(server_id: &str, revision: i64, edit_id: &str) -> rein_protocol::McpSyncEntry {
+    let definition = rein_protocol::McpSyncDefinition {
+        name: server_id.to_owned(),
+        transport: rein_protocol::McpTransportView::Stdio {
+            command: "npx".into(),
+            args: Vec::new(),
+            cwd: None,
+            env_keys: Vec::new(),
+        },
+        tags: Vec::new(),
+        enabled: McpEnabledMatrix::default(),
+    };
+    rein_protocol::McpSyncEntry {
+        server_id: server_id.to_owned(),
+        name: server_id.to_owned(),
+        revision,
+        version: rein_protocol::McpSyncDefinition::version_of(server_id, Some(&definition)),
+        edit_id: edit_id.to_owned(),
+        definition: Some(definition),
+        deleted: false,
+        updated_at: Utc::now(),
+        updated_by: None,
+    }
+}
+
+/// A push of `entries` with one packet each for `recipient`.
+fn raw_push(entries: &[rein_protocol::McpSyncEntry], recipient: Uuid) -> Vec<u8> {
+    serde_json::to_vec(&McpSyncPush {
+        confirmations: Vec::new(),
+        entries: entries.to_vec(),
+        packets: entries
+            .iter()
+            .map(|entry| McpSealedPacket {
+                server_id: entry.server_id.clone(),
+                revision: entry.revision,
+                version: entry.version.clone(),
+                edit_id: entry.edit_id.clone(),
+                recipient_device_id: recipient.to_string(),
+                sender_device_id: String::new(),
+                sealed: "AAAA".into(),
+            })
+            .collect(),
+    })
+    .unwrap()
+}
+
+/// Waits until some backend other than `except` is blocked by `blocker`.
+async fn blocked_by(pool: &sqlx::PgPool, blocker: i32, except: &[i32]) -> i32 {
+    for _ in 0..400 {
+        let waiting: Option<i32> = sqlx::query_scalar(
+            "SELECT pid FROM pg_stat_activity
+              WHERE $1 = ANY(pg_blocking_pids(pid)) AND NOT (pid = ANY($2))
+              LIMIT 1",
+        )
+        .bind(blocker)
+        .bind(except)
+        .fetch_optional(pool)
+        .await
+        .unwrap();
+        if let Some(pid) = waiting {
+            return pid;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    panic!("nothing was blocked by backend {blocker}");
+}
+
+/// Review round 3: two first pushes of one server overlap (a push that
+/// timed out and is still running on the relay, and the change made after
+/// it). The first stops inside its transaction after deciding its definition
+/// (the recipient's device row is held); the second arrives while it is
+/// there. Before the account's push lock, the second read "no row" and was
+/// accepted as revision 1 as well, overwriting the first, while machines that
+/// had the first ignored the second at the same revision. Now the second
+/// waits for the first and is refused as stale.
+#[tokio::test]
+#[ignore = "requires REIN_TEST_DATABASE_URL (use ./scripts/test-connect.sh)"]
+async fn two_first_pushes_of_one_server_are_never_both_revision_one() {
+    let state = test_state().await;
+    let subject = format!("mcp-{}", Uuid::now_v7());
+    let a = machine(&state, &subject, "desk").await;
+    let b = machine(&state, &subject, "laptop").await;
+    let switch: rein_protocol::LibrarySyncResponse = a
+        .api
+        .call(Method::GET, "/v1/me/library-sync", None, None)
+        .await
+        .unwrap();
+    let pool = pool().await;
+    let recipient = b.api.actor.device_id;
+
+    let mut hold = pool.acquire().await.unwrap();
+    let hold_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *hold)
+        .await
+        .unwrap();
+    sqlx::query("BEGIN").execute(&mut *hold).await.unwrap();
+    sqlx::query("SELECT 1 FROM devices WHERE id = $1 FOR UPDATE")
+        .bind(recipient)
+        .execute(&mut *hold)
+        .await
+        .unwrap();
+    let push = |edit: &str| {
+        let state = state.clone();
+        let request = request(
+            Method::POST,
+            "/v1/mcp/sync/push",
+            &a.api.actor,
+            Some(raw_push(&[raw_entry("srv_first", 1, edit)], recipient)),
+            Some(switch.revision),
+        );
+        tokio::spawn(async move { send(&state, request).await })
+    };
+    let first = push("edit-first");
+    let first_pid = blocked_by(&pool, hold_pid, &[]).await;
+    let second = push("edit-second");
+    blocked_by(&pool, first_pid, &[hold_pid]).await;
+    sqlx::query("ROLLBACK").execute(&mut *hold).await.unwrap();
+
+    let mut accepted = Vec::new();
+    for push in [first, second] {
+        let (status, answer) = push.await.unwrap();
+        assert_eq!(status, StatusCode::OK, "{answer}");
+        let answer: McpSyncPushResponse = serde_json::from_value(answer).unwrap();
+        let ack = &answer.acks[0];
+        if ack.accepted {
+            accepted.push(ack.edit_id.clone());
+        } else {
+            assert_eq!(ack.refusal, Some(rein_protocol::McpSyncRefusal::Stale));
+            assert_eq!(ack.stored_revision, Some(1));
+        }
+    }
+    assert_eq!(accepted, vec!["edit-first".to_owned()]);
+    let stored: String = sqlx::query_scalar(
+        "SELECT edit_id FROM mcp_sync_entries WHERE user_id = $1 AND server_id = 'srv_first'",
+    )
+    .bind(a.api.actor.user_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(stored, "edit-first");
+}
+
+/// Review round 3: rein-connect records what it decided for every edit, and
+/// a pull can ask. An accepted edit is answered with its revision even after
+/// the server moved on; a refused one stays refused; and an edit it never
+/// saw is refused when asked, so a push of it that lands afterwards (a
+/// request still running when its machine gave up) is refused as well.
+#[tokio::test]
+#[ignore = "requires REIN_TEST_DATABASE_URL (use ./scripts/test-connect.sh)"]
+async fn every_edit_is_decided_once_and_a_pull_can_ask_what_became_of_it() {
+    let state = test_state().await;
+    let subject = format!("mcp-{}", Uuid::now_v7());
+    let a = machine(&state, &subject, "desk").await;
+    let b = machine(&state, &subject, "laptop").await;
+    let switch: rein_protocol::LibrarySyncResponse = a
+        .api
+        .call(Method::GET, "/v1/me/library-sync", None, None)
+        .await
+        .unwrap();
+    let recipient = b.api.actor.device_id;
+    let push = |entry: rein_protocol::McpSyncEntry| {
+        let api = Arc::clone(&a.api);
+        async move {
+            let answer: McpSyncPushResponse = api
+                .call(
+                    Method::POST,
+                    "/v1/mcp/sync/push",
+                    Some(raw_push(&[entry], recipient)),
+                    Some(switch.revision),
+                )
+                .await
+                .unwrap();
+            answer.acks[0].clone()
+        }
+    };
+    assert!(push(raw_entry("srv_asked", 1, "one")).await.accepted);
+    assert!(push(raw_entry("srv_asked", 2, "two")).await.accepted);
+    let stale = push(raw_entry("srv_asked", 2, "rival")).await;
+    assert!(!stale.accepted);
+
+    let ask = |edits: &[(&str, &str)]| McpSyncPull {
+        since: None,
+        waiting: Vec::new(),
+        edits: edits
+            .iter()
+            .map(|(server_id, edit_id)| rein_protocol::McpEditQuery {
+                server_id: (*server_id).to_owned(),
+                edit_id: (*edit_id).to_owned(),
+            })
+            .collect(),
+    };
+    let user = a.api.actor.user_id;
+    let device = a.api.actor.device_id;
+    let answer = rein_connect::mcp_sync::pull_as(
+        &state,
+        user,
+        device,
+        ask(&[
+            ("srv_asked", "one"),
+            ("srv_asked", "rival"),
+            ("srv_late", "late"),
+        ]),
+        async {},
+    )
+    .await
+    .unwrap();
+    let of = |edit: &str| {
+        answer
+            .edits
+            .iter()
+            .find(|decision| decision.edit_id == edit)
+            .cloned()
+            .unwrap()
+    };
+    assert!(of("one").accepted);
+    assert_eq!(of("one").revision, Some(1));
+    assert!(!of("rival").accepted);
+    assert!(!of("late").accepted, "never seen: refused when asked");
+
+    // The push of the edit asked about lands now: refused, nothing stored.
+    let late = push(raw_entry("srv_late", 1, "late")).await;
+    assert!(!late.accepted);
+    let pool = pool().await;
+    let rows: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM mcp_sync_entries WHERE user_id = $1 AND server_id = 'srv_late'",
+    )
+    .bind(user)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(rows, 0);
+    // The rival stays refused, even at a revision that would be newer.
+    assert!(!push(raw_entry("srv_asked", 3, "rival")).await.accepted);
 }

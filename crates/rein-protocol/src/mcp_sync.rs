@@ -202,6 +202,41 @@ pub struct McpSyncPull {
     /// packets for this machine come back whatever the cursor.
     #[serde(default)]
     pub waiting: Vec<String>,
+    /// Edits this machine pushed and never got an answer for, that it has
+    /// not pushed again since (it changed or removed the server meanwhile):
+    /// rein-connect answers what it decided for each ([`McpEditDecision`]).
+    #[serde(default)]
+    pub edits: Vec<McpEditQuery>,
+}
+
+/// "What happened to my edit?" (ADR-136 rule 5).
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct McpEditQuery {
+    /// Server id.
+    pub server_id: String,
+    /// The edit pushed.
+    pub edit_id: String,
+}
+
+/// What rein-connect decided for one edit, kept for a bounded time
+/// (ADR-136 rule 5). Every edit is decided once: accepted as a revision, or
+/// refused. An edit rein-connect has no decision for when a pull asks about
+/// it is refused there and then, under the lock pushes take, so a push of it
+/// still on its way is refused too and the answer is final.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpEditDecision {
+    /// Server id.
+    pub server_id: String,
+    /// The edit.
+    pub edit_id: String,
+    /// Stored as `revision`.
+    pub accepted: bool,
+    /// The revision it was stored as, when accepted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision: Option<i64>,
+    /// The version it was stored with, when accepted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
 }
 
 /// An approved machine of the account that has no packet for a server's
@@ -233,6 +268,9 @@ pub struct McpSyncPullResponse {
     /// cursor (all of them without one).
     #[serde(default)]
     pub confirmations: Vec<McpSealedConfirmation>,
+    /// The decision for every edit the pull asked about.
+    #[serde(default)]
+    pub edits: Vec<McpEditDecision>,
     /// Cursor for the next pull.
     pub etag: Option<String>,
     /// Server time.

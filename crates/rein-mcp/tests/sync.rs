@@ -18,10 +18,10 @@ use rein_mcp::sync::{McpSync, McpSyncApi, SyncAccount, SyncDevice, SyncError};
 use rein_mcp::upstream::UpstreamLimits;
 use rein_protocol::library_sync::LibrarySwitch;
 use rein_protocol::{
-    HostId, McpEnabledMatrix, McpPacketNeed, McpSealedConfirmation, McpSealedPacket,
-    McpSecretInput, McpServerInput, McpServerStatusKind, McpSyncAck, McpSyncConflictKind,
-    McpSyncEntry, McpSyncPull, McpSyncPullResponse, McpSyncPush, McpSyncPushResponse,
-    McpSyncRefusal, McpSyncResolution, McpSyncState, McpTransportInput,
+    HostId, McpEditDecision, McpEnabledMatrix, McpPacketNeed, McpSealedConfirmation,
+    McpSealedPacket, McpSecretInput, McpServerInput, McpServerStatusKind, McpSyncAck,
+    McpSyncConflictKind, McpSyncEntry, McpSyncPull, McpSyncPullResponse, McpSyncPush,
+    McpSyncPushResponse, McpSyncRefusal, McpSyncResolution, McpSyncState, McpTransportInput,
 };
 
 const USER: &str = "user-1";
@@ -44,6 +44,14 @@ struct Relay {
     replay_packets: Vec<McpSealedPacket>,
     pushes: u32,
     pulls: u32,
+    /// What the relay decided for each edit: (server, edit) -> the
+    /// (revision, version) it was stored as, or `None` when refused.
+    decisions: BTreeMap<(String, String), Option<(i64, String)>>,
+    /// Every answer the relay gave a pushed definition.
+    acks: Vec<McpSyncAck>,
+    /// The next pull is served as of this sequence (its clock read before
+    /// a later write committed): nothing above it, and it is the cursor.
+    bound_next: Option<i64>,
 }
 
 impl Relay {
@@ -55,10 +63,44 @@ impl Relay {
                 .entries
                 .get(&entry.server_id)
                 .map(|(entry, _)| entry.clone());
+            let key = (entry.server_id.clone(), entry.edit_id.clone());
+            match self.decisions.get(&key) {
+                // Decided once: refused stays refused.
+                Some(None) => {
+                    acks.push(McpSyncAck {
+                        server_id: entry.server_id.clone(),
+                        revision: entry.revision,
+                        edit_id: entry.edit_id.clone(),
+                        accepted: false,
+                        refusal: Some(McpSyncRefusal::Stale),
+                        stored_revision: stored.as_ref().map(|stored| stored.revision),
+                        stored_server_id: None,
+                        stored_version: None,
+                    });
+                    continue;
+                }
+                Some(Some((revision, _))) if *revision == entry.revision => {
+                    acks.push(McpSyncAck {
+                        server_id: entry.server_id.clone(),
+                        revision: entry.revision,
+                        edit_id: entry.edit_id.clone(),
+                        accepted: true,
+                        refusal: None,
+                        stored_revision: None,
+                        stored_server_id: None,
+                        stored_version: None,
+                    });
+                    continue;
+                }
+                _ => {}
+            }
             if let Some(stored) = &stored
                 && entry.revision <= stored.revision
             {
                 let same = stored.revision == entry.revision && stored.edit_id == entry.edit_id;
+                self.decisions
+                    .entry(key)
+                    .or_insert_with(|| same.then(|| (entry.revision, entry.version.clone())));
                 acks.push(McpSyncAck {
                     server_id: entry.server_id.clone(),
                     revision: entry.revision,
@@ -76,6 +118,7 @@ impl Relay {
                     !other.deleted && other.name == entry.name && other.server_id != entry.server_id
                 })
             {
+                self.decisions.entry(key).or_insert(None);
                 acks.push(McpSyncAck {
                     server_id: entry.server_id.clone(),
                     revision: entry.revision,
@@ -89,6 +132,9 @@ impl Relay {
                 continue;
             }
             self.seq += 1;
+            self.decisions
+                .entry(key)
+                .or_insert_with(|| Some((entry.revision, entry.version.clone())));
             entry.updated_by = Some(device.to_owned());
             acks.push(McpSyncAck {
                 server_id: entry.server_id.clone(),
@@ -144,6 +190,7 @@ impl Relay {
                 (confirmation, self.seq),
             );
         }
+        self.acks.extend(acks.iter().cloned());
         McpSyncPushResponse {
             acks,
             packets_stored: stored,
@@ -159,10 +206,28 @@ impl Relay {
             .as_deref()
             .and_then(|s| s.parse().ok())
             .unwrap_or(0);
+        // What became of each edit asked about; one with no decision yet is
+        // refused now, so it never lands later.
+        let edits = request
+            .edits
+            .iter()
+            .map(|query| {
+                let key = (query.server_id.clone(), query.edit_id.clone());
+                let decided = self.decisions.entry(key).or_insert(None).clone();
+                McpEditDecision {
+                    server_id: query.server_id.clone(),
+                    edit_id: query.edit_id.clone(),
+                    accepted: decided.is_some(),
+                    revision: decided.as_ref().map(|(revision, _)| *revision),
+                    version: decided.map(|(_, version)| version),
+                }
+            })
+            .collect();
+        let bound = self.bound_next.take().unwrap_or(self.seq);
         let mut entries: Vec<(i64, McpSyncEntry)> = self
             .entries
             .values()
-            .filter(|(_, seq)| *seq > since)
+            .filter(|(_, seq)| *seq > since && *seq <= bound)
             .map(|(entry, seq)| (*seq, entry.clone()))
             .collect();
         entries.sort_by_key(|(seq, _)| *seq);
@@ -173,6 +238,7 @@ impl Relay {
             .values()
             .filter(|(packet, seq)| {
                 packet.recipient_device_id == device
+                    && *seq <= bound
                     && (*seq > since || request.waiting.contains(&packet.server_id))
             })
             .map(|(packet, _)| packet.clone())
@@ -205,7 +271,7 @@ impl Relay {
             .confirmations
             .values()
             .filter(|(confirmation, seq)| {
-                confirmation.recipient_device_id == device && *seq > since
+                confirmation.recipient_device_id == device && *seq > since && *seq <= bound
             })
             .map(|(confirmation, _)| confirmation.clone())
             .collect();
@@ -214,7 +280,8 @@ impl Relay {
             packets,
             needs,
             confirmations,
-            etag: Some(self.seq.max(since).to_string()),
+            edits,
+            etag: Some(bound.max(since).to_string()),
             server_time: Utc::now(),
             library_sync: Some(rein_protocol::LibrarySyncResponse {
                 library_sync: true,
@@ -244,6 +311,10 @@ struct Api {
     during_switch: Mutex<Option<Hook>>,
     /// The next push's answer is lost after the relay took it.
     lose_answer: std::sync::atomic::AtomicBool,
+    /// The next push is still on its way when the connection drops: the
+    /// relay takes it only when the test lands it ([`Api::land_held`]).
+    hold_push: std::sync::atomic::AtomicBool,
+    held: Mutex<Option<McpSyncPush>>,
 }
 
 impl Api {
@@ -268,6 +339,13 @@ impl Api {
 
     fn during_switch(&self, hook: Hook) {
         *self.during_switch.lock().unwrap() = Some(hook);
+    }
+
+    /// The held push reaches the relay now, long after its machine gave up
+    /// on it. Returns the relay's answer, which nobody reads.
+    fn land_held(&self) -> McpSyncPushResponse {
+        let request = self.held.lock().unwrap().take().expect("a held push");
+        self.relay().lock().unwrap().push(&self.device, request)
     }
 }
 
@@ -321,6 +399,13 @@ impl McpSyncApi for Api {
         request: McpSyncPush,
         revision: Option<i64>,
     ) -> Result<McpSyncPushResponse, SyncError> {
+        if self
+            .hold_push
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            *self.held.lock().unwrap() = Some(request);
+            return Err(SyncError::Failed("the request timed out".into()));
+        }
         let answer = {
             let relay = self.relay();
             let mut relay = relay.lock().unwrap();
@@ -467,6 +552,8 @@ async fn machine_with(
         during_pull: Mutex::new(None),
         during_switch: Mutex::new(None),
         lose_answer: std::sync::atomic::AtomicBool::new(false),
+        hold_push: std::sync::atomic::AtomicBool::new(false),
+        held: Mutex::new(None),
     });
     let sync = McpSync::open(
         Arc::clone(&hub),
@@ -2232,6 +2319,118 @@ async fn a_removal_after_a_push_whose_answer_was_lost_still_reaches_the_others()
             .values()
             .all(|(entry, _)| entry.name != "linear")
     );
+}
+
+/// Rule 5 (review round 3): a server's first push is still on its way to
+/// rein-connect when the connection drops, the person removes the server,
+/// the next pull shows nothing of it, and only then does the push land.
+/// Nothing is decided from what that pull showed: the pull asks what
+/// rein-connect decided for the edit, which is refused there and then, so
+/// the late push is refused too and no machine ever runs the server.
+#[tokio::test]
+async fn a_first_push_landing_after_its_removal_was_settled_runs_nowhere() {
+    let relay = relay();
+    let a = machine(&relay, "dev-a").await;
+    let b = machine(&relay, "dev-b").await;
+    trust_all(&[&a, &b]).await;
+    a.hub
+        .upsert(server("github", "npx", Some(token("a"))))
+        .await
+        .unwrap();
+    a.api
+        .hold_push
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(a.sync.sync_now().await.state, McpSyncState::Offline);
+    a.hub.remove("github").await.unwrap();
+    a.sync.sync_now().await;
+    let late = a.api.land_held();
+    assert!(
+        late.acks.iter().all(|ack| !ack.accepted),
+        "an edit already refused is never stored: {late:?}"
+    );
+    for _ in 0..2 {
+        a.sync.sync_now().await;
+        b.sync.sync_now().await;
+    }
+    assert!(b.hub.registry().get("github").await.unwrap().is_none());
+    assert!(
+        relay
+            .lock()
+            .unwrap()
+            .entries
+            .values()
+            .all(|(entry, _)| entry.name != "github")
+    );
+    let pushes = relay.lock().unwrap().pushes;
+    a.sync.sync_now().await;
+    assert_eq!(relay.lock().unwrap().pushes, pushes, "settled");
+}
+
+/// Rule 5 (review round 3), the reviewer's sequence: the first push is taken
+/// and its answer lost; the person removes the server; another machine
+/// changes it (revision 2) after this machine's next pull read the clock and
+/// before it read the definitions, so that pull shows nothing of the server.
+/// The removal is not dropped for that. rein-connect's record says the edit
+/// is revision 1, so the removal goes out as revision 2, and, like any
+/// removal that reaches rein-connect after another machine's change, it is
+/// refused as stale (rule 2): every machine ends with that change.
+#[tokio::test]
+async fn a_removal_is_settled_by_the_relays_record_not_by_what_a_pull_showed() {
+    let relay = relay();
+    let a = machine(&relay, "dev-a").await;
+    let b = machine(&relay, "dev-b").await;
+    trust_all(&[&a, &b]).await;
+    a.hub
+        .upsert(server("github", "npx", Some(token("a"))))
+        .await
+        .unwrap();
+    let hub = Arc::clone(&a.hub);
+    a.api.during_push(Box::new(move || {
+        Box::pin(async move { hub.remove("github").await.unwrap() })
+    }));
+    a.api
+        .lose_answer
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(a.sync.sync_now().await.state, McpSyncState::Offline);
+    b.sync.sync_now().await;
+    assert_eq!(value_of(&b, "github").await, Some(token("a")));
+    let id = b.hub.registry().get("github").await.unwrap().unwrap().id;
+
+    // The clock a's next pull reads, then b's change commits.
+    let clock = relay.lock().unwrap().seq;
+    b.hub
+        .upsert(server("github", "npx", Some(token("b"))))
+        .await
+        .unwrap();
+    b.sync.sync_now().await;
+    let changed = relay.lock().unwrap().entries[&id].0.clone();
+    assert_eq!(changed.revision, 2);
+    relay.lock().unwrap().bound_next = Some(clock);
+    a.sync.sync_now().await;
+    for _ in 0..2 {
+        a.sync.sync_now().await;
+        b.sync.sync_now().await;
+    }
+
+    let removal = relay
+        .lock()
+        .unwrap()
+        .acks
+        .iter()
+        .find(|ack| ack.server_id == id && ack.revision == 2 && ack.edit_id != changed.edit_id)
+        .cloned();
+    let removal = removal.expect("the removal went out after the edit rein-connect took");
+    assert_eq!(removal.refusal, Some(McpSyncRefusal::Stale));
+    for machine in [&a, &b] {
+        assert_eq!(value_of(machine, "github").await, Some(token("b")));
+    }
+    assert_eq!(
+        relay.lock().unwrap().entries[&id].0.edit_id,
+        changed.edit_id
+    );
+    let pushes = relay.lock().unwrap().pushes;
+    a.sync.sync_now().await;
+    assert_eq!(relay.lock().unwrap().pushes, pushes, "settled");
 }
 
 /// Rule 8 (review round 2): a server too large for a packet is held back

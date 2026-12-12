@@ -44,10 +44,11 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use chrono::Utc;
 use rein_protocol::library_sync::{LibrarySwitch, LibrarySyncView};
 use rein_protocol::{
-    McpPacketNeed, McpSealedConfirmation, McpSealedPacket, McpServerStatusKind, McpServerSync,
-    McpServerView, McpSyncConflict, McpSyncConflictKind, McpSyncDefinition, McpSyncEntry,
-    McpSyncMachine, McpSyncPull, McpSyncPullResponse, McpSyncPush, McpSyncPushResponse,
-    McpSyncRefusal, McpSyncResolution, McpSyncState, McpSyncStatus, McpTransportView,
+    McpEditDecision, McpEditQuery, McpPacketNeed, McpSealedConfirmation, McpSealedPacket,
+    McpServerStatusKind, McpServerSync, McpServerView, McpSyncConflict, McpSyncConflictKind,
+    McpSyncDefinition, McpSyncEntry, McpSyncMachine, McpSyncPull, McpSyncPullResponse, McpSyncPush,
+    McpSyncPushResponse, McpSyncRefusal, McpSyncResolution, McpSyncState, McpSyncStatus,
+    McpTransportView,
 };
 use serde::{Deserialize, Serialize};
 use tokio::sync::Notify;
@@ -336,6 +337,16 @@ fn edit_of(meta: Option<&Meta>) -> String {
         .unwrap_or_else(new_edit)
 }
 
+/// The edit this server's last push went out as, when that push was never
+/// answered and the server changed (or was removed) here since: it waits
+/// for rein-connect's decision about that edit before anything else of it
+/// goes out (ADR-136 rule 5).
+fn unanswered(meta: &Meta) -> Option<&str> {
+    meta.pushed_edit
+        .as_deref()
+        .filter(|pushed| meta.local_edit.as_deref() != Some(*pushed))
+}
+
 /// The plaintext of a confirmation statement: "I confirmed `subject`'s
 /// `key`", or with `receive_only`, "I hear from it" (it is my first
 /// confirmer, or vouched for by one), which never makes it a machine to
@@ -390,6 +401,9 @@ struct Prepared {
     changed: BTreeMap<String, i64>,
     cursor: Option<String>,
     waiting: Vec<String>,
+    /// Edits pushed earlier whose answer never came, of servers changed or
+    /// removed here since: the pull asks rein-connect what it decided.
+    asked: Vec<McpEditQuery>,
     peers: Peers,
 }
 
@@ -1160,7 +1174,7 @@ impl McpSync {
             // Never synced (a server from before sync, or new), or changed
             // here since: it goes out.
             let due = meta.is_none_or(|meta| meta.changed > 0 || meta.revision == 0);
-            if !due {
+            if !due || meta.is_some_and(|meta| unanswered(meta).is_some()) {
                 continue;
             }
             let definition = definition_of(record);
@@ -1214,7 +1228,9 @@ impl McpSync {
         }
         // Removed here since it last synced: a tombstone goes out.
         for meta in metas.values() {
-            if !(meta.deleted && meta.changed > 0 && meta.revision > 0) {
+            if !(meta.deleted && meta.changed > 0 && meta.revision > 0)
+                || unanswered(meta).is_some()
+            {
                 continue;
             }
             changed.insert(meta.server_id.clone(), meta.changed);
@@ -1382,6 +1398,18 @@ impl McpSync {
                     .await?;
             }
         }
+        let asked = self
+            .store
+            .metas()
+            .await?
+            .values()
+            .filter_map(|meta| {
+                unanswered(meta).map(|edit_id| McpEditQuery {
+                    server_id: meta.server_id.clone(),
+                    edit_id: edit_id.to_owned(),
+                })
+            })
+            .collect();
         Ok(Prepared {
             account,
             entries,
@@ -1392,6 +1420,7 @@ impl McpSync {
             changed,
             cursor: self.store.cursor().await?,
             waiting: self.store.pending().await?.into_keys().collect(),
+            asked,
             peers,
         })
     }
@@ -1714,7 +1743,7 @@ impl McpSync {
         prepared: &Prepared,
         pull: McpSyncPullResponse,
     ) -> Result<(), SyncError> {
-        self.reconcile_unanswered(&pull.entries).await?;
+        self.reconcile_unanswered(prepared, &pull.edits).await?;
         for entry in &pull.entries {
             let meta = self.store.meta(&entry.server_id).await?;
             // Never older than, or the same as, what this machine holds.
@@ -1773,36 +1802,63 @@ impl McpSync {
         Ok(())
     }
 
-    /// Settles removals of servers whose first push went out and was never
-    /// answered (ADR-136 rule 5). The cursor has not moved since that push
-    /// (only a pull moves it, and none ran after the push failed), so this
-    /// pull shows the server if rein-connect took it. Taken: the removal
-    /// goes out as the next revision, so the others remove it too. Not
-    /// taken: nobody else has it, and the removal is dropped.
-    async fn reconcile_unanswered(&self, entries: &[McpSyncEntry]) -> Result<(), SyncError> {
-        for meta in self.store.metas().await?.into_values() {
-            if !(meta.deleted && meta.revision == 0 && meta.pushed_edit.is_some()) {
+    /// Settles edits whose push went out and was never answered, from what
+    /// rein-connect decided for each (ADR-136 rule 5, review round 3).
+    /// rein-connect records every edit's decision by its id, and one a pull
+    /// asks about with no decision yet is refused there and then, so the
+    /// answer is final: nothing is decided from whether a pull happened to
+    /// show the server.
+    ///
+    /// - Accepted as revision `n`: this machine holds `n` as its own, and
+    ///   what the person did since (a removal, a change) goes out as `n + 1`.
+    /// - Refused: nobody holds that edit. A server removed here that never
+    ///   synced is dropped; anything else goes out as its own next edit.
+    /// - No answer (an older relay): kept, and asked again.
+    async fn reconcile_unanswered(
+        &self,
+        prepared: &Prepared,
+        decisions: &[McpEditDecision],
+    ) -> Result<(), SyncError> {
+        for decision in decisions {
+            let asked = prepared.asked.iter().any(|query| {
+                query.server_id == decision.server_id && query.edit_id == decision.edit_id
+            });
+            if !asked {
                 continue;
             }
-            let held = entries
-                .iter()
-                .filter(|entry| entry.server_id == meta.server_id)
-                .max_by_key(|entry| entry.revision);
-            match held {
-                Some(entry) => {
+            let Some(meta) = self.store.meta(&decision.server_id).await? else {
+                continue;
+            };
+            if unanswered(&meta) != Some(decision.edit_id.as_str()) {
+                continue;
+            }
+            match (decision.accepted, decision.revision, &decision.version) {
+                (true, Some(revision), Some(version)) if revision > meta.revision => {
                     self.store
                         .put_meta(&Meta {
-                            revision: entry.revision,
-                            version: entry.version.clone(),
-                            edit_id: entry.edit_id.clone(),
+                            revision,
+                            version: version.clone(),
+                            edit_id: decision.edit_id.clone(),
+                            from_device: Some(prepared.account.device_id.clone()),
                             pushed_edit: None,
                             ..meta
                         })
                         .await?;
-                    self.wake.notify_one();
                 }
-                None => self.store.remove_meta(&meta.server_id).await?,
+                (false, _, _) if meta.deleted && meta.revision == 0 => {
+                    self.store.remove_meta(&meta.server_id).await?;
+                    continue;
+                }
+                _ => {
+                    self.store
+                        .put_meta(&Meta {
+                            pushed_edit: None,
+                            ..meta
+                        })
+                        .await?;
+                }
             }
+            self.wake.notify_one();
         }
         Ok(())
     }
@@ -2175,11 +2231,15 @@ impl McpSync {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone();
+        // A change waiting for rein-connect's decision about an earlier
+        // edit of it is not unsent: the next pull asks, and its answer wakes
+        // the push (rule 5).
         Ok(metas.values().any(|meta| {
             meta.changed > 0
                 && !meta.held
                 && (meta.revision > 0 || !meta.deleted)
                 && !held_back.contains(&meta.server_id)
+                && unanswered(meta).is_none()
         }) || records
             .iter()
             .any(|record| !metas.contains_key(&record.id) && !held_back.contains(&record.id))
@@ -2694,6 +2754,7 @@ async fn exchange(
                 McpSyncPull {
                     since: prepared.cursor.clone(),
                     waiting: prepared.waiting.clone(),
+                    edits: prepared.asked.clone(),
                 },
             )
             .await
