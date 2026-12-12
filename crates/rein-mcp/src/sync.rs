@@ -322,6 +322,8 @@ fn rekeyed(record: &ServerRecord, server_id: &str, prefix: Option<&str>) -> Serv
 
 /// A packet opened for this machine: one server's values at one edit.
 struct Opened {
+    /// The machine that sealed it.
+    sender: String,
     revision: i64,
     version: String,
     edit_id: String,
@@ -390,6 +392,22 @@ impl Peers {
     /// declined it for any key): it is not asked about.
     fn decided(&self, device_id: &str) -> bool {
         self.sends(device_id) || self.trust.declined.contains(device_id)
+    }
+
+    /// The revision `meta` holds may leave this machine: sealed again for
+    /// another machine, or changed here and pushed as this machine's own.
+    /// One authorised only by this machine's first confirmer may not, until
+    /// the person confirms that machine here (review round 6): the
+    /// exception that lets a new computer start stays on that computer.
+    fn relays(&self, meta: &Meta) -> bool {
+        !meta.bootstrap_only || meta.source.as_deref().is_some_and(|source| self.sends(source))
+    }
+
+    /// Whether a revision applied from `sender`'s packet was authorised only
+    /// by the first-confirmer exception: `sender` is heard from without
+    /// being confirmed here.
+    fn bootstrap_only(&self, sender: &str) -> bool {
+        !self.sends(sender)
     }
 }
 
@@ -1254,6 +1272,18 @@ impl McpSync {
             if !due || meta.is_some_and(|meta| unanswered(meta).is_some()) {
                 continue;
             }
+            // A change here of what only the first confirmer sealed for this
+            // machine is not this machine's to publish: its definition and
+            // values are that machine's (review round 6). Held back until the
+            // person confirms that machine here.
+            if meta.is_some_and(|meta| !peers.relays(meta)) {
+                tracing::warn!(
+                    server = %record.name,
+                    "this MCP server came only from the machine that first confirmed this one; a change of it here does not sync until that machine is confirmed here"
+                );
+                held_back.insert(record.id.clone());
+                continue;
+            }
             let definition = definition_of(record);
             let version = version_of(&record.id, Some(&definition));
             let revision = meta.map_or(0, |meta| meta.revision) + 1;
@@ -1369,6 +1399,7 @@ impl McpSync {
                 || meta.edit_id != need.edit_id
                 || meta.changed > 0
                 || meta.held
+                || !peers.relays(meta)
             {
                 continue;
             }
@@ -1594,6 +1625,8 @@ impl McpSync {
                         downloaded: meta.downloaded,
                         yield_to: None,
                         pushed_edit: None,
+                        source: None,
+                        bootstrap_only: false,
                     })
                     .await?;
                 if self.crashed() {
@@ -1846,7 +1879,7 @@ impl McpSync {
         }
         let peers = self.take_statements(prepared, &pull.confirmations).await?;
         let opened = self.open_packets(prepared, &peers, &pull.packets);
-        self.settle(&opened).await?;
+        self.settle(&peers, &opened).await?;
         self.ask_about(prepared, &peers, &pull.needs).await?;
         let meetable: BTreeSet<NeedKey> = self
             .satisfiable(prepared, &peers, pull.needs.clone())
@@ -1992,6 +2025,7 @@ impl McpSync {
                 opened.insert(
                     packet.server_id.clone(),
                     Opened {
+                        sender: packet.sender_device_id.clone(),
                         revision: packet.revision,
                         version: packet.version.clone(),
                         edit_id: packet.edit_id.clone(),
@@ -2007,7 +2041,11 @@ impl McpSync {
     /// change of this machine's is still out, and its name is free. Repeats
     /// while anything applied, so a rename that frees a name lets the next
     /// one in.
-    async fn settle(&self, opened: &BTreeMap<String, Opened>) -> Result<(), SyncError> {
+    async fn settle(
+        &self,
+        peers: &Peers,
+        opened: &BTreeMap<String, Opened>,
+    ) -> Result<(), SyncError> {
         loop {
             let mut progress = false;
             let records = self.hub.registry().list().await?;
@@ -2037,12 +2075,14 @@ impl McpSync {
                     // account sealed it for this one (ADR-136 rule 3): one
                     // rein-connect wrote on its own stays pending, and the
                     // server keeps running.
-                    let authentic = opened.get(&server_id).is_some_and(|packet| {
+                    let Some(packet) = opened.get(&server_id).filter(|packet| {
                         packet.revision == entry.revision
                             && packet.version == entry.version
                             && packet.edit_id == entry.edit_id
-                    });
-                    if !authentic || entry.version != version_of(&server_id, None) {
+                    }) else {
+                        continue;
+                    };
+                    if entry.version != version_of(&server_id, None) {
                         continue;
                     }
                     self.hub.remove_synced(&server_id).await?;
@@ -2060,6 +2100,8 @@ impl McpSync {
                             downloaded: false,
                             yield_to: None,
                             pushed_edit: None,
+                            source: Some(packet.sender.clone()),
+                            bootstrap_only: peers.bootstrap_only(&packet.sender),
                         })
                         .await?;
                     self.store.remove_pending(&server_id).await?;
@@ -2090,7 +2132,11 @@ impl McpSync {
                 if version_of(&server_id, Some(definition)) != entry.version {
                     continue;
                 }
-                let meta_for = |downloaded: bool| Meta {
+                // Joined with an identical server of this machine's own, the
+                // revision holds nothing the sender chose; otherwise it is
+                // what the sender sealed, and records whether only the first
+                // confirmer vouched for it (review round 6).
+                let meta_for = |downloaded: bool, own: bool| Meta {
                     server_id: server_id.clone(),
                     revision: entry.revision,
                     version: entry.version.clone(),
@@ -2103,6 +2149,8 @@ impl McpSync {
                     downloaded,
                     yield_to: None,
                     pushed_edit: None,
+                    source: Some(packet.sender.clone()),
+                    bootstrap_only: !own && peers.bootstrap_only(&packet.sender),
                 };
                 let applied = if let Some(local) = taken {
                     // The name is this machine's own server's: it gives way
@@ -2124,7 +2172,7 @@ impl McpSync {
                     // machine's own were; otherwise the account's (rule 1).
                     let commit = Commit {
                         replaces: Some(local.id.clone()),
-                        metas: vec![meta_for(local_meta.downloaded || !same)],
+                        metas: vec![meta_for(local_meta.downloaded || !same, same)],
                         remove_metas: vec![local.id.clone()],
                         remove_pending: vec![server_id.clone()],
                         remove_conflicts: vec![format!("name_{}", local.id)],
@@ -2139,7 +2187,7 @@ impl McpSync {
                     // account's, not this machine's (rule 1), written with
                     // the row in one transaction.
                     let commit = Commit {
-                        metas: vec![meta_for(true)],
+                        metas: vec![meta_for(true, false)],
                         remove_pending: vec![server_id.clone()],
                         ..Commit::default()
                     };
@@ -2189,6 +2237,7 @@ impl McpSync {
                 || meta.edit_id != need.edit_id
                 || meta.changed > 0
                 || meta.held
+                || !peers.relays(meta)
             {
                 continue;
             }
@@ -2248,6 +2297,7 @@ impl McpSync {
                 || meta.changed > 0
                 || meta.revision != need.revision
                 || meta.edit_id != need.edit_id
+                || !peers.relays(meta)
             {
                 continue;
             }
@@ -2513,6 +2563,8 @@ impl McpSync {
                         downloaded,
                         yield_to: None,
                         pushed_edit: None,
+                        source: None,
+                        bootstrap_only: false,
                     }],
                     remove_metas: vec![local.clone()],
                     remove_pending: vec![other.clone()],
@@ -2568,6 +2620,8 @@ impl McpSync {
                         downloaded,
                         yield_to: None,
                         pushed_edit: None,
+                        source: None,
+                        bootstrap_only: false,
                     }],
                     remove_conflicts: vec![conflict.id.clone()],
                     ..Commit::default()
@@ -2639,6 +2693,8 @@ impl McpSync {
                             || meta.as_ref().is_some_and(|meta| meta.downloaded),
                         yield_to: None,
                         pushed_edit: meta.as_ref().and_then(|meta| meta.pushed_edit.clone()),
+                        source: None,
+                        bootstrap_only: false,
                     }],
                     remove_pending: vec![conflict.server_id.clone()],
                     remove_conflicts: vec![conflict.id.clone()],
@@ -2677,6 +2733,8 @@ impl McpSync {
                         downloaded: conflict.downloaded,
                         yield_to: None,
                         pushed_edit: None,
+                        source: None,
+                        bootstrap_only: false,
                     }],
                     remove_conflicts: vec![conflict.id.clone()],
                     ..Commit::default()
@@ -2918,7 +2976,10 @@ pub(crate) struct TrustView {
 ///   is neither (its first-confirmer row included); the person decides about
 ///   the new key here.
 /// - The first confirmer is heard from, never sent to, while it is listed
-///   with the key its statement opened with.
+///   with the key its statement opened with, and only until the person
+///   confirms a machine here (review round 6): from then on only machines
+///   confirmed here are heard from, the first confirmer too only once it is
+///   confirmed here itself.
 pub(crate) fn derive_trust(
     me: &str,
     my_key: &str,
@@ -2934,6 +2995,11 @@ pub(crate) fn derive_trust(
     let mut view = TrustView::default();
     // Declined here, or listed with another key than the one decided here.
     let mut blocked = BTreeSet::new();
+    // The person confirmed a machine here: the first-confirmer exception,
+    // which only lets a new computer start, is over.
+    let confirmed_here = trusts
+        .iter()
+        .any(|(device, trust)| device != me && trust.level == TrustLevel::Confirmed);
     for (device, trust) in trusts {
         if device == me {
             continue;
@@ -2964,7 +3030,7 @@ pub(crate) fn derive_trust(
         {
             continue;
         }
-        if confirmer.bootstrap {
+        if confirmer.bootstrap && !confirmed_here {
             view.receives.insert(confirmer.device_id.clone());
         }
         if confirmer.named == my_key {
@@ -3170,6 +3236,31 @@ mod tests {
             view.confirmed_me.is_empty(),
             "confirming B is not B confirming this one"
         );
+    }
+
+    /// Review round 6: once the person confirms a machine here, only
+    /// machines confirmed here are heard from; the first confirmer is again
+    /// once it is confirmed here itself.
+    #[test]
+    fn a_confirmation_here_ends_the_first_confirmer_exception() {
+        let listed = listed(&[("me", 1), ("a", 2), ("e", 3)]);
+        let confirmers = [confirmer("a", 2, 1, true)];
+        let trusts: BTreeMap<_, _> = [decided("e", 3, TrustLevel::Confirmed)].into();
+        let view = derive_trust("me", &key_of(1), &listed, &trusts, &confirmers);
+        assert_eq!(view.receives, set(&["e"]));
+        assert_eq!(view.confirmed_me, set(&["a"]), "still asked about");
+        // A decline is not a confirmation: the exception stays.
+        let trusts: BTreeMap<_, _> = [decided("e", 3, TrustLevel::Declined)].into();
+        let view = derive_trust("me", &key_of(1), &listed, &trusts, &confirmers);
+        assert_eq!(view.receives, set(&["a"]));
+        // The first confirmer confirmed here too: heard from as such.
+        let trusts: BTreeMap<_, _> = [
+            decided("e", 3, TrustLevel::Confirmed),
+            decided("a", 2, TrustLevel::Confirmed),
+        ]
+        .into();
+        let view = derive_trust("me", &key_of(1), &listed, &trusts, &confirmers);
+        assert_eq!(view.receives, set(&["a", "e"]));
     }
 
     #[test]

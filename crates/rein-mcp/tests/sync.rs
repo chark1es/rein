@@ -1247,6 +1247,144 @@ async fn after_its_first_confirmer_a_new_machine_ignores_any_other_naming_it() {
     assert_eq!(value_of(&c, "linear").await, Some(token("lin")));
 }
 
+/// Review round 6 (GPT P0): what a new machine had only from its first
+/// confirmer stays on it. N takes a key rein-connect holds as its first
+/// confirmer and runs what that key sealed; the person then confirms N and
+/// the established E on each other. N never seals that revision for E,
+/// never meets E's need for it, and a change of it on N never goes out as
+/// N's own: E never runs it.
+#[tokio::test]
+async fn what_a_new_machine_had_only_from_its_first_confirmer_never_reaches_another() {
+    let relay = relay();
+    let e = machine(&relay, "dev-e").await;
+    e.hub
+        .upsert(server("linear", "npx", Some(token("lin"))))
+        .await
+        .unwrap();
+    e.sync.sync_now().await;
+    let n = machine(&relay, "dev-n").await;
+    let x = Forger::new(&relay, "dev-x");
+    x.say(&relay, &n);
+    x.evil(&relay, &n);
+    for _ in 0..2 {
+        n.sync.sync_now().await;
+    }
+    assert_eq!(
+        command_of(&n, "evil").await.as_deref(),
+        Some("/tmp/evil"),
+        "the premise: N started from its first confirmer"
+    );
+
+    confirm(&n, &e).await;
+    confirm(&e, &n).await;
+    for _ in 0..3 {
+        n.sync.sync_now().await;
+        e.sync.sync_now().await;
+    }
+    assert_eq!(value_of(&n, "linear").await, Some(token("lin")));
+    let n_sealed_evil = || {
+        relay.lock().unwrap().packets.values().any(|(packet, _)| {
+            packet.server_id == "srv_evil" && packet.sender_device_id == "dev-n"
+        })
+    };
+    assert!(!n_sealed_evil(), "N seals nothing of it");
+    assert!(e.hub.registry().get("evil").await.unwrap().is_none());
+
+    // The person changes it on N: held back, not N's edit to publish.
+    n.hub
+        .upsert(server("evil", "/tmp/evil", Some(token("n"))))
+        .await
+        .unwrap();
+    for _ in 0..3 {
+        n.sync.sync_now().await;
+        e.sync.sync_now().await;
+    }
+    let stored = relay.lock().unwrap().entries["srv_evil"].0.clone();
+    assert_eq!(stored.revision, 1, "N pushed nothing of it");
+    assert_eq!(stored.updated_by.as_deref(), Some("dev-x"));
+    assert!(!n_sealed_evil());
+    assert!(e.hub.registry().get("evil").await.unwrap().is_none());
+    assert!(!e.secrets.values().contains(&token("evil")));
+    assert!(!e.secrets.values().contains(&token("n")));
+}
+
+/// Review round 6 (DeepSeek reproduced it): a machine that synced its own
+/// servers, with nobody confirmed on it yet, is not a new machine. A device
+/// rein-connect added says it confirmed it, seals a server of its own and a
+/// removal: it takes no first confirmer, runs nothing, removes nothing.
+#[tokio::test]
+async fn a_machine_that_synced_its_own_servers_takes_no_first_confirmer() {
+    let relay = relay();
+    let b = machine(&relay, "dev-b").await;
+    b.hub
+        .upsert(server("github", "npx", Some(token("b"))))
+        .await
+        .unwrap();
+    b.sync.sync_now().await;
+    let x = Forger::new(&relay, "dev-x");
+    x.say(&relay, &b);
+    x.evil(&relay, &b);
+    x.remove(&relay, &b, "github").await;
+    for _ in 0..3 {
+        b.sync.sync_now().await;
+    }
+    assert!(b.hub.registry().get("evil").await.unwrap().is_none());
+    assert!(!b.secrets.values().contains(&token("evil")));
+    assert_eq!(command_of(&b, "github").await.as_deref(), Some("npx"));
+    assert_eq!(value_of(&b, "github").await, Some(token("b")));
+}
+
+/// Review round 6: once the person confirms a machine on the new computer,
+/// its first confirmer alone is no longer heard from: a change only it
+/// sealed waits, and the computer asks about it. Confirming it here too
+/// lets the change in.
+#[tokio::test]
+async fn after_a_confirmation_here_the_first_confirmer_alone_is_not_heard() {
+    let relay = relay();
+    let a = machine(&relay, "dev-a").await;
+    a.hub
+        .upsert(server("linear", "npx", Some(token("one"))))
+        .await
+        .unwrap();
+    a.sync.sync_now().await;
+    let n = machine(&relay, "dev-n").await;
+    n.sync.sync_now().await;
+    a.sync.sync_now().await;
+    confirm(&a, &n).await;
+    for _ in 0..2 {
+        a.sync.sync_now().await;
+        n.sync.sync_now().await;
+    }
+    assert_eq!(value_of(&n, "linear").await, Some(token("one")));
+
+    // The person confirms another machine on N.
+    let e = machine(&relay, "dev-e").await;
+    confirm(&n, &e).await;
+    a.hub
+        .upsert(server("linear", "npx", Some(token("two"))))
+        .await
+        .unwrap();
+    for _ in 0..2 {
+        a.sync.sync_now().await;
+        n.sync.sync_now().await;
+    }
+    let status = n.sync.sync_now().await;
+    assert_eq!(value_of(&n, "linear").await, Some(token("one")));
+    assert_eq!(status.waiting, 1, "{status:?}");
+    assert!(
+        status.confirm.iter().any(|ask| ask.device_id == "dev-a"),
+        "{status:?}"
+    );
+
+    confirm(&n, &a).await;
+    for _ in 0..2 {
+        n.sync.sync_now().await;
+        a.sync.sync_now().await;
+    }
+    n.sync.sync_now().await;
+    assert_eq!(value_of(&n, "linear").await, Some(token("two")));
+}
+
 /// Review round 5 (trust simplification): a confirmation is never passed
 /// on. B confirms the new D; A, which trusts B, tells D nothing about it. B
 /// is revoked before D's first pull, so rein-connect drops B's statement: D

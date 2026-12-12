@@ -36,7 +36,7 @@ use sqlx::{Row, SqlitePool};
 use crate::registry::{RegistryError, ServerRecord};
 
 /// What sync holds of one server.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Meta {
     /// Server id.
     pub server_id: String,
@@ -74,6 +74,15 @@ pub struct Meta {
     /// removal of a server never synced is still sent, not dropped, since
     /// rein-connect may hold that push.
     pub pushed_edit: Option<String>,
+    /// The machine whose packet authorised the revision held here, when it
+    /// came from another machine (review round 6).
+    pub source: Option<String>,
+    /// That machine was trusted here only as this machine's first confirmer
+    /// when the revision was applied: the revision is never sealed again for
+    /// anyone, never meets another machine's need, and a change of it here
+    /// never goes out as this machine's own, until the person confirms that
+    /// machine here (ADR-136, the first confirmer).
+    pub bootstrap_only: bool,
 }
 
 /// What [`SyncStore::commit_record`] writes with a registry row.
@@ -194,7 +203,7 @@ const OWNER: &str = "owner";
 const SCHEMA: &str = "schema";
 /// The shape of the tables below. State from another shape (a build of
 /// this feature before it was released) is dropped, never adopted.
-const SCHEMA_VERSION: &str = "12";
+const SCHEMA_VERSION: &str = "13";
 const ACCOUNT: &str = "account";
 /// Every table sync has had, current or not: all are dropped when the
 /// shape changes.
@@ -243,6 +252,8 @@ impl SyncStore {
                 downloaded INTEGER NOT NULL DEFAULT 0,\
                 yield_to TEXT,\
                 pushed_edit TEXT,\
+                source TEXT,\
+                bootstrap_only INTEGER NOT NULL DEFAULT 0,\
                 account TEXT\
             )",
             "CREATE TABLE IF NOT EXISTS mcp_sync_pending (\
@@ -503,12 +514,16 @@ impl SyncStore {
     /// machine's key `named`, for the signed-in account. In the same
     /// statement, so a crash can never record one without the other (review
     /// round 5), it becomes this machine's first confirmer when this machine
-    /// has none and the person decided nothing here yet: the one exception
-    /// to "trust only what was confirmed here" (ADR-136). Once there is a
-    /// first confirmer, or any decision here, that is closed for good. A
-    /// statement delivered again changes nothing but can still complete it.
-    /// A statement with another key for a machine already recorded is not
-    /// taken: what was recorded stays bound to the key it was made with.
+    /// is new to MCP sync in the account: the one exception to "trust only
+    /// what was confirmed here" (ADR-136). New means no first confirmer yet,
+    /// no decision of the person's here, and no sync history: nothing this
+    /// machine pushed was taken or is out, and nothing it applied (review
+    /// round 6: a machine that synced its own servers, alone or not, never
+    /// takes one). Once closed, it stays closed. A statement delivered again
+    /// changes nothing but can still complete a row an older build left
+    /// without the mark. A statement with another key for a machine already
+    /// recorded is not taken: what was recorded stays bound to the key it was
+    /// made with.
     pub async fn put_confirmer(
         &self,
         device_id: &str,
@@ -521,6 +536,8 @@ impl SyncStore {
                 NOT EXISTS (SELECT 1 FROM mcp_sync_trust t WHERE t.account = s.value) \
                 AND NOT EXISTS (SELECT 1 FROM mcp_sync_confirmers c \
                                  WHERE c.account = s.value AND c.bootstrap = 1) \
+                AND NOT EXISTS (SELECT 1 FROM mcp_sync_meta m \
+                                 WHERE m.revision > 0 OR m.pushed_edit IS NOT NULL) \
                FROM mcp_sync_state s WHERE s.key = 'account' \
              ON CONFLICT(account, device_id) DO UPDATE SET \
                 named = excluded.named, \
@@ -570,6 +587,8 @@ impl SyncStore {
             downloaded: row.try_get::<i64, _>("downloaded")? != 0,
             yield_to: row.try_get("yield_to")?,
             pushed_edit: row.try_get("pushed_edit")?,
+            source: row.try_get("source")?,
+            bootstrap_only: row.try_get::<i64, _>("bootstrap_only")? != 0,
         })
     }
 
@@ -607,8 +626,8 @@ impl SyncStore {
         sqlx::query(
             "INSERT INTO mcp_sync_meta \
                 (server_id, revision, version, edit_id, deleted, changed, local_edit, held, \
-                 from_device, downloaded, yield_to, pushed_edit, account) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, \
+                 from_device, downloaded, yield_to, pushed_edit, source, bootstrap_only, account) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, \
                 (SELECT value FROM mcp_sync_state WHERE key = 'account')) \
              ON CONFLICT(server_id) DO UPDATE SET revision = excluded.revision, \
                 version = excluded.version, edit_id = excluded.edit_id, \
@@ -616,6 +635,7 @@ impl SyncStore {
                 local_edit = excluded.local_edit, held = excluded.held, \
                 from_device = excluded.from_device, downloaded = excluded.downloaded, \
                 yield_to = excluded.yield_to, pushed_edit = excluded.pushed_edit, \
+                source = excluded.source, bootstrap_only = excluded.bootstrap_only, \
                 account = excluded.account",
         )
         .bind(&meta.server_id)
@@ -630,6 +650,8 @@ impl SyncStore {
         .bind(i64::from(meta.downloaded))
         .bind(&meta.yield_to)
         .bind(&meta.pushed_edit)
+        .bind(&meta.source)
+        .bind(i64::from(meta.bootstrap_only))
         .execute(&mut *conn)
         .await?;
         Ok(())
@@ -707,6 +729,8 @@ impl SyncStore {
                     downloaded: false,
                     yield_to: None,
                     pushed_edit: None,
+                    source: None,
+                    bootstrap_only: false,
                 })
                 .await
             }
@@ -927,6 +951,35 @@ mod tests {
         .execute(&store.pool)
         .await
         .unwrap();
+        store.put_confirmer("a", "key-a", "me").await.unwrap();
+        assert_eq!(bootstrap_of(&store.confirmers().await.unwrap()), vec!["a"]);
+    }
+
+    /// Review round 6 (DeepSeek reproduced it): a machine with sync history
+    /// in the account (a push taken or out, a revision applied) never takes
+    /// a first confirmer, even with no decision of the person's here: one
+    /// that synced its own servers alone is not new.
+    #[tokio::test]
+    async fn a_machine_with_sync_history_never_takes_a_first_confirmer() {
+        for (revision, pushed_edit) in [(1, None), (0, Some("edit".to_owned()))] {
+            let (_registry, store) = fresh().await;
+            store
+                .put_meta(&Meta {
+                    server_id: "srv".into(),
+                    revision,
+                    pushed_edit,
+                    ..Meta::default()
+                })
+                .await
+                .unwrap();
+            store.put_confirmer("x", "key-x", "me").await.unwrap();
+            let confirmers = store.confirmers().await.unwrap();
+            assert_eq!(confirmers.len(), 1, "recorded");
+            assert!(bootstrap_of(&confirmers).is_empty(), "{revision}");
+        }
+        // A server here that never went out is no history.
+        let (_registry, store) = fresh().await;
+        store.mark_changed("srv", false).await.unwrap();
         store.put_confirmer("a", "key-a", "me").await.unwrap();
         assert_eq!(bootstrap_of(&store.confirmers().await.unwrap()), vec!["a"]);
     }
