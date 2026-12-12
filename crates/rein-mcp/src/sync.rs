@@ -1190,6 +1190,14 @@ impl McpSync {
                 held_back.insert(record.id.clone());
                 continue;
             };
+            // Checked even when nobody is confirmed yet: a server that could
+            // never be sealed must not go out now and strand every machine
+            // confirmed later.
+            if !fits_a_packet(&entry, &values)? {
+                tracing::warn!(server = %record.name, "an MCP server's values are too large to seal; it does not sync");
+                held_back.insert(record.id.clone());
+                continue;
+            }
             let sealed: Result<Vec<_>, _> = recipients
                 .iter()
                 .map(|device| self.seal_for(&account, device, &entry, &values))
@@ -1298,7 +1306,11 @@ impl McpSync {
                     packets.push(packet);
                 }
                 Err(error) => {
+                    // Held back like a server that cannot be pushed: shown
+                    // on the page, and no longer a need this machine can
+                    // meet, so it wakes nothing (rule 8).
                     tracing::warn!(%error, "an MCP server's values could not be sealed for another machine");
+                    held_back.insert(need.server_id.clone());
                 }
             }
         }
@@ -2820,6 +2832,19 @@ pub(crate) fn derive_trust(
         levels,
         confirmed_me,
     }
+}
+
+/// Whether `values` for `entry` fit one packet ([`seal::MAX_PLAINTEXT`]).
+fn fits_a_packet(
+    entry: &McpSyncEntry,
+    values: &BTreeMap<String, String>,
+) -> Result<bool, SyncError> {
+    let body = serde_json::to_vec(&PacketBody {
+        version: entry.version.clone(),
+        edit_id: entry.edit_id.clone(),
+        values: values.clone(),
+    })?;
+    Ok(body.len() <= seal::MAX_PLAINTEXT)
 }
 
 /// The associated data of a confirmation statement about `subject`.

@@ -2233,3 +2233,68 @@ async fn a_removal_after_a_push_whose_answer_was_lost_still_reaches_the_others()
             .all(|(entry, _)| entry.name != "linear")
     );
 }
+
+/// Rule 8 (review round 2): a server too large for a packet is held back
+/// even while nobody is confirmed to send it to, so it never reaches
+/// rein-connect without values anyone could get; and a need whose packet
+/// fails to seal (the value grew here since it synced) holds the server back
+/// instead of waking sync again and again.
+#[tokio::test]
+async fn an_oversized_server_is_held_back_even_with_nobody_to_send_to() {
+    let relay = relay();
+    let a = machine(&relay, "dev-a").await;
+    a.hub
+        .upsert(server("big", "npx", Some(token("big"))))
+        .await
+        .unwrap();
+    let big = a.hub.registry().get("big").await.unwrap().unwrap();
+    a.secrets
+        .put(
+            &big.transport.secrets()[0].secret_id,
+            &"x".repeat(70 * 1024),
+        )
+        .unwrap();
+    assert_eq!(a.sync.sync_now().await.state, McpSyncState::Synced);
+    assert!(
+        relay
+            .lock()
+            .unwrap()
+            .entries
+            .values()
+            .all(|(entry, _)| entry.name != "big"),
+        "never pushed"
+    );
+    let views = a.hub.list_servers().await.unwrap();
+    assert!(views[0].sync.as_ref().is_some_and(|sync| sync.held_back));
+
+    // Synced small; the value grows here afterwards; a new machine needs it.
+    let b = machine(&relay, "dev-b").await;
+    trust_all(&[&a, &b]).await;
+    a.hub
+        .upsert(server("grow", "npx", Some(token("g"))))
+        .await
+        .unwrap();
+    a.sync.sync_now().await;
+    b.sync.sync_now().await;
+    assert_eq!(value_of(&b, "grow").await, Some(token("g")));
+    let grow = a.hub.registry().get("grow").await.unwrap().unwrap();
+    a.secrets
+        .put(
+            &grow.transport.secrets()[0].secret_id,
+            &"y".repeat(70 * 1024),
+        )
+        .unwrap();
+    let c = machine(&relay, "dev-c").await;
+    c.sync.sync_now().await;
+    a.sync.sync_now().await;
+    confirm(&a, &c).await;
+    a.sync.sync_now().await;
+    a.sync.sync_now().await;
+    assert!(
+        !a.sync.has_unsent().await,
+        "a need that cannot be sealed wakes nothing"
+    );
+    let views = a.hub.list_servers().await.unwrap();
+    let grow = views.iter().find(|view| view.name == "grow").unwrap();
+    assert!(grow.sync.as_ref().is_some_and(|sync| sync.held_back));
+}
