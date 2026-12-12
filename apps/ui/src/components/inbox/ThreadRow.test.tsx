@@ -104,10 +104,12 @@ describe("ThreadRow branch", () => {
     expect(document.querySelector(".q-row-branch")).toBeNull();
   });
 
-  it("names the harness by its logo, not in the meta text", () => {
+  it("pairs the status with the harness logo at the end of the row", () => {
     renderRow("rein/fix-the-login-loop");
-    expect(screen.getByRole("img", { name: "Claude Code" })).not.toBeNull();
-    expect(document.querySelector(".q-row-meta")?.textContent ?? "").not.toContain("Claude Code");
+    const logo = screen.getByRole("img", { name: "Claude Code" });
+    expect(logo.matches(".q-row-l2 > .q-row-harness-stack:last-child")).toBe(true);
+    expect(logo.previousElementSibling?.classList.contains("q-row-status")).toBe(true);
+    expect(logo.getAttribute("title")).toBe("Claude Code");
   });
 });
 

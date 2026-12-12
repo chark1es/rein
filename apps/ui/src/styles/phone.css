@@ -21,18 +21,8 @@
     flex: 0 1 auto;
     min-width: 0;
   }
-  .q-ph .q-row-l2 > .q-row-branch {
-    flex: 1 1 0;
-    min-width: 0;
-    container-type: inline-size;
-  }
   .q-ph .q-row-l2 > .q-row-branch + .q-row-status {
     margin-left: 0;
-  }
-  @container (max-width: 56px) {
-    .q-row-branch > * {
-      display: none;
-    }
   }
   /* The row's hidden tools sit at the trailing edge; their 44 px hit area
      stays inside the row instead of widening the page by a few pixels. */

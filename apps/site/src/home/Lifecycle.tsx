@@ -160,17 +160,17 @@ export function Lifecycle() {
     <section className="s-section" aria-labelledby="you-title">
       <div className="s-wrap s-split">
         <div className="s-split-copy">
-          <h2 id="you-title">Blue means you.</h2>
+          <h2 id="you-title">When an agent needs an answer</h2>
           <p>
-            Agents running, queued or finished stay graphite. The only blue on screen is something
-            waiting on your answer, so a screen with no blue on it needs nothing from you.
+            A blue dot marks a thread that needs a decision or has a new result. Open it to see
+            exactly what the agent wants to run and where.
           </p>
           <p>
-            Try it: answer the request with the buttons or with <kbd className="s-kbd">{mod}</kbd>
+            Try approving the command here with <kbd className="s-kbd">{mod}</kbd>
             <kbd className="s-kbd">
               <CornerDownLeft size={12} strokeWidth={2} aria-label="Enter" />
             </kbd>
-            , the same keys the app uses.
+            or use the buttons below.
           </p>
           <dl className="s-terms">
             <div>

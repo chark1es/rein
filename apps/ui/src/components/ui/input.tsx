@@ -10,7 +10,7 @@ const fieldClasses = [
   "focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-ring/25",
   "aria-invalid:border-destructive aria-invalid:focus-visible:ring-destructive/20",
   "data-disabled:cursor-not-allowed data-disabled:opacity-45 data-readonly:bg-muted",
-  "phone:text-lg",
+  "phone:rounded-lg phone:text-lg",
 ];
 
 type InputProps = Omit<React.ComponentProps<typeof InputPrimitive>, "className"> & {

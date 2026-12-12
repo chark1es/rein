@@ -92,11 +92,8 @@ export function Features({ theme }: { theme: Theme }) {
     <section className="s-section" id="features" aria-labelledby="features-title" ref={section}>
       <div className="s-wrap">
         <div className="s-section-head">
-          <h2 id="features-title">Everything a thread touches, one click away.</h2>
-          <p>
-            The desktop app keeps one sidebar, the thread, and one panel. These are the places you
-            reach from it. Every screen here is the shipping app on demo data.
-          </p>
+          <h2 id="features-title">From a failing test to a pull request</h2>
+          <p>Follow the same thread through the terminal, code changes and review.</p>
         </div>
         <div className="s-tour">
           <div

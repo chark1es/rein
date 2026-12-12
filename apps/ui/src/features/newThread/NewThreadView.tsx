@@ -1480,15 +1480,17 @@ export function NewThreadView() {
       className="flex min-h-0 min-w-0 flex-1 flex-col bg-background"
       data-testid="new-thread-view"
     >
-      <header className="q-th-head" style={{ gap: 8 }}>
-        <div className="flex min-w-0 flex-1 items-center gap-1">
-          {targetButton}
-          <span className="shrink-0 text-fg-3" aria-hidden>
-            /
-          </span>
-          <h1 className="m-0 truncate ps-1.5 text-sm font-medium">{title}</h1>
-        </div>
-        {home ? null : (
+      {home ? (
+        <div className="q-th-head q-draft-bar" aria-hidden />
+      ) : (
+        <header className="q-th-head" style={{ gap: 8 }}>
+          <div className="flex min-w-0 flex-1 items-center gap-1">
+            {targetButton}
+            <span className="shrink-0 text-fg-3" aria-hidden>
+              /
+            </span>
+            <h1 className="m-0 truncate ps-1.5 text-sm font-medium">{title}</h1>
+          </div>
           <Tip label={t("newThread.close")}>
             <button
               type="button"
@@ -1499,11 +1501,11 @@ export function NewThreadView() {
               <XIcon className="q-icon" strokeWidth={1.5} aria-hidden />
             </button>
           </Tip>
-        )}
-      </header>
+        </header>
+      )}
 
-      {/* T3 Code's draft: the question and the composer together in the
-          middle of the view (at the bottom on a phone, in thumb reach). */}
+      {/* The home draft has one project picker, in the centered prompt.
+          An explicit draft keeps its picker in the header. */}
       <div className="flex min-h-0 flex-1 flex-col overflow-y-auto">
         <div
           className={cn(
@@ -1512,50 +1514,52 @@ export function NewThreadView() {
           )}
         >
           <div className="q-col flex w-full flex-col" style={{ gap: 8 }}>
-            <div className="mb-6 flex flex-col items-center gap-2 text-center">
-              <h2 className="m-0 max-w-full text-2xl font-normal tracking-[-0.02em] text-fg sm:text-3xl">
+            {home ? (
+              <div className="mb-6 flex flex-col items-center gap-2 text-center">
+                <h1 className="m-0 max-w-full text-2xl font-medium tracking-[-0.02em] text-balance text-fg wrap-anywhere sm:text-[28px] sm:leading-9">
+                  {chat || !preset ? (
+                    t("newThread.hero.chat")
+                  ) : (
+                    <Trans
+                      t={t}
+                      i18nKey="newThread.hero.project"
+                      values={{ name: targetName }}
+                      components={{
+                        project: (
+                          <button
+                            type="button"
+                            className="q-hero-project"
+                            aria-label={t("newThread.changeProjectNamed", { name: targetName })}
+                            onClick={() => openNewThread()}
+                          />
+                        ),
+                      }}
+                    />
+                  )}
+                </h1>
                 {chat || !preset ? (
-                  t("newThread.hero.chat")
-                ) : (
-                  <Trans
-                    t={t}
-                    i18nKey="newThread.hero.project"
-                    values={{ name: targetName }}
-                    components={{
-                      project: (
-                        <button
-                          type="button"
-                          className="q-hero-project"
-                          aria-label={t("newThread.changeProjectNamed", { name: targetName })}
-                          onClick={() => openNewThread()}
-                        />
-                      ),
-                    }}
-                  />
-                )}
-              </h2>
-              {chat || !preset ? (
-                <button
-                  type="button"
-                  className="q-hero-pick"
-                  data-target=""
-                  aria-label={t("newThread.changeProjectNamed", { name: targetName })}
-                  onClick={() => openNewThread()}
-                >
-                  {targetName}
-                  <ChevronDownIcon className="size-3.5 shrink-0 text-fg-3" aria-hidden />
-                </button>
-              ) : boundHost ? (
-                <button
-                  type="button"
-                  className="q-hero-pick"
-                  onClick={() => openNewThread({ host: boundHost, chat: true })}
-                >
-                  {t("newThread.hero.withoutProject")}
-                </button>
-              ) : null}
-              {!selectedHost ? <p className="q-hero-hint">{t("newThread.pairHost")}</p> : null}
-            </div>
+                  <button
+                    type="button"
+                    className="q-hero-pick"
+                    data-target=""
+                    aria-label={t("newThread.changeProjectNamed", { name: targetName })}
+                    onClick={() => openNewThread()}
+                  >
+                    {targetName}
+                    <ChevronDownIcon className="size-3.5 shrink-0 text-fg-3" aria-hidden />
+                  </button>
+                ) : boundHost ? (
+                  <button
+                    type="button"
+                    className="q-hero-pick"
+                    onClick={() => openNewThread({ host: boundHost, chat: true })}
+                  >
+                    {t("newThread.hero.withoutProject")}
+                  </button>
+                ) : null}
+              </div>
+            ) : null}
+            {!selectedHost ? <p className="q-hero-hint">{t("newThread.pairHost")}</p> : null}
             {originError ? (
               <div
                 role="alert"

@@ -759,20 +759,21 @@ fn page_shell(title: &str, refresh: Option<&str>, body: &str) -> String {
 <title>{title}</title>
 {refresh}
 <style>
-:root {{ color-scheme: light dark; --paper:#f7f6f3; --graphite:#1c1c1a; --muted:#6b6a66; --hair:#e1dfda; --blue:#2563eb; --card:#ffffff; }}
-@media (prefers-color-scheme: dark) {{ :root {{ --paper:#171715; --graphite:#f1efe9; --muted:#a3a19a; --hair:#302f2b; --card:#1f1f1c; }} }}
+:root {{ color-scheme: light dark; --paper:#fcfcfd; --graphite:#17181b; --muted:#505359; --hair:#e2e4e8; --blue:#135bb9; --fill:#f2f3f5; }}
+@media (prefers-color-scheme: dark) {{ :root {{ --paper:#131416; --graphite:#ecedef; --muted:#adb1b8; --hair:#25272b; --blue:#8eb9fb; --fill:#202125; }} }}
 * {{ box-sizing: border-box; }}
 body {{ margin:0; background:var(--paper); color:var(--graphite); font:400 14px/22px Geist, ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif; }}
-main {{ max-width: 34rem; margin: 8vh auto; padding: 0 1.25rem; }}
-h1 {{ font-size: 17px; line-height: 22px; margin: 0 0 .5rem; font-weight: 600; letter-spacing: -.01em; }}
-.lead {{ margin: 0 0 .35rem; }}
-.where {{ color: var(--muted); font-size: 12px; line-height: 16px; margin: 0 0 1.75rem; overflow-wrap: anywhere; }}
-code {{ font: 12.5px/19px ui-monospace, SFMono-Regular, Menlo, monospace; background: var(--card); border:1px solid var(--hair); border-radius: 5px; padding: 1px 5px; }}
-.step {{ background: var(--card); border: 1px solid var(--hair); border-radius: 8px; padding: .85rem .95rem; margin: 0 0 1rem; }}
-.step .t {{ font-weight: 600; }}
-.step .d {{ color: var(--muted); font-size: 12px; line-height: 16px; }}
-.note {{ color: var(--muted); font-size: 12px; line-height: 16px; margin-top: 2rem; border-top: 1px solid var(--hair); padding-top: 1rem; }}
-a {{ color: var(--blue); }}
+main {{ max-width: 34rem; margin: clamp(32px, 12vh, 120px) auto; padding: 0 20px; overflow-wrap: anywhere; text-wrap: pretty; }}
+h1 {{ font-size: 17px; line-height: 22px; margin: 0 0 12px; font-weight: 600; letter-spacing: -.01em; }}
+.lead {{ margin: 0 0 8px; }}
+.where, .step .d, .note {{ color: var(--muted); font-size: 13px; line-height: 20px; }}
+.where {{ margin: 0 0 24px; }}
+code {{ font: 12px/20px ui-monospace, SFMono-Regular, Menlo, monospace; background: var(--fill); border-radius: 4px; padding: 1px 4px; }}
+.step {{ background: var(--fill); border-radius: 12px; padding: 16px; margin: 0 0 16px; }}
+.step .t {{ font-weight: 600; margin-bottom: 4px; }}
+.note {{ margin-top: 32px; border-top: 1px solid var(--hair); padding-top: 16px; }}
+a {{ color: var(--blue); text-underline-offset: 3px; }}
+a:focus-visible {{ outline: 2px solid var(--blue); outline-offset: 2px; }}
 </style>
 </head>
 <body>

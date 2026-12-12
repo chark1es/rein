@@ -49,64 +49,61 @@ import {
   useProjects,
 } from "./store";
 
-/** "Projects" heading with the sort menu and Add project. */
-export function ProjectsHeader() {
+/** Project actions share the sidebar search row when grouping is on. */
+export function ProjectActions() {
   const { t } = useTranslation("sidebar");
   const projectSort = useProjects((state) => state.prefs.projectSort);
   const threadSort = useProjects((state) => state.prefs.threadSort);
   return (
-    <div className="q-side-h q-proj-h">
-      <span>{t("projects.title")}</span>
-      <span className="q-proj-acts">
-        <Menu>
-          <Tip label={t("projects.sortTitle")}>
-            <MenuTrigger
-              className="q-ibtn s22"
-              aria-label={t("projects.sortLabel", {
-                sort: t(`projects.projectSort.${projectSort}`),
-              })}
-            >
-              <ArrowUpDownIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
-            </MenuTrigger>
-          </Tip>
-          <MenuContent align="end" className="w-56">
-            <MenuRadioGroup
-              value={projectSort}
-              onValueChange={(value: ProjectSort) => setProjectSort(value)}
-            >
-              <MenuGroupLabel>{t("projects.sortProjects")}</MenuGroupLabel>
-              {PROJECT_SORTS.map((value) => (
-                <MenuRadioItem key={value} value={value} closeOnSelect>
-                  {t(`projects.projectSort.${value}`)}
-                </MenuRadioItem>
-              ))}
-            </MenuRadioGroup>
-            <MenuSeparator />
-            <MenuRadioGroup
-              value={threadSort}
-              onValueChange={(value: ThreadSort) => setThreadSort(value)}
-            >
-              <MenuGroupLabel>{t("projects.sortThreads")}</MenuGroupLabel>
-              {THREAD_SORTS.map((value) => (
-                <MenuRadioItem key={value} value={value} closeOnSelect>
-                  {t(`projects.threadSort.${value}`)}
-                </MenuRadioItem>
-              ))}
-            </MenuRadioGroup>
-          </MenuContent>
-        </Menu>
-        <Tip label={t("projects.add")}>
-          <button
-            type="button"
-            className="q-ibtn s22"
-            aria-label={t("projects.add")}
-            onClick={openAddProject}
+    <>
+      <Menu>
+        <Tip label={t("projects.sortTitle")}>
+          <MenuTrigger
+            className="q-ibtn"
+            aria-label={t("projects.sortLabel", {
+              sort: t(`projects.projectSort.${projectSort}`),
+            })}
           >
-            <FolderPlusIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
-          </button>
+            <ArrowUpDownIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
+          </MenuTrigger>
         </Tip>
-      </span>
-    </div>
+        <MenuContent align="end" className="w-56">
+          <MenuRadioGroup
+            value={projectSort}
+            onValueChange={(value: ProjectSort) => setProjectSort(value)}
+          >
+            <MenuGroupLabel>{t("projects.sortProjects")}</MenuGroupLabel>
+            {PROJECT_SORTS.map((value) => (
+              <MenuRadioItem key={value} value={value} closeOnSelect>
+                {t(`projects.projectSort.${value}`)}
+              </MenuRadioItem>
+            ))}
+          </MenuRadioGroup>
+          <MenuSeparator />
+          <MenuRadioGroup
+            value={threadSort}
+            onValueChange={(value: ThreadSort) => setThreadSort(value)}
+          >
+            <MenuGroupLabel>{t("projects.sortThreads")}</MenuGroupLabel>
+            {THREAD_SORTS.map((value) => (
+              <MenuRadioItem key={value} value={value} closeOnSelect>
+                {t(`projects.threadSort.${value}`)}
+              </MenuRadioItem>
+            ))}
+          </MenuRadioGroup>
+        </MenuContent>
+      </Menu>
+      <Tip label={t("projects.add")}>
+        <button
+          type="button"
+          className="q-ibtn"
+          aria-label={t("projects.add")}
+          onClick={openAddProject}
+        >
+          <FolderPlusIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
+        </button>
+      </Tip>
+    </>
   );
 }
 

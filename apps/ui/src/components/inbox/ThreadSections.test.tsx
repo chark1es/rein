@@ -295,7 +295,7 @@ describe("the desktop sidebar's sections", () => {
     render(<Sidebar />);
     expect(screen.queryByRole("radiogroup")).toBeNull();
     expect(screen.getByRole("button", { name: /^Working\s*1/ })).toBeTruthy();
-    // One list: no Projects heading until grouping is turned on.
+    // The flat list has no project section.
     expect(screen.queryByText("Projects")).toBeNull();
     // Rows outside a folder lead with their project.
     const active = screen.getByRole("option", { name: /Active work/ });
@@ -398,6 +398,30 @@ describe("the desktop sidebar's sections", () => {
     resetProjectsForTests();
   });
 
+  it("keeps idle folders out of a populated flat inbox on desktop and phone", () => {
+    seed(EVERY_SECTION);
+    resetProjectsForTests();
+    rememberProject(
+      {
+        id: "p_idle",
+        host: "host_a",
+        path: "/Users/you/idle",
+        name: "idle",
+        created_at: "2026-01-01T00:00:00Z",
+        git: true,
+      } as never,
+      "local",
+    );
+    for (const view of [<Sidebar key="desktop" />, <PhoneInbox key="phone" />]) {
+      render(view);
+      expect(screen.getByText("Active work")).toBeTruthy();
+      expect(screen.queryByText("idle")).toBeNull();
+      expect(screen.queryByText("Projects")).toBeNull();
+      cleanup();
+    }
+    resetProjectsForTests();
+  });
+
   it("waits for every computer before saying there are no projects", async () => {
     seed([]);
     resetProjectsForTests();
@@ -425,11 +449,12 @@ describe("the desktop sidebar's sections", () => {
     resetProjectsForTests();
   });
 
-  it("shows project folders and the Projects heading when grouping is on", () => {
+  it("keeps folder actions without a separate Projects heading when grouped", () => {
     seed(EVERY_SECTION);
     setGroupByProject(true);
     render(<Sidebar />);
-    expect(screen.getByText("Projects")).toBeTruthy();
+    expect(screen.queryByText("Projects")).toBeNull();
+    expect(screen.getByRole("button", { name: "Add project" })).toBeTruthy();
     expect(screen.queryByRole("button", { name: /^Working/ })).toBeNull();
   });
 });

@@ -7,13 +7,9 @@ import {
   MoreHorizontalIcon,
   PanelRightIcon,
   PencilIcon,
-  ServerIcon,
-  SquareCodeIcon,
   SquareIcon,
-  SunMoonIcon,
   TerminalIcon,
 } from "lucide-react";
-
 import { useState } from "react";
 import { useTranslation } from "react-i18next";
 import { AgentGlyph } from "@/components/agent/AgentGlyph";
@@ -38,10 +34,11 @@ import { CollapsedLabelTip, Tip, TruncatedText } from "@/components/ui/tooltip";
 import { ThreadPullRequestBadge } from "@/features/forge/ThreadPullRequestBadge";
 import { GitActions } from "@/features/git-actions/GitActions";
 import type { HostSummary, ThreadSummary } from "@/gen";
+import { useHostSeed } from "@/hooks/use-host-seed";
 import { useIsPhone } from "@/hooks/use-media-query";
 import { useViewportWidth } from "@/hooks/use-viewport-width";
 import { glyphForThread, isTurnRunning } from "@/lib/agent";
-import { harnessSeed, machineSeed, threadHarnessLabel } from "@/lib/entities";
+import { harnessSeed, threadHarnessLabel } from "@/lib/entities";
 import { latestForkableTurn } from "@/lib/fork";
 import { absoluteDateTime } from "@/lib/format";
 import { formatRelativeTime } from "@/lib/i18n";
@@ -51,12 +48,10 @@ import { threadUrl } from "@/lib/router";
 import {
   forkThread,
   interruptThread,
-  navigate,
   panelFits,
   pushToast,
   setView,
   togglePanel,
-  toggleTheme,
   useApp,
 } from "@/lib/store/appStore";
 import type { StreamTurn } from "@/lib/store/projection";
@@ -180,6 +175,7 @@ export function ThreadHeader({
       : glyphForThread(summary, hostOnline);
   const isPhone = useIsPhone();
   const hostName = host?.name ?? summary.host;
+  const hostFace = useHostSeed(host, summary.host);
   const stateLabel =
     isWaiting(summary) && hostOnline
       ? t("header.waitingOn", { what: waitsPhrase(threadWaits(summary)) })
@@ -237,22 +233,6 @@ export function ThreadHeader({
           }}
         >
           {t("header.menu.copyLink")}
-        </MenuItem>
-        <MenuItem icon={<ServerIcon />} onSelect={() => navigate({ kind: "hosts" })}>
-          {t("header.menu.openHosts")}
-        </MenuItem>
-        {isPhone ? null : (
-          <MenuItem
-            icon={<SquareCodeIcon />}
-            command="view.toggle"
-            onSelect={() => navigate({ kind: "ide" })}
-          >
-            {t("header.menu.openInIde")}
-          </MenuItem>
-        )}
-        <MenuSeparator />
-        <MenuItem icon={<SunMoonIcon />} command="theme.toggle" onSelect={toggleTheme}>
-          {t("header.menu.toggleTheme")}
         </MenuItem>
         <MenuSeparator />
         <MenuFooter>
@@ -325,12 +305,7 @@ export function ThreadHeader({
           </div>
           <ThreadForkLine summary={summary} />
           <div className="q-ph-th-meta">
-            <EntityAvatar
-              seed={machineSeed(summary.host)}
-              kind="machine"
-              label={hostName}
-              size={16}
-            />
+            <EntityAvatar seed={hostFace} kind="machine" label={hostName} size={16} />
             <span className="q-ph-th-host">{hostName}</span>
             <span className="q-sep">·</span>
             <EntityAvatar
@@ -382,15 +357,17 @@ export function ThreadHeader({
           its room from the title instead of shoving the state sideways. */}
       <ThreadPullRequestBadge threadId={summary.thread_id} />
 
-      <CollapsedLabelTip label={stateLabel}>
-        <div className={cn("q-th-state", summary.needs_attention && "q-accent")}>
-          <AgentGlyph glyph={glyph} size={14} />
-          <span className="q-clabel">{stateLabel}</span>
-        </div>
-      </CollapsedLabelTip>
+      {summary.agent_state !== "awaiting_approval" || stale || unreachable ? (
+        <CollapsedLabelTip label={stateLabel}>
+          <div className={cn("q-th-state", summary.needs_attention && "q-accent")}>
+            <AgentGlyph glyph={glyph} size={14} />
+            <span className="q-clabel">{stateLabel}</span>
+          </div>
+        </CollapsedLabelTip>
+      ) : null}
 
       <div className="q-th-actions">
-        {gitActions(true)}
+        {gitActions(summary.agent_state !== "awaiting_approval")}
         {working && !stale && !unreachable && (!isWaiting(summary) || canStopWaiting(summary)) ? (
           <Tip label={t("header.stop")} command="turn.interrupt">
             <button

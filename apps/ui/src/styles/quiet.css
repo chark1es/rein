@@ -96,8 +96,9 @@ body {
   border: 0;
   background: none;
   font: inherit;
-  color: var(--accent);
+  color: var(--accent-tx);
   cursor: pointer;
+  text-underline-offset: 3px;
 }
 @media (hover: hover) {
   .q-link:hover {
@@ -222,9 +223,7 @@ body {
 }
 .q-btn.secondary {
   background: var(--bg-raised);
-  box-shadow:
-    inset 0 0 0 1px var(--line-2),
-    0 1px 0 oklch(0.2 0.01 260 / 0.04);
+  box-shadow: inset 0 0 0 1px var(--line-2);
 }
 @media (hover: hover) {
   .q-btn.secondary:hover {
@@ -321,6 +320,7 @@ body {
 .q-btn.primary [data-slot="kbd"] {
   color: var(--accent-fg);
   border-color: oklch(1 0 0 / 0.3);
+  background: transparent;
 }
 
 .q-ibtn {
@@ -379,6 +379,8 @@ body {
   width: 100%;
   font-size: 13px;
   color: var(--fg);
+  min-width: 0;
+  transition: box-shadow var(--duration-micro) var(--ease-enter);
 }
 .q-input.q-mono {
   font-size: 12px;
@@ -429,7 +431,7 @@ body {
 }
 .q-badge.ok {
   color: var(--ok);
-  background: color-mix(in oklch, var(--ok-dot) 14%, var(--bg));
+  background: var(--ok-soft);
 }
 .q-badge.you {
   color: var(--accent-tx);
@@ -624,8 +626,8 @@ body {
 .q-side-hd {
   display: flex;
   flex-direction: column;
-  gap: 8px;
-  padding: 10px 8px;
+  gap: 10px;
+  padding: 12px 8px 10px;
   flex: none;
 }
 .q-side-top {
@@ -633,7 +635,7 @@ body {
   align-items: center;
   gap: 2px;
   height: 32px;
-  padding: 0 0 0 8px;
+  padding: 0 0 0 10px;
 }
 .q-side-top .grow {
   flex: 1;
@@ -646,24 +648,25 @@ body {
 }
 .q-word {
   font-weight: 600;
-  font-size: 14px;
-  letter-spacing: -0.01em;
+  font-size: 15px;
+  letter-spacing: -0.02em;
   color: var(--fg);
 }
 .q-side-search {
   display: flex;
   align-items: center;
   gap: 8px;
-  height: 28px;
-  padding: 0 8px;
-  border-radius: 6px;
+  height: 32px;
+  padding: 0 10px;
+  border-radius: 8px;
   color: var(--fg-3);
-  background: var(--bg);
+  background: var(--bg-raised);
   box-shadow: inset 0 0 0 1px var(--line);
   margin: 0;
   font-size: 13px;
   text-align: left;
   width: 100%;
+  transition: box-shadow var(--duration-micro) var(--ease-enter);
 }
 .q-side-search span:first-of-type {
   flex: 1;
@@ -711,6 +714,7 @@ body {
 .q-nav[aria-current="page"] {
   background: var(--fill-2);
   color: var(--fg);
+  font-weight: 600;
 }
 .dark .q-nav[aria-current="page"] {
   background: var(--sel);
@@ -735,8 +739,8 @@ body {
 }
 .q-side-h {
   font-size: 12px;
-  color: var(--fg-3);
-  font-weight: 500;
+  color: var(--fg-2);
+  font-weight: 600;
   padding: 16px 8px 4px;
   display: flex;
   justify-content: space-between;
@@ -956,6 +960,9 @@ body {
   background: var(--sel);
 }
 .q-side .q-row.sel {
+  background: var(--fill-2);
+}
+.dark .q-side .q-row.sel {
   background: var(--sel);
 }
 .q-snoozed {
@@ -1126,6 +1133,9 @@ body {
 .q-ph-pg .q-row-title {
   font-size: 16px;
   line-height: 22px;
+}
+.q-row.sel .q-row-title {
+  font-weight: 600;
 }
 .q-row.dim .q-row-title {
   color: var(--fg-2);
@@ -1412,10 +1422,10 @@ body {
 .q-th-crumb > .q-th-name {
   flex: 0 100000 auto;
   min-width: 64px;
-  font-size: 14px;
+  font-size: 15px;
   line-height: 20px;
-  font-weight: 500;
-  letter-spacing: 0;
+  font-weight: 600;
+  letter-spacing: -0.01em;
   color: var(--fg);
 }
 .q-prov {
@@ -1550,7 +1560,8 @@ body {
   min-height: 0;
 }
 .q-col {
-  max-width: 720px;
+  /* 720px of prose plus the two 32px gutters. */
+  max-width: 784px;
   margin: 0 auto;
   padding: 0 32px;
 }
@@ -1573,7 +1584,7 @@ body {
   right: 32px;
 }
 .q-turn {
-  margin-bottom: 28px;
+  margin-bottom: 24px;
 }
 .q-you-msg {
   display: flex;
@@ -1648,13 +1659,14 @@ body {
 
 .q-bubble {
   background: var(--fill);
-  padding: 9px 14px;
+  padding: 10px 16px;
   border-radius: 12px;
   font-size: 14px;
-  line-height: 21px;
+  line-height: 22px;
   max-width: 84%;
   white-space: pre-wrap;
   color: var(--fg);
+  overflow-wrap: anywhere;
 }
 .q-you-meta {
   font-size: 12px;
@@ -2597,10 +2609,11 @@ dl.q-tool-io-in {
   align-items: center;
   gap: 10px;
   height: 40px;
-  padding: 0 14px;
+  padding: 0 16px;
+  background: var(--bg-sunk);
 }
 .q-ch-head .t {
-  font-weight: 500;
+  font-weight: 600;
   flex: 1;
 }
 .q-add {
@@ -2614,7 +2627,7 @@ dl.q-tool-io-in {
   align-items: center;
   gap: 10px;
   height: 32px;
-  padding: 0 14px;
+  padding: 0 16px;
   border-top: 1px solid var(--line);
   font-size: 12px;
 }
@@ -2622,6 +2635,10 @@ dl.q-tool-io-in {
   font-family: var(--mono);
   flex: 1;
   color: var(--fg);
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 .q-legend span {
   display: inline-flex;
@@ -3060,10 +3077,19 @@ dl.q-tool-io-in {
   box-shadow:
     inset 0 0 0 1px var(--line-2),
     var(--shadow-popup);
-  padding: 14px 14px 12px 16px;
+  padding: 16px;
   transition:
     opacity var(--duration-popup) var(--ease-enter),
     transform var(--duration-popup) var(--ease-enter);
+}
+/* Scroll long commands independently of the decision buttons. The card
+   itself can still scroll if wrapped options exceed the available height. */
+.q-ask:has(> .q-cmd) {
+  display: flex;
+  flex-direction: column;
+  max-height: 45dvh;
+  overflow-y: auto;
+  overscroll-behavior: contain;
 }
 .q-ask-h {
   display: flex;
@@ -3073,20 +3099,29 @@ dl.q-tool-io-in {
 .q-ask-h .t {
   font-weight: 600;
   flex: 1;
+  font-size: 14px;
+  line-height: 20px;
+  overflow-wrap: anywhere;
 }
 .q-ask-sub {
   font-size: 12px;
   color: var(--fg-2);
-  margin: 2px 0 10px 24px;
+  margin: 2px 0 0 24px;
+  overflow-wrap: anywhere;
 }
 .q-cmd {
-  font: 12.5px / 20px var(--mono);
+  font: 13px / 20px var(--mono);
   background: var(--fill);
-  padding: 8px 12px;
+  padding: 10px 12px;
   border-radius: 8px;
-  margin-left: 24px;
   white-space: pre-wrap;
   overflow-wrap: anywhere;
+  margin-top: 12px;
+}
+.q-ask > .q-cmd {
+  min-height: 40px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
 }
 .dark .q-ask .q-cmd {
   background: var(--bg-sunk);
@@ -3095,7 +3130,15 @@ dl.q-tool-io-in {
   display: flex;
   align-items: center;
   gap: 8px;
-  margin: 12px 0 0 24px;
+  margin: 12px 0 0;
+  flex-wrap: wrap;
+}
+.q-ask-f > .q-btn {
+  min-height: 32px;
+  height: auto;
+  max-width: 100%;
+  white-space: normal;
+  overflow-wrap: anywhere;
 }
 .q-ask-f .grow {
   flex: 1;
@@ -3116,7 +3159,8 @@ dl.q-tool-io-in {
   border-radius: 12px;
   background: var(--bg-raised);
   box-shadow: inset 0 0 0 1px var(--line-2);
-  padding: 10px 10px 8px 14px;
+  padding: 12px 10px 8px 16px;
+  transition: box-shadow var(--duration-micro) var(--ease-enter);
 }
 .q-composer textarea {
   width: 100%;
@@ -3152,7 +3196,7 @@ dl.q-tool-io-in {
   box-shadow:
     inset 0 0 0 1px var(--line),
     var(--shadow-popup);
-  padding: 4px;
+  padding: 6px;
   animation: q-fade var(--duration-micro) var(--ease-enter);
 }
 .dark .q-comp-menu {
@@ -3166,7 +3210,7 @@ dl.q-tool-io-in {
 .q-comp-menu-item {
   display: flex;
   width: 100%;
-  min-height: 30px;
+  min-height: 32px;
   align-items: center;
   gap: 8px;
   padding: 4px 8px;
@@ -3186,8 +3230,8 @@ dl.q-tool-io-in {
   font-size: 12px;
 }
 .q-comp-menu-group {
-  padding: 8px 8px 3px;
-  font-size: 11px;
+  padding: 8px 8px 4px;
+  font-size: 12px;
   font-weight: 500;
   color: var(--fg-3);
 }
@@ -3768,6 +3812,7 @@ dl.q-tool-io-in {
 }
 .q-ttab-v[aria-selected="true"] {
   color: var(--fg);
+  font-weight: 600;
 }
 .q-ttab-label {
   min-width: 0;
@@ -3936,9 +3981,10 @@ dl.q-tool-io-in {
 }
 .q-page-head h1 {
   margin: 0 4px 0 0;
-  font-size: 16px;
+  font-size: 17px;
   font-weight: 600;
   letter-spacing: -0.01em;
+  line-height: 22px;
 }
 .q-page-head .grow {
   flex: 1;
@@ -3962,6 +4008,7 @@ dl.q-tool-io-in {
   font-size: 14px;
   font-weight: 600;
   flex: 1;
+  line-height: 20px;
 }
 .q-sec-h .aside {
   font-size: 12px;
@@ -3980,7 +4027,7 @@ dl.q-tool-io-in {
   align-items: center;
   gap: 12px;
   min-height: 44px;
-  padding: 8px 0;
+  padding: 10px 0;
   border-bottom: 1px solid var(--line);
 }
 .q-li .grow {
@@ -4004,8 +4051,8 @@ dl.q-tool-io-in {
   text-align: left;
   font-weight: 500;
   font-size: 12px;
-  color: var(--fg-3);
-  height: 32px;
+  color: var(--fg-2);
+  height: 36px;
   border-bottom: 1px solid var(--line);
   padding: 0 12px 0 0;
   white-space: nowrap;
@@ -4459,6 +4506,7 @@ dl.q-tool-io-in {
   background: var(--fill);
   font-size: 12px;
   color: var(--fg-2);
+  line-height: 18px;
 }
 /* A banner across the top of the app (demo mode, the connection): 8px below
    whatever is above it. Under a desktop title bar the first one takes the
@@ -4489,6 +4537,7 @@ dl.q-tool-io-in {
   min-height: 32px;
   padding: 8px 10px;
   background: var(--danger-soft);
+  color: var(--danger);
 }
 .q-ebar .grow {
   flex: 1;
@@ -4595,8 +4644,8 @@ dl.q-tool-io-in {
   display: flex;
   flex-direction: column;
   align-items: flex-start;
-  gap: 10px;
-  padding: 28px 22px;
+  gap: 8px;
+  padding: 24px;
   color: var(--fg-2);
 }
 .q-empty h3 {
@@ -4608,7 +4657,9 @@ dl.q-tool-io-in {
 .q-empty p {
   margin: 0;
   max-width: 34ch;
-  line-height: 19px;
+  line-height: 20px;
+  text-wrap: pretty;
+  overflow-wrap: anywhere;
 }
 .q-center-empty {
   flex: 1;
@@ -4831,6 +4882,7 @@ dl.q-tool-io-in {
 }
 .q-etab[aria-selected="true"] {
   color: var(--fg);
+  font-weight: 500;
 }
 /* The dot sits centred in the close control's slot (2px gap + half of the
    18px ×, plus half of the 6px dot), so the tab keeps its width when the ×
@@ -4954,96 +5006,91 @@ dl.q-tool-io-in {
 /* Usage */
 .q-stats {
   display: grid;
-  grid-template-columns: repeat(6, 1fr);
-  border-top: 1px solid var(--line);
+  grid-template-columns: repeat(6, minmax(0, 1fr));
+  gap: 16px;
+  padding: 12px 0 16px;
   border-bottom: 1px solid var(--line);
 }
 .q-stat {
-  padding: 14px 16px 14px 0;
-}
-.q-stat {
   min-width: 0;
 }
-.q-stat + .q-stat {
-  padding-left: 16px;
-  border-left: 1px solid var(--line);
-}
-/* The row is flush at both ends, like the banner and sections around it. */
-.q-stat:last-child {
-  padding-right: 0;
-}
-.q-stat .l {
-  font-size: 12px;
+.q-stat .l,
+.q-stat .d {
   color: var(--fg-2);
-  display: flex;
-  justify-content: space-between;
+  font-size: 12px;
+  line-height: 18px;
+  overflow-wrap: anywhere;
 }
 .q-stat .v {
-  font-size: 20px;
-  line-height: 26px;
+  font-size: 17px;
   font-weight: 600;
-  letter-spacing: -0.015em;
-  margin-top: 6px;
+  line-height: 24px;
+  letter-spacing: -0.01em;
+  overflow-wrap: anywhere;
 }
-/* A unit is smaller type on the value's baseline; its own line height must not
-   make the value line taller than a tile without one. */
 .q-stat .v small {
-  font-size: 13px;
-  line-height: 1;
-  font-weight: 500;
+  font-size: 12px;
+  font-weight: 400;
   color: var(--fg-2);
-  margin-left: 2px;
-  letter-spacing: 0;
+  margin-inline-start: 3px;
 }
 .q-stat .d {
-  font-size: 12px;
-  color: var(--fg-3);
-  margin-top: 2px;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-}
-.q-stat .d .cap {
-  min-width: 0;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-.q-spark {
-  flex: none;
-  width: 44px;
-  height: 18px;
   color: var(--fg-3);
 }
 .q-chart-wrap {
   position: relative;
 }
-/* Usage → Activity line chart, after T3 Code's: a y-axis column beside a
-   plot stretched to its box, and three dates under it. */
-.q-line-chart {
+/* Each time bucket occupies the same fraction of the pointer target. */
+.q-usage-bars {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  pointer-events: none;
+}
+.q-usage-bucket {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: flex-end;
+  justify-content: center;
+}
+.q-usage-bar {
+  width: max(1px, calc(100% - 2px));
+  max-width: 32px;
+  display: flex;
+  flex-direction: column-reverse;
+  overflow: hidden;
+  border-radius: 3px 3px 0 0;
+}
+.q-usage-bucket[data-active] {
+  background: var(--fill);
+}
+.q-usage-bars:has([data-active]) .q-usage-bucket:not([data-active]) {
+  opacity: 0.6;
+}
+.q-usage-chart {
   display: flex;
   flex-direction: column;
   gap: 4px;
 }
-.q-line-chart-row {
+.q-usage-chart-row {
   display: flex;
   gap: 8px;
 }
-.q-line-chart-y {
+.q-usage-chart-y {
   position: relative;
   flex: none;
   width: 48px;
   height: 224px;
 }
-.q-line-chart-tick {
+.q-usage-chart-tick {
   position: absolute;
   right: 0;
   transform: translateY(-50%);
   font-size: 11px;
   color: var(--fg-3);
 }
-.q-line-chart-plot {
+.q-usage-chart-plot {
   position: relative;
   flex: 1;
   min-width: 0;
@@ -5051,27 +5098,27 @@ dl.q-tool-io-in {
   outline: none;
   touch-action: pan-y;
 }
-.q-line-chart-plot:focus-visible {
+.q-usage-chart-plot:focus-visible {
   box-shadow: 0 0 0 2px var(--accent);
   border-radius: 4px;
 }
-.q-line-chart-plot svg {
+.q-usage-chart-plot svg {
   display: block;
   width: 100%;
   height: 100%;
 }
-.q-line-chart-x {
+.q-usage-chart-x {
   display: flex;
   justify-content: space-between;
   padding-left: 56px;
   font-size: 11px;
   color: var(--fg-3);
 }
-.q-line-chart-tip {
+.q-usage-chart-tip {
   min-width: 150px;
   max-width: 100%;
 }
-.q-line-chart-total {
+.q-usage-chart-total {
   margin-top: 4px;
   padding-top: 4px;
   border-top: 1px solid var(--line);
@@ -5605,9 +5652,10 @@ dl.q-tool-io-in {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 6px;
+  gap: 4px 8px;
   margin-top: 4px;
   font-size: 12px;
+  line-height: 18px;
 }
 .q-pr-meta > * {
   white-space: nowrap;
@@ -5672,7 +5720,8 @@ dl.q-tool-io-in {
 }
 .q-cmt-h b {
   color: var(--fg);
-  font-weight: 500;
+  font-weight: 600;
+  font-size: 13px;
 }
 .q-ctx-code {
   border-radius: 8px;
@@ -5692,7 +5741,8 @@ dl.q-tool-io-in {
 }
 .q-cmt-a {
   display: flex;
-  gap: 6px;
+  gap: 8px;
+  flex-wrap: wrap;
 }
 .q-chk {
   display: flex;
@@ -5771,9 +5821,11 @@ dl.q-tool-io-in {
 }
 .q-form .lead {
   color: var(--fg-2);
-  margin: 0 0 28px;
+  margin: 0 0 32px;
   font-size: 13px;
   max-width: 62ch;
+  line-height: 20px;
+  text-wrap: pretty;
 }
 .q-form-head {
   display: flex;
@@ -5785,7 +5837,7 @@ dl.q-tool-io-in {
   min-width: 0;
 }
 .q-group {
-  margin-bottom: 32px;
+  margin-bottom: 36px;
 }
 /* A form opened inside a group (the ACP agent editor) sits apart from the list above it. */
 .q-group > .q-group {
@@ -5796,7 +5848,7 @@ dl.q-tool-io-in {
   font-size: 14px;
   line-height: 20px;
   font-weight: 600;
-  margin: 0 0 4px;
+  margin: 0 0 8px;
   display: flex;
   align-items: center;
   gap: 10px;
@@ -5804,15 +5856,17 @@ dl.q-tool-io-in {
 .q-group > .desc {
   font-size: 12px;
   color: var(--fg-2);
-  margin: 0 0 10px;
+  margin: 0 0 12px;
   max-width: 48rem;
+  line-height: 18px;
+  text-wrap: pretty;
 }
 .q-field {
   display: flex;
   align-items: center;
   gap: 16px;
   min-height: 48px;
-  padding: 10px 0;
+  padding: 12px 0;
   border-bottom: 1px solid var(--line);
 }
 .q-field:first-of-type {
@@ -5843,7 +5897,7 @@ dl.q-tool-io-in {
   font-size: 13px;
   color: var(--fg-2);
   line-height: 18px;
-  margin-top: 1px;
+  margin-top: 2px;
 }
 .q-tchip .s {
   color: var(--accent-tx);
@@ -5861,7 +5915,10 @@ dl.q-tool-io-in {
 .q-field .lab .s {
   font-size: 12px;
   color: var(--fg-2);
-  margin-top: 2px;
+  margin-top: 4px;
+  line-height: 18px;
+  text-wrap: pretty;
+  overflow-wrap: anywhere;
 }
 .q-field .ctl {
   flex: 1;
@@ -6063,8 +6120,8 @@ dl.q-tool-io-in {
   margin-top: 1px;
 }
 .q-skill-src {
-  font-size: 11px;
-  line-height: 15px;
+  font-size: 12px;
+  line-height: 16px;
   color: var(--fg-3);
   margin-top: 2px;
   overflow: hidden;
@@ -6275,7 +6332,7 @@ dl.q-tool-io-in {
   }
   .q-row {
     min-height: 66px;
-    padding: 12px 16px 13px;
+    padding: 10px 16px 11px;
     border-radius: 0;
   }
   .q-row-title {
@@ -6420,7 +6477,7 @@ dl.q-tool-io-in {
     font-size: 14px;
   }
   .q-dock {
-    padding: 8px 16px max(34px, env(safe-area-inset-bottom, 0px));
+    padding: 8px 16px max(12px, env(safe-area-inset-bottom, 0px));
     border-top: 1px solid var(--line);
     display: flex;
     flex-direction: column;
@@ -6515,29 +6572,31 @@ dl.q-tool-io-in {
 
 /* Phone tab bar */
 .q-ph-tabbar {
-  height: calc(84px + env(safe-area-inset-bottom, 0px));
+  height: calc(64px + env(safe-area-inset-bottom, 0px));
   flex: none;
   display: flex;
   border-top: 1px solid var(--line);
-  background: color-mix(in oklch, var(--bg-side) 92%, transparent);
-  padding: 6px 4px env(safe-area-inset-bottom, 0px);
+  background: var(--bg-side);
+  padding: 6px 4px calc(6px + env(safe-area-inset-bottom, 0px));
 }
 .q-ph-tab {
   flex: 1;
   display: flex;
   flex-direction: column;
   align-items: center;
-  gap: 3px;
-  font-size: 12px;
+  gap: 4px;
+  font-size: 11px;
   line-height: 13px;
   font-weight: 500;
   color: var(--fg-3);
   height: 50px;
   justify-content: center;
   position: relative;
+  min-width: 0;
 }
 .q-ph-tab[aria-current="page"] {
   color: var(--accent-tx);
+  font-weight: 600;
 }
 .q-ph-tab .bdg {
   position: absolute;
@@ -6546,14 +6605,15 @@ dl.q-tool-io-in {
   margin-left: 6px;
   min-width: 18px;
   height: 18px;
-  border-radius: 8px;
+  border-radius: 999px;
   background: var(--accent);
   color: var(--accent-fg);
-  font-size: 12px;
+  font-size: 11px;
   line-height: 18px;
   text-align: center;
   padding: 0 5px;
   font-weight: 600;
+  box-shadow: 0 0 0 2px var(--bg-side);
 }
 /* Back, title, actions: the side slots share what the title leaves, so the
    title sits on the screen's centre whatever the two sides hold. */
@@ -6584,23 +6644,25 @@ dl.q-tool-io-in {
 }
 .q-ph-nav .ttl {
   min-width: 0;
-  font-size: 16px;
+  font-size: 17px;
   font-weight: 600;
   text-align: center;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+  line-height: 22px;
 }
 .q-ph-lt {
-  font-size: 24px;
-  line-height: 30px;
+  font-size: clamp(26px, 7.5vw, 30px);
+  line-height: 36px;
   font-weight: 600;
   letter-spacing: -0.02em;
-  padding: 2px 16px 10px;
+  padding: 4px 16px 12px;
   flex: none;
+  overflow-wrap: anywhere;
 }
 .q-ph-sub {
-  margin: -6px 0 0;
+  margin: -8px 0 0;
   padding: 0 16px 12px;
   color: var(--fg-2);
   font-size: 13px;
@@ -6619,7 +6681,7 @@ dl.q-tool-io-in {
   position: relative;
 }
 .q-ph-group {
-  margin: 0 16px 22px;
+  margin: 0 16px 24px;
   border-radius: 12px;
   background: var(--bg-raised);
   box-shadow: inset 0 0 0 1px var(--line);
@@ -6633,7 +6695,8 @@ dl.q-tool-io-in {
 .q-ph-gh {
   font-size: 13px;
   color: var(--fg-2);
-  padding: 0 32px 6px;
+  padding: 0 32px 8px;
+  font-weight: 500;
 }
 .q-ph-li {
   display: flex;
@@ -6645,6 +6708,7 @@ dl.q-tool-io-in {
   padding: 10px 16px;
   position: relative;
   font-size: 16px;
+  line-height: 22px;
 }
 .q-ph-li + .q-ph-li::before {
   content: "";
@@ -6777,7 +6841,7 @@ dl.q-tool-io-in {
   border-radius: 12px;
   background: var(--bg-raised);
   box-shadow: inset 0 0 0 1px var(--line-2);
-  padding: 12px 14px;
+  padding: 12px;
 }
 .dark .q-ph-ask {
   background: var(--fill);
@@ -6789,6 +6853,8 @@ dl.q-tool-io-in {
   gap: 8px;
   font-size: 16px;
   font-weight: 600;
+  line-height: 20px;
+  overflow-wrap: anywhere;
 }
 .q-ph-ask-cmd {
   font-family: var(--mono);
@@ -6802,10 +6868,11 @@ dl.q-tool-io-in {
 }
 .q-ph-ask-f {
   display: flex;
-  gap: 10px;
+  gap: 12px;
 }
 .q-ph-ask-f > .q-btn {
   flex: 1;
+  height: 44px;
 }
 .q-ph-scrim {
   position: absolute;
@@ -6818,21 +6885,19 @@ dl.q-tool-io-in {
   animation: q-fade var(--duration-modal) var(--ease-enter);
 }
 .q-ph-sheet-cmd {
-  margin: 14px 16px 4px;
-  font-size: 13px;
-  line-height: 21px;
-  padding: 12px 14px;
-  border-radius: 12px;
-  white-space: normal;
-  overflow-wrap: break-word;
+  margin: 0 16px;
+  padding: 12px;
 }
 /* A command on a dark sheet sits in a sunk well, like an approval card's. */
 .dark .q-ph-sheet-cmd {
   background: var(--bg-sunk);
 }
-.q-ph-sheet .q-ph-group,
-[data-slot="drawer-content"] .q-ph-group {
-  margin-top: 14px;
+.q-ph-sheet .q-ph-group {
+  margin-top: 16px;
+}
+.q-ph-sheet-cmd + .q-ph-group {
+  margin-block: 0;
+  flex-shrink: 0;
 }
 .q-ph-sheet {
   position: absolute;
@@ -6841,9 +6906,9 @@ dl.q-tool-io-in {
   bottom: 0;
   z-index: 22;
   background: var(--bg-raised);
-  border-radius: 12px 12px 0 0;
+  border-radius: 14px 14px 0 0;
   box-shadow: var(--shadow-modal);
-  padding: 8px 0 max(34px, env(safe-area-inset-bottom, 0px));
+  padding: 8px 0 max(12px, env(safe-area-inset-bottom, 0px));
   animation: q-rise var(--duration-modal) var(--ease-enter);
 }
 .dark .q-ph-sheet {
@@ -7448,6 +7513,9 @@ html.q-scanning #root {
 .q-th-head.bare {
   padding-left: 12px;
 }
+.q-th-head.q-draft-bar {
+  border-bottom: 0;
+}
 .q-hd-l {
   display: flex;
   align-items: center;
@@ -7611,10 +7679,11 @@ html.q-scanning #root {
 .q-rp-by {
   display: flex;
   align-items: center;
-  gap: 7px;
-  padding: 12px 16px 6px;
+  gap: 8px;
+  padding: 12px 16px 8px;
   font-size: 12px;
   color: var(--fg-2);
+  line-height: 18px;
 }
 .q-pm {
   font-size: 12px;
@@ -7964,9 +8033,9 @@ html.q-scanning #root {
 .q-winctl-sep {
   align-self: center;
   width: 1px;
-  height: 16px;
+  height: 18px;
   margin: 0 8px;
-  background: var(--line);
+  background: var(--line-2);
 }
 /* Over an empty top strip (the right panel's, or a headerless pane's) there
    is nothing to set apart. */
@@ -7987,6 +8056,9 @@ html.q-scanning #root {
   transition:
     background var(--duration-micro),
     color var(--duration-micro);
+}
+.q-winctl-btn:focus-visible {
+  outline-offset: -3px;
 }
 .q-winctl[data-inactive] .q-winctl-btn {
   color: var(--fg-3);
@@ -8438,30 +8510,23 @@ html.q-scanning #root {
   }
 }
 
-/* Usage on a phone: the design shows a 2×2 stat card, not six columns. */
 @media (max-width: 639px) {
   .q-ph .q-stats {
     grid-template-columns: 1fr 1fr;
+    padding: 12px 16px;
+    gap: 14px 20px;
     border: 0;
   }
-  .q-ph .q-stats .q-stat {
-    padding: 12px 16px;
+  .q-ph .q-stat .l {
+    float: inline-start;
   }
-  .q-ph .q-stats .q-stat + .q-stat {
-    border-left: 1px solid var(--line);
+  .q-ph .q-stat .v {
+    text-align: end;
+    font-size: 15px;
+    line-height: 18px;
   }
-  .q-ph .q-stats .q-stat:nth-child(odd) {
-    border-left: 0;
-  }
-  .q-ph .q-stats .q-stat:nth-child(n + 3) {
-    border-top: 1px solid var(--line);
-  }
-  .q-ph .q-stats .q-spark {
-    display: none;
-  }
-  .q-ph .q-stats .q-stat .v {
-    font-size: 20px;
-    line-height: 28px;
+  .q-ph .q-stat .d {
+    clear: both;
   }
 }
 
@@ -8562,6 +8627,14 @@ html.q-scanning #root {
   }
   .q-group > h2 {
     flex-wrap: wrap;
+  }
+  .q-field .lab .t {
+    font-size: 15px;
+    line-height: 20px;
+  }
+  .q-field .lab .s,
+  .q-group > .desc {
+    font-size: 13px;
   }
   .q-field {
     flex-direction: column;
@@ -8689,7 +8762,7 @@ html.q-scanning #root {
   align-items: center;
   justify-content: space-between;
   gap: 12px;
-  margin-bottom: 4px;
+  margin-bottom: 8px;
 }
 .q-group-head > h2 {
   margin: 0;
@@ -8963,25 +9036,19 @@ button.q-upd-notes {
     background: var(--hover);
   }
 }
-/* Projects heading: sort menu and Add project sit at its trailing edge. */
-.q-proj-h {
-  padding: 6px 2px 6px 10px;
-}
-.q-proj-acts {
-  display: inline-flex;
+/* Grouped projects share the search row with their actions. */
+.q-side-search-row {
+  display: flex;
   align-items: center;
-  gap: 2px;
+  gap: 4px;
 }
-.q-proj-acts .q-ibtn {
-  color: var(--fg-3);
+.q-side-search-row .q-side-search {
+  min-width: 0;
 }
-.q-proj-acts .q-ibtn[data-state="open"] {
-  color: var(--fg);
-}
-@media (hover: hover) {
-  .q-proj-acts .q-ibtn:hover {
-    color: var(--fg);
-  }
+.q-side-search-row .q-side-search > span:first-of-type {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
 }
 /* Drag to reorder: the target shows a line where the project will land. */
 .q-pg-h[draggable="true"] {
@@ -9679,9 +9746,8 @@ button.q-upd-notes {
   align-items: center;
   gap: 8px;
   width: 100%;
-  padding: 7px 16px;
+  padding: 10px 16px;
   border: 0;
-  border-left: 2px solid transparent;
   background: none;
   color: inherit;
   font: inherit;
@@ -10759,12 +10825,12 @@ button.q-upd-notes {
   align-items: center;
   gap: 6px;
   width: 100%;
-  height: 28px;
+  height: 32px;
   padding: 0 8px 0 10px;
   border-radius: 6px;
-  font-size: 12px;
+  font-size: 13px;
   font-weight: 500;
-  color: var(--fg-3);
+  color: var(--fg-2);
   text-align: left;
   transition: background var(--duration-micro);
 }
@@ -10776,6 +10842,8 @@ button.q-upd-notes {
 }
 .q-shelf-ct {
   font-weight: 400;
+  font-size: 12px;
+  color: var(--fg-3);
 }
 .q-shelf-fill {
   flex: 1;
@@ -10783,6 +10851,7 @@ button.q-upd-notes {
 .q-shelf-chev {
   flex: none;
   transition: transform var(--duration-popup) var(--ease-enter);
+  color: var(--fg-3);
 }
 .q-shelf[aria-expanded="false"] .q-shelf-chev {
   transform: rotate(-90deg);
@@ -10815,8 +10884,16 @@ button.q-upd-notes {
   flex: 0 1 auto;
   min-width: 0;
 }
-.q-inbox .q-row-branch {
-  flex-shrink: 100;
+.q-row-l2 > .q-row-branch {
+  flex: 1 1 0;
+  container: branch / inline-size;
+}
+/* Clip an unreadably short branch while keeping its full name available
+   to screen readers. The tooltip belongs to the visible text only. */
+@container branch (max-width: 56px) {
+  .q-row-branch > * {
+    clip-path: inset(50%);
+  }
 }
 .q-inbox .q-row-status {
   white-space: nowrap;
@@ -10837,7 +10914,7 @@ button.q-upd-notes {
   gap: 8px;
   width: 100%;
   min-height: 44px;
-  padding: 10px 16px 0;
+  padding: 0 16px;
   font-size: 14px;
   font-weight: 500;
   color: var(--fg-3);

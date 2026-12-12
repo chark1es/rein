@@ -14,7 +14,6 @@ import type {
   UsageReport,
   UsageScope,
   UsageSeries,
-  UsageTotals,
 } from "@/gen";
 import { useIsPhone } from "@/hooks/use-media-query";
 import { useNow } from "@/hooks/use-now";
@@ -41,7 +40,7 @@ import {
   seriesColor,
   tokenParts,
 } from "./presentation";
-import { UsageLineChart } from "./UsageLineChart";
+import { UsageBarChart } from "./UsageBarChart";
 import { UsagePricesDialog } from "./UsagePrices";
 import {
   ActiveIdleSkeleton,
@@ -90,46 +89,16 @@ const METRICS: ChartMetric[] = ["tokens", "cost"];
 
 const VIEWS: UsageView[] = ["activity", "limits"];
 
-function Spark({ values }: { values: number[] }) {
-  if (values.length < 2) return null;
-  const width = 56;
-  const height = 18;
-  const max = Math.max(...values);
-  const min = Math.min(...values);
-  const points = values
-    .map((value, index) => {
-      const x = (index / (values.length - 1)) * width;
-      const y =
-        max === min ? height / 2 : height - 2 - ((value - min) / (max - min)) * (height - 4);
-      return `${x.toFixed(1)},${y.toFixed(1)}`;
-    })
-    .join(" ");
-  return (
-    <svg className="q-spark" viewBox={`0 0 ${width} ${height}`} aria-hidden>
-      <polyline
-        points={points}
-        fill="none"
-        stroke="currentColor"
-        strokeWidth={1.5}
-        strokeLinejoin="round"
-        strokeLinecap="round"
-      />
-    </svg>
-  );
-}
-
 function Stat({
   label,
   value,
   unit,
   detail,
-  spark,
 }: {
   label: string;
   value: string;
   unit?: string | undefined;
   detail: string;
-  spark?: number[] | undefined;
 }) {
   return (
     <div className="q-stat">
@@ -144,7 +113,6 @@ function Stat({
         <span className="cap" title={detail}>
           {detail}
         </span>
-        {spark ? <Spark values={spark} /> : null}
       </div>
     </div>
   );
@@ -814,8 +782,6 @@ function Stats({ report, phone = false }: { report: UsageReport | null; phone?: 
   const marginBottom = phone ? 0 : 32;
   if (!report) return <StatsSkeleton phone={phone} />;
   const totals = report.totals;
-  const spark = (pick: (point: UsageTotals) => number) =>
-    report.buckets.map((point) => pick(point.totals));
   const activeRatio = percent(totals.active_ms, totals.active_ms + totals.idle_ms);
   const tokenTotal = tokenParts(
     totals.input_tokens + totals.output_tokens + running.input + running.output,
@@ -832,26 +798,18 @@ function Stats({ report, phone = false }: { report: UsageReport | null; phone?: 
             ? t("stats.running", { count: running.count })
             : t("stats.tokensIn", { tokens: formatTokens(totals.input_tokens) })
         }
-        spark={spark((point) => point.input_tokens + point.output_tokens)}
       />
-      <Stat
-        label={t("stats.cost")}
-        value={formatCost(costTotal)}
-        detail={t("stats.estimate")}
-        spark={spark((point) => point.cost_micros / 1_000_000)}
-      />
+      <Stat label={t("stats.cost")} value={formatCost(costTotal)} detail={t("stats.estimate")} />
       <Stat
         label={t("stats.throughput")}
         value={formatRate(totals.tps)}
         unit={totals.tps > 0 ? t("stats.tokPerSec") : undefined}
         detail={t("stats.turns", { count: totals.turns })}
-        spark={spark((point) => point.tps)}
       />
       <Stat
         label={t("stats.firstToken")}
         value={firstToken(totals.ttft_ms)}
         detail={t("stats.mean")}
-        spark={spark((point) => point.ttft_ms)}
       />
       {phone ? null : (
         <Stat
@@ -865,7 +823,6 @@ function Stats({ report, phone = false }: { report: UsageReport | null; phone?: 
           label={t("stats.runtime")}
           value={formatSpan(totals.runtime_ms)}
           detail={t("stats.wallTime")}
-          spark={spark((point) => point.wall_ms)}
         />
       )}
     </div>
@@ -1141,7 +1098,7 @@ export function UsagePage() {
                   <MetricPicker />
                 </div>
                 {shown && allHidden ? <AllHidden /> : null}
-                {shown && !allHidden ? <UsageLineChart report={shown} metric={metric} /> : null}
+                {shown && !allHidden ? <UsageBarChart report={shown} metric={metric} /> : null}
                 {shown && !allHidden ? <Legend report={shown} /> : null}
                 {!shown ? <EmptyOrError report={report} waiting={waiting} phone /> : null}
               </div>
@@ -1224,7 +1181,7 @@ export function UsagePage() {
                       {tableView ? (
                         <SeriesTable report={shown} metric={metric} />
                       ) : (
-                        <UsageLineChart report={shown} metric={metric} />
+                        <UsageBarChart report={shown} metric={metric} />
                       )}
                     </>
                   ) : null}

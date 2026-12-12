@@ -9,7 +9,7 @@ import type * as React from "react";
 import { cn } from "@/lib/utils";
 
 const segmentedControlVariants = cva(
-  "group/seg relative isolate inline-flex max-w-full shrink-0 items-stretch gap-0.5 rounded-md bg-muted p-0.5 data-disabled:opacity-45 dark:shadow-[inset_0_0_0_1px_var(--line)]",
+  "group/seg relative isolate inline-flex max-w-full shrink-0 items-stretch gap-0.5 rounded-lg bg-muted p-0.5 data-disabled:opacity-45 dark:shadow-[inset_0_0_0_1px_var(--line)]",
   {
     variants: {
       size: {
@@ -43,7 +43,7 @@ function SegmentedControl({ className, size, width, children, ...props }: Segmen
     >
       <SegmentedControlIndicator
         className={cn(
-          "absolute -z-10 rounded-sm bg-card shadow-[inset_0_0_0_1px_var(--input)]",
+          "absolute -z-10 rounded-md bg-card shadow-(--segment-thumb) dark:bg-fill-2",
           // Slides by translate on the compositor; its width changes at once.
           "top-(--segmented-control-indicator-top) left-0 translate-x-(--segmented-control-indicator-left) h-(--segmented-control-indicator-height) w-(--segmented-control-indicator-width)",
           "transition-[translate] duration-popup ease-enter motion-reduce:transition-none data-[activation-direction=none]:transition-none",
@@ -63,7 +63,7 @@ function SegmentedControlItem({ className, ...props }: SegmentedControlItemProps
   return (
     <SegmentedControlItemPrimitive
       className={cn(
-        "relative inline-flex shrink-0 cursor-default items-center justify-center gap-1.5 rounded-sm px-2.5 text-sm font-medium whitespace-nowrap text-muted-foreground select-none",
+        "relative inline-flex shrink-0 cursor-default items-center justify-center gap-1.5 rounded-md px-2.5 text-sm font-medium whitespace-nowrap text-muted-foreground select-none",
         "transition-colors duration-micro ease-enter",
         "hover:text-foreground data-checked:text-foreground",
         "outline-none focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-1 focus-visible:outline-ring",

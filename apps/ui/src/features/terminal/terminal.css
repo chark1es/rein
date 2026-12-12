@@ -10,13 +10,13 @@
 
 .terminal-surface .xterm {
   height: 100%;
-  padding: 6px 8px;
+  padding: 8px 12px;
 }
 
 /* A phone screen keeps its text on the 16px side gutter. */
 @media (max-width: 639px) {
   .terminal-surface .xterm {
-    padding: 6px 16px;
+    padding: 8px 16px;
   }
 }
 

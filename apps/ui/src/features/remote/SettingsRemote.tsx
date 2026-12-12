@@ -36,6 +36,7 @@ import type {
   PairingConfirmation,
   PairScope,
 } from "@/gen";
+import { hostSeed } from "@/hooks/use-host-seed";
 import { useIsPhone } from "@/hooks/use-media-query";
 import { useNow } from "@/hooks/use-now";
 import { harnessLabel, machineSeed } from "@/lib/entities";
@@ -258,12 +259,12 @@ export function MachineRows({
               >
                 <td>
                   <span className="q-cell-id">
-                    <span className="q-host-mark grid size-4.5 shrink-0 place-items-center">
+                    <span className="q-host-mark grid size-6 shrink-0 place-items-center">
                       <EntityAvatar
                         seed={machineSeed(machine.id)}
                         kind="machine"
                         label={machine.name}
-                        size={18}
+                        size={24}
                       />
                     </span>
                     <span className="font-medium">{machine.name}</span>
@@ -360,14 +361,14 @@ export function MachineRows({
                 <tr key={host.id} className={cn("hov", !hostOn && "q-host-off")}>
                   <td>
                     {/* A distro sits under its machine, its smaller avatar in
-                        the same 18px slot so the names line up. */}
+                        the same 24px slot so the names line up. */}
                     <span className="q-cell-id q-cell-sub">
-                      <span className="q-host-mark grid size-4.5 shrink-0 place-items-center">
+                      <span className="q-host-mark grid size-6 shrink-0 place-items-center">
                         <EntityAvatar
                           seed={machineSeed(host.id)}
                           kind="machine"
                           label={host.name}
-                          size={16}
+                          size={20}
                         />
                       </span>
                       <span className="font-medium">{host.name}</span>
@@ -653,14 +654,14 @@ export function LiveHostsForm({ pairing: pairFirst = false }: { pairing?: boolea
               <tr key={host.host_id} className={cn("hov", !on && "q-host-off")}>
                 <td>
                   <span className="q-cell-id">
-                    {/* A WSL host's smaller avatar sits in the same 18px slot, so
+                    {/* A WSL host's smaller avatar sits in the same 24px slot, so
                         every name starts on one column. */}
-                    <span className="q-host-mark grid size-4.5 shrink-0 place-items-center">
+                    <span className="q-host-mark grid size-6 shrink-0 place-items-center">
                       <EntityAvatar
-                        seed={machineSeed(host.host_id)}
+                        seed={hostSeed(host, machines)}
                         kind="machine"
                         label={host.name}
-                        size={host.platform.startsWith("wsl:") ? 16 : 18}
+                        size={host.platform.startsWith("wsl:") ? 20 : 24}
                       />
                     </span>
                     <span className="font-medium">{host.name}</span>

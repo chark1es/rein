@@ -326,7 +326,7 @@
     "undo": "Undo",
     "moveTitle": "Move to project",
     "moveDescription": "The conversation moves to another project on this computer. Its next turn runs in that project's folder.",
-    "noOtherProjects": "This computer has no other project yet. Add one from the sidebar first.",
+    "noOtherProjects": "This computer has no other project yet. Add one from the project picker.",
     "moveTo": "Project",
     "pickProject": "Choose a project",
     "moveNote": "Files stay where they are, including a worktree the thread made. The next turn starts a fresh session there with the conversation so far.",

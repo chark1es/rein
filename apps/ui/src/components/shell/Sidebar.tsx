@@ -57,8 +57,8 @@ import { serverStatus } from "@/features/mcp/labels";
 import { loadMcpServers, pendingMcpApprovals, useMcp } from "@/features/mcp/store";
 import { useMemory, useMemoryOn } from "@/features/memory/store";
 import {
+  ProjectActions,
   ProjectGroupSection,
-  ProjectsHeader,
   ProjectsTail,
   useProjectDrag,
 } from "@/features/projects/SidebarProjects";
@@ -736,8 +736,8 @@ function ThreadsSidebar() {
     [inboxInput, now, settings.workingSection, grouped],
   );
   const [dragging, setDragging] = useProjectDrag();
-  // Built in either view: the ungrouped list shows the registered projects
-  // no computer has a thread in yet as folders of their own (ADR-134).
+  // Empty folders are entry points before the first thread. Once a thread
+  // exists, the flat list leaves project selection to the draft chooser.
   const groups = useProjectGroups(parts.active, mergedList, true);
   const idle = useMemo(() => (grouped ? [] : idleProjects(groups)), [grouped, groups]);
   const anyProject = useAnyProject();
@@ -800,15 +800,18 @@ function ThreadsSidebar() {
             </Tip>
           )}
         </div>
-        <button
-          type="button"
-          className="q-side-search"
-          onClick={() => setUi({ paletteOpen: true })}
-        >
-          <SearchIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
-          <span>{t("search")}</span>
-          <ShortcutCaps command="palette.toggle" />
-        </button>
+        <div className="q-side-search-row">
+          <button
+            type="button"
+            className="q-side-search"
+            onClick={() => setUi({ paletteOpen: true })}
+          >
+            <SearchIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
+            <span>{t("search")}</span>
+            <ShortcutCaps command="palette.toggle" />
+          </button>
+          {grouped && !noComputer && !allEmpty ? <ProjectActions /> : null}
+        </div>
       </div>
 
       {!error &&
@@ -882,7 +885,6 @@ function ThreadsSidebar() {
             folders={
               grouped ? (
                 <>
-                  <ProjectsHeader />
                   {groups.map((group) => (
                     <ProjectGroupSection
                       key={group.key}
@@ -902,10 +904,8 @@ function ThreadsSidebar() {
               ) : undefined
             }
             afterActive={
-              !query && idle.length > 0 ? (
-                <>
-                  <ProjectsHeader />
-                  {idle.map((group) => (
+              !query && mergedList.length === 0 && idle.length > 0
+                ? idle.map((group) => (
                     <ProjectGroupSection
                       key={group.key}
                       group={group}
@@ -918,9 +918,8 @@ function ThreadsSidebar() {
                       closed={isFolderClosed(layout.closedProjects, group)}
                       now={now}
                     />
-                  ))}
-                </>
-              ) : undefined
+                  ))
+                : undefined
             }
           />
         )}

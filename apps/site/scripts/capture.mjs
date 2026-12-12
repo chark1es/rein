@@ -211,6 +211,14 @@ for (const shot of selected) {
       await page.locator(shot.wait).first().waitFor({ timeout: 15_000 });
       await page.waitForTimeout(shot.settle ?? 700);
       if (shot.action) await shot.action(page);
+      // Start with the request and answer above the fixed approval controls.
+      if (["hero", "thread", "phone-thread", "phone-approval"].includes(shot.name)) {
+        await page
+          .locator(STREAM)
+          .evaluate((stream) => stream.scrollTo({ top: 0, behavior: "instant" }));
+        await page.evaluate(() => document.fonts.ready);
+        await page.waitForTimeout(200);
+      }
       // Toasts are mock-daemon chatter, not part of the product shot.
       await page.addStyleTag({ content: "[data-sonner-toaster]{display:none!important}" });
       const png = await page.screenshot({ animations: "disabled" });

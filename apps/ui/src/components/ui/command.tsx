@@ -75,11 +75,11 @@ function CommandDialog({
       />
       <DialogContent
         className={cn(
-          "fixed inset-x-0 top-[clamp(--spacing(4),12vh,--spacing(24))] mx-auto flex max-h-[calc(100dvh-clamp(--spacing(4),12vh,--spacing(24))-var(--spacing)*4)] w-[min(--spacing(155),calc(100vw-var(--spacing)*8))] flex-col overflow-hidden rounded-xl border border-border bg-popover p-0 text-popover-foreground shadow-modal outline-none",
+          "fixed inset-x-0 top-[clamp(--spacing(4),12vh,--spacing(24))] mx-auto flex max-h-[calc(100dvh-clamp(--spacing(4),12vh,--spacing(24))-var(--spacing)*4)] w-[min(--spacing(155),calc(100vw-var(--spacing)*8))] flex-col overflow-hidden rounded-2xl bg-popover p-0 text-popover-foreground shadow-modal outline-none",
           "transition-[opacity,translate] duration-popup ease-enter data-starting-style:-translate-y-1 data-starting-style:opacity-0",
           "data-ending-style:opacity-0 data-ending-style:duration-popup-exit data-ending-style:ease-exit",
           "motion-reduce:transition-opacity",
-          "phone:inset-0 phone:top-0 phone:h-full phone:max-h-none phone:w-full phone:rounded-none phone:border-0",
+          "phone:inset-0 phone:top-0 phone:pt-[env(safe-area-inset-top)] phone:pb-safe phone:h-full phone:max-h-none phone:w-full phone:rounded-none phone:border-0",
           className,
         )}
       >
@@ -101,9 +101,9 @@ function CommandInput({
   return (
     <div
       data-slot="command-input-wrapper"
-      className="flex h-13 shrink-0 items-center gap-2.5 border-b border-border px-4"
+      className="flex h-13 shrink-0 items-center gap-3 border-b border-border px-4"
     >
-      <SearchIcon className="size-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />
+      <SearchIcon className="size-4 shrink-0 text-muted-foreground" aria-hidden="true" />
       <CommandInputPrimitive
         className={cn(
           "h-full min-w-0 flex-1 border-0 bg-transparent text-base text-foreground outline-none placeholder:text-fg-3 phone:text-lg",
@@ -158,7 +158,7 @@ function CommandGroup({
 }) {
   return (
     <CommandGroupPrimitive className={cn(className)} {...props}>
-      <CommandGroupLabel className="flex h-8 items-center px-2.5 text-xs font-medium text-muted-foreground">
+      <CommandGroupLabel className="flex h-8 items-center px-2.5 text-xs font-semibold text-muted-foreground">
         {heading}
       </CommandGroupLabel>
       {children}
@@ -233,7 +233,7 @@ function CommandFooter({ className, ...props }: React.ComponentProps<"div">) {
     <div
       data-slot="command-footer"
       className={cn(
-        "flex h-9 shrink-0 items-center gap-4 border-t border-border px-4 text-xs text-muted-foreground [word-break:keep-all]",
+        "flex h-10 shrink-0 items-center gap-4 border-t border-border bg-bg-sunk px-4 text-xs text-muted-foreground [word-break:keep-all]",
         "phone:h-auto phone:flex-wrap phone:gap-x-4 phone:gap-y-1 phone:py-2",
         className,
       )}

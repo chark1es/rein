@@ -101,12 +101,14 @@ export function PhoneApprovalSheet({
             </SheetDescription>
           </div>
         </SheetHeader>
-        <SheetBody className="px-0">
+        <SheetBody className="gap-4 px-0 pt-1">
           <div className="q-cmd q-ph-sheet-cmd">{approval.prompt}</div>
           <div className="q-ph-group">
             <div className="q-ph-li">
               <span className="grow q-muted">{t("approval.phone.folder")}</span>
-              <span className="q-mono">{shortPath(thread.workspace_path)}</span>
+              <span className="q-mono max-w-2/3 text-end wrap-anywhere">
+                {shortPath(thread.workspace_path)}
+              </span>
             </div>
             <div className="q-ph-li">
               <span className="grow q-muted">{t("approval.phone.asked")}</span>

@@ -184,8 +184,7 @@ export function PhoneInbox() {
       }),
     [inboxInput, now, settings.workingSection, grouped],
   );
-  // Built in either view: the ungrouped list shows the registered projects
-  // no computer has a thread in yet as folders of their own (ADR-134).
+  // In the flat inbox, offer folders only until the first thread exists.
   const groups = useProjectGroups(parts.active, all, true);
   const idle = useMemo(() => (grouped ? [] : idleProjects(groups)), [grouped, groups]);
   const anyProject = useAnyProject();
@@ -268,12 +267,8 @@ export function PhoneInbox() {
                 : undefined
             }
             afterActive={
-              idle.length > 0 ? (
+              all.length === 0 && idle.length > 0 ? (
                 <section aria-label={t("projects.title")}>
-                  <h2 className="q-ph-shelf">
-                    <span>{t("projects.title")}</span>
-                    <span className="q-ph-shelf-fill" />
-                  </h2>
                   {idle.map((group) => (
                     <PhoneFolder
                       key={group.key}
