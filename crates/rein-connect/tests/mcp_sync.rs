@@ -483,6 +483,7 @@ async fn values_reach_only_the_accounts_machines_and_only_as_ciphertext() {
                         recipient_device_id: stranger.api.actor.device_id.to_string(),
                         recipient_key: None,
                         sender_device_id: String::new(),
+                        sender_key: None,
                         sealed: "AAAA".into(),
                     }],
                 })
@@ -764,6 +765,122 @@ async fn a_packet_sealed_to_an_old_key_never_counts_and_the_new_key_gets_the_val
     assert_eq!(status.waiting, 0);
 }
 
+/// Review round 7 (GPT P1): the key a packet was sealed with travels end to
+/// end. A rotates and its packet for B is stored; then A's key changes
+/// before B pulls. rein-connect neither serves that packet nor counts it as
+/// B's values. A packet sealed with A's old key that arrives after the
+/// change (it was on its way) is not stored, so it can never be recorded
+/// under the new key and stand in for one B can open; one naming no key is
+/// not stored either.
+#[tokio::test]
+#[ignore = "requires REIN_TEST_DATABASE_URL (use ./scripts/test-connect.sh)"]
+async fn a_packet_sealed_with_a_senders_old_key_is_never_served_or_counted() {
+    let state = test_state().await;
+    let subject = format!("mcp-{}", Uuid::now_v7());
+    let mut a = machine(&state, &subject, "desk").await;
+    let b = machine(&state, &subject, "studio").await;
+    trust_all(&[&a, &b]).await;
+    a.hub.upsert(server("github", token("one"))).await.unwrap();
+    a.sync.sync_now().await;
+    b.sync.sync_now().await;
+    a.hub.upsert(server("github", token("two"))).await.unwrap();
+    a.sync.sync_now().await;
+    let old_key = b64(&a.public);
+    let server_id = a.hub.registry().get("github").await.unwrap().unwrap().id;
+    rekey(&state, &mut a).await;
+
+    // B's pull: the packet sealed with A's old key is not served, and B
+    // still lacks the values.
+    let pull: rein_protocol::McpSyncPullResponse = b
+        .api
+        .call(
+            Method::POST,
+            "/v1/mcp/sync/pull",
+            Some(
+                serde_json::to_vec(&rein_protocol::McpSyncPull {
+                    since: None,
+                    waiting: vec![server_id.clone()],
+                    edits: Vec::new(),
+                    opens_from: Some(vec![a.api.actor.device_id.to_string()]),
+                })
+                .unwrap(),
+            ),
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(pull.packets.is_empty(), "{:?}", pull.packets);
+    let b_id = b.api.actor.device_id.to_string();
+    assert!(
+        pull.needs
+            .iter()
+            .any(|need| need.server_id == server_id && need.recipient_device_id == b_id),
+        "{:?}",
+        pull.needs
+    );
+
+    // A packet sealed with the old key arrives now: not stored. One with
+    // the key A has now is (its bytes are A's business; the relay cannot
+    // read them).
+    let pool = pool().await;
+    let (revision, version, edit_id): (i64, String, String) = sqlx::query_as(
+        "SELECT revision, version, edit_id FROM mcp_sync_entries
+          WHERE user_id = $1 AND server_id = $2",
+    )
+    .bind(a.api.actor.user_id)
+    .bind(&server_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let switch: rein_protocol::LibrarySyncResponse = a
+        .api
+        .call(Method::GET, "/v1/me/library-sync", None, None)
+        .await
+        .unwrap();
+    let push = |sender_key: Option<String>| {
+        serde_json::to_vec(&McpSyncPush {
+            confirmations: Vec::new(),
+            entries: Vec::new(),
+            packets: vec![McpSealedPacket {
+                server_id: server_id.clone(),
+                revision,
+                version: version.clone(),
+                edit_id: edit_id.clone(),
+                recipient_device_id: b_id.clone(),
+                recipient_key: Some(b64(&b.public)),
+                sender_device_id: String::new(),
+                sender_key,
+                sealed: "AAAA".into(),
+            }],
+        })
+        .unwrap()
+    };
+    for stale in [Some(old_key), None] {
+        let answer: McpSyncPushResponse = a
+            .api
+            .call(
+                Method::POST,
+                "/v1/mcp/sync/push",
+                Some(push(stale.clone())),
+                Some(switch.revision),
+            )
+            .await
+            .unwrap();
+        assert_eq!(answer.packets_stored, 0, "{stale:?}");
+    }
+    let answer: McpSyncPushResponse = a
+        .api
+        .call(
+            Method::POST,
+            "/v1/mcp/sync/push",
+            Some(push(Some(b64(&a.public)))),
+            Some(switch.revision),
+        )
+        .await
+        .unwrap();
+    assert_eq!(answer.packets_stored, 1);
+}
+
 /// Rule 7 (ADR-136): an MCP push without the switch revision it was
 /// prepared under is refused, and every write of a push commits together:
 /// a switch change racing it never leaves a stored definition behind a push
@@ -815,6 +932,7 @@ async fn a_push_needs_the_switch_revision_and_commits_whole() {
                     recipient_device_id: b.api.actor.device_id.to_string(),
                     recipient_key: None,
                     sender_device_id: String::new(),
+                    sender_key: None,
                     sealed: "AAAA".into(),
                 })
                 .collect(),
@@ -1194,6 +1312,7 @@ fn raw_push(entries: &[rein_protocol::McpSyncEntry], recipient: Uuid) -> Vec<u8>
                 recipient_device_id: recipient.to_string(),
                 recipient_key: None,
                 sender_device_id: String::new(),
+                sender_key: None,
                 sealed: "AAAA".into(),
             })
             .collect(),

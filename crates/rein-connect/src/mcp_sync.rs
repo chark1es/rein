@@ -72,6 +72,7 @@ struct PacketRow {
     recipient_device_id: Uuid,
     recipient_key: Vec<u8>,
     sender_device_id: Uuid,
+    sender_key: Vec<u8>,
     revision: i64,
     version: String,
     edit_id: String,
@@ -652,7 +653,11 @@ async fn push_entry(
 /// recipient has now, and the recipient opens the pusher's packets
 /// ([`opens_from`]): one it could not open would only take the place of one
 /// it can. Stored with both keys, so it stops counting once either machine's
-/// key changes (review round 6). Returns whether it was stored.
+/// key changes (review round 6). The packet names the key it was sealed with
+/// (review round 7); one sealed with a key the pusher no longer has (it
+/// changed while the packet was on its way), or naming none, is not stored:
+/// it would be recorded under the new key and stand in for a packet the
+/// recipient can open. Returns whether it was stored.
 async fn push_packet(
     tx: &mut Transaction<'_, Postgres>,
     user_id: Uuid,
@@ -691,6 +696,13 @@ async fn push_packet(
         .as_deref()
         .map(|key| URL_SAFE_NO_PAD.decode(key.trim()));
     if sealed_to.is_some_and(|key| key.ok().as_deref() != Some(recipient_key.as_slice())) {
+        return Ok(false);
+    }
+    let sealed_with = packet
+        .sender_key
+        .as_deref()
+        .and_then(|key| URL_SAFE_NO_PAD.decode(key.trim()).ok());
+    if sealed_with.as_deref() != Some(sender_key) {
         return Ok(false);
     }
     if !current || !opens_from(tx, user_id, recipient, device_id).await? {
@@ -934,13 +946,15 @@ pub async fn pull_as(
     between.await;
     let packets = sqlx::query_as::<_, PacketRow>(
         "SELECT p.server_id, p.recipient_device_id, p.recipient_key, p.sender_device_id,
-                p.revision, p.version, p.edit_id, p.sealed
+                p.sender_key, p.revision, p.version, p.edit_id, p.sealed
            FROM mcp_sync_packets p
            JOIN mcp_sync_entries e ON e.user_id = p.user_id AND e.server_id = p.server_id
            JOIN devices r ON r.id = p.recipient_device_id
+           JOIN devices s ON s.id = p.sender_device_id
           WHERE p.user_id = $1 AND p.recipient_device_id = $2
             AND p.revision = e.revision AND p.edit_id = e.edit_id
             AND p.recipient_key = r.noise_static_public_key
+            AND p.sender_key = s.noise_static_public_key
             AND p.sync_seq <= $5
             AND ($3::bigint IS NULL OR p.sync_seq > $3 OR p.server_id = ANY($4))
           ORDER BY p.sync_seq",
@@ -1049,6 +1063,7 @@ pub async fn pull_as(
                 recipient_device_id: packet.recipient_device_id.to_string(),
                 recipient_key: Some(URL_SAFE_NO_PAD.encode(packet.recipient_key)),
                 sender_device_id: packet.sender_device_id.to_string(),
+                sender_key: Some(URL_SAFE_NO_PAD.encode(packet.sender_key)),
                 sealed: URL_SAFE_NO_PAD.encode(packet.sealed),
             })
             .collect(),

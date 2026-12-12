@@ -179,6 +179,7 @@ impl Relay {
             if !fits
                 || !self.devices.contains_key(&packet.recipient_device_id)
                 || !self.opens_from(&packet.recipient_device_id, device)
+                || !self.sealed_with_current_key(&packet, device)
             {
                 continue;
             }
@@ -210,6 +211,14 @@ impl Relay {
             etag: Some(self.seq.to_string()),
             server_time: Utc::now(),
         }
+    }
+
+    /// Whether `packet` says it was sealed with `sender`'s key now (review
+    /// round 7: the sealing key travels end to end).
+    fn sealed_with_current_key(&self, packet: &McpSealedPacket, sender: &str) -> bool {
+        self.devices
+            .get(sender)
+            .is_some_and(|(_, key)| packet.sender_key.as_deref() == Some(base64_url(key).as_str()))
     }
 
     /// Whether `recipient` opens packets `sender` seals.
@@ -275,6 +284,7 @@ impl Relay {
                 packet.recipient_device_id == device
                     && *seq <= bound
                     && (*seq > since || request.waiting.contains(&packet.server_id))
+                    && self.sealed_with_current_key(packet, &packet.sender_device_id)
             })
             .map(|(packet, _)| packet.clone())
             .collect();
@@ -292,6 +302,7 @@ impl Relay {
                         packet.revision == entry.revision
                             && packet.edit_id == entry.edit_id
                             && self.opens_from(recipient, &packet.sender_device_id)
+                            && self.sealed_with_current_key(packet, &packet.sender_device_id)
                     });
                 if !has {
                     needs.push(McpPacketNeed {
@@ -802,6 +813,7 @@ impl Forger {
                     recipient_device_id: to.api.device.clone(),
                     recipient_key: None,
                     sender_device_id: self.id.clone(),
+                    sender_key: Some(base64_url(&rein_mcp::seal::public_key(&self.secret))),
                     sealed: base64_url(&sealed),
                 },
                 seq,
@@ -1198,6 +1210,7 @@ async fn a_machine_rein_connect_adds_gets_nothing_and_counts_for_nothing() {
             recipient_device_id: "dev-b".into(),
             recipient_key: None,
             sender_device_id: "dev-x".into(),
+            sender_key: Some(base64_url(&forger_public)),
             sealed: base64_url(&sealed),
         });
     }

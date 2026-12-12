@@ -48,9 +48,11 @@ CREATE INDEX IF NOT EXISTS mcp_sync_entries_seq_idx
 -- only a machine of the account can remove a server). Packets sealed to or by
 -- a revoked machine are deleted in the transaction that revokes it; a new
 -- revision deletes the older packets. Each records the recipient's and the
--- sender's key when it was stored: a packet counts, and is served, only while
--- both machines still have those keys, so one sealed to a key its machine no
--- longer has never stands in for one it can open (review round 6).
+-- sender's key it was sealed with (the sender's key the daemon names, which
+-- must be the pusher's key when it is stored; review round 7): a packet
+-- counts, and is served, only while both machines still have those keys, so
+-- one sealed with or to a key its machine no longer has never stands in for
+-- one the recipient can open (review round 6).
 CREATE TABLE IF NOT EXISTS mcp_sync_packets (
     user_id             UUID NOT NULL REFERENCES users (id) ON DELETE CASCADE,
     server_id           TEXT NOT NULL,

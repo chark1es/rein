@@ -112,6 +112,15 @@ pub struct McpSealedPacket {
     /// to the pushing device; the recipient checks it against the seal.
     #[serde(default)]
     pub sender_device_id: String,
+    /// The sender's X25519 key it was sealed with, base64url, end to end
+    /// (review round 7): rein-connect stores a packet only when this is the
+    /// pushing machine's key now, serves and counts it only while it still
+    /// is, and the recipient opens it only when it is the key it trusts for
+    /// the sender. A packet sealed before its sender's key changed never
+    /// stands in for one sealed with the new key. rein-connect drops a packet
+    /// without it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sender_key: Option<String>,
     /// The sealed bytes, base64url without padding.
     pub sealed: String,
 }

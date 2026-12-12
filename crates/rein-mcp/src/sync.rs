@@ -1590,6 +1590,7 @@ impl McpSync {
             recipient_device_id: device.device_id.clone(),
             recipient_key: Some(URL_SAFE_NO_PAD.encode(device.noise_public)),
             sender_device_id: account.device_id.clone(),
+            sender_key: Some(self.my_key()),
             sealed: URL_SAFE_NO_PAD.encode(sealed),
         })
     }
@@ -2045,6 +2046,13 @@ impl McpSync {
             let Some(sender) = peers.listed.get(&packet.sender_device_id) else {
                 continue;
             };
+            // Sealed with the key trusted for its sender, end to end (review
+            // round 7): one sealed before that machine's key changed is not.
+            if packet.sender_key.as_deref()
+                != Some(URL_SAFE_NO_PAD.encode(sender.noise_public).as_str())
+            {
+                continue;
+            }
             let Ok(sealed) = URL_SAFE_NO_PAD.decode(&packet.sealed) else {
                 continue;
             };
@@ -3278,6 +3286,7 @@ mod tests {
                 recipient_device_id: format!("dev-{n:03}"),
                 recipient_key: None,
                 sender_device_id: String::new(),
+                sender_key: None,
                 sealed: sealed.clone(),
             })
             .collect();
