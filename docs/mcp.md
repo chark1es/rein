@@ -161,7 +161,8 @@ is not a share.
 - **What a waiting computer says.** The sync card names what the account lacks: **confirm this
   computer on one of your others** (or **accept this computer on <computer>** when you confirmed
   that one here) when no computer confirmed it yet. Each waiting server names what will bring the
-  secrets for the very revision it waits on, from the computers that hold it: **accept <computer>
+  secrets for the very revision it waits on, from the computer that wrote it (another one with a
+  packet for it may not have applied it, so it is not named): **accept <computer>
   on this computer** when one confirmed it and you have not accepted it here; **needs <computer>
   online** when it is confirmed on both sides; **accept this computer on <computer>** when this
   computer is not confirmed there yet. When no computer is known to hold it, the server says only

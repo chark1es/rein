@@ -632,6 +632,39 @@ impl SyncStore {
         Ok(())
     }
 
+    /// Records that `device_id` (with `key`) confirmed this machine's key
+    /// `named`, and forgets the statement kept from it, in one transaction
+    /// (review round 9): a restart between the two never loses the
+    /// confirmation once the statement is gone.
+    pub async fn confirm_opened(
+        &self,
+        device_id: &str,
+        key: &str,
+        named: &str,
+    ) -> Result<(), RegistryError> {
+        let mut tx = self.pool.begin().await?;
+        sqlx::query(
+            "INSERT INTO mcp_sync_confirmers (account, device_id, key, named) \
+             SELECT value, ?, ?, ? FROM mcp_sync_state WHERE key = 'account' \
+             ON CONFLICT(account, device_id) DO UPDATE SET \
+                key = excluded.key, named = excluded.named",
+        )
+        .bind(device_id)
+        .bind(key)
+        .bind(named)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(
+            "DELETE FROM mcp_sync_unopened WHERE sender_device_id = ? \
+                AND account IS (SELECT value FROM mcp_sync_state WHERE key = 'account')",
+        )
+        .bind(device_id)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
     /// Forgets the statement kept from `sender_device_id`: it opened, or a
     /// newer one did, or it can never mean anything.
     pub async fn drop_unopened(&self, sender_device_id: &str) -> Result<(), RegistryError> {
@@ -1008,6 +1041,40 @@ mod tests {
             ]
         );
         assert!(store.trusts().await.unwrap().is_empty(), "nobody trusted");
+    }
+
+    /// Review round 9: recording a confirmation and forgetting the statement
+    /// it came from are one step. When recording fails, the statement stays
+    /// kept to be opened again; it is never gone while the confirmation is
+    /// missing.
+    #[tokio::test]
+    async fn a_confirmation_and_its_kept_statement_change_together() {
+        let (registry, store) = fresh().await;
+        store
+            .keep_unopened(&Unopened {
+                sender_device_id: "a".into(),
+                sealed: "sealed".into(),
+                tried_key: None,
+            })
+            .await
+            .unwrap();
+        sqlx::query(
+            "CREATE TRIGGER refuse BEFORE INSERT ON mcp_sync_confirmers \
+             BEGIN SELECT RAISE(ABORT, 'refused'); END",
+        )
+        .execute(&registry.pool())
+        .await
+        .unwrap();
+        assert!(store.confirm_opened("a", "key-a", "me").await.is_err());
+        assert_eq!(store.unopened().await.unwrap().len(), 1, "still kept");
+        assert!(store.confirmers().await.unwrap().is_empty());
+        sqlx::query("DROP TRIGGER refuse")
+            .execute(&registry.pool())
+            .await
+            .unwrap();
+        store.confirm_opened("a", "key-a", "me").await.unwrap();
+        assert!(store.unopened().await.unwrap().is_empty(), "forgotten");
+        assert_eq!(store.confirmers().await.unwrap().len(), 1, "recorded");
     }
 
     /// Review round 8: an unopened statement is kept, the newest per sender,

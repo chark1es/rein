@@ -1099,7 +1099,7 @@ impl McpSync {
 
     /// Opens the confirmation statements addressed to this machine ("I
     /// confirmed your key") and records who sent each, with the key it
-    /// opened with ([`SyncStore::put_confirmer`]). A statement grants
+    /// opened with ([`SyncStore::confirm_opened`]). A statement grants
     /// nothing (review round 7): it only makes this machine ask the person
     /// about its sender. Returns the machines as they stand afterwards.
     ///
@@ -1120,7 +1120,14 @@ impl McpSync {
         // The newest statement from each sender: those kept from before,
         // then what this pull brought, in the order rein-connect stored it.
         let mut newest: BTreeMap<String, Unopened> = BTreeMap::new();
+        // What is kept already, so a statement kept unchanged is not written
+        // again on every pull (review round 9).
+        let mut kept_before: BTreeMap<String, (String, Option<String>)> = BTreeMap::new();
         for kept in self.store.unopened().await? {
+            kept_before.insert(
+                kept.sender_device_id.clone(),
+                (kept.sealed.clone(), kept.tried_key.clone()),
+            );
             newest.insert(kept.sender_device_id.clone(), kept);
         }
         for statement in statements {
@@ -1138,7 +1145,14 @@ impl McpSync {
         }
         for (sender_id, statement) in newest {
             let Some(sender) = prepared.peers.listed.get(&sender_id) else {
-                // Not listed (yet): kept for when it is.
+                // Not listed (yet): kept for when it is, unless it is kept
+                // exactly so already.
+                let unchanged = kept_before
+                    .get(&sender_id)
+                    .is_some_and(|(sealed, tried)| *sealed == statement.sealed && tried.is_none());
+                if unchanged {
+                    continue;
+                }
                 self.store
                     .keep_unopened(&Unopened {
                         tried_key: None,
@@ -1169,16 +1183,16 @@ impl McpSync {
                     .await?;
                 continue;
             };
-            self.store.drop_unopened(&sender_id).await?;
-            let Ok(body) = serde_json::from_slice::<StatementBody>(&plaintext) else {
-                continue;
-            };
-            if body.key != my_key {
-                continue;
+            let confirms_me = serde_json::from_slice::<StatementBody>(&plaintext)
+                .is_ok_and(|body| body.key == my_key);
+            if confirms_me {
+                // Recorded and forgotten in one step (review round 9).
+                self.store
+                    .confirm_opened(&sender_id, &listed_key, &my_key)
+                    .await?;
+            } else {
+                self.store.drop_unopened(&sender_id).await?;
             }
-            self.store
-                .put_confirmer(&sender_id, &listed_key, &my_key)
-                .await?;
         }
         let mut peers = prepared.peers.clone();
         peers.trust = derive_trust(
@@ -3140,6 +3154,13 @@ fn server_waits_of(
             if device_id == me || trust.declined.contains(device_id) {
                 continue;
             }
+            // Only the computer that wrote the revision is known to hold its
+            // values (review round 9): another one with a packet for it may
+            // not have applied it (a name clash there), so it may not pass
+            // it on, and naming it would point at the wrong step.
+            if entry.updated_by.as_deref() != Some(device_id.as_str()) {
+                continue;
+            }
             let lacks = needs.iter().any(|need| {
                 need.server_id == *server_id
                     && need.revision == entry.revision
@@ -3593,14 +3614,15 @@ mod tests {
             "B holds it; x (declined) is left out"
         );
         assert_eq!(waits.get("t"), None, "nobody holds it");
-        // A and C get revision 2 too: A sends once online, C once accepted.
+        // A and C have a packet for revision 2 too, but only its writer B
+        // is known to hold it applied: they are not named (review round 9).
         let waits = server_waits_of("me", &peers, &pending, &needs[..1]);
         assert_eq!(
             waits.get("s"),
             Some(&McpServerWait {
-                accept_here: vec!["c".to_owned()],
+                accept_here: Vec::new(),
                 confirm_on: vec!["b".to_owned()],
-                waiting_on: vec!["a".to_owned()],
+                waiting_on: Vec::new(),
             })
         );
     }
