@@ -2209,6 +2209,53 @@ async fn a_removal_made_while_the_push_is_out_still_reaches_the_others() {
     assert_eq!(relay.lock().unwrap().pushes, pushes);
 }
 
+/// Review round 8: a machine passes on a removal it never had the server
+/// for. C got B's server through D. B removes it; D is offline, and the
+/// person then pairs A with B and with C. A never held the server, but the
+/// removal B sealed for it is recorded there and passed on to C, for which
+/// A is the only machine both trust: C stops running it.
+#[tokio::test]
+async fn a_removal_reaches_a_machine_through_one_that_never_held_the_server() {
+    let relay = relay();
+    let a = machine(&relay, "dev-a").await;
+    let b = machine(&relay, "dev-b").await;
+    let c = machine(&relay, "dev-c").await;
+    let d = machine(&relay, "dev-d").await;
+    pair(&b, &d).await;
+    pair(&d, &c).await;
+    b.hub
+        .upsert(server("linear", "npx", Some(token("lin"))))
+        .await
+        .unwrap();
+    for _ in 0..3 {
+        b.sync.sync_now().await;
+        d.sync.sync_now().await;
+        c.sync.sync_now().await;
+    }
+    assert_eq!(value_of(&c, "linear").await, Some(token("lin")));
+    assert!(a.hub.registry().get("linear").await.unwrap().is_none());
+
+    // B removes it; D does not come online again.
+    b.hub.remove("linear").await.unwrap();
+    b.sync.sync_now().await;
+    pair(&a, &b).await;
+    pair(&a, &c).await;
+    for _ in 0..3 {
+        a.sync.sync_now().await;
+        b.sync.sync_now().await;
+        c.sync.sync_now().await;
+    }
+    assert!(
+        a.hub.registry().get("linear").await.unwrap().is_none(),
+        "A never runs it"
+    );
+    assert!(
+        c.hub.registry().get("linear").await.unwrap().is_none(),
+        "C removed it through A"
+    );
+    assert_eq!(c.sync.sync_status().waiting, 0);
+}
+
 /// Review round 5: a push's answer is recorded in one write. A removes a
 /// server while its first push is out; rein-connect takes the push, and A
 /// crashes right after recording the answer. The removal still goes out

@@ -2121,16 +2121,14 @@ impl McpSync {
                     continue;
                 }
                 if entry.deleted {
-                    let here = records.iter().any(|record| record.id == server_id);
-                    if !here && meta.is_none() {
-                        // Nothing of it here: nothing to remove or record.
-                        self.store.remove_pending(&server_id).await?;
-                        continue;
-                    }
                     // A removal deletes nothing until a machine of the
                     // account sealed it for this one (ADR-136 rule 3): one
                     // rein-connect wrote on its own stays pending, and the
-                    // server keeps running.
+                    // server keeps running. One sealed for this machine is
+                    // recorded even when it never held the server (review
+                    // round 8): it is then passed on to the machines that
+                    // trust this one like any revision applied here, and
+                    // this machine may be the only way it reaches one.
                     let sealed = opened.get(&server_id).is_some_and(|packet| {
                         packet.revision == entry.revision
                             && packet.version == entry.version
