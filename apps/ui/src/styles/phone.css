@@ -7,7 +7,7 @@
 
 @media (max-width: 639px) {
   /* Inbox line 2 (DESIGN.md: project, harness and status word). The status
-     keeps its size. The branch takes only the room
+     word and the harness logo keep their size; the branch takes only the room
      that is left and hides its contents when that is too little to read, so
      the project and host never give way to it. */
   .q-ph .q-row-l2 > .q-row-status {

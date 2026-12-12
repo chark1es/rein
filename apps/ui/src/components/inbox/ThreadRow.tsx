@@ -10,6 +10,7 @@ import {
 } from "lucide-react";
 import { type PointerEvent as ReactPointerEvent, useCallback, useEffect, useRef } from "react";
 import { useTranslation } from "react-i18next";
+
 import { AgentGlyph } from "@/components/agent/AgentGlyph";
 import { EntityAvatar } from "@/components/agent/EntityAvatar";
 import { RowHarnesses, RowPullRequest } from "@/components/inbox/RowExtras";
@@ -19,7 +20,6 @@ import { Menu, MenuContent, MenuContextTrigger, MenuTrigger } from "@/components
 import { Tip } from "@/components/ui/tooltip";
 import { settleAndAdvance } from "@/features/threads/flow";
 import type { HostSummary, ThreadSection, ThreadSummary } from "@/gen";
-import { useHostSeed } from "@/hooks/use-host-seed";
 import type { RowMachine } from "@/hooks/use-inbox-input";
 import { glyphForThread } from "@/lib/agent";
 import { harnessLabel, machineSeed } from "@/lib/entities";
@@ -226,12 +226,15 @@ export function ThreadRow({
       ? t("row.resumes", { time: absoluteTime(resumeAt) })
       : t(`row.status.${status.key}`, { rate: status.rate, what: status.what });
   const model = threadMenuModel(thread, { now, lifecycle });
-  const hostFace = useHostSeed(host, thread.host);
+  // The harness shows as its logo at the end of line 2, so its name no longer
+  // crowds out the project and branch.
+  // The computer names itself already; its host is said only when it is
+  // another one (a WSL distribution).
   const layout = useThreadRowLayout();
   const hostName = showHost ? (host?.name ?? thread.host) : null;
   const meta = [
     layout.project ? context : null,
-    machine && hostName && hostName.toLowerCase() !== machine.name.toLowerCase() ? hostName : null,
+    hostName && hostName.toLowerCase() !== machine?.name.toLowerCase() ? hostName : null,
   ]
     .filter(Boolean)
     .join(" · ");
@@ -335,19 +338,16 @@ export function ThreadRow({
               ) : null}
               <span className="q-row-time q-num">{formatAge(thread.last_activity, now)}</span>
             </span>
-            <span className="q-row-l2" title={harnessLabel(thread.harness)}>
-              {machine || hostName ? (
-                <span
-                  className="q-row-machine"
-                  title={t("row.onMachine", { name: machine?.name ?? hostName ?? thread.host })}
-                >
+            <span className="q-row-l2">
+              {machine ? (
+                <span className="q-row-machine" title={t("row.onMachine", { name: machine.name })}>
                   <EntityAvatar
-                    seed={machine ? machineSeed(machine.seed) : hostFace}
+                    seed={machineSeed(machine.seed)}
                     kind="machine"
-                    label={machine?.name ?? hostName ?? thread.host}
-                    size={18}
+                    label={machine.name}
+                    size={12}
                   />
-                  <span className="q-row-machine-name">{machine?.name ?? hostName}</span>
+                  <span className="q-row-machine-name">{machine.name}</span>
                 </span>
               ) : null}
               {meta ? (
@@ -355,11 +355,6 @@ export function ThreadRow({
                   {meta}
                 </span>
               ) : null}
-              <RowHarnesses
-                harness={thread.harness}
-                previous={thread.previous_harnesses ?? []}
-                showHistory={layout.provider}
-              />
               {layout.branch && thread.branch ? (
                 <span className="q-row-branch">
                   <GitBranchIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
@@ -388,6 +383,11 @@ export function ThreadRow({
               {layout.pullRequest && thread.pull_request ? (
                 <RowPullRequest brief={thread.pull_request} />
               ) : null}
+              <RowHarnesses
+                harness={thread.harness}
+                previous={thread.previous_harnesses ?? []}
+                showHistory={layout.provider}
+              />
             </span>
           </span>
         </MenuContextTrigger>

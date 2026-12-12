@@ -62,8 +62,8 @@ export function RowPullRequest({ brief }: { brief: ThreadPullRequestBrief }) {
 }
 
 /**
- * Name the harness in text. For threads that switched providers, show
- * their history as a small stack with the newest provider in front.
+ * The thread's harness logo, with the providers it ran on before a switch as
+ * a small overlapped stack behind it (T3), newest nearest.
  */
 export function RowHarnesses({
   harness,
@@ -77,17 +77,13 @@ export function RowHarnesses({
   const { t } = useTranslation("sidebar");
   const earlier = showHistory ? previous.slice(-MAX_PREVIOUS_HARNESSES) : [];
   const current = harnessLabel(harness);
-  if (!earlier.length) {
-    return (
-      <span role="img" aria-label={current} title={current} className="q-row-provider">
-        {current}
-      </span>
-    );
-  }
-  const label = t("row.harnessHistory", {
-    harness: current,
-    earlier: formatList(earlier.map((kind) => harnessLabel(kind))),
-  });
+  const label =
+    earlier.length > 0
+      ? t("row.harnessHistory", {
+          harness: current,
+          earlier: formatList(earlier.map((kind) => harnessLabel(kind))),
+        })
+      : current;
   return (
     <span className="q-row-harness-stack" role="img" aria-label={label} title={label}>
       {earlier.map((kind) => (

@@ -1109,7 +1109,7 @@ body {
   min-width: 0;
   display: flex;
   flex-direction: column;
-  gap: 4px;
+  gap: 3px;
 }
 .q-row-l1,
 .q-row-l2 {
@@ -1119,7 +1119,6 @@ body {
   min-width: 0;
 }
 .q-row-l2 {
-  container: row-details / inline-size;
   font-size: 12px;
   line-height: 16px;
 }
@@ -1174,9 +1173,9 @@ body {
   display: inline-flex;
   align-items: center;
   gap: 4px;
-  flex: 0 1 auto;
+  flex: none;
   min-width: 0;
-  max-width: 42%;
+  max-width: 9em;
   font-size: 12px;
   line-height: 16px;
   color: var(--fg-2);
@@ -1238,28 +1237,8 @@ body {
 .q-row-status.danger {
   color: var(--danger);
 }
-/* The host face identifies the computer. Keep the provider in text on
-   wider rows, and in the accessible name when status needs the space. */
-.q-row-provider {
-  flex: 0 1 auto;
-  min-width: 0;
-  max-width: 26%;
-  overflow: hidden;
-  white-space: nowrap;
-  text-overflow: ellipsis;
-  color: var(--fg-3);
-}
-@container row-details (max-width: 285px) {
-  .q-row-provider:first-child {
-    max-width: 48%;
-  }
-  .q-row-provider:not(:first-child) {
-    position: absolute;
-    width: 1px;
-    height: 1px;
-    clip-path: inset(50%);
-  }
-}
+/* The harness, as its logo in its own colours at the end of line 2. Its name
+   is the label and the tooltip. */
 .q-row-harness {
   display: grid;
   place-items: center;
@@ -1267,6 +1246,13 @@ body {
   width: 14px;
   height: 16px;
   color: var(--fg-2);
+}
+/* A dragged row inside its own section shows no status; the logo still sits
+   flush right. */
+.q-row-meta + .q-row-harness,
+.q-row-branch + .q-row-harness,
+.q-row-harness:first-child {
+  margin-left: auto;
 }
 .q-ph-pg .q-row-harness {
   width: 16px;
@@ -10894,7 +10880,7 @@ button.q-upd-notes {
 /* Outside a project folder, line 2 leads with the project, so it can run
    long: the meta ellipsizes after the branch has given way, and the status
    word always keeps its room. */
-.q-row-l2 > .q-row-meta {
+.q-inbox .q-row-meta {
   flex: 0 1 auto;
   min-width: 0;
 }
@@ -11409,6 +11395,11 @@ button.q-upd-notes {
 .q-row-harness-stack .q-row-harness.is-earlier {
   margin-right: -5px;
   opacity: 0.55;
+}
+.q-row-meta + .q-row-harness-stack,
+.q-row-branch + .q-row-harness-stack,
+.q-row-harness-stack:first-child {
+  margin-left: auto;
 }
 
 /* The right panel's Side chat tab. */
