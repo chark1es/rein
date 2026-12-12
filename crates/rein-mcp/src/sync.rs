@@ -1098,9 +1098,11 @@ impl McpSync {
         // sync row yet: it is new to the account, and goes out as such.
         let known = self.store.metas().await?;
         // Removed here before any push of it was taken: nothing to tell
-        // anyone. No push is out while a sync prepares (the gate).
+        // anyone. No push is out while a sync prepares (the gate). One whose
+        // push went out and was never answered stays: rein-connect may hold
+        // it, and the next pull settles which ([`Self::reconcile_unanswered`]).
         for meta in known.values() {
-            if meta.deleted && meta.revision == 0 {
+            if meta.deleted && meta.revision == 0 && meta.pushed_edit.is_none() {
                 self.store.remove_meta(&meta.server_id).await?;
             }
         }
@@ -1350,6 +1352,19 @@ impl McpSync {
                 saying.push((pair.0, pair.1, said_as));
             }
         }
+        // Every edit about to go out is recorded before it does: if the
+        // answer is lost, the next pull tells whether rein-connect took it
+        // (ADR-136 rule 5).
+        for entry in &entries {
+            if let Some(meta) = self.store.meta(&entry.server_id).await? {
+                self.store
+                    .put_meta(&Meta {
+                        pushed_edit: Some(entry.edit_id.clone()),
+                        ..meta
+                    })
+                    .await?;
+            }
+        }
         Ok(Prepared {
             account,
             entries,
@@ -1451,6 +1466,12 @@ impl McpSync {
             let Some(meta) = self.store.meta(&entry.server_id).await? else {
                 continue;
             };
+            // Answered: the push's outcome is known now.
+            let meta = Meta {
+                pushed_edit: None,
+                ..meta
+            };
+            self.store.put_meta(&meta).await?;
             let snapshot = prepared.changed.get(&entry.server_id).copied().unwrap_or(0);
             // A change made here while the push was out still goes, as its
             // own edit, and a removal made meanwhile stays a removal: the
@@ -1676,6 +1697,7 @@ impl McpSync {
         prepared: &Prepared,
         pull: McpSyncPullResponse,
     ) -> Result<(), SyncError> {
+        self.reconcile_unanswered(&pull.entries).await?;
         for entry in &pull.entries {
             let meta = self.store.meta(&entry.server_id).await?;
             // Never older than, or the same as, what this machine holds.
@@ -1731,6 +1753,40 @@ impl McpSync {
             .needs
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = pull.needs;
+        Ok(())
+    }
+
+    /// Settles removals of servers whose first push went out and was never
+    /// answered (ADR-136 rule 5). The cursor has not moved since that push
+    /// (only a pull moves it, and none ran after the push failed), so this
+    /// pull shows the server if rein-connect took it. Taken: the removal
+    /// goes out as the next revision, so the others remove it too. Not
+    /// taken: nobody else has it, and the removal is dropped.
+    async fn reconcile_unanswered(&self, entries: &[McpSyncEntry]) -> Result<(), SyncError> {
+        for meta in self.store.metas().await?.into_values() {
+            if !(meta.deleted && meta.revision == 0 && meta.pushed_edit.is_some()) {
+                continue;
+            }
+            let held = entries
+                .iter()
+                .filter(|entry| entry.server_id == meta.server_id)
+                .max_by_key(|entry| entry.revision);
+            match held {
+                Some(entry) => {
+                    self.store
+                        .put_meta(&Meta {
+                            revision: entry.revision,
+                            version: entry.version.clone(),
+                            edit_id: entry.edit_id.clone(),
+                            pushed_edit: None,
+                            ..meta
+                        })
+                        .await?;
+                    self.wake.notify_one();
+                }
+                None => self.store.remove_meta(&meta.server_id).await?,
+            }
+        }
         Ok(())
     }
 

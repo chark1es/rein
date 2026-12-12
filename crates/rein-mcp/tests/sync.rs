@@ -242,6 +242,8 @@ struct Api {
     /// Runs once while this machine's next switch read is out, after the
     /// relay answered.
     during_switch: Mutex<Option<Hook>>,
+    /// The next push's answer is lost after the relay took it.
+    lose_answer: std::sync::atomic::AtomicBool,
 }
 
 impl Api {
@@ -330,6 +332,12 @@ impl McpSyncApi for Api {
         let hook = self.during_push.lock().unwrap().take();
         if let Some(hook) = hook {
             hook().await;
+        }
+        if self
+            .lose_answer
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(SyncError::Failed("the connection dropped".into()));
         }
         Ok(answer)
     }
@@ -458,6 +466,7 @@ async fn machine_with(
         during_push: Mutex::new(None),
         during_pull: Mutex::new(None),
         during_switch: Mutex::new(None),
+        lose_answer: std::sync::atomic::AtomicBool::new(false),
     });
     let sync = McpSync::open(
         Arc::clone(&hub),
@@ -2156,4 +2165,71 @@ async fn a_crash_after_a_replace_commits_finishes_it_without_a_new_edit() {
     let (entry, _) = relay.lock().unwrap().entries[&a_id].clone();
     assert_eq!(entry.revision, 2, "B's change, once: {entry:?}");
     assert_eq!(entry.updated_by.as_deref(), Some("dev-b"));
+}
+
+/// Rule 5 (review round 2): a server's first push is taken by rein-connect,
+/// the person removes the server, and the answer is lost on the way back.
+/// The removal is not dropped as "never synced": the next pull shows the
+/// push was taken, the removal goes out after it, and the other machine
+/// ends without the server.
+#[tokio::test]
+async fn a_removal_after_a_push_whose_answer_was_lost_still_reaches_the_others() {
+    let relay = relay();
+    let a = machine(&relay, "dev-a").await;
+    let b = machine(&relay, "dev-b").await;
+    trust_all(&[&a, &b]).await;
+    a.hub
+        .upsert(server("github", "npx", Some(token("a"))))
+        .await
+        .unwrap();
+    let hub = Arc::clone(&a.hub);
+    a.api.during_push(Box::new(move || {
+        Box::pin(async move { hub.remove("github").await.unwrap() })
+    }));
+    a.api
+        .lose_answer
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(a.sync.sync_now().await.state, McpSyncState::Offline);
+    b.sync.sync_now().await;
+    assert!(b.hub.registry().get("github").await.unwrap().is_some());
+
+    for _ in 0..2 {
+        a.sync.sync_now().await;
+        b.sync.sync_now().await;
+    }
+    assert!(b.hub.registry().get("github").await.unwrap().is_none());
+    assert!(
+        relay
+            .lock()
+            .unwrap()
+            .entries
+            .values()
+            .all(|(entry, _)| entry.deleted)
+    );
+    // Settled: nothing more goes out.
+    let pushes = relay.lock().unwrap().pushes;
+    a.sync.sync_now().await;
+    assert_eq!(relay.lock().unwrap().pushes, pushes);
+
+    // A push whose answer was lost and that rein-connect never took leaves
+    // nothing behind: the removal is simply dropped.
+    a.hub
+        .upsert(server("linear", "npx", Some(token("l"))))
+        .await
+        .unwrap();
+    relay.lock().unwrap().on = false;
+    assert_eq!(a.sync.sync_now().await.state, McpSyncState::Off);
+    relay.lock().unwrap().on = true;
+    a.hub.remove("linear").await.unwrap();
+    a.sync.library_sync_changed("session dev-a", true, Some(1));
+    a.sync.sync_now().await;
+    a.sync.sync_now().await;
+    assert!(
+        relay
+            .lock()
+            .unwrap()
+            .entries
+            .values()
+            .all(|(entry, _)| entry.name != "linear")
+    );
 }
