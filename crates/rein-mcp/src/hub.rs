@@ -494,12 +494,18 @@ impl McpHub {
     /// deletes the old values after this, and keeps any the secret store
     /// will not delete for a later sweep, so the server never goes on
     /// running with the old values because they could not be deleted
-    /// (review round 6). When the new values cannot be read the server
+    /// (review round 6). It runs with `values`, the values just staged and
+    /// committed (keyed `env/NAME` or `header/NAME`), not with what the
+    /// secret store gives back now: a keychain that fails a read right after
+    /// the commit never leaves the server stopped, or on the old token, with
+    /// its revision recorded and nothing left to retry (review round 7). When
+    /// `values` lacks one the record names (never, from sync) the server
     /// stops rather than run with the old ones.
     pub async fn synced_committed(
         &self,
         previous: Option<&ServerRecord>,
         record: &ServerRecord,
+        values: &BTreeMap<String, String>,
     ) -> Result<(), HubError> {
         if let Some(previous) = previous {
             if previous.name != record.name {
@@ -509,9 +515,25 @@ impl McpHub {
                 self.grants.send_modify(|version| *version += 1);
             }
         }
-        match self.resolve_config(record).await {
-            Ok(Some(config)) => self.upstreams.upsert(record.name.clone(), config).await,
-            Ok(None) => {}
+        let kind = secret_kind(&record.transport);
+        let config = config_of(record, |stored| {
+            stored
+                .iter()
+                .map(|secret| {
+                    values
+                        .get(&format!("{kind}/{}", secret.name))
+                        .map(|value| (secret.name.clone(), value.clone()))
+                        .ok_or_else(|| {
+                            HubError::Invalid(format!(
+                                "the synced secret for \"{}\" is missing",
+                                secret.name
+                            ))
+                        })
+                })
+                .collect()
+        });
+        match config {
+            Ok(config) => self.upstreams.upsert(record.name.clone(), config).await,
             Err(error) => {
                 self.upstreams.remove(&record.name).await;
                 return Err(error);
@@ -656,27 +678,7 @@ impl McpHub {
             }
             Ok(values)
         };
-        Ok(Some(match &record.transport {
-            StoredTransport::Stdio {
-                command,
-                args,
-                cwd,
-                env,
-            } => UpstreamConfig::Stdio {
-                command: command.clone(),
-                args: args.clone(),
-                cwd: cwd.clone().map(PathBuf::from),
-                env: resolve(env)?,
-            },
-            StoredTransport::Http { url, headers } => UpstreamConfig::Http {
-                url: url.clone(),
-                headers: resolve(headers)?,
-            },
-            StoredTransport::Sse { url, headers } => UpstreamConfig::Sse {
-                url: url.clone(),
-                headers: resolve(headers)?,
-            },
-        }))
+        config_of(record, resolve).map(Some)
     }
 
     /// Registers a server that lives on another machine.
@@ -1744,6 +1746,35 @@ pub fn secret_kind(transport: &StoredTransport) -> &'static str {
         StoredTransport::Stdio { .. } => "env",
         StoredTransport::Http { .. } | StoredTransport::Sse { .. } => "header",
     }
+}
+
+/// The upstream configuration of `record`, its secret values given by
+/// `resolve` (name to value, for the references it is handed).
+fn config_of(
+    record: &ServerRecord,
+    resolve: impl Fn(&[StoredSecret]) -> Result<BTreeMap<String, String>, HubError>,
+) -> Result<UpstreamConfig, HubError> {
+    Ok(match &record.transport {
+        StoredTransport::Stdio {
+            command,
+            args,
+            cwd,
+            env,
+        } => UpstreamConfig::Stdio {
+            command: command.clone(),
+            args: args.clone(),
+            cwd: cwd.clone().map(PathBuf::from),
+            env: resolve(env)?,
+        },
+        StoredTransport::Http { url, headers } => UpstreamConfig::Http {
+            url: url.clone(),
+            headers: resolve(headers)?,
+        },
+        StoredTransport::Sse { url, headers } => UpstreamConfig::Sse {
+            url: url.clone(),
+            headers: resolve(headers)?,
+        },
+    })
 }
 
 fn required_url(url: &str) -> Result<String, HubError> {

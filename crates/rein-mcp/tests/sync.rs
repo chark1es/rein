@@ -519,6 +519,8 @@ struct Secrets {
     refuse_writes: std::sync::atomic::AtomicBool,
     /// Deletes are refused (a keychain that will not let a value go).
     refuse_deletes: std::sync::atomic::AtomicBool,
+    /// Reads fail (a keychain that is locked for a moment).
+    refuse_reads: std::sync::atomic::AtomicBool,
     /// Writes taken before the store refuses the rest (a keychain that
     /// fails partway); negative takes all.
     writes_left: Mutex<i64>,
@@ -559,6 +561,11 @@ impl SecretStore for Secrets {
     }
 
     fn get(&self, id: &str) -> Result<Option<String>, rein_mcp::secrets::SecretError> {
+        if self.refuse_reads.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(rein_mcp::secrets::SecretError::Backend(
+                "the keychain is locked".into(),
+            ));
+        }
         self.inner.get(id)
     }
 
@@ -2640,6 +2647,42 @@ async fn a_change_runs_even_when_its_old_values_cannot_be_deleted_yet() {
     b.sync.sync_now().await;
     assert!(!b.secrets.values().contains(&token("one")), "deleted later");
     assert_eq!(b.secrets.values(), vec![token("two")]);
+}
+
+/// Review round 7 (GPT P1 sync.rs:1844): a keychain that fails reads right
+/// after a sync write committed never leaves the server stopped with its new
+/// revision recorded and nothing left to retry: it runs with the values the
+/// write just stored, without reading them back.
+#[tokio::test]
+async fn a_change_runs_with_the_values_it_wrote_even_when_the_keychain_cannot_read_them_back() {
+    let relay = relay();
+    let a = machine(&relay, "dev-a").await;
+    let b = machine(&relay, "dev-b").await;
+    trust_all(&[&a, &b]).await;
+    a.hub
+        .upsert(server("github", "npx", Some(token("one"))))
+        .await
+        .unwrap();
+    a.sync.sync_now().await;
+    b.sync.sync_now().await;
+    a.hub
+        .upsert(server("github", "npx", Some(token("two"))))
+        .await
+        .unwrap();
+    a.sync.sync_now().await;
+    b.secrets
+        .refuse_reads
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    b.sync.sync_now().await;
+    let running = match b.hub.upstreams().config("github").await {
+        Some(rein_mcp::upstream::UpstreamConfig::Stdio { env, .. }) => env.get("TOKEN").cloned(),
+        _ => None,
+    };
+    b.secrets
+        .refuse_reads
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(running, Some(token("two")), "runs with the new token");
+    assert_eq!(value_of(&b, "github").await, Some(token("two")));
 }
 
 /// Review round 6 (GPT P1 sync.rs:469): a server whose values are near the

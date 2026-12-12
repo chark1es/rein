@@ -1808,10 +1808,11 @@ impl McpSync {
                 "simulated crash after the registry commit".into(),
             ));
         }
-        // What was committed runs now, whatever becomes of the old values
+        // What was committed runs now, with the values just staged rather
+        // than read back (review round 7), whatever becomes of the old values
         // (review round 6); they go last, and any the secret store will not
         // delete now stay loose for the next sweep.
-        let activated = self.hub.synced_committed(previous, &record).await;
+        let activated = self.hub.synced_committed(previous, &record, values).await;
         if let Err(error) = self.recover().await {
             tracing::warn!(%error, "could not finish cleaning up after an MCP sync write");
         }
