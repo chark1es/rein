@@ -193,6 +193,36 @@ describe("confirming another computer for MCP secrets (ADR-136)", () => {
   });
 });
 
+describe("a computer that waits on the computers that confirmed it (ADR-136 rule 3)", () => {
+  it("names them on the waiting server and the sync line", async () => {
+    setMcpRequesterForTests(() =>
+      Promise.resolve({ type: "mcp_servers", servers: [waiting] } as ResponseBody),
+    );
+    await loadMcpServers();
+    render(<McpPage />);
+    act(() =>
+      applyMcpEvent({
+        type: "mcp_sync_changed",
+        status: {
+          state: "synced",
+          last_sync: null,
+          message: null,
+          waiting: 1,
+          conflicts: [],
+          fingerprint: null,
+          awaiting_confirmation: false,
+          waiting_on: ["desk", "studio"],
+          confirm: [],
+        },
+      }),
+    );
+    const text = screen.getByRole("main").textContent ?? "";
+    expect(text).toContain("Waiting for secrets — needs desk or studio online.");
+    expect(text).toContain("needs desk or studio online");
+    expect(text).not.toContain("confirm this computer on one of your others");
+  });
+});
+
 describe("a server held back from sync (ADR-136 rule 8)", () => {
   it("says why it does not reach the other computers", async () => {
     const held: McpServerView = {

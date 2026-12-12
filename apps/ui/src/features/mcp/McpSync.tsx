@@ -24,7 +24,7 @@ import type { McpServerView, McpSyncConflict, McpSyncMachine } from "@/gen";
 import { useIsPhone } from "@/hooks/use-media-query";
 import { useNow } from "@/hooks/use-now";
 import { readBootConfig } from "@/lib/client/config";
-import { formatRelativeTime, i18n } from "@/lib/i18n";
+import { formatList, formatRelativeTime, i18n } from "@/lib/i18n";
 import { navigate, useApp } from "@/lib/store/appStore";
 import { cn } from "@/lib/utils";
 import { transportSummary } from "./labels";
@@ -37,6 +37,7 @@ function openAccountSettings() {
 /** One quiet line: synced, syncing, off (with the way to turn it on), offline. */
 export function McpSyncLine() {
   const sync = useMcp((state) => state.sync);
+  const waitingOn = useWaitingOn();
   const connection = useApp((state) => state.connection.status);
   const now = useNow();
   const { t } = useTranslation(["library"]);
@@ -77,7 +78,11 @@ export function McpSyncLine() {
       <span className="grow">
         {text}
         {sync.waiting > 0 ? (
-          <span> · {t("mcp.sync.waitingCount", { count: sync.waiting })}</span>
+          <span>
+            {" "}
+            · {t("mcp.sync.waitingCount", { count: sync.waiting })}
+            {waitingOn ? ` · ${t("mcp.sync.needsOnline", { machines: waitingOn })}` : null}
+          </span>
         ) : null}
         {sync.fingerprint && sync.state !== "off" ? (
           <span className="block q-faint">
@@ -87,6 +92,18 @@ export function McpSyncLine() {
       </span>
     </div>
   );
+}
+
+const NO_NAMES: string[] = [];
+
+/**
+ * The computers this one waits on for its secrets, joined the way the
+ * language joins alternatives ("desk or studio"); null when it waits on none
+ * (or waits to be confirmed).
+ */
+function useWaitingOn(): string | null {
+  const names = useMcp((state) => state.sync?.waiting_on ?? NO_NAMES);
+  return names.length > 0 ? formatList(names, "disjunction") : null;
 }
 
 /**
@@ -139,9 +156,10 @@ function ConfirmMachine({ machine, local }: { machine: McpSyncMachine; local: bo
 const NO_MACHINES: McpSyncMachine[] = [];
 
 /**
- * Computers that need secrets this one holds and that the person has not
- * confirmed here, each with its fingerprint; and, on a computer nobody has
- * confirmed yet, what to do on another one.
+ * Computers the person has not decided about here that need secrets this
+ * one holds, or that confirmed this one, each with its fingerprint; and, on
+ * a computer nobody it takes secrets from has confirmed yet, what to do on
+ * another one.
  */
 export function McpConfirmMachines() {
   const machines = useMcp((state) => state.sync?.confirm ?? NO_MACHINES);
@@ -199,6 +217,7 @@ export function syncNote(server: McpServerView): string | null {
 export function McpWaitingBanner({ server }: { server: McpServerView }) {
   const { t } = useTranslation(["library"]);
   const awaiting = useMcp((state) => Boolean(state.sync?.awaiting_confirmation));
+  const waitingOn = useWaitingOn();
   if (server.sync?.held_back) {
     return (
       <div className="q-banner" style={{ margin: "0 0 16px" }} role="status">
@@ -221,7 +240,9 @@ export function McpWaitingBanner({ server }: { server: McpServerView }) {
           ? t("mcp.sync.updateWaiting")
           : awaiting
             ? t("mcp.sync.waitingConfirm")
-            : t("mcp.sync.waitingBody")}
+            : waitingOn
+              ? t("mcp.sync.waitingOn", { machines: waitingOn })
+              : t("mcp.sync.waitingBody")}
       </span>
     </div>
   );

@@ -4530,7 +4530,9 @@ class MockDaemon {
       conflicts: this.mcpSyncConflicts,
       fingerprint: "3F2A 91C0 7BDE 1144 09AF",
       awaiting_confirmation: this.mcpNewComputer,
-      waiting_on: [],
+      // The synced server from orion waits on orion, which confirmed this
+      // computer (ADR-136 rule 3).
+      waiting_on: this.mcpNewComputer ? [] : ["orion"],
       confirm: this.mcpSyncAsks,
     };
   }

@@ -136,26 +136,26 @@ is not a share.
   shows that computer's key fingerprint (five groups of four characters); the new computer shows
   its own fingerprint on its MCP page ("Waiting for secrets — confirm this computer on one of your
   others"). Send only if the two match. Only the rein app on that computer can answer, not a phone
-  or the web app. The computer you confirmed on tells your others, sealed with its own key, so they
-  send to the new computer without asking again. The new computer's own servers go to your other
-  computers once you confirm one of them on it. **Not this computer** declines, and the question
-  does not come back for that key. Computers still waiting for approval (Settings → Devices) are
-  never sent anything.
-- **Whom a computer trusts.** Only computers you confirmed on it, and computers that one of those
-  says it confirmed, in a chain back to your own choices on that computer; never a computer just
-  because rein-connect lists it. The one exception is a computer that has no such choice yet (a
-  new one): it takes the first computer that *says* it confirmed it itself (a computer passing on
-  another one's confirmation does not count) as the one it receives from, once, without being able to check that computer's key itself. It sends that computer nothing, but
-  it takes that computer's definitions and removals, so a rein-connect that sealed such a statement
-  before your real computer did could feed the new computer servers of its choosing. You would see
-  it: the new computer keeps waiting for the secrets of your real servers, and your other computers
-  keep asking you to confirm it. Your other computers that send to it then hear from that source
-  too (never send to it), as they would get what the new computer re-sends anyway. A computer you declined, or whose key changed since you confirmed it, stays
-  untrusted whatever another computer says, until you confirm it again there. Trust passed from
-  computer to computer names every computer it came through, and lasts only while each of them is
-  still one of your computers with the same key: removing a computer ends every trust that came
-  only through it, everywhere. A computer that stops trusting one tells the others it passed that
-  trust to. rein-connect sees which computer told which about which (not what), and when.
+  or the web app. **Not this computer** declines, and the question does not come back. Computers
+  still waiting for approval (Settings → Devices) are never sent anything.
+- **Whom a computer trusts: only what you confirmed on it.** A computer sends secret values only
+  to computers you confirmed on it, and takes servers, values and removals only from those and
+  from its *first confirmer*: the first computer that told it "I confirmed you" while it had no
+  choice of yours yet (a new computer). That is recorded once and never changes. Nothing a
+  computer says about a third one counts, and nothing is passed on; never trust because
+  rein-connect lists a computer. The first-confirmer exception has a limit: the new computer can't
+  check that computer's key itself, so a rein-connect that sealed such a statement before your
+  real computer did could feed the new computer servers of its choosing. It would get nothing from
+  it, and you would see it: the new computer keeps waiting for your real servers' secrets, and your
+  other computers keep asking you to confirm it. A computer you declined, or whose key changed
+  since you confirmed it, stays untrusted until you confirm it again there.
+- **Changes reach a computer through the computer that confirmed it.** When you confirm C on A
+  only, a change B makes is sealed to A (which B trusts); A applies it and seals it again for C,
+  which takes it from A. If A is offline, C keeps running what it has and its page says **Waiting
+  for secrets — needs A online**. To remove that dependence, confirm C on B: C then asks **Send MCP
+  secrets to B?** (B said it confirmed C), and once you confirm B there too, B's changes reach C
+  directly. Each computer tells rein-connect whose packets it opens, so a packet it couldn't open
+  never stands in for one it can; that list only decides what rein-connect keeps.
 - **Waiting for secrets.** A computer runs another computer's definition only once it has opened
   the packet for exactly that revision and edit. Until then the server is listed with the status
   *Waiting for secrets* and does not run, and its switches are off limits; an update that waits
@@ -165,15 +165,18 @@ is not a share.
 - **Held back.** A server one of whose values is missing on this computer, or whose values are too
   large to seal (48 KiB per server at most; larger ones are refused when saved), does not go out,
   even before any other computer is confirmed; the page says so, and it syncs again once you enter
-  its values.
+  its values. A computer with more to send than fits one request (its first sync, say) sends it in
+  several, each answered on its own.
 - **Conflicts are kept.** If another computer changed a server first, its change is used and
   yours is kept on this computer, with its values, until you choose *Keep this computer's*, *Use
   the synced one* or *Keep both* on the MCP page. Two computers that each had a server with the
   same name before syncing are joined only when the definition and the values are the same;
   otherwise both are kept, each computer runs its own, and the page asks. Whatever you choose, the
-  replacement is written before the original goes, and share grants move with it.
+  replacement is written before the original goes, and share grants move with it. Values that
+  arrive by sync are written under keychain entries of their own and swapped in with the server,
+  so a keychain that fails halfway never leaves a server with old and new values mixed.
 - **Removing a computer.** Revoking a computer in Settings → Devices deletes every packet sealed
-  to or by it, and what it said about which computers to trust, in the same transaction. It cannot
+  to or by it, and every "I confirmed you" it sent or was sent, in the same transaction. It cannot
   take back values that computer already opened: if a device is lost, rotate the tokens themselves
   at their providers, then update them here.
 - **Sync off, another account.** With the switch off nothing is sent or applied, and each
