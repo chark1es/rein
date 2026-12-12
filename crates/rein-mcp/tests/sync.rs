@@ -495,6 +495,8 @@ impl McpSyncApi for Api {
 struct Secrets {
     inner: MemorySecretStore,
     refuse_writes: std::sync::atomic::AtomicBool,
+    /// Deletes are refused (a keychain that will not let a value go).
+    refuse_deletes: std::sync::atomic::AtomicBool,
     /// Writes taken before the store refuses the rest (a keychain that
     /// fails partway); negative takes all.
     writes_left: Mutex<i64>,
@@ -539,6 +541,11 @@ impl SecretStore for Secrets {
     }
 
     fn delete(&self, id: &str) -> Result<(), rein_mcp::secrets::SecretError> {
+        if self.refuse_deletes.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(rein_mcp::secrets::SecretError::Backend(
+                "the keychain refused the delete".into(),
+            ));
+        }
         self.inner.delete(id)
     }
 
@@ -2476,6 +2483,51 @@ async fn a_rotation_the_keychain_refuses_halfway_never_mixes_values() {
 /// in several pushes, each answered and recorded on its own, and every
 /// server reaches the other machine. Before, everything went in one
 /// request, which rein-connect refused whole, every time.
+/// Review round 6 (GPT P1 hub.rs:502): a synced change runs once it is
+/// committed, whatever becomes of the old values. The keychain refuses to
+/// delete the old token: the server runs with the new one all the same, and
+/// the old value is deleted by a later sync once the keychain lets it go.
+#[tokio::test]
+async fn a_change_runs_even_when_its_old_values_cannot_be_deleted_yet() {
+    let relay = relay();
+    let a = machine(&relay, "dev-a").await;
+    let b = machine(&relay, "dev-b").await;
+    trust_all(&[&a, &b]).await;
+    a.hub
+        .upsert(server("github", "npx", Some(token("one"))))
+        .await
+        .unwrap();
+    a.sync.sync_now().await;
+    b.sync.sync_now().await;
+    let running = || async {
+        match b.hub.upstreams().config("github").await {
+            Some(rein_mcp::upstream::UpstreamConfig::Stdio { env, .. }) => env.get("TOKEN").cloned(),
+            _ => None,
+        }
+    };
+    assert_eq!(running().await, Some(token("one")));
+
+    a.hub
+        .upsert(server("github", "npx", Some(token("two"))))
+        .await
+        .unwrap();
+    a.sync.sync_now().await;
+    b.secrets
+        .refuse_deletes
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    b.sync.sync_now().await;
+    assert_eq!(value_of(&b, "github").await, Some(token("two")));
+    assert_eq!(running().await, Some(token("two")), "runs with the new token");
+    assert!(b.secrets.values().contains(&token("one")), "not deleted yet");
+
+    b.secrets
+        .refuse_deletes
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    b.sync.sync_now().await;
+    assert!(!b.secrets.values().contains(&token("one")), "deleted later");
+    assert_eq!(b.secrets.values(), vec![token("two")]);
+}
+
 #[tokio::test]
 async fn a_migration_larger_than_one_push_goes_out_in_several() {
     let relay = relay();

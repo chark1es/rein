@@ -487,19 +487,21 @@ impl McpHub {
     }
 
     /// After sync committed `record` in place of `previous` (the same id
-    /// before, or the server it replaced): deletes the values `previous`
-    /// named that `record` does not, and (re)starts it. Without a moment
-    /// where neither runs or a value is lost (ADR-136 rule 4): the new
-    /// values were written first, the rows swapped in one transaction, and
-    /// only now do the old values go. A crash before this is finished on the
-    /// next start ([`Self::forget_values`]).
+    /// before, or the server it replaced): (re)starts it with the values
+    /// just committed. Without a moment where neither runs or a value is
+    /// lost (ADR-136 rule 4): the new values were written first under
+    /// references of their own and the rows swapped in one transaction; sync
+    /// deletes the old values after this, and keeps any the secret store
+    /// will not delete for a later sweep, so the server never goes on
+    /// running with the old values because they could not be deleted
+    /// (review round 6). When the new values cannot be read the server
+    /// stops rather than run with the old ones.
     pub async fn synced_committed(
         &self,
         previous: Option<&ServerRecord>,
         record: &ServerRecord,
     ) -> Result<(), HubError> {
         if let Some(previous) = previous {
-            self.delete_unreferenced_secrets(previous, &record.transport)?;
             if previous.name != record.name {
                 self.upstreams.remove(&previous.name).await;
             }
@@ -507,20 +509,15 @@ impl McpHub {
                 self.grants.send_modify(|version| *version += 1);
             }
         }
-        if let Some(config) = self.resolve_config(record).await? {
-            self.upstreams.upsert(record.name.clone(), config).await;
+        match self.resolve_config(record).await {
+            Ok(Some(config)) => self.upstreams.upsert(record.name.clone(), config).await,
+            Ok(None) => {}
+            Err(error) => {
+                self.upstreams.remove(&record.name).await;
+                return Err(error);
+            }
         }
         Ok(())
-    }
-
-    /// Deletes the values `record` names that `keep` does not: what is left
-    /// of the losing side when a journalled replace is finished or undone.
-    pub fn forget_values(
-        &self,
-        record: &ServerRecord,
-        keep: &StoredTransport,
-    ) -> Result<(), HubError> {
-        self.delete_unreferenced_secrets(record, keep)
     }
 
     /// Removes the server with this id the way [`Self::remove`] does, for

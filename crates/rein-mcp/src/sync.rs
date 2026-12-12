@@ -1203,6 +1203,8 @@ impl McpSync {
 
     /// Step 1, under the edit lock: what to push and what to seal.
     async fn prepare(&self, account: SyncAccount, peers: Peers) -> Result<Prepared, SyncError> {
+        // Old values an earlier write could not delete yet (review round 6).
+        self.recover().await?;
         let records = self.hub.registry().list().await?;
         // A server from before sync (or from before this session) has no
         // sync row yet: it is new to the account, and goes out as such.
@@ -1810,9 +1812,14 @@ impl McpSync {
                 "simulated crash after the registry commit".into(),
             ));
         }
-        self.hub.synced_committed(previous, &record).await?;
-        self.store.remove_loose(&loose).await?;
-        Ok(())
+        // What was committed runs now, whatever becomes of the old values
+        // (review round 6); they go last, and any the secret store will not
+        // delete now stay loose for the next sweep.
+        let activated = self.hub.synced_committed(previous, &record).await;
+        if let Err(error) = self.recover().await {
+            tracing::warn!(%error, "could not finish cleaning up after an MCP sync write");
+        }
+        activated
     }
 
     /// Tests: the next registry commit of a sync write is followed by a
@@ -1825,24 +1832,34 @@ impl McpSync {
     }
 
     /// Deletes the values of loose references ([`SyncStore::put_loose`])
-    /// that no registry row references: what a sync write that failed or was
-    /// cut short by a crash left behind, on either side. The caller holds the
-    /// edit lock.
+    /// that no registry row references: the old values a sync write leaves
+    /// once it committed, or what one that failed or was cut short by a crash
+    /// left behind, on either side. A value the secret store will not delete
+    /// now stays loose and is tried again by the next sweep: at every start
+    /// and every sync (review round 6). The caller holds the edit lock.
     async fn recover(&self) -> Result<(), SyncError> {
+        let loose = self.store.loose().await?;
+        if loose.is_empty() {
+            return Ok(());
+        }
         let records = self.hub.registry().list().await?;
         let referenced: BTreeSet<&str> = records
             .iter()
             .flat_map(|record| record.transport.secrets())
             .map(|secret| secret.secret_id.as_str())
             .collect();
-        let loose = self.store.loose().await?;
         let secrets = self.hub.secrets();
-        for id in &loose {
-            if !referenced.contains(id.as_str()) {
-                secrets.delete(id)?;
+        let mut settled = Vec::new();
+        for id in loose {
+            if !referenced.contains(id.as_str())
+                && let Err(error) = secrets.delete(&id)
+            {
+                tracing::warn!(%error, "an old MCP secret could not be deleted yet; it is tried again with the next sync");
+                continue;
             }
+            settled.push(id);
         }
-        self.store.remove_loose(&loose).await?;
+        self.store.remove_loose(&settled).await?;
         Ok(())
     }
 
