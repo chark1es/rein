@@ -400,8 +400,10 @@ jobs:
       - name: Check the Rust build ran
         if: github.event_name == 'pull_request' || steps.rust-cache.outputs.cache-hit != 'true'
         run: |
-          ls apps/mobile/src-tauri/target/aarch64-apple-ios/release/deps | head -n 3
-          test -n "$(ls apps/mobile/src-tauri/target/aarch64-apple-ios/release/deps)"
+          deps=apps/mobile/src-tauri/target/aarch64-apple-ios/release/deps
+          count="$(find "${deps}" -name '*.rlib' 2>/dev/null | wc -l | tr -d ' ')"
+          echo "${count} compiled iOS release dependencies"
+          [[ "${count}" -gt 0 ]]
       - name: Restore fastlane gem cache
         id: fastlane-cache
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
