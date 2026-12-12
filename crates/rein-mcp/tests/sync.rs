@@ -1767,6 +1767,86 @@ async fn either_computer_may_confirm_the_other_first() {
     assert_eq!(value_of(&c, "linear").await, Some(token("lin")));
 }
 
+/// Review round 8: a statement this machine cannot open yet is kept, not
+/// skipped. C read A's old key from the device list, then pulls the
+/// statement A sealed with its new key; rein-connect serves it once. Once
+/// C's list shows A's new key, C asks "Accept MCP secrets from A?". The
+/// same for a machine rein-connect did not list yet when C read the list.
+#[tokio::test]
+async fn a_statement_sealed_with_a_key_this_machine_has_not_seen_yet_still_asks() {
+    let relay = relay();
+    let mut a = machine(&relay, "dev-a").await;
+    let b = machine(&relay, "dev-b").await;
+    let c = machine(&relay, "dev-c").await;
+    a.sync.sync_now().await;
+    b.sync.sync_now().await;
+    c.sync.sync_now().await;
+    let old = a.public;
+    rekey(&relay, &mut a).await;
+    confirm(&a, &c).await;
+    a.sync.sync_now().await;
+    confirm(&b, &c).await;
+    b.sync.sync_now().await;
+    // C reads the list while it still shows A's old key and no B; both are
+    // listed as they are by the time its pull is answered.
+    let new = a.public;
+    let b_listed = {
+        let mut relay = relay.lock().unwrap();
+        relay.devices.get_mut("dev-a").unwrap().1 = old;
+        relay.devices.remove("dev-b").unwrap()
+    };
+    let during = Arc::clone(&relay);
+    c.api.during_pull(Box::new(move || {
+        Box::pin(async move {
+            let mut relay = during.lock().unwrap();
+            relay.devices.get_mut("dev-a").unwrap().1 = new;
+            relay.devices.insert("dev-b".to_owned(), b_listed);
+        })
+    }));
+    let status = c.sync.sync_now().await;
+    assert!(status.confirm.is_empty(), "{status:?}");
+    assert!(a.sync.sync_now().await.confirm.is_empty(), "A told C");
+
+    // The next sync reads the list again; rein-connect does not serve the
+    // statements again, and C asks about both.
+    let status = c.sync.sync_now().await;
+    let mut asks: Vec<_> = status
+        .confirm
+        .iter()
+        .map(|ask| (ask.device_id.as_str(), ask.ask, ask.fingerprint.clone()))
+        .collect();
+    asks.sort_by(|x, y| x.0.cmp(y.0));
+    assert_eq!(
+        asks,
+        vec![
+            (
+                "dev-a",
+                McpSyncAsk::Accept,
+                rein_protocol::mcp_sync::fingerprint(&a.public)
+            ),
+            (
+                "dev-b",
+                McpSyncAsk::Accept,
+                rein_protocol::mcp_sync::fingerprint(&b.public)
+            ),
+        ],
+        "{status:?}"
+    );
+
+    // Accepting A here is what makes the values flow.
+    a.hub
+        .upsert(server("linear", "npx", Some(token("lin"))))
+        .await
+        .unwrap();
+    a.sync.sync_now().await;
+    confirm(&c, &a).await;
+    c.sync.sync_now().await;
+    a.sync.sync_now().await;
+    a.sync.sync_now().await;
+    c.sync.sync_now().await;
+    assert_eq!(value_of(&c, "linear").await, Some(token("lin")));
+}
+
 #[tokio::test]
 async fn an_old_revision_or_a_forged_definition_never_runs() {
     let relay = relay();

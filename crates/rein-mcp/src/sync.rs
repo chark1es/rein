@@ -65,7 +65,7 @@ use crate::registry::{RegistryError, ServerRecord, SqliteRegistry, StoredSecret,
 use crate::seal::{self, Purpose, SealContext};
 use crate::secrets::{SecretError, secret_id};
 use crate::sync_store::{
-    Commit, Confirmer, ConflictRow, Meta, SyncStore, Trust, TrustLevel, new_edit,
+    Commit, Confirmer, ConflictRow, Meta, SyncStore, Trust, TrustLevel, Unopened, new_edit,
 };
 
 /// How long after a change here the daemon waits before syncing, so a burst
@@ -1094,6 +1094,14 @@ impl McpSync {
     /// opened with ([`SyncStore::put_confirmer`]). A statement grants
     /// nothing (review round 7): it only makes this machine ask the person
     /// about its sender. Returns the machines as they stand afterwards.
+    ///
+    /// rein-connect serves a statement once. One that does not open with
+    /// its sender's key as listed now (this machine read the device list
+    /// before that machine's key changed, or before it was listed) is kept,
+    /// the newest per sender, and tried again once the listed key is
+    /// another (review round 8): otherwise its recipient would never ask,
+    /// and its sender, which told it, would never tell it again. What opens
+    /// it is still only the key rein-connect lists, compared by the person.
     async fn take_statements(
         &self,
         prepared: &Prepared,
@@ -1101,24 +1109,59 @@ impl McpSync {
     ) -> Result<Peers, SyncError> {
         let me = &prepared.account.device_id;
         let my_key = self.my_key();
+        // The newest statement from each sender: those kept from before,
+        // then what this pull brought, in the order rein-connect stored it.
+        let mut newest: BTreeMap<String, Unopened> = BTreeMap::new();
+        for kept in self.store.unopened().await? {
+            newest.insert(kept.sender_device_id.clone(), kept);
+        }
         for statement in statements {
             if statement.recipient_device_id != *me || statement.sender_device_id == *me {
                 continue;
             }
-            let Some(sender) = prepared.peers.listed.get(&statement.sender_device_id) else {
+            newest.insert(
+                statement.sender_device_id.clone(),
+                Unopened {
+                    sender_device_id: statement.sender_device_id.clone(),
+                    sealed: statement.sealed.clone(),
+                    tried_key: None,
+                },
+            );
+        }
+        for (sender_id, statement) in newest {
+            let Some(sender) = prepared.peers.listed.get(&sender_id) else {
+                // Not listed (yet): kept for when it is.
+                self.store
+                    .keep_unopened(&Unopened {
+                        tried_key: None,
+                        ..statement
+                    })
+                    .await?;
                 continue;
             };
+            let listed_key = URL_SAFE_NO_PAD.encode(sender.noise_public);
+            if statement.tried_key.as_deref() == Some(listed_key.as_str()) {
+                // Tried with this very key before: nothing changed.
+                continue;
+            }
             let Ok(sealed) = URL_SAFE_NO_PAD.decode(&statement.sealed) else {
+                self.store.drop_unopened(&sender_id).await?;
                 continue;
             };
-            let context =
-                statement_context(&prepared.account.user_id, &statement.sender_device_id, me);
+            let context = statement_context(&prepared.account.user_id, &sender_id, me);
             let Ok(plaintext) =
                 seal::open(&self.noise_secret, &sender.noise_public, &context, &sealed)
             else {
-                tracing::warn!(sender = %statement.sender_device_id, "an MCP confirmation did not open");
+                tracing::warn!(sender = %sender_id, "an MCP confirmation did not open with its sender's listed key; kept for a newer one");
+                self.store
+                    .keep_unopened(&Unopened {
+                        tried_key: Some(listed_key),
+                        ..statement
+                    })
+                    .await?;
                 continue;
             };
+            self.store.drop_unopened(&sender_id).await?;
             let Ok(body) = serde_json::from_slice::<StatementBody>(&plaintext) else {
                 continue;
             };
@@ -1126,11 +1169,7 @@ impl McpSync {
                 continue;
             }
             self.store
-                .put_confirmer(
-                    &statement.sender_device_id,
-                    &URL_SAFE_NO_PAD.encode(sender.noise_public),
-                    &my_key,
-                )
+                .put_confirmer(&sender_id, &listed_key, &my_key)
                 .await?;
         }
         let mut peers = prepared.peers.clone();

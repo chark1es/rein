@@ -175,6 +175,27 @@ pub struct Confirmer {
     pub named: String,
 }
 
+/// A confirmation statement this machine could not open yet (review round
+/// 8): its sender is not listed, or is listed with a key the statement was
+/// not sealed with (this machine read the device list before that machine's
+/// key changed). rein-connect serves a statement once, so it is kept here,
+/// the newest per sender, and opened again once the sender's listed key is
+/// another than the one it was last tried with.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Unopened {
+    /// The machine rein-connect says sealed it.
+    pub sender_device_id: String,
+    /// The sealed statement, base64url, as rein-connect served it.
+    pub sealed: String,
+    /// The sender's listed key it was last tried with, base64url; `None`
+    /// when the sender was not listed then.
+    pub tried_key: Option<String>,
+}
+
+/// How many unopened statements are kept, the newest first: more senders
+/// than an account has machines are rein-connect's invention.
+const MAX_UNOPENED: i64 = 64;
+
 /// What following a new Connect session does ([`SyncStore::follow_plan`]).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct FollowPlan {
@@ -195,11 +216,11 @@ const OWNER: &str = "owner";
 const SCHEMA: &str = "schema";
 /// The shape of the tables below. State from another shape (a build of
 /// this feature before it was released) is dropped, never adopted.
-const SCHEMA_VERSION: &str = "14";
+const SCHEMA_VERSION: &str = "15";
 const ACCOUNT: &str = "account";
 /// Every table sync has had, current or not: all are dropped when the
 /// shape changes.
-const TABLES: [&str; 10] = [
+const TABLES: [&str; 11] = [
     "mcp_sync_meta",
     "mcp_sync_pending",
     "mcp_sync_conflicts",
@@ -208,6 +229,7 @@ const TABLES: [&str; 10] = [
     "mcp_sync_replace",
     "mcp_sync_trust",
     "mcp_sync_confirmers",
+    "mcp_sync_unopened",
     "mcp_sync_said",
     "mcp_sync_heard",
 ];
@@ -279,6 +301,14 @@ impl SyncStore {
                 key TEXT NOT NULL,\
                 named TEXT NOT NULL,\
                 PRIMARY KEY (account, device_id)\
+            )",
+            "CREATE TABLE IF NOT EXISTS mcp_sync_unopened (\
+                account TEXT NOT NULL,\
+                sender_device_id TEXT NOT NULL,\
+                sealed TEXT NOT NULL,\
+                tried_key TEXT,\
+                at INTEGER NOT NULL,\
+                PRIMARY KEY (account, sender_device_id)\
             )",
             "CREATE TABLE IF NOT EXISTS mcp_sync_loose (\
                 secret_id TEXT PRIMARY KEY NOT NULL\
@@ -398,6 +428,10 @@ impl SyncStore {
         // Whom this machine trusts stays with the account; its "I confirmed
         // you" goes out again through the new session.
         sqlx::query("UPDATE mcp_sync_trust SET told = NULL")
+            .execute(&mut *tx)
+            .await?;
+        // A new session pulls every statement again.
+        sqlx::query("DELETE FROM mcp_sync_unopened")
             .execute(&mut *tx)
             .await?;
         sqlx::query("DELETE FROM mcp_sync_conflicts WHERE kind = 'same_name'")
@@ -545,6 +579,70 @@ impl SyncStore {
                 })
             })
             .collect()
+    }
+
+    /// The statements kept unopened in the signed-in account (review round
+    /// 8), oldest first.
+    pub async fn unopened(&self) -> Result<Vec<Unopened>, RegistryError> {
+        let rows = sqlx::query(
+            "SELECT sender_device_id, sealed, tried_key FROM mcp_sync_unopened \
+              WHERE account IS (SELECT value FROM mcp_sync_state WHERE key = 'account') \
+              ORDER BY at, rowid",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter()
+            .map(|row| {
+                Ok(Unopened {
+                    sender_device_id: row.try_get("sender_device_id")?,
+                    sealed: row.try_get("sealed")?,
+                    tried_key: row.try_get("tried_key")?,
+                })
+            })
+            .collect()
+    }
+
+    /// Keeps `unopened` as its sender's newest statement not opened yet, in
+    /// place of any kept before; at most [`MAX_UNOPENED`] are kept.
+    pub async fn keep_unopened(&self, unopened: &Unopened) -> Result<(), RegistryError> {
+        let mut tx = self.pool.begin().await?;
+        let at: i64 = sqlx::query_scalar("SELECT COALESCE(MAX(at), 0) + 1 FROM mcp_sync_unopened")
+            .fetch_one(&mut *tx)
+            .await?;
+        sqlx::query(
+            "INSERT INTO mcp_sync_unopened (account, sender_device_id, sealed, tried_key, at) \
+             SELECT value, ?, ?, ?, ? FROM mcp_sync_state WHERE key = 'account' \
+             ON CONFLICT(account, sender_device_id) DO UPDATE SET \
+                sealed = excluded.sealed, tried_key = excluded.tried_key, at = excluded.at",
+        )
+        .bind(&unopened.sender_device_id)
+        .bind(&unopened.sealed)
+        .bind(&unopened.tried_key)
+        .bind(at)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(
+            "DELETE FROM mcp_sync_unopened WHERE rowid NOT IN \
+                (SELECT rowid FROM mcp_sync_unopened ORDER BY at DESC LIMIT ?)",
+        )
+        .bind(MAX_UNOPENED)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// Forgets the statement kept from `sender_device_id`: it opened, or a
+    /// newer one did, or it can never mean anything.
+    pub async fn drop_unopened(&self, sender_device_id: &str) -> Result<(), RegistryError> {
+        sqlx::query(
+            "DELETE FROM mcp_sync_unopened WHERE sender_device_id = ? \
+                AND account IS (SELECT value FROM mcp_sync_state WHERE key = 'account')",
+        )
+        .bind(sender_device_id)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
     }
 
     fn meta_of(row: &sqlx::sqlite::SqliteRow) -> Result<Meta, RegistryError> {
@@ -910,6 +1008,47 @@ mod tests {
             ]
         );
         assert!(store.trusts().await.unwrap().is_empty(), "nobody trusted");
+    }
+
+    /// Review round 8: an unopened statement is kept, the newest per sender,
+    /// at most [`MAX_UNOPENED`] of them, until a new session pulls every
+    /// statement again.
+    #[tokio::test]
+    async fn an_unopened_statement_is_kept_newest_per_sender() {
+        let (_registry, store) = fresh().await;
+        let kept = |sender: &str, sealed: &str| Unopened {
+            sender_device_id: sender.into(),
+            sealed: sealed.into(),
+            tried_key: Some("old".into()),
+        };
+        store.keep_unopened(&kept("a", "one")).await.unwrap();
+        store.keep_unopened(&kept("b", "two")).await.unwrap();
+        store.keep_unopened(&kept("a", "three")).await.unwrap();
+        assert_eq!(
+            store.unopened().await.unwrap(),
+            vec![kept("b", "two"), kept("a", "three")]
+        );
+        store.drop_unopened("b").await.unwrap();
+        assert_eq!(store.unopened().await.unwrap(), vec![kept("a", "three")]);
+        for n in 0..MAX_UNOPENED + 5 {
+            store
+                .keep_unopened(&kept(&format!("x{n}"), "s"))
+                .await
+                .unwrap();
+        }
+        let all = store.unopened().await.unwrap();
+        assert_eq!(all.len() as i64, MAX_UNOPENED);
+        assert!(all.iter().all(|kept| kept.sender_device_id != "a"));
+        let plan = store
+            .follow_plan(Some("session 2"), Some("user"))
+            .await
+            .unwrap()
+            .unwrap();
+        store
+            .follow(Some("session 2"), Some("user"), &plan)
+            .await
+            .unwrap();
+        assert!(store.unopened().await.unwrap().is_empty());
     }
 
     /// A confirmation is told under this machine's own key: a key of its own
