@@ -9551,8 +9551,11 @@ confirmed on one of the person's computers that already holds them.**
     - **A local "no" blocks the device id.** A machine the person declined here, or whose listed
       key is not the key decided for it here (a confirmation or the bootstrap), is trusted in no
       way, and no statement can bring it back: only the person, here, by confirming its key.
-    - **Receiving needs the same trust as sending.** Packets, removals and statements are opened
-      only from machines the rule trusts; a definition runs, and a removal deletes, only once
+    - **Receiving needs a chain to a local decision, as sending does, but less of one.** Packets,
+      removals and statements are opened only from machines the rule trusts at all: confirmed
+      here, the bootstrap, or vouched for along a live chain from either. A machine this one only
+      hears from (its bootstrap, or one vouched for by a machine it only hears from) may send it
+      changes; this one seals nothing to it. A definition runs, and a removal deletes, only once
       such a machine's packet for exactly that revision and edit opened.
     - A statement naming this machine's own key adds no one. It only ends "Waiting for secrets —
       confirm this computer on one of your others", and only when a machine this one trusts

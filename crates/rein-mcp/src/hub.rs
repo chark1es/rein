@@ -464,17 +464,21 @@ impl McpHub {
         record: &ServerRecord,
         values: &BTreeMap<String, String>,
     ) -> Result<(), HubError> {
+        // Every value is found before any is written: a packet that lacks
+        // one overwrites nothing, so the server keeps its values whole.
+        let mut writes = Vec::new();
         for secret in record.transport.secrets() {
             let key = format!("{}/{}", secret_kind(&record.transport), secret.name);
-            match values.get(&key) {
-                Some(value) => self.secrets.put(&secret.secret_id, value)?,
-                None => {
-                    return Err(HubError::Invalid(format!(
-                        "the synced secret for \"{}\" is missing",
-                        secret.name
-                    )));
-                }
-            }
+            let Some(value) = values.get(&key) else {
+                return Err(HubError::Invalid(format!(
+                    "the synced secret for \"{}\" is missing",
+                    secret.name
+                )));
+            };
+            writes.push((&secret.secret_id, value));
+        }
+        for (secret_id, value) in writes {
+            self.secrets.put(secret_id, value)?;
         }
         Ok(())
     }
@@ -1888,6 +1892,59 @@ mod tests {
                 .unwrap()
                 .is_some()
         );
+    }
+
+    /// Review round 3: a synced packet that lacks one of the server's values
+    /// overwrites none of them.
+    #[tokio::test]
+    async fn a_synced_packet_missing_a_value_overwrites_nothing() {
+        let secrets = Arc::new(MemorySecretStore::new());
+        let hub = Arc::new(
+            McpHub::open(
+                HostId::new("host_a"),
+                Arc::new(MemoryRegistry::new()),
+                secrets.clone(),
+                UpstreamLimits::default(),
+            )
+            .await
+            .unwrap(),
+        );
+        let value = |tag: &str| format!("{tag}-{}", "k7".repeat(10));
+        let input = |name: &str| McpSecretInput {
+            name: name.into(),
+            value: Some(value(&format!("old-{name}"))),
+        };
+        hub.upsert(McpServerInput {
+            name: "two".into(),
+            transport: McpTransportInput::Stdio {
+                command: "npx".into(),
+                args: Vec::new(),
+                cwd: None,
+                env: vec![input("A_TOKEN"), input("B_TOKEN")],
+            },
+            tags: Vec::new(),
+            enabled: McpEnabledMatrix::default(),
+        })
+        .await
+        .unwrap();
+        let record = hub.registry().get("two").await.unwrap().unwrap();
+        let before: Vec<Option<String>> = record
+            .transport
+            .secrets()
+            .iter()
+            .map(|secret| secrets.get(&secret.secret_id).unwrap())
+            .collect();
+        // Only A_TOKEN in the packet (the first value the record names).
+        let packet: BTreeMap<String, String> =
+            [("env/A_TOKEN".to_owned(), value("new-A_TOKEN"))].into();
+        assert!(hub.stage_synced(&record, &packet).is_err());
+        let after: Vec<Option<String>> = record
+            .transport
+            .secrets()
+            .iter()
+            .map(|secret| secrets.get(&secret.secret_id).unwrap())
+            .collect();
+        assert_eq!(after, before);
     }
 
     #[tokio::test]
