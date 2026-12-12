@@ -764,7 +764,7 @@ fn page_shell(title: &str, refresh: Option<&str>, body: &str) -> String {
 * {{ box-sizing: border-box; }}
 body {{ margin:0; background:var(--paper); color:var(--graphite); font:400 14px/22px Geist, ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif; }}
 main {{ max-width: 34rem; margin: clamp(32px, 12vh, 120px) auto; padding: 0 20px; overflow-wrap: anywhere; text-wrap: pretty; }}
-h1 {{ font-size: 20px; line-height: 26px; margin: 0 0 12px; font-weight: 600; letter-spacing: -.015em; }}
+h1 {{ font-size: 17px; line-height: 22px; margin: 0 0 12px; font-weight: 600; letter-spacing: -.01em; }}
 .lead {{ margin: 0 0 8px; }}
 .where, .step .d, .note {{ color: var(--muted); font-size: 13px; line-height: 20px; }}
 .where {{ margin: 0 0 24px; }}
