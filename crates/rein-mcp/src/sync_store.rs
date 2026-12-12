@@ -864,3 +864,82 @@ impl SyncStore {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::registry::SqliteRegistry;
+
+    async fn fresh() -> (SqliteRegistry, SyncStore) {
+        let registry = SqliteRegistry::open_memory().await.unwrap();
+        let store = SyncStore::open(registry.pool()).await.unwrap();
+        let plan = store
+            .follow_plan(Some("session"), Some("user"))
+            .await
+            .unwrap()
+            .unwrap();
+        store
+            .follow(Some("session"), Some("user"), &plan)
+            .await
+            .unwrap();
+        (registry, store)
+    }
+
+    fn bootstrap_of(confirmers: &[Confirmer]) -> Vec<&str> {
+        confirmers
+            .iter()
+            .filter(|confirmer| confirmer.bootstrap)
+            .map(|confirmer| confirmer.device_id.as_str())
+            .collect()
+    }
+
+    /// Review round 5: a confirmation and the first-confirmer mark are one
+    /// write, so no crash can leave one without the other; and a statement
+    /// delivered again still completes a row an older build (or a crash
+    /// between two writes) left without the mark.
+    #[tokio::test]
+    async fn the_first_confirmer_is_recorded_with_its_confirmation_in_one_write() {
+        let (_registry, store) = fresh().await;
+        store.put_confirmer("a", "key-a", "me").await.unwrap();
+        store.put_confirmer("b", "key-b", "me").await.unwrap();
+        assert_eq!(bootstrap_of(&store.confirmers().await.unwrap()), vec!["a"]);
+        // Delivered again, or with another key for A: nothing changes.
+        store.put_confirmer("a", "key-a", "me").await.unwrap();
+        store.put_confirmer("a", "key-x", "me").await.unwrap();
+        let confirmers = store.confirmers().await.unwrap();
+        assert_eq!(bootstrap_of(&confirmers), vec!["a"]);
+        assert!(confirmers.iter().all(|confirmer| confirmer.key != "key-x"));
+
+        // A row left without the mark, nothing else recorded: the statement
+        // delivered again makes its sender the first confirmer.
+        let (_registry, store) = fresh().await;
+        sqlx::query(
+            "INSERT INTO mcp_sync_confirmers (account, device_id, key, named, bootstrap) \
+             VALUES ('user', 'a', 'key-a', 'me', 0)",
+        )
+        .execute(&store.pool)
+        .await
+        .unwrap();
+        store.put_confirmer("a", "key-a", "me").await.unwrap();
+        assert_eq!(bootstrap_of(&store.confirmers().await.unwrap()), vec!["a"]);
+    }
+
+    /// A decision of the person's here closes the first-confirmer exception.
+    #[tokio::test]
+    async fn after_a_decision_here_no_machine_becomes_the_first_confirmer() {
+        let (_registry, store) = fresh().await;
+        store
+            .put_trust(&Trust {
+                device_id: "c".into(),
+                key: "key-c".into(),
+                level: TrustLevel::Declined,
+                told: false,
+            })
+            .await
+            .unwrap();
+        store.put_confirmer("a", "key-a", "me").await.unwrap();
+        let confirmers = store.confirmers().await.unwrap();
+        assert_eq!(confirmers.len(), 1);
+        assert!(bootstrap_of(&confirmers).is_empty());
+    }
+}
