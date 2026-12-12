@@ -2342,6 +2342,20 @@ pub enum ClientRequest {
         /// New settings.
         settings: crate::text_generation::DictationSettings,
     },
+    /// Rewrite an unsent draft. No thread, files or history are involved.
+    EnhancePrompt {
+        /// The text in the composer.
+        prompt: String,
+        /// Editable rewrite instructions, separate from the unsent draft.
+        instructions: String,
+        /// The selected coding agent, unless a generator is explicitly chosen.
+        harness: HarnessKind,
+        /// Model selected in the composer or pinned in Chat settings.
+        model: String,
+        /// Explicit text generator in place of the coding agent.
+        #[serde(default)]
+        generator_id: Option<crate::text_generation::TextGeneratorId>,
+    },
     /// Transcribe one recording with the host's dictation settings.
     ///
     /// The client uploads the audio first ([`Self::BeginUpload`]); the daemon
@@ -2710,6 +2724,7 @@ impl ClientRequest {
             | Self::GitPush { .. }
             | Self::GenerateGitCommitMessage { .. }
             | Self::GeneratePullRequestText { .. }
+            | Self::EnhancePrompt { .. }
             | Self::TranscribeAudio { .. }
             | Self::DiscardRecording { .. }
             | Self::ForgeRerunChecks { .. }

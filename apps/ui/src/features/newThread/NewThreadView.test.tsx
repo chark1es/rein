@@ -185,6 +185,7 @@ vi.mock("@/features/attachments/use-attachments", () => ({
 
 import { newThreadTrayKey } from "@/features/attachments/persistence";
 import { applyCatalog, resetModelStoreForTests } from "@/features/models/modelStore";
+import { savePromptInstructions, savePromptModel } from "@/features/text-generation/promptModel";
 import { setDefaultPermissionMode } from "@/features/threads/settings";
 import { setMultilineEnter } from "@/lib/chatSettings";
 import { requestComposerPicker } from "@/lib/composerPickers";
@@ -446,6 +447,30 @@ describe("NewThreadView drafts", () => {
 
   afterEach(() => {
     cleanup();
+  });
+
+  it("uses the pinned generator for a draft without starting a thread", async () => {
+    mock.state.hosts = { host_a: host("host_a", "atlas") };
+    mock.state.localHostId = "host_a";
+    savePromptModel(null, { generator_id: "gen", model: "pinned" });
+    savePromptInstructions(null, "Use bullets.");
+    render(<NewThreadView />);
+    await waitFor(() => expect(textarea().disabled).toBe(false));
+    mock.request.mockResolvedValueOnce({ type: "prompt_enhanced", text: "Better draft" });
+    fireEvent.change(textarea(), { target: { value: "draft" } });
+    fireEvent.click(screen.getByRole("button", { name: "Enhance prompt" }));
+    await waitFor(() => expect(textarea().value).toBe("Better draft"));
+    expect(mock.request).toHaveBeenCalledWith(
+      expect.objectContaining({
+        type: "enhance_prompt",
+        prompt: "draft",
+        instructions: "Use bullets.",
+        model: "pinned",
+        generator_id: "gen",
+      }),
+      { timeoutMs: 130_000 },
+    );
+    expect(mock.createThread).not.toHaveBeenCalled();
   });
 
   it("keeps the task box and Start disabled until a host is bound", async () => {

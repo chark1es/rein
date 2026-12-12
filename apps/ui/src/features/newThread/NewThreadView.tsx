@@ -65,6 +65,7 @@ import {
 } from "@/features/models/modelStore";
 import { shortPath, useProjects } from "@/features/projects/store";
 import { useProxy, useProxyCatalog } from "@/features/proxy/proxyStore";
+import { EnhancePromptButton } from "@/features/text-generation/EnhancePromptButton";
 import { useThreadSettings } from "@/features/threads/settings";
 import { DictationButton } from "@/features/voice/DictationButton";
 import type { HarnessKind, HostId, ProtoError, RuntimeMode } from "@/gen";
@@ -686,12 +687,13 @@ export function NewThreadView() {
         : null,
     [boundHost, harness, commandAgent, chat, workspacePath],
   );
+  const updatePrompt = (value: string) => {
+    showText(value);
+    draftSession().setText(value);
+  };
   const editor = useComposerEditor({
     box,
-    onTextChange: (value) => {
-      showText(value);
-      draftSession().setText(value);
-    },
+    onTextChange: updatePrompt,
     inputRef: textareaRef,
     prompts: () => {
       const state = getState();
@@ -1674,13 +1676,22 @@ export function NewThreadView() {
                   // started for one slot never lands in another.
                   scope={open ? `${boundHost}/${workspace}` : ""}
                   target={textareaRef}
-                  onChange={(value) => {
-                    // Like typing: a recall the words land in becomes the draft.
-                    showText(value);
-                    draftSession().setText(value);
-                  }}
+                  onChange={updatePrompt}
                   disabled={offline || !boundHost}
                   active={open}
+                />
+                <EnhancePromptButton
+                  key={JSON.stringify([open, boundHost, chat, workspace])}
+                  harness={harness}
+                  selection={modelPicked ? model : ""}
+                  model={model}
+                  text={prompt}
+                  target={textareaRef}
+                  disabled={!open || offline || !boundHost || starting || !!savedStart}
+                  onChange={(value) => {
+                    editor.reset();
+                    updatePrompt(value);
+                  }}
                 />
                 {isPhone ? null : <span className="grow" />}
                 {/* Brings back the newest, like the chord in an empty draft. */}

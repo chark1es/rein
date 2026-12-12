@@ -386,6 +386,10 @@
       "message": "This app and the daemon don't share a protocol version.",
       "hint": "Update rein on both sides, then reconnect."
     },
+    "promptEnhancementUnsupported": {
+      "message": "This daemon can’t enhance prompts.",
+      "hint": "Update rein on the host and reconnect."
+    },
     "threadExtrasUnsupported": {
       "message": "This daemon can't do that with threads yet.",
       "hint": "Update rein on that machine to regenerate titles, move threads and start side chats."

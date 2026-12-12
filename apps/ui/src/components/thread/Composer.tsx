@@ -16,7 +16,10 @@ import { AttachmentTray } from "@/features/attachments/AttachmentTray";
 import { threadTrayKey } from "@/features/attachments/persistence";
 import { FILE_ACCEPT } from "@/features/attachments/picker";
 import { useAttachmentDrafts, useAttachShortcut } from "@/features/attachments/use-attachments";
+import { isModelPlaceholder, shownModel } from "@/features/models/modelChoice";
+import { useHarnessModels } from "@/features/models/modelStore";
 import { sendAsSideChat } from "@/features/sideChats/composerSideChat";
+import { EnhancePromptButton } from "@/features/text-generation/EnhancePromptButton";
 import { useThreadExtras } from "@/features/threads/extras";
 import { isOpenThread, planSendAndNext } from "@/features/threads/flow";
 import { DictationButton } from "@/features/voice/DictationButton";
@@ -788,6 +791,31 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
     />
   );
 
+  // A thread left on "default" can still report its actual model. Use the
+  // same label resolution as the picker for this separate text request.
+  const detected = useHarnessModels(summary.harness, summary.agent_id);
+  const enhanceButton = (
+    <EnhancePromptButton
+      key={JSON.stringify([summary.host, summary.thread_id, editing?.messageId])}
+      threadId={summary.thread_id}
+      harness={summary.harness}
+      selection={summary.model}
+      model={
+        isModelPlaceholder(summary.model)
+          ? shownModel(summary.model, detected, summary.reported_model)
+          : summary.model
+      }
+      text={text}
+      target={ref}
+      disabled={!writable || sending || newThreadOpen}
+      onChange={(value) => {
+        editor.reset();
+        update(value);
+        requestAnimationFrame(autosize);
+      }}
+    />
+  );
+
   const sendButton = (
     <button
       type="button"
@@ -878,6 +906,7 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
             active={!newThreadOpen}
             size={20}
           />
+          {enhanceButton}
           <div className="in">
             {editBar}
             {inputBlock}
@@ -950,6 +979,7 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
             disabled={!writable}
             active={!newThreadOpen}
           />
+          {enhanceButton}
           <span className="grow" />
           {stashButton}
 

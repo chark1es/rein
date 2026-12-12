@@ -22,6 +22,34 @@ They are kept in memory: after a reload the drawn-on PNG stays, the original doe
 restored by a rewind or a reload is a reference to the computer's copy, with no bytes here, so it
 cannot be drawn on.
 
+## Enhance prompt
+
+Use the wand in a new thread or reply to rewrite the draft. Review the result, edit it or
+press **Undo prompt enhancement** to restore the original before you edit. You decide when
+to send. If you type, send, switch drafts or change the chat model while the rewrite runs,
+rein discards the late result.
+
+**Settings → Chat → Prompt enhancement** follows the current chat model by default. Pick a
+specific model there to use it across chats on this computer from this device. Choosing
+**Current chat model** clears the override. The choice leaves the model for chat replies alone.
+
+Edit **Enhancement prompt** to change how the model rewrites drafts. Use `${userinput}` once
+where the draft belongs. If you omit it, Rein appends the draft. The model sees the draft
+inside delimiters so it can distinguish the text to rewrite from the template. Changes save
+automatically for this computer on this device. Clear the field or choose **Restore default
+prompt** to go back to the built-in wording.
+
+If enhancement fails, the original draft stays in the composer. Use **Retry prompt enhancement**
+to try again or open **Chat settings** from the error to change the template or model.
+
+The template accepts up to 4,000 characters and the draft up to 16,000. Attachments, reference
+chips and conversation history stay out of the request. Direct Claude Code uses the selected model with
+[tools disabled](text-generation.md#how-claude-code-is-isolated). Models routed through
+CLIProxyAPI use the same proxy and access key via chat completions. Other native agents,
+including Codex, need a separate model for rewrites. Pick one in Chat settings or add a
+[text generator](text-generation.md) under **Settings → Providers**. If the selected model
+is unavailable, the draft stays as written.
+
 ## Voice dictation
 
 The microphone beside the attach button (`⌘⌥V` / `Ctrl+Alt+V`) dictates into the draft at the

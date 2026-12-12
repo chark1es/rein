@@ -541,7 +541,9 @@ export type ResponseOf<T extends ClientRequest["type"]> = T extends "memory"
                                         | "commit_host_update"
                                         | "cancel_host_update"
                                     ? Extract<ResponseBody, { type: "host_update" }>
-                                    : ResponseOfRest<T>;
+                                    : T extends "enhance_prompt"
+                                      ? Extract<ResponseBody, { type: "prompt_enhanced" }>
+                                      : ResponseOfRest<T>;
 
 /**
  * Events that carry no durable position: `seq` is the daemon's current
@@ -960,6 +962,7 @@ export class ReinClient {
   private followedThreads: (() => readonly string[]) | null = null;
   /** Whether the daemon answers the thread extras (`hello.thread_extras`, ADR-112). */
   private threadExtrasSupported = false;
+  private promptEnhancementSupported = false;
   private snapshot: ConnectionSnapshot;
   private readonly transportFactory: (context: {
     url: string;
@@ -1234,6 +1237,9 @@ export class ReinClient {
     if (CONNECT_SIGN_IN_REQUESTS.has(body.type) && !this.connectSignInSupported) {
       throw new ReinRequestError(clientProto("unsupported", "connectSignInUnsupported"));
     }
+    if (body.type === "enhance_prompt" && !this.promptEnhancementSupported) {
+      throw new ReinRequestError(clientProto("unsupported", "promptEnhancementUnsupported"));
+    }
     if (THREAD_EXTRAS_REQUESTS.has(body.type) && !this.threadExtrasSupported) {
       throw new ReinRequestError(clientProto("unsupported", "threadExtrasUnsupported"));
     }
@@ -1454,6 +1460,7 @@ export class ReinClient {
       this.connectSignInSupported = hello.connect_sign_in ?? false;
       this.threadWatchSupported = hello.thread_watch ?? false;
       this.threadExtrasSupported = hello.thread_extras ?? false;
+      this.promptEnhancementSupported = hello.prompt_enhancement ?? false;
 
       const reconnected = this.everReady;
       this.everReady = true;

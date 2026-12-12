@@ -27,6 +27,7 @@ pub(super) fn matches(request: &ClientRequest) -> bool {
             | ClientRequest::RenameThread { .. }
             | ClientRequest::GetDictationSettings
             | ClientRequest::SetDictationSettings { .. }
+            | ClientRequest::EnhancePrompt { .. }
             | ClientRequest::TranscribeAudio { .. }
             | ClientRequest::DiscardRecording { .. }
     )
@@ -140,7 +141,7 @@ pub(super) async fn handle(
             Ok(ResponseBody::Ack)
         }
         // Deferred by the read loop like a Test; the same work if called here.
-        request @ ClientRequest::TranscribeAudio { .. } => {
+        request @ (ClientRequest::TranscribeAudio { .. } | ClientRequest::EnhancePrompt { .. }) => {
             off_loop(&conn.state, &conn.origin, request).await
         }
         ClientRequest::RenameThread { thread_id, title } => {
@@ -200,11 +201,13 @@ async fn test(
 pub(crate) fn runs_off_loop(request: &ClientRequest) -> bool {
     matches!(
         request,
-        ClientRequest::TestTextGenerator { .. } | ClientRequest::TranscribeAudio { .. }
+        ClientRequest::TestTextGenerator { .. }
+            | ClientRequest::TranscribeAudio { .. }
+            | ClientRequest::EnhancePrompt { .. }
     )
 }
 
-/// Runs a Test or a transcription without holding the connection's request
+/// Runs a provider request without holding the connection's request
 /// loop.
 ///
 /// A provider can take the whole HTTP timeout to answer, and the person may be
@@ -219,6 +222,26 @@ pub(crate) async fn off_loop(
             generator_id,
             model,
         } => run_test(state, origin, generator_id, model).await,
+        ClientRequest::EnhancePrompt {
+            prompt,
+            instructions,
+            harness,
+            model,
+            generator_id,
+        } => {
+            let text = state
+                .text_generation
+                .enhance_prompt(
+                    &prompt,
+                    &instructions,
+                    harness,
+                    &model,
+                    generator_id.as_ref(),
+                    &state.proxy,
+                )
+                .await?;
+            Ok(ResponseBody::PromptEnhanced { text })
+        }
         ClientRequest::TranscribeAudio { blob } => transcribe(state, origin, blob).await,
         other => Err(crate::server::not_implemented(&other)),
     }

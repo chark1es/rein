@@ -383,6 +383,10 @@
       "message": "此应用与守护进程没有共同的协议版本。",
       "hint": "请在两端都更新 rein，然后重新连接。"
     },
+    "promptEnhancementUnsupported": {
+      "message": "此守护进程不支持优化提示词。",
+      "hint": "请在主机上更新 rein 并重新连接。"
+    },
     "threadExtrasUnsupported": {
       "message": "此守护进程暂不支持对会话执行该操作。",
       "hint": "请在那台机器上更新 rein，以重新生成标题、移动会话和开启旁聊。"

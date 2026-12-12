@@ -482,6 +482,23 @@ describe("ReinClient", () => {
     current.client.stop();
   });
 
+  it("keeps drafts on the client when the daemon predates prompt enhancement", async () => {
+    const { client, transports } = harness();
+    client.start();
+    await expect(
+      client.request({
+        type: "enhance_prompt",
+        prompt: "draft",
+        instructions: "Use bullets.",
+        harness: "claude_code",
+        model: "sonnet",
+        generator_id: null,
+      }),
+    ).rejects.toMatchObject({ proto: { code: "unsupported" } });
+    expect(transports[0]?.sent.some((frame) => frame.body.type === "enhance_prompt")).toBe(false);
+    client.stop();
+  });
+
   it("never sends a computer sign-in to a daemon that does not offer it", async () => {
     // What a daemon from before ADR-096 answers an unknown request variant:
     // the frame does not parse, so the error goes out on id 0, which no

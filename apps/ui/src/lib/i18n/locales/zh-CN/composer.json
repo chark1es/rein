@@ -7,6 +7,17 @@
     "unreachable": "无法连接 {{host}}。你的回复会在这里等待，连接恢复后发送。",
     "attachOffline": "附件需要连接到 {{host}}"
   },
+  "enhance": {
+    "label": "优化提示词",
+    "busy": "正在优化提示词…",
+    "undo": "撤销提示词优化",
+    "failed": "无法优化提示词。草稿未更改。",
+    "retry": "重试优化提示词",
+    "settings": "聊天设置",
+    "disconnected": "主机已断开连接。",
+    "empty": "模型返回了空提示词。",
+    "unchanged": "模型未修改提示词。"
+  },
   "send": {
     "sendLabel": "发送回复",
     "saveLabel": "保存排队的消息",

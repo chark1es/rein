@@ -288,6 +288,10 @@ connect_sign_in?: boolean,
  */
 thread_extras?: boolean, 
 /**
+ * Whether the daemon can rewrite unsent drafts with `EnhancePrompt`.
+ */
+prompt_enhancement?: boolean, 
+/**
  * Whether turns running when this daemon restarts continue
  * afterwards (ADR-117): the machine's **Continue threads after
  * restarts** setting. Present only from a daemon that keeps such
@@ -1204,7 +1208,11 @@ settings: TextGenerationSettings, } | { "type": "dictation_settings",
 /**
  * Current settings.
  */
-settings: DictationSettings, } | { "type": "transcription", 
+settings: DictationSettings, } | { "type": "prompt_enhanced", 
+/**
+ * The rewritten prompt.
+ */
+text: string, } | { "type": "transcription", 
 /**
  * What was said, trimmed. Empty when the recording held no speech.
  */

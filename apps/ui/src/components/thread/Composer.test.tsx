@@ -158,6 +158,7 @@ vi.mock("@/lib/store/appStore", () => ({
   consumeComposerRestore: mock.consumeComposerRestore,
   pushToast: mock.pushToast,
   getClient: () => ({ request: mock.request }),
+  threadTarget: () => ({ key: null, client: { request: mock.request } }),
 }));
 
 vi.mock("@/features/attachments/use-attachments", () => ({
@@ -476,6 +477,132 @@ afterEach(() => {
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
   delete (Element.prototype as unknown as Record<string, unknown>).scrollIntoView;
+});
+
+describe("Prompt enhancement", () => {
+  it("rewrites the draft using the current model and can undo without sending", async () => {
+    renderComposer();
+    const input = textarea();
+    const button = screen.getByRole("button", { name: "Enhance prompt" }) as HTMLButtonElement;
+    expect(button.disabled).toBe(true);
+    fireEvent.change(input, { target: { value: "fix it" } });
+    mock.request.mockResolvedValue({ type: "prompt_enhanced", text: "Fix this issue." });
+    fireEvent.click(button);
+    await waitFor(() => expect(input.value).toBe("Fix this issue."));
+    expect(mock.request).toHaveBeenCalledWith(
+      {
+        type: "enhance_prompt",
+        prompt: "fix it",
+        instructions: expect.stringContaining(`\n\n\${userinput}`),
+        harness: summary.harness,
+        model: summary.model,
+        generator_id: null,
+      },
+      { timeoutMs: 130_000 },
+    );
+    expect(readThreadDraft(HOST, THREAD)).toBe("Fix this issue.");
+    fireEvent.click(screen.getByRole("button", { name: "Undo prompt enhancement" }));
+    expect(input.value).toBe("fix it");
+    expect(readThreadDraft(HOST, THREAD)).toBe("fix it");
+    expect(mock.sendMessage).not.toHaveBeenCalled();
+  });
+
+  it("resolves a default selection to the model shown by the thread", async () => {
+    renderComposer({ model: "default", reported_model: "running-model" });
+    fireEvent.change(textarea(), { target: { value: "draft" } });
+    mock.request.mockResolvedValue({ type: "prompt_enhanced", text: "revised" });
+    fireEvent.click(screen.getByRole("button", { name: "Enhance prompt" }));
+    await waitFor(() => expect(textarea().value).toBe("revised"));
+    expect(mock.request).toHaveBeenCalledWith(
+      expect.objectContaining({ model: "running-model" }),
+      expect.anything(),
+    );
+  });
+
+  it("keeps a rewrite when the default model is detected during the request", async () => {
+    const view = renderComposer({ model: "default" });
+    let resolve!: (value: unknown) => void;
+    mock.request.mockImplementation(
+      () =>
+        new Promise((done) => {
+          resolve = done;
+        }),
+    );
+    fireEvent.change(textarea(), { target: { value: "draft" } });
+    fireEvent.click(screen.getByRole("button", { name: "Enhance prompt" }));
+    view.rerender(
+      <WorkspaceFilesContext.Provider value={fileLister}>
+        <Composer summary={{ ...summary, model: "default", reported_model: "detected" }} />
+      </WorkspaceFilesContext.Provider>,
+    );
+    await act(async () => resolve({ type: "prompt_enhanced", text: "revised" }));
+    expect(textarea().value).toBe("revised");
+  });
+
+  it("discards a late rewrite even if the draft was edited back to the same text", async () => {
+    renderComposer();
+    let resolve!: (value: unknown) => void;
+    mock.request.mockImplementation(
+      () =>
+        new Promise((done) => {
+          resolve = done;
+        }),
+    );
+    const input = textarea();
+    fireEvent.change(input, { target: { value: "old" } });
+    fireEvent.click(screen.getByRole("button", { name: "Enhance prompt" }));
+    expect(screen.getByRole("button", { name: "Enhancing prompt…" }).hasAttribute("disabled")).toBe(
+      true,
+    );
+    fireEvent.change(input, { target: { value: "new" } });
+    fireEvent.change(input, { target: { value: "old" } });
+    await act(async () => resolve({ type: "prompt_enhanced", text: "too late" }));
+    expect(input.value).toBe("old");
+    expect(readThreadDraft(HOST, THREAD)).toBe("old");
+  });
+
+  it("keeps the draft after an empty response and lets the user retry and undo", async () => {
+    renderComposer();
+    const draft = "keep this";
+    fireEvent.change(textarea(), { target: { value: draft } });
+    mock.request.mockResolvedValueOnce({ type: "prompt_enhanced", text: "  " });
+    fireEvent.click(screen.getByRole("button", { name: "Enhance prompt" }));
+    const retry = await screen.findByRole("button", { name: "Retry prompt enhancement" });
+    expect(textarea().value).toBe(draft);
+    expect(readThreadDraft(HOST, THREAD)).toBe(draft);
+    expect(mock.pushToast).toHaveBeenCalledWith(
+      expect.objectContaining({
+        variant: "error",
+        title: expect.stringContaining("draft is unchanged"),
+      }),
+    );
+    mock.request.mockResolvedValueOnce({ type: "prompt_enhanced", text: "Revised" });
+    fireEvent.click(retry);
+    await waitFor(() => expect(textarea().value).toBe("Revised"));
+    fireEvent.click(screen.getByRole("button", { name: "Undo prompt enhancement" }));
+    expect(textarea().value).toBe(draft);
+    expect(mock.sendMessage).not.toHaveBeenCalled();
+  });
+
+  it("keeps the original after a failed phone rewrite", async () => {
+    mock.state.ui.phone = true;
+    renderComposer();
+    mock.request.mockRejectedValue(new Error("model unavailable"));
+    fireEvent.change(textarea(), { target: { value: "keep this" } });
+    fireEvent.click(screen.getByRole("button", { name: "Enhance prompt" }));
+    await waitFor(() =>
+      expect(mock.pushToast).toHaveBeenCalledWith(
+        expect.objectContaining({
+          variant: "error",
+          description: "model unavailable",
+        }),
+      ),
+    );
+    expect(textarea().value).toBe("keep this");
+    expect(screen.getByRole("button", { name: "Retry prompt enhancement" })).toBeTruthy();
+    fireEvent.change(textarea(), { target: { value: "new draft" } });
+    expect(screen.getByRole("button", { name: "Enhance prompt" })).toBeTruthy();
+  });
 });
 
 describe("Composer drafts and history", () => {
