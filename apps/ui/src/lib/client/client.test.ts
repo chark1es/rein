@@ -727,6 +727,80 @@ describe("ReinClient", () => {
     }
   });
 
+  it("folds a release pushed while subscribing into that handshake's ready (ADR-138)", async () => {
+    vi.useFakeTimers();
+    try {
+      let answerSubscribe: Reply | null = null;
+      const offered: Array<string | undefined> = [];
+      const { client, transports } = harness(
+        (context) =>
+          new FakeTransport((frame, reply) => {
+            if (frame.body.type === "hello") {
+              reply({
+                type: "hello",
+                protocol_version: 1,
+                server_version: "2.5.0",
+                device_id: "dev_test",
+                daemon_machine_id: null,
+                local_host: "host_test",
+                hosts: [],
+                daemon_timezone: "UTC",
+                self_update: {
+                  method: "standalone",
+                  blocked: null,
+                  allowed: true,
+                  busy: false,
+                  not_applied_version: null,
+                  // The reconnect's hello still names the release.
+                  ...(context.attempt > 0 ? { available_version: "2.6.0" } : {}),
+                },
+              });
+              return true;
+            }
+            if (frame.body.type !== "subscribe") return false;
+            answerSubscribe = reply;
+            return true;
+          }),
+      );
+      const heard: Array<string | null> = [];
+      const stopHeard = client.onHostUpdateAvailable((version) => heard.push(version));
+      const stopReady = client.onReady((info) =>
+        offered.push(info.selfUpdate?.available_version),
+      );
+      client.start();
+      await vi.advanceTimersByTimeAsync(1);
+      expect(answerSubscribe).not.toBeNull();
+
+      // First connect: the feed answered while the subscribe was in flight.
+      transports[0]?.frame({ kind: "host_update_available", available_version: "2.6.0" });
+      (answerSubscribe as Reply | null)?.({ type: "subscribed", replay_through: 0 });
+      await settle();
+      expect(offered).toEqual(["2.6.0"]);
+      expect(heard).toEqual([]);
+
+      // After the ready, a push is heard as it comes.
+      transports[0]?.frame({ kind: "host_update_available", available_version: "2.6.1" });
+      expect(heard).toEqual(["2.6.1"]);
+
+      // Reconnect: the hello offers 2.6.0, then the release is withdrawn
+      // while the gap replays.
+      answerSubscribe = null;
+      transports[0]?.drop();
+      await vi.advanceTimersByTimeAsync(20);
+      expect(answerSubscribe).not.toBeNull();
+      transports[1]?.frame({ kind: "host_update_available", available_version: null });
+      (answerSubscribe as Reply | null)?.({ type: "subscribed", replay_through: 0 });
+      await settle();
+      expect(offered).toEqual(["2.6.0", undefined]);
+      expect(heard).toEqual(["2.6.1"]);
+      stopHeard();
+      stopReady();
+      client.stop();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("subscribes to every topic unless it is told which", async () => {
     const all = new FakeTransport();
     const everything = harness(() => all).client;

@@ -7,6 +7,7 @@ import type {
   HostUpdateEvent,
   ProtoErrorCode,
   ResponseBody,
+  SelfUpdate,
   ServerFrame,
   TerminalExitNotice,
   TransportStatus,
@@ -789,6 +790,20 @@ function withDeadline<T>(promise: Promise<T | null>, ms: number): Promise<T | nu
   });
 }
 
+/**
+ * A hello's `self_update` with the release a later push named instead
+ * (ADR-138); unchanged when no push came. A push that withdraws the release
+ * (`null`) leaves none.
+ */
+export function withAvailableVersion(
+  selfUpdate: SelfUpdate | null,
+  pushed: { version: string | null } | undefined,
+): SelfUpdate | null {
+  if (!selfUpdate || pushed === undefined) return selfUpdate;
+  const { available_version: _before, ...rest } = selfUpdate;
+  return pushed.version ? { ...rest, available_version: pushed.version } : rest;
+}
+
 /** The Network Information API's object, where the browser has one. */
 function networkInformation(): EventTarget | null {
   if (typeof navigator === "undefined") return null;
@@ -812,6 +827,14 @@ export class ReinClient {
   private readonly hostUpdateListeners = new Set<(event: HostUpdateEvent) => void>();
   private readonly harnessListeners = new Set<(event: HarnessUpdateEvent) => void>();
   private readonly availableListeners = new Set<(version: string | null) => void>();
+  /**
+   * Between a hello and the ready it leads to (the subscribe and its replay
+   * run in between), an availability push is held here instead of heard
+   * (ADR-138): the ready carries it, so no listener hears a push that the
+   * older hello then overrides. `undefined` while no push came.
+   */
+  private heldAvailable: { version: string | null } | undefined;
+  private holdingAvailable = false;
   private readonly pending = new Map<number, Pending>();
   /** The server frame being joined from chunks, if any. */
   private receivedChunk: { index: number; text: string } | null = null;
@@ -1473,6 +1496,9 @@ export class ReinClient {
       if (hello.type !== "hello") {
         throw new ReinRequestError(clientProto("internal", "helloUnexpected"));
       }
+      // Pushes from here on belong to this hello's ready, until it is sent.
+      this.holdingAvailable = true;
+      this.heldAvailable = undefined;
       this.accountLimitsSupported = hello.account_limits ?? false;
       this.usagePricesSupported = hello.usage_prices ?? false;
       this.usageHiddenModelsSupported = hello.usage_hidden_models ?? false;
@@ -1589,7 +1615,7 @@ export class ReinClient {
         // Unknown until the daemon measured two days, and from an older one.
         alwaysOn: hello.always_on ?? null,
         serverVersion: hello.server_version,
-        selfUpdate: hello.self_update ?? null,
+        selfUpdate: withAvailableVersion(hello.self_update ?? null, this.heldAvailable),
         deviceId: hello.device_id,
         // A daemon older than this field answers without it, and a signed-out
         // daemon has no machine to name.
@@ -1600,8 +1626,12 @@ export class ReinClient {
         followedThreads,
         daemonBootId: hello.daemon_boot_id ?? null,
       };
+      this.holdingAvailable = false;
+      this.heldAvailable = undefined;
       for (const listener of this.readyListeners) listener(ready);
     } catch (error) {
+      this.holdingAvailable = false;
+      this.heldAvailable = undefined;
       const proto = error instanceof ReinRequestError ? error.proto : null;
       // A refused credential or a daemon that does not speak this protocol
       // will refuse again: wait for the person instead of retrying.
@@ -1843,6 +1873,11 @@ export class ReinClient {
     // The release this machine offers changed after its hello (ADR-138); a
     // reconnect's hello says it again, so nothing is replayed.
     if (frame.kind === "host_update_available") {
+      // The ready on its way says it, with whatever the hello said before.
+      if (this.holdingAvailable) {
+        this.heldAvailable = { version: frame.available_version };
+        return;
+      }
       for (const listener of this.availableListeners) listener(frame.available_version);
       return;
     }

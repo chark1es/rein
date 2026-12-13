@@ -37,7 +37,7 @@ import type {
 } from "@/gen";
 import { isTurnRunning } from "@/lib/agent";
 import type { ReinClient } from "@/lib/client/client";
-import { neverDispatched, outcomeUnknown } from "@/lib/client/client";
+import { neverDispatched, outcomeUnknown, withAvailableVersion } from "@/lib/client/client";
 import { createClientFromEnv, readBootConfig } from "@/lib/client/config";
 import { clientProto, clientSource, toProtoError } from "@/lib/client/errors";
 import { setFrameFront, setFrameMachine } from "@/lib/client/frames";
@@ -2095,11 +2095,8 @@ function wireClient(app: ReinClient): void {
   // The daemon learnt of a release after its hello (ADR-138): what that
   // computer can update to is kept current, wherever it is.
   app.onHostUpdateAvailable((version) => {
-    const next = (selfUpdate: SelfUpdate | null): SelfUpdate | null => {
-      if (!selfUpdate) return selfUpdate;
-      const { available_version: _before, ...rest } = selfUpdate;
-      return version ? { ...rest, available_version: version } : rest;
-    };
+    const next = (selfUpdate: SelfUpdate | null): SelfUpdate | null =>
+      withAvailableVersion(selfUpdate, { version });
     const at = Date.now();
     if (app !== client) {
       patchBackground(app, (slice) =>
