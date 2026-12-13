@@ -41,9 +41,9 @@ import {
 } from "@/lib/store/appStore";
 import { LOCAL_MACHINE, type MachineKey, machineIdOf, machineKeyFor } from "@/lib/store/machines";
 import { readActiveRemote, rememberRemote, remoteDescriptor } from "./active";
+import { machineTrusted, type TrustInput } from "./machineReach";
 import { remoteDescriptorFor, remoteStore, remoteUsesFixtures } from "./remoteStore";
 import { onRemovedMachinesChange, removedMachines } from "./removedMachines";
-import { machineTrusted, type TrustInput } from "./machineReach";
 
 /** What the rules read. */
 export type WantedInput = TrustInput & {

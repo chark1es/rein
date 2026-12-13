@@ -95,6 +95,7 @@ vi.mock("@/features/updates/appUpdateStore", () => ({
 }));
 
 import { type HostSession, type SessionPurpose, setSessionOpenerForTests } from "./hostSessions";
+import { skipReason } from "./hostUpdateLogic";
 import {
   answerConfirmation,
   fleet,
@@ -109,7 +110,6 @@ import {
   updateAllPlan,
   updateMachine,
 } from "./hostUpdateStore";
-import { skipReason } from "./hostUpdateLogic";
 import { confirmText, confirmTitle } from "./hostUpdateText";
 
 const updatable: SelfUpdate = {
@@ -739,7 +739,11 @@ describe("updating machines", () => {
     const stray = new FakeMachine("stray", "2.1.0");
     const viewer = new FakeMachine("viewer", "2.0.0");
     viewer.ready = () =>
-      Promise.resolve({ ...ready("2.0.0"), selfUpdate: { ...updatable, allowed: false } });
+      Promise.resolve({
+        ...ready("2.0.0"),
+        continueAfterRestart: null,
+        selfUpdate: { ...updatable, allowed: false },
+      });
     fleetOf(atlas, orion, stray, viewer);
     // The allowlist was begun with Atlas and the viewer; Orion joined later,
     // linked and vouched for by the account (ADR-097). The stray one is

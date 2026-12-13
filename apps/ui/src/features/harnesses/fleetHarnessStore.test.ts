@@ -25,7 +25,8 @@ const remote = vi.hoisted(() => ({
   verified: {
     deviceId: "dev_phone",
     machines: new Proxy({} as Record<string, string>, {
-      get: (_target, id) => (typeof id === "string" && !remote.unpaired.has(id) ? "key" : undefined),
+      get: (_target, id) =>
+        typeof id === "string" && !remote.unpaired.has(id) ? "key" : undefined,
     }),
   },
 }));

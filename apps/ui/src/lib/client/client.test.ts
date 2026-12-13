@@ -764,9 +764,7 @@ describe("ReinClient", () => {
       );
       const heard: Array<string | null> = [];
       const stopHeard = client.onHostUpdateAvailable((version) => heard.push(version));
-      const stopReady = client.onReady((info) =>
-        offered.push(info.selfUpdate?.available_version),
-      );
+      const stopReady = client.onReady((info) => offered.push(info.selfUpdate?.available_version));
       client.start();
       await vi.advanceTimersByTimeAsync(1);
       expect(answerSubscribe).not.toBeNull();

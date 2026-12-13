@@ -14,7 +14,12 @@
  */
 import type { MachineSummary } from "@/gen";
 import { machineEnabled } from "@/lib/host-switch";
-import { getRemoteState, machineLink, remoteDescriptorFor, remoteUsesFixtures } from "./remoteStore";
+import {
+  getRemoteState,
+  machineLink,
+  remoteDescriptorFor,
+  remoteUsesFixtures,
+} from "./remoteStore";
 import { isVerified, type VerifiedMachines } from "./verified";
 
 /** What the trust rule reads. */
@@ -37,8 +42,7 @@ export function machineTrusted(input: TrustInput, machine: MachineSummary): bool
   const key = input.keyOf(machine.id);
   if (key === null) return false;
   return (
-    machine.account_trusted === true ||
-    isVerified(input.verified, input.deviceId, machine.id, key)
+    machine.account_trusted === true || isVerified(input.verified, input.deviceId, machine.id, key)
   );
 }
 
