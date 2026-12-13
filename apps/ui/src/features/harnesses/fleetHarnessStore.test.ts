@@ -461,6 +461,25 @@ describe("which machines are asked", () => {
     expect(machine("orion")).toBeUndefined();
   });
 
+  it("opens every machine again when the page mounts, unmounts and mounts at once", async () => {
+    // React StrictMode in development: effect, cleanup, effect.
+    const orion = new FakeHost([row("codex")]);
+    const vega = new FakeHost([row("opencode")]);
+    account(null, [
+      [summary("orion"), orion],
+      [summary("vega"), vega],
+    ]);
+    const first = watchProviders();
+    first();
+    release = watchProviders();
+    await ready("orion", "vega");
+    expect(opened).toEqual(["orion:providers", "vega:providers"]);
+    expect(everywherePlan()).toMatchObject({ count: 2, checking: false });
+    release();
+    release = null;
+    expect(orion.closed && vega.closed).toBe(true);
+  });
+
   it("closes the session of a machine that went offline", async () => {
     const orion = new FakeHost([row("codex")]);
     account(null, [[summary("orion"), orion]]);

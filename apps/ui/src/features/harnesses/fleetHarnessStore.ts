@@ -227,8 +227,14 @@ function wantedKind(key: string): "borrowed" | "side" | null {
 
 /** Every machine's controller, by machine id (`THIS_MACHINE` for the front off-account). */
 const controllers = new Map<string, Controller>();
-/** Machines whose side session is being opened. */
-const starting = new Set<string>();
+/**
+ * Machines whose side session is being opened (the opener loads late), each
+ * with the number of its open. The last page leaving or the account's
+ * teardown cancels them all; an open that finds its number gone stops, and
+ * the next mount starts afresh.
+ */
+const starting = new Map<string, number>();
+let opens = 0;
 /** Pages watching; controllers start for them and stay while at least one does. */
 let watchers = 0;
 
@@ -759,22 +765,23 @@ async function startController(key: string, kind: "borrowed" | "side"): Promise<
   if (!machine) return;
   // Shown as checking at once; the opener may load late.
   setEntry(key, { ...blank(false), ...pickRun(previous) });
-  starting.add(key);
+  opens += 1;
+  const open = opens;
+  starting.set(key, open);
   let opener: Awaited<ReturnType<typeof sessionOpener>>;
   try {
     opener = await sessionOpener();
-  } finally {
-    starting.delete(key);
-  }
-  // A teardown, the page closing or another start came first.
-  if (
-    watchers === 0 ||
-    controllers.has(key) ||
-    wantedKind(key) !== "side" ||
-    !state.machines[key]
-  ) {
+  } catch {
+    if (starting.get(key) === open) starting.delete(key);
+    if (state.machines[key]) setEntry(key, { ...state.machines[key], phase: "unreachable" });
     return;
   }
+  // Cancelled (the last page left, a teardown) or replaced by a newer open.
+  if (starting.get(key) !== open) return;
+  starting.delete(key);
+  // The page closed, another start came first, or the machine changed.
+  if (watchers === 0 || controllers.has(key) || wantedKind(key) !== "side") return;
+  if (!state.machines[key]) setEntry(key, { ...blank(false), ...pickRun(previous) });
   const session = opener.open(key, "providers");
   if (!session) {
     setEntry(key, { ...(state.machines[key] ?? blank(false)), phase: "unreachable" });
@@ -826,6 +833,8 @@ export function watchProviders(): () => void {
     released = true;
     watchers -= 1;
     if (watchers > 0) return;
+    // Opens still waiting for the opener are cancelled; the next page starts its own.
+    starting.clear();
     for (const controller of [...controllers.values()]) releaseIfIdle(controller);
     for (const key of Object.keys(state.machines)) {
       if (!controllers.has(key)) dropEntry(key);

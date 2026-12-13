@@ -10175,7 +10175,10 @@ install queue. Nothing in a run looks up "the current client" later:
 all, an interruption by a reconnect or a connection that stopped) goes through `releaseIfIdle`, which closes a controller that is idle and
 that no page needs, or whose machine now wants the other kind of connection; an open page then
 starts the right one. Closing the page closes idle controllers; busy ones close once their run
-ends. Leaving the account (sign-out or account deletion) runs `onAccountTeardown` hooks before the
+ends. A side session still waiting for its opener (which loads lazily) is numbered; the last page
+leaving cancels every waiting open, an open whose number is gone stops, and the next mount starts
+afresh, so a page that mounts, unmounts and mounts again at once (React StrictMode in
+development) opens every machine. Leaving the account (sign-out or account deletion) runs `onAccountTeardown` hooks before the
 app reconnects: every controller's queue stops and every side session closes (`closeSideSessions`
 covers probe and update sessions too), whether or not a page is open.
 
