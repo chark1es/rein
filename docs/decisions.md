@@ -10124,7 +10124,9 @@ It is set only when that release is newer than the running daemon. Where it come
   A remote preparation installs only the release the desktop advertises: when a newer release
   than the downloaded one is offered (its download failed), it downloads that one again within
   the existing three-download limit and otherwise fails with "did not download", never reporting
-  the older download ready. The older installer stays for a local "Restart to update".
+  the older download ready. When that download can't start yet (a later failed check cleared the
+  download error), it waits for a check or download in flight or checks again within the
+  two-check limit, then fails. The older installer stays for a local "Restart to update".
 
 **A release found later reaches clients that are already connected.** Whenever what a machine
 offers changes (its cached check ends, a preparation reads the feed, the desktop app says so, the
