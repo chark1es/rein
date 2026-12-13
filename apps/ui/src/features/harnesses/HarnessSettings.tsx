@@ -1019,6 +1019,13 @@ export function HarnessSettings() {
   const [editing, setEditing] = useState<AcpAgent | "new" | null>(null);
   const connection = useApp((state) => state.connection.status);
   const { active, others, key } = useOtherMachines();
+  // Another machine came to the front: an open editor was for the last
+  // one's agents, so it closes (its list is read again from the new one).
+  const [editingOn, setEditingOn] = useState(key);
+  if (editingOn !== key) {
+    setEditingOn(key);
+    setEditing(null);
+  }
   // The machine in front reads, renders and plans from its controller's
   // list, like every other machine (ADR-138).
   const front = useFleetProviders((state) => state.machines[key]);

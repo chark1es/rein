@@ -566,6 +566,31 @@ describe("harnesses on every machine (ADR-138)", () => {
     expect(load).toHaveBeenCalledWith("atlas");
   });
 
+  it("closes an open ACP agent editor when another machine comes to the front", async () => {
+    remote.state = { machines: [machine("atlas"), machine("orion")], activeMachineId: "atlas" };
+    app.state = { ...app.state, focus: "machine:atlas" };
+    fleet.state = {
+      machines: { atlas: entry(), orion: other() },
+      everywhere: false,
+    };
+    try {
+      const { rerender } = render(<HarnessSettings />);
+      fireEvent.click(await screen.findByRole("button", { name: /Add ACP agent/ }));
+      expect(await screen.findByLabelText("Environment name 1")).toBeTruthy();
+      remote.state = { ...remote.state, activeMachineId: "orion" };
+      app.state = { ...app.state, focus: "machine:orion" };
+      fleet.state = {
+        machines: { atlas: other(), orion: entry() },
+        everywhere: false,
+      };
+      rerender(<HarnessSettings />);
+      expect(screen.queryByLabelText("Environment name 1")).toBeNull();
+      expect(screen.getByRole("heading", { name: "Local ACP agents on orion" })).toBeTruthy();
+    } finally {
+      app.state = { ...app.state, focus: null };
+    }
+  });
+
   it("always offers Check again on a front that could not be reached", () => {
     remote.state = { machines: [machine("atlas"), machine("orion")], activeMachineId: "atlas" };
     fleet.state = {

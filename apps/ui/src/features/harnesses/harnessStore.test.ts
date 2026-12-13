@@ -3,20 +3,37 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { HarnessVersionInfo } from "@/gen";
 import { ReinRequestError } from "@/lib/client/errors";
 
-const { request } = vi.hoisted(() => ({ request: vi.fn() }));
+const { request, front } = vi.hoisted(() => {
+  const request = vi.fn();
+  return {
+    request,
+    /** The client in front, and who hears when another comes. */
+    front: {
+      current: { request } as { request: typeof request },
+      changes: new Set<() => void>(),
+    },
+  };
+});
 
 vi.mock("@/lib/store/appStore", () => ({
-  getClient: () => ({ request }),
-  onClientChange: () => () => undefined,
+  getClient: () => front.current,
+  onClientChange: (listener: () => void) => {
+    front.changes.add(listener);
+    return () => front.changes.delete(listener);
+  },
   useApp: () => undefined,
 }));
 
+import type { AcpAgent } from "@/gen";
 import {
   applyHarnessEvent,
+  ensureHarnessEvents,
   getHarnessState,
   harnessUpdateCount,
+  loadAcpAgents,
   loadHarnessVersions,
   probeAcpAgent,
+  removeAcpAgent,
   resetHarnessStoreForTests,
   setFinishFollowed,
   updateAcpAgent,
@@ -38,6 +55,7 @@ describe("harness versions store", () => {
   beforeEach(() => {
     resetHarnessStoreForTests();
     request.mockReset();
+    front.current = { request };
   });
 
   it("loads rows and counts the ones with an update", async () => {
@@ -240,5 +258,66 @@ describe("harness versions store", () => {
       working_dir: { kind: "thread_workspace" },
     });
     expect(getHarnessState().probes.demo).toBeUndefined();
+  });
+
+  it("reads the ACP agents of the computer that comes to the front, and drops the last one's late replies", async () => {
+    const agent = (id: string, name: string): AcpAgent => ({
+      id,
+      name,
+      command: "agent",
+      env: {},
+      working_dir: { kind: "thread_workspace" },
+      installed: true,
+      models: [],
+      modes: [],
+      efforts: [],
+    });
+    const atlas = vi.fn();
+    const orion = vi.fn();
+    front.current = { request: atlas };
+    ensureHarnessEvents();
+    atlas.mockResolvedValueOnce({ type: "acp_agents", agents: [agent("shared", "Atlas agent")] });
+    await loadAcpAgents();
+    expect(getHarnessState().agents.map((entry) => entry.name)).toEqual(["Atlas agent"]);
+
+    // A probe on Atlas is still running when Orion comes to the front.
+    let finishProbe: (value: unknown) => void = () => undefined;
+    atlas.mockReturnValueOnce(
+      new Promise((resolve) => {
+        finishProbe = resolve;
+      }),
+    );
+    const probe = probeAcpAgent("shared");
+    let finishList: (value: unknown) => void = () => undefined;
+    orion.mockReturnValueOnce(
+      new Promise((resolve) => {
+        finishList = resolve;
+      }),
+    );
+    front.current = { request: orion };
+    for (const listener of [...front.changes]) listener();
+    // Atlas's agents are gone at once, never shown under Orion's name.
+    expect(getHarnessState().agents).toEqual([]);
+    expect(getHarnessState().agentsLoaded).toBe(false);
+    expect(getHarnessState().probing).toEqual({});
+
+    // Atlas's late probe answer is dropped.
+    finishProbe({
+      type: "acp_agent_probe",
+      probe: { id: "shared", installed: true, models: [{ id: "atlas", name: "Atlas" }], modes: [] },
+    });
+    await probe;
+    expect(getHarnessState().probes).toEqual({});
+
+    finishList({ type: "acp_agents", agents: [agent("shared", "Orion agent")] });
+    await vi.waitFor(() => expect(getHarnessState().agentsLoaded).toBe(true));
+    expect(getHarnessState().agents.map((entry) => entry.name)).toEqual(["Orion agent"]);
+
+    // Remove goes to the computer whose list it is.
+    orion.mockResolvedValueOnce({ type: "ack" });
+    orion.mockResolvedValueOnce({ type: "acp_agents", agents: [] });
+    await removeAcpAgent("shared");
+    expect(orion).toHaveBeenCalledWith({ type: "remove_acp_agent", id: "shared" });
+    expect(atlas).not.toHaveBeenCalledWith({ type: "remove_acp_agent", id: "shared" });
   });
 });
