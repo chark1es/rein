@@ -906,14 +906,17 @@
     "logLead": "直近のアップデートの出力です。",
     "logEmpty": "まだ出力はありません。",
     "failed": "失敗",
+    "interrupted": "接続が切れたため、この更新を追跡できませんでした。もう一度確認して結果を見てください。",
     "machines": {
       "connected": "接続中",
       "every": "すべてのマシン",
+      "checking": "各マシンを確認しています…",
       "everyUpdates_other": "{{machines}} に {{count, number}} 件の Harness 更新があります。",
       "everyCurrent": "rein が接続できるマシンに更新できるものはありません。",
       "updateEverywhere": "すべての Harness を更新",
       "unreachable": "このマシンに接続できませんでした。",
       "needsAdmin": "このデバイスは {{name}} のバージョンを読み取れますが、更新はできません。更新にはそのマシンの管理者アクセスが必要です。",
+      "needsAdminHere": "このデバイスはここでバージョンを確認できますが、更新はできません。更新にはこのマシンの管理者権限が必要です。",
       "stale": "バージョンを再取得できませんでした: {{error}}",
       "skip": {
         "turnedOff": "このアカウントでオフになっています。",

@@ -32,6 +32,7 @@ const app = vi.hoisted(() => ({
 }));
 
 vi.mock("@/features/remote/remoteStore", () => ({
+  onAccountTeardown: () => () => undefined,
   getRemoteState: () => remote,
   machineVerified: () => "unknown",
   remoteUsesFixtures: () => false,

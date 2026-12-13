@@ -916,15 +916,18 @@
     "logLead": "Output from the last update.",
     "logEmpty": "No output yet.",
     "failed": "Failed",
+    "interrupted": "Lost track of this update when the connection dropped. Check again to see how it went.",
     "machines": {
       "connected": "Connected",
       "every": "All machines",
+      "checking": "Checking each machine…",
       "everyUpdates_one": "{{count, number}} harness update on {{machines}}.",
       "everyUpdates_other": "{{count, number}} harness updates on {{machines}}.",
       "everyCurrent": "Nothing rein can update on the machines it reaches.",
       "updateEverywhere": "Update all harnesses",
       "unreachable": "Couldn’t reach this machine.",
       "needsAdmin": "This device can read versions on {{name}} but not update them. Updating needs admin access there.",
+      "needsAdminHere": "This device can read versions here but not update them. Updating needs admin access on this machine.",
       "stale": "Couldn’t read the versions again: {{error}}",
       "skip": {
         "turnedOff": "Turned off on this account.",

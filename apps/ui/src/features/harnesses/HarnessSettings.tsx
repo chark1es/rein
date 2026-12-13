@@ -49,6 +49,8 @@ import {
 import { CopyCommand } from "./CopyCommand";
 import {
   everywherePlan,
+  frontKey,
+  frontMachineId,
   loadMachine,
   providersSignature,
   providersSkip,
@@ -70,8 +72,6 @@ import {
   probeAcpAgent,
   removeAcpAgent,
   updateAcpAgent,
-  updateAllHarnesses,
-  updateHarness,
   useAcpAgents,
   useHarnesses,
   useHarnessVersions,
@@ -228,11 +228,13 @@ function UpdateLogDialog({
       <DialogContent size="lg">
         <DialogHeader>
           <DialogTitle>{t("harnesses.logTitle", { harness: name })}</DialogTitle>
-          <DialogDescription className={cn(result && !result.ok && "text-destructive")}>
+          <DialogDescription
+            className={cn(result && !result.ok && !result.interrupted && "text-destructive")}
+          >
             {updating
               ? t("harnesses.updating")
               : result
-                ? result.ok
+                ? result.ok || result.interrupted
                   ? result.message
                   : `${t("harnesses.failed")} · ${result.message}`
                 : t("harnesses.logLead")}
@@ -277,6 +279,14 @@ function RowStatus({ row, source }: { row: HarnessVersionInfo; source: RowSource
     return (
       <div className="s" role="status">
         {last ? t("harnesses.updatingLine", { line: last }) : t("harnesses.updating")}
+      </div>
+    );
+  }
+  if (result?.interrupted) {
+    // Not a failure: the end was not heard. The row below says where it is.
+    return (
+      <div className="s" role="status">
+        {result.message}
       </div>
     );
   }
@@ -330,28 +340,6 @@ export function HarnessRow({ row, source }: { row: HarnessVersionInfo; source: R
       </div>
       <UpdateLogDialog kind={kind} source={source} open={logOpen} onOpenChange={setLogOpen} />
     </div>
-  );
-}
-
-/** A row of the connected machine, read from `harnessStore`. */
-function LocalHarnessRow({ row }: { row: HarnessVersionInfo }) {
-  const kind = row.harness;
-  const updating = useHarnesses((state) => state.updating[kind] === true);
-  const output = useHarnesses((state) => state.output[kind]);
-  const result = useHarnesses((state) => state.results[kind]);
-  const online = useApp((state) => state.connection.status) === "online";
-  return (
-    <HarnessRow
-      row={row}
-      source={{
-        updating,
-        output,
-        result,
-        allowed: true,
-        online,
-        update: () => void updateHarness(kind),
-      }}
-    />
   );
 }
 
@@ -793,20 +781,21 @@ function UpdateAllButton({
   );
 }
 
-/** A row of another machine, read from its own session (ADR-138). */
-function MachineHarnessRow({
-  machineId,
-  row,
-  allowed,
-}: {
-  machineId: string;
-  row: HarnessVersionInfo;
-  allowed: boolean;
-}) {
+/**
+ * A row of one machine, its run read from that machine's controller
+ * (ADR-138): the one in front over the app's own connection, any other over
+ * a session of its own. Update now waits while that connection reconnects,
+ * and stays off where this device may not update.
+ */
+function MachineHarnessRow({ machineKey, row }: { machineKey: string; row: HarnessVersionInfo }) {
   const kind = row.harness;
-  const updating = useFleetProviders((state) => state.machines[machineId]?.updating[kind] === true);
-  const output = useFleetProviders((state) => state.machines[machineId]?.output[kind]);
-  const result = useFleetProviders((state) => state.machines[machineId]?.results[kind]);
+  const updating = useFleetProviders(
+    (state) => state.machines[machineKey]?.updating[kind] === true,
+  );
+  const output = useFleetProviders((state) => state.machines[machineKey]?.output[kind]);
+  const result = useFleetProviders((state) => state.machines[machineKey]?.results[kind]);
+  const allowed = useFleetProviders((state) => state.machines[machineKey]?.canUpdate !== false);
+  const online = useFleetProviders((state) => state.machines[machineKey]?.online === true);
   return (
     <HarnessRow
       row={row}
@@ -815,8 +804,8 @@ function MachineHarnessRow({
         output,
         result,
         allowed,
-        online: true,
-        update: () => void updateMachineHarness(machineId, kind),
+        online,
+        update: () => void updateMachineHarness(machineKey, kind),
       }}
     />
   );
@@ -872,12 +861,7 @@ function OtherMachineGroup({ machine }: { machine: MachineSummary }) {
           <p className="desc">{t("harnesses.machines.stale", { error: entry.error })}</p>
         ) : null}
         {entry.rows.map((row) => (
-          <MachineHarnessRow
-            key={row.harness}
-            machineId={machine.id}
-            row={row}
-            allowed={entry.canUpdate !== false}
-          />
+          <MachineHarnessRow key={row.harness} machineKey={machine.id} row={row} />
         ))}
       </>
     );
@@ -892,7 +876,7 @@ function OtherMachineGroup({ machine }: { machine: MachineSummary }) {
             <UpdateAllButton
               updatable={updatable}
               running={entry.updatingAll}
-              disabled={false}
+              disabled={!entry.online}
               onClick={() => void updateAllOnMachine(machine.id)}
             />
             <RefreshButton
@@ -913,37 +897,37 @@ function OtherMachineGroup({ machine }: { machine: MachineSummary }) {
  * "All machines": how many provider updates rein can run across every
  * machine it reaches, and one button that runs them all.
  */
-function EveryMachineField() {
+function EveryMachineField({ frontName }: { frontName: string | null }) {
   const { t } = useTranslation(["settings", "common"]);
   const everywhere = useFleetProviders((state) => state.everywhere);
   const fleetMachines = useFleetProviders((state) => state.machines);
-  const rows = useHarnesses((state) => state.rows);
-  const connection = useApp((state) => state.connection.status);
   const machines = useRemote((state) => state.machines);
   // biome-ignore lint/correctness/useExhaustiveDependencies: the plan reads these stores; they say when to read it again.
-  const plan = useMemo(() => everywherePlan(), [fleetMachines, rows, connection]);
+  const plan = useMemo(() => everywherePlan(), [fleetMachines, machines]);
   const names = plan.machineIds.map(
-    (id) => machines.find((machine) => machine.id === id)?.name ?? id,
+    (id) => machines.find((machine) => machine.id === id)?.name ?? frontName ?? id,
   );
   return (
     <div className="q-field">
       <div className="lab">
         <div className="t">{t("harnesses.machines.every")}</div>
-        <div className="s">
-          {plan.count > 0
-            ? t("harnesses.machines.everyUpdates", {
-                count: plan.count,
-                machines: formatList(names, "conjunction", "long"),
-              })
-            : t("harnesses.machines.everyCurrent")}
+        <div className="s" role="status">
+          {plan.checking
+            ? t("harnesses.machines.checking")
+            : plan.count > 0
+              ? t("harnesses.machines.everyUpdates", {
+                  count: plan.count,
+                  machines: formatList(names, "conjunction", "long"),
+                })
+              : t("harnesses.machines.everyCurrent")}
         </div>
       </div>
       <div className="ctl">
-        {plan.count > 0 || everywhere ? (
+        {plan.count > 0 || everywhere || plan.checking ? (
           <button
             type="button"
             className="q-btn secondary"
-            disabled={everywhere || plan.count === 0}
+            disabled={everywhere || plan.checking || plan.count === 0}
             onClick={() => void updateEverywhere()}
           >
             {everywhere ? t("harnesses.updating") : t("harnesses.machines.updateEverywhere")}
@@ -955,26 +939,34 @@ function EveryMachineField() {
 }
 
 /**
- * The other machines on the account, with a session open to each reachable
- * one while this page is open (ADR-138). `active` is the connected machine's
- * entry, when the account lists it.
+ * The machines on the account, with a controller for each reachable one
+ * while this page is open (ADR-138). `active` is the machine in front, when
+ * the account lists it: over loopback on a desktop that is its own daemon,
+ * which its hello names, so it is never listed a second time.
  */
-function useOtherMachines(): { active: MachineSummary | null; others: MachineSummary[] } {
+function useOtherMachines(): {
+  active: MachineSummary | null;
+  others: MachineSummary[];
+  key: string;
+} {
   const machines = useRemote((state) => state.machines);
   const activeId = useRemote((state) => state.activeMachineId);
+  const frontId = useApp((state) => frontMachineId(state));
+  const key = useApp((state) => frontKey(state));
   useEffect(() => watchProviders(), []);
-  // biome-ignore lint/correctness/useExhaustiveDependencies: these decide which machines a session goes to.
-  const signature = useMemo(() => providersSignature(machines), [machines, activeId]);
-  // biome-ignore lint/correctness/useExhaustiveDependencies: a machine that came, went or changed connection opens or closes its session.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: these decide which machines a controller goes to.
+  const signature = useMemo(() => providersSignature(machines), [machines, activeId, frontId]);
+  // biome-ignore lint/correctness/useExhaustiveDependencies: a machine that came, went or changed connection opens or closes its controller.
   useEffect(() => {
     syncProviderSessions();
   }, [signature, machines]);
   return useMemo(
     () => ({
-      active: machines.find((machine) => machine.id === activeId) ?? null,
-      others: machines.filter((machine) => machine.id !== activeId),
+      active: machines.find((machine) => machine.id === frontId) ?? null,
+      others: machines.filter((machine) => machine.id !== frontId),
+      key,
     }),
-    [machines, activeId],
+    [machines, frontId, key],
   );
 }
 
@@ -987,8 +979,6 @@ export function HarnessSettings() {
   useHarnessVersions();
   useAcpAgents();
   const rows = useHarnesses((state) => state.rows);
-  const updatingAll = useHarnesses((state) => state.updatingAll);
-  const updatable = rows.filter(harnessUpdatable).map((row) => row.harness);
   const loaded = useHarnesses((state) => state.loaded);
   const loading = useHarnesses((state) => state.loading);
   const error = useHarnesses((state) => state.error);
@@ -997,7 +987,13 @@ export function HarnessSettings() {
   const agentsError = useHarnesses((state) => state.agentsError);
   const [editing, setEditing] = useState<AcpAgent | "new" | null>(null);
   const connection = useApp((state) => state.connection.status);
-  const { active, others } = useOtherMachines();
+  const { active, others, key } = useOtherMachines();
+  const front = useFleetProviders((state) => state.machines[key]);
+  const frontOnline = front?.online ?? connection === "online";
+  const updatable =
+    front?.canUpdate === false || !frontOnline
+      ? []
+      : rows.filter(harnessUpdatable).map((row) => row.harness);
   const many = others.length > 0;
 
   return (
@@ -1006,7 +1002,7 @@ export function HarnessSettings() {
       <p className="lead">{many ? t("harnesses.leadMachines") : t("harnesses.lead")}</p>
       {many ? (
         <div className="q-group">
-          <EveryMachineField />
+          <EveryMachineField frontName={active?.name ?? null} />
         </div>
       ) : null}
       <section className="q-group" aria-label={many && active ? active.name : undefined}>
@@ -1020,9 +1016,9 @@ export function HarnessSettings() {
           <div className="q-harness-head">
             <UpdateAllButton
               updatable={updatable}
-              running={updatingAll}
-              disabled={connection !== "online"}
-              onClick={() => void updateAllHarnesses(updatable)}
+              running={front?.updatingAll === true}
+              disabled={!frontOnline}
+              onClick={() => void updateAllOnMachine(key)}
             />
             <RefreshButton
               variant="ghost"
@@ -1032,6 +1028,13 @@ export function HarnessSettings() {
             />
           </div>
         </div>
+        {front?.canUpdate === false ? (
+          <p className="desc">
+            {active
+              ? t("harnesses.machines.needsAdmin", { name: active.name })
+              : t("harnesses.machines.needsAdminHere")}
+          </p>
+        ) : null}
         {!loaded ? (
           <LoadingState label={t("common:loading")}>
             <SkeletonFields rows={4} />
@@ -1039,7 +1042,7 @@ export function HarnessSettings() {
         ) : error ? (
           <p className="q-muted">{error.message}</p>
         ) : (
-          rows.map((row) => <LocalHarnessRow key={row.harness} row={row} />)
+          rows.map((row) => <MachineHarnessRow key={row.harness} machineKey={key} row={row} />)
         )}
       </section>
 

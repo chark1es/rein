@@ -19,8 +19,6 @@ import {
   probeAcpAgent,
   resetHarnessStoreForTests,
   updateAcpAgent,
-  updateAllHarnesses,
-  updateHarness,
 } from "./harnessStore";
 
 function row(overrides: Partial<HarnessVersionInfo> = {}): HarnessVersionInfo {
@@ -64,15 +62,12 @@ describe("harness versions store", () => {
     expect(getHarnessState().rows).toEqual([]);
   });
 
-  it("streams output, then records the result and re-reads the versions", async () => {
-    request.mockResolvedValueOnce({ type: "ack" });
-    await updateHarness("codex");
-    expect(getHarnessState().updating.codex).toBe(true);
-
+  it("re-reads the versions when an update on the computer in front finishes", async () => {
+    request.mockResolvedValueOnce({ type: "harness_versions", harnesses: [row()] });
+    await loadHarnessVersions();
+    // Output belongs to the run in Settings → Harnesses (ADR-138), not here.
     applyHarnessEvent({ type: "output", harness: "codex", stream: "stdout", line: "added 1" });
-    applyHarnessEvent({ type: "output", harness: "codex", stream: "stderr", line: "warn" });
-    expect(getHarnessState().output.codex).toEqual(["added 1", "warn"]);
-
+    expect(request).toHaveBeenCalledTimes(1);
     request.mockResolvedValueOnce({
       type: "harness_versions",
       harnesses: [row({ installed: "0.169.0", update_available: false })],
@@ -85,92 +80,8 @@ describe("harness versions store", () => {
       from_version: "0.168.0",
       to_version: "0.169.0",
     });
-    expect(getHarnessState().updating.codex).toBe(false);
-    expect(getHarnessState().results.codex).toEqual({
-      ok: true,
-      message: "Updated Codex from 0.168.0 to 0.169.0.",
-    });
     await vi.waitFor(() => expect(getHarnessState().rows[0]?.installed).toBe("0.169.0"));
-  });
-
-  it("updates every harness in turn, starting the next only when one finishes", async () => {
-    request.mockResolvedValue({ type: "ack" });
-    const all = updateAllHarnesses(["codex", "opencode"]);
-    expect(getHarnessState().updatingAll).toBe(true);
-    await vi.waitFor(() => expect(getHarnessState().updating.codex).toBe(true));
-    // OpenCode waits while Codex's install still runs.
-    expect(getHarnessState().updating.opencode).toBeUndefined();
-    expect(request).toHaveBeenCalledTimes(1);
-
-    // A second Update all while this one runs starts nothing.
-    await updateAllHarnesses(["codex"]);
-    expect(request).toHaveBeenCalledTimes(1);
-
-    const finished = (harness: "codex" | "opencode") =>
-      applyHarnessEvent({
-        type: "finished",
-        harness,
-        ok: true,
-        message: "Updated.",
-        from_version: null,
-        to_version: null,
-      });
-    finished("codex");
-    await vi.waitFor(() => expect(getHarnessState().updating.opencode).toBe(true));
-    expect(request).toHaveBeenCalledWith({ type: "update_harness", harness: "opencode" });
-
-    finished("opencode");
-    await all;
-    expect(getHarnessState().updatingAll).toBe(false);
-  });
-
-  it("moves on from a harness whose update was refused", async () => {
-    request
-      .mockRejectedValueOnce(
-        new ReinRequestError({ code: "conflict", message: "Busy.", hint: null }),
-      )
-      .mockResolvedValue({ type: "ack" });
-    const all = updateAllHarnesses(["codex", "opencode"]);
-    await vi.waitFor(() => expect(getHarnessState().updating.opencode).toBe(true));
-    expect(getHarnessState().results.codex?.ok).toBe(false);
-    applyHarnessEvent({
-      type: "finished",
-      harness: "opencode",
-      ok: true,
-      message: "Updated.",
-      from_version: null,
-      to_version: null,
-    });
-    await all;
-    expect(getHarnessState().updatingAll).toBe(false);
-  });
-
-  it("surfaces a refused update with its hint", async () => {
-    request.mockRejectedValueOnce(
-      new ReinRequestError({
-        code: "conflict",
-        message: "Codex is working on a turn.",
-        hint: "Finish or stop the turn, then try again.",
-      }),
-    );
-    await updateHarness("codex");
-    expect(getHarnessState().updating.codex).toBe(false);
-    expect(getHarnessState().results.codex?.ok).toBe(false);
-    expect(getHarnessState().results.codex?.message).toContain("working on a turn");
-  });
-
-  it("keeps only the most recent output lines", () => {
-    for (let index = 0; index < 250; index += 1) {
-      applyHarnessEvent({
-        type: "output",
-        harness: "codex",
-        stream: "stdout",
-        line: `line ${index}`,
-      });
-    }
-    const lines = getHarnessState().output.codex ?? [];
-    expect(lines).toHaveLength(200);
-    expect(lines.at(-1)).toBe("line 249");
+    expect(harnessUpdateCount(getHarnessState())).toBe(0);
   });
 
   it("remembers a refused probe instead of retrying it", async () => {

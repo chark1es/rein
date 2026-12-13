@@ -4,7 +4,6 @@ import type {
   AcpAgent,
   AcpAgentProbe,
   AcpAgentSpec,
-  HarnessKind,
   HarnessUpdateEvent,
   HarnessVersionInfo,
   ProtoError,
@@ -13,21 +12,18 @@ import { toProtoError } from "@/lib/client/errors";
 import { onHarnessFrame } from "@/lib/client/frames";
 import { getClient, onClientChange } from "@/lib/store/appStore";
 
-/** Output kept per harness; an update prints a handful of lines, not thousands. */
-const MAX_OUTPUT_LINES = 200;
-
-export type HarnessResult = { ok: boolean; message: string };
+export type HarnessResult = {
+  ok: boolean;
+  message: string;
+  /** This app lost track of the update (its connection dropped); not a failure. */
+  interrupted?: boolean;
+};
 
 export type HarnessState = {
   rows: HarnessVersionInfo[];
   loaded: boolean;
   loading: boolean;
   error: ProtoError | null;
-  updating: Partial<Record<HarnessKind, boolean>>;
-  output: Partial<Record<HarnessKind, string[]>>;
-  results: Partial<Record<HarnessKind, HarnessResult>>;
-  /** An Update all is working through its list. */
-  updatingAll: boolean;
   /** Local ACP commands configured on this daemon. */
   agents: AcpAgent[];
   agentsLoaded: boolean;
@@ -45,10 +41,6 @@ const initialState: HarnessState = {
   loaded: false,
   loading: false,
   error: null,
-  updating: {},
-  output: {},
-  results: {},
-  updatingAll: false,
   agents: [],
   agentsLoaded: false,
   agentsLoading: false,
@@ -96,22 +88,18 @@ export function harnessUpdateCount(value: HarnessState): number {
   return value.rows.filter((row) => row.update_available).length;
 }
 
-/** Applies one streamed update event. */
+/**
+ * An update on the computer in front finished. Its run belongs to Settings →
+ * Harnesses (ADR-138); the list here is read again, so every screen that
+ * counts updates sees the new version, whoever started it.
+ */
 export function applyHarnessEvent(event: HarnessUpdateEvent): void {
-  if (event.type === "output") {
-    const lines = [...(state.output[event.harness] ?? []), event.line].slice(-MAX_OUTPUT_LINES);
-    patch({ output: { ...state.output, [event.harness]: lines } });
-    return;
-  }
-  patch({
-    updating: { ...state.updating, [event.harness]: false },
-    results: { ...state.results, [event.harness]: { ok: event.ok, message: event.message } },
-  });
+  if (event.type !== "finished") return;
   // The daemon re-detected the version and dropped its cache; read it back.
-  void loadHarnessVersions();
+  if (state.loaded) void loadHarnessVersions();
 }
 
-/** Subscribes to update output once, however many screens ask. */
+/** Subscribes to update results once, however many screens ask. */
 export function ensureHarnessEvents(): void {
   if (unsubscribeFrames) return;
   unsubscribeFrames = onHarnessFrame(applyHarnessEvent);
@@ -145,69 +133,6 @@ export function useHarnessVersions(): void {
     ensureHarnessEvents();
     if (!state.loaded && !state.loading) void loadHarnessVersions();
   }, []);
-}
-
-export async function updateHarness(harness: HarnessKind): Promise<void> {
-  ensureHarnessEvents();
-  const { [harness]: _result, ...results } = state.results;
-  patch({
-    updating: { ...state.updating, [harness]: true },
-    output: { ...state.output, [harness]: [] },
-    results,
-  });
-  try {
-    await getClient().request({ type: "update_harness", harness });
-  } catch (error) {
-    const proto = toProtoError(error);
-    patch({
-      updating: { ...state.updating, [harness]: false },
-      results: {
-        ...state.results,
-        [harness]: {
-          ok: false,
-          message: proto.hint ? `${proto.message} ${proto.hint}` : proto.message,
-        },
-      },
-    });
-  }
-}
-
-/** Longest an Update all waits for one harness before moving on. */
-const UPDATE_ALL_STEP_MS = 10 * 60_000;
-
-/** Resolves once `harness` has no update running (or after the step limit). */
-function whenIdle(harness: HarnessKind): Promise<void> {
-  return new Promise((resolve) => {
-    const done = () => {
-      listeners.delete(check);
-      clearTimeout(timer);
-      resolve();
-    };
-    const check = () => {
-      if (state.updating[harness] !== true) done();
-    };
-    const timer = setTimeout(done, UPDATE_ALL_STEP_MS);
-    listeners.add(check);
-    check();
-  });
-}
-
-/**
- * Updates each harness in turn, waiting for one to finish before starting the
- * next, so two package-manager installs never write the same global prefix at
- * once. A second call while one runs does nothing.
- */
-export async function updateAllHarnesses(harnesses: HarnessKind[]): Promise<void> {
-  if (state.updatingAll) return;
-  patch({ updatingAll: true });
-  try {
-    for (const harness of harnesses) {
-      if (state.updating[harness] !== true) await updateHarness(harness);
-      await whenIdle(harness);
-    }
-  } finally {
-    patch({ updatingAll: false });
-  }
 }
 
 /** Loads the configured local ACP agents once per mount. */

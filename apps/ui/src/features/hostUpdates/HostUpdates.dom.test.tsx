@@ -11,6 +11,7 @@ vi.mock("@/lib/store/appStore", () => ({
   useApp: () => null,
 }));
 vi.mock("@/features/remote/remoteStore", () => ({
+  onAccountTeardown: () => () => undefined,
   getRemoteState: () => ({ machines: [], activeMachineId: null }),
   machineVerified: () => "unknown",
   remoteUsesFixtures: () => false,

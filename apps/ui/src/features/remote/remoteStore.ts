@@ -1908,11 +1908,33 @@ export async function signOut(): Promise<void> {
   await clearCredentials();
 }
 
+/** What else ends with the account on this device (side sessions, ADR-138). */
+const accountTeardowns = new Set<() => void>();
+
+/**
+ * Runs `teardown` whenever this device leaves the account (sign-out or
+ * account deletion), before the app reconnects. Features loaded later
+ * register here, so nothing of the account keeps running in them.
+ */
+export function onAccountTeardown(teardown: () => void): () => void {
+  accountTeardowns.add(teardown);
+  return () => accountTeardowns.delete(teardown);
+}
+
 /**
  * Forgets the connect session, the active machine and every machine's resume
  * tickets (the app's own and the side sessions'), and returns to local.
  */
 function endLocalSession(): void {
+  // Side sessions and their queued work go first, whether or not a page
+  // shows them: none may outlive the account's credentials.
+  for (const teardown of [...accountTeardowns]) {
+    try {
+      teardown();
+    } catch {
+      // One feature's cleanup never keeps the person signed in.
+    }
+  }
   // Saved threads belong to the account: none stay readable after leaving it,
   // whether by signing out or by deleting the account (ADR-094).
   void forgetSavedThreads();

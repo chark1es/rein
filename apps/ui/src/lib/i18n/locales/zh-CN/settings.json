@@ -906,14 +906,17 @@
     "logLead": "上次更新的输出。",
     "logEmpty": "暂无输出。",
     "failed": "失败",
+    "interrupted": "连接中断，未能跟进这次更新。请重新检查以查看结果。",
     "machines": {
       "connected": "已连接",
       "every": "所有机器",
+      "checking": "正在检查每台机器…",
       "everyUpdates_other": "{{machines}} 上有 {{count, number}} 个 Harness 更新。",
       "everyCurrent": "rein 能连接的机器上没有可更新的内容。",
       "updateEverywhere": "更新所有 Harness",
       "unreachable": "无法连接这台机器。",
       "needsAdmin": "此设备可以读取 {{name}} 上的版本，但无法更新。更新需要那台机器的管理员权限。",
+      "needsAdminHere": "此设备可以查看这里的版本，但不能更新。更新需要这台机器的管理员权限。",
       "stale": "无法再次读取版本：{{error}}",
       "skip": {
         "turnedOff": "已在此账户中关闭。",

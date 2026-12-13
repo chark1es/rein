@@ -9,7 +9,11 @@
  */
 
 import { pathsFor } from "@/features/remote/active";
-import { remoteDescriptorFor, remoteUsesFixtures } from "@/features/remote/remoteStore";
+import {
+  onAccountTeardown,
+  remoteDescriptorFor,
+  remoteUsesFixtures,
+} from "@/features/remote/remoteStore";
 import { mintRelayUrlFor } from "@/features/remote/session";
 import { machineAdmitted } from "@/features/remote/switchGate";
 import type {
@@ -93,6 +97,58 @@ export function clientSession(client: ReinClient): HostSession {
 /** What a side session subscribes to: its machine's updates and harnesses. */
 export const SIDE_SESSION_TOPICS: Topic[] = ["hosts"];
 
+/**
+ * The app's own connection to the machine in front, borrowed for one
+ * controller (ADR-138). Its requests and frames are that client's; closing
+ * it drops only the listeners added through it, never the connection.
+ */
+export function borrowedSession(client: ReinClient): HostSession {
+  const stops = new Set<() => void>();
+  const keep = (stop: () => void) => {
+    stops.add(stop);
+    return () => {
+      stop();
+      stops.delete(stop);
+    };
+  };
+  return {
+    ready(timeoutMs) {
+      return new Promise((resolve, reject) => {
+        const timer = setTimeout(() => {
+          stop();
+          reject(new Error("timeout"));
+        }, timeoutMs);
+        const stop = keep(
+          client.onReady((info) => {
+            clearTimeout(timer);
+            stop();
+            resolve(info);
+          }),
+        );
+      });
+    },
+    request: (body, options) => client.request(body, options),
+    onHostUpdate: (listener) => keep(client.onHostUpdateEvent(listener)),
+    onHarnessEvent: (listener) => keep(client.onHarnessEvent(listener)),
+    onReady: (listener) => keep(client.onReady(listener)),
+    onStatus: (listener) => keep(client.onStatus(listener)),
+    close() {
+      for (const stop of [...stops]) stop();
+      stops.clear();
+    },
+  };
+}
+
+/** Every side session open now, so leaving the account closes them all. */
+const openSessions = new Set<HostSession>();
+
+/** Closes every side session, whatever it was for (sign-out, ADR-138). */
+export function closeSideSessions(): void {
+  for (const session of [...openSessions]) session.close();
+}
+
+onAccountTeardown(closeSideSessions);
+
 /** Real machines: a new encrypted client per session. */
 export const liveSessions: HostSessionOpener = {
   open(machineId, purpose) {
@@ -128,7 +184,16 @@ export const liveSessions: HostSessionOpener = {
         }),
     });
     client.start();
-    return clientSession(client);
+    const inner = clientSession(client);
+    const session: HostSession = {
+      ...inner,
+      close() {
+        openSessions.delete(session);
+        inner.close();
+      },
+    };
+    openSessions.add(session);
+    return session;
   },
 };
 

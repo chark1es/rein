@@ -2,6 +2,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const made = vi.hoisted(() => ({
   clients: [] as Array<{ options: Record<string, unknown>; started: number; stopped: number }>,
+  teardowns: [] as Array<() => void>,
 }));
 
 vi.mock("@/lib/client/client", () => ({
@@ -30,6 +31,10 @@ vi.mock("@/features/remote/active", () => ({ pathsFor: () => [] }));
 vi.mock("@/features/remote/session", () => ({ mintRelayUrlFor: async () => null }));
 vi.mock("@/features/remote/switchGate", () => ({ machineAdmitted: () => true }));
 vi.mock("@/features/remote/remoteStore", () => ({
+  onAccountTeardown: (teardown: () => void) => {
+    made.teardowns.push(teardown);
+    return () => undefined;
+  },
   remoteDescriptorFor: (machineId: string) => ({ machineId, daemonNoiseKey: "k" }),
   remoteUsesFixtures: () => false,
 }));
@@ -52,5 +57,17 @@ describe("side sessions", () => {
       expect(client.stopped).toBe(1);
     }
     expect(SIDE_SESSION_TOPICS).toEqual(["hosts"]);
+  });
+
+  it("all close when this device leaves the account, whatever they were for", () => {
+    const probe = liveSessions.open("m-orion", "probe");
+    const update = liveSessions.open("m-vega", "update");
+    expect(made.clients.map((client) => client.stopped)).toEqual([0, 0]);
+    for (const teardown of made.teardowns) teardown();
+    expect(made.clients.map((client) => client.stopped)).toEqual([1, 1]);
+    // Closing one later only stops its client again, which a real client ignores.
+    probe?.close();
+    update?.close();
+    expect(made.clients.map((client) => client.stopped)).toEqual([2, 2]);
   });
 });
