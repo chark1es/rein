@@ -413,6 +413,13 @@ it too. The bundled daemon of a desktop app reports what the app's own four-hour
 check found, sent by the app over the control channel. An older daemon or app
 reports nothing, and clients fall back to their own target.
 
+A standalone daemon offers only a release it can install: one that lists this
+target's archive, `SHA256SUMS` and `SHA256SUMS.sig`. While a release's assets
+are still uploading, no machine offers it yet. When what a daemon offers
+changes after a client connected, it says so on the open connection
+(`host_update_available` on the `hosts` topic), so a phone already connected
+sees the new release without reconnecting.
+
 ## 4. Repository secrets and variables
 
 Set these under **Settings → Secrets and variables → Actions**. Names are used

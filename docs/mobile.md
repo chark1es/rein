@@ -382,7 +382,9 @@ Hosts) → Relay → `demo.example.com` → Use.
   amending ADR-095). Settings → Harnesses lists every machine on the account with its harness
   versions, a per-machine **Update all** and one **Update all harnesses**; each other machine is
   reached through a session of its own while the page is open, and a device without admin access
-  there sees versions only.
+  there sees versions only. An update keeps going on its machine when the phone switches
+  machines or leaves the page; if the phone's connection drops meanwhile, the row says it lost
+  track of the update instead of spinning, and **Check again** reads where it stands.
 
 ## Agent alerts
 

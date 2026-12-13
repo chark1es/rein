@@ -10110,12 +10110,28 @@ It is set only when that release is newer than the running daemon. Where it come
   person who wants it sooner sees it after the next daemon start or a preparation. A daemon that
   cannot update itself from here (started by hand, an old service) still reports it, so the UI
   can say "Update on that machine"; a build with no release source never checks.
+
+  Only a release this machine can install counts. `update::install_assets` checks the release's
+  metadata for this target's archive, `SHA256SUMS` and `SHA256SUMS.sig`; the cached check, a
+  preparation and `reind update` all use it, so a tag still uploading, or one without a build for
+  this platform, is never advertised, and a preparation fails before it downloads anything.
 - **A desktop-hosted daemon** asks nothing itself. The app's updater already checks its feed
   15 s after launch and every four hours (ADR-043); the shell says what it found over the control
   channel (ADR-095): `available_version` in its `hello`, then an `available` line whenever the
   newest of the offered and the downloaded version changes. An older daemon ignores the field and
   drops the line; an older app sends neither, and the daemon reports nothing. With the app's
   automatic check turned off nothing is reported either, which is the person's choice.
+
+**A release found later reaches clients that are already connected.** Whenever what a machine
+offers changes (its cached check ends, a preparation reads the feed, the desktop app says so, the
+app goes away), the daemon sends `host_update_available { available_version }` on the `hosts`
+topic. It is not replayed; a reconnect's `Hello` says the same. Older clients ignore a frame kind
+they do not know (the UI's dispatch falls through, and no Rust client outside the daemon reads
+`ServerFrame`). The app keeps each connected computer's `selfUpdate` current from it, front and
+background alike, so the machine in use offers a release its daemon found after the phone
+connected. A forced refresh of the machines list also probes the machine in use, for an older
+daemon that pushes nothing; the newer of the two answers about the same running version wins. A
+run that ends "up to date" stops offering whatever the machine reported before.
 
 **The UI holds each machine to its own target.** `machineTarget(machine, appTarget)` is the newest
 of this app's target (as before) and the machine's `available_version`. The version cell's Update
@@ -10124,28 +10140,63 @@ compares the machine's own target. An older daemon that reports nothing keeps to
 When the machines that are behind share one target the summary names it ("2 machines run an older
 rein than 2.6.0"); otherwise it says they run an older rein than their newest release.
 
-**Settings → Harnesses lists every machine on the account.** The connected machine comes first
+**Settings → Harnesses lists every machine on the account.** The machine in front comes first
 with its full page (setup, ACP agents, as before), titled with its name and "Connected" when there
-are others. Every other machine gets a group of its own:
+are others. Every other machine gets a group of its own. Which machine is in front comes from the
+app's front connection: a `machine:<id>` focus names it, and a desktop's own daemon over loopback
+(`local`) names itself in its hello, so a signed-in desktop lists its own machine once and never
+updates it twice.
 
-- While the page is open, `fleetHarnessStore` opens a session to each reachable machine through
-  the ADR-095 opener, with a new side-session purpose `providers` (its own resume ticket, forgotten
-  at sign-out like the others). It sends `ListHarnessVersions` and `UpdateHarness`, and follows
-  `HarnessEvent` output through a per-client listener (`ReinClient.onHarnessEvent`), because the
-  shared frame bus drops frames from a computer that is not in front (ADR-115). Switching machines
-  is never needed and never happens.
+**One controller per machine.** `fleetHarnessStore` keeps one controller per machine, keyed by its
+machine id (`@this` for a front that is on no account). The controller owns that machine's
+connection, its `HarnessEvent` listener (per client, `ReinClient.onHarnessEvent`, because the
+shared frame bus drops frames from a computer that is not in front, ADR-115), its list and its
+install queue. Nothing in a run looks up "the current client" later:
+
+- **The machine in front borrows the app's client**, bound when its controller starts
+  (`borrowedSession`: requests and listeners on that client; closing drops only its listeners).
+  Switching machines keeps that client connected in the background (ADR-115), so a run started
+  there goes on over it to its end, and another machine's events never move its queue. When the
+  client stops being that machine's connection (the connection is rebuilt, the machine is
+  removed, sign-out), the controller ends: the rows that were updating say this app lost track of
+  them, and the queue stops. We chose this over moving the run to a side session: the update
+  itself runs on the daemon either way, and a new session cannot know whether the install it
+  missed has finished.
+- **Every other reachable machine** gets a side session through the ADR-095 opener, with a
+  side-session purpose `providers` (its own resume ticket, forgotten at sign-out like the
+  others). Side sessions subscribe to the `hosts` topic only (`ReinClient` `topics`), which
+  carries update progress and harness output, so no thread traffic crosses the relay for them;
+  probe and update sessions do the same.
+- A busy controller always runs to its end, whatever changes meanwhile: a machine that comes to
+  the front while its side session updates keeps that session until the queue ends, and only
+  then gets the borrowed one.
+
+**One cleanup path.** Every way a run ends (a finish, a refusal, a failure, the end of an Update
+all, an interruption) goes through `releaseIfIdle`, which closes a controller that is idle and
+that no page needs, or whose machine now wants the other kind of connection; an open page then
+starts the right one. Closing the page closes idle controllers; busy ones close once their run
+ends. Leaving the account (sign-out or account deletion) runs `onAccountTeardown` hooks before the
+app reconnects: every controller's queue stops and every side session closes (`closeSideSessions`
+covers probe and update sessions too), whether or not a page is open.
+
+**Reconnects.** Every handshake re-reads `SelfUpdate.allowed`; every reconnect also re-reads the
+list. Output streamed while the connection was down is lost, so rows that were updating are
+settled as interrupted ("Lost track of this update…", not "Failed") instead of spinning, and an
+Update all stops rather than start the next install on a guess. A row follows its connection's
+status, so Update now is off while it reconnects.
+
 - A machine turned off, offline, or not paired with this device is not asked; its group says why.
   A machine that does not answer its handshake says so and offers Retry. A machine that answered
   with an error shows its message.
-- Updating needs the admin scope, as before. The session's `Hello` says whether it holds it
-  (`SelfUpdate.allowed`); without it the group says this device can read versions there but not
-  update them, and offers no Update buttons, only the manual command. An older daemon that does
-  not say is asked, and its refusal shows on the row.
-- Each machine's **Update all** runs its harnesses one at a time, as the connected machine's does.
-  **Update all harnesses** at the top runs every reachable machine at once, the connected one
-  included, each through its own list.
-- Closing the page closes idle sessions; a machine with an update still running keeps its session
-  until the update finishes, then closes it.
+- Updating needs the admin scope, as before. The connection's `Hello` says whether it holds it
+  (`SelfUpdate.allowed`), on the machine in front as on the others; without it the group says
+  this device can read versions there but not update them, and offers no Update buttons, only the
+  manual command, and that machine counts for nothing in Update all harnesses. An older daemon
+  that does not say is asked, and its refusal shows on the row.
+- Each machine's **Update all** runs its harnesses one at a time. **Update all harnesses** at the
+  top runs every reachable machine at once, the one in front included, each through its own list.
+  It waits until every machine has read its first list, failed, or run out of time (30 s), and
+  says it is checking meanwhile, so a slow relay machine is never left out of the count.
 
 The rows are the same component for every machine (`HarnessRow` with a `RowSource`), so a remote
 machine's row reads, opens its update and shows its log exactly like the connected one's. The
@@ -10159,6 +10210,8 @@ page is the same at phone width; the existing group heading and row styles alrea
   and at most every six hours while someone looks at it. It is the same unauthenticated GitHub
   API read `reind update` makes.
 - The desktop control channel gains one message kind; both sides tolerate the other being older.
-- Settings → Harnesses opens one relay session per other online machine while it is open.
+- Settings → Harnesses opens one relay session per other online machine while it is open,
+  subscribed to that machine's `hosts` topic only.
+- The daemon sends one more transient frame kind, `host_update_available`, on `hosts`.
 - The demo's mock machines answer harness requests (`mockSessions.ts`), so the page shows every
   state without a daemon.
