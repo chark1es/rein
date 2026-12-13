@@ -29,6 +29,8 @@ const app = vi.hoisted(() => ({
    * its pushed `host_update_available` frames (ADR-138).
    */
   available: null as string | null,
+  /** When the page's own connection last said what it offers (hello or push). */
+  selfUpdateAt: null as number | null,
 }));
 
 vi.mock("@/features/remote/remoteStore", () => ({
@@ -57,6 +59,7 @@ vi.mock("@/lib/store/appStore", () => ({
           ...(app.available ? { available_version: app.available } : {}),
         }
       : null,
+    selfUpdateAt: app.selfUpdateAt,
     daemonMachineId: app.daemonMachineId,
   }),
   useApp: () => null,
@@ -252,6 +255,7 @@ beforeEach(() => {
   app.daemonMachineId = null;
   app.serverVersion = null;
   app.available = null;
+  app.selfUpdateAt = null;
   remote.machines = [];
   remote.activeMachineId = null;
 });
@@ -402,6 +406,48 @@ describe("updating machines", () => {
     await probeMachines(true);
     expect(opened).toEqual([["m-orion", "probe"]]);
     expect(updateAllPlan().targets.map((target) => target.machineId)).toEqual(["m-orion"]);
+  });
+
+  it("a withdrawal pushed after a forced probe stops offering the release", async () => {
+    app.update = null;
+    const desktop = new FakeMachine("orion", CLIENT_VERSION);
+    fleetOf(desktop);
+    remote.activeMachineId = "m-orion";
+    app.serverVersion = CLIENT_VERSION;
+    app.selfUpdateAt = Date.now() - 1_000;
+    desktop.available = "99.0.0";
+    await probeMachines(true);
+    expect(updateAllPlan().targets.map((target) => target.machineId)).toEqual(["m-orion"]);
+    // Its desktop app quit: the daemon pushes that it offers nothing now.
+    // The most recent answer wins, not the highest version.
+    app.available = null;
+    app.selfUpdateAt = Date.now() + 1_000;
+    expect(updateAllPlan().targets).toEqual([]);
+    // A later probe that finds it again wins in turn.
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    app.selfUpdateAt = Date.now() - 1;
+    await probeMachines(true);
+    expect(updateAllPlan().targets.map((target) => target.machineId)).toEqual(["m-orion"]);
+  });
+
+  it("a forced probe that times out leaves the machine in use reachable while its connection answers", async () => {
+    app.update = null;
+    const desktop = new FakeMachine("orion", CLIENT_VERSION);
+    fleetOf(desktop);
+    remote.activeMachineId = "m-orion";
+    app.serverVersion = CLIENT_VERSION;
+    app.available = "99.0.0";
+    app.selfUpdateAt = Date.now();
+    // The side session's handshake never comes in time.
+    desktop.ready = () => Promise.reject(new Error("timeout"));
+    await probeMachines(true);
+    expect(opened).toEqual([["m-orion", "probe"]]);
+    expect(getHostUpdates().unreachable["m-orion"]).toBeUndefined();
+    expect(updateAllPlan().targets.map((target) => target.machineId)).toEqual(["m-orion"]);
+    // Once the app's own connection is down too, the failed probe counts.
+    app.serverVersion = null;
+    await probeMachines(true);
+    expect(getHostUpdates().unreachable["m-orion"]).toBe(true);
   });
 
   it("an up-to-date answer stops offering a release the machine said before", async () => {

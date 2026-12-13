@@ -327,6 +327,11 @@ export type AppState = {
    * before the handshake and for an older daemon.
    */
   selfUpdate: SelfUpdate | null;
+  /**
+   * When `selfUpdate` was last said, by the hello or a pushed
+   * `host_update_available` (ADR-138): a probe newer than this wins.
+   */
+  selfUpdateAt: number | null;
   /** Daemon host id of the machine this client is talking to. */
   localHostId: HostId | null;
   /**
@@ -405,6 +410,7 @@ export const SLICE_KEYS = [
   "lastSyncAt",
   "serverVersion",
   "selfUpdate",
+  "selfUpdateAt",
   "localHostId",
   "daemonTimezone",
   "threadLifecycle",
@@ -485,6 +491,7 @@ function createInitialState(): AppState {
     lastSyncAt: null,
     serverVersion: null,
     selfUpdate: null,
+    selfUpdateAt: null,
     localHostId: null,
     daemonTimezone: null,
     threadLifecycle: 1,
@@ -2093,15 +2100,16 @@ function wireClient(app: ReinClient): void {
       const { available_version: _before, ...rest } = selfUpdate;
       return version ? { ...rest, available_version: version } : rest;
     };
+    const at = Date.now();
     if (app !== client) {
       patchBackground(app, (slice) =>
-        slice.selfUpdate ? { selfUpdate: next(slice.selfUpdate) } : null,
+        slice.selfUpdate ? { selfUpdate: next(slice.selfUpdate), selfUpdateAt: at } : null,
       );
       return;
     }
     const state = getState();
     if (!state.selfUpdate) return;
-    setState({ ...state, selfUpdate: next(state.selfUpdate) });
+    setState({ ...state, selfUpdate: next(state.selfUpdate), selfUpdateAt: at });
   });
 
   app.onEvent((envelope) => {
@@ -2199,6 +2207,7 @@ function readyFields(
     ...hostsFrom(state, info.hosts, info.daemonMachineId),
     serverVersion: info.serverVersion,
     selfUpdate: info.selfUpdate,
+    selfUpdateAt: Date.now(),
     localHostId: info.localHostId,
     daemonTimezone: info.daemonTimezone || null,
     threadLifecycle: info.threadLifecycle,

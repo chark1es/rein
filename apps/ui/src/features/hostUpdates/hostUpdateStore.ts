@@ -58,7 +58,8 @@ const DISMISS_MS = 6_000;
 /** How long this app's loopback daemon has to say which machine it is. */
 const LOOPBACK_TIMEOUT_MS = 8_000;
 
-type Probe = { version: string; selfUpdate: SelfUpdate | null };
+/** What a machine's daemon said, and when this app heard it. */
+type Probe = { version: string; selfUpdate: SelfUpdate | null; at: number };
 
 /** When a machine was probed, and over which connection. */
 type Freshness = { at: number; key: string };
@@ -217,7 +218,7 @@ export function resolveThisAppsMachine(): Promise<string | null> {
           localMachine: hello.machineId,
           probes: {
             ...state.probes,
-            [hello.machineId]: { version: hello.version, selfUpdate: null },
+            [hello.machineId]: { version: hello.version, selfUpdate: null, at: Date.now() },
           },
         });
       } else {
@@ -249,31 +250,36 @@ function withAvailable(selfUpdate: SelfUpdate, version: string | null): SelfUpda
   return version ? { ...rest, available_version: version } : rest;
 }
 
+/** Whether the app's own connection to `machineId` answers now: it is the machine in use. */
+function heldByApp(machineId: string, active: string | null): boolean {
+  return machineId === active && getAppState().connection.status === "online";
+}
+
 /**
  * What a machine said last. The machine in use answers through the app's own
  * connection, whose hello the daemon keeps current with each release it
  * finds later (ADR-138). A forced refresh probes it too: an older daemon that
- * pushes nothing is read again that way, and the newer of the two answers
- * about the same running version wins.
+ * pushes nothing is read again that way. Every answer carries when it was
+ * heard, and the most recent one about the same running version wins, an
+ * explicit "nothing to offer" included, not the highest version.
  */
 function probeFor(machineId: string, active: string | null): Probe | null {
   const probed = state.probes[machineId] ?? null;
   if (machineId === active) {
     const app = getAppState();
     if (app.connection.status === "online" && app.serverVersion) {
+      const at = app.selfUpdateAt ?? 0;
+      const probeWins =
+        probed !== null && probed.version === app.serverVersion && probed.at > at;
       const own = app.selfUpdate?.available_version ?? null;
-      const fresh =
-        probed?.version === app.serverVersion
-          ? (probed.selfUpdate?.available_version ?? null)
-          : null;
-      const newest = fleetTargetVersion(app.serverVersion, [own, fresh]);
-      const available = newest === app.serverVersion ? null : newest;
+      const available = probeWins ? (probed.selfUpdate?.available_version ?? null) : own;
       return {
         version: app.serverVersion,
         selfUpdate:
           app.selfUpdate && available !== own
             ? withAvailable(app.selfUpdate, available)
             : app.selfUpdate,
+        at: probeWins ? probed.at : at,
       };
     }
   }
@@ -294,7 +300,9 @@ export function fleet(machines: ReadonlyArray<MachineSummary>): FleetMachine[] {
     hostedByThisApp: local !== null && machine.id === local,
     thisAppUnknown: unknown,
     probe: probeFor(machine.id, active),
-    unreachable: state.unreachable[machine.id] === true,
+    // A side probe that failed says nothing while the app's own connection
+    // to the machine answers.
+    unreachable: state.unreachable[machine.id] === true && !heldByApp(machine.id, active),
     running: runActive(state.runs[machine.id]),
   }));
 }
@@ -370,7 +378,7 @@ export async function probeMachines(force = false): Promise<void> {
       if (session) {
         try {
           const info = await session.ready(PROBE_TIMEOUT_MS);
-          probe = { version: info.serverVersion, selfUpdate: info.selfUpdate };
+          probe = { version: info.serverVersion, selfUpdate: info.selfUpdate, at: Date.now() };
         } catch {
           probe = null;
         } finally {
@@ -382,8 +390,9 @@ export async function probeMachines(force = false): Promise<void> {
       if (probe) {
         probes[machine.id] = probe;
         delete unreachable[machine.id];
-      } else {
-        // The last version it said stays; "offline" says the rest.
+      } else if (!heldByApp(machine.id, getRemoteState().activeMachineId)) {
+        // The last version it said stays; "offline" says the rest. The
+        // machine in use is reachable while the app's own connection answers.
         unreachable[machine.id] = true;
       }
       const stillProbing = { ...state.probing };
@@ -657,11 +666,15 @@ function settle(machineId: string, run: HostRun): void {
   }
   // The machine's own feed just said there is nothing newer: a release it
   // offered before (since pulled) is not offered again.
-  if (run.kind === "upToDate" && probe?.selfUpdate?.available_version) {
+  if (run.kind === "upToDate" && probe?.selfUpdate) {
     patch({
       probes: {
         ...state.probes,
-        [machineId]: { ...probe, selfUpdate: withAvailable(probe.selfUpdate, null) },
+        [machineId]: {
+          ...probe,
+          selfUpdate: withAvailable(probe.selfUpdate, null),
+          at: Date.now(),
+        },
       },
     });
   }

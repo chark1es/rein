@@ -10130,8 +10130,13 @@ they do not know (the UI's dispatch falls through, and no Rust client outside th
 `ServerFrame`). The app keeps each connected computer's `selfUpdate` current from it, front and
 background alike, so the machine in use offers a release its daemon found after the phone
 connected. A forced refresh of the machines list also probes the machine in use, for an older
-daemon that pushes nothing; the newer of the two answers about the same running version wins. A
-run that ends "up to date" stops offering whatever the machine reported before.
+daemon that pushes nothing. Every answer carries when this app heard it (the hello and each push
+stamp `selfUpdateAt`; each successful probe its own time), and the most recent answer about the
+same running version wins, an explicit "nothing to offer" included, never simply the highest
+version: a release withdrawn after a probe (a pulled tag, a desktop app that quit) stops being
+offered. A side probe that fails says nothing about the machine in use while the app's own
+connection to it answers, so a timed-out refresh never hides it. A run that ends "up to date"
+stops offering whatever the machine reported before.
 
 **The UI holds each machine to its own target.** `machineTarget(machine, appTarget)` is the newest
 of this app's target (as before) and the machine's `available_version`. The version cell's Update
