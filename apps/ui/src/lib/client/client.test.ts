@@ -746,7 +746,7 @@ describe("ReinClient", () => {
                 hosts: [],
                 daemon_timezone: "UTC",
                 self_update: {
-                  method: "standalone",
+                  method: "daemon",
                   blocked: null,
                   allowed: true,
                   busy: false,
