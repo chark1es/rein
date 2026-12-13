@@ -338,13 +338,18 @@ class Controller {
   }
 
   /**
-   * Every handshake after the first: the permissions may have changed, and
+   * A handshake: the permissions may have changed. After a reconnect,
    * whatever finished while the connection was down was not heard.
    */
   private handshake(info: ReadyInfo): void {
     if (!this.current()) return;
     this.patch({ canUpdate: canUpdateOf(info.selfUpdate), online: true });
-    if (!info.reconnected) return;
+    if (!info.reconnected) {
+      // The app's client answered for the first time after this controller
+      // started on it: its first read could not get through.
+      if (this.kind === "borrowed" && this.entry()?.phase !== "ready") void this.load();
+      return;
+    }
     this.interrupt();
     void this.load();
   }

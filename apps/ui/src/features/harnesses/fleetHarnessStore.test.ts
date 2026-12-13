@@ -568,6 +568,28 @@ describe("a session that reconnects", () => {
     expect(orion.updates()).toEqual(["codex"]);
   });
 
+  it("reads the front's list once the app's client first answers", async () => {
+    const atlas = new FakeHost([row("codex")]);
+    let fail = true;
+    const request = atlas.request.bind(atlas);
+    // biome-ignore lint/suspicious/noExplicitAny: the fake answers loosely.
+    atlas.request = async (body: any) => {
+      if (fail) throw new Error("not connected");
+      return request(body);
+    };
+    atlas.status = "connecting";
+    account("atlas", [[summary("atlas"), atlas]]);
+    release = watchProviders();
+    await until(() => machine("atlas")?.phase === "failed");
+    fail = false;
+    // The app's own first handshake: not a reconnect.
+    for (const listener of [...atlas.readies]) {
+      listener({ reconnected: false, selfUpdate: null } as ReadyInfo);
+    }
+    await ready("atlas");
+    expect(machine("atlas")?.online).toBe(true);
+  });
+
   it("re-reads the permissions on every handshake", async () => {
     const orion = new FakeHost([row("codex")]);
     account(null, [[summary("orion"), orion]]);
