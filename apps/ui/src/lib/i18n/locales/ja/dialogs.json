@@ -71,10 +71,6 @@
     },
     "proxyModels_other": "{{profile}} のモデル {{count, number}} 件。harness はこれを経由します。",
     "fastHint": "優先サービス階層。使用量が増えます。",
-    "worktree": {
-      "branchPlaceholder": "ブランチ名（任意）",
-      "branchLabel": "新しい worktree のブランチ名"
-    },
     "attachFiles": "ファイルを添付",
     "attachTitle": "ファイルを添付（Ctrl/Cmd U）",
     "reconnectToAttach": "ファイルを添付するには再接続してください。",
@@ -82,7 +78,6 @@
     "placeholder": "タスクを説明してください。ファイルとホストは @、コマンドは / で指定できます。画像の貼り付けやドロップもできます。",
     "connecting": "接続しています…",
     "pairHost": "スレッドを開始する前に、オンラインのホストをペアリングしてください。",
-    "startShortcut": "開始",
     "starting": "開始しています…",
     "start": "開始",
     "checkStart": "以前の開始を確認",
@@ -134,7 +129,6 @@
       "project": "<project>{{name}}</project> で何を作りますか？",
       "withoutProject": "またはプロジェクトなしで開始"
     },
-    "backgroundShortcut": "開始して次を書く",
     "startedInBackground": "「{{title}}」を開始しました。続けて書けます。",
     "backgroundStashed": "「{{title}}」は開始できなかったため、この下書きに退避しました。空の下書きで {{shortcut}} を押すと戻せます。",
     "backgroundAppended": "「{{title}}」は開始できませんでした。退避がいっぱいのため、この下書きの本文の下に追加しました。"

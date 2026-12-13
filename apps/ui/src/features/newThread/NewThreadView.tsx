@@ -5,7 +5,6 @@ import {
   ChevronDownIcon,
   FolderGit2Icon,
   FolderIcon,
-  GitBranchIcon,
   MessageSquareDashedIcon,
   PaperclipIcon,
   RefreshCwIcon,
@@ -27,7 +26,6 @@ import { PermissionPicker } from "@/components/thread/PermissionPicker";
 import { useComposerBox, useComposerEditor } from "@/components/thread/useComposerEditor";
 import { FileDropOverlay, useFileDrop } from "@/components/thread/useFileDrop";
 import { Button } from "@/components/ui/button";
-import { ENTER, Kbd, MOD, ShortcutCaps } from "@/components/ui/kbd";
 import { SegmentedControl, SegmentedControlItem } from "@/components/ui/segmented-control";
 import { Switch } from "@/components/ui/switch";
 import { Tip } from "@/components/ui/tooltip";
@@ -70,7 +68,6 @@ import { useThreadSettings } from "@/features/threads/settings";
 import { DictationButton } from "@/features/voice/DictationButton";
 import type { HarnessKind, HostId, ProtoError, RuntimeMode } from "@/gen";
 import { useIsPhone } from "@/hooks/use-media-query";
-import { useMultilineEnter } from "@/lib/chatSettings";
 import { draftPrompts } from "@/lib/composerHistory";
 import { type ComposerPicker, useComposerPicker } from "@/lib/composerPickers";
 import {
@@ -296,7 +293,6 @@ export function NewThreadView() {
   /** Run in a new checkout instead of the project's main folder. */
   const [envMode, setEnvMode] = useState<EnvMode>("local");
   /** Optional branch name; empty lets the daemon generate one. */
-  const [worktreeBranch, setWorktreeBranch] = useState("");
   /** Base a new worktree on the remote's fetched default branch. */
   const [fromOrigin, setFromOrigin] = useState(readStartFromOrigin);
   /** A start-from-origin the daemon could not do, offered again from local. */
@@ -371,7 +367,6 @@ export function NewThreadView() {
       setWorkspace(DEFAULT_NEW_THREAD_WORKSPACE);
       showText("");
       setEnvMode("local");
-      setWorktreeBranch("");
       setOriginError(null);
       // The slot's saved start (if any) keeps running; the next open shows it.
       setStartingId(null);
@@ -454,7 +449,6 @@ export function NewThreadView() {
       );
     }
     setEnvMode("local");
-    setWorktreeBranch("");
     setOriginError(null);
     textareaRef.current?.focus();
   }, [open, preset, chat, hosts, draftSession, showDraft, showText]);
@@ -637,7 +631,6 @@ export function NewThreadView() {
   useEffect(() => {
     if (!gitProject) {
       setEnvMode("local");
-      setWorktreeBranch("");
     }
   }, [gitProject]);
   const worktree = gitProject && envMode === "worktree";
@@ -653,7 +646,6 @@ export function NewThreadView() {
   // Files dragged onto the draft attach, as in a thread's composer.
   const fileDrop = useFileDrop(!offline && Boolean(boundHost), attachments.addFiles);
 
-  const multiline = useMultilineEnter();
   const rootRef = useRef<HTMLFieldSetElement | null>(null);
   const [hostPickerOpen, setHostPickerOpen] = useState(false);
   // Chips and the stash belong to the draft's slot, like its text.
@@ -980,7 +972,8 @@ export function NewThreadView() {
       runtimeMode,
       reasoningEffort: effortPicked ? reasoningEffort : null,
       fast,
-      worktree: worktree ? (worktreeBranch.trim() === "" ? true : worktreeBranch.trim()) : null,
+      // The daemon names the worktree's branch.
+      worktree: worktree ? true : null,
       startFromOrigin: worktree && origin,
       chat,
     };
@@ -1432,41 +1425,27 @@ export function NewThreadView() {
         </SegmentedControlItem>
       </SegmentedControl>
       {worktree ? (
-        <>
-          <label className="inline-flex h-7 min-w-0 items-center gap-1.5 rounded-md bg-fill px-2 text-xs text-fg-2 focus-within:outline-2 focus-within:outline-solid focus-within:outline-ring">
-            <GitBranchIcon className="size-3.5 shrink-0 text-fg-3" aria-hidden />
-            <input
-              id="new-thread-worktree-branch"
-              value={worktreeBranch}
-              onChange={(event) => setWorktreeBranch(event.target.value)}
-              placeholder={t("newThread.worktree.branchPlaceholder")}
-              aria-label={t("newThread.worktree.branchLabel")}
-              spellCheck={false}
-              className="w-36 min-w-0 bg-transparent font-mono text-xs text-fg outline-none placeholder:font-sans placeholder:text-fg-3"
-            />
-          </label>
-          <label
-            htmlFor={originSwitchId}
-            className="inline-flex h-7 cursor-pointer items-center gap-1.5 text-xs text-fg-2"
-          >
-            <RefreshCwIcon className="size-3.5 shrink-0 text-fg-3" aria-hidden />
-            {t("newThread.branch.fromOrigin")}
-            {/* On the switch itself: it takes focus, so the hint is read
+        <label
+          htmlFor={originSwitchId}
+          className="inline-flex h-7 cursor-pointer items-center gap-1.5 text-xs text-fg-2"
+        >
+          <RefreshCwIcon className="size-3.5 shrink-0 text-fg-3" aria-hidden />
+          {t("newThread.branch.fromOrigin")}
+          {/* On the switch itself: it takes focus, so the hint is read
                 with its name and shows from the keyboard too. */}
-            <Tip label={t("newThread.branch.fromOriginHint")} type="description">
-              <Switch
-                id={originSwitchId}
-                checked={fromOrigin}
-                aria-label={t("newThread.branch.fromOriginLabel")}
-                onCheckedChange={(checked) => {
-                  setFromOrigin(checked);
-                  writeStartFromOrigin(checked);
-                  setOriginError(null);
-                }}
-              />
-            </Tip>
-          </label>
-        </>
+          <Tip label={t("newThread.branch.fromOriginHint")} type="description">
+            <Switch
+              id={originSwitchId}
+              checked={fromOrigin}
+              aria-label={t("newThread.branch.fromOriginLabel")}
+              onCheckedChange={(checked) => {
+                setFromOrigin(checked);
+                writeStartFromOrigin(checked);
+                setOriginError(null);
+              }}
+            />
+          </Tip>
+        </label>
       ) : null}
     </div>
   ) : preset ? (
@@ -1748,21 +1727,11 @@ export function NewThreadView() {
                   {note}
                 </span>
               ) : null}
-              <span className="ms-auto hidden shrink-0 items-center gap-1.5 text-xs text-fg-3 sm:inline-flex">
-                {/* The send key follows the "Enter sends" setting, as in a thread. */}
-                <Kbd>{multiline ? `${MOD} ${ENTER}` : ENTER}</Kbd>
-                {starting
-                  ? worktree && fromOrigin
-                    ? t("newThread.fetching")
-                    : t("newThread.starting")
-                  : t("newThread.startShortcut")}
-                {starting ? null : (
-                  <>
-                    <ShortcutCaps command="composer.startInBackground" className="ms-2" />
-                    {t("newThread.backgroundShortcut")}
-                  </>
-                )}
-              </span>
+              {starting ? (
+                <span role="status" className="ms-auto shrink-0 text-xs text-fg-3">
+                  {worktree && fromOrigin ? t("newThread.fetching") : t("newThread.starting")}
+                </span>
+              ) : null}
             </div>
           </div>
         </div>

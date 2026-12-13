@@ -71,10 +71,6 @@
     },
     "proxyModels_other": "来自 {{profile}} 的 {{count, number}} 个模型；harness 通过它转发请求。",
     "fastHint": "优先服务层级，用量更高。",
-    "worktree": {
-      "branchPlaceholder": "分支名称（可选）",
-      "branchLabel": "新 worktree 的分支名称"
-    },
     "attachFiles": "附加文件",
     "attachTitle": "附加文件（Ctrl/Cmd U）",
     "reconnectToAttach": "重新连接后才能附加文件。",
@@ -82,7 +78,6 @@
     "placeholder": "描述任务。用 @ 引用文件和主机，用 / 调用命令。也可以粘贴或拖入图片。",
     "connecting": "正在连接…",
     "pairHost": "开始对话前，请先配对一台在线主机。",
-    "startShortcut": "开始",
     "starting": "正在开始…",
     "start": "开始",
     "checkStart": "查看之前的启动",
@@ -134,7 +129,6 @@
       "project": "要在 <project>{{name}}</project> 中构建什么？",
       "withoutProject": "或者不选项目直接开始"
     },
-    "backgroundShortcut": "启动并继续起草",
     "startedInBackground": "已启动“{{title}}”。继续起草吧。",
     "backgroundStashed": "“{{title}}”未能启动，已放入此草稿的暂存。在空草稿中按 {{shortcut}} 即可取回。",
     "backgroundAppended": "“{{title}}”未能启动。暂存已满，已放在此草稿文字的下方。"
