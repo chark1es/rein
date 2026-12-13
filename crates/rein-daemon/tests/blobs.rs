@@ -263,6 +263,7 @@ impl Client {
                 | ServerFrame::HarnessSetupEvent { .. }
                 | ServerFrame::HarnessModelsEvent { .. }
                 | ServerFrame::HostUpdateEvent { .. }
+                | ServerFrame::HostUpdateAvailable { .. }
                 | ServerFrame::ScheduleEvent { .. }
                 | ServerFrame::ImportEvent { .. }
                 | ServerFrame::ProjectCloneEvent { .. }
