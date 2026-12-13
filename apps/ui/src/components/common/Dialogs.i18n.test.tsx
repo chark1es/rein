@@ -15,7 +15,6 @@ vi.mock("@/lib/store/appStore", () => ({
 vi.mock("@/features/mcp/store", () => ({
   applyMcpImport: vi.fn(),
   loadMcpTools: vi.fn(),
-  previewMcpImport: vi.fn(),
   removeMcpServer: mcp.removeMcpServer,
   resolveMcpConflict: vi.fn(),
   shareMcpServer: vi.fn(),

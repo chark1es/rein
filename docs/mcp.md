@@ -95,9 +95,23 @@ clients subscribed to `Topic::Mcp` as the transient `McpServerStatus` and `McpTo
 | Antigravity | `~/.gemini/config/mcp_config.json` |
 
 The preview separates entries that can be imported from conflicts (same name, different
-configuration). `ApplyImport` writes only the non-conflicting candidates. A conflict needs an
-explicit `ResolveConflict` with one of `KeepMine`, `UseTheirs`, `Rename { name }` or `Skip`.
+configuration). `ApplyImport` writes only the non-conflicting candidates: the ones listed in
+its optional `names`, or every one when `names` is absent. A preview says `selective: true` when
+its daemon honours `names`; an older daemon omits it and ignores `names`, so the client imports a
+subset from it one name at a time with `ResolveConflict { UseTheirs }`. A conflict needs an
+explicit `ResolveConflict` with one of `KeepMine`, `UseTheirs`, `Rename { name }` or `Skip`;
+`Rename` is refused when the new name is already taken, checked under the hub's edit lock.
 Imported secret values are moved into the secret store; the registry keeps references.
+
+The client detects servers without being asked: the import dialog sends `Import` for every
+harness as soon as it opens. Harnesses with the same name and config share one row; a config that
+differs, or that holds secrets (a preview has their names, not their values), gets its own row,
+and only one row per name can be checked, since rein keeps one server per name. Each row imports
+from the first harness listed. Within one harness only its first entry for a name is offered,
+because that is the one the daemon imports. After a partial failure the dialog reads again, so it
+lists only what is left with the user's choices kept, and the server list is reloaded. An empty
+MCP page shows how many servers were found, and the Add server dialog always links to the
+import. A project folder is optional and only adds that folder's `.mcp.json` and `opencode.json`.
 
 ## Secrets
 

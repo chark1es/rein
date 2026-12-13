@@ -1612,7 +1612,41 @@ function buildSkillImportPreview(
   };
 }
 
-function buildMcpImportPreview(existing: McpServerView[]): McpImportPreview {
+function buildMcpImportPreview(existing: McpServerView[], harness: HarnessKind): McpImportPreview {
+  const has = (name: string) => existing.some((server) => server.name === name);
+  // Codex shares one server with Claude Code and adds one of its own; the
+  // others have no config file, so detection shows every case at once.
+  if (harness === "codex") {
+    return {
+      harness,
+      origins: ["~/.codex/config.toml"],
+      candidates: [
+        {
+          name: "figma",
+          transport: {
+            type: "stdio",
+            command: "npx",
+            args: ["-y", "@modelcontextprotocol/server-figma"],
+            cwd: null,
+            env_keys: ["FIGMA_TOKEN"],
+          },
+          origin: "~/.codex/config.toml",
+          existing: has("figma"),
+        },
+        {
+          name: "linear",
+          transport: { type: "http", url: "https://mcp.linear.app/mcp", header_keys: [] },
+          origin: "~/.codex/config.toml",
+          existing: has("linear"),
+        },
+      ],
+      conflicts: [],
+      selective: true,
+    };
+  }
+  if (harness !== "claude_code") {
+    return { harness, origins: [], candidates: [], conflicts: [], selective: true };
+  }
   const conflicting = existing.find((server) => server.name === "playwright");
   const transport: McpTransportView = {
     type: "stdio",
@@ -1634,13 +1668,13 @@ function buildMcpImportPreview(existing: McpServerView[]): McpImportPreview {
         name: "figma",
         transport,
         origin: "~/.claude.json",
-        existing: false,
+        existing: has("figma"),
       },
       {
         name: "chrome-devtools",
         transport: incoming,
         origin: "~/code/api/.mcp.json",
-        existing: false,
+        existing: has("chrome-devtools"),
       },
     ],
     conflicts: conflicting
@@ -1658,6 +1692,7 @@ function buildMcpImportPreview(existing: McpServerView[]): McpImportPreview {
           },
         ]
       : [],
+    selective: true,
   };
 }
 
@@ -4713,16 +4748,18 @@ class MockDaemon {
       case "import": {
         this.ok(id, {
           type: "mcp_import_preview",
-          preview: buildMcpImportPreview(this.mcpServers),
+          preview: buildMcpImportPreview(this.mcpServers, request.harness),
         });
         return;
       }
       case "apply_import": {
-        const preview = buildMcpImportPreview(this.mcpServers);
+        const preview = buildMcpImportPreview(this.mcpServers, request.harness);
+        const added: McpServerView[] = [];
         for (const candidate of preview.candidates) {
           if (candidate.existing) continue;
+          if (request.names && !request.names.includes(candidate.name)) continue;
           if (this.mcpServers.some((server) => server.name === candidate.name)) continue;
-          this.mcpServers.push({
+          const server: McpServerView = {
             id: `srv_${candidate.name.replace(/[^a-z0-9]+/gi, "_")}`,
             name: candidate.name,
             transport: candidate.transport,
@@ -4733,12 +4770,15 @@ class MockDaemon {
             last_error: null,
             runs_on: null,
             shared_to: [],
-            imported_from: "claude_code",
+            imported_from: request.harness,
             updated_at: iso(),
-          });
+          };
+          this.mcpServers.push(server);
+          added.push(server);
         }
         this.mcpServers.sort((left, right) => left.name.localeCompare(right.name));
-        this.ok(id, { type: "mcp_servers", servers: this.sortedMcp() });
+        // Like the daemon, the reply lists only what this import added.
+        this.ok(id, { type: "mcp_servers", servers: added });
         return;
       }
       case "resolve_conflict": {
@@ -4749,7 +4789,7 @@ class MockDaemon {
         }
         const current = this.mcpServers[index];
         if (!current) return;
-        const preview = buildMcpImportPreview(this.mcpServers);
+        const preview = buildMcpImportPreview(this.mcpServers, request.harness);
         const conflict = preview.conflicts.find((entry) => entry.name === request.name);
         let next = { ...current, last_error: null, updated_at: iso() };
         if (request.resolution.action === "use_theirs" && conflict) {

@@ -22,4 +22,10 @@ candidates: Array<McpImportCandidate>,
 /**
  * Entries that collide by name with a different configuration.
  */
-conflicts: Array<McpImportConflict>, };
+conflicts: Array<McpImportConflict>, 
+/**
+ * Whether this daemon's [`McpRequest::ApplyImport`] honours `names`.
+ * Older daemons omit it (read as `false`) and import every candidate,
+ * so a client imports a subset from them one name at a time instead.
+ */
+selective: boolean, };

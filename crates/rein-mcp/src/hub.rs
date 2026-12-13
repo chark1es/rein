@@ -832,9 +832,26 @@ impl McpHub {
 
     /// Adds or updates a server.
     pub async fn upsert(&self, input: McpServerInput) -> Result<McpServerView, HubError> {
+        self.write_server(input, false).await
+    }
+
+    /// Adds a server only when its name is free, checked under the edit lock
+    /// so two writes cannot both see the name free.
+    pub async fn create(&self, input: McpServerInput) -> Result<McpServerView, HubError> {
+        self.write_server(input, true).await
+    }
+
+    async fn write_server(
+        &self,
+        input: McpServerInput,
+        create_only: bool,
+    ) -> Result<McpServerView, HubError> {
         let _edit = self.edit.lock().await;
         let name = names::normalise_server_name(&input.name);
         let existing = self.registry.get(&name).await?;
+        if create_only && existing.is_some() {
+            return Err(HubError::Conflict(name));
+        }
         match names::validate_server_name(&name) {
             Ok(()) => {}
             // 1.x allowed a server named `rein`; one saved then stays
@@ -1073,18 +1090,27 @@ impl McpHub {
         Ok(import::preview(harness, scan, &existing))
     }
 
-    /// Applies every non-conflicting candidate.
+    /// Applies the non-conflicting candidates named in `names`, or every one
+    /// when `names` is `None`.
     pub async fn apply_import(
         &self,
         harness: HarnessKind,
         workspace: Option<String>,
+        names: Option<Vec<String>>,
     ) -> Result<Vec<McpServerView>, HubError> {
         let scan = self.read_import(harness, workspace.as_deref())?;
         let existing = self.registry.list().await?;
         let preview = import::preview(harness, scan, &existing);
+        let wanted: Option<BTreeSet<String>> = names.map(|names| names.into_iter().collect());
         let mut applied = Vec::new();
         for candidate in preview.candidates {
             if candidate.existing {
+                continue;
+            }
+            if wanted
+                .as_ref()
+                .is_some_and(|wanted| !wanted.contains(&candidate.name))
+            {
                 continue;
             }
             if let Some(server) =
@@ -1111,18 +1137,21 @@ impl McpHub {
         resolution: McpConflictResolution,
         workspace: Option<String>,
     ) -> Result<Option<McpServerView>, HubError> {
-        let target = match resolution {
+        // A rename makes a new server; it never replaces another one.
+        let (target, create) = match resolution {
             McpConflictResolution::KeepMine | McpConflictResolution::Skip => return Ok(None),
-            McpConflictResolution::UseTheirs => names::normalise_server_name(name),
-            McpConflictResolution::Rename { name } => names::normalise_server_name(&name),
+            McpConflictResolution::UseTheirs => (names::normalise_server_name(name), false),
+            McpConflictResolution::Rename { name } => (names::normalise_server_name(&name), true),
         };
         let Some(server) = self.find_import(harness, workspace.as_deref(), name)? else {
             return Err(HubError::NotFound(name.to_owned()));
         };
-        Ok(Some(
-            self.upsert(import_input(&target, &server, Some(server.origin.clone())))
-                .await?,
-        ))
+        let input = import_input(&target, &server, Some(server.origin.clone()));
+        Ok(Some(if create {
+            self.create(input).await?
+        } else {
+            self.upsert(input).await?
+        }))
     }
 
     fn read_import(
@@ -1576,8 +1605,12 @@ impl McpHub {
             McpRequest::Import { harness, workspace } => {
                 Ok(McpReply::Preview(self.import(harness, workspace).await?))
             }
-            McpRequest::ApplyImport { harness, workspace } => {
-                let servers = self.apply_import(harness, workspace).await?;
+            McpRequest::ApplyImport {
+                harness,
+                workspace,
+                names,
+            } => {
+                let servers = self.apply_import(harness, workspace, names).await?;
                 Ok(McpReply::Imported(servers))
             }
             McpRequest::ResolveConflict {
@@ -2091,5 +2124,120 @@ mod tests {
         let input = import_input("x", &server, None);
         let json = serde_json::to_string(&input).unwrap();
         assert!(json.contains("secret"));
+    }
+
+    /// Importing with names applies only the entries the user checked.
+    #[tokio::test]
+    async fn apply_import_applies_only_the_named_candidates() {
+        let hub = hub().await;
+        let workspace = tempfile::tempdir().unwrap();
+        std::fs::write(
+            workspace.path().join(".mcp.json"),
+            json!({
+                "mcpServers": {
+                    "rein-import-keep": { "command": "npx", "args": ["keep"] },
+                    "rein-import-skip": { "command": "npx", "args": ["skip"] }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let root = Some(workspace.path().display().to_string());
+        let applied = hub
+            .apply_import(
+                HarnessKind::ClaudeCode,
+                root,
+                Some(vec!["rein-import-keep".into()]),
+            )
+            .await
+            .unwrap();
+        let names: Vec<&str> = applied.iter().map(|server| server.name.as_str()).collect();
+        assert_eq!(names, ["rein-import-keep"]);
+        assert!(
+            hub.registry
+                .get("rein-import-skip")
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    /// A rename makes a new server and never replaces one rein already has.
+    #[tokio::test]
+    async fn resolve_import_refuses_a_rename_onto_a_taken_name() {
+        let hub = hub().await;
+        for name in ["rein-import-dup", "rein-import-taken"] {
+            hub.upsert(McpServerInput {
+                name: name.into(),
+                transport: McpTransportInput::Stdio {
+                    command: "npx".into(),
+                    args: vec!["mine".into()],
+                    cwd: None,
+                    env: Vec::new(),
+                },
+                tags: Vec::new(),
+                enabled: McpEnabledMatrix::default(),
+            })
+            .await
+            .unwrap();
+        }
+        let workspace = tempfile::tempdir().unwrap();
+        std::fs::write(
+            workspace.path().join(".mcp.json"),
+            json!({ "mcpServers": { "rein-import-dup": { "command": "npx", "args": ["theirs"] } } })
+                .to_string(),
+        )
+        .unwrap();
+        let error = hub
+            .resolve_import(
+                HarnessKind::ClaudeCode,
+                "rein-import-dup",
+                McpConflictResolution::Rename {
+                    name: "Rein-Import-Taken".into(),
+                },
+                Some(workspace.path().display().to_string()),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(error, HubError::Conflict(name) if name == "rein-import-taken"));
+    }
+
+    /// Two renames racing onto one free name: one creates it, the other is refused.
+    #[tokio::test]
+    async fn concurrent_renames_onto_one_name_create_it_once() {
+        let hub = hub().await;
+        let workspace = tempfile::tempdir().unwrap();
+        std::fs::write(
+            workspace.path().join(".mcp.json"),
+            json!({ "mcpServers": {
+                "rein-race-a": { "command": "npx", "args": ["a"] },
+                "rein-race-b": { "command": "npx", "args": ["b"] }
+            } })
+            .to_string(),
+        )
+        .unwrap();
+        let root = Some(workspace.path().display().to_string());
+        let rename = |name: &'static str| {
+            let hub = hub.clone();
+            let root = root.clone();
+            async move {
+                hub.resolve_import(
+                    HarnessKind::ClaudeCode,
+                    name,
+                    McpConflictResolution::Rename {
+                        name: "rein-race-target".into(),
+                    },
+                    root,
+                )
+                .await
+            }
+        };
+        let (first, second) = tokio::join!(rename("rein-race-a"), rename("rein-race-b"));
+        let refused = [&first, &second]
+            .iter()
+            .filter(|result| matches!(result, Err(HubError::Conflict(_))))
+            .count();
+        assert_eq!(refused, 1, "{first:?} / {second:?}");
+        assert!(first.is_ok() || second.is_ok());
     }
 }
