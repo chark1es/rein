@@ -369,6 +369,42 @@ pub fn release_archive_name(release: &ReleaseInfo, target: &str) -> String {
     name
 }
 
+/// The download URLs an install of `release` on `target` needs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InstallAssets<'a> {
+    /// The archive's asset name (the rein one, or the h4rn one before the rename).
+    pub archive_name: String,
+    /// The archive.
+    pub archive: &'a str,
+    /// `SHA256SUMS`.
+    pub sums: &'a str,
+    /// `SHA256SUMS.sig`, the signature that binds version, target and binary.
+    pub sums_signature: &'a str,
+}
+
+/// Whether `release` carries everything an install on `target` needs: this
+/// target's archive, the checksum file and its signature (ADR-138). One check
+/// for every path that reads a release, so a machine never advertises an
+/// update it cannot install and an install fails before it downloads.
+pub fn install_assets<'a>(release: &'a ReleaseInfo, target: &str) -> Result<InstallAssets<'a>> {
+    let sums_signature = release.assets.get("SHA256SUMS.sig").with_context(|| {
+        format!(
+            "release {} has no SHA256SUMS.sig; refusing to install a release whose \
+             checksums are not signed",
+            release.version
+        )
+    })?;
+    let archive_name = release_archive_name(release, target);
+    let archive = release.asset(&archive_name)?;
+    let sums = release.asset("SHA256SUMS")?;
+    Ok(InstallAssets {
+        archive_name,
+        archive,
+        sums,
+        sums_signature,
+    })
+}
+
 /// The target name used in release asset names.
 ///
 /// Apple builds are published as one universal archive; the other targets
@@ -1841,22 +1877,16 @@ pub(crate) async fn run_with(options: UpdateOptions, deps: UpdateDeps) -> Result
     };
     // The checksums are only trusted through their signature, which binds the
     // release version and target through the asset name inside the file.
-    let sums_url = release.assets.get("SHA256SUMS.sig").with_context(|| {
-        format!(
-            "release {} has no SHA256SUMS.sig; refusing to install a release whose \
-             checksums are not signed",
-            release.version
-        )
-    })?;
+    let assets = install_assets(&release, TARGET_TRIPLE)?;
 
     // Fail before downloading anything when the daemon that would restart is
     // busy, using the service's endpoint rather than this process's bind.
     check_target_idle(&target, options.force, service_active.as_ref()).await?;
 
-    let asset_name = release_archive_name(&release, TARGET_TRIPLE);
-    let archive = client.download(release.asset(&asset_name)?).await?;
-    let sums = client.download(release.asset("SHA256SUMS")?).await?;
-    let sums_signature = String::from_utf8(client.download(sums_url).await?)
+    let asset_name = assets.archive_name.clone();
+    let archive = client.download(assets.archive).await?;
+    let sums = client.download(assets.sums).await?;
+    let sums_signature = String::from_utf8(client.download(assets.sums_signature).await?)
         .context("SHA256SUMS.sig is not UTF-8")?;
     let sums = String::from_utf8(sums).context("SHA256SUMS is not UTF-8")?;
     verify_download(&asset_name, &archive, &sums, &sums_signature, public_key)?;
@@ -2305,6 +2335,39 @@ mod tests {
         );
         // Neither: the rein name, so the error names what was expected.
         assert_eq!(release_archive_name(&release(&[]), target), new);
+    }
+
+    #[test]
+    fn a_release_is_installable_only_with_this_targets_archive_and_signed_sums() {
+        let target = "x86_64-unknown-linux-gnu";
+        let release = |names: &[&str]| ReleaseInfo {
+            version: "1.3.0".into(),
+            assets: names
+                .iter()
+                .map(|name| ((*name).to_owned(), format!("https://example.test/{name}")))
+                .collect(),
+        };
+        let archive = archive_name("1.3.0", target);
+        let complete = release(&[&archive, "SHA256SUMS", "SHA256SUMS.sig"]);
+        let assets = install_assets(&complete, target).expect("installable");
+        assert_eq!(assets.archive_name, archive);
+        assert_eq!(assets.sums, "https://example.test/SHA256SUMS");
+        assert_eq!(assets.sums_signature, "https://example.test/SHA256SUMS.sig");
+
+        // No signature: never installed, whatever else is there.
+        let unsigned = install_assets(&release(&[&archive, "SHA256SUMS"]), target)
+            .expect_err("unsigned")
+            .to_string();
+        assert!(unsigned.contains("SHA256SUMS.sig"), "{unsigned}");
+        // Another platform's archive only.
+        let other = archive_name("1.3.0", "aarch64-pc-windows-msvc");
+        assert!(
+            install_assets(&release(&[&other, "SHA256SUMS", "SHA256SUMS.sig"]), target).is_err()
+        );
+        // No checksum file.
+        assert!(install_assets(&release(&[&archive, "SHA256SUMS.sig"]), target).is_err());
+        // A tag with no assets yet (a release still uploading).
+        assert!(install_assets(&release(&[]), target).is_err());
     }
 
     #[test]

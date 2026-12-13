@@ -215,6 +215,21 @@ mod tests {
     }
 
     #[test]
+    fn a_later_release_is_its_own_frame() {
+        let frame = crate::ServerFrame::HostUpdateAvailable {
+            available_version: Some("2.6.0".into()),
+        };
+        let value = serde_json::to_value(&frame).expect("json");
+        assert_eq!(value["kind"], "host_update_available");
+        assert_eq!(value["available_version"], "2.6.0");
+        let none = serde_json::to_value(crate::ServerFrame::HostUpdateAvailable {
+            available_version: None,
+        })
+        .expect("json");
+        assert!(none["available_version"].is_null());
+    }
+
+    #[test]
     fn stages_and_failures_have_stable_tags() {
         let event = HostUpdateEvent {
             request_id: "r1".into(),

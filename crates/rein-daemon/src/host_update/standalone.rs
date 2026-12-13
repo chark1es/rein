@@ -62,6 +62,10 @@ pub fn decide(signed: bool, supervision: Supervision) -> Capability {
 pub trait Releases: Send + Sync {
     /// The newest published release.
     async fn latest(&self) -> anyhow::Result<ReleaseInfo>;
+    /// Whether `release` has what an install here needs: this target's
+    /// archive, `SHA256SUMS` and its signature ([`update::install_assets`]).
+    /// Read from its metadata alone; nothing is downloaded (ADR-138).
+    fn installable(&self, release: &ReleaseInfo) -> anyhow::Result<()>;
     /// The verified daemon binary of `release` for this target.
     async fn binary(&self, release: &ReleaseInfo) -> anyhow::Result<Vec<u8>>;
 }
@@ -78,16 +82,17 @@ impl Releases for SignedReleases {
         self.client.latest().await
     }
 
+    fn installable(&self, release: &ReleaseInfo) -> anyhow::Result<()> {
+        update::install_assets(release, update::TARGET_TRIPLE).map(|_| ())
+    }
+
     async fn binary(&self, release: &ReleaseInfo) -> anyhow::Result<Vec<u8>> {
         use anyhow::Context as _;
-        let sums_url = release
-            .assets
-            .get("SHA256SUMS.sig")
-            .context("the release has no SHA256SUMS.sig")?;
-        let asset = update::release_archive_name(release, update::TARGET_TRIPLE);
-        let archive = self.client.download(release.asset(&asset)?).await?;
-        let sums = self.client.download(release.asset("SHA256SUMS")?).await?;
-        let signature = String::from_utf8(self.client.download(sums_url).await?)
+        let assets = update::install_assets(release, update::TARGET_TRIPLE)?;
+        let asset = assets.archive_name.clone();
+        let archive = self.client.download(assets.archive).await?;
+        let sums = self.client.download(assets.sums).await?;
+        let signature = String::from_utf8(self.client.download(assets.sums_signature).await?)
             .context("SHA256SUMS.sig is not UTF-8")?;
         let sums = String::from_utf8(sums).context("SHA256SUMS is not UTF-8")?;
         update::verify_download(&asset, &archive, &sums, &signature, &self.public_key)?;
@@ -362,6 +367,12 @@ impl Backend for StandaloneBackend {
         self.check.as_ref().and_then(ReleaseCheck::available)
     }
 
+    fn watch_available(&self, listener: super::AvailableListener) {
+        if let Some(check) = &self.check {
+            check.watch(listener);
+        }
+    }
+
     async fn prepare(&self, request_id: &str, progress: Progress) -> HostUpdateStage {
         let Some(releases) = &self.releases else {
             return HostUpdateStage::Failed {
@@ -377,10 +388,15 @@ impl Backend for StandaloneBackend {
             Err(error) => return failed(HostUpdateFailure::CheckFailed, format!("{error:#}")),
         };
         if let Some(check) = &self.check {
-            check.record(&release.version);
+            check.record(&release);
         }
         if !update::is_newer(&release.version, &self.running) {
             return HostUpdateStage::UpToDate;
+        }
+        // The same check the advertised version passed: a release without
+        // this target's archive or signed checksums fails before any download.
+        if let Err(error) = releases.installable(&release) {
+            return failed(HostUpdateFailure::DownloadFailed, format!("{error:#}"));
         }
         // Installing it again would restart the machine without updating
         // it; someone retries it there (`reind update`).
@@ -519,6 +535,27 @@ mod tests {
     struct FakeReleases {
         latest: String,
         fail_download: bool,
+        /// The release lists no signature for its checksums.
+        unsigned: bool,
+    }
+
+    /// What a published release lists: this target's archive and the signed
+    /// checksums, or the checksums alone when `unsigned`.
+    fn listed(version: &str, unsigned: bool) -> HashMap<String, String> {
+        let mut names = vec![
+            update::archive_name(version, update::TARGET_TRIPLE),
+            "SHA256SUMS".to_owned(),
+        ];
+        if !unsigned {
+            names.push("SHA256SUMS.sig".to_owned());
+        }
+        names
+            .into_iter()
+            .map(|name| {
+                let url = format!("https://example.test/{name}");
+                (name, url)
+            })
+            .collect()
     }
 
     #[async_trait]
@@ -526,8 +563,12 @@ mod tests {
         async fn latest(&self) -> anyhow::Result<ReleaseInfo> {
             Ok(ReleaseInfo {
                 version: self.latest.clone(),
-                assets: HashMap::new(),
+                assets: listed(&self.latest, self.unsigned),
             })
+        }
+
+        fn installable(&self, release: &ReleaseInfo) -> anyhow::Result<()> {
+            update::install_assets(release, update::TARGET_TRIPLE).map(|_| ())
         }
 
         async fn binary(&self, release: &ReleaseInfo) -> anyhow::Result<Vec<u8>> {
@@ -587,6 +628,7 @@ mod tests {
             Some(Arc::new(FakeReleases {
                 latest: latest.into(),
                 fail_download,
+                unsigned: false,
             })),
             dir.join("reind"),
             dir,
@@ -645,6 +687,43 @@ mod tests {
             Some(newer()),
             "known without another request"
         );
+    }
+
+    #[tokio::test]
+    async fn a_release_it_cannot_install_is_never_advertised() {
+        let dir = tempfile::tempdir().unwrap();
+        let backend = StandaloneBackend::new(
+            decide(true, Supervision::Started { restarts: true }),
+            Some(Arc::new(FakeReleases {
+                latest: newer(),
+                fail_download: false,
+                unsigned: true,
+            })),
+            dir.path().join("reind"),
+            dir.path(),
+            Arc::new(Scripted {
+                begin: Box::new(|| Ok(())),
+                replace: Arc::new(|_, _| Ok(())),
+            }),
+            Arc::new(RestartSignal::default()),
+        );
+        // The background check reads the release and finds no signature.
+        assert!(backend.release_check().unwrap().refresh().await);
+        assert_eq!(backend.available_version(), None);
+        // A preparation's read goes through the same check, and fails before
+        // it downloads anything.
+        let stage = backend.prepare("r1", quiet()).await;
+        assert!(
+            matches!(
+                &stage,
+                HostUpdateStage::Failed {
+                    failure: HostUpdateFailure::DownloadFailed,
+                    detail: Some(detail),
+                } if detail.contains("SHA256SUMS.sig")
+            ),
+            "{stage:?}"
+        );
+        assert_eq!(backend.release_check().unwrap().known(), None);
     }
 
     fn backend_on(dir: &Path, latest: &str) -> (StandaloneBackend, Arc<RestartSignal>) {

@@ -153,6 +153,8 @@ pub struct DesktopChannel {
     send: Box<dyn Fn(&ToShell) -> bool + Send + Sync>,
     state: Mutex<Attached>,
     reports: broadcast::Sender<(String, HostUpdateStage)>,
+    /// Told each change of the release this machine offers (ADR-138).
+    listener: std::sync::OnceLock<super::AvailableListener>,
 }
 
 impl DesktopChannel {
@@ -163,6 +165,7 @@ impl DesktopChannel {
             send,
             state: Mutex::new(Attached::default()),
             reports,
+            listener: std::sync::OnceLock::new(),
         })
     }
 
@@ -221,15 +224,46 @@ impl DesktopChannel {
     }
 
     fn detach(&self) {
-        let mut state = self.lock();
-        if state.attached {
-            tracing::info!("the desktop app closed the control channel");
+        self.announcing(|| {
+            let mut state = self.lock();
+            if state.attached {
+                tracing::info!("the desktop app closed the control channel");
+            }
+            state.attached = false;
+        });
+    }
+
+    /// The newer release the attached app knows of.
+    fn offered(&self) -> Option<String> {
+        let state = self.lock();
+        if !state.attached {
+            return None;
         }
-        state.attached = false;
+        state
+            .available_version
+            .clone()
+            .filter(|version| crate::update::is_newer(version, crate::version()))
+    }
+
+    /// Runs `change` and tells the listener when it changed what this
+    /// machine offers.
+    fn announcing(&self, change: impl FnOnce()) {
+        let before = self.offered();
+        change();
+        let after = self.offered();
+        if before != after
+            && let Some(listener) = self.listener.get()
+        {
+            listener(after);
+        }
     }
 
     /// Applies one message from the app.
     pub fn receive(&self, message: FromShell) {
+        self.announcing(|| self.apply(message));
+    }
+
+    fn apply(&self, message: FromShell) {
         match message {
             FromShell::Hello {
                 version,
@@ -322,14 +356,11 @@ impl Backend for DesktopChannel {
     fn available_version(&self) -> Option<String> {
         // The app checks its own feed every few hours (ADR-043) and says what
         // it found; nothing here asks the feed.
-        let state = self.lock();
-        if !state.attached {
-            return None;
-        }
-        state
-            .available_version
-            .clone()
-            .filter(|version| crate::update::is_newer(version, crate::version()))
+        self.offered()
+    }
+
+    fn watch_available(&self, listener: super::AvailableListener) {
+        let _ = self.listener.set(listener);
     }
 
     async fn prepare(&self, request_id: &str, progress: Progress) -> HostUpdateStage {
@@ -499,6 +530,33 @@ mod tests {
         // The app closing stdin forgets it.
         channel.read_blocking(&b""[..]);
         assert_eq!(channel.available_version(), None);
+    }
+
+    #[tokio::test]
+    async fn each_change_of_the_offered_release_is_announced() {
+        let (channel, _) = channel();
+        let heard = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&heard);
+        channel.watch_available(Arc::new(move |version| {
+            sink.lock().unwrap().push(version);
+        }));
+        channel.receive(FromShell::Hello {
+            version: CONTROL_VERSION,
+            enabled: true,
+            not_applied_version: None,
+            available_version: None,
+        });
+        // The app's updater finds a release after the phone connected.
+        channel.receive(FromShell::Available {
+            version: Some(newer()),
+        });
+        // Said again: no change, nothing announced.
+        channel.receive(FromShell::Available {
+            version: Some(newer()),
+        });
+        // The app goes away: nothing is offered any more.
+        channel.read_blocking(&b""[..]);
+        assert_eq!(*heard.lock().unwrap(), vec![Some(newer()), None]);
     }
 
     #[tokio::test]

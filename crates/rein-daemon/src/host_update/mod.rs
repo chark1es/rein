@@ -48,6 +48,10 @@ pub const COMMIT_TIMEOUT: Duration = Duration::from_secs(2 * 60);
 /// What a backend reports while it works; each call becomes one frame.
 pub type Progress = Arc<dyn Fn(HostUpdateStage) + Send + Sync>;
 
+/// Told the newest release this machine would install whenever that changes
+/// (ADR-138): `None` when there is none any more.
+pub type AvailableListener = Arc<dyn Fn(Option<String>) + Send + Sync>;
+
 /// A failure with the underlying error, for the frame's `detail`.
 pub type Failure = (HostUpdateFailure, Option<String>);
 
@@ -85,6 +89,12 @@ pub trait Backend: Send + Sync {
     fn available_version(&self) -> Option<String> {
         None
     }
+
+    /// Asks the backend to tell `listener` each change of
+    /// [`Self::available_version`], so connected clients hear of a release
+    /// found after their `Hello`. A backend that never learns of one later
+    /// ignores it.
+    fn watch_available(&self, _listener: AvailableListener) {}
 
     /// Checks and downloads. Returns the terminal stage: ready to install, up
     /// to date or failed. `progress` gets the stages before it.
@@ -185,6 +195,8 @@ pub struct HostUpdateService {
     backend: Arc<dyn Backend>,
     turns: Arc<dyn ActiveTurns>,
     events: broadcast::Sender<HostUpdateEvent>,
+    /// Each change of the newest release this machine would install.
+    available: broadcast::Sender<Option<String>>,
     inner: Mutex<Inner>,
     restart: Arc<RestartSignal>,
 }
@@ -197,10 +209,16 @@ impl HostUpdateService {
         restart: Arc<RestartSignal>,
     ) -> Arc<Self> {
         let (events, _) = broadcast::channel(64);
+        let (available, _) = broadcast::channel(8);
+        let sender = available.clone();
+        backend.watch_available(Arc::new(move |version| {
+            let _ = sender.send(version);
+        }));
         Arc::new(Self {
             backend,
             turns,
             events,
+            available,
             inner: Mutex::new(Inner {
                 flight: Flight::Idle,
                 generation: 0,
@@ -230,6 +248,12 @@ impl HostUpdateService {
     /// Progress frames for every request.
     pub fn subscribe(&self) -> broadcast::Receiver<HostUpdateEvent> {
         self.events.subscribe()
+    }
+
+    /// Each change of [`SelfUpdate::available_version`] after it was
+    /// reported (ADR-138).
+    pub fn subscribe_available(&self) -> broadcast::Receiver<Option<String>> {
+        self.available.subscribe()
     }
 
     /// What `Hello` reports. `allowed` is whether the connection holds the
@@ -559,6 +583,7 @@ mod tests {
         commit_release: Notify,
         cancels: AtomicUsize,
         available: Mutex<Option<String>>,
+        listener: Mutex<Option<AvailableListener>>,
     }
 
     impl Fake {
@@ -579,6 +604,7 @@ mod tests {
                 commit_release: Notify::new(),
                 cancels: AtomicUsize::new(0),
                 available: Mutex::new(None),
+                listener: Mutex::new(None),
             })
         }
 
@@ -597,6 +623,10 @@ mod tests {
 
         fn available_version(&self) -> Option<String> {
             self.available.lock().unwrap().clone()
+        }
+
+        fn watch_available(&self, listener: AvailableListener) {
+            *self.listener.lock().unwrap() = Some(listener);
         }
 
         async fn prepare(&self, _request_id: &str, progress: Progress) -> HostUpdateStage {
@@ -707,6 +737,24 @@ mod tests {
             Some("9.9.9"),
             "reported whatever the connection's scope"
         );
+    }
+
+    #[tokio::test]
+    async fn a_release_found_after_the_hello_reaches_connected_clients() {
+        let fake = Fake::new(SelfUpdateMethod::Daemon);
+        let service = service(Arc::clone(&fake), 0);
+        // A client connected and read its hello before the check ended.
+        assert_eq!(service.self_update(true).available_version, None);
+        let mut frames = service.subscribe_available();
+        *fake.available.lock().unwrap() = Some("9.9.9".into());
+        let listener = fake.listener.lock().unwrap().clone().expect("watched");
+        listener(Some("9.9.9".into()));
+        assert_eq!(
+            frames.recv().await.expect("frame").as_deref(),
+            Some("9.9.9")
+        );
+        listener(None);
+        assert_eq!(frames.recv().await.expect("frame"), None);
     }
 
     #[tokio::test]
