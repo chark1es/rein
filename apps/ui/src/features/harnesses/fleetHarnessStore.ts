@@ -249,6 +249,13 @@ const controllers = new Map<string, Controller>();
  */
 const starting = new Map<string, number>();
 let opens = 0;
+/**
+ * Side connections that could not be reached, by machine: the connection
+ * key each failed over. The mark holds only for that machine over that same
+ * side connection, until Retry; the machine coming to the front, or reached
+ * over another connection, is asked afresh.
+ */
+const failedSide = new Map<string, string | null>();
 /** Pages watching; controllers start for them and stay while at least one does. */
 let watchers = 0;
 
@@ -268,10 +275,25 @@ function blank(online: boolean): MachineProviders {
   };
 }
 
-/** A run that outlives its controller (a reconnect or a switch): output and results. */
+/**
+ * What outlives a controller (a reconnect, a switch, a Retry): the rows it
+ * last read, shown until the new one answers, and how their updates ended.
+ */
 function pickRun(entry: MachineProviders | undefined): Partial<MachineProviders> {
   if (!entry) return {};
-  return { output: entry.output, results: entry.results };
+  return { rows: entry.rows, output: entry.output, results: entry.results };
+}
+
+/** Marks machine `key` unreachable over the side connection `connection`. */
+function markUnreachable(key: string, connection: string | null): void {
+  failedSide.set(key, connection);
+  const entry = state.machines[key];
+  setEntry(key, {
+    ...(entry ?? blank(false)),
+    phase: "unreachable",
+    online: false,
+    loading: false,
+  });
 }
 
 function canUpdateOf(selfUpdate: SelfUpdate | null | undefined): boolean | null {
@@ -419,8 +441,8 @@ class Controller {
         this.patch({ canUpdate: canUpdateOf(info.selfUpdate), online: true });
       } catch {
         if (!this.current()) return;
-        this.patch({ phase: "unreachable", online: false });
         this.dispose();
+        markUnreachable(this.key, this.connection);
         return;
       }
     } else {
@@ -461,9 +483,9 @@ class Controller {
     }
     this.interrupt();
     if (this.kind === "side") {
-      this.patch({ phase: "unreachable", online: false, loading: false });
       this.dispose();
       if (watchers === 0) dropEntry(this.key);
+      else markUnreachable(this.key, this.connection);
       return;
     }
     releaseIfIdle(this);
@@ -826,8 +848,9 @@ async function startController(key: string, kind: "borrowed" | "side"): Promise<
   try {
     opener = await sessionOpener();
   } catch {
-    if (starting.get(key) === open) starting.delete(key);
-    if (state.machines[key]) setEntry(key, { ...state.machines[key], phase: "unreachable" });
+    if (starting.get(key) !== open) return;
+    starting.delete(key);
+    if (state.machines[key]) markUnreachable(key, connectionKey(machine));
     return;
   }
   // Cancelled (the last page left, a teardown) or replaced by a newer open.
@@ -838,12 +861,19 @@ async function startController(key: string, kind: "borrowed" | "side"): Promise<
   if (!state.machines[key]) setEntry(key, { ...blank(false), ...pickRun(previous) });
   const session = opener.open(key, "providers");
   if (!session) {
-    setEntry(key, { ...(state.machines[key] ?? blank(false)), phase: "unreachable" });
+    markUnreachable(key, connectionKey(machine));
     return;
   }
   const controller = new Controller(key, kind, session, null, connectionKey(machine));
   controllers.set(key, controller);
   await controller.start({ canUpdate: null, online: false });
+}
+
+/** Whether machine `key`'s side connection, as the account lists it now, is the one that failed. */
+function sideFailed(key: string): boolean {
+  if (state.machines[key]?.phase !== "unreachable" || !failedSide.has(key)) return false;
+  const machine = getRemoteState().machines.find((candidate) => candidate.id === key);
+  return machine !== undefined && failedSide.get(key) === connectionKey(machine);
 }
 
 /**
@@ -868,8 +898,11 @@ export function syncProviderSessions(): void {
   for (const [key, kind] of wanted) {
     // Running, or being opened (the opener loads late).
     if (controllers.has(key) || starting.has(key)) continue;
-    // Could not be reached: Retry asks again.
-    if (state.machines[key]?.phase === "unreachable") continue;
+    // This side connection could not be reached: Retry asks again. The
+    // machine in front, or the same machine over another connection, is
+    // asked afresh.
+    if (kind === "side" && sideFailed(key)) continue;
+    failedSide.delete(key);
     void startController(key, kind);
   }
 }
@@ -887,8 +920,10 @@ export function watchProviders(): () => void {
     released = true;
     watchers -= 1;
     if (watchers > 0) return;
-    // Opens still waiting for the opener are cancelled; the next page starts its own.
+    // Opens still waiting for the opener are cancelled; the next page starts
+    // its own and asks every machine afresh.
     starting.clear();
+    failedSide.clear();
     for (const controller of [...controllers.values()]) releaseIfIdle(controller);
     for (const key of Object.keys(state.machines)) {
       if (!controllers.has(key)) dropEntry(key);
@@ -896,20 +931,29 @@ export function watchProviders(): () => void {
   };
 }
 
-/** Tries a machine again after it could not be reached. */
+/**
+ * Tries a machine again after it could not be reached. The rows it last
+ * read, and how their updates ended, stay on the page until it answers.
+ */
 export function retryMachine(key: string): void {
   const controller = controllers.get(key);
   if (controller?.busy()) return;
   controller?.dispose();
-  // Checking again; how its last updates ended stays on the rows meanwhile.
+  failedSide.delete(key);
   const previous = state.machines[key];
   if (previous) setEntry(key, { ...blank(false), ...pickRun(previous) });
   syncProviderSessions();
 }
 
-/** Reads one machine's versions again. */
+/**
+ * Reads one machine's versions again: Check again. A machine with no
+ * controller now (its first attempt could not reach it) is tried again.
+ */
 export function loadMachine(key: string): Promise<boolean> {
-  return controllers.get(key)?.load() ?? Promise.resolve(false);
+  const controller = controllers.get(key);
+  if (controller) return controller.load();
+  retryMachine(key);
+  return Promise.resolve(false);
 }
 
 // A front that changed (a switch, a sign-in, a restart of the connection)
@@ -931,6 +975,7 @@ export function teardownFleetProviders(): void {
   }
   controllers.clear();
   starting.clear();
+  failedSide.clear();
   state = initial;
   for (const listener of [...listeners]) listener();
 }
@@ -1016,6 +1061,7 @@ export function resetFleetProvidersForTests(): void {
   for (const controller of [...controllers.values()]) controller.dispose();
   controllers.clear();
   starting.clear();
+  failedSide.clear();
   watchers = 0;
   state = initial;
   for (const listener of [...listeners]) listener();

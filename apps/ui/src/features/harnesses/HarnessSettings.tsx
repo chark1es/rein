@@ -833,11 +833,23 @@ function OtherMachineGroup({ machine }: { machine: MachineSummary }) {
   let body: ReactNode;
   if (skip !== null) {
     body = <p className="q-muted">{t(`harnesses.machines.skip.${skip}`)}</p>;
-  } else if (!entry || entry.phase === "connecting") {
+  } else if (!entry || (entry.phase === "connecting" && entry.rows.length === 0)) {
     body = (
       <LoadingState label={t("common:loading")}>
         <SkeletonFields rows={3} />
       </LoadingState>
+    );
+  } else if (entry.phase === "connecting") {
+    // Asked again: the rows it last read stay until it answers.
+    body = (
+      <>
+        <p className="desc" role="status">
+          {t("common:loading")}
+        </p>
+        {entry.rows.map((row) => (
+          <MachineHarnessRow key={row.harness} machineKey={machine.id} row={row} />
+        ))}
+      </>
     );
   } else if (entry.phase === "unreachable") {
     // A session that stopped keeps the rows it read, with how their updates
@@ -1039,10 +1051,11 @@ export function HarnessSettings() {
               disabled={!frontOnline}
               onClick={() => void updateAllOnMachine(key)}
             />
+            {/* Always offered: a front that could not be read is asked afresh. */}
             <RefreshButton
               variant="ghost"
               label={t("harnesses.checkAgain")}
-              disabled={!front || front.loading || !frontOnline}
+              disabled={front?.loading === true}
               onRefresh={() => loadMachine(key)}
             />
           </div>
@@ -1054,10 +1067,12 @@ export function HarnessSettings() {
               : t("harnesses.machines.needsAdminHere")}
           </p>
         ) : null}
-        {!front || front.phase === "connecting" ? (
+        {!front || (front.phase === "connecting" && rows.length === 0) ? (
           <LoadingState label={t("common:loading")}>
             <SkeletonFields rows={4} />
           </LoadingState>
+        ) : front.phase === "connecting" ? (
+          rows.map((row) => <MachineHarnessRow key={row.harness} machineKey={key} row={row} />)
         ) : front.phase === "failed" || front.phase === "unreachable" ? (
           <p className="q-muted">{front.error ?? t("harnesses.machines.unreachable")}</p>
         ) : (

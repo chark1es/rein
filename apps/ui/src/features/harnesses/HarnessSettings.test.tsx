@@ -566,6 +566,41 @@ describe("harnesses on every machine (ADR-138)", () => {
     expect(load).toHaveBeenCalledWith("atlas");
   });
 
+  it("always offers Check again on a front that could not be reached", () => {
+    remote.state = { machines: [machine("atlas"), machine("orion")], activeMachineId: "atlas" };
+    fleet.state = {
+      machines: {
+        atlas: entry({ phase: "unreachable", rows: [], online: false }),
+        orion: other(),
+      },
+      everywhere: false,
+    };
+    const load = vi.fn(() => Promise.resolve(false));
+    fleet.loadMachine.mockImplementation(load);
+    render(<HarnessSettings />);
+    const atlas = screen.getByRole("region", { name: "atlas" });
+    expect(within(atlas).getByText("Couldn’t reach this machine.")).toBeTruthy();
+    const check = within(atlas).getByRole("button", { name: /^Check again/ });
+    expect((check as HTMLButtonElement).disabled).toBe(false);
+    fireEvent.click(check);
+    expect(load).toHaveBeenCalledWith("atlas");
+  });
+
+  it("keeps a machine's last rows on the page while it is asked again", () => {
+    remote.state = { machines: [machine("atlas"), machine("orion")], activeMachineId: "atlas" };
+    fleet.state = {
+      machines: {
+        atlas: entry({ rows: [] }),
+        orion: other({ phase: "connecting", rows: [codex], online: false }),
+      },
+      everywhere: false,
+    };
+    render(<HarnessSettings />);
+    const orion = screen.getByRole("region", { name: "orion" });
+    expect(within(orion).getByText("Update available · 0.173.0")).toBeTruthy();
+    expect(within(orion).getByRole("status").textContent).toBe("Loading…");
+  });
+
   it("shows the front's failed first read, then its list once a refresh succeeds", () => {
     remote.state = { machines: [machine("atlas")], activeMachineId: "atlas" };
     fleet.state = {

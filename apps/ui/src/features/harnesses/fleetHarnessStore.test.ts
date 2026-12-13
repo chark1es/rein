@@ -527,6 +527,69 @@ describe("which machines are asked", () => {
     retryMachine("orion");
     await ready("orion");
   });
+
+  it("keeps the rows a machine last read while Retry asks it again", async () => {
+    const orion = new FakeHost([row("codex")]);
+    account(null, [[summary("orion"), orion]]);
+    release = watchProviders();
+    await ready("orion");
+    orion.setStatus("offline");
+    await until(() => machine("orion")?.phase === "unreachable");
+    expect(machine("orion")?.rows.map((entry) => entry.harness)).toEqual(["codex"]);
+    orion.hold = true;
+    retryMachine("orion");
+    await tick();
+    expect(machine("orion")?.phase).toBe("connecting");
+    expect(machine("orion")?.rows.map((entry) => entry.harness)).toEqual(["codex"]);
+  });
+
+  it("starts the borrowed controller of a machine that could not be reached once it comes to the front", async () => {
+    const atlas = new FakeHost([row("codex")]);
+    const orion = new FakeHost([row("opencode")]);
+    orion.silent = true;
+    account("atlas", [
+      [summary("atlas"), atlas],
+      [summary("orion"), orion],
+    ]);
+    release = watchProviders();
+    await until(() => machine("orion")?.phase === "unreachable");
+    // Its side session timed out; the app's own client to it answers.
+    orion.silent = false;
+    switchTo("orion");
+    await until(() => machine("orion")?.phase === "ready");
+    expect(orion.lists()).toBeGreaterThan(0);
+    expect(machine("orion")?.rows.map((entry) => entry.harness)).toEqual(["opencode"]);
+  });
+
+  it("asks the same machine again over another connection, not only after Retry", async () => {
+    const orion = new FakeHost([row("codex")]);
+    orion.silent = true;
+    account(null, [[summary("orion"), orion]]);
+    release = watchProviders();
+    await until(() => machine("orion")?.phase === "unreachable");
+    const opens = opened.length;
+    // Same connection: the mark holds.
+    syncProviderSessions();
+    await tick();
+    expect(opened.length).toBe(opens);
+    // A new address: the failure was that connection's.
+    orion.silent = false;
+    remote.machines = [summary("orion", { addresses: ["10.0.0.9"] })];
+    syncProviderSessions();
+    await ready("orion");
+    expect(opened.length).toBe(opens + 1);
+  });
+
+  it("lets Check again on a machine with no controller try it afresh", async () => {
+    const orion = new FakeHost([row("codex")]);
+    orion.silent = true;
+    account(null, [[summary("orion"), orion]]);
+    release = watchProviders();
+    await until(() => machine("orion")?.phase === "unreachable");
+    orion.silent = false;
+    expect(await loadMachine("orion")).toBe(false);
+    await ready("orion");
+  });
 });
 
 describe("updating on a machine", () => {
