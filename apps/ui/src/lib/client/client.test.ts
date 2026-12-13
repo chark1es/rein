@@ -8,6 +8,7 @@ import type {
   ResponseBody,
   ServerFrame,
   ThreadFilter,
+  Topic,
 } from "@/gen";
 
 import { setLocalePreference } from "@/lib/i18n";
@@ -138,6 +139,7 @@ type Harness = {
 
 type HarnessOptions = {
   requestTimeoutMs?: number;
+  topics?: Topic[];
   reconnect?: { baseMs: number; maxMs?: number; jitter: number; maxAttempts?: number };
 };
 
@@ -156,6 +158,7 @@ function harness(
     ...(options.requestTimeoutMs === undefined
       ? {}
       : { requestTimeoutMs: options.requestTimeoutMs }),
+    ...(options.topics ? { topics: options.topics } : {}),
     reconnect: options.reconnect ?? { baseMs: 1, jitter: 0, maxAttempts: 4 },
     transportLabel: "mock",
   });
@@ -704,6 +707,45 @@ describe("ReinClient", () => {
       setFrameFront(null);
       for (const stop of stops) stop();
       client.stop();
+    }
+  });
+
+  it("hears a release its daemon finds after the hello (ADR-138)", async () => {
+    const transport = new FakeTransport();
+    const { client } = harness(() => transport);
+    const heard: Array<string | null> = [];
+    const stop = client.onHostUpdateAvailable((version) => heard.push(version));
+    client.start();
+    await settle();
+    try {
+      transport.frame({ kind: "host_update_available", available_version: "2.6.0" });
+      transport.frame({ kind: "host_update_available", available_version: null });
+      expect(heard).toEqual(["2.6.0", null]);
+    } finally {
+      stop();
+      client.stop();
+    }
+  });
+
+  it("subscribes to every topic unless it is told which", async () => {
+    const all = new FakeTransport();
+    const everything = harness(() => all).client;
+    everything.start();
+    await settle();
+    const hosts = new FakeTransport();
+    const sideSession = harness(() => hosts, { topics: ["hosts"] }).client;
+    sideSession.start();
+    await settle();
+    try {
+      const topics = (transport: FakeTransport) =>
+        transport.sent.flatMap((frame) =>
+          frame.body.type === "subscribe" ? [frame.body.topics] : [],
+        );
+      expect(topics(all)).toEqual([["all"]]);
+      expect(topics(hosts)).toEqual([["hosts"]]);
+    } finally {
+      everything.stop();
+      sideSession.stop();
     }
   });
 

@@ -243,14 +243,41 @@ export function targetVersion(): string {
   ]);
 }
 
+/** `selfUpdate` offering `version`, or nothing newer when it is null. */
+function withAvailable(selfUpdate: SelfUpdate, version: string | null): SelfUpdate {
+  const { available_version: _before, ...rest } = selfUpdate;
+  return version ? { ...rest, available_version: version } : rest;
+}
+
+/**
+ * What a machine said last. The machine in use answers through the app's own
+ * connection, whose hello the daemon keeps current with each release it
+ * finds later (ADR-138). A forced refresh probes it too: an older daemon that
+ * pushes nothing is read again that way, and the newer of the two answers
+ * about the same running version wins.
+ */
 function probeFor(machineId: string, active: string | null): Probe | null {
+  const probed = state.probes[machineId] ?? null;
   if (machineId === active) {
     const app = getAppState();
     if (app.connection.status === "online" && app.serverVersion) {
-      return { version: app.serverVersion, selfUpdate: app.selfUpdate };
+      const own = app.selfUpdate?.available_version ?? null;
+      const fresh =
+        probed?.version === app.serverVersion
+          ? (probed.selfUpdate?.available_version ?? null)
+          : null;
+      const newest = fleetTargetVersion(app.serverVersion, [own, fresh]);
+      const available = newest === app.serverVersion ? null : newest;
+      return {
+        version: app.serverVersion,
+        selfUpdate:
+          app.selfUpdate && available !== own
+            ? withAvailable(app.selfUpdate, available)
+            : app.selfUpdate,
+      };
     }
   }
-  return state.probes[machineId] ?? null;
+  return probed;
 }
 
 /** Every machine on the account, as `collectUpdateTargets` reads them. */
@@ -278,13 +305,17 @@ export function fleet(machines: ReadonlyArray<MachineSummary>): FleetMachine[] {
 
 export { connectionKey } from "./hostSessions";
 
-/** Whether a probe asks `machine`: online, on, another machine, paired. */
-function probeable(machine: MachineSummary, local: string | null): boolean {
+/**
+ * Whether a probe asks `machine`: online, on, paired, and another machine
+ * than this app's own. The machine in use is asked only by a forced refresh
+ * (`withActive`); otherwise its own connection says.
+ */
+function probeable(machine: MachineSummary, local: string | null, withActive = false): boolean {
   const remote = getRemoteState();
   return (
     machine.online &&
     machineEnabled(machine) &&
-    machine.id !== remote.activeMachineId &&
+    (withActive || machine.id !== remote.activeMachineId) &&
     machine.id !== local &&
     // A machine this device never paired with refuses the session anyway.
     machineVerified(remote, machine.id) !== "no" &&
@@ -308,7 +339,8 @@ export function probeSignature(machines: ReadonlyArray<MachineSummary>): string 
 /**
  * Asks every other online machine for its version and capability. Each
  * machine's probe is kept for a minute while its connection stays the same;
- * `force` (a manual refresh) asks them all again.
+ * `force` (a manual refresh) asks them all again, the machine in use
+ * included.
  */
 export async function probeMachines(force = false): Promise<void> {
   const local = await resolveThisAppsMachine();
@@ -321,7 +353,7 @@ export async function probeMachines(force = false): Promise<void> {
     if (!force && last && probeable(machine, local)) probed[machine.id] = last;
   }
   const candidates = machines.filter((machine) => {
-    if (!probeable(machine, local) || state.probing[machine.id]) return false;
+    if (!probeable(machine, local, force) || state.probing[machine.id]) return false;
     const last = probed[machine.id];
     return !last || last.key !== connectionKey(machine) || now - last.at >= PROBE_FRESH_MS;
   });
@@ -619,10 +651,19 @@ function cancelBatch(batch: Batch): void {
 
 /** Clears a run's row after a while, unless something replaced it. */
 function settle(machineId: string, run: HostRun): void {
-  if (run.kind === "updated") {
-    const probe = state.probes[machineId];
-    if (probe)
-      patch({ probes: { ...state.probes, [machineId]: { ...probe, version: run.version } } });
+  const probe = state.probes[machineId];
+  if (run.kind === "updated" && probe) {
+    patch({ probes: { ...state.probes, [machineId]: { ...probe, version: run.version } } });
+  }
+  // The machine's own feed just said there is nothing newer: a release it
+  // offered before (since pulled) is not offered again.
+  if (run.kind === "upToDate" && probe?.selfUpdate?.available_version) {
+    patch({
+      probes: {
+        ...state.probes,
+        [machineId]: { ...probe, selfUpdate: withAvailable(probe.selfUpdate, null) },
+      },
+    });
   }
   if (run.kind === "failed" && run.failure.kind === "cancelled") {
     dismissRun(machineId);

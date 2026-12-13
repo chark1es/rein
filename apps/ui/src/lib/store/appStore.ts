@@ -2085,6 +2085,25 @@ function wireClient(app: ReinClient): void {
     }
   });
 
+  // The daemon learnt of a release after its hello (ADR-138): what that
+  // computer can update to is kept current, wherever it is.
+  app.onHostUpdateAvailable((version) => {
+    const next = (selfUpdate: SelfUpdate | null): SelfUpdate | null => {
+      if (!selfUpdate) return selfUpdate;
+      const { available_version: _before, ...rest } = selfUpdate;
+      return version ? { ...rest, available_version: version } : rest;
+    };
+    if (app !== client) {
+      patchBackground(app, (slice) =>
+        slice.selfUpdate ? { selfUpdate: next(slice.selfUpdate) } : null,
+      );
+      return;
+    }
+    const state = getState();
+    if (!state.selfUpdate) return;
+    setState({ ...state, selfUpdate: next(state.selfUpdate) });
+  });
+
   app.onEvent((envelope) => {
     enqueueEvent(envelope, app);
     const key = clientKeys.get(app);

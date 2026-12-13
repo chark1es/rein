@@ -24,6 +24,11 @@ const app = vi.hoisted(() => ({
   daemonMachineId: null as string | null,
   /** The page's own client is connected, to a daemon on this version. */
   serverVersion: null as string | null,
+  /**
+   * What the page's own connection says its daemon offers, kept current by
+   * its pushed `host_update_available` frames (ADR-138).
+   */
+  available: null as string | null,
 }));
 
 vi.mock("@/features/remote/remoteStore", () => ({
@@ -42,7 +47,14 @@ vi.mock("@/lib/store/appStore", () => ({
     connection: { status: app.serverVersion ? "online" : "offline" },
     serverVersion: app.serverVersion,
     selfUpdate: app.serverVersion
-      ? { method: "daemon", blocked: null, allowed: true, busy: false, not_applied_version: null }
+      ? {
+          method: "daemon",
+          blocked: null,
+          allowed: true,
+          busy: false,
+          not_applied_version: null,
+          ...(app.available ? { available_version: app.available } : {}),
+        }
       : null,
     daemonMachineId: app.daemonMachineId,
   }),
@@ -238,6 +250,7 @@ beforeEach(() => {
   app.secure = false;
   app.daemonMachineId = null;
   app.serverVersion = null;
+  app.available = null;
   remote.machines = [];
   remote.activeMachineId = null;
 });
@@ -354,6 +367,57 @@ describe("updating machines", () => {
     expect(getHostUpdates().runs["m-orion"]).toEqual({ kind: "updated", version: "99.0.0" });
     // The older daemon that says nothing was never touched.
     expect(older.sent.some((body) => body.type === "prepare_host_update")).toBe(false);
+  });
+
+  it("the machine in use offers a release its daemon found after this app connected", async () => {
+    // A phone on the same version as its one desktop, connected before the
+    // desktop's feed check ended: nothing to offer yet.
+    app.update = null;
+    const desktop = new FakeMachine("orion", CLIENT_VERSION);
+    fleetOf(desktop);
+    remote.activeMachineId = "m-orion";
+    app.serverVersion = CLIENT_VERSION;
+    await probeMachines();
+    expect(opened).toEqual([]);
+    expect(updateAllPlan().targets).toEqual([]);
+    // The daemon's check ends and it says so on the open connection.
+    app.available = "99.0.0";
+    expect(updateAllPlan().targets).toEqual([
+      { machineId: "m-orion", name: "orion", fromVersion: CLIENT_VERSION },
+    ]);
+  });
+
+  it("a forced refresh asks the machine in use too, for an older daemon that pushes nothing", async () => {
+    app.update = null;
+    const desktop = new FakeMachine("orion", CLIENT_VERSION);
+    fleetOf(desktop);
+    remote.activeMachineId = "m-orion";
+    app.serverVersion = CLIENT_VERSION;
+    // A refresh that is not forced leaves it to its own connection.
+    await probeMachines();
+    expect(opened).toEqual([]);
+    // Its hello said nothing newer; a probe now finds the release.
+    desktop.available = "99.0.0";
+    await probeMachines(true);
+    expect(opened).toEqual([["m-orion", "probe"]]);
+    expect(updateAllPlan().targets.map((target) => target.machineId)).toEqual(["m-orion"]);
+  });
+
+  it("an up-to-date answer stops offering a release the machine said before", async () => {
+    app.update = null;
+    const desktop = new FakeMachine("orion", CLIENT_VERSION);
+    desktop.available = "99.0.0";
+    fleetOf(desktop);
+    await probeMachines(true);
+    expect(updateAllPlan().targets).toHaveLength(1);
+    // The release was pulled: the machine's own check says there is none.
+    const run = updateMachine("m-orion");
+    await prepared(desktop);
+    desktop.emit({ stage: "up_to_date" });
+    await run;
+    expect(getHostUpdates().runs["m-orion"]?.kind).toBe("upToDate");
+    expect(getHostUpdates().probes["m-orion"]?.selfUpdate?.available_version).toBeUndefined();
+    expect(updateAllPlan().targets).toEqual([]);
   });
 
   it("asks before stopping running turns, and a no changes nothing", async () => {

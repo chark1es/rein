@@ -811,6 +811,7 @@ export class ReinClient {
   private readonly readyListeners = new Set<(info: ReadyInfo) => void>();
   private readonly hostUpdateListeners = new Set<(event: HostUpdateEvent) => void>();
   private readonly harnessListeners = new Set<(event: HarnessUpdateEvent) => void>();
+  private readonly availableListeners = new Set<(version: string | null) => void>();
   private readonly pending = new Map<number, Pending>();
   /** The server frame being joined from chunks, if any. */
   private receivedChunk: { index: number; text: string } | null = null;
@@ -1111,6 +1112,16 @@ export class ReinClient {
   onHarnessEvent(listener: (event: HarnessUpdateEvent) => void): () => void {
     this.harnessListeners.add(listener);
     return () => this.harnessListeners.delete(listener);
+  }
+
+  /**
+   * The newest release this connection's machine would install changed
+   * after its hello (ADR-138): `null` when there is none any more. An older
+   * daemon never sends it; its hello stays the answer.
+   */
+  onHostUpdateAvailable(listener: (version: string | null) => void): () => void {
+    this.availableListeners.add(listener);
+    return () => this.availableListeners.delete(listener);
   }
 
   /** Subscribes to ephemeral terminal exit notices. */
@@ -1537,7 +1548,7 @@ export class ReinClient {
         const answer = await this.request(
           {
             type: "subscribe",
-            topics: ["all"],
+            topics: this.options.topics ?? ["all"],
             since_seq: resumeFrom > 0 ? resumeFrom : null,
             accepts_snapshot: true,
             ...(followedThreads ? { thread_ids: followedThreads } : {}),
@@ -1826,6 +1837,13 @@ export class ReinClient {
     // An update of this machine moved on (ADR-095); not replayed.
     if (frame.kind === "host_update_event") {
       for (const listener of this.hostUpdateListeners) listener(frame.event);
+      return;
+    }
+
+    // The release this machine offers changed after its hello (ADR-138); a
+    // reconnect's hello says it again, so nothing is replayed.
+    if (frame.kind === "host_update_available") {
+      for (const listener of this.availableListeners) listener(frame.available_version);
       return;
     }
 

@@ -6,6 +6,7 @@ import type {
   ProtoError,
   SelfUpdate,
   ServerFrame,
+  Topic,
   TransportStatus,
 } from "@/gen";
 import type { ClientErrorSource } from "./errors";
@@ -216,6 +217,12 @@ export type ClientOptions = {
   /** Human label for the status bar. */
   transportLabel?: string;
   requestTimeoutMs?: number;
+  /**
+   * The event topics every subscribe asks for; every topic by default. A
+   * session that only follows a machine's updates and harnesses asks for
+   * `hosts`, so no thread traffic crosses the relay for it (ADR-138).
+   */
+  topics?: Topic[];
   reconnect?: {
     /**
      * The wait before the first retry after a drop. Defaults to 250 ms, or

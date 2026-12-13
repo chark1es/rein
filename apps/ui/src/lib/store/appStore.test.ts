@@ -14,6 +14,7 @@ const fake = vi.hoisted(() => {
       ready.current = listener;
       return () => undefined;
     },
+    onHostUpdateAvailable: () => () => undefined,
     start: () => undefined,
     stop: () => undefined,
     seedCursor: () => undefined,
