@@ -3,7 +3,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { HarnessVersionInfo } from "@/gen";
 import { ReinRequestError } from "@/lib/client/errors";
 
-const { request, front } = vi.hoisted(() => {
+const { request, front, noClient } = vi.hoisted(() => {
   const request = vi.fn();
   return {
     request,
@@ -12,11 +12,16 @@ const { request, front } = vi.hoisted(() => {
       current: { request } as { request: typeof request },
       changes: new Set<() => void>(),
     },
+    /** `getClient` throws, as before any client exists. */
+    noClient: { on: false },
   };
 });
 
 vi.mock("@/lib/store/appStore", () => ({
-  getClient: () => front.current,
+  getClient: () => {
+    if (noClient.on) throw new Error("no client");
+    return front.current;
+  },
   onClientChange: (listener: () => void) => {
     front.changes.add(listener);
     return () => front.changes.delete(listener);
@@ -56,6 +61,7 @@ describe("harness versions store", () => {
     resetHarnessStoreForTests();
     request.mockReset();
     front.current = { request };
+    noClient.on = false;
   });
 
   it("loads rows and counts the ones with an update", async () => {
@@ -79,6 +85,16 @@ describe("harness versions store", () => {
     expect(getHarnessState().loaded).toBe(true);
     expect(getHarnessState().error).not.toBeNull();
     expect(getHarnessState().rows).toEqual([]);
+  });
+
+  it("reports no client as a failed read, not an unhandled rejection", async () => {
+    noClient.on = true;
+    await expect(loadHarnessVersions()).resolves.toBe(false);
+    expect(getHarnessState()).toMatchObject({ loaded: true, loading: false, source: null });
+    expect(getHarnessState().error?.message).toBe("no client");
+    await expect(loadAcpAgents()).resolves.toBeUndefined();
+    expect(getHarnessState()).toMatchObject({ agentsLoaded: true, agentsLoading: false });
+    expect(getHarnessState().agentsError?.message).toBe("no client");
   });
 
   it("re-reads the versions when an update on the computer in front finishes", async () => {

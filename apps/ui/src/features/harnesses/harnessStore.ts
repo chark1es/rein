@@ -182,8 +182,11 @@ export function ensureHarnessEvents(): void {
 /** Reloads the versions; resolves whether the list was refreshed. */
 export async function loadHarnessVersions(): Promise<boolean> {
   patch({ loading: true, error: null });
-  const client = getClient();
+  // Read inside the `try`: no client yet (or none any more) is a failed
+  // read, never an unhandled rejection.
+  let client: ReinClient | null = null;
   try {
+    client = getClient();
     const response = await client.request({ type: "list_harness_versions" });
     if (response.type !== "harness_versions") {
       patch({ loading: false });
@@ -220,9 +223,11 @@ function agentsClient(): ReinClient {
 
 export async function loadAcpAgents(): Promise<void> {
   const epoch = agentsEpoch;
-  const client = getClient();
   patch({ agentsLoading: true, agentsError: null });
+  // Read inside the `try`, as for the versions.
+  let client: ReinClient | null = null;
   try {
+    client = getClient();
     const response = await client.request({ type: "list_acp_agents" });
     // Another computer came to the front meanwhile: this is the last one's.
     if (epoch !== agentsEpoch) return;
