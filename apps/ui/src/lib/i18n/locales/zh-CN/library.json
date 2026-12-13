@@ -12,7 +12,8 @@
     "import": "导入",
     "empty": {
       "title": "还没有 MCP 服务器",
-      "body": "添加一次服务器，rein 就会把它分发到你选择的 harness 和机器。密钥保留在运行它的机器上。"
+      "body": "添加一次服务器，rein 就会把它分发到你选择的 harness 和机器。密钥保留在运行它的机器上。",
+      "importFound_other": "导入找到的 {{count, number}} 个服务器"
     },
     "detail": "MCP 服务器详情",
     "loading": "正在加载服务器",

@@ -13,7 +13,9 @@
     "import": "Import",
     "empty": {
       "title": "No MCP servers yet",
-      "body": "Add a server once and rein delivers it to the harnesses and machines you choose. Secrets stay on the machine that runs it."
+      "body": "Add a server once and rein delivers it to the harnesses and machines you choose. Secrets stay on the machine that runs it.",
+      "importFound_one": "Import {{count, number}} found server",
+      "importFound_other": "Import {{count, number}} found servers"
     },
     "detail": "MCP server detail",
     "loading": "Loading server",

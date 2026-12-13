@@ -14,7 +14,10 @@
     "import": "Importar",
     "empty": {
       "title": "Aún no hay servidores MCP",
-      "body": "Añade un servidor una vez y rein lo entrega a los harnesses y máquinas que elijas. Los secretos se quedan en la máquina que lo ejecuta."
+      "body": "Añade un servidor una vez y rein lo entrega a los harnesses y máquinas que elijas. Los secretos se quedan en la máquina que lo ejecuta.",
+      "importFound_one": "Importar {{count, number}} servidor encontrado",
+      "importFound_many": "Importar {{count, number}} servidores encontrados",
+      "importFound_other": "Importar {{count, number}} servidores encontrados"
     },
     "detail": "Detalle del servidor MCP",
     "loading": "Cargando servidor",

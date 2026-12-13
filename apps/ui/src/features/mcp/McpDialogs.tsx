@@ -1,5 +1,5 @@
-import { PlusIcon, Trash2Icon } from "lucide-react";
-import { useEffect, useMemo, useState } from "react";
+import { PlusIcon, Trash2Icon, UploadIcon } from "lucide-react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { ChipSelect } from "@/components/common/ChipSelect";
 import { Button } from "@/components/ui/button";
@@ -19,7 +19,7 @@ import { Textarea } from "@/components/ui/textarea";
 import type {
   HarnessKind,
   HostId,
-  McpImportPreview,
+  McpImportConflict,
   McpServerInput,
   McpServerView,
   McpSharePolicy,
@@ -30,22 +30,23 @@ import type {
 } from "@/gen";
 import { HARNESS_LABELS } from "@/lib/entities";
 import { hostEnabled } from "@/lib/host-switch";
-import { formatNumber } from "@/lib/i18n";
+import { formatList, formatNumber } from "@/lib/i18n";
 import { useApp } from "@/lib/store/appStore";
 import { type ConflictChoice, conflictResolution } from "./labels";
 import {
   applyMcpImport,
+  detectMcpImports,
+  getMcpState,
   loadMcpTools,
-  previewMcpImport,
+  type McpHarnessScan,
   removeMcpServer,
   resolveMcpConflict,
   shareMcpServer,
   testMcpTool,
   upsertMcpServer,
+  useDetectedMcpImports,
   useMcp,
 } from "./store";
-
-const HARNESSES: HarnessKind[] = ["claude_code", "codex", "opencode", "antigravity"];
 
 function FieldLabel({
   children,
@@ -101,11 +102,16 @@ export function McpServerDialog({
   open,
   server,
   onClose,
+  onImport,
 }: {
   open: boolean;
   server: McpServerView | null;
   onClose: () => void;
+  /** Offered when adding: switches to importing what the harnesses already have. */
+  onImport?: () => void;
 }) {
+  const detected = useDetectedMcpImports(open && !server && onImport ? "add" : null);
+  const found = detected && detected.count > 0 ? detected : null;
   const [name, setName] = useState("");
   const [kind, setKind] = useState<McpTransportInput["type"]>("stdio");
   const [command, setCommand] = useState("");
@@ -196,6 +202,28 @@ export function McpServerDialog({
           <DialogDescription>{t("mcp.server.description")}</DialogDescription>
         </DialogHeader>
         <DialogBody>
+          {/* Always here when adding: on desktop it is the way into import once
+              rein has a server, including for conflicts and project folders. */}
+          {onImport && !server ? (
+            <div className="q-banner" style={{ margin: 0 }}>
+              <span className="ic">
+                <UploadIcon className="q-icon s14" aria-hidden />
+              </span>
+              <span className="grow" role="status">
+                {found
+                  ? t("mcp.server.detected", {
+                      count: found.count,
+                      harnesses: formatList(
+                        found.harnesses.map((harness) => HARNESS_LABELS[harness]),
+                      ),
+                    })
+                  : t("mcp.server.importHint")}
+              </span>
+              <Button variant="link" onClick={onImport}>
+                {t("mcp.server.importInstead")}
+              </Button>
+            </div>
+          ) : null}
           <div className="grid gap-3">
             <div className="flex flex-col gap-1">
               <FieldLabel htmlFor="mcp-name">{t("fields.name")}</FieldLabel>
@@ -363,282 +391,454 @@ export function McpServerDialog({
 // Import
 // ---------------------------------------------------------------------------
 
-export function McpImportDialog({
-  open,
-  initialHarness,
-  onClose,
-}: {
-  open: boolean;
-  initialHarness: HarnessKind;
-  onClose: () => void;
-}) {
+/** A server name and config found in one or more harnesses. */
+type FoundServer = {
+  key: string;
+  name: string;
+  transport: McpTransportView;
+  harnesses: HarnessKind[];
+};
+
+/** What the user picked in the import dialog. */
+type ImportChoices = {
+  checked: Record<string, boolean>;
+  resolutions: Record<string, ConflictChoice>;
+  renames: Record<string, string>;
+};
+
+/** An incoming config that differs from the server rein already has. */
+type FoundConflict = { key: string; conflict: McpImportConflict; harnesses: HarnessKind[] };
+
+/**
+ * Whether two harnesses hold the same config. Previews carry secret names, not
+ * values, so a config with secrets is never called the same as another: the
+ * two may hold different accounts' credentials.
+ */
+function sameTransport(left: McpTransportView, right: McpTransportView): boolean {
+  const secrets = (transport: McpTransportView) =>
+    transport.type === "stdio" ? transport.env_keys.length : transport.header_keys.length;
+  if (secrets(left) > 0 || secrets(right) > 0) return false;
+  return JSON.stringify(left) === JSON.stringify(right);
+}
+
+/**
+ * Builds the dialog's rows. The same name and config in several harnesses is
+ * one row; the same name with different configs is one row each, and only one
+ * of them can be checked because rein keeps one server per name. Each row is
+ * imported from the first harness that has it.
+ */
+function collectFound(scans: McpHarnessScan[]) {
+  const servers: FoundServer[] = [];
+  const conflicts: FoundConflict[] = [];
+  for (const scan of scans) {
+    // Names this harness already lists as a candidate, new or not.
+    const listed = new Set<string>();
+    for (const candidate of scan.preview?.candidates ?? []) {
+      listed.add(candidate.name);
+      if (candidate.existing) continue;
+      const same = servers.find(
+        (row) => row.name === candidate.name && sameTransport(row.transport, candidate.transport),
+      );
+      if (same) same.harnesses.push(scan.harness);
+      else
+        servers.push({
+          key: `${scan.harness}:${candidate.name}`,
+          name: candidate.name,
+          transport: candidate.transport,
+          harnesses: [scan.harness],
+        });
+    }
+    for (const conflict of scan.preview?.conflicts ?? []) {
+      // Two files of one harness disagreeing is not a conflict with rein, and
+      // the daemon imports only a harness's first entry for a name; so only
+      // that first entry is offered.
+      if (listed.has(conflict.name)) continue;
+      listed.add(conflict.name);
+      const same = conflicts.find(
+        (row) =>
+          row.conflict.name === conflict.name &&
+          sameTransport(row.conflict.incoming, conflict.incoming),
+      );
+      if (same) same.harnesses.push(scan.harness);
+      else
+        conflicts.push({
+          key: `${scan.harness}:${conflict.name}`,
+          conflict,
+          harnesses: [scan.harness],
+        });
+    }
+  }
+  return { servers, conflicts };
+}
+
+function suggestedRename(conflict: McpImportConflict): string {
+  const option = conflict.options.find((entry) => entry.action === "rename");
+  return option?.action === "rename" ? option.name : "";
+}
+
+/** Lists the servers every harness already has, read as soon as it opens. */
+export function McpImportDialog({ open, onClose }: { open: boolean; onClose: () => void }) {
   const hosts = useApp((state) => state.hosts);
   const localHostId = useApp((state) => state.localHostId);
-  const [harness, setHarness] = useState<HarnessKind>(initialHarness);
-  const [workspace, setWorkspace] = useState("");
-  const [preview, setPreview] = useState<McpImportPreview | null>(null);
-  const [selected, setSelected] = useState<Record<string, boolean>>({});
-  const [resolutions, setResolutions] = useState<Record<string, string>>({});
+  const known = useMcp((state) => state.servers);
   const { t } = useTranslation(["dialogs", "common"]);
+  const [workspace, setWorkspace] = useState("");
+  const [scans, setScans] = useState<McpHarnessScan[] | null>(null);
+  // Applying re-reads the same files, so it uses the folder that was scanned,
+  // not whatever has been typed into the field since.
+  const [scannedWorkspace, setScannedWorkspace] = useState<string | null>(null);
+  const [checked, setChecked] = useState<Record<string, boolean>>({});
+  const [resolutions, setResolutions] = useState<Record<string, ConflictChoice>>({});
   const [renames, setRenames] = useState<Record<string, string>>({});
-  // Reading the harness config and importing it are separate steps: a second
-  // read must not say "Importing…", and an import must not show read placeholders.
+  // Reading and importing are separate steps: a second scan must not say
+  // "Importing…", and an import must not show placeholders.
   const [phase, setPhase] = useState<"idle" | "reading" | "importing">("idle");
   const busy = phase !== "idle";
-  const [problem, setProblem] = useState<"unreadable" | "partial" | null>(null);
+  const [problem, setProblem] = useState(false);
+  // Bumped by every scan and by closing, so a scan or import still running
+  // from an earlier opening never touches this one.
+  const session = useRef(0);
 
-  useEffect(() => {
-    if (!open) return;
-    setHarness(initialHarness);
-    setWorkspace("");
-    setPreview(null);
-    setSelected({});
-    setResolutions({});
-    setRenames({});
-    setProblem(null);
-    setPhase("idle");
-  }, [open, initialHarness]);
-
-  const host = localHostId ? hosts[localHostId] : Object.values(hosts)[0];
-  const read = async () => {
+  // `keep` carries the user's choices across a scan after a failed import:
+  // rows still listed keep them, and rows new to the list start unchecked.
+  const scan = useCallback(async (root: string | null, keep?: ImportChoices) => {
+    session.current += 1;
+    const run = session.current;
     setPhase("reading");
-    setProblem(null);
-    // Each read replaces the last preview, so the old one is not shown as if
-    // it were the new harness's or workspace's answer while this one runs.
-    setPreview(null);
-    const result = await previewMcpImport(harness, workspace.trim() || null);
+    setProblem(false);
+    setScans(null);
+    const result = await detectMcpImports(root);
+    if (run !== session.current) return false;
     setPhase("idle");
-    if (!result) {
-      setProblem("unreadable");
+    setScans(result);
+    setScannedWorkspace(root);
+    const found = collectFound(result);
+    const first = new Set<string>();
+    const nextChecked: Record<string, boolean> = {};
+    for (const row of found.servers) {
+      nextChecked[row.key] = keep ? Boolean(keep.checked[row.key]) : !first.has(row.name);
+      first.add(row.name);
+    }
+    const still = new Set(found.conflicts.map((row) => row.key));
+    const kept = <T,>(values: Record<string, T> | undefined) =>
+      Object.fromEntries(Object.entries(values ?? {}).filter(([key]) => still.has(key)));
+    setChecked(nextChecked);
+    setResolutions(kept(keep?.resolutions));
+    setRenames(kept(keep?.renames));
+    return true;
+  }, []);
+
+  // A layout effect, so a reopened dialog never paints its last list first.
+  useLayoutEffect(() => {
+    if (!open) {
+      session.current += 1;
       return;
     }
-    setPreview(result);
-    setSelected(
-      Object.fromEntries(
-        result.candidates
-          .filter((candidate) => !candidate.existing)
-          .map((candidate) => [candidate.name, true]),
-      ),
+    setWorkspace("");
+    void scan(null);
+  }, [open, scan]);
+
+  const host = localHostId ? hosts[localHostId] : Object.values(hosts)[0];
+  const { servers, conflicts } = collectFound(scans ?? []);
+  const failed = (scans ?? []).filter((entry) => entry.error);
+  const choiceOf = (key: string) => resolutions[key] ?? "keep_mine";
+  const picked = servers.filter((row) => checked[row.key]);
+  const settling = conflicts.filter((row) => choiceOf(row.key) !== "keep_mine");
+
+  // A rename makes a new server, so its name must be free: not in rein, not
+  // being imported, and not another rename's.
+  const renameTarget = (key: string) => (renames[key] ?? "").trim().toLowerCase();
+  const taken = new Set([
+    ...known.map((server) => server.name),
+    ...picked.map((row) => row.name.toLowerCase()),
+  ]);
+  const renameProblem = (key: string): "renameBlank" | "renameTaken" | null => {
+    const target = renameTarget(key);
+    if (!target) return "renameBlank";
+    const twice = settling.some(
+      (row) =>
+        row.key !== key && choiceOf(row.key) === "rename" && renameTarget(row.key) === target,
     );
-    setResolutions(
-      Object.fromEntries(result.conflicts.map((conflict) => [conflict.name, "keep_mine"])),
-    );
+    return taken.has(target) || twice ? "renameTaken" : null;
+  };
+  const blocked = settling.some(
+    (row) => choiceOf(row.key) === "rename" && renameProblem(row.key) !== null,
+  );
+  const count = picked.length + settling.length;
+
+  const toggle = (row: FoundServer, value: boolean) =>
+    setChecked((current) => {
+      const next = { ...current, [row.key]: value };
+      if (value) {
+        for (const other of servers) {
+          if (other.name === row.name && other.key !== row.key) next[other.key] = false;
+        }
+      }
+      return next;
+    });
+
+  const choose = (row: FoundConflict, choice: ConflictChoice) => {
+    setResolutions((current) => {
+      const next = { ...current, [row.key]: choice };
+      // Only one incoming config can replace rein's.
+      if (choice === "use_theirs") {
+        for (const other of conflicts) {
+          if (
+            other.key !== row.key &&
+            other.conflict.name === row.conflict.name &&
+            next[other.key] === "use_theirs"
+          ) {
+            next[other.key] = "keep_mine";
+          }
+        }
+      }
+      return next;
+    });
+    if (choice === "rename" && renames[row.key] === undefined) {
+      setRenames((current) => ({ ...current, [row.key]: suggestedRename(row.conflict) }));
+    }
   };
 
   const apply = async () => {
-    if (!preview) return;
+    const run = session.current;
+    const live = () => run === session.current;
     setPhase("importing");
-    const ok = await applyMcpImport(harness, workspace.trim() || null);
-    let conflictOk = true;
-    for (const conflict of preview.conflicts) {
-      const choice = (resolutions[conflict.name] ?? "skip") as ConflictChoice;
-      if (choice === "skip") continue;
-      const resolution = conflictResolution(choice, renames[conflict.name] ?? "");
-      if (!resolution) {
-        conflictOk = false;
+    setProblem(false);
+    let ok = true;
+    // Conflicts settled here; the scan after a failure must not offer them again.
+    const settled = new Set<string>();
+    const byHarness = new Map<HarnessKind, string[]>();
+    for (const row of picked) {
+      const harness = row.harnesses[0];
+      if (harness) byHarness.set(harness, [...(byHarness.get(harness) ?? []), row.name]);
+    }
+    for (const [harness, names] of byHarness) {
+      const scanned = scans?.find((entry) => entry.harness === harness)?.preview;
+      if (scanned?.selective) {
+        const added = await applyMcpImport(harness, scannedWorkspace, names);
+        // A name that left the harness's file since the scan is not added.
+        ok = ok && added !== null && names.every((name) => added.includes(name.toLowerCase()));
+      } else {
+        // An older daemon imports every candidate whatever `names` says, so
+        // the checked ones go one at a time, which every daemon supports.
+        for (const name of names) {
+          // Without selective import every write replaces, so a name rein
+          // gained since the scan is left for the scan after this to show.
+          if (getMcpState().servers.some((server) => server.name === name.toLowerCase())) {
+            ok = false;
+            continue;
+          }
+          ok =
+            (await resolveMcpConflict(
+              harness,
+              name,
+              { action: "use_theirs" },
+              scannedWorkspace,
+              "import",
+            )) && ok;
+          if (!live()) return;
+        }
+      }
+      if (!live()) return;
+    }
+    for (const row of settling) {
+      const harness = row.harnesses[0];
+      const resolution = conflictResolution(choiceOf(row.key), renames[row.key] ?? "");
+      if (!harness || !resolution) {
+        ok = false;
         continue;
       }
-      const settled = await resolveMcpConflict(
-        harness,
-        conflict.name,
-        resolution,
-        workspace.trim() || null,
-      );
-      conflictOk = conflictOk && settled;
+      if (await resolveMcpConflict(harness, row.conflict.name, resolution, scannedWorkspace)) {
+        settled.add(row.key);
+      } else {
+        ok = false;
+      }
+      if (!live()) return;
     }
-    setPhase("idle");
-    if (ok && conflictOk) onClose();
-    else setProblem("partial");
+    if (ok) {
+      setPhase("idle");
+      onClose();
+      return;
+    }
+    // Read again so the list holds only what is still left to import, keeping
+    // the user's choices except for conflicts already settled (a rename that
+    // worked must not come back as a taken name).
+    const unsettled = <T,>(values: Record<string, T>) =>
+      Object.fromEntries(Object.entries(values).filter(([key]) => !settled.has(key)));
+    const keep = {
+      checked,
+      resolutions: unsettled(resolutions),
+      renames: unsettled(renames),
+    };
+    if (await scan(scannedWorkspace, keep)) setProblem(true);
   };
 
-  const candidates = preview?.candidates ?? [];
-  const chosen = candidates.filter((candidate) => selected[candidate.name]).length;
+  const sources = (harnesses: HarnessKind[]) =>
+    formatList(harnesses.map((harness) => HARNESS_LABELS[harness]));
 
   return (
     <Dialog open={open} onOpenChange={(value) => (value ? undefined : onClose())}>
       <DialogContent size="lg">
         <DialogHeader>
           <DialogTitle>{t("mcp.import.title")}</DialogTitle>
-          <DialogDescription>{t("mcp.import.description")}</DialogDescription>
+          <DialogDescription>
+            {host
+              ? t("mcp.import.descriptionOn", { host: host.name })
+              : t("mcp.import.description")}
+          </DialogDescription>
         </DialogHeader>
         <DialogBody>
-          <div className="grid gap-3 sm:grid-cols-2">
-            <div className="flex flex-col gap-1">
-              <FieldLabel htmlFor="mcp-import-harness">{t("fields.harness")}</FieldLabel>
-              <ChipSelect
-                id="mcp-import-harness"
-                block
-                label={t("fields.harness")}
-                value={harness}
-                options={HARNESSES.map((entry) => ({ value: entry, label: HARNESS_LABELS[entry] }))}
-                onChange={setHarness}
-              />
-            </div>
-            <div className="flex flex-col gap-1">
-              <FieldLabel htmlFor="mcp-import-workspace" hint={t("fields.optional")}>
-                {t("fields.workspace")}
-              </FieldLabel>
-              <Input
-                id="mcp-import-workspace"
-                value={workspace}
-                onChange={(event) => setWorkspace(event.target.value)}
-                placeholder="~/code/api"
-                spellCheck={false}
-              />
-            </div>
-          </div>
-
-          <div className="flex items-center gap-2">
-            <Button
-              variant="secondary"
-              onClick={() => void read()}
-              disabled={busy}
-              aria-busy={phase === "reading" || undefined}
-            >
-              {t("mcp.import.read")}
-            </Button>
-            {preview ? (
-              <span className="q-faint" style={{ fontSize: 12 }}>
-                {preview.origins.join(" · ") || t("mcp.import.noFiles")}
-              </span>
-            ) : null}
-          </div>
-
           {phase === "reading" ? (
-            <LoadingState label={t("mcp.import.reading")}>
-              <div className="q-sec-h" style={{ marginTop: 4 }}>
-                <Skeleton width={96} height={12} />
-              </div>
-              <div className="q-list">
-                {["44%", "58%"].map((width) => (
-                  <div key={width} className="q-li">
-                    <Skeleton shape="block" width={14} height={14} />
-                    <div className="grow q-skel-text" style={{ gap: 6 }}>
-                      <Skeleton width={width} height={10} />
-                      <Skeleton width="70%" height={8} />
-                    </div>
+            <LoadingState label={t("mcp.import.scanning")} bodyClassName="q-list">
+              {["44%", "58%"].map((width) => (
+                <div key={width} className="q-li">
+                  <Skeleton shape="block" width={14} height={14} />
+                  <div className="grow q-skel-text" style={{ gap: 6 }}>
+                    <Skeleton width={width} height={10} />
+                    <Skeleton width="70%" height={8} />
                   </div>
-                ))}
-              </div>
+                </div>
+              ))}
             </LoadingState>
           ) : null}
-          {preview ? (
-            <>
-              <div className="q-sec-h" style={{ marginTop: 4 }}>
-                <h2>{t("mcp.import.entries")}</h2>
-                <span className="aside">
-                  {t("mcp.import.summary", { selected: chosen, count: preview.conflicts.length })}
-                </span>
-              </div>
-              <div className="q-list">
-                {candidates.length === 0 ? (
-                  <div className="q-li">
-                    <span className="q-faint">
-                      {t("mcp.import.noServers", { harness: HARNESS_LABELS[harness] })}
-                    </span>
-                  </div>
-                ) : (
-                  candidates.map((candidate) => (
-                    <label key={candidate.name} className="q-li" style={{ cursor: "pointer" }}>
-                      <span className="q-check" aria-hidden>
-                        <input
-                          type="checkbox"
-                          checked={Boolean(selected[candidate.name])}
-                          disabled={candidate.existing}
-                          onChange={(event) =>
-                            setSelected((current) => ({
-                              ...current,
-                              [candidate.name]: event.target.checked,
-                            }))
-                          }
-                          aria-label={t("mcp.import.importOne", { name: candidate.name })}
-                        />
-                      </span>
-                      <div className="grow">
-                        <div className="t">{candidate.name}</div>
-                        <div className="s">
-                          {candidate.transport.type} ·{" "}
-                          <span className="q-mono">{origin(candidate.transport)}</span>
-                        </div>
-                      </div>
-                      {candidate.existing ? (
-                        <span className="q-badge">{t("mcp.import.alreadyAdded")}</span>
-                      ) : null}
-                    </label>
-                  ))
-                )}
-              </div>
 
-              {preview.conflicts.length > 0 ? (
-                <div className="flex flex-col gap-2">
-                  {preview.conflicts.map((conflict) => (
-                    <div key={conflict.name} className="q-conflict">
-                      <div className="grow">
-                        <div className="t">
-                          {t("mcp.import.conflictTitle", { name: conflict.name })}
-                        </div>
-                        <div className="q-muted" style={{ fontSize: 12, marginTop: 2 }}>
-                          {t("mcp.import.conflictBody")}
-                        </div>
-                        <div className="flex items-center gap-1.5" style={{ marginTop: 8 }}>
-                          <ChipSelect
-                            label={t("mcp.import.resolutionFor", { name: conflict.name })}
-                            className="w-40"
-                            value={resolutions[conflict.name] ?? "keep_mine"}
-                            options={[
-                              { value: "keep_mine", label: t("mcp.import.keepMine") },
-                              { value: "use_theirs", label: t("mcp.import.useTheirs") },
-                              { value: "rename", label: t("mcp.import.renameTheirs") },
-                              { value: "skip", label: t("mcp.import.skip") },
-                            ]}
-                            onChange={(value) =>
-                              setResolutions((current) => ({
-                                ...current,
-                                [conflict.name]: value,
-                              }))
-                            }
-                          />
-                          {resolutions[conflict.name] === "rename" ? (
-                            <Input
-                              value={renames[conflict.name] ?? ""}
-                              onChange={(event) =>
-                                setRenames((current) => ({
-                                  ...current,
-                                  [conflict.name]: event.target.value,
-                                }))
-                              }
-                              placeholder={t("mcp.import.newName")}
-                              aria-label={t("mcp.import.newNameFor", { name: conflict.name })}
-                            />
-                          ) : null}
-                        </div>
-                      </div>
+          {failed.map((entry) => (
+            <div key={entry.harness} className="q-banner err" style={{ margin: 0 }}>
+              {/* The daemon's own text can quote the file, so it is not shown. */}
+              {t("mcp.import.unreadable", { harness: HARNESS_LABELS[entry.harness] })}
+            </div>
+          ))}
+
+          {scans && servers.length + conflicts.length === 0 ? (
+            <p className="q-faint">{t("mcp.import.nothingFound")}</p>
+          ) : null}
+
+          {servers.length + conflicts.length > 0 ? (
+            <div className="q-list">
+              {servers.map((row) => (
+                <label key={row.key} className="q-li" style={{ cursor: "pointer" }}>
+                  <input
+                    type="checkbox"
+                    className="q-check"
+                    checked={Boolean(checked[row.key])}
+                    disabled={busy}
+                    onChange={(event) => toggle(row, event.target.checked)}
+                    aria-label={t("mcp.import.importFrom", {
+                      name: row.name,
+                      harnesses: sources(row.harnesses),
+                    })}
+                  />
+                  <div className="grow min-w-0">
+                    <div className="t truncate">{row.name}</div>
+                    <div className="s truncate">
+                      {sources(row.harnesses)} ·{" "}
+                      <span className="q-mono">{origin(row.transport)}</span>
                     </div>
-                  ))}
-                </div>
-              ) : null}
-            </>
+                  </div>
+                </label>
+              ))}
+              {conflicts.map((row) => {
+                const name = row.conflict.name;
+                const renaming = choiceOf(row.key) === "rename";
+                const why = renaming ? renameProblem(row.key) : null;
+                const whyId = `mcp-import-why-${row.key}`;
+                return (
+                  <div key={row.key} className={renaming ? "q-li flex-wrap" : "q-li"}>
+                    <div className="grow min-w-0">
+                      <div className="t truncate">{name}</div>
+                      {/* A rejected new name says why in place of the subtitle. */}
+                      {why ? (
+                        <div className="s truncate">
+                          <span id={whyId} style={{ color: "var(--danger)" }}>
+                            {t(`mcp.import.${why}`)}
+                          </span>{" "}
+                          · {sources(row.harnesses)}
+                        </div>
+                      ) : (
+                        <div className="s truncate">
+                          {t("mcp.import.conflict", { harnesses: sources(row.harnesses) })} ·{" "}
+                          <span className="q-mono">{origin(row.conflict.incoming)}</span>
+                        </div>
+                      )}
+                    </div>
+                    <ChipSelect
+                      label={t("mcp.import.resolutionFor", {
+                        name,
+                        harnesses: sources(row.harnesses),
+                      })}
+                      className="w-36"
+                      value={choiceOf(row.key)}
+                      disabled={busy}
+                      options={[
+                        { value: "keep_mine", label: t("mcp.import.keepMine") },
+                        { value: "use_theirs", label: t("mcp.import.useTheirs") },
+                        { value: "rename", label: t("mcp.import.renameTheirs") },
+                      ]}
+                      onChange={(value) => choose(row, value)}
+                    />
+                    {/* On its own line, so a phone still shows the name and why. */}
+                    {renaming ? (
+                      <Input
+                        className="basis-full"
+                        value={renames[row.key] ?? ""}
+                        onChange={(event) =>
+                          setRenames((current) => ({ ...current, [row.key]: event.target.value }))
+                        }
+                        placeholder={t("mcp.import.newName")}
+                        aria-label={t("mcp.import.newNameFrom", {
+                          name,
+                          harnesses: sources(row.harnesses),
+                        })}
+                        disabled={busy}
+                        aria-invalid={why ? true : undefined}
+                        aria-describedby={why ? whyId : undefined}
+                      />
+                    ) : null}
+                  </div>
+                );
+              })}
+            </div>
           ) : null}
 
           {problem ? (
-            <div className="q-banner err">{t(`mcp.import.problems.${problem}`)}</div>
+            <div className="q-banner err" style={{ margin: 0 }}>
+              {t("mcp.import.problems.partial")}
+            </div>
           ) : null}
+
+          <form
+            className="flex items-center gap-2"
+            onSubmit={(event) => {
+              event.preventDefault();
+              if (!busy) void scan(workspace.trim() || null);
+            }}
+          >
+            <Input
+              className="min-w-0 flex-1"
+              value={workspace}
+              onChange={(event) => setWorkspace(event.target.value)}
+              placeholder={t("mcp.import.project")}
+              aria-label={t("mcp.import.project")}
+              spellCheck={false}
+            />
+            <Button
+              type="submit"
+              variant="secondary"
+              disabled={busy}
+              aria-busy={phase === "reading" || undefined}
+            >
+              {t("mcp.import.scan")}
+            </Button>
+          </form>
         </DialogBody>
         <DialogFooter>
           <Button variant="ghost" onClick={onClose}>
             {t("common:cancel")}
           </Button>
-          <Button onClick={() => void apply()} disabled={busy || !preview}>
-            {phase === "importing"
-              ? t("mcp.import.importing")
-              : t("mcp.import.submit", { count: chosen })}
+          <Button onClick={() => void apply()} disabled={busy || count === 0 || blocked}>
+            {phase === "importing" ? t("mcp.import.importing") : t("mcp.import.submit", { count })}
           </Button>
         </DialogFooter>
-        {host ? (
-          <div className="q-faint" style={{ fontSize: 12 }}>
-            {t("mcp.import.readingOn", { host: host.name })}
-          </div>
-        ) : null}
       </DialogContent>
     </Dialog>
   );

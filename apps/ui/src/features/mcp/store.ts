@@ -7,7 +7,7 @@
  * switch must feel immediate; a failed request rolls the matrix back and says
  * what happened in a toast.
  */
-import { useSyncExternalStore } from "react";
+import { useEffect, useState, useSyncExternalStore } from "react";
 import type {
   Event,
   HarnessKind,
@@ -32,6 +32,7 @@ import { toProtoError } from "@/lib/client/errors";
 import { i18n } from "@/lib/i18n";
 import { joinSentences } from "@/lib/i18n/sentences";
 import { getClient, getState, onClientChange, pushToast } from "@/lib/store/appStore";
+import { MCP_HARNESSES } from "./labels";
 
 export type McpState = {
   servers: McpServerView[];
@@ -401,50 +402,115 @@ export async function setMcpEnabled(
   }
 }
 
-/** Reads a native harness config and returns a preview; nothing is written. */
-export async function previewMcpImport(
-  harness: HarnessKind,
-  workspace: string | null,
-): Promise<McpImportPreview | null> {
-  try {
-    const response = await send({ type: "import", harness, workspace });
-    if (response.type !== "mcp_import_preview") {
-      // i18n-ignore-next-line: a reply of the wrong type is a bug, not a state
-      throw new Error(`The daemon answered \`${response.type}\`, not an import preview.`);
-    }
-    return response.preview;
-  } catch (error) {
-    const proto = toProtoError(error);
-    pushToast({
-      title: i18n.t("shell:mcp.readConfigFailed"),
-      description: joinSentences([proto.message, proto.hint ?? i18n.t("shell:mcp.checkPath")]),
-      variant: "error",
-    });
-    return null;
-  }
+/** One harness's answer when every harness is scanned at once. */
+export type McpHarnessScan =
+  | { harness: HarnessKind; preview: McpImportPreview; error?: undefined }
+  | { harness: HarnessKind; preview?: undefined; error: string };
+
+/**
+ * Reads every harness's native MCP config on the daemon's host, side by side.
+ *
+ * Detection runs without being asked, so a harness whose file is broken is
+ * reported in its own row instead of a toast, and never hides the others.
+ */
+export async function detectMcpImports(workspace: string | null): Promise<McpHarnessScan[]> {
+  return Promise.all(
+    MCP_HARNESSES.map(async (harness): Promise<McpHarnessScan> => {
+      try {
+        const response = await send({ type: "import", harness, workspace });
+        if (response.type !== "mcp_import_preview") {
+          // i18n-ignore-next-line: a reply of the wrong type is a bug, not a state
+          throw new Error(`The daemon answered \`${response.type}\`, not an import preview.`);
+        }
+        return { harness, preview: response.preview };
+      } catch (error) {
+        return { harness, error: toProtoError(error).message };
+      }
+    }),
+  );
 }
 
-/** Applies every non-conflicting candidate from a preview. */
+/** Servers a scan found that rein does not have yet, counted once per name. */
+export function detectedNewServers(scans: McpHarnessScan[]): {
+  count: number;
+  harnesses: HarnessKind[];
+} {
+  const names = new Set<string>();
+  const harnesses: HarnessKind[] = [];
+  for (const scan of scans) {
+    const fresh = (scan.preview?.candidates ?? []).filter((candidate) => !candidate.existing);
+    if (fresh.length === 0) continue;
+    harnesses.push(scan.harness);
+    for (const candidate of fresh) names.add(candidate.name);
+  }
+  return { count: names.size, harnesses };
+}
+
+export type McpDetected = ReturnType<typeof detectedNewServers>;
+
+/**
+ * Looks for servers already set up in the harnesses on the daemon's host, so
+ * the page and the add dialog can offer them instead of asking the user to
+ * know they exist. `scanKey` names what is being scanned (the daemon's host);
+ * `null` turns it off. A new key scans again. `null` until the scan answers.
+ */
+export function useDetectedMcpImports(scanKey: string | null): McpDetected | null {
+  const [detected, setDetected] = useState<McpDetected | null>(null);
+  useEffect(() => {
+    setDetected(null);
+    if (scanKey === null) return;
+    let live = true;
+    void detectMcpImports(null).then((scans) => {
+      if (live) setDetected(detectedNewServers(scans));
+    });
+    return () => {
+      live = false;
+    };
+  }, [scanKey]);
+  return detected;
+}
+
+/**
+ * Applies the non-conflicting candidates from a preview: the ones in `names`,
+ * or every one when `names` is left out. Returns the names of the servers it
+ * added, or `null` when the daemon refused.
+ */
 export async function applyMcpImport(
   harness: HarnessKind,
   workspace: string | null,
-): Promise<boolean> {
+  names?: string[],
+): Promise<string[] | null> {
   try {
-    const response = await send({ type: "apply_import", harness, workspace });
+    const response = await send({
+      type: "apply_import",
+      harness,
+      workspace,
+      ...(names ? { names } : {}),
+    });
     if (response.type !== "mcp_servers") {
       // i18n-ignore-next-line: a reply of the wrong type is a bug, not a state
       throw new Error(`The daemon answered \`${response.type}\`, not the imported servers.`);
     }
-    set({ servers: sortServers(response.servers), checkedAt: Date.now() });
-    return true;
+    // The reply lists only what this import added, not the whole hub.
+    const added = new Map(response.servers.map((server) => [server.name, server]));
+    set({
+      servers: sortServers([
+        ...state.servers.filter((server) => !added.has(server.name)),
+        ...added.values(),
+      ]),
+      checkedAt: Date.now(),
+    });
+    return [...added.keys()];
   } catch (error) {
     const proto = toProtoError(error);
+    // Servers saved before the one that failed are not in the error reply.
+    void loadMcpServers({ force: true });
     pushToast({
       title: i18n.t("shell:mcp.importFailed"),
-      description: joinSentences([proto.message, i18n.t("shell:mcp.noneAdded"), proto.hint]),
+      description: joinSentences([proto.message, proto.hint]),
       variant: "error",
     });
-    return false;
+    return null;
   }
 }
 
@@ -454,6 +520,8 @@ export async function resolveMcpConflict(
   name: string,
   resolution: McpConflictResolution,
   workspace: string | null,
+  /** "import" when it imports a new server for a daemon without selective import. */
+  purpose: "conflict" | "import" = "conflict",
 ): Promise<boolean> {
   try {
     const response = await send({ type: "resolve_conflict", harness, name, resolution, workspace });
@@ -465,11 +533,23 @@ export async function resolveMcpConflict(
     return true;
   } catch (error) {
     const proto = toProtoError(error);
-    pushToast({
-      title: i18n.t("shell:mcp.resolveFailed", { name }),
-      description: joinSentences([proto.message, i18n.t("shell:mcp.conflictOpen"), proto.hint]),
-      variant: "error",
-    });
+    pushToast(
+      purpose === "import"
+        ? {
+            title: i18n.t("shell:mcp.importFailed"),
+            description: joinSentences([proto.message, proto.hint]),
+            variant: "error",
+          }
+        : {
+            title: i18n.t("shell:mcp.resolveFailed", { name }),
+            description: joinSentences([
+              proto.message,
+              i18n.t("shell:mcp.conflictOpen"),
+              proto.hint,
+            ]),
+            variant: "error",
+          },
+    );
     return false;
   }
 }

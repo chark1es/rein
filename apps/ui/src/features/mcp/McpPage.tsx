@@ -65,9 +65,11 @@ import {
   ensureMcpEvents,
   loadMcpServers,
   localHostId,
+  type McpDetected,
   resolveMcpConflict,
   setMcpEnabled,
   unshareMcpServer,
+  useDetectedMcpImports,
   useMcp,
 } from "./store";
 
@@ -530,19 +532,29 @@ function SkeletonDetail({ label }: { label: string }) {
   );
 }
 
-function EmptyState({ onAdd, onImport }: { onAdd: () => void; onImport: () => void }) {
+function EmptyState({
+  detected,
+  onAdd,
+  onImport,
+}: {
+  detected: McpDetected | null;
+  onAdd: () => void;
+  onImport: () => void;
+}) {
   const { t } = useTranslation(["library", "dialogs", "common"]);
+  const found = detected?.count ?? 0;
   return (
     <div className="q-center-empty">
       <div className="q-empty q-box" style={{ alignItems: "flex-start", padding: 0 }}>
         <h3>{t("mcp.empty.title")}</h3>
         <p>{t("mcp.empty.body")}</p>
-        <div className="flex gap-2">
+        <div className="flex flex-wrap gap-2">
           <Button onClick={onAdd}>
             <PlusIcon className="q-icon s14" aria-hidden /> {t("dialogs:mcp.server.add")}
           </Button>
           <Button variant="secondary" onClick={onImport}>
-            <UploadIcon className="q-icon s14" aria-hidden /> {t("dialogs:mcp.import.title")}
+            <UploadIcon className="q-icon s14" aria-hidden />{" "}
+            {found > 0 ? t("mcp.empty.importFound", { count: found }) : t("mcp.import")}
           </Button>
         </div>
       </div>
@@ -551,10 +563,12 @@ function EmptyState({ onAdd, onImport }: { onAdd: () => void; onImport: () => vo
 }
 
 function ServerList({
+  detected,
   onSelect,
   onAdd,
   onImport,
 }: {
+  detected: McpDetected | null;
   onSelect: (server: McpServerView) => void;
   onAdd: () => void;
   onImport: () => void;
@@ -627,7 +641,7 @@ function ServerList({
               ))}
             </LoadingState>
           ) : servers.length === 0 ? (
-            <EmptyState onAdd={onAdd} onImport={onImport} />
+            <EmptyState detected={detected} onAdd={onAdd} onImport={onImport} />
           ) : (
             <div className="q-list">
               {servers.map((server) => {
@@ -692,6 +706,10 @@ export function McpPage() {
   const [addOpen, setAddOpen] = useState(false);
   const [editing, setEditing] = useState<McpServerView | null>(null);
   const [importOpen, setImportOpen] = useState(false);
+  // Only an empty page offers what the harnesses already have.
+  const detected = useDetectedMcpImports(
+    daemonHost && !loading && !error && servers.length === 0 ? daemonHost : null,
+  );
   const [shareServer, setShareServer] = useState<McpServerView | null>(null);
   const [toolsServer, setToolsServer] = useState<McpServerView | null>(null);
   const [removeServer, setRemoveServer] = useState<McpServerView | null>(null);
@@ -732,19 +750,18 @@ export function McpPage() {
     setPhoneOpen(true);
   };
 
-  const importHarness =
-    server && MCP_HARNESSES.includes(server.imported_from as HarnessKind)
-      ? (server.imported_from as HarnessKind)
-      : "claude_code";
-
   const dialogs = (
     <>
-      <McpServerDialog open={addOpen} server={editing} onClose={closeAdd} />
-      <McpImportDialog
-        open={importOpen}
-        initialHarness={importHarness}
-        onClose={() => setImportOpen(false)}
+      <McpServerDialog
+        open={addOpen}
+        server={editing}
+        onClose={closeAdd}
+        onImport={() => {
+          closeAdd();
+          setImportOpen(true);
+        }}
       />
+      <McpImportDialog open={importOpen} onClose={() => setImportOpen(false)} />
       <McpShareDialog
         open={Boolean(shareServer)}
         server={shareServer}
@@ -771,7 +788,12 @@ export function McpPage() {
   if (isPhone && !phoneOpen) {
     return (
       <>
-        <ServerList onSelect={selectServer} onAdd={openAdd} onImport={openImport} />
+        <ServerList
+          detected={detected}
+          onSelect={selectServer}
+          onAdd={openAdd}
+          onImport={openImport}
+        />
         {dialogs}
       </>
     );
@@ -796,7 +818,7 @@ export function McpPage() {
         <main className="q-main" aria-label={t("mcp.detail")}>
           <div className="q-page">
             <div className="q-form wide">{errorBanner}</div>
-            <EmptyState onAdd={openAdd} onImport={openImport} />
+            <EmptyState detected={detected} onAdd={openAdd} onImport={openImport} />
           </div>
         </main>
         {dialogs}
