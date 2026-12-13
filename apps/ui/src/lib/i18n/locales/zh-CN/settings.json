@@ -879,6 +879,7 @@
   "harnesses": {
     "title": "Harness",
     "lead": "rein 在此主机上运行的智能体 CLI。最新版本来自 npm 仓库，每隔几小时检查一次。",
+    "leadMachines": "rein 在你每台机器上运行的智能体 CLI。最新版本来自 npm 注册表，每隔几小时检查一次。",
     "cliVersions": "CLI 版本",
     "checkAgain": "重新检查",
     "status": {
@@ -905,8 +906,34 @@
     "logLead": "上次更新的输出。",
     "logEmpty": "暂无输出。",
     "failed": "失败",
+    "interrupted": "连接中断，未能跟进这次更新。请重新检查以查看结果。",
+    "queued": "正在等待前一个更新完成。",
+    "notStarted": "未开始：轮到它之前连接已中断。机器恢复连接后请再次更新。",
+    "notStartedSkipped": "未开始：轮到它之前，这台机器已不再接受来自此设备的更新。",
+    "timedOut": "17 分钟内未收到这次更新的消息。请重新检查以查看结果。",
+    "timedOutRest": "未开始：前一个更新未能按时完成。检查后请再次更新。",
+    "machines": {
+      "connected": "已连接",
+      "connectedMachine": "当前连接的机器",
+      "every": "所有机器",
+      "checking": "正在检查每台机器…",
+      "everyUpdates_other": "{{machines}} 上有 {{count, number}} 个 Harness 更新。",
+      "everyCurrent": "rein 能连接的机器上没有可更新的内容。",
+      "updateEverywhere": "更新所有 Harness",
+      "unreachable": "无法连接这台机器。",
+      "needsAdmin": "此设备可以读取 {{name}} 上的版本，但无法更新。更新需要那台机器的管理员权限。",
+      "needsAdminHere": "此设备可以查看这里的版本，但不能更新。更新需要这台机器的管理员权限。",
+      "stale": "无法再次读取版本：{{error}}",
+      "skip": {
+        "removed": "已在此设备上移除。在“设置 → 主机与设备”中重新添加后即可查看它的 Harness。",
+        "turnedOff": "已在此账户中关闭。",
+        "offline": "离线。它重新上线后，Harness 会显示在这里。",
+        "notPaired": "此设备未与这台机器配对，因此无法读取它的 Harness。"
+      }
+    },
     "acp": {
       "title": "本地 ACP 智能体",
+      "titleOn": "{{name}} 上的本地 ACP 智能体",
       "addButton": "添加 ACP 智能体",
       "hint": "任何通过 stdio 使用 Agent Client Protocol 的命令。rein 会按你填写的参数原样启动它，不经过 shell。它以这台电脑的权限运行；安装、登录和更新需由你自己完成。",
       "empty": "还没有本地 ACP 智能体。",
@@ -1494,11 +1521,13 @@
     "updateAll": "全部更新",
     "otherMachines": "其他机器",
     "behind_other": "有 {{count, number}} 台机器运行的 rein 早于 {{version}}。",
+    "behindMixed_other": "有 {{count, number}} 台机器运行的 rein 早于其最新版本。",
     "current": "从这里能连接的机器都运行 {{version}} 或更新版本。",
     "none": "你的 rein-connect 账户中的机器会显示在这里。",
     "thisAppLast": "此应用最后更新，因为它需要重启。",
     "checkingMachines": "正在检查你的机器",
     "skip": {
+      "removed": "已在此设备上移除",
       "offline": "离线",
       "turnedOff": "已关闭",
       "noPermission": "无权限",
@@ -1537,12 +1566,12 @@
       "cancelled": "已取消"
     },
     "confirmTitle": "停止正在运行的工作？",
-    "confirmBody": "更新会重启 {{machines}} 上的 rein，那里正在运行的轮次会停止。",
+    "confirmBody": "更新会重启 {{machines}} 上的 rein，那里正在运行的轮次和 Harness 安装会停止。",
     "confirmMachine_other": "{{name}}（{{count, number}} 个正在运行）",
     "confirmMachineUnknown": "{{name}}",
     "confirmAction": "更新并重启",
     "confirmTitleContinue": "更新并重启？",
-    "confirmBodyContinue": "更新会重启 {{machines}} 上的 rein。正在运行的轮次会暂停。恢复后，大多数会自动继续，其余的会等你点按“继续”。"
+    "confirmBodyContinue": "更新会重启 {{machines}} 上的 rein。正在运行的轮次会暂停，正在进行的 Harness 安装会停止。恢复后，大多数会自动继续，其余的会等你点按“继续”。"
   },
   "threadRows": {
     "title": "会话行",

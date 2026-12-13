@@ -26,4 +26,14 @@ busy: boolean,
  * A version whose install did not take on that machine. It is not
  * installed again from another rein; someone retries it there.
  */
-not_applied_version: string | null, };
+not_applied_version: string | null, 
+/**
+ * The newest release this machine's own update would install, when it
+ * is newer than the version it runs (ADR-138). The machine reads it from
+ * the same feed, channel and target its update installs from, and keeps
+ * the answer for a few hours. Absent when it runs the newest release,
+ * has not checked yet or cannot check, and from an older daemon: a
+ * client then compares the machine with its own idea of the newest
+ * release only.
+ */
+available_version?: string, };

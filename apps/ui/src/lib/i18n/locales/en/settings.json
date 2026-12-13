@@ -889,6 +889,7 @@
   "harnesses": {
     "title": "Harnesses",
     "lead": "The agent CLIs rein runs on this host. Latest versions come from the npm registry and are checked every few hours.",
+    "leadMachines": "The agent CLIs rein runs on each of your machines. Latest versions come from the npm registry and are checked every few hours.",
     "cliVersions": "CLI versions",
     "checkAgain": "Check again",
     "status": {
@@ -915,8 +916,35 @@
     "logLead": "Output from the last update.",
     "logEmpty": "No output yet.",
     "failed": "Failed",
+    "interrupted": "Lost track of this update when the connection dropped. Check again to see how it went.",
+    "queued": "Waiting for the update before it to finish.",
+    "notStarted": "Not started: the connection dropped before its turn. Update it again once the machine is back.",
+    "notStartedSkipped": "Not started: this machine stopped taking updates from this device before its turn.",
+    "timedOut": "No word from this update in 17 minutes. Check again to see how it went.",
+    "timedOutRest": "Not started: the update before it didn’t finish in time. Update it again after you check.",
+    "machines": {
+      "connected": "Connected",
+      "connectedMachine": "the connected machine",
+      "every": "All machines",
+      "checking": "Checking each machine…",
+      "everyUpdates_one": "{{count, number}} harness update on {{machines}}.",
+      "everyUpdates_other": "{{count, number}} harness updates on {{machines}}.",
+      "everyCurrent": "Nothing rein can update on the machines it reaches.",
+      "updateEverywhere": "Update all harnesses",
+      "unreachable": "Couldn’t reach this machine.",
+      "needsAdmin": "This device can read versions on {{name}} but not update them. Updating needs admin access there.",
+      "needsAdminHere": "This device can read versions here but not update them. Updating needs admin access on this machine.",
+      "stale": "Couldn’t read the versions again: {{error}}",
+      "skip": {
+        "removed": "Removed on this device. Add it back in Settings → Hosts & devices to see its harnesses.",
+        "turnedOff": "Turned off on this account.",
+        "offline": "Offline. Its harnesses show here when it’s back.",
+        "notPaired": "This device isn’t paired with this machine, so it can’t read its harnesses."
+      }
+    },
     "acp": {
       "title": "Local ACP agents",
+      "titleOn": "Local ACP agents on {{name}}",
       "addButton": "Add ACP agent",
       "hint": "Any command that speaks the Agent Client Protocol over stdio. rein launches it with the arguments you write, literally, and no shell. It runs with this computer's privileges; install, sign in and update it yourself.",
       "empty": "No local ACP agents yet.",
@@ -1517,11 +1545,14 @@
     "otherMachines": "Other machines",
     "behind_one": "{{count, number}} machine runs an older rein than {{version}}.",
     "behind_other": "{{count, number}} machines run an older rein than {{version}}.",
+    "behindMixed_one": "{{count, number}} machine runs an older rein than its newest release.",
+    "behindMixed_other": "{{count, number}} machines run an older rein than their newest release.",
     "current": "Every machine reachable from here runs {{version}} or newer.",
     "none": "Machines on your rein-connect account show here.",
     "thisAppLast": "This app updates last, because it restarts.",
     "checkingMachines": "Checking your machines",
     "skip": {
+      "removed": "Removed on this device",
       "offline": "Offline",
       "turnedOff": "Turned off",
       "noPermission": "No permission",
@@ -1560,13 +1591,13 @@
       "cancelled": "cancelled"
     },
     "confirmTitle": "Stop running work?",
-    "confirmBody": "Updating restarts rein on {{machines}}, and the turns running there stop.",
+    "confirmBody": "Updating restarts rein on {{machines}}, and the turns and harness installs running there stop.",
     "confirmMachine_one": "{{name}} ({{count, number}} running)",
     "confirmMachine_other": "{{name}} ({{count, number}} running)",
     "confirmMachineUnknown": "{{name}}",
     "confirmAction": "Update and restart",
     "confirmTitleContinue": "Update and restart?",
-    "confirmBodyContinue": "Updating restarts rein on {{machines}}. Running turns pause. When it’s back, most continue on their own; the rest wait for you to press Continue."
+    "confirmBodyContinue": "Updating restarts rein on {{machines}}. Running turns pause, and any harness install still running stops. When it’s back, most continue on their own; the rest wait for you to press Continue."
   },
   "threadRows": {
     "title": "Thread rows",

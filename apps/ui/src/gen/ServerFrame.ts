@@ -68,7 +68,11 @@ event: HarnessSetupEvent, } | { "kind": "host_update_event",
 /**
  * The request and its new stage.
  */
-event: HostUpdateEvent, } | { "kind": "harness_models_event", 
+event: HostUpdateEvent, } | { "kind": "host_update_available", 
+/**
+ * The version, or `None` when there is none any more.
+ */
+available_version: string | null, } | { "kind": "harness_models_event", 
 /**
  * The harness's new catalogue.
  */

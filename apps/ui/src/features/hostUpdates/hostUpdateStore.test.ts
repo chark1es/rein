@@ -1,11 +1,17 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { ClientRequest, HostUpdateEvent, MachineSummary, SelfUpdate } from "@/gen";
+import { CLIENT_VERSION } from "@/lib/client/client";
 import type { ConnectionSnapshot, ReadyInfo } from "@/lib/client/types";
 
 const remote = vi.hoisted(() => ({
   machines: [] as MachineSummary[],
   activeMachineId: null as string | null,
+  /** Machines rein-connect does not link this device to. */
+  unlinked: new Set<string>(),
+  device: { id: "dev_phone" },
+  /** This device's allowlist (codes it compared); every machine unless a test says. */
+  verified: null as null | { deviceId: string; machines: Record<string, string> },
 }));
 const app = vi.hoisted(() => ({
   update: null as null | {
@@ -23,11 +29,26 @@ const app = vi.hoisted(() => ({
   daemonMachineId: null as string | null,
   /** The page's own client is connected, to a daemon on this version. */
   serverVersion: null as string | null,
+  /**
+   * What the page's own connection says its daemon offers, kept current by
+   * its pushed `host_update_available` frames (ADR-138).
+   */
+  available: null as string | null,
+  /** When the page's own connection last said what it offers (hello or push). */
+  selfUpdateAt: null as number | null,
 }));
 
 vi.mock("@/features/remote/remoteStore", () => ({
-  getRemoteState: () => remote,
-  machineVerified: () => "unknown",
+  onAccountTeardown: () => () => undefined,
+  getRemoteState: () => ({
+    ...remote,
+    verified: remote.verified ?? {
+      deviceId: "dev_phone",
+      machines: Object.fromEntries(remote.machines.map((machine) => [machine.id, "key"])),
+    },
+  }),
+  machineLink: (_state: unknown, id: string) => (remote.unlinked.has(id) ? "unlinked" : "linked"),
+  remoteDescriptorFor: (id: string) => ({ machineId: id, daemonNoiseKey: "key" }),
   remoteUsesFixtures: () => false,
   shellKind: () => "desktop",
   useRemote: () => null,
@@ -41,8 +62,16 @@ vi.mock("@/lib/store/appStore", () => ({
     connection: { status: app.serverVersion ? "online" : "offline" },
     serverVersion: app.serverVersion,
     selfUpdate: app.serverVersion
-      ? { method: "daemon", blocked: null, allowed: true, busy: false, not_applied_version: null }
+      ? {
+          method: "daemon",
+          blocked: null,
+          allowed: true,
+          busy: false,
+          not_applied_version: null,
+          ...(app.available ? { available_version: app.available } : {}),
+        }
       : null,
+    selfUpdateAt: app.selfUpdateAt,
     daemonMachineId: app.daemonMachineId,
   }),
   useApp: () => null,
@@ -65,7 +94,13 @@ vi.mock("@/features/updates/appUpdateStore", () => ({
   },
 }));
 
+import {
+  addMachineBack,
+  clearRemovedMachines,
+  removeMachineHere,
+} from "@/features/remote/removedMachines";
 import { type HostSession, type SessionPurpose, setSessionOpenerForTests } from "./hostSessions";
+import { skipReason } from "./hostUpdateLogic";
 import {
   answerConfirmation,
   fleet,
@@ -77,6 +112,7 @@ import {
   runOnSession,
   setLoopbackForTests,
   updateAll,
+  updateAllPlan,
   updateMachine,
 } from "./hostUpdateStore";
 import { confirmText, confirmTitle } from "./hostUpdateText";
@@ -133,12 +169,20 @@ class FakeMachine implements HostSession {
   closed = false;
   /** What its hello says about continuing turns after a restart (ADR-117). */
   continueAfterRestart: boolean | null = null;
+  /** The newer release its own feed offers, as its hello says (ADR-138). */
+  available: string | null = null;
   constructor(
     readonly name: string,
     public version: string,
   ) {}
   ready = () =>
-    Promise.resolve({ ...ready(this.version), continueAfterRestart: this.continueAfterRestart });
+    Promise.resolve({
+      ...ready(this.version),
+      continueAfterRestart: this.continueAfterRestart,
+      ...(this.available
+        ? { selfUpdate: { ...updatable, available_version: this.available } }
+        : {}),
+    });
   // biome-ignore lint/suspicious/noExplicitAny: the fake answers loosely.
   async request(body: any): Promise<any> {
     this.sent.push(body);
@@ -161,6 +205,9 @@ class FakeMachine implements HostSession {
   onHostUpdate(listener: (event: HostUpdateEvent) => void) {
     this.updates.add(listener);
     return () => this.updates.delete(listener);
+  }
+  onHarnessEvent() {
+    return () => {};
   }
   onReady(listener: (info: ReadyInfo) => void) {
     this.readies.add(listener);
@@ -216,6 +263,7 @@ const alone: RunOptions = { consented: false, confirmTurns: async () => false };
 
 beforeEach(() => {
   resetHostUpdatesForTests();
+  clearRemovedMachines();
   // This app's own machine is none of the fleet's, unless a test says so.
   setLoopbackForTests(async () => ({ machineId: "m-here", version: "2.2.0" }));
   app.update = null;
@@ -225,8 +273,12 @@ beforeEach(() => {
   app.secure = false;
   app.daemonMachineId = null;
   app.serverVersion = null;
+  app.available = null;
+  app.selfUpdateAt = null;
   remote.machines = [];
   remote.activeMachineId = null;
+  remote.unlinked = new Set();
+  remote.verified = null;
 });
 
 afterEach(() => {
@@ -320,6 +372,122 @@ describe("updating machines", () => {
   const prepared = (machine: FakeMachine) =>
     until(() => machine.sent.some((body) => body.type === "prepare_host_update"));
 
+  it("offers a machine its own newer release when this app has none (ADR-138)", async () => {
+    // A phone or the web: no updater of its own, so its target is its own
+    // version, the same as the desktop's. The desktop's feed has a newer one.
+    app.update = null;
+    const desktop = new FakeMachine("orion", CLIENT_VERSION);
+    desktop.available = "99.0.0";
+    const older = new FakeMachine("atlas", CLIENT_VERSION);
+    fleetOf(desktop, older);
+    await probeMachines(true);
+    expect(updateAllPlan().targets).toEqual([
+      { machineId: "m-orion", name: "orion", fromVersion: CLIENT_VERSION },
+    ]);
+    const run = updateMachine("m-orion");
+    await prepared(desktop);
+    desktop.emit({ stage: "ready_to_install", target_version: "99.0.0" });
+    await until(() => desktop.commits().length === 1);
+    desktop.restart("99.0.0");
+    await run;
+    expect(getHostUpdates().runs["m-orion"]).toEqual({ kind: "updated", version: "99.0.0" });
+    // The older daemon that says nothing was never touched.
+    expect(older.sent.some((body) => body.type === "prepare_host_update")).toBe(false);
+  });
+
+  it("the machine in use offers a release its daemon found after this app connected", async () => {
+    // A phone on the same version as its one desktop, connected before the
+    // desktop's feed check ended: nothing to offer yet.
+    app.update = null;
+    const desktop = new FakeMachine("orion", CLIENT_VERSION);
+    fleetOf(desktop);
+    remote.activeMachineId = "m-orion";
+    app.serverVersion = CLIENT_VERSION;
+    await probeMachines();
+    expect(opened).toEqual([]);
+    expect(updateAllPlan().targets).toEqual([]);
+    // The daemon's check ends and it says so on the open connection.
+    app.available = "99.0.0";
+    expect(updateAllPlan().targets).toEqual([
+      { machineId: "m-orion", name: "orion", fromVersion: CLIENT_VERSION },
+    ]);
+  });
+
+  it("a forced refresh asks the machine in use too, for an older daemon that pushes nothing", async () => {
+    app.update = null;
+    const desktop = new FakeMachine("orion", CLIENT_VERSION);
+    fleetOf(desktop);
+    remote.activeMachineId = "m-orion";
+    app.serverVersion = CLIENT_VERSION;
+    // A refresh that is not forced leaves it to its own connection.
+    await probeMachines();
+    expect(opened).toEqual([]);
+    // Its hello said nothing newer; a probe now finds the release.
+    desktop.available = "99.0.0";
+    await probeMachines(true);
+    expect(opened).toEqual([["m-orion", "probe"]]);
+    expect(updateAllPlan().targets.map((target) => target.machineId)).toEqual(["m-orion"]);
+  });
+
+  it("a withdrawal pushed after a forced probe stops offering the release", async () => {
+    app.update = null;
+    const desktop = new FakeMachine("orion", CLIENT_VERSION);
+    fleetOf(desktop);
+    remote.activeMachineId = "m-orion";
+    app.serverVersion = CLIENT_VERSION;
+    app.selfUpdateAt = Date.now() - 1_000;
+    desktop.available = "99.0.0";
+    await probeMachines(true);
+    expect(updateAllPlan().targets.map((target) => target.machineId)).toEqual(["m-orion"]);
+    // Its desktop app quit: the daemon pushes that it offers nothing now.
+    // The most recent answer wins, not the highest version.
+    app.available = null;
+    app.selfUpdateAt = Date.now() + 1_000;
+    expect(updateAllPlan().targets).toEqual([]);
+    // A later probe that finds it again wins in turn.
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    app.selfUpdateAt = Date.now() - 1;
+    await probeMachines(true);
+    expect(updateAllPlan().targets.map((target) => target.machineId)).toEqual(["m-orion"]);
+  });
+
+  it("a forced probe that times out leaves the machine in use reachable while its connection answers", async () => {
+    app.update = null;
+    const desktop = new FakeMachine("orion", CLIENT_VERSION);
+    fleetOf(desktop);
+    remote.activeMachineId = "m-orion";
+    app.serverVersion = CLIENT_VERSION;
+    app.available = "99.0.0";
+    app.selfUpdateAt = Date.now();
+    // The side session's handshake never comes in time.
+    desktop.ready = () => Promise.reject(new Error("timeout"));
+    await probeMachines(true);
+    expect(opened).toEqual([["m-orion", "probe"]]);
+    expect(getHostUpdates().unreachable["m-orion"]).toBeUndefined();
+    expect(updateAllPlan().targets.map((target) => target.machineId)).toEqual(["m-orion"]);
+    // Once the app's own connection is down too, the failed probe counts.
+    app.serverVersion = null;
+    await probeMachines(true);
+    expect(getHostUpdates().unreachable["m-orion"]).toBe(true);
+  });
+
+  it("an up-to-date answer stops offering a release the machine said before", async () => {
+    app.update = null;
+    const desktop = new FakeMachine("orion", CLIENT_VERSION);
+    desktop.available = "99.0.0";
+    fleetOf(desktop);
+    await probeMachines(true);
+    expect(updateAllPlan().targets).toHaveLength(1);
+    // The release was pulled: the machine's own check says there is none.
+    const run = updateMachine("m-orion");
+    await prepared(desktop);
+    desktop.emit({ stage: "up_to_date" });
+    await run;
+    expect(getHostUpdates().runs["m-orion"]?.kind).toBe("upToDate");
+    expect(getHostUpdates().probes["m-orion"]?.selfUpdate?.available_version).toBeUndefined();
+    expect(updateAllPlan().targets).toEqual([]);
+  });
+
   it("asks before stopping running turns, and a no changes nothing", async () => {
     const machine = new FakeMachine("orion", "2.1.0");
     machine.running = 2;
@@ -348,7 +516,7 @@ describe("updating machines", () => {
     ]);
     expect(confirmTitle(machines)).toBe("Update and restart?");
     expect(confirmText(machines)).toBe(
-      "Updating restarts rein on orion (2 running). Running turns pause. When it’s back, most continue on their own; the rest wait for you to press Continue.",
+      "Updating restarts rein on orion (2 running). Running turns pause, and any harness install still running stops. When it’s back, most continue on their own; the rest wait for you to press Continue.",
     );
     answerConfirmation(false);
     await run;
@@ -569,6 +737,76 @@ describe("updating machines", () => {
     expect(opened.map(([id]) => id).sort()).toEqual(["m-orion", "m-vega"]);
     expect(getHostUpdates().probes["m-vega"]?.version).toBe("2.0.0");
     expect(getHostUpdates().unreachable["m-vega"]).toBe(true);
+  });
+
+  it("probes and pairs a linked machine the account vouches for, with no code compared here", async () => {
+    const atlas = new FakeMachine("atlas", "2.1.0");
+    const orion = new FakeMachine("orion", "2.1.0");
+    const stray = new FakeMachine("stray", "2.1.0");
+    const viewer = new FakeMachine("viewer", "2.0.0");
+    viewer.ready = () =>
+      Promise.resolve({
+        ...ready("2.0.0"),
+        continueAfterRestart: null,
+        selfUpdate: { ...updatable, allowed: false },
+      });
+    fleetOf(atlas, orion, stray, viewer);
+    // The allowlist was begun with Atlas and the viewer; Orion joined later,
+    // linked and vouched for by the account (ADR-097). The stray one is
+    // vouched for but not linked to this device.
+    remote.machines = remote.machines.map((machine) =>
+      machine.id === "m-orion" || machine.id === "m-stray"
+        ? { ...machine, account_trusted: true }
+        : machine,
+    );
+    remote.verified = {
+      deviceId: "dev_phone",
+      machines: { "m-atlas": "key", "m-viewer": "key" },
+    };
+    remote.unlinked = new Set(["m-stray"]);
+    await probeMachines(true);
+    expect(opened.map(([id]) => id).sort()).toEqual(["m-atlas", "m-orion", "m-viewer"]);
+    const paired = Object.fromEntries(
+      fleet(remote.machines).map((machine) => [machine.machineId, machine.paired]),
+    );
+    expect(paired).toEqual({
+      "m-atlas": true,
+      "m-orion": true,
+      "m-stray": false,
+      "m-viewer": true,
+    });
+    // A session without the admin scope still says its version; it is only
+    // not offered the install.
+    expect(getHostUpdates().probes["m-viewer"]?.version).toBe("2.0.0");
+    const viewerRow = fleet(remote.machines).find((machine) => machine.machineId === "m-viewer");
+    expect(viewerRow && skipReason(viewerRow, "2.1.0")).toBe("noPermission");
+    expect(updateAllPlan().targets.map((target) => target.machineId)).not.toContain("m-viewer");
+  });
+
+  it("leaves a machine removed on this device out until it is added back, cached probe or not", async () => {
+    downloaded("2.2.0");
+    const orion = new FakeMachine("orion", "2.1.0");
+    fleetOf(orion);
+    remote.machines = remote.machines.map((machine) => ({ ...machine, account_trusted: true }));
+    // Probed while it was still here: the probe stays cached.
+    await probeMachines(true);
+    expect(getHostUpdates().probes["m-orion"]?.version).toBe("2.1.0");
+    removeMachineHere("m-orion");
+    const row = fleet(remote.machines).find((machine) => machine.machineId === "m-orion");
+    expect(row?.removed).toBe(true);
+    expect(row && skipReason(row, "2.2.0")).toBe("removed");
+    expect(updateAllPlan().targets).toEqual([]);
+    expect(probeSignature(remote.machines)).toBe("");
+    opened.length = 0;
+    await probeMachines(true);
+    expect(opened).toEqual([]);
+    await updateAll();
+    await updateMachine("m-orion");
+    expect(orion.sent.some((body) => body.type === "prepare_host_update")).toBe(false);
+    // Add back: probed and offered again.
+    addMachineBack("m-orion");
+    expect(probeSignature(remote.machines)).not.toBe("");
+    expect(updateAllPlan().targets.map((target) => target.machineId)).toEqual(["m-orion"]);
   });
 
   it("a finished update leaves the row after a while", async () => {

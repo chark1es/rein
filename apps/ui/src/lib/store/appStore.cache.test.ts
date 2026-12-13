@@ -54,6 +54,7 @@ const fake = vi.hoisted(() => {
       handlers.ready = listener;
       return () => undefined;
     },
+    onHostUpdateAvailable: () => () => undefined,
     start: () => undefined,
     stop: () => undefined,
     seedCursor: (seed: Promise<unknown>) => seeds.push(seed),

@@ -154,6 +154,7 @@ fn now_ms() -> u64 {
 
 fn emit(app: &AppHandle, status: &UpdateStatus) {
     let _ = app.emit(EVENT_STATE, status);
+    crate::remote_updates::announce_available(app, status);
 }
 
 /// Applies a reducer and announces the result.

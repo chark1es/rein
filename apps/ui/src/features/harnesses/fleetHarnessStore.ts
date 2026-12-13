@@ -1,0 +1,1141 @@
+/**
+ * Harnesses on every machine (ADR-138).
+ *
+ * Settings → Harnesses lists every machine on the account. Each machine has
+ * one controller here, keyed by its machine id, and the controller owns all
+ * of that machine's harness work: its connection, the listener for its
+ * update output, its list of versions and its install queue.
+ *
+ * - **The machine in front** borrows the app's own client, bound when its
+ *   controller starts (`borrowedSession`). Nothing in a run looks up "the
+ *   current client" later, so a run started there keeps talking to that
+ *   machine. Switching machines keeps that client connected in the
+ *   background (ADR-115), and the run goes on over it to its end. If the
+ *   client stops being that machine's connection (a restart of the
+ *   connection, sign-out, the machine removed), the controller ends with
+ *   its running rows marked interrupted.
+ * - **Every other reachable machine** gets a session of its own while the
+ *   page is open (the opener of remote rein updates, ADR-095), subscribed to
+ *   its `hosts` topic only.
+ *
+ * Every way a run ends (finished, refused, failed, the end of an Update all,
+ * an interruption) goes through `releaseIfIdle`, which closes a controller
+ * nobody needs any more: idle, and either no page watches or its machine
+ * now wants the other kind of connection. Leaving the account tears every
+ * controller down whether or not a page watches.
+ *
+ * A reconnect re-reads the permissions and the versions; output streamed
+ * while the connection was down is lost, so the rows that were updating are
+ * settled as interrupted instead of spinning forever, and an Update all
+ * stops there.
+ */
+
+import { useSyncExternalStore } from "react";
+
+import { frontSkip, type MachineSkip, machineSkip } from "@/features/remote/machineReach";
+import { getRemoteState, onAccountTeardown } from "@/features/remote/remoteStore";
+import type {
+  HarnessKind,
+  HarnessUpdateEvent,
+  HarnessVersionInfo,
+  MachineSummary,
+  SelfUpdate,
+} from "@/gen";
+import { neverDispatched, type ReinClient } from "@/lib/client/client";
+import { clientSource, ReinRequestError, toProtoError } from "@/lib/client/errors";
+import type { ReadyInfo } from "@/lib/client/types";
+import { i18n } from "@/lib/i18n";
+import {
+  type AppState,
+  clientFor,
+  getState as getAppState,
+  machineRef,
+  onClientChange,
+} from "@/lib/store/appStore";
+import { LOCAL_MACHINE, machineIdOf } from "@/lib/store/machines";
+import {
+  borrowedSession,
+  connectionKey,
+  type HostSession,
+  sessionOpener,
+} from "../hostUpdates/hostSessions";
+import {
+  getHarnessState,
+  type HarnessResult,
+  harnessUpdatable,
+  loadHarnessVersions,
+  setFinishFollowed,
+  subscribeHarnesses,
+} from "./harnessStore";
+
+/** How long a machine's handshake may take before it counts as unreachable. */
+const READY_TIMEOUT_MS = 12_000;
+/**
+ * The longest a machine may stay "checking" before the page stops waiting
+ * for it: the handshake, then the list request.
+ */
+export const CHECK_LIMIT_MS = 30_000;
+/**
+ * The daemon's own limit on one install (`INSTALL_TIMEOUT` in
+ * crates/rein-daemon/src/harness_versions.rs): past it the daemon kills the
+ * install and sends a `finished` saying so.
+ */
+export const DAEMON_INSTALL_LIMIT_MS = 15 * 60_000;
+/**
+ * Longest this app waits for one install's `finished`: longer than the
+ * daemon's own limit, so a slow install that ends within it is never called
+ * timed out here, and a hung one shows the daemon's own word about it. This
+ * wait covers daemons older than that limit and a lost connection. Past it
+ * the row says so, the rest of that machine's queue stops, and the
+ * connection is released when nothing needs it (a lost network must not
+ * keep it retrying for ever).
+ */
+export const UPDATE_STEP_MS = DAEMON_INSTALL_LIMIT_MS + 2 * 60_000;
+/** Output kept per harness. */
+const MAX_OUTPUT_LINES = 200;
+
+/**
+ * The key of the machine in front when it is on no account (a direct
+ * pairing, or a desktop not signed in): it has no machine id.
+ */
+export const THIS_MACHINE = "@this";
+
+/** Why a machine on the account is not asked for its harnesses. */
+export type ProvidersSkip = MachineSkip;
+
+/** One machine's harnesses, as its controller read them. */
+export type MachineProviders = {
+  /**
+   * `connecting` until the first list arrives; `unreachable` when the
+   * session could not open in time; `failed` when the machine answered with
+   * an error.
+   */
+  phase: "connecting" | "ready" | "unreachable" | "failed";
+  rows: HarnessVersionInfo[];
+  /** The machine's own error text, when the last read failed. */
+  error: string | null;
+  /**
+   * Whether this connection may update (updating needs the admin scope), as
+   * the machine said in its handshake; `null` when an older daemon did not
+   * say.
+   */
+  canUpdate: boolean | null;
+  /** The connection answers now; Update now waits while it reconnects. */
+  online: boolean;
+  /** A reload runs. */
+  loading: boolean;
+  /** Asked of the daemon, its `finished` not heard yet. */
+  updating: Partial<Record<HarnessKind, boolean>>;
+  /** Waiting in this machine's install queue for its turn. */
+  queued: Partial<Record<HarnessKind, boolean>>;
+  output: Partial<Record<HarnessKind, string[]>>;
+  results: Partial<Record<HarnessKind, HarnessResult>>;
+  /** That machine's Update all works through its list. */
+  updatingAll: boolean;
+};
+
+export type FleetProvidersState = {
+  machines: Readonly<Record<string, MachineProviders>>;
+  /** "Update all harnesses" runs across machines. */
+  everywhere: boolean;
+};
+
+const initial: FleetProvidersState = { machines: {}, everywhere: false };
+
+let state = initial;
+const listeners = new Set<() => void>();
+
+function patch(next: Partial<FleetProvidersState>): void {
+  state = { ...state, ...next };
+  for (const listener of [...listeners]) listener();
+}
+
+function setEntry(key: string, entry: MachineProviders): void {
+  patch({ machines: { ...state.machines, [key]: entry } });
+}
+
+function dropEntry(key: string): void {
+  if (!state.machines[key]) return;
+  const machines = { ...state.machines };
+  delete machines[key];
+  patch({ machines });
+}
+
+export function getFleetProviders(): FleetProvidersState {
+  return state;
+}
+
+export function useFleetProviders<T>(selector: (value: FleetProvidersState) => T): T {
+  return useSyncExternalStore(
+    (listener) => {
+      listeners.add(listener);
+      return () => listeners.delete(listener);
+    },
+    () => selector(state),
+    () => selector(state),
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Which machine is which
+// ---------------------------------------------------------------------------
+
+/**
+ * The account machine the app's front connection reaches, or null when it
+ * reaches one that is on no account (or has not said yet). On a desktop the
+ * front is often its own daemon over loopback (`local`): its hello names its
+ * machine, so that machine is not listed a second time as another one.
+ */
+export function frontMachineId(app: AppState = getAppState()): string | null {
+  const focused = machineIdOf(app.focus);
+  if (focused) return focused;
+  if (app.focus === LOCAL_MACHINE) return app.daemonMachineId ?? null;
+  return getRemoteState().activeMachineId;
+}
+
+/** The controller key of the machine in front. */
+export function frontKey(app: AppState = getAppState()): string {
+  return frontMachineId(app) ?? THIS_MACHINE;
+}
+
+/**
+ * Why `machine` is not asked for its harnesses, or `null` when it is: the
+ * one eligibility rule of remote work (`machineSkip`). The machine in front
+ * is always asked, through the app's own connection.
+ */
+export function providersSkip(machine: MachineSummary): ProvidersSkip | null {
+  return machineSkip(machine);
+}
+
+/** The other machines on the account, in the relay's order. */
+export function otherMachines(machines: ReadonlyArray<MachineSummary>): MachineSummary[] {
+  const front = frontMachineId();
+  return machines.filter((machine) => machine.id !== front);
+}
+
+/**
+ * The machines a session is open to and their connections, plus the machine
+ * in front, as one string: when it changes, controllers start or end.
+ */
+export function providersSignature(machines: ReadonlyArray<MachineSummary>): string {
+  const others = otherMachines(machines)
+    .filter((machine) => providersSkip(machine) === null)
+    .map((machine) => `${machine.id}=${connectionKey(machine)}`);
+  return [`front=${frontKey()}`, ...others].join(";");
+}
+
+/** What kind of connection a machine's controller should have now, if any. */
+function wantedKind(key: string): "borrowed" | "side" | null {
+  if (key === frontKey()) return "borrowed";
+  const machine = getRemoteState().machines.find((candidate) => candidate.id === key);
+  if (!machine || providersSkip(machine) !== null) return null;
+  return "side";
+}
+
+/**
+ * Whether machine `key` takes new installs now: the machine in front, or
+ * one the eligibility rule lets this device reach. A machine removed on this
+ * device, turned off or gone offline takes none, though what was asked of it
+ * is still followed.
+ */
+function takesWork(key: string): boolean {
+  if (key === frontKey()) {
+    // `machine` is undefined for a front on no account: the desktop's own
+    // daemon over loopback before its hello named its machine, a direct
+    // pairing, or a desktop not signed in (`THIS_MACHINE`). Nothing on the
+    // account can switch those off, so they take work (`frontSkip`).
+    const machine = getRemoteState().machines.find((candidate) => candidate.id === key);
+    return frontSkip(machine) === null;
+  }
+  return wantedKind(key) !== null;
+}
+
+// ---------------------------------------------------------------------------
+// Controllers
+// ---------------------------------------------------------------------------
+
+/** Every machine's controller, by machine id (`THIS_MACHINE` for the front off-account). */
+const controllers = new Map<string, Controller>();
+/**
+ * Machines whose side session is being opened (the opener loads late), each
+ * with the number of its open. The last page leaving or the account's
+ * teardown cancels them all; an open that finds its number gone stops, and
+ * the next mount starts afresh.
+ */
+const starting = new Map<string, number>();
+let opens = 0;
+/**
+ * Side connections that could not be reached, by machine: the connection
+ * key each failed over. The mark holds only for that machine over that same
+ * side connection, until Retry; the machine coming to the front, or reached
+ * over another connection, is asked afresh.
+ */
+const failedSide = new Map<string, string | null>();
+/** Pages watching; controllers start for them and stay while at least one does. */
+let watchers = 0;
+
+function blank(online: boolean): MachineProviders {
+  return {
+    phase: "connecting",
+    rows: [],
+    error: null,
+    canUpdate: null,
+    online,
+    loading: false,
+    updating: {},
+    queued: {},
+    output: {},
+    results: {},
+    updatingAll: false,
+  };
+}
+
+/**
+ * What outlives a controller (a reconnect, a switch, a Retry): the rows it
+ * last read, shown until the new one answers, and how their updates ended.
+ */
+function pickRun(entry: MachineProviders | undefined): Partial<MachineProviders> {
+  if (!entry) return {};
+  return { rows: entry.rows, output: entry.output, results: entry.results };
+}
+
+/** Marks machine `key` unreachable over the side connection `connection`. */
+function markUnreachable(key: string, connection: string | null): void {
+  failedSide.set(key, connection);
+  const entry = state.machines[key];
+  setEntry(key, {
+    ...(entry ?? blank(false)),
+    phase: "unreachable",
+    online: false,
+    loading: false,
+  });
+}
+
+function canUpdateOf(selfUpdate: SelfUpdate | null | undefined): boolean | null {
+  return selfUpdate ? selfUpdate.allowed : null;
+}
+
+function errorText(error: unknown): string {
+  const proto = toProtoError(error);
+  return proto.hint ? `${proto.message} ${proto.hint}` : proto.message;
+}
+
+/** A result for a row whose update this app lost track of. */
+function interrupted(): HarnessResult {
+  return {
+    ok: false,
+    interrupted: true,
+    message: i18n.t("settings:harnesses.interrupted"),
+  };
+}
+
+/** A result for a row whose turn in the queue never came: the connection went first. */
+function notStarted(): HarnessResult {
+  return {
+    ok: false,
+    interrupted: true,
+    message: i18n.t("settings:harnesses.notStarted"),
+  };
+}
+
+/**
+ * A result for a row whose turn never came because its machine stopped taking
+ * installs from this device first (removed here, turned off, offline).
+ */
+function notStartedSkipped(): HarnessResult {
+  return { ok: false, interrupted: true, message: i18n.t("settings:harnesses.notStartedSkipped") };
+}
+
+/** A result for a row whose `finished` did not come within `UPDATE_STEP_MS`. */
+function timedOut(): HarnessResult {
+  return { ok: false, interrupted: true, message: i18n.t("settings:harnesses.timedOut") };
+}
+
+/** A result for a row whose turn never came because the one before it timed out. */
+function timedOutRest(): HarnessResult {
+  return { ok: false, interrupted: true, message: i18n.t("settings:harnesses.timedOutRest") };
+}
+
+/**
+ * An older daemon refuses a harness that is already updating (a newer one
+ * joins it): that update runs, and its `finished` ends this one too.
+ */
+function alreadyUpdating(error: unknown): boolean {
+  const proto = toProtoError(error);
+  return proto.code === "conflict" && /already updating/i.test(proto.message);
+}
+
+/**
+ * Whether the daemon itself answered the request with a refusal. Anything
+ * else (a dropped connection, a timeout, no socket) leaves its outcome
+ * unknown or says it never went: the install may be running there.
+ */
+function daemonRefused(error: unknown): boolean {
+  return error instanceof ReinRequestError && clientSource(error.proto) === null;
+}
+
+/** One harness waiting in a machine's install queue. */
+type Pending = {
+  harness: HarnessKind;
+  /** How many of its updates had finished when it was asked for. */
+  finishes: number;
+};
+
+class Controller {
+  private readonly stops: Array<() => void> = [];
+  private closed = false;
+  /** Bumped by each interruption, so a stale queue stops. */
+  private run = 0;
+  private checkTimer: ReturnType<typeof setTimeout> | null = null;
+  /**
+   * This machine's one install queue: Update now, its Update all and Update
+   * all harnesses all add to it, and it runs one harness at a time.
+   */
+  private readonly queue: Pending[] = [];
+  /** The loop working through `queue`, and the run it belongs to. */
+  private draining: { run: number; done: Promise<void> } | null = null;
+  /** Finished updates per harness, heard on this connection. */
+  private readonly finishes = new Map<HarnessKind, number>();
+  /** The read of the versions after the last finish, which the next turn waits for. */
+  private settling: Promise<unknown> = Promise.resolve();
+  /** The Update all that owns `updatingAll`. */
+  private allToken = 0;
+
+  constructor(
+    readonly key: string,
+    readonly kind: "borrowed" | "side",
+    private readonly session: HostSession,
+    /** For a borrowed connection: the app's client it is, while it is that machine's. */
+    private readonly borrowed: { client: ReinClient; alive: () => boolean } | null,
+    /** The connection key it was opened over, for a side session. */
+    readonly connection: string | null,
+  ) {}
+
+  /** Whether this is still its machine's controller. */
+  private current(): boolean {
+    return !this.closed && controllers.get(this.key) === this;
+  }
+
+  entry(): MachineProviders | undefined {
+    return this.current() ? state.machines[this.key] : undefined;
+  }
+
+  private patch(next: Partial<MachineProviders>): void {
+    const entry = this.entry();
+    if (entry) setEntry(this.key, { ...entry, ...next });
+  }
+
+  busy(): boolean {
+    const entry = this.entry();
+    return Boolean(
+      entry &&
+        (entry.updatingAll || this.queue.length > 0 || Object.values(entry.updating).some(Boolean)),
+    );
+  }
+
+  /** Whether this controller reads the front's list again after its updates finish. */
+  readsFinishesOfFront(): boolean {
+    return this.current() && this.followsApp();
+  }
+
+  /** Whether this machine takes new installs now (`takesWork`) over this controller. */
+  takesWork(): boolean {
+    return this.current() && !this.gone() && takesWork(this.key);
+  }
+
+  /** Whether the borrowed client stopped being this machine's connection. */
+  gone(): boolean {
+    return this.borrowed !== null && !this.borrowed.alive();
+  }
+
+  /** Starts listening, reads the permissions and the first list. */
+  async start(initial: { canUpdate: boolean | null; online: boolean }): Promise<void> {
+    this.stops.push(this.session.onHarnessEvent((event) => this.apply(event)));
+    this.stops.push(
+      this.session.onStatus((snapshot) => {
+        this.patch({ online: snapshot.status === "online" });
+        if (snapshot.status === "offline") this.stoppedRetrying();
+      }),
+    );
+    this.stops.push(this.session.onReady((info) => this.handshake(info)));
+    if (this.borrowed) {
+      // Any read of the app's list from this machine's client (the sidebar,
+      // a client change, Check again) is this controller's list too.
+      this.stops.push(subscribeHarnesses(() => this.follow()));
+    }
+    this.checkTimer = setTimeout(() => {
+      if (this.entry()?.phase === "connecting") this.patch({ phase: "unreachable" });
+    }, CHECK_LIMIT_MS);
+    if (this.kind === "side") {
+      try {
+        const info = await this.session.ready(READY_TIMEOUT_MS);
+        if (!this.current()) return;
+        this.patch({ canUpdate: canUpdateOf(info.selfUpdate), online: true });
+      } catch {
+        if (!this.current()) return;
+        this.dispose();
+        markUnreachable(this.key, this.connection);
+        return;
+      }
+    } else {
+      this.patch(initial);
+    }
+    await this.load();
+  }
+
+  /**
+   * A handshake: the permissions may have changed. After a reconnect,
+   * whatever finished while the connection was down was not heard.
+   */
+  private handshake(info: ReadyInfo): void {
+    if (!this.current()) return;
+    this.patch({ canUpdate: canUpdateOf(info.selfUpdate), online: true });
+    if (!info.reconnected) {
+      // The app's client answered for the first time after this controller
+      // started on it: its first read could not get through.
+      if (this.kind === "borrowed" && this.entry()?.phase !== "ready") void this.load();
+      return;
+    }
+    this.interrupt();
+    void this.load().finally(() => releaseIfIdle(this));
+  }
+
+  /**
+   * The connection stopped and will not retry by itself (`offline`: it was
+   * stopped, refused for good, or waits for a sign-in). What ran is settled
+   * as interrupted. A side session closes and its machine offers Retry,
+   * with the rows it last read; the app's own client ends this controller
+   * when it is no longer that machine's, and otherwise waits for it.
+   */
+  private stoppedRetrying(): void {
+    if (!this.current()) return;
+    if (this.gone()) {
+      this.end();
+      return;
+    }
+    this.interrupt();
+    if (this.kind === "side") {
+      this.dispose();
+      if (watchers === 0) dropEntry(this.key);
+      else markUnreachable(this.key, this.connection);
+      return;
+    }
+    releaseIfIdle(this);
+  }
+
+  /** Applies one streamed update event from this machine. */
+  private apply(event: HarnessUpdateEvent): void {
+    const entry = this.entry();
+    if (!entry) return;
+    if (event.type === "output") {
+      const lines = [...(entry.output[event.harness] ?? []), event.line].slice(-MAX_OUTPUT_LINES);
+      this.patch({ output: { ...entry.output, [event.harness]: lines } });
+      return;
+    }
+    this.finishes.set(event.harness, (this.finishes.get(event.harness) ?? 0) + 1);
+    this.patch({
+      updating: { ...entry.updating, [event.harness]: false },
+      results: { ...entry.results, [event.harness]: { ok: event.ok, message: event.message } },
+    });
+    // A machine that takes no more installs sends nothing next; unless a
+    // page shows it or the app's own list follows it, its versions need no
+    // read either.
+    if (!this.stillTakesWork() && !this.wanted() && !this.followsApp()) {
+      releaseIfIdle(this);
+      return;
+    }
+    // The daemon re-detected the version; read it back before the next turn.
+    const settling = this.load();
+    this.settling = settling;
+    void settling.finally(() => releaseIfIdle(this));
+  }
+
+  /** Whether this controller reads through the app's own list now. */
+  private followsApp(): boolean {
+    return this.borrowed !== null && this.borrowed.client === clientFor(getAppState().focus);
+  }
+
+  /**
+   * Takes the app's list when its last read came from this machine's client:
+   * what every view and plan of this machine reads is this controller's.
+   */
+  private follow(): void {
+    if (!this.borrowed) return;
+    const harness = getHarnessState();
+    const entry = this.entry();
+    if (!entry || harness.loading || harness.source !== this.borrowed.client) return;
+    if (harness.error) {
+      const error = errorText(harness.error);
+      // A list read before stays; the error says it is not fresh.
+      const phase = entry.rows.length > 0 ? "ready" : "failed";
+      if (entry.error !== error || entry.phase !== phase) this.patch({ phase, error });
+      return;
+    }
+    if (entry.rows !== harness.rows || entry.phase !== "ready" || entry.error !== null) {
+      this.patch({ phase: "ready", rows: harness.rows, error: null });
+    }
+  }
+
+  /** Reads this machine's versions again. Resolves whether the list was read. */
+  async load(): Promise<boolean> {
+    if (!this.entry()) return false;
+    this.patch({ loading: true });
+    // The front's list is the app's own (the sidebar counts it too), read
+    // through the same client this controller borrowed.
+    if (this.followsApp()) {
+      const read = await loadHarnessVersions();
+      if (!this.entry()) return false;
+      this.follow();
+      this.patch({ loading: false });
+      return read;
+    }
+    try {
+      const response = await this.session.request({ type: "list_harness_versions" });
+      if (!this.entry()) return false;
+      if (response.type !== "harness_versions") {
+        this.patch({ loading: false });
+        return false;
+      }
+      this.patch({ phase: "ready", rows: response.harnesses, error: null, loading: false });
+      return true;
+    } catch (error) {
+      if (!this.entry()) return false;
+      this.patch({
+        loading: false,
+        // A list read before stays; the error says it is not fresh.
+        phase: (this.entry()?.rows.length ?? 0) > 0 ? "ready" : "failed",
+        error: errorText(error),
+      });
+      return false;
+    }
+  }
+
+  /** The harnesses rein can update here now. */
+  updatable(): HarnessKind[] {
+    return updatableOn(this.entry());
+  }
+
+  /** Update now: `harness` joins this machine's install queue. */
+  update(harness: HarnessKind): Promise<void> {
+    return this.enqueue([harness]);
+  }
+
+  /**
+   * Adds harnesses to this machine's install queue, leaving out any already
+   * waiting or running, and resolves once the queue has run dry or stopped.
+   */
+  private enqueue(harnesses: HarnessKind[]): Promise<void> {
+    const entry = this.entry();
+    if (!entry || entry.canUpdate === false || !this.takesWork()) return Promise.resolve();
+    const added = harnesses.filter(
+      (harness) =>
+        entry.updating[harness] !== true &&
+        !this.queue.some((pending) => pending.harness === harness),
+    );
+    if (added.length > 0) {
+      const queued = { ...entry.queued };
+      const results = { ...entry.results };
+      for (const harness of added) {
+        this.queue.push({ harness, finishes: this.finishes.get(harness) ?? 0 });
+        queued[harness] = true;
+        delete results[harness];
+      }
+      this.patch({ queued, results });
+    }
+    if (this.queue.length === 0) return this.draining?.done ?? Promise.resolve();
+    return this.drain();
+  }
+
+  /**
+   * Whether this machine still takes installs (`takesWork`). When it does
+   * not, the harnesses still waiting are dropped and say they were not
+   * started; an install already sent is still followed to its `finished`.
+   */
+  private stillTakesWork(): boolean {
+    if (this.takesWork()) return true;
+    const waiting = this.queue.splice(0).map((pending) => pending.harness);
+    const entry = this.entry();
+    if (entry && waiting.length > 0) {
+      const results = { ...entry.results };
+      for (const harness of waiting) results[harness] = notStartedSkipped();
+      this.patch({ queued: {}, results });
+    }
+    return false;
+  }
+
+  /** The loop over the queue for the current run, started when there is none. */
+  private drain(): Promise<void> {
+    if (this.draining?.run === this.run) return this.draining.done;
+    const run = this.run;
+    // A stopped loop may still be settling: the next starts after it.
+    const previous = this.draining?.done ?? Promise.resolve();
+    const done: Promise<void> = previous
+      .then(() => this.work(run))
+      .finally(() => {
+        if (this.draining?.done === done) this.draining = null;
+        releaseIfIdle(this);
+      });
+    this.draining = { run, done };
+    return done;
+  }
+
+  /** Takes the queue one harness at a time until it is empty or the run stops. */
+  private async work(run: number): Promise<void> {
+    while (this.run === run && this.entry()) {
+      const next = this.queue[0];
+      if (!next) return;
+      // The versions read after the last finish say whether this one still
+      // needs it.
+      await this.settling.catch(() => undefined);
+      if (this.run !== run || this.queue[0] !== next) continue;
+      // Removed on this device or turned off since it was queued: nothing
+      // more goes to it.
+      if (!this.stillTakesWork()) return;
+      this.queue.shift();
+      const entry = this.entry();
+      if (!entry) return;
+      const { [next.harness]: _queued, ...queued } = entry.queued;
+      this.patch({ queued });
+      const row = entry.rows.find((candidate) => candidate.harness === next.harness);
+      // Finished meanwhile (another device, or a run this one lost track
+      // of), or up to date now: nothing to install.
+      if ((this.finishes.get(next.harness) ?? 0) !== next.finishes) continue;
+      if (!row || !harnessUpdatable(row)) continue;
+      if (entry.updating[next.harness] !== true && !(await this.send(next.harness))) continue;
+      await this.whenIdle(next.harness, run);
+    }
+  }
+
+  /**
+   * Asks the daemon to update `harness`. Resolves whether it runs there now
+   * (started, or already running). Only the daemon's own refusal is shown on
+   * the row and lets the queue go on to the next harness. With no answer
+   * (the connection dropped before the acknowledgement, or it timed out)
+   * the install may be running there: the queue stops at once, so nothing
+   * more is sent on the next connection, the row says this app lost track of
+   * it (a late `finished` still settles it), and the harnesses still waiting
+   * say they were not started.
+   */
+  private async send(harness: HarnessKind): Promise<boolean> {
+    const entry = this.entry();
+    if (!entry) return false;
+    const { [harness]: _result, ...results } = entry.results;
+    this.patch({
+      updating: { ...entry.updating, [harness]: true },
+      output: { ...entry.output, [harness]: [] },
+      results,
+    });
+    try {
+      await this.session.request({ type: "update_harness", harness });
+      return true;
+    } catch (error) {
+      const now = this.entry();
+      if (!now) return false;
+      // Still running there: its `finished` settles the row.
+      if (alreadyUpdating(error)) return true;
+      if (!daemonRefused(error)) {
+        const unsent = neverDispatched(error);
+        this.interrupt({
+          running: (kind) => (kind === harness && unsent ? notStarted() : interrupted()),
+          waiting: notStarted,
+        });
+        return false;
+      }
+      this.patch({
+        updating: { ...now.updating, [harness]: false },
+        results: { ...now.results, [harness]: { ok: false, message: errorText(error) } },
+      });
+      return false;
+    }
+  }
+
+  /**
+   * Resolves once `harness` has no update running or the run was stopped.
+   * Past the step limit the update is settled as timed out and the run stops
+   * (`timedOut`): nothing waits on a `finished` that may never come.
+   */
+  private whenIdle(harness: HarnessKind, run: number): Promise<void> {
+    return new Promise((resolve) => {
+      const done = () => {
+        listeners.delete(check);
+        clearTimeout(timer);
+        resolve();
+      };
+      const check = () => {
+        if (this.run !== run || this.entry()?.updating[harness] !== true) done();
+      };
+      const timer = setTimeout(() => {
+        done();
+        if (this.run === run) this.timedOut(harness);
+      }, UPDATE_STEP_MS);
+      listeners.add(check);
+      check();
+    });
+  }
+
+  /**
+   * `harness` said nothing within the step limit: its row says so and offers
+   * Check again, the rest of the queue stops, and the connection goes once
+   * nothing needs it. A `finished` heard later still settles the row.
+   */
+  private timedOut(harness: HarnessKind): void {
+    this.interrupt({
+      running: (kind) => (kind === harness ? timedOut() : interrupted()),
+      waiting: timedOutRest,
+    });
+    releaseIfIdle(this);
+  }
+
+  /**
+   * Update all: every harness rein can update here joins the queue, which
+   * runs them one at a time. Resolves once the queue has run dry or stopped.
+   */
+  async updateAll(): Promise<void> {
+    const entry = this.entry();
+    if (!entry || entry.updatingAll || !this.takesWork()) return;
+    const harnesses = this.updatable();
+    if (harnesses.length === 0) return;
+    this.allToken += 1;
+    const token = this.allToken;
+    this.patch({ updatingAll: true });
+    try {
+      await this.enqueue(harnesses);
+    } finally {
+      if (this.allToken === token) this.patch({ updatingAll: false });
+      releaseIfIdle(this);
+    }
+  }
+
+  /**
+   * The connection dropped or went: rows still updating are settled as
+   * interrupted (their end was not heard), the queue stops, and the
+   * harnesses still waiting say they were not started.
+   */
+  interrupt(
+    results: { running: (harness: HarnessKind) => HarnessResult; waiting: () => HarnessResult } = {
+      running: interrupted,
+      waiting: notStarted,
+    },
+  ): void {
+    this.run += 1;
+    this.allToken += 1;
+    const waiting = this.queue.splice(0).map((pending) => pending.harness);
+    const entry = this.entry();
+    if (!entry) return;
+    const updating = Object.entries(entry.updating)
+      .filter(([, on]) => on)
+      .map(([harness]) => harness as HarnessKind);
+    if (updating.length === 0 && waiting.length === 0 && !entry.updatingAll) return;
+    const stopped = { ...entry.updating };
+    const ended = { ...entry.results };
+    for (const harness of updating) {
+      ended[harness] = results.running(harness);
+      stopped[harness] = false;
+    }
+    for (const harness of waiting) ended[harness] = results.waiting();
+    this.patch({ updating: stopped, queued: {}, updatingAll: false, results: ended });
+  }
+
+  /**
+   * The borrowed client went: what ran is interrupted, and this controller
+   * ends. The new front's controller starts on the client change that
+   * follows, not from inside the old client's teardown.
+   */
+  end(): void {
+    this.interrupt();
+    releaseIfIdle(this, { resync: false });
+  }
+
+  /** Stops listening and closes a side session. Leaves the entry to the caller. */
+  dispose(): void {
+    if (this.closed) return;
+    this.run += 1;
+    this.queue.splice(0);
+    if (this.checkTimer) clearTimeout(this.checkTimer);
+    for (const stop of this.stops.splice(0)) stop();
+    this.session.close();
+    if (controllers.get(this.key) === this) controllers.delete(this.key);
+    this.closed = true;
+  }
+
+  /** Whether this controller is the one its machine wants now. */
+  wanted(): boolean {
+    if (watchers === 0 || this.gone()) return false;
+    if (wantedKind(this.key) !== this.kind) return false;
+    if (this.kind === "side") {
+      const machine = getRemoteState().machines.find((candidate) => candidate.id === this.key);
+      return machine !== undefined && connectionKey(machine) === this.connection;
+    }
+    return true;
+  }
+}
+
+/**
+ * The one cleanup path, after every way a run ends: closes a controller that
+ * is idle and that no page needs, or that should now be the other kind.
+ * The page then opens the right one.
+ */
+function releaseIfIdle(controller: Controller, options: { resync?: boolean } = {}): void {
+  if (controllers.get(controller.key) !== controller) return;
+  if (controller.busy() || controller.wanted()) return;
+  retire(controller);
+  if (watchers > 0 && options.resync !== false) syncProviderSessions();
+}
+
+/** Ends `controller`; its entry stays while a page shows that machine. */
+function retire(controller: Controller): void {
+  const key = controller.key;
+  controller.dispose();
+  if (watchers === 0 || wantedKind(key) === null) dropEntry(key);
+}
+
+/** Starts the controller `key` wants now, when there is none. */
+async function startController(key: string, kind: "borrowed" | "side"): Promise<void> {
+  const previous = state.machines[key];
+  if (kind === "borrowed") {
+    const ref = machineRef();
+    if (!ref) return;
+    const { machine, client } = ref;
+    const controller = new Controller(
+      key,
+      kind,
+      borrowedSession(client),
+      { client, alive: () => clientFor(machine) === client },
+      null,
+    );
+    controllers.set(key, controller);
+    const app = getAppState();
+    const online = client.getSnapshot().status === "online";
+    setEntry(key, { ...blank(online), ...pickRun(previous) });
+    await controller.start({ canUpdate: canUpdateOf(app.selfUpdate), online });
+    return;
+  }
+  const machine = getRemoteState().machines.find((candidate) => candidate.id === key);
+  if (!machine) return;
+  // Shown as checking at once; the opener may load late.
+  setEntry(key, { ...blank(false), ...pickRun(previous) });
+  opens += 1;
+  const open = opens;
+  starting.set(key, open);
+  let opener: Awaited<ReturnType<typeof sessionOpener>>;
+  try {
+    opener = await sessionOpener();
+  } catch {
+    if (starting.get(key) !== open) return;
+    starting.delete(key);
+    if (state.machines[key]) markUnreachable(key, connectionKey(machine));
+    return;
+  }
+  // Cancelled (the last page left, a teardown) or replaced by a newer open.
+  if (starting.get(key) !== open) return;
+  starting.delete(key);
+  // The page closed, another start came first, or the machine changed.
+  if (watchers === 0 || controllers.has(key) || wantedKind(key) !== "side") return;
+  if (!state.machines[key]) setEntry(key, { ...blank(false), ...pickRun(previous) });
+  const session = opener.open(key, "providers");
+  if (!session) {
+    markUnreachable(key, connectionKey(machine));
+    return;
+  }
+  const controller = new Controller(key, kind, session, null, connectionKey(machine));
+  controllers.set(key, controller);
+  await controller.start({ canUpdate: null, online: false });
+}
+
+/** Whether machine `key`'s side connection, as the account lists it now, is the one that failed. */
+function sideFailed(key: string): boolean {
+  if (state.machines[key]?.phase !== "unreachable" || !failedSide.has(key)) return false;
+  const machine = getRemoteState().machines.find((candidate) => candidate.id === key);
+  return machine !== undefined && failedSide.get(key) === connectionKey(machine);
+}
+
+/**
+ * Starts a controller for the machine in front and every reachable other
+ * machine, and ends the idle ones nobody needs. A busy controller always
+ * runs to its end, whatever changed meanwhile. Does nothing while no page
+ * watches.
+ */
+export function syncProviderSessions(): void {
+  if (watchers === 0) return;
+  const wanted = new Map<string, "borrowed" | "side">();
+  if (machineRef()) wanted.set(frontKey(), "borrowed");
+  for (const machine of otherMachines(getRemoteState().machines)) {
+    if (providersSkip(machine) === null) wanted.set(machine.id, "side");
+  }
+  for (const controller of [...controllers.values()]) {
+    if (!controller.busy() && !controller.wanted()) retire(controller);
+  }
+  for (const key of Object.keys(state.machines)) {
+    if (!wanted.has(key) && !controllers.has(key)) dropEntry(key);
+  }
+  for (const [key, kind] of wanted) {
+    // Running, or being opened (the opener loads late).
+    if (controllers.has(key) || starting.has(key)) continue;
+    // This side connection could not be reached: Retry asks again. The
+    // machine in front, or the same machine over another connection, is
+    // asked afresh.
+    if (kind === "side" && sideFailed(key)) continue;
+    failedSide.delete(key);
+    void startController(key, kind);
+  }
+}
+
+/**
+ * The page opened: controllers follow the account's machines until the
+ * returned release. Updates still running then are followed to their end.
+ */
+export function watchProviders(): () => void {
+  watchers += 1;
+  syncProviderSessions();
+  let released = false;
+  return () => {
+    if (released) return;
+    released = true;
+    watchers -= 1;
+    if (watchers > 0) return;
+    // Opens still waiting for the opener are cancelled; the next page starts
+    // its own and asks every machine afresh.
+    starting.clear();
+    failedSide.clear();
+    for (const controller of [...controllers.values()]) releaseIfIdle(controller);
+    for (const key of Object.keys(state.machines)) {
+      if (!controllers.has(key)) dropEntry(key);
+    }
+  };
+}
+
+/**
+ * Tries a machine again after it could not be reached. The rows it last
+ * read, and how their updates ended, stay on the page until it answers.
+ */
+export function retryMachine(key: string): void {
+  const controller = controllers.get(key);
+  if (controller?.busy()) return;
+  controller?.dispose();
+  failedSide.delete(key);
+  const previous = state.machines[key];
+  if (previous) setEntry(key, { ...blank(false), ...pickRun(previous) });
+  syncProviderSessions();
+}
+
+/**
+ * Reads one machine's versions again: Check again. A machine with no
+ * controller now (its first attempt could not reach it) is tried again.
+ */
+export function loadMachine(key: string): Promise<boolean> {
+  const controller = controllers.get(key);
+  if (controller) return controller.load();
+  retryMachine(key);
+  return Promise.resolve(false);
+}
+
+// A front that changed (a switch, a sign-in, a restart of the connection)
+// moves the borrowed controller: one whose client went ends, and the page
+// starts the new front's.
+onClientChange(() => {
+  for (const controller of [...controllers.values()]) {
+    if (controller.gone()) controller.end();
+    else releaseIfIdle(controller);
+  }
+  syncProviderSessions();
+});
+
+/** Leaving the account: every queue stops and every connection closes, watched or not. */
+export function teardownFleetProviders(): void {
+  for (const controller of [...controllers.values()]) {
+    controller.interrupt();
+    controller.dispose();
+  }
+  controllers.clear();
+  starting.clear();
+  failedSide.clear();
+  state = initial;
+  for (const listener of [...listeners]) listener();
+}
+
+onAccountTeardown(teardownFleetProviders);
+
+// A finished update on the machine in front is read back by its controller,
+// which follows the app's list, so the list is not read twice.
+setFinishFollowed(() =>
+  [...controllers.values()].some((controller) => controller.readsFinishesOfFront()),
+);
+
+// ---------------------------------------------------------------------------
+// Updating
+// ---------------------------------------------------------------------------
+
+/** Updates one harness on machine `key`. */
+export async function updateMachineHarness(key: string, harness: HarnessKind): Promise<void> {
+  await controllers.get(key)?.update(harness);
+}
+
+/** That machine's Update all. */
+export async function updateAllOnMachine(key: string): Promise<void> {
+  await controllers.get(key)?.updateAll();
+}
+
+/** The harnesses on `entry` rein can update now. */
+export function updatableOn(entry: MachineProviders | undefined): HarnessKind[] {
+  if (entry?.phase !== "ready" || entry.canUpdate === false || !entry.online) return [];
+  return entry.rows.filter(harnessUpdatable).map((row) => row.harness);
+}
+
+/**
+ * Whether a machine the page should hear from has not answered yet: its
+ * first list is not in, and it has neither failed nor run out of time.
+ */
+export function fleetChecking(): boolean {
+  // The machine in front counts once there is a connection to it to read.
+  const keys = machineRef() ? [frontKey()] : [];
+  for (const machine of otherMachines(getRemoteState().machines)) {
+    if (providersSkip(machine) === null) keys.push(machine.id);
+  }
+  return keys.some((key) => {
+    const entry = state.machines[key];
+    return !entry || entry.phase === "connecting";
+  });
+}
+
+/** How many updates "Update all harnesses" would run, on which machines, and whether any is still checking. */
+export function everywherePlan(): { count: number; machineIds: string[]; checking: boolean } {
+  const machineIds: string[] = [];
+  let count = 0;
+  for (const [key, entry] of Object.entries(state.machines)) {
+    if (!controllers.get(key)?.takesWork()) continue;
+    const updatable = updatableOn(entry);
+    if (updatable.length === 0) continue;
+    count += updatable.length;
+    machineIds.push(key);
+  }
+  return { count, machineIds, checking: fleetChecking() };
+}
+
+/**
+ * "Update all harnesses": every machine at the same time, each working
+ * through its own list one harness at a time over its own connection. Waits
+ * until every machine has answered or run out of time.
+ */
+export async function updateEverywhere(): Promise<void> {
+  if (state.everywhere || fleetChecking()) return;
+  patch({ everywhere: true });
+  try {
+    // Planned and sent by the same rule: a machine turned off or gone offline
+    // since the page drew gets nothing new.
+    const eligible = [...controllers.values()].filter((controller) => controller.takesWork());
+    await Promise.all(eligible.map((controller) => controller.updateAll()));
+  } finally {
+    patch({ everywhere: false });
+  }
+}
+
+/** Test hook. */
+export function resetFleetProvidersForTests(): void {
+  for (const controller of [...controllers.values()]) controller.dispose();
+  controllers.clear();
+  starting.clear();
+  failedSide.clear();
+  watchers = 0;
+  state = initial;
+  for (const listener of [...listeners]) listener();
+}

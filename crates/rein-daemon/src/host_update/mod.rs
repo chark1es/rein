@@ -19,6 +19,7 @@
 //! This module owns what both share: one update at a time, the preparation's
 //! lifetime, the refusals, every bound on waiting, and the progress frames.
 
+pub mod availability;
 pub mod desktop;
 pub mod standalone;
 
@@ -46,6 +47,10 @@ pub const COMMIT_TIMEOUT: Duration = Duration::from_secs(2 * 60);
 
 /// What a backend reports while it works; each call becomes one frame.
 pub type Progress = Arc<dyn Fn(HostUpdateStage) + Send + Sync>;
+
+/// Told the newest release this machine would install whenever that changes
+/// (ADR-138): `None` when there is none any more.
+pub type AvailableListener = Arc<dyn Fn(Option<String>) + Send + Sync>;
 
 /// A failure with the underlying error, for the frame's `detail`.
 pub type Failure = (HostUpdateFailure, Option<String>);
@@ -78,6 +83,19 @@ pub trait Backend: Send + Sync {
     /// How this machine updates now (a desktop app can attach or go away).
     fn capability(&self) -> Capability;
 
+    /// The newest release this machine's update would install, when it is
+    /// newer than the running version, as last read from its feed (ADR-138).
+    /// Never waits for the feed; may start a check in the background.
+    fn available_version(&self) -> Option<String> {
+        None
+    }
+
+    /// Asks the backend to tell `listener` each change of
+    /// [`Self::available_version`], so connected clients hear of a release
+    /// found after their `Hello`. A backend that never learns of one later
+    /// ignores it.
+    fn watch_available(&self, _listener: AvailableListener) {}
+
     /// Checks and downloads. Returns the terminal stage: ready to install, up
     /// to date or failed. `progress` gets the stages before it.
     async fn prepare(&self, request_id: &str, progress: Progress) -> HostUpdateStage;
@@ -104,6 +122,38 @@ pub trait ActiveTurns: Send + Sync {
     /// restart pauses them rather than stopping them.
     async fn continue_after_restart(&self) -> bool {
         false
+    }
+
+    /// Harness installs running or waiting on this machine (ADR-138). A
+    /// restart kills an install's whole process tree mid-write, which can
+    /// leave a global package half-written, so they always count, even where
+    /// turns continue after a restart.
+    async fn running_installs(&self) -> usize {
+        0
+    }
+}
+
+/// The work a restart of this machine would stop: the turns, and the harness
+/// installs (ADR-138).
+pub struct RestartWork {
+    /// The running turns, and whether they continue after a restart.
+    pub turns: Arc<dyn ActiveTurns>,
+    /// The harness installs running or waiting.
+    pub installs: Arc<crate::harness_versions::HarnessVersionService>,
+}
+
+#[async_trait]
+impl ActiveTurns for RestartWork {
+    async fn active_turns(&self) -> usize {
+        self.turns.active_turns().await
+    }
+
+    async fn continue_after_restart(&self) -> bool {
+        self.turns.continue_after_restart().await
+    }
+
+    async fn running_installs(&self) -> usize {
+        self.installs.installs_in_flight().await
     }
 }
 
@@ -177,6 +227,8 @@ pub struct HostUpdateService {
     backend: Arc<dyn Backend>,
     turns: Arc<dyn ActiveTurns>,
     events: broadcast::Sender<HostUpdateEvent>,
+    /// Each change of the newest release this machine would install.
+    available: broadcast::Sender<Option<String>>,
     inner: Mutex<Inner>,
     restart: Arc<RestartSignal>,
 }
@@ -189,10 +241,16 @@ impl HostUpdateService {
         restart: Arc<RestartSignal>,
     ) -> Arc<Self> {
         let (events, _) = broadcast::channel(64);
+        let (available, _) = broadcast::channel(8);
+        let sender = available.clone();
+        backend.watch_available(Arc::new(move |version| {
+            let _ = sender.send(version);
+        }));
         Arc::new(Self {
             backend,
             turns,
             events,
+            available,
             inner: Mutex::new(Inner {
                 flight: Flight::Idle,
                 generation: 0,
@@ -224,6 +282,12 @@ impl HostUpdateService {
         self.events.subscribe()
     }
 
+    /// Each change of [`SelfUpdate::available_version`] after it was
+    /// reported (ADR-138).
+    pub fn subscribe_available(&self) -> broadcast::Receiver<Option<String>> {
+        self.available.subscribe()
+    }
+
     /// What `Hello` reports. `allowed` is whether the connection holds the
     /// admin scope.
     pub fn self_update(&self, allowed: bool) -> SelfUpdate {
@@ -238,6 +302,7 @@ impl HostUpdateService {
             allowed,
             busy,
             not_applied_version: capability.not_applied_version,
+            available_version: self.backend.available_version(),
         }
     }
 
@@ -362,9 +427,16 @@ impl HostUpdateService {
             Err(refusal) => return Some(refusal),
         };
         // Running turns pause and continue after the restart when the machine
-        // continues threads after restarts (ADR-117): nothing to agree to.
-        if !stop_running_turns && !self.turns.continue_after_restart().await {
-            let count = self.turns.active_turns().await;
+        // continues threads after restarts (ADR-117): nothing to agree to. A
+        // harness install never continues, so it is asked about like a turn
+        // that would stop (ADR-138).
+        if !stop_running_turns {
+            let turns = if self.turns.continue_after_restart().await {
+                0
+            } else {
+                self.turns.active_turns().await
+            };
+            let count = turns + self.turns.running_installs().await;
             if count > 0 {
                 return Some(HostUpdateFailure::ActiveTurns {
                     count: u32::try_from(count).unwrap_or(u32::MAX),
@@ -549,6 +621,8 @@ mod tests {
         commit_gate: Mutex<bool>,
         commit_release: Notify,
         cancels: AtomicUsize,
+        available: Mutex<Option<String>>,
+        listener: Mutex<Option<AvailableListener>>,
     }
 
     impl Fake {
@@ -568,6 +642,8 @@ mod tests {
                 commit_gate: Mutex::new(false),
                 commit_release: Notify::new(),
                 cancels: AtomicUsize::new(0),
+                available: Mutex::new(None),
+                listener: Mutex::new(None),
             })
         }
 
@@ -582,6 +658,14 @@ mod tests {
     impl Backend for Fake {
         fn capability(&self) -> Capability {
             self.capability.lock().unwrap().clone()
+        }
+
+        fn available_version(&self) -> Option<String> {
+            self.available.lock().unwrap().clone()
+        }
+
+        fn watch_available(&self, listener: AvailableListener) {
+            *self.listener.lock().unwrap() = Some(listener);
         }
 
         async fn prepare(&self, _request_id: &str, progress: Progress) -> HostUpdateStage {
@@ -679,6 +763,37 @@ mod tests {
         assert_eq!(hello.method, SelfUpdateMethod::None);
         assert_eq!(hello.blocked, Some(SelfUpdateBlock::NoService));
         assert!(!hello.allowed);
+    }
+
+    #[tokio::test]
+    async fn the_hello_carries_the_machines_own_newest_release() {
+        let fake = Fake::new(SelfUpdateMethod::Daemon);
+        let service = service(Arc::clone(&fake), 0);
+        assert_eq!(service.self_update(true).available_version, None);
+        *fake.available.lock().unwrap() = Some("9.9.9".into());
+        assert_eq!(
+            service.self_update(false).available_version.as_deref(),
+            Some("9.9.9"),
+            "reported whatever the connection's scope"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_release_found_after_the_hello_reaches_connected_clients() {
+        let fake = Fake::new(SelfUpdateMethod::Daemon);
+        let service = service(Arc::clone(&fake), 0);
+        // A client connected and read its hello before the check ended.
+        assert_eq!(service.self_update(true).available_version, None);
+        let mut frames = service.subscribe_available();
+        *fake.available.lock().unwrap() = Some("9.9.9".into());
+        let listener = fake.listener.lock().unwrap().clone().expect("watched");
+        listener(Some("9.9.9".into()));
+        assert_eq!(
+            frames.recv().await.expect("frame").as_deref(),
+            Some("9.9.9")
+        );
+        listener(None);
+        assert_eq!(frames.recv().await.expect("frame"), None);
     }
 
     #[tokio::test]
@@ -791,6 +906,54 @@ mod tests {
         );
         prepared(&service, "r1").await;
         assert_eq!(service.commit("r1".into(), false).await, None);
+    }
+
+    /// Turns and harness installs, as a machine reports them.
+    struct Work {
+        turns: usize,
+        continues: bool,
+        installs: usize,
+    }
+
+    #[async_trait]
+    impl ActiveTurns for Work {
+        async fn active_turns(&self) -> usize {
+            self.turns
+        }
+
+        async fn continue_after_restart(&self) -> bool {
+            self.continues
+        }
+
+        async fn running_installs(&self) -> usize {
+            self.installs
+        }
+    }
+
+    /// A harness install holding the machine's install slot is asked about
+    /// like a running turn, even where turns continue after a restart: the
+    /// restart would kill it mid-write (ADR-138).
+    #[tokio::test]
+    async fn a_running_harness_install_stops_a_commit_unless_the_person_agreed() {
+        for continues in [false, true] {
+            let service = HostUpdateService::new(
+                Fake::new(SelfUpdateMethod::Daemon),
+                Arc::new(Work {
+                    turns: 1,
+                    continues,
+                    installs: 1,
+                }),
+                Arc::new(RestartSignal::default()),
+            );
+            prepared(&service, "r1").await;
+            let count = if continues { 1 } else { 2 };
+            assert_eq!(
+                service.commit("r1".into(), false).await,
+                Some(HostUpdateFailure::ActiveTurns { count })
+            );
+            // The refusal kept the preparation; a yes goes ahead.
+            assert_eq!(service.commit("r1".into(), true).await, None);
+        }
     }
 
     #[tokio::test]

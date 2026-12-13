@@ -1,0 +1,1688 @@
+import { readFileSync } from "node:fs";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type {
+  ClientFrame,
+  ClientRequest,
+  HarnessKind,
+  HarnessUpdateEvent,
+  HarnessVersionInfo,
+  MachineSummary,
+  ProtoError,
+} from "@/gen";
+import { ReinClient } from "@/lib/client/client";
+import { ReinRequestError, toProtoError } from "@/lib/client/errors";
+import type {
+  ConnectionSnapshot,
+  ReadyInfo,
+  Transport,
+  TransportHandlers,
+} from "@/lib/client/types";
+import { i18n } from "@/lib/i18n";
+
+const remote = vi.hoisted(() => ({
+  machines: [] as MachineSummary[],
+  activeMachineId: null as string | null,
+  /** Machines whose code this device never compared (absent from its allowlist). */
+  unpaired: new Set<string>(),
+  /** Machines rein-connect does not link this device to. */
+  unlinked: new Set<string>(),
+  teardowns: [] as Array<() => void>,
+  device: { id: "dev_phone" },
+  /** This device's allowlist: every machine but the unpaired ones. */
+  verified: {
+    deviceId: "dev_phone",
+    machines: new Proxy({} as Record<string, string>, {
+      get: (_target, id) =>
+        typeof id === "string" && !remote.unpaired.has(id) ? "key" : undefined,
+    }),
+  },
+}));
+/** The app's own connections, as the app store keeps them (ADR-115). */
+const app = vi.hoisted(() => ({
+  /** The computer in front: `local` or `machine:<id>`. */
+  focus: null as string | null,
+  /** What the front's hello said its machine is. */
+  daemonMachineId: null as string | null,
+  /** The front's hello: may this device update there? `null` from an older daemon. */
+  allowed: true as boolean | null,
+  /** Each connected computer's client, by key. */
+  clients: new Map<string, unknown>(),
+  changes: [] as Array<() => void>,
+}));
+/** The app-wide list of the front's harnesses (`harnessStore`). */
+const local = vi.hoisted(() => ({
+  harness: {
+    rows: [] as unknown[],
+    error: null as unknown,
+    loading: false,
+    source: null as unknown,
+  },
+  listeners: new Set<() => void>(),
+  /** Reads of the app's list. */
+  reads: 0,
+  /** Whether the app's list leaves a front finish's read to a controller. */
+  followed: (() => false) as () => boolean,
+  set(next: Record<string, unknown>) {
+    local.harness = { ...local.harness, ...next };
+    for (const listener of [...local.listeners]) listener();
+  },
+}));
+
+vi.mock("@/features/remote/remoteStore", () => ({
+  getRemoteState: () => remote,
+  machineLink: (_state: unknown, id: string) => (remote.unlinked.has(id) ? "unlinked" : "linked"),
+  remoteUsesFixtures: () => false,
+  remoteDescriptorFor: (id: string) => ({ machineId: id, daemonNoiseKey: "key" }),
+  onAccountTeardown: (teardown: () => void) => {
+    remote.teardowns.push(teardown);
+    return () => undefined;
+  },
+  shellKind: () => "phone",
+  useRemote: () => null,
+}));
+vi.mock("@/lib/store/appStore", () => ({
+  getState: () => ({
+    focus: app.focus,
+    daemonMachineId: app.daemonMachineId,
+    connection: { status: "online" },
+    selfUpdate:
+      app.allowed === null
+        ? null
+        : {
+            method: "daemon",
+            blocked: null,
+            allowed: app.allowed,
+            busy: false,
+            not_applied_version: null,
+          },
+  }),
+  machineRef: () => {
+    const machine = app.focus ?? "local";
+    const client = app.clients.get(machine);
+    return client ? { machine, client } : null;
+  },
+  clientFor: (key: string | null) => app.clients.get(key ?? app.focus ?? "local") ?? null,
+  onClientChange: (listener: () => void) => {
+    app.changes.push(listener);
+    return () => undefined;
+  },
+  useApp: () => null,
+}));
+vi.mock("./harnessStore", async (original) => {
+  const real = await original<typeof import("./harnessStore")>();
+  return {
+    ...real,
+    getHarnessState: () => local.harness,
+    setFinishFollowed: (check: () => boolean) => {
+      local.followed = check;
+    },
+    subscribeHarnesses: (listener: () => void) => {
+      local.listeners.add(listener);
+      return () => local.listeners.delete(listener);
+    },
+    // The app's own list, read through whichever client is in front.
+    loadHarnessVersions: async () => {
+      local.reads += 1;
+      const client = app.clients.get(app.focus ?? "local") as FakeHost;
+      local.set({ loading: true });
+      try {
+        const response = await client.request({ type: "list_harness_versions" });
+        local.set({ rows: response.harnesses, error: null, loading: false, source: client });
+        return true;
+      } catch (error) {
+        local.set({ error: toProtoError(error), loading: false, source: client });
+        return false;
+      }
+    },
+  };
+});
+
+import {
+  addMachineBack,
+  clearRemovedMachines,
+  removeMachineHere,
+} from "@/features/remote/removedMachines";
+import {
+  clientSession,
+  type HostSession,
+  setSessionOpenerForTests,
+} from "../hostUpdates/hostSessions";
+import {
+  CHECK_LIMIT_MS,
+  DAEMON_INSTALL_LIMIT_MS,
+  everywherePlan,
+  getFleetProviders,
+  loadMachine,
+  providersSkip,
+  resetFleetProvidersForTests,
+  retryMachine,
+  syncProviderSessions,
+  THIS_MACHINE,
+  UPDATE_STEP_MS,
+  updateAllOnMachine,
+  updateEverywhere,
+  updateMachineHarness,
+  watchProviders,
+} from "./fleetHarnessStore";
+
+function summary(id: string, overrides: Partial<MachineSummary> = {}): MachineSummary {
+  return {
+    id,
+    name: id,
+    online: true,
+    last_seen: null,
+    daemon_device_id: null,
+    hosts: [{ id: `h-${id}`, name: id, kind: "host", distro: null, enabled: true }],
+    addresses: [],
+    ...overrides,
+  };
+}
+
+function row(harness: HarnessKind, update = true): HarnessVersionInfo {
+  return {
+    harness,
+    installed: "1.0.0",
+    latest: update ? "1.1.0" : "1.0.0",
+    update_available: update,
+    method: { kind: "npm", package: harness, command: `npm i -g ${harness}@latest` },
+    path: null,
+  };
+}
+
+function snapshot(status: ConnectionSnapshot["status"]): ConnectionSnapshot {
+  return {
+    status,
+    attempt: 0,
+    transport: "relay",
+    lastConnectedAt: null,
+    lastEventAt: null,
+    latencyMs: null,
+    error: null,
+  };
+}
+
+/**
+ * One machine's daemon: a side session to it (`HostSession`), or the app's
+ * own client for it (the `ReinClient` calls a borrowed session makes).
+ */
+class FakeHost implements HostSession {
+  sent: ClientRequest[] = [];
+  events = new Set<(event: HarnessUpdateEvent) => void>();
+  readies = new Set<(info: ReadyInfo) => void>();
+  statuses = new Set<(snapshot: ConnectionSnapshot) => void>();
+  closed = false;
+  /** The session holds the admin scope. */
+  allowed: boolean | null = true;
+  /** The handshake never comes. */
+  silent = false;
+  /** The handshake waits for `answer()`. */
+  private held: (() => void) | null = null;
+  hold = false;
+  /** The update request is refused with this message. */
+  refuse: string | null = null;
+  /**
+   * An older daemon: a harness already updating there is refused with
+   * "already updating" (a newer one joins it).
+   */
+  oldDaemon = false;
+  /** Harnesses whose install runs on the daemon, as it knows. */
+  installing = new Set<HarnessKind>();
+  status: ConnectionSnapshot["status"] = "online";
+  constructor(public rows: HarnessVersionInfo[]) {}
+  private info(reconnected: boolean): ReadyInfo {
+    return {
+      reconnected,
+      selfUpdate:
+        this.allowed === null
+          ? null
+          : {
+              method: "daemon",
+              blocked: null,
+              allowed: this.allowed,
+              busy: false,
+              not_applied_version: null,
+            },
+    } as ReadyInfo;
+  }
+  ready(): Promise<ReadyInfo> {
+    if (this.silent) return Promise.reject(new Error("timeout"));
+    if (this.hold) {
+      return new Promise((resolve) => {
+        this.held = () => resolve(this.info(false));
+      });
+    }
+    return Promise.resolve(this.info(false));
+  }
+  answer() {
+    this.held?.();
+  }
+  // biome-ignore lint/suspicious/noExplicitAny: the fake answers loosely.
+  async request(body: any): Promise<any> {
+    this.sent.push(body);
+    if (body.type === "list_harness_versions") {
+      return { type: "harness_versions", harnesses: this.rows };
+    }
+    if (body.type === "update_harness") {
+      if (this.oldDaemon && this.installing.has(body.harness)) {
+        throw new ReinRequestError({
+          code: "conflict",
+          message: "Codex is already updating.",
+          hint: "Wait for the running update to finish.",
+        } as ProtoError);
+      }
+      if (this.refuse) {
+        throw new ReinRequestError({
+          code: "forbidden",
+          message: this.refuse,
+          hint: null,
+        } as ProtoError);
+      }
+      this.installing.add(body.harness);
+      return { type: "ack" };
+    }
+    throw new Error(body.type);
+  }
+  onHostUpdate() {
+    return () => {};
+  }
+  onHostUpdateEvent() {
+    return () => {};
+  }
+  onHarnessEvent(listener: (event: HarnessUpdateEvent) => void) {
+    this.events.add(listener);
+    return () => this.events.delete(listener);
+  }
+  onReady(listener: (info: ReadyInfo) => void) {
+    this.readies.add(listener);
+    return () => this.readies.delete(listener);
+  }
+  onStatus(listener: (snapshot: ConnectionSnapshot) => void) {
+    this.statuses.add(listener);
+    return () => this.statuses.delete(listener);
+  }
+  getSnapshot(): ConnectionSnapshot {
+    return snapshot(this.status);
+  }
+  close() {
+    this.closed = true;
+  }
+  updates(): string[] {
+    return this.sent.flatMap((body) => (body.type === "update_harness" ? [body.harness] : []));
+  }
+  lists(): number {
+    return this.sent.filter((body) => body.type === "list_harness_versions").length;
+  }
+  listening(): boolean {
+    return this.events.size > 0;
+  }
+  setStatus(status: ConnectionSnapshot["status"]) {
+    this.status = status;
+    for (const listener of [...this.statuses]) listener(snapshot(status));
+  }
+  /** The connection came back after a drop: a new handshake. */
+  reconnect() {
+    this.setStatus("online");
+    for (const listener of [...this.readies]) listener(this.info(true));
+  }
+  output(harness: HarnessKind, line: string) {
+    for (const listener of [...this.events]) {
+      listener({ type: "output", harness, stream: "stdout", line });
+    }
+  }
+  finish(harness: HarnessKind) {
+    this.installing.delete(harness);
+    this.rows = this.rows.map((entry) =>
+      entry.harness === harness ? { ...entry, installed: "1.1.0", update_available: false } : entry,
+    );
+    this.output(harness, "added 1 package");
+    for (const listener of [...this.events]) {
+      listener({
+        type: "finished",
+        harness,
+        ok: true,
+        message: "Updated.",
+        from_version: "1.0.0",
+        to_version: "1.1.0",
+      });
+    }
+  }
+}
+
+const opened: string[] = [];
+let hosts = new Map<string, FakeHost>();
+
+/**
+ * The account: `front` is the machine in front, reached through the app's
+ * own client (its `FakeHost` stands for that client); the others through
+ * side sessions.
+ */
+function account(front: string | null, entries: Array<[MachineSummary, FakeHost | null]>) {
+  remote.machines = entries.map(([machine]) => machine);
+  remote.activeMachineId = front;
+  hosts = new Map(
+    entries.flatMap(([machine, host]) => (host ? [[machine.id, host] as const] : [])),
+  );
+  app.focus = front ? `machine:${front}` : null;
+  app.clients = new Map();
+  const frontHost = front ? hosts.get(front) : undefined;
+  if (front && frontHost) app.clients.set(`machine:${front}`, frontHost);
+  setSessionOpenerForTests({
+    open: (id, purpose) => {
+      opened.push(`${id}:${purpose}`);
+      return hosts.get(id) ?? null;
+    },
+  });
+}
+
+/** Another computer comes to the front (ADR-115); the last stays connected behind it. */
+function switchTo(front: string) {
+  app.focus = `machine:${front}`;
+  remote.activeMachineId = front;
+  const host = hosts.get(front);
+  if (host) app.clients.set(app.focus, host);
+  for (const listener of [...app.changes]) listener();
+}
+
+const tick = () => new Promise((resolve) => setTimeout(resolve, 0));
+
+async function until(check: () => boolean) {
+  for (let index = 0; index < 50 && !check(); index += 1) await tick();
+  expect(check()).toBe(true);
+}
+
+const machine = (id: string) => getFleetProviders().machines[id];
+const ready = (...ids: string[]) => until(() => ids.every((id) => machine(id)?.phase === "ready"));
+
+let release: (() => void) | null = null;
+
+beforeEach(() => {
+  resetFleetProvidersForTests();
+  clearRemovedMachines();
+  remote.machines = [];
+  remote.activeMachineId = null;
+  remote.unpaired = new Set();
+  remote.unlinked = new Set();
+  app.focus = null;
+  app.daemonMachineId = null;
+  app.allowed = true;
+  app.clients = new Map();
+  local.harness = { rows: [], error: null, loading: false, source: null };
+  local.listeners.clear();
+  local.reads = 0;
+  opened.length = 0;
+});
+
+afterEach(() => {
+  release?.();
+  release = null;
+  setSessionOpenerForTests(null);
+  vi.useRealTimers();
+});
+
+describe("which machines are asked", () => {
+  it("borrows the app's client for the machine in front and opens a session to each other one", async () => {
+    const atlas = new FakeHost([row("opencode")]);
+    const orion = new FakeHost([row("codex"), row("claude_code", false)]);
+    account("atlas", [
+      [summary("atlas"), atlas],
+      [summary("orion"), orion],
+      [summary("vega", { online: false }), new FakeHost([])],
+    ]);
+    release = watchProviders();
+    await ready("atlas", "orion");
+    expect(opened).toEqual(["orion:providers"]);
+    expect(machine("orion")?.rows.map((entry) => entry.harness)).toEqual(["codex", "claude_code"]);
+    // The front's list is the app's own.
+    expect(machine("atlas")?.rows.map((entry) => entry.harness)).toEqual(["opencode"]);
+    expect(local.harness.rows).toHaveLength(1);
+    expect(machine("vega")).toBeUndefined();
+  });
+
+  it("never lists this desktop's own daemon twice when it is in front over loopback", async () => {
+    // A signed-in desktop: its own daemon is in front as `local`, and is on
+    // the account as "desk" too.
+    const desk = new FakeHost([row("codex")]);
+    const orion = new FakeHost([row("claude_code")]);
+    account(null, [
+      [summary("desk"), null],
+      [summary("orion"), orion],
+    ]);
+    app.focus = "local";
+    app.daemonMachineId = "desk";
+    app.clients.set("local", desk);
+    release = watchProviders();
+    await ready("desk", "orion");
+    expect(opened).toEqual(["orion:providers"]);
+    expect(everywherePlan()).toEqual({
+      count: 2,
+      machineIds: ["desk", "orion"],
+      checking: false,
+    });
+    const run = updateEverywhere();
+    await until(() => desk.updates().length === 1 && orion.updates().length === 1);
+    desk.finish("codex");
+    orion.finish("claude_code");
+    await run;
+    expect(desk.updates()).toEqual(["codex"]);
+  });
+
+  it("says why a machine is skipped", () => {
+    remote.unpaired = new Set(["stranger"]);
+    expect(
+      providersSkip(
+        summary("off", {
+          hosts: [{ id: "h", name: "h", kind: "host", distro: null, enabled: false }],
+        }),
+      ),
+    ).toBe("turnedOff");
+    expect(providersSkip(summary("away", { online: false }))).toBe("offline");
+    expect(providersSkip(summary("stranger"))).toBe("notPaired");
+    expect(providersSkip(summary("orion"))).toBeNull();
+  });
+
+  it("asks nothing of a machine removed on this device until it is added back", async () => {
+    // Trusted, online and on: only this device's removal keeps it out.
+    const atlas = new FakeHost([row("codex")]);
+    const orion = new FakeHost([row("opencode")]);
+    account("atlas", [
+      [summary("atlas"), atlas],
+      [summary("orion", { account_trusted: true }), orion],
+    ]);
+    removeMachineHere("orion");
+    expect(providersSkip(summary("orion", { account_trusted: true }))).toBe("removed");
+    release = watchProviders();
+    await ready("atlas");
+    expect(opened).toEqual([]);
+    expect(machine("orion")).toBeUndefined();
+    expect(everywherePlan()).toEqual({ count: 1, machineIds: ["atlas"], checking: false });
+    const run = updateEverywhere();
+    await until(() => atlas.updates().length === 1);
+    atlas.finish("codex");
+    await run;
+    await updateAllOnMachine("orion");
+    expect(orion.updates()).toEqual([]);
+    // Add back: it is asked and counted again.
+    addMachineBack("orion");
+    syncProviderSessions();
+    await ready("orion");
+    expect(opened).toEqual(["orion:providers"]);
+    expect(everywherePlan()).toEqual({ count: 1, machineIds: ["orion"], checking: false });
+  });
+
+  it("stops new work on a machine removed while its session is open, and follows what it asked", async () => {
+    const orion = new FakeHost([row("codex"), row("opencode")]);
+    account(null, [[summary("orion"), orion]]);
+    release = watchProviders();
+    await ready("orion");
+    void updateMachineHarness("orion", "codex");
+    await until(() => orion.updates().length === 1);
+    removeMachineHere("orion");
+    syncProviderSessions();
+    expect(everywherePlan().count).toBe(0);
+    await updateMachineHarness("orion", "opencode");
+    expect(orion.updates()).toEqual(["codex"]);
+    // The install asked before still settles, then the session closes.
+    orion.finish("codex");
+    await until(() => orion.closed);
+    expect(orion.updates()).toEqual(["codex"]);
+  });
+
+  it("asks a linked machine the account vouches for, with no code compared here", () => {
+    // The allowlist was begun and lists only Atlas; Orion joined later,
+    // linked and vouched for by the account (ADR-097), as the sidebar
+    // connects it (`machineSync.ts`).
+    remote.unpaired = new Set(["orion", "stray"]);
+    remote.unlinked = new Set(["stray"]);
+    expect(providersSkip(summary("orion", { account_trusted: true }))).toBeNull();
+    expect(providersSkip(summary("orion"))).toBe("notPaired");
+    // rein-connect refuses an unlinked machine, vouched for or not.
+    expect(providersSkip(summary("stray", { account_trusted: true }))).toBe("notPaired");
+  });
+
+  it("opens nothing while no page watches, and closes idle sessions when it closes", async () => {
+    const orion = new FakeHost([row("codex")]);
+    account(null, [[summary("orion"), orion]]);
+    syncProviderSessions();
+    await tick();
+    expect(opened).toEqual([]);
+    release = watchProviders();
+    await ready("orion");
+    release();
+    release = null;
+    expect(orion.closed).toBe(true);
+    expect(machine("orion")).toBeUndefined();
+  });
+
+  it("opens every machine again when the page mounts, unmounts and mounts at once", async () => {
+    // React StrictMode in development: effect, cleanup, effect.
+    const orion = new FakeHost([row("codex")]);
+    const vega = new FakeHost([row("opencode")]);
+    account(null, [
+      [summary("orion"), orion],
+      [summary("vega"), vega],
+    ]);
+    const first = watchProviders();
+    first();
+    release = watchProviders();
+    await ready("orion", "vega");
+    expect(opened).toEqual(["orion:providers", "vega:providers"]);
+    expect(everywherePlan()).toMatchObject({ count: 2, checking: false });
+    release();
+    release = null;
+    expect(orion.closed && vega.closed).toBe(true);
+  });
+
+  it("closes the session of a machine that went offline", async () => {
+    const orion = new FakeHost([row("codex")]);
+    account(null, [[summary("orion"), orion]]);
+    release = watchProviders();
+    await ready("orion");
+    remote.machines = [summary("orion", { online: false })];
+    syncProviderSessions();
+    expect(orion.closed).toBe(true);
+    expect(machine("orion")).toBeUndefined();
+  });
+
+  it("marks a machine that does not answer unreachable, and Retry asks again", async () => {
+    const orion = new FakeHost([row("codex")]);
+    orion.silent = true;
+    account(null, [[summary("orion"), orion]]);
+    release = watchProviders();
+    await until(() => machine("orion")?.phase === "unreachable");
+    orion.silent = false;
+    retryMachine("orion");
+    await ready("orion");
+  });
+
+  it("keeps the rows a machine last read while Retry asks it again", async () => {
+    const orion = new FakeHost([row("codex")]);
+    account(null, [[summary("orion"), orion]]);
+    release = watchProviders();
+    await ready("orion");
+    orion.setStatus("offline");
+    await until(() => machine("orion")?.phase === "unreachable");
+    expect(machine("orion")?.rows.map((entry) => entry.harness)).toEqual(["codex"]);
+    orion.hold = true;
+    retryMachine("orion");
+    await tick();
+    expect(machine("orion")?.phase).toBe("connecting");
+    expect(machine("orion")?.rows.map((entry) => entry.harness)).toEqual(["codex"]);
+  });
+
+  it("starts the borrowed controller of a machine that could not be reached once it comes to the front", async () => {
+    const atlas = new FakeHost([row("codex")]);
+    const orion = new FakeHost([row("opencode")]);
+    orion.silent = true;
+    account("atlas", [
+      [summary("atlas"), atlas],
+      [summary("orion"), orion],
+    ]);
+    release = watchProviders();
+    await until(() => machine("orion")?.phase === "unreachable");
+    // Its side session timed out; the app's own client to it answers.
+    orion.silent = false;
+    switchTo("orion");
+    await until(() => machine("orion")?.phase === "ready");
+    expect(orion.lists()).toBeGreaterThan(0);
+    expect(machine("orion")?.rows.map((entry) => entry.harness)).toEqual(["opencode"]);
+  });
+
+  it("asks the same machine again over another connection, not only after Retry", async () => {
+    const orion = new FakeHost([row("codex")]);
+    orion.silent = true;
+    account(null, [[summary("orion"), orion]]);
+    release = watchProviders();
+    await until(() => machine("orion")?.phase === "unreachable");
+    const opens = opened.length;
+    // Same connection: the mark holds.
+    syncProviderSessions();
+    await tick();
+    expect(opened.length).toBe(opens);
+    // A new address: the failure was that connection's.
+    orion.silent = false;
+    remote.machines = [summary("orion", { addresses: ["10.0.0.9"] })];
+    syncProviderSessions();
+    await ready("orion");
+    expect(opened.length).toBe(opens + 1);
+  });
+
+  it("lets Check again on a machine with no controller try it afresh", async () => {
+    const orion = new FakeHost([row("codex")]);
+    orion.silent = true;
+    account(null, [[summary("orion"), orion]]);
+    release = watchProviders();
+    await until(() => machine("orion")?.phase === "unreachable");
+    orion.silent = false;
+    expect(await loadMachine("orion")).toBe(false);
+    await ready("orion");
+  });
+});
+
+describe("updating on a machine", () => {
+  it("runs the update on that machine's session and follows its output", async () => {
+    const orion = new FakeHost([row("codex")]);
+    account(null, [[summary("orion"), orion]]);
+    release = watchProviders();
+    await ready("orion");
+    void updateMachineHarness("orion", "codex");
+    await until(() => orion.updates().length === 1);
+    expect(orion.updates()).toEqual(["codex"]);
+    expect(machine("orion")?.updating.codex).toBe(true);
+    orion.finish("codex");
+    const entry = machine("orion");
+    expect(entry?.updating.codex).toBe(false);
+    expect(entry?.output.codex).toEqual(["added 1 package"]);
+    expect(entry?.results.codex).toEqual({ ok: true, message: "Updated." });
+    // The finished update re-reads the versions.
+    await until(() => machine("orion")?.rows[0]?.installed === "1.1.0");
+  });
+
+  it("keeps only the most recent output lines", async () => {
+    const orion = new FakeHost([row("codex")]);
+    account(null, [[summary("orion"), orion]]);
+    release = watchProviders();
+    await ready("orion");
+    void updateMachineHarness("orion", "codex");
+    await until(() => orion.updates().length === 1);
+    for (let index = 0; index < 250; index += 1) orion.output("codex", `line ${index}`);
+    const lines = machine("orion")?.output.codex ?? [];
+    expect(lines).toHaveLength(200);
+    expect(lines.at(-1)).toBe("line 249");
+  });
+
+  it("never asks a session without the admin scope to update", async () => {
+    const orion = new FakeHost([row("codex")]);
+    orion.allowed = false;
+    account(null, [[summary("orion"), orion]]);
+    release = watchProviders();
+    await ready("orion");
+    expect(machine("orion")?.canUpdate).toBe(false);
+    await updateMachineHarness("orion", "codex");
+    await updateAllOnMachine("orion");
+    expect(orion.updates()).toEqual([]);
+    expect(everywherePlan()).toEqual({ count: 0, machineIds: [], checking: false });
+  });
+
+  it("holds the machine in front to the same admin rule", async () => {
+    const atlas = new FakeHost([row("codex")]);
+    account("atlas", [[summary("atlas"), atlas]]);
+    app.allowed = false;
+    release = watchProviders();
+    await ready("atlas");
+    expect(machine("atlas")?.canUpdate).toBe(false);
+    expect(everywherePlan().count).toBe(0);
+    await updateMachineHarness("atlas", "codex");
+    await updateAllOnMachine("atlas");
+    expect(atlas.updates()).toEqual([]);
+  });
+
+  it("lets an older daemon that does not say its scope try, and shows its refusal", async () => {
+    const orion = new FakeHost([row("codex")]);
+    orion.allowed = null;
+    orion.refuse = "This device lacks the admin scope.";
+    account(null, [[summary("orion"), orion]]);
+    release = watchProviders();
+    await ready("orion");
+    expect(machine("orion")?.canUpdate).toBeNull();
+    await updateMachineHarness("orion", "codex");
+    expect(machine("orion")?.results.codex).toEqual({
+      ok: false,
+      message: "This device lacks the admin scope.",
+    });
+    expect(machine("orion")?.updating.codex).toBe(false);
+  });
+
+  it("updates one machine's harnesses one at a time, past a refused one", async () => {
+    const orion = new FakeHost([row("codex"), row("claude_code"), row("opencode")]);
+    account(null, [[summary("orion"), orion]]);
+    release = watchProviders();
+    await ready("orion");
+    const run = updateAllOnMachine("orion");
+    await until(() => orion.updates().length === 1);
+    expect(orion.updates()).toEqual(["codex"]);
+    orion.finish("codex");
+    orion.refuse = "Claude Code is working on a turn.";
+    await until(() => orion.updates().length === 3);
+    expect(machine("orion")?.results.claude_code?.ok).toBe(false);
+    orion.finish("opencode");
+    await run;
+    expect(orion.updates()).toEqual(["codex", "claude_code", "opencode"]);
+    expect(machine("orion")?.updatingAll).toBe(false);
+  });
+
+  it("keeps Update now off while the session reconnects", async () => {
+    const orion = new FakeHost([row("codex")]);
+    account(null, [[summary("orion"), orion]]);
+    release = watchProviders();
+    await ready("orion");
+    expect(machine("orion")?.online).toBe(true);
+    orion.setStatus("degraded");
+    expect(machine("orion")?.online).toBe(false);
+    expect(everywherePlan().count).toBe(0);
+    orion.setStatus("online");
+    expect(machine("orion")?.online).toBe(true);
+  });
+});
+
+describe("the machine in front reads one list", () => {
+  it("enables both batch actions when any refresh of the app's list reveals an update", async () => {
+    const atlas = new FakeHost([row("codex", false)]);
+    const orion = new FakeHost([row("opencode", false)]);
+    account("atlas", [
+      [summary("atlas"), atlas],
+      [summary("orion"), orion],
+    ]);
+    release = watchProviders();
+    await ready("atlas", "orion");
+    expect(everywherePlan().count).toBe(0);
+    // A new Codex is out; the sidebar (or a client change) reads the app's
+    // list again, not this page.
+    atlas.rows = [row("codex")];
+    const harnessStore = await import("./harnessStore");
+    await harnessStore.loadHarnessVersions();
+    expect(machine("atlas")?.rows[0]?.update_available).toBe(true);
+    expect(everywherePlan()).toMatchObject({ count: 1, machineIds: ["atlas"] });
+    const run = updateAllOnMachine("atlas");
+    await until(() => atlas.updates().length === 1);
+    atlas.finish("codex");
+    await run;
+    expect(atlas.updates()).toEqual(["codex"]);
+  });
+
+  it("goes from a failed first read to the list once Check again succeeds", async () => {
+    const atlas = new FakeHost([row("codex")]);
+    let fail = true;
+    const request = atlas.request.bind(atlas);
+    // biome-ignore lint/suspicious/noExplicitAny: the fake answers loosely.
+    atlas.request = async (body: any) => {
+      if (fail && body.type === "list_harness_versions") throw new Error("not connected");
+      return request(body);
+    };
+    account("atlas", [[summary("atlas"), atlas]]);
+    release = watchProviders();
+    await until(() => machine("atlas")?.phase === "failed");
+    expect(everywherePlan().count).toBe(0);
+    fail = false;
+    expect(await loadMachine("atlas")).toBe(true);
+    expect(machine("atlas")).toMatchObject({ phase: "ready", error: null });
+    expect(everywherePlan()).toMatchObject({ count: 1, machineIds: ["atlas"] });
+  });
+
+  it("ignores a read of the app's list from another machine's client", async () => {
+    const atlas = new FakeHost([row("codex")]);
+    const orion = new FakeHost([row("opencode")]);
+    account("atlas", [
+      [summary("atlas"), atlas],
+      [summary("orion"), orion],
+    ]);
+    release = watchProviders();
+    await ready("atlas", "orion");
+    // A list that came from Orion's client says nothing about Atlas.
+    local.set({ rows: [row("claude_code")], error: null, loading: false, source: orion });
+    expect(machine("atlas")?.rows.map((entry) => entry.harness)).toEqual(["codex"]);
+  });
+
+  it("reads the front's list once after its update finishes", async () => {
+    const atlas = new FakeHost([row("codex")]);
+    account("atlas", [[summary("atlas"), atlas]]);
+    release = watchProviders();
+    await ready("atlas");
+    const run = updateAllOnMachine("atlas");
+    await until(() => atlas.updates().length === 1);
+    const reads = local.reads;
+    // The app's own list hears the same finish and leaves the read to this
+    // machine's controller.
+    expect(local.followed()).toBe(true);
+    atlas.finish("codex");
+    await run;
+    expect(local.reads).toBe(reads + 1);
+    // With no page and no run, the app's list reads it itself again.
+    release?.();
+    release = null;
+    await until(() => machine("atlas") === undefined);
+    expect(local.followed()).toBe(false);
+  });
+});
+
+describe("one install queue per machine", () => {
+  it("installs each harness once when Update now is followed by Update all", async () => {
+    const orion = new FakeHost([row("opencode"), row("codex")]);
+    account(null, [[summary("orion"), orion]]);
+    release = watchProviders();
+    await ready("orion");
+    const single = updateMachineHarness("orion", "opencode");
+    await until(() => orion.updates().length === 1);
+    // Update all while OpenCode runs: Codex waits for it, and OpenCode is
+    // not asked again.
+    const all = updateAllOnMachine("orion");
+    expect(machine("orion")?.queued.codex).toBe(true);
+    await tick();
+    expect(orion.updates()).toEqual(["opencode"]);
+    orion.finish("opencode");
+    await until(() => orion.updates().length === 2);
+    orion.finish("codex");
+    await Promise.all([single, all]);
+    expect(orion.updates()).toEqual(["opencode", "codex"]);
+    expect(machine("orion")?.queued).toEqual({});
+    expect(machine("orion")?.updatingAll).toBe(false);
+  });
+
+  it("runs Update now after Update all, and once, when it is already queued", async () => {
+    const orion = new FakeHost([row("codex"), row("opencode")]);
+    account(null, [[summary("orion"), orion]]);
+    release = watchProviders();
+    await ready("orion");
+    const all = updateAllOnMachine("orion");
+    await until(() => orion.updates().length === 1);
+    void updateMachineHarness("orion", "opencode");
+    void updateEverywhere();
+    orion.finish("codex");
+    await until(() => orion.updates().length === 2);
+    orion.finish("opencode");
+    await all;
+    expect(orion.updates()).toEqual(["codex", "opencode"]);
+  });
+
+  it("skips a harness that another device finished while it waited", async () => {
+    const orion = new FakeHost([row("codex"), row("opencode")]);
+    account(null, [[summary("orion"), orion]]);
+    release = watchProviders();
+    await ready("orion");
+    const all = updateAllOnMachine("orion");
+    await until(() => orion.updates().length === 1);
+    // Another device updated OpenCode meanwhile; this one hears its finish.
+    orion.finish("opencode");
+    orion.finish("codex");
+    await all;
+    expect(orion.updates()).toEqual(["codex"]);
+  });
+
+  it("waits for the daemon's running install after an interrupt and a retry", async () => {
+    const orion = new FakeHost([row("codex"), row("opencode")]);
+    orion.oldDaemon = true;
+    account(null, [[summary("orion"), orion]]);
+    release = watchProviders();
+    await ready("orion");
+    const first = updateAllOnMachine("orion");
+    await until(() => orion.updates().length === 1);
+    orion.setStatus("degraded");
+    orion.reconnect();
+    await first;
+    // The rest of the list says it never started.
+    expect(machine("orion")?.results.opencode).toMatchObject({
+      interrupted: true,
+      message: i18n.t("settings:harnesses.notStarted"),
+    });
+    // Codex still installs there. Update all again: the daemon refuses
+    // Codex as already updating, and the queue waits for its finish.
+    const retry = updateAllOnMachine("orion");
+    await until(() => orion.updates().length === 2);
+    await tick();
+    expect(orion.updates()).toEqual(["codex", "codex"]);
+    expect(machine("orion")?.updating.codex).toBe(true);
+    expect(machine("orion")?.results.codex).toBeUndefined();
+    orion.finish("codex");
+    await until(() => orion.updates().length === 3);
+    expect(orion.updates()).toEqual(["codex", "codex", "opencode"]);
+    orion.finish("opencode");
+    await retry;
+  });
+
+  it("keeps different machines' queues running side by side", async () => {
+    const orion = new FakeHost([row("codex"), row("opencode")]);
+    const vega = new FakeHost([row("codex")]);
+    account(null, [
+      [summary("orion"), orion],
+      [summary("vega"), vega],
+    ]);
+    release = watchProviders();
+    await ready("orion", "vega");
+    const run = updateEverywhere();
+    await until(() => orion.updates().length === 1 && vega.updates().length === 1);
+    vega.finish("codex");
+    orion.finish("codex");
+    await until(() => orion.updates().length === 2);
+    orion.finish("opencode");
+    await run;
+  });
+});
+
+describe("a session that reconnects", () => {
+  it("settles the update it lost track of, reads the list again and stops its Update all", async () => {
+    const orion = new FakeHost([row("codex"), row("opencode")]);
+    account(null, [[summary("orion"), orion]]);
+    release = watchProviders();
+    await ready("orion");
+    const run = updateAllOnMachine("orion");
+    await until(() => orion.updates().length === 1);
+    const lists = orion.lists();
+    // The phone changed networks: the session dropped while Codex installed,
+    // and its finish went with it.
+    orion.setStatus("degraded");
+    orion.reconnect();
+    await run;
+    const entry = machine("orion");
+    expect(entry?.updating.codex).toBe(false);
+    expect(entry?.updatingAll).toBe(false);
+    expect(entry?.results.codex).toMatchObject({ ok: false, interrupted: true });
+    await until(() => orion.lists() > lists);
+    // The queue did not go on to OpenCode on a guess.
+    expect(orion.updates()).toEqual(["codex"]);
+  });
+
+  it("reads the front's list once the app's client first answers", async () => {
+    const atlas = new FakeHost([row("codex")]);
+    let fail = true;
+    const request = atlas.request.bind(atlas);
+    // biome-ignore lint/suspicious/noExplicitAny: the fake answers loosely.
+    atlas.request = async (body: any) => {
+      if (fail) throw new Error("not connected");
+      return request(body);
+    };
+    atlas.status = "connecting";
+    account("atlas", [[summary("atlas"), atlas]]);
+    release = watchProviders();
+    await until(() => machine("atlas")?.phase === "failed");
+    fail = false;
+    // The app's own first handshake: not a reconnect.
+    for (const listener of [...atlas.readies]) {
+      listener({ reconnected: false, selfUpdate: null } as ReadyInfo);
+    }
+    await ready("atlas");
+    expect(machine("atlas")?.online).toBe(true);
+  });
+
+  it("re-reads the permissions on every handshake", async () => {
+    const orion = new FakeHost([row("codex")]);
+    account(null, [[summary("orion"), orion]]);
+    release = watchProviders();
+    await ready("orion");
+    orion.allowed = false;
+    orion.reconnect();
+    expect(machine("orion")?.canUpdate).toBe(false);
+  });
+});
+
+describe("a session that stops retrying", () => {
+  it("settles a single update as interrupted, closes, and offers Retry with the rows", async () => {
+    const orion = new FakeHost([row("codex")]);
+    account(null, [[summary("orion"), orion]]);
+    release = watchProviders();
+    await ready("orion");
+    const single = updateMachineHarness("orion", "codex");
+    await until(() => orion.updates().length === 1);
+    // The relay refused the session for good: the client gives up.
+    orion.setStatus("offline");
+    await single;
+    const entry = machine("orion");
+    expect(entry?.phase).toBe("unreachable");
+    expect(entry?.updating.codex).toBe(false);
+    expect(entry?.results.codex).toMatchObject({ interrupted: true });
+    expect(entry?.rows.map((candidate) => candidate.harness)).toEqual(["codex"]);
+    expect(orion.closed).toBe(true);
+    expect(orion.listening()).toBe(false);
+    // Retry opens a new session and keeps how the update ended.
+    orion.closed = false;
+    orion.status = "online";
+    retryMachine("orion");
+    await ready("orion");
+    expect(opened).toEqual(["orion:providers", "orion:providers"]);
+    expect(machine("orion")?.results.codex).toMatchObject({ interrupted: true });
+  });
+
+  it("settles the front's update when the app's client stops and waits for a sign-in", async () => {
+    const atlas = new FakeHost([row("codex")]);
+    account("atlas", [[summary("atlas"), atlas]]);
+    release = watchProviders();
+    await ready("atlas");
+    const single = updateMachineHarness("atlas", "codex");
+    await until(() => atlas.updates().length === 1);
+    // Still Atlas's client, but it stopped retrying.
+    atlas.setStatus("offline");
+    await single;
+    expect(machine("atlas")?.updating.codex).toBe(false);
+    expect(machine("atlas")?.results.codex).toMatchObject({ interrupted: true });
+    expect(atlas.listening()).toBe(true);
+  });
+
+  it("stops an Update all, says what never started, and closes after the page closed", async () => {
+    const orion = new FakeHost([row("codex"), row("opencode")]);
+    account(null, [[summary("orion"), orion]]);
+    release = watchProviders();
+    await ready("orion");
+    const run = updateAllOnMachine("orion");
+    await until(() => orion.updates().length === 1);
+    release();
+    release = null;
+    expect(orion.closed).toBe(false);
+    orion.setStatus("offline");
+    await run;
+    expect(orion.closed).toBe(true);
+    expect(machine("orion")).toBeUndefined();
+    expect(orion.updates()).toEqual(["codex"]);
+  });
+
+  it("closes a session whose missed finish a reconnect settled after the page closed", async () => {
+    const orion = new FakeHost([row("codex")]);
+    account(null, [[summary("orion"), orion]]);
+    release = watchProviders();
+    await ready("orion");
+    void updateMachineHarness("orion", "codex");
+    await until(() => orion.updates().length === 1);
+    release();
+    release = null;
+    orion.setStatus("degraded");
+    orion.reconnect();
+    await until(() => orion.closed);
+    expect(orion.listening()).toBe(false);
+    expect(machine("orion")).toBeUndefined();
+  });
+});
+
+describe("an install whose end never comes", () => {
+  it("settles as timed out, stops the rest of the queue and closes the session after the page closed", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    const atlas = new FakeHost([row("codex")]);
+    const orion = new FakeHost([row("codex"), row("opencode")]);
+    account("atlas", [
+      [summary("atlas"), atlas],
+      [summary("orion"), orion],
+    ]);
+    release = watchProviders();
+    await ready("atlas", "orion");
+    const run = updateAllOnMachine("orion");
+    await until(() => orion.updates().length === 1);
+    // The network goes; the session keeps retrying, and the page closes.
+    orion.setStatus("connecting");
+    release();
+    release = null;
+    expect(orion.closed).toBe(false);
+    vi.advanceTimersByTime(UPDATE_STEP_MS);
+    await run;
+    await until(() => orion.closed);
+    expect(orion.updates()).toEqual(["codex"]);
+    expect(orion.listening()).toBe(false);
+  });
+
+  it("waits longer than the daemon's own install limit, read from the daemon's source", () => {
+    const source = readFileSync(
+      new URL("../../../../../crates/rein-daemon/src/harness_versions.rs", import.meta.url),
+      "utf8",
+    );
+    const minutes = /INSTALL_TIMEOUT: Duration = Duration::from_secs\((\d+) \* 60\)/.exec(source);
+    expect(minutes?.[1]).toBeDefined();
+    expect(Number(minutes?.[1]) * 60_000).toBe(DAEMON_INSTALL_LIMIT_MS);
+    expect(UPDATE_STEP_MS).toBeGreaterThan(DAEMON_INSTALL_LIMIT_MS);
+  });
+
+  it("never calls an install that takes 12 minutes timed out", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    const orion = new FakeHost([row("codex"), row("opencode")]);
+    account(null, [[summary("orion"), orion]]);
+    release = watchProviders();
+    await ready("orion");
+    const run = updateAllOnMachine("orion");
+    await until(() => orion.updates().length === 1);
+    vi.advanceTimersByTime(12 * 60_000);
+    expect(machine("orion")?.updating.codex).toBe(true);
+    expect(machine("orion")?.results.codex).toBeUndefined();
+    orion.finish("codex");
+    await until(() => orion.updates().length === 2);
+    orion.finish("opencode");
+    await run;
+    expect(machine("orion")?.results.codex?.ok).toBe(true);
+    expect(machine("orion")?.results.opencode?.ok).toBe(true);
+  });
+
+  it("shows the daemon's own word when it stops a hung install at its limit", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    const orion = new FakeHost([row("codex"), row("opencode")]);
+    account(null, [[summary("orion"), orion]]);
+    release = watchProviders();
+    await ready("orion");
+    const run = updateAllOnMachine("orion");
+    await until(() => orion.updates().length === 1);
+    vi.advanceTimersByTime(DAEMON_INSTALL_LIMIT_MS);
+    const stopped =
+      "The Codex update did not finish within 15 minutes, so rein stopped it. Check again, then try once more.";
+    orion.installing.delete("codex");
+    for (const listener of [...orion.events]) {
+      listener({
+        type: "finished",
+        harness: "codex",
+        ok: false,
+        message: stopped,
+        from_version: "1.0.0",
+        to_version: "1.0.0",
+      });
+    }
+    // The queue goes on to the next harness, not past the UI's own wait.
+    await until(() => orion.updates().length === 2);
+    expect(machine("orion")?.results.codex).toEqual({ ok: false, message: stopped });
+    orion.finish("opencode");
+    await run;
+  });
+
+  it("says so on the row, and offers Check again while the page is open", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    const atlas = new FakeHost([row("codex")]);
+    const orion = new FakeHost([row("codex"), row("opencode")]);
+    account("atlas", [
+      [summary("atlas"), atlas],
+      [summary("orion"), orion],
+    ]);
+    release = watchProviders();
+    await ready("atlas", "orion");
+    const run = updateAllOnMachine("orion");
+    await until(() => orion.updates().length === 1);
+    vi.advanceTimersByTime(UPDATE_STEP_MS);
+    await run;
+    const entry = machine("orion");
+    expect(entry?.updating.codex).toBe(false);
+    expect(entry?.updatingAll).toBe(false);
+    expect(entry?.results.codex?.message).toBe(i18n.t("settings:harnesses.timedOut"));
+    expect(entry?.results.opencode?.message).toBe(i18n.t("settings:harnesses.timedOutRest"));
+    // The page still reads the machine; Check again asks it afresh.
+    expect(orion.closed).toBe(false);
+    const lists = orion.lists();
+    expect(await loadMachine("orion")).toBe(true);
+    expect(orion.lists()).toBe(lists + 1);
+    // A `finished` heard late still settles the row.
+    orion.finish("codex");
+    await until(() => machine("orion")?.results.codex?.ok === true);
+    expect(orion.updates()).toEqual(["codex"]);
+  });
+});
+
+describe("after the page closed", () => {
+  it("follows a single update to its end, then closes the session", async () => {
+    const orion = new FakeHost([row("codex")]);
+    account(null, [[summary("orion"), orion]]);
+    release = watchProviders();
+    await ready("orion");
+    void updateMachineHarness("orion", "codex");
+    await until(() => orion.updates().length === 1);
+    release();
+    release = null;
+    expect(orion.closed).toBe(false);
+    orion.finish("codex");
+    await until(() => orion.closed);
+    expect(machine("orion")).toBeUndefined();
+  });
+
+  it("closes the session once a machine's Update all ends", async () => {
+    const orion = new FakeHost([row("codex"), row("opencode")]);
+    account(null, [[summary("orion"), orion]]);
+    release = watchProviders();
+    await ready("orion");
+    const run = updateAllOnMachine("orion");
+    await until(() => orion.updates().length === 1);
+    release();
+    release = null;
+    orion.finish("codex");
+    await until(() => orion.updates().length === 2);
+    expect(orion.closed).toBe(false);
+    orion.finish("opencode");
+    await run;
+    await until(() => orion.closed);
+    expect(machine("orion")).toBeUndefined();
+  });
+
+  it("sends nothing more to a machine removed during its Update all, and closes once the sent install ends", async () => {
+    const orion = new FakeHost([row("codex"), row("opencode")]);
+    account(null, [[summary("orion"), orion]]);
+    release = watchProviders();
+    await ready("orion");
+    const run = updateAllOnMachine("orion");
+    await until(() => orion.updates().length === 1);
+    release();
+    release = null;
+    // Removed on this device while Codex installs; no page syncs.
+    removeMachineHere("orion");
+    const lists = orion.lists();
+    expect(orion.listening()).toBe(true);
+    orion.finish("codex");
+    // The install already sent settles; the one still waiting is not sent.
+    expect(machine("orion")?.results.codex?.ok).toBe(true);
+    expect(machine("orion")?.results.opencode?.message).toBe(
+      i18n.t("settings:harnesses.notStartedSkipped"),
+    );
+    await run;
+    await until(() => orion.closed);
+    expect(orion.updates()).toEqual(["codex"]);
+    expect(orion.lists()).toBe(lists);
+    expect(machine("orion")).toBeUndefined();
+  });
+
+  it("stops the queue when the machine goes while the versions are read again", async () => {
+    const orion = new FakeHost([row("codex"), row("opencode")]);
+    account(null, [[summary("orion"), orion]]);
+    release = watchProviders();
+    await ready("orion");
+    const run = updateAllOnMachine("orion");
+    await until(() => orion.updates().length === 1);
+    release();
+    release = null;
+    // Still eligible when Codex finishes, so its versions are read again;
+    // removed before that read answers.
+    const request = orion.request.bind(orion);
+    orion.request = async (body) => {
+      const answer = await request(body);
+      if (body.type === "list_harness_versions") removeMachineHere("orion");
+      return answer;
+    };
+    orion.finish("codex");
+    await run;
+    await until(() => orion.closed);
+    expect(orion.updates()).toEqual(["codex"]);
+  });
+
+  it("closes the session after a refused update", async () => {
+    const orion = new FakeHost([row("codex")]);
+    orion.refuse = "Busy.";
+    account(null, [[summary("orion"), orion]]);
+    release = watchProviders();
+    await ready("orion");
+    const closing = release;
+    release = null;
+    // The page closes while the request is on its way.
+    const update = updateMachineHarness("orion", "codex");
+    closing();
+    await update;
+    expect(orion.closed).toBe(true);
+  });
+
+  it("closes every session once Update all harnesses ends", async () => {
+    const orion = new FakeHost([row("codex")]);
+    const vega = new FakeHost([row("opencode")]);
+    account(null, [
+      [summary("orion"), orion],
+      [summary("vega"), vega],
+    ]);
+    release = watchProviders();
+    await ready("orion", "vega");
+    const run = updateEverywhere();
+    await until(() => orion.updates().length === 1 && vega.updates().length === 1);
+    release();
+    release = null;
+    orion.finish("codex");
+    vega.finish("opencode");
+    await run;
+    await until(() => orion.closed && vega.closed);
+  });
+});
+
+describe("leaving the account", () => {
+  it("stops every queue and closes every session, with or without a page", async () => {
+    const orion = new FakeHost([row("codex"), row("opencode")]);
+    account(null, [[summary("orion"), orion]]);
+    release = watchProviders();
+    await ready("orion");
+    const run = updateAllOnMachine("orion");
+    await until(() => orion.updates().length === 1);
+    // The page is gone; the run goes on in the background.
+    release();
+    release = null;
+    expect(orion.closed).toBe(false);
+    for (const teardown of remote.teardowns) teardown();
+    await run;
+    expect(orion.closed).toBe(true);
+    expect(getFleetProviders().machines).toEqual({});
+    // Its finish after sign-out sends nothing more.
+    orion.finish("codex");
+    await tick();
+    expect(orion.updates()).toEqual(["codex"]);
+  });
+});
+
+describe("switching the machine in front", () => {
+  it("keeps a run started on the front talking to that machine after a switch", async () => {
+    const atlas = new FakeHost([row("codex"), row("opencode")]);
+    const orion = new FakeHost([row("codex")]);
+    account("atlas", [
+      [summary("atlas"), atlas],
+      [summary("orion"), orion],
+    ]);
+    release = watchProviders();
+    await ready("atlas", "orion");
+    const run = updateAllOnMachine("atlas");
+    await until(() => atlas.updates().length === 1);
+    // Orion comes to the front; Atlas stays connected behind it.
+    switchTo("orion");
+    // Orion finishing its own Codex says nothing about Atlas's.
+    orion.finish("codex");
+    await tick();
+    expect(machine("atlas")?.updating.codex).toBe(true);
+    expect(orion.updates()).toEqual([]);
+    // Atlas's own finish moves its queue on, on Atlas.
+    atlas.finish("codex");
+    await until(() => atlas.updates().length === 2);
+    expect(atlas.updates()).toEqual(["codex", "opencode"]);
+    expect(orion.updates()).toEqual([]);
+    atlas.finish("opencode");
+    await run;
+    // Its run over, Atlas is followed like any other machine: a session of its own.
+    await until(() => opened.includes("atlas:providers"));
+  });
+
+  it("keeps a busy machine's run when it comes to the front", async () => {
+    const atlas = new FakeHost([row("opencode")]);
+    const orion = new FakeHost([row("codex"), row("claude_code")]);
+    account("atlas", [
+      [summary("atlas"), atlas],
+      [summary("orion"), orion],
+    ]);
+    release = watchProviders();
+    await ready("atlas", "orion");
+    const run = updateAllOnMachine("orion");
+    await until(() => orion.updates().length === 1);
+    switchTo("orion");
+    expect(orion.closed).toBe(false);
+    orion.finish("codex");
+    // The rest of its queue still runs, on the same session.
+    await until(() => orion.updates().length === 2);
+    orion.finish("claude_code");
+    await run;
+    expect(orion.updates()).toEqual(["codex", "claude_code"]);
+  });
+
+  it("marks the front's run interrupted when its connection goes", async () => {
+    const atlas = new FakeHost([row("codex"), row("opencode")]);
+    account("atlas", [[summary("atlas"), atlas]]);
+    release = watchProviders();
+    await ready("atlas");
+    const run = updateAllOnMachine("atlas");
+    await until(() => atlas.updates().length === 1);
+    // The connection is rebuilt (a new pairing, a sign-in): the old client
+    // stops, and a new one is Atlas's.
+    app.clients.delete("machine:atlas");
+    atlas.setStatus("offline");
+    await run;
+    expect(atlas.listening()).toBe(false);
+    const rebuilt = new FakeHost([row("codex"), row("opencode")]);
+    app.clients.set("machine:atlas", rebuilt);
+    for (const listener of [...app.changes]) listener();
+    await until(() => rebuilt.lists() === 1);
+    // The row says what happened instead of spinning, and nothing more was
+    // sent on either client.
+    expect(machine("atlas")?.results.codex).toMatchObject({ interrupted: true });
+    expect(machine("atlas")?.updating.codex).not.toBe(true);
+    expect(atlas.updates()).toEqual(["codex"]);
+    expect(rebuilt.updates()).toEqual([]);
+  });
+});
+
+/**
+ * One socket to a daemon, for the real `ReinClient`: it answers the
+ * handshake and the harness list, and records every install it is asked for
+ * without answering it; `onUpdate` decides what happens then.
+ */
+class DaemonSocket implements Transport {
+  readonly kind = "mock" as const;
+  handlers: TransportHandlers | null = null;
+  readonly updates: string[] = [];
+  constructor(
+    private readonly rows: HarnessVersionInfo[],
+    private readonly onUpdate: (socket: DaemonSocket) => void,
+  ) {}
+  connect(handlers: TransportHandlers): void {
+    this.handlers = handlers;
+    handlers.onOpen();
+  }
+  send(data: string | ArrayBuffer | Uint8Array): void {
+    if (typeof data !== "string") return;
+    const frame = JSON.parse(data) as ClientFrame;
+    const reply = (body: unknown) =>
+      this.handlers?.onMessage(
+        JSON.stringify({ kind: "response", id: frame.id, result: { Ok: body } }),
+      );
+    switch (frame.body.type) {
+      case "hello":
+        reply({
+          type: "hello",
+          protocol_version: 1,
+          server_version: "test",
+          device_id: "dev_test",
+          daemon_machine_id: "orion",
+          local_host: "host_test",
+          hosts: [],
+          daemon_timezone: "UTC",
+        });
+        return;
+      case "subscribe":
+        reply({ type: "subscribed", replay_through: 0 });
+        return;
+      case "list_harness_versions":
+        reply({ type: "harness_versions", harnesses: this.rows });
+        return;
+      case "update_harness":
+        this.updates.push(frame.body.harness);
+        this.onUpdate(this);
+        return;
+      default:
+        return;
+    }
+  }
+  close(): void {}
+  drop(): void {
+    this.handlers?.onClose({ code: 1006, reason: "", wasClean: false });
+  }
+}
+
+describe("a request whose answer is lost", () => {
+  it("stops the queue when the connection drops before the acknowledgement, and sends nothing on the next socket", async () => {
+    const sockets: DaemonSocket[] = [];
+    const client = new ReinClient({
+      transportLabel: "mock",
+      topics: ["hosts"],
+      reconnect: { baseMs: 1, jitter: 0, maxAttempts: 4 },
+      transportFactory: () => {
+        // The first socket drops once Codex is sent, before its ack.
+        const socket = new DaemonSocket([row("codex"), row("opencode")], (current) => {
+          if (current === sockets[0]) queueMicrotask(() => current.drop());
+        });
+        sockets.push(socket);
+        return socket;
+      },
+    });
+    remote.machines = [summary("orion")];
+    remote.activeMachineId = null;
+    setSessionOpenerForTests({
+      open: () => {
+        client.start();
+        return clientSession(client);
+      },
+    });
+    release = watchProviders();
+    await ready("orion");
+    const run = updateAllOnMachine("orion");
+    await run;
+    // The next socket came up and the list was read again over it.
+    await until(() => sockets.length >= 2 && machine("orion")?.online === true);
+    await tick();
+    expect(sockets[0]?.updates).toEqual(["codex"]);
+    expect(sockets.slice(1).flatMap((socket) => socket.updates)).toEqual([]);
+    expect(machine("orion")?.results.codex).toMatchObject({ ok: false, interrupted: true });
+    expect(machine("orion")?.results.codex?.message).toBe(i18n.t("settings:harnesses.interrupted"));
+    expect(machine("orion")?.results.opencode?.message).toBe(
+      i18n.t("settings:harnesses.notStarted"),
+    );
+    expect(machine("orion")?.updatingAll).toBe(false);
+    expect(machine("orion")?.queued).toEqual({});
+    release();
+    release = null;
+    client.stop();
+  });
+
+  it("goes on past the daemon's own refusal", async () => {
+    const orion = new FakeHost([row("codex"), row("opencode")]);
+    orion.refuse = "Codex is working on a turn.";
+    account(null, [[summary("orion"), orion]]);
+    release = watchProviders();
+    await ready("orion");
+    const run = updateAllOnMachine("orion");
+    await until(() => orion.updates().length === 2);
+    expect(orion.updates()).toEqual(["codex", "opencode"]);
+    await run;
+  });
+});
+
+describe("Update all harnesses", () => {
+  it("updates the machine in front and every other reachable machine together", async () => {
+    const atlas = new FakeHost([row("codex")]);
+    const orion = new FakeHost([row("claude_code")]);
+    const vega = new FakeHost([row("opencode")]);
+    const viewer = new FakeHost([row("codex")]);
+    viewer.allowed = false;
+    account("atlas", [
+      [summary("atlas"), atlas],
+      [summary("orion"), orion],
+      [summary("vega"), vega],
+      [summary("viewer"), viewer],
+    ]);
+    release = watchProviders();
+    await ready("atlas", "orion", "vega", "viewer");
+    expect(everywherePlan()).toEqual({
+      count: 3,
+      machineIds: ["atlas", "orion", "vega"],
+      checking: false,
+    });
+    const run = updateEverywhere();
+    expect(getFleetProviders().everywhere).toBe(true);
+    await until(() => [atlas, orion, vega].every((host) => host.updates().length === 1));
+    expect(viewer.updates()).toEqual([]);
+    atlas.finish("codex");
+    orion.finish("claude_code");
+    vega.finish("opencode");
+    await run;
+    expect(getFleetProviders().everywhere).toBe(false);
+  });
+
+  it("plans and sends nothing new to a machine turned off while it installs, and still follows that install", async () => {
+    const atlas = new FakeHost([row("codex")]);
+    const orion = new FakeHost([row("codex"), row("opencode")]);
+    account("atlas", [
+      [summary("atlas"), atlas],
+      [summary("orion"), orion],
+    ]);
+    release = watchProviders();
+    await ready("atlas", "orion");
+    void updateMachineHarness("orion", "codex");
+    await until(() => orion.updates().length === 1);
+    // Orion is switched off for the account, and the page syncs.
+    remote.machines = [
+      summary("atlas"),
+      summary("orion", {
+        hosts: [{ id: "h-orion", name: "orion", kind: "host", distro: null, enabled: false }],
+      }),
+    ];
+    syncProviderSessions();
+    expect(everywherePlan()).toEqual({ count: 1, machineIds: ["atlas"], checking: false });
+    const run = updateEverywhere();
+    await until(() => atlas.updates().length === 1);
+    // Neither the fleet batch nor Orion's own Update all adds to it.
+    await updateAllOnMachine("orion");
+    await updateMachineHarness("orion", "opencode");
+    expect(getFleetProviders().machines.orion?.queued).toEqual({});
+    // The install asked before still settles over its listener, and then the
+    // session to a machine that takes no work closes.
+    expect(orion.listening()).toBe(true);
+    orion.finish("codex");
+    atlas.finish("codex");
+    await run;
+    await until(() => orion.closed);
+    expect(orion.updates()).toEqual(["codex"]);
+  });
+
+  it("waits for a slow machine instead of leaving it out", async () => {
+    const atlas = new FakeHost([row("codex")]);
+    const slow = new FakeHost([row("opencode")]);
+    slow.hold = true;
+    account("atlas", [
+      [summary("atlas"), atlas],
+      [summary("slow"), slow],
+    ]);
+    release = watchProviders();
+    await ready("atlas");
+    // The front answered; the relay machine has not yet.
+    expect(everywherePlan()).toMatchObject({ count: 1, checking: true });
+    await updateEverywhere();
+    expect(atlas.updates()).toEqual([]);
+    slow.answer();
+    await ready("slow");
+    expect(everywherePlan()).toEqual({
+      count: 2,
+      machineIds: ["atlas", "slow"],
+      checking: false,
+    });
+  });
+
+  it("stops waiting for a machine that never answers", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    const atlas = new FakeHost([row("codex")]);
+    const stuck = new FakeHost([row("opencode")]);
+    stuck.hold = true;
+    account("atlas", [
+      [summary("atlas"), atlas],
+      [summary("stuck"), stuck],
+    ]);
+    release = watchProviders();
+    await ready("atlas");
+    expect(everywherePlan().checking).toBe(true);
+    vi.advanceTimersByTime(CHECK_LIMIT_MS);
+    expect(machine("stuck")?.phase).toBe("unreachable");
+    expect(everywherePlan()).toEqual({ count: 1, machineIds: ["atlas"], checking: false });
+  });
+
+  it("gives no new work to this desktop's own daemon while its account switch is off", async () => {
+    // Reached over loopback (the app is connected to it), switched off for
+    // the account.
+    const desk = new FakeHost([row("codex")]);
+    const orion = new FakeHost([row("claude_code")]);
+    account(null, [
+      [
+        summary("desk", {
+          hosts: [{ id: "h-desk", name: "desk", kind: "host", distro: null, enabled: false }],
+        }),
+        null,
+      ],
+      [summary("orion"), orion],
+    ]);
+    app.focus = "local";
+    app.daemonMachineId = "desk";
+    app.clients.set("local", desk);
+    release = watchProviders();
+    await ready("desk", "orion");
+    expect(everywherePlan()).toEqual({ count: 1, machineIds: ["orion"], checking: false });
+    await updateAllOnMachine("desk");
+    await updateMachineHarness("desk", "codex");
+    const run = updateEverywhere();
+    await until(() => orion.updates().length === 1);
+    orion.finish("claude_code");
+    await run;
+    expect(desk.updates()).toEqual([]);
+  });
+
+  it("gives work to a front on no account: the desktop's own daemon before it names its machine", async () => {
+    const desk = new FakeHost([row("codex")]);
+    account(null, []);
+    app.focus = "local";
+    app.clients.set("local", desk);
+    release = watchProviders();
+    await ready(THIS_MACHINE);
+    const run = updateAllOnMachine(THIS_MACHINE);
+    await until(() => desk.updates().length === 1);
+    desk.finish("codex");
+    await run;
+    expect(desk.updates()).toEqual(["codex"]);
+  });
+
+  it("leaves the machine in front out while it is offline", async () => {
+    const atlas = new FakeHost([row("codex")]);
+    atlas.status = "offline";
+    account("atlas", [[summary("atlas"), atlas]]);
+    release = watchProviders();
+    await ready("atlas");
+    expect(everywherePlan().count).toBe(0);
+  });
+});

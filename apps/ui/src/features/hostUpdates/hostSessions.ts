@@ -9,13 +9,32 @@
  */
 
 import { pathsFor } from "@/features/remote/active";
-import { remoteDescriptorFor, remoteUsesFixtures } from "@/features/remote/remoteStore";
+import {
+  onAccountTeardown,
+  remoteDescriptorFor,
+  remoteUsesFixtures,
+} from "@/features/remote/remoteStore";
 import { mintRelayUrlFor } from "@/features/remote/session";
 import { machineAdmitted } from "@/features/remote/switchGate";
-import type { ClientRequest, HostUpdateEvent } from "@/gen";
+import type {
+  ClientRequest,
+  HarnessUpdateEvent,
+  HostUpdateEvent,
+  MachineSummary,
+  Topic,
+} from "@/gen";
 import { ReinClient, type ResponseOf } from "@/lib/client/client";
 import { SecureTransport, type SideSessionPurpose, sideSessionKey } from "@/lib/client/secure";
 import type { ConnectionSnapshot, ReadyInfo } from "@/lib/client/types";
+
+/**
+ * What a session to a machine depends on besides the machine: the daemon
+ * behind it and the addresses it is reached on. A probe or a session over
+ * another is stale.
+ */
+export function connectionKey(machine: MachineSummary): string {
+  return [machine.daemon_device_id ?? "", ...machine.addresses].join("|");
+}
 
 /** One machine's daemon, while this app asks it something. */
 export interface HostSession {
@@ -26,6 +45,8 @@ export interface HostSession {
     options?: { timeoutMs?: number },
   ): Promise<ResponseOf<T>>;
   onHostUpdate(listener: (event: HostUpdateEvent) => void): () => void;
+  /** Harness update output on that machine (ADR-138). */
+  onHarnessEvent(listener: (event: HarnessUpdateEvent) => void): () => void;
   /** Every later handshake, after the daemon restarted. */
   onReady(listener: (info: ReadyInfo) => void): () => void;
   onStatus(listener: (snapshot: ConnectionSnapshot) => void): () => void;
@@ -63,6 +84,7 @@ export function clientSession(client: ReinClient): HostSession {
     },
     request: (body, options) => client.request(body, options),
     onHostUpdate: (listener) => client.onHostUpdateEvent(listener),
+    onHarnessEvent: (listener) => client.onHarnessEvent(listener),
     onReady: (listener) => client.onReady(listener),
     onStatus: (listener) => client.onStatus(listener),
     close() {
@@ -71,6 +93,61 @@ export function clientSession(client: ReinClient): HostSession {
     },
   };
 }
+
+/** What a side session subscribes to: its machine's updates and harnesses. */
+export const SIDE_SESSION_TOPICS: Topic[] = ["hosts"];
+
+/**
+ * The app's own connection to the machine in front, borrowed for one
+ * controller (ADR-138). Its requests and frames are that client's; closing
+ * it drops only the listeners added through it, never the connection.
+ */
+export function borrowedSession(client: ReinClient): HostSession {
+  const stops = new Set<() => void>();
+  const keep = (stop: () => void) => {
+    stops.add(stop);
+    return () => {
+      stop();
+      stops.delete(stop);
+    };
+  };
+  return {
+    ready(timeoutMs) {
+      return new Promise((resolve, reject) => {
+        const timer = setTimeout(() => {
+          stop();
+          reject(new Error("timeout"));
+        }, timeoutMs);
+        const stop = keep(
+          client.onReady((info) => {
+            clearTimeout(timer);
+            stop();
+            resolve(info);
+          }),
+        );
+      });
+    },
+    request: (body, options) => client.request(body, options),
+    onHostUpdate: (listener) => keep(client.onHostUpdateEvent(listener)),
+    onHarnessEvent: (listener) => keep(client.onHarnessEvent(listener)),
+    onReady: (listener) => keep(client.onReady(listener)),
+    onStatus: (listener) => keep(client.onStatus(listener)),
+    close() {
+      for (const stop of [...stops]) stop();
+      stops.clear();
+    },
+  };
+}
+
+/** Every side session open now, so leaving the account closes them all. */
+const openSessions = new Set<HostSession>();
+
+/** Closes every side session, whatever it was for (sign-out, ADR-138). */
+export function closeSideSessions(): void {
+  for (const session of [...openSessions]) session.close();
+}
+
+onAccountTeardown(closeSideSessions);
 
 /** Real machines: a new encrypted client per session. */
 export const liveSessions: HostSessionOpener = {
@@ -81,6 +158,10 @@ export const liveSessions: HostSessionOpener = {
       token: null,
       transportLabel: "encrypted",
       requestTimeoutMs: 15_000,
+      // Probes, updates and harness lists read hellos, replies and the
+      // `hosts` frames (update progress, harness output); none of that
+      // machine's thread traffic needs to cross the relay (ADR-138).
+      topics: SIDE_SESSION_TOPICS,
       // A restart can take a minute (a silent desktop install, a service's
       // restart delay); keep trying at a steady pace through it.
       reconnect: { baseMs: 1_000, maxMs: 4_000, jitter: 0.2, maxAttempts: 90 },
@@ -103,7 +184,16 @@ export const liveSessions: HostSessionOpener = {
         }),
     });
     client.start();
-    return clientSession(client);
+    const inner = clientSession(client);
+    const session: HostSession = {
+      ...inner,
+      close() {
+        openSessions.delete(session);
+        inner.close();
+      },
+    };
+    openSessions.add(session);
+    return session;
   },
 };
 

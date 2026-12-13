@@ -899,6 +899,7 @@
   "harnesses": {
     "title": "Harnesses",
     "lead": "Las CLI de agentes que rein ejecuta en este host. Las versiones más recientes vienen del registro de npm y se comprueban cada pocas horas.",
+    "leadMachines": "Las CLI de agentes que rein ejecuta en cada una de tus máquinas. Las versiones más recientes vienen del registro de npm y se comprueban cada pocas horas.",
     "cliVersions": "Versiones de las CLI",
     "checkAgain": "Volver a comprobar",
     "status": {
@@ -925,8 +926,36 @@
     "logLead": "Salida de la última actualización.",
     "logEmpty": "Todavía no hay salida.",
     "failed": "Fallido",
+    "interrupted": "Se perdió el seguimiento de esta actualización al caerse la conexión. Vuelve a comprobar para ver cómo terminó.",
+    "queued": "Esperando a que termine la actualización anterior.",
+    "notStarted": "No se inició: la conexión se cayó antes de su turno. Vuelve a actualizarlo cuando la máquina esté de vuelta.",
+    "notStartedSkipped": "No se inició: antes de su turno, esta máquina dejó de aceptar actualizaciones desde este dispositivo.",
+    "timedOut": "No hay noticias de esta actualización en 17 minutos. Vuelve a comprobar para ver cómo terminó.",
+    "timedOutRest": "No se inició: la actualización anterior no terminó a tiempo. Vuelve a actualizarlo después de comprobar.",
+    "machines": {
+      "connected": "Conectada",
+      "connectedMachine": "la máquina conectada",
+      "every": "Todas las máquinas",
+      "checking": "Comprobando cada máquina…",
+      "everyUpdates_one": "{{count, number}} actualización de harness en {{machines}}.",
+      "everyUpdates_many": "{{count, number}} actualizaciones de harnesses en {{machines}}.",
+      "everyUpdates_other": "{{count, number}} actualizaciones de harnesses en {{machines}}.",
+      "everyCurrent": "No hay nada que rein pueda actualizar en las máquinas a las que llega.",
+      "updateEverywhere": "Actualizar todos los harnesses",
+      "unreachable": "No se pudo conectar con esta máquina.",
+      "needsAdmin": "Este dispositivo puede leer las versiones de {{name}}, pero no actualizarlas. Para actualizar se necesita acceso de administrador allí.",
+      "needsAdminHere": "Este dispositivo puede ver las versiones aquí, pero no actualizarlas. Para actualizar se necesita acceso de administrador en esta máquina.",
+      "stale": "No se pudieron volver a leer las versiones: {{error}}",
+      "skip": {
+        "removed": "Quitada en este dispositivo. Vuelve a añadirla en Ajustes → Hosts y dispositivos para ver sus harnesses.",
+        "turnedOff": "Desactivada en esta cuenta.",
+        "offline": "Sin conexión. Sus harnesses aparecerán aquí cuando vuelva.",
+        "notPaired": "Este dispositivo no está emparejado con esta máquina, así que no puede leer sus harnesses."
+      }
+    },
     "acp": {
       "title": "Agentes ACP locales",
+      "titleOn": "Agentes ACP locales en {{name}}",
       "addButton": "Añadir agente ACP",
       "hint": "Cualquier comando que hable Agent Client Protocol por stdio. rein lo lanza con los argumentos que escribas, literalmente y sin shell. Se ejecuta con los privilegios de este equipo; instálalo, inicia sesión y actualízalo tú.",
       "empty": "Aún no hay agentes ACP locales.",
@@ -1540,11 +1569,15 @@
     "behind_one": "{{count, number}} máquina ejecuta un rein anterior a {{version}}.",
     "behind_many": "{{count, number}} máquinas ejecutan un rein anterior a {{version}}.",
     "behind_other": "{{count, number}} máquinas ejecutan un rein anterior a {{version}}.",
+    "behindMixed_one": "{{count, number}} máquina ejecuta un rein anterior a su versión más reciente.",
+    "behindMixed_many": "{{count, number}} máquinas ejecutan un rein anterior a su versión más reciente.",
+    "behindMixed_other": "{{count, number}} máquinas ejecutan un rein anterior a su versión más reciente.",
     "current": "Todas las máquinas accesibles desde aquí ejecutan {{version}} o una versión posterior.",
     "none": "Aquí aparecen las máquinas de tu cuenta de rein-connect.",
     "thisAppLast": "Esta app se actualiza al final, porque se reinicia.",
     "checkingMachines": "Comprobando tus máquinas",
     "skip": {
+      "removed": "Quitada en este dispositivo",
       "offline": "Sin conexión",
       "turnedOff": "Desactivada",
       "noPermission": "Sin permiso",
@@ -1583,14 +1616,14 @@
       "cancelled": "cancelada"
     },
     "confirmTitle": "¿Detener el trabajo en curso?",
-    "confirmBody": "Al actualizar se reinicia rein en {{machines}}, y los turnos en curso allí se detienen.",
+    "confirmBody": "Al actualizar se reinicia rein en {{machines}}, y los turnos y las instalaciones de harnesses en curso allí se detienen.",
     "confirmMachine_one": "{{name}} ({{count, number}} en curso)",
     "confirmMachine_many": "{{name}} ({{count, number}} en curso)",
     "confirmMachine_other": "{{name}} ({{count, number}} en curso)",
     "confirmMachineUnknown": "{{name}}",
     "confirmAction": "Actualizar y reiniciar",
     "confirmTitleContinue": "¿Actualizar y reiniciar?",
-    "confirmBodyContinue": "Al actualizar se reinicia rein en {{machines}}. Los turnos en ejecución se pausan. Cuando vuelva, la mayoría continúa sola; el resto espera a que pulses Continuar."
+    "confirmBodyContinue": "Al actualizar se reinicia rein en {{machines}}. Los turnos en ejecución se pausan y las instalaciones de harnesses en curso se detienen. Cuando vuelva, la mayoría continúa sola; el resto espera a que pulses Continuar."
   },
   "threadRows": {
     "title": "Filas de hilos",

@@ -1795,9 +1795,10 @@ export function remoteSessionKey(machineId: string): string {
 
 /**
  * The short-lived sessions this device opens to a machine beside the app's
- * own (ADR-095): a probe of its version, and an update it follows.
+ * own (ADR-095): a probe of its version, an update it follows, and its
+ * providers while Settings → Providers is open (ADR-138).
  */
-export const SIDE_SESSION_PURPOSES = ["probe", "update"] as const;
+export const SIDE_SESSION_PURPOSES = ["probe", "update", "providers"] as const;
 export type SideSessionPurpose = (typeof SIDE_SESSION_PURPOSES)[number];
 
 /**

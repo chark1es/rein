@@ -879,6 +879,7 @@
   "harnesses": {
     "title": "Harness",
     "lead": "rein がこのホストで実行するエージェント CLI です。最新バージョンは npm レジストリから取得し、数時間ごとに確認します。",
+    "leadMachines": "rein が各マシンで実行するエージェント CLI です。最新バージョンは npm レジストリから取得し、数時間ごとに確認します。",
     "cliVersions": "CLI のバージョン",
     "checkAgain": "再確認",
     "status": {
@@ -905,8 +906,34 @@
     "logLead": "直近のアップデートの出力です。",
     "logEmpty": "まだ出力はありません。",
     "failed": "失敗",
+    "interrupted": "接続が切れたため、この更新を追跡できませんでした。もう一度確認して結果を見てください。",
+    "queued": "前の更新が終わるのを待っています。",
+    "notStarted": "開始されませんでした。順番が来る前に接続が切れました。マシンが戻ったら、もう一度更新してください。",
+    "notStartedSkipped": "開始されませんでした。順番が来る前に、このマシンはこのデバイスからの更新を受け付けなくなりました。",
+    "timedOut": "17 分間、この更新から応答がありません。もう一度確認して結果を見てください。",
+    "timedOutRest": "開始されませんでした。前の更新が時間内に終わりませんでした。確認してから、もう一度更新してください。",
+    "machines": {
+      "connected": "接続中",
+      "connectedMachine": "接続中のマシン",
+      "every": "すべてのマシン",
+      "checking": "各マシンを確認しています…",
+      "everyUpdates_other": "{{machines}} に {{count, number}} 件の Harness 更新があります。",
+      "everyCurrent": "rein が接続できるマシンに更新できるものはありません。",
+      "updateEverywhere": "すべての Harness を更新",
+      "unreachable": "このマシンに接続できませんでした。",
+      "needsAdmin": "このデバイスは {{name}} のバージョンを読み取れますが、更新はできません。更新にはそのマシンの管理者アクセスが必要です。",
+      "needsAdminHere": "このデバイスはここでバージョンを確認できますが、更新はできません。更新にはこのマシンの管理者権限が必要です。",
+      "stale": "バージョンを再取得できませんでした: {{error}}",
+      "skip": {
+        "removed": "このデバイスで削除済みです。Harness を見るには「設定 → ホストとデバイス」で元に戻してください。",
+        "turnedOff": "このアカウントでオフになっています。",
+        "offline": "オフラインです。戻ると Harness がここに表示されます。",
+        "notPaired": "このデバイスはこのマシンとペアリングされていないため、Harness を読み取れません。"
+      }
+    },
     "acp": {
       "title": "ローカル ACP エージェント",
+      "titleOn": "{{name}} のローカル ACP エージェント",
       "addButton": "ACP エージェントを追加",
       "hint": "stdio で Agent Client Protocol を話すコマンドなら何でも使えます。rein は入力した引数をそのまま使い、シェルを介さずに起動します。このコンピューターの権限で実行されます。インストール、サインイン、アップデートはご自身で行ってください。",
       "empty": "ローカル ACP エージェントはまだありません。",
@@ -1494,11 +1521,13 @@
     "updateAll": "すべてアップデート",
     "otherMachines": "ほかのマシン",
     "behind_other": "{{count, number}} 台のマシンが {{version}} より古い rein を実行しています。",
+    "behindMixed_other": "{{count, number}} 台のマシンが最新リリースより古い rein を実行しています。",
     "current": "ここから接続できるマシンはすべて {{version}} 以降を実行しています。",
     "none": "rein-connect アカウントのマシンがここに表示されます。",
     "thisAppLast": "このアプリは再起動するため、最後にアップデートされます。",
     "checkingMachines": "マシンを確認しています",
     "skip": {
+      "removed": "このデバイスで削除済み",
       "offline": "オフライン",
       "turnedOff": "オフ",
       "noPermission": "権限がありません",
@@ -1537,12 +1566,12 @@
       "cancelled": "キャンセルされました"
     },
     "confirmTitle": "実行中の作業を停止しますか？",
-    "confirmBody": "アップデートすると {{machines}} の rein が再起動し、実行中のターンは停止します。",
+    "confirmBody": "アップデートすると {{machines}} の rein が再起動し、実行中のターンと Harness のインストールは停止します。",
     "confirmMachine_other": "{{name}}（{{count, number}} 件実行中）",
     "confirmMachineUnknown": "{{name}}",
     "confirmAction": "アップデートして再起動",
     "confirmTitleContinue": "アップデートして再起動しますか？",
-    "confirmBodyContinue": "アップデートすると {{machines}} の rein が再起動します。実行中のターンは一時停止します。戻ったあと、ほとんどは自動で続行し、残りは「続行」を押すまで待機します。"
+    "confirmBodyContinue": "アップデートすると {{machines}} の rein が再起動します。実行中のターンは一時停止し、実行中の Harness のインストールは停止します。戻ったあと、ほとんどは自動で続行し、残りは「続行」を押すまで待機します。"
   },
   "threadRows": {
     "title": "スレッドの行",

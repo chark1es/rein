@@ -1505,7 +1505,8 @@ first authenticated record arrives, and `path_timeout_ms` after that.
 
 ## ADR-043: App updates live in the shell; harness updates live in the daemon
 
-**Status:** Accepted
+**Status:** Accepted. Amended by [ADR-138](#adr-138-each-machine-reports-its-own-newest-release-and-settings--harnesses-updates-every-machines-harnesses) (Settings → Harnesses updates every machine's
+harnesses, and the shell tells its daemon which newer release it knows of).
 
 Two things called "update" have different owners. The **desktop app** is replaced by the Tauri
 updater, so the shell owns the check, the four-hour timer, the download, stopping the daemon and the
@@ -5911,7 +5912,8 @@ existing list and `GetThread` paging already bound it).
 
 ## ADR-095: Desktop updates install silently, and any rein can update other machines
 
-**Status:** Accepted
+**Status:** Accepted. Amended by [ADR-138](#adr-138-each-machine-reports-its-own-newest-release-and-settings--harnesses-updates-every-machines-harnesses) (each machine reports its own newest
+release and is held to it, not only to this app's).
 
 Two problems, one feature. On Windows every desktop update showed the stock NSIS installer window,
 because the updater ran in `passive` mode (`/P`). And a person with rein on several machines had
@@ -10069,3 +10071,258 @@ depend on it.
   of it, and never moves while the button is held), a finger drag the system cancels, such as
   an edge swipe (the window stays where the finger last moved it), and a pen drag on the top
   row (the window moves, once per press).
+
+## ADR-138: Each machine reports its own newest release, and Settings → Harnesses updates every machine's harnesses
+
+**Status:** Accepted (2026-12-13). Amends ADR-095 and ADR-043.
+
+**Problem.** "On mobile I should have the ability to update the providers and update the app
+remotely." Two gaps stood in the way:
+
+1. **Remote rein updates compared machines with the wrong release.** ADR-095 held every machine to
+   `targetVersion()`: the newest of this app's own version and what this app's updater had found.
+   The phone and the web have no updater, so their target was their own version. A machine was
+   "behind" only when the phone was newer than it, and phone builds lag the desktop's. A phone on
+   2.5 never offered to update a desktop from 2.5 to 2.6, which is the normal case.
+2. **Harness updates reached only the machine on screen.** ADR-043 put harness updates in the
+   daemon and Settings → Harnesses talked to the connected machine only. Updating Codex on three
+   machines meant switching to each of them in turn.
+
+### Decision
+
+**Each machine says which release its own update would install.** `SelfUpdate` in `Hello` gains
+`available_version` (additive: `#[serde(default)]`, left out when empty, optional in TypeScript).
+It is set only when that release is newer than the running daemon. Where it comes from:
+
+- **A standalone `reind`** asks the same feed its update installs from (`Releases::latest`, the
+  configured repository, target and signing key) through a cache, `host_update::availability`:
+  - one check 30 s after startup, because a restart is when the running version changes;
+  - then only on demand: a `Hello` that finds the answer older than **six hours** starts one
+    check in the background and reports what is known now. The next probe (the UI probes every
+    minute while its list is open) sees the new answer. No connection ever waits for the feed and
+    connections add no requests: a phone opening and closing Settings all afternoon costs the
+    feed four requests at most, and a machine nobody looks at asks once per start;
+  - a failed check keeps the last answer and is retried after **30 minutes**, so an offline
+    machine asks at most twice an hour;
+  - a preparation's own read of the feed refreshes it too.
+
+  Six hours is the order of the release cadence and of the desktop app's four-hour check; a
+  person who wants it sooner sees it after the next daemon start or a preparation. A daemon that
+  cannot update itself from here (started by hand, an old service) still reports it, so the UI
+  can say "Update on that machine"; a build with no release source never checks.
+
+  Only a release this machine can install counts. `update::install_assets` checks the release's
+  metadata for this target's archive, `SHA256SUMS` and `SHA256SUMS.sig`; the cached check, a
+  preparation and `reind update` all use it, so a tag still uploading, or one without a build for
+  this platform, is never advertised, and a preparation fails before it downloads anything.
+- **A desktop-hosted daemon** asks nothing itself. The app's updater already checks its feed
+  15 s after launch and every four hours (ADR-043); the shell says what it found over the control
+  channel (ADR-095): `available_version` in its `hello`, then an `available` line whenever the
+  newest of the offered and the downloaded version changes. An older daemon ignores the field and
+  drops the line; an older app sends neither, and the daemon reports nothing. With the app's
+  automatic check turned off nothing is reported either, which is the person's choice.
+  A remote preparation installs only the release the desktop advertises: when a newer release
+  than the downloaded one is offered (its download failed), it downloads that one again within
+  the existing three-download limit and otherwise fails with "did not download", never reporting
+  the older download ready. When that download can't start yet (a later failed check cleared the
+  download error), it waits for a check or download in flight or checks again within the
+  two-check limit, then fails. The older installer stays for a local "Restart to update".
+
+**A release found later reaches clients that are already connected.** Whenever what a machine
+offers changes (its cached check ends, a preparation reads the feed, the desktop app says so, the
+app goes away), the daemon sends `host_update_available { available_version }` on the `hosts`
+topic. It is not replayed; a reconnect's `Hello` says the same. Older clients ignore a frame kind
+they do not know (the UI's dispatch falls through, and no Rust client outside the daemon reads
+`ServerFrame`). The app keeps each connected computer's `selfUpdate` current from it, front and
+background alike, so the machine in use offers a release its daemon found after the phone
+connected. A push that arrives between a `Hello` and the ready it leads to (while the client
+subscribes and the gap replays) is not heard on its own: the client folds the latest one,
+withdrawal included, into that handshake's ready before any listener hears it, so the hello the
+app reads on a first connect or a reconnect already carries it, and the older hello never
+overrides it. A forced refresh of the machines list also probes the machine in use, for an older
+daemon that pushes nothing. Every answer carries when this app heard it (the hello and each push
+stamp `selfUpdateAt`; each successful probe its own time), and the most recent answer about the
+same running version wins, an explicit "nothing to offer" included, never simply the highest
+version: a release withdrawn after a probe (a pulled tag, a desktop app that quit) stops being
+offered. A side probe that fails says nothing about the machine in use while the app's own
+connection to it answers, so a timed-out refresh never hides it. A run that ends "up to date"
+stops offering whatever the machine reported before.
+
+**The UI holds each machine to its own target.** `machineTarget(machine, appTarget)` is the newest
+of this app's target (as before) and the machine's `available_version`. The version cell's Update
+and Retry, Update all, the summary on About and the phone's Machines card all use it; "didNotApply"
+compares the machine's own target. An older daemon that reports nothing keeps today's behaviour.
+When the machines that are behind share one target the summary names it ("2 machines run an older
+rein than 2.6.0"); otherwise it says they run an older rein than their newest release.
+
+**Settings → Harnesses lists every machine on the account.** The machine in front comes first
+with its full page (setup, ACP agents, as before), titled with its name and "Connected" when there
+are others. Every other machine gets a group of its own. Which machine is in front comes from the
+app's front connection: a `machine:<id>` focus names it, and a desktop's own daemon over loopback
+(`local`) names itself in its hello, so a signed-in desktop lists its own machine once and never
+updates it twice.
+
+**One controller per machine.** `fleetHarnessStore` keeps one controller per machine, keyed by its
+machine id (`@this` for a front that is on no account). The controller owns that machine's
+connection, its `HarnessEvent` listener (per client, `ReinClient.onHarnessEvent`, because the
+shared frame bus drops frames from a computer that is not in front, ADR-115), its list and its
+install queue. Nothing in a run looks up "the current client" later:
+
+- **The machine in front borrows the app's client**, bound when its controller starts
+  (`borrowedSession`: requests and listeners on that client; closing drops only its listeners).
+  Switching machines keeps that client connected in the background (ADR-115), so a run started
+  there goes on over it to its end, and another machine's events never move its queue. When the
+  client stops being that machine's connection (the connection is rebuilt, the machine is
+  removed, sign-out), the controller ends: the rows that were updating say this app lost track of
+  them, and the queue stops. We chose this over moving the run to a side session: the update
+  itself runs on the daemon either way, and a new session cannot know whether the install it
+  missed has finished.
+- **Every other reachable machine** gets a side session through the ADR-095 opener, with a
+  side-session purpose `providers` (its own resume ticket, forgotten at sign-out like the
+  others). Side sessions subscribe to the `hosts` topic only (`ReinClient` `topics`), which
+  carries update progress and harness output, so no thread traffic crosses the relay for them;
+  probe and update sessions do the same.
+- A busy controller always runs to its end, whatever changes meanwhile: a machine that comes to
+  the front while its side session updates keeps that session until the queue ends, and only
+  then gets the borrowed one.
+
+**One cleanup path.** Every way a run ends (a finish, a refusal, a failure, the end of an Update
+all, an interruption by a reconnect or a connection that stopped) goes through `releaseIfIdle`, which closes a controller that is idle and
+that no page needs, or whose machine now wants the other kind of connection; an open page then
+starts the right one. Closing the page closes idle controllers; busy ones close once their run
+ends. A side session still waiting for its opener (which loads lazily) is numbered; the last page
+leaving cancels every waiting open, an open whose number is gone stops, and the next mount starts
+afresh, so a page that mounts, unmounts and mounts again at once (React StrictMode in
+development) opens every machine. Leaving the account (sign-out or account deletion) runs `onAccountTeardown` hooks before the
+app reconnects: every controller's queue stops and every side session closes (`closeSideSessions`
+covers probe and update sessions too), whether or not a page is open.
+
+**Reconnects.** Every handshake re-reads `SelfUpdate.allowed`; every reconnect also re-reads the
+list. Output streamed while the connection was down is lost, so rows that were updating are
+settled as interrupted ("Lost track of this update…", not "Failed") instead of spinning, and an
+Update all stops rather than start the next install on a guess; the harnesses still waiting say
+they were not started. A connection that stops retrying (`offline`: stopped, refused for good, or
+waiting for a sign-in) settles its rows the same way. A side session then closes, and its machine
+shows "Couldn't reach this machine" with Retry above the rows it last read, so how each update
+ended stays visible; Retry opens a new session and keeps those results. A row follows its connection's
+status, so Update now is off while it reconnects.
+
+**A request without an answer is not a refusal.** Only the daemon's own refusal of
+`update_harness` shows on the row and lets the queue go on to the next harness. When the request
+went out but its acknowledgement was lost (the connection dropped, or it timed out), the install
+may be running there, so the queue stops at once: the row says this app lost track of it and a
+late `finished` still settles it, and the harnesses still waiting say they were not started.
+Nothing more is sent on the next connection, which would otherwise start a second install after
+the page said the batch stopped.
+
+- **One eligibility rule decides which other machines get new work**
+  (`features/remote/machineReach.ts`): removed on this device, turned off, offline, or not
+  reachable by this device are skipped, and the group says why. A machine removed on this device
+  (`removedMachines.ts`, docs/computers.md) stays listed with "Removed on this device" and takes
+  nothing new until Add back, whatever its trust and even when a probe of it is cached; Settings
+  → Harnesses and both update pages follow removals, compared codes, links and devices as they
+  change (`useReachInputs`), not only the next change of the machine list. Reachable uses the same trust and link rules as the computers
+  this device keeps connected (`machineSync.ts`, ADR-097, ADR-115): rein-connect must not refuse
+  the link, and either the account vouches for the machine's daemon key (`account_trusted`) or
+  this device compared its code. A linked machine the account vouches for counts even with no
+  pairing record on this device. The same function feeds the harness controllers, the
+  remote-update probe list, the fleet's `paired` flag, Update all harnesses' count and its
+  dispatch, and a machine's own Update now and Update all: a machine switched off or gone offline
+  while the page is open takes nothing new, while an install already asked of it keeps its
+  listener until its `finished`. A machine's queue asks the same rule again before it sends each
+  next install, page open or not: one removed or switched off mid-run sends nothing more, its
+  waiting rows say they were not started, the versions are not read again unless something still
+  shows them, and the session closes once the install already sent ends. The machine in front follows the same rule through `frontSkip`:
+  the app is connected to it, so the relay's online flag and the trust rule do not apply, but a
+  front switched off for the account (a signed-in desktop still reaches its own daemon over
+  loopback) or removed here offers no Update now or Update all, says why in its group, and counts
+  for nothing in Update all harnesses. A front on no account (a direct pairing, or the desktop's
+  own daemon before its hello names its machine) cannot be switched off and takes work. Whether this device may install there is still the admin scope
+  the machine's own handshake reports; a read-only device sees the versions.
+- **A side failure belongs to that side connection.** A side session that could not be reached
+  marks its machine "Couldn't reach this machine" for that machine over that connection only. The
+  machine coming to the front starts its borrowed controller at once, and the same machine
+  listed with other addresses is asked again. The front's Check again is always offered; on a
+  machine with no controller it tries again. Retry keeps the rows the machine last read on the
+  page until it answers. A machine that answered with an error shows its message.
+- Updating needs the admin scope, as before. The connection's `Hello` says whether it holds it
+  (`SelfUpdate.allowed`), on the machine in front as on the others; without it the group says
+  this device can read versions there but not update them, and offers no Update buttons, only the
+  manual command, and that machine counts for nothing in Update all harnesses. An older daemon
+  that does not say is asked, and its refusal shows on the row.
+- **One install queue per machine.** Update now, that machine's **Update all** and **Update all
+  harnesses** all add to its controller's one first-in, first-out queue, which runs one harness
+  at a time. The queue leaves out a harness already waiting or running, and skips one that has
+  finished (heard from any device) or is up to date by the time its turn comes, after the list
+  read following the previous finish. A waiting row says so. Different machines run side by side:
+  **Update all harnesses** runs every reachable machine at once, the one in front included. It
+  waits until every machine has read its first list, failed, or run out of time (30 s), and says
+  it is checking meanwhile, so a slow relay machine is never left out of the count.
+- **The daemon runs one package-manager install at a time**, whichever devices ask. We chose
+  queueing over refusing with a "busy" reason: a refusal would push the wait onto every client,
+  and two devices (or one after a reconnect) would race to retry. `start_update` still refuses at
+  once what can never run (not installed, a turn in progress, a manual install); anything else is
+  accepted and waits for the machine's one install slot (a fair lock, so in the order asked),
+  with a line in its log saying it waits. A turn that started while it waited fails it when its
+  turn comes. A request for a harness already running or waiting **joins** it: the daemon
+  answers `ack`, and its one `finished` answers both. Every refusal check runs before a harness
+  is marked running, and the install is spawned in the same step, so a request only ever joins
+  an install that was admitted, and every admitted install ends with a `finished`. An older
+  daemon refuses that case as "already updating"; the UI treats that refusal as still running
+  and waits for `finished`, never as done.
+- **A run that cannot finish always settles.** The daemon gives one install **15 minutes**
+  (`INSTALL_TIMEOUT`, generous because a slow network takes minutes); past it the install's whole
+  process tree is killed (its process group, or its job object on Windows), its `finished` says
+  rein stopped it, and the machine's install slot goes to the next one, so a hung `npm i -g`
+  cannot block every later update there. The UI waits **17 minutes** for one install's
+  `finished`, longer than the daemon's limit, so an install that ends within 15 minutes is never
+  called timed out here and a hung one shows the daemon's own "rein stopped it" (a UI test reads
+  `INSTALL_TIMEOUT` from the daemon's source and keeps the two in that order). We chose one longer
+  wait over restarting the wait on each output line: a quiet install (npm often prints nothing
+  for minutes) would look the same either way, and one number is easier to keep in step with the
+  daemon's. The UI's wait is still needed for daemons older than that limit and for a lost
+  connection that keeps retrying: past it the row says there was no word from it and offers
+  Check again, the rest of that machine's queue says it was not started, the Update all ends,
+  and `releaseIfIdle` closes the connection when no page needs it. A `finished` heard later still
+  settles the row.
+- **rein's own update waits for a harness install.** A restart kills an install's whole process
+  tree, which can leave a global package half-written. The commit step of a remote rein update
+  (`HostUpdateService::commit`) counts the installs running or waiting for the install slot
+  (`RestartWork`) together with the running turns, and refuses with the same `active_turns`
+  answer, so the UI asks whether to stop that work exactly as it does for turns, and a yes goes
+  ahead. Installs count even where turns continue after a restart (ADR-117): an install never
+  continues.
+
+The rows are the same component for every machine (`HarnessRow` with a `RowSource`), so a remote
+machine's row reads, opens its update and shows its log exactly like the connected one's.
+
+**ACP agents belong to the client they came from.** The page now names the machine above the
+ACP agents ("Local ACP agents on atlas"), so the list must be that machine's. The harness store
+keeps the client the list came from (`agentsSource`); edits, removals, the edit form's read and
+probes go to that client. When another computer comes to the front the list and its probes are
+cleared and read again from the new one, a late reply from the last one is dropped, and an open
+editor closes, so Remove can never reach a machine other than the one whose agent it shows.
+
+**Every view and plan reads the controller's own list.** The machine in front's group, its Update
+all, Update all harnesses and the summary all read that machine's controller entry; Check again
+goes through the controller. The front's controller reads through the app's own list (the
+sidebar counts it too) and follows every read of it whose answer came from the client it
+borrowed (`HarnessState.source`), whoever started it, so a refresh elsewhere that reveals an
+update enables both batch actions here. A finished update on the front is read back once, by its
+controller; the app's list does not read it a second time while a controller follows it. The
+page is the same at phone width; the existing group heading and row styles already wrap there.
+
+### Consequences
+
+- A phone on an older store build can update a desktop or server to the newest release, which was
+  the point. It still cannot update its own native shell; interface updates stay OTA (ADR-120).
+- A standalone daemon now reads its release feed without being asked to update: once per start
+  and at most every six hours while someone looks at it. It is the same unauthenticated GitHub
+  API read `reind update` makes.
+- The desktop control channel gains one message kind; both sides tolerate the other being older.
+- Settings → Harnesses opens one relay session per other online machine while it is open,
+  subscribed to that machine's `hosts` topic only.
+- The daemon sends one more transient frame kind, `host_update_available`, on `hosts`.
+- The demo's mock machines answer harness requests (`mockSessions.ts`), so the page shows every
+  state without a daemon. The plain mock daemon names its machine (the mock account's atlas) in
+  its hello, so the mock account lists atlas once.

@@ -10,12 +10,9 @@
  */
 
 import { useSyncExternalStore } from "react";
-import {
-  getRemoteState,
-  machineVerified,
-  remoteUsesFixtures,
-  shellKind,
-} from "@/features/remote/remoteStore";
+import { machineSkip, machineTrustedNow } from "@/features/remote/machineReach";
+import { getRemoteState, remoteUsesFixtures, shellKind } from "@/features/remote/remoteStore";
+import { isRemovedHere } from "@/features/remote/removedMachines";
 import { readyVersion } from "@/features/updates/appUpdateLogic";
 import {
   getAppUpdateView,
@@ -27,7 +24,7 @@ import { CLIENT_VERSION, ReinClient } from "@/lib/client/client";
 import { DEFAULT_WS_URL, readBootConfig } from "@/lib/client/config";
 import { machineEnabled } from "@/lib/host-switch";
 import { getState as getAppState } from "@/lib/store/appStore";
-import { type HostSession, sessionOpener } from "./hostSessions";
+import { connectionKey, type HostSession, sessionOpener } from "./hostSessions";
 import {
   collectUpdateTargets,
   type FleetMachine,
@@ -58,7 +55,8 @@ const DISMISS_MS = 6_000;
 /** How long this app's loopback daemon has to say which machine it is. */
 const LOOPBACK_TIMEOUT_MS = 8_000;
 
-type Probe = { version: string; selfUpdate: SelfUpdate | null };
+/** What a machine's daemon said, and when this app heard it. */
+type Probe = { version: string; selfUpdate: SelfUpdate | null; at: number };
 
 /** When a machine was probed, and over which connection. */
 type Freshness = { at: number; key: string };
@@ -217,7 +215,7 @@ export function resolveThisAppsMachine(): Promise<string | null> {
           localMachine: hello.machineId,
           probes: {
             ...state.probes,
-            [hello.machineId]: { version: hello.version, selfUpdate: null },
+            [hello.machineId]: { version: hello.version, selfUpdate: null, at: Date.now() },
           },
         });
       } else {
@@ -243,14 +241,45 @@ export function targetVersion(): string {
   ]);
 }
 
+/** `selfUpdate` offering `version`, or nothing newer when it is null. */
+function withAvailable(selfUpdate: SelfUpdate, version: string | null): SelfUpdate {
+  const { available_version: _before, ...rest } = selfUpdate;
+  return version ? { ...rest, available_version: version } : rest;
+}
+
+/** Whether the app's own connection to `machineId` answers now: it is the machine in use. */
+function heldByApp(machineId: string, active: string | null): boolean {
+  return machineId === active && getAppState().connection.status === "online";
+}
+
+/**
+ * What a machine said last. The machine in use answers through the app's own
+ * connection, whose hello the daemon keeps current with each release it
+ * finds later (ADR-138). A forced refresh probes it too: an older daemon that
+ * pushes nothing is read again that way. Every answer carries when it was
+ * heard, and the most recent one about the same running version wins, an
+ * explicit "nothing to offer" included, not the highest version.
+ */
 function probeFor(machineId: string, active: string | null): Probe | null {
+  const probed = state.probes[machineId] ?? null;
   if (machineId === active) {
     const app = getAppState();
     if (app.connection.status === "online" && app.serverVersion) {
-      return { version: app.serverVersion, selfUpdate: app.selfUpdate };
+      const at = app.selfUpdateAt ?? 0;
+      const probeWins = probed !== null && probed.version === app.serverVersion && probed.at > at;
+      const own = app.selfUpdate?.available_version ?? null;
+      const available = probeWins ? (probed.selfUpdate?.available_version ?? null) : own;
+      return {
+        version: app.serverVersion,
+        selfUpdate:
+          app.selfUpdate && available !== own
+            ? withAvailable(app.selfUpdate, available)
+            : app.selfUpdate,
+        at: probeWins ? probed.at : at,
+      };
     }
   }
-  return state.probes[machineId] ?? null;
+  return probed;
 }
 
 /** Every machine on the account, as `collectUpdateTargets` reads them. */
@@ -263,11 +292,16 @@ export function fleet(machines: ReadonlyArray<MachineSummary>): FleetMachine[] {
     name: machine.name,
     online: machine.id === active ? getAppState().connection.status === "online" : machine.online,
     turnedOff: !machineEnabled(machine),
-    paired: machine.id === active || machineVerified(getRemoteState(), machine.id) !== "no",
+    removed: isRemovedHere(machine.id),
+    // The account's trust and link rules (`machineReach.ts`); the machine in
+    // use is reached already.
+    paired: machine.id === active || machineTrustedNow(machine),
     hostedByThisApp: local !== null && machine.id === local,
     thisAppUnknown: unknown,
     probe: probeFor(machine.id, active),
-    unreachable: state.unreachable[machine.id] === true,
+    // A side probe that failed says nothing while the app's own connection
+    // to the machine answers.
+    unreachable: state.unreachable[machine.id] === true && !heldByApp(machine.id, active),
     running: runActive(state.runs[machine.id]),
   }));
 }
@@ -276,24 +310,21 @@ export function fleet(machines: ReadonlyArray<MachineSummary>): FleetMachine[] {
 // Probing
 // ---------------------------------------------------------------------------
 
-/**
- * What a machine's probe depends on besides the machine: the daemon behind
- * it and the addresses it is reached on. A probe over another is stale.
- */
-export function connectionKey(machine: MachineSummary): string {
-  return [machine.daemon_device_id ?? "", ...machine.addresses].join("|");
-}
+export { connectionKey } from "./hostSessions";
 
-/** Whether a probe asks `machine`: online, on, another machine, paired. */
-function probeable(machine: MachineSummary, local: string | null): boolean {
+/**
+ * Whether a probe asks `machine`: one the eligibility rule of remote work
+ * lets this device reach (`machineSkip`: not removed here, on, online,
+ * trusted or compared),
+ * and another machine than this app's own. The machine in use is asked only
+ * by a forced refresh (`withActive`); otherwise its own connection says.
+ */
+function probeable(machine: MachineSummary, local: string | null, withActive = false): boolean {
   const remote = getRemoteState();
   return (
-    machine.online &&
-    machineEnabled(machine) &&
-    machine.id !== remote.activeMachineId &&
+    machineSkip(machine) === null &&
+    (withActive || machine.id !== remote.activeMachineId) &&
     machine.id !== local &&
-    // A machine this device never paired with refuses the session anyway.
-    machineVerified(remote, machine.id) !== "no" &&
     // A machine being updated is followed by its run.
     !runActive(state.runs[machine.id])
   );
@@ -314,7 +345,8 @@ export function probeSignature(machines: ReadonlyArray<MachineSummary>): string 
 /**
  * Asks every other online machine for its version and capability. Each
  * machine's probe is kept for a minute while its connection stays the same;
- * `force` (a manual refresh) asks them all again.
+ * `force` (a manual refresh) asks them all again, the machine in use
+ * included.
  */
 export async function probeMachines(force = false): Promise<void> {
   const local = await resolveThisAppsMachine();
@@ -327,7 +359,7 @@ export async function probeMachines(force = false): Promise<void> {
     if (!force && last && probeable(machine, local)) probed[machine.id] = last;
   }
   const candidates = machines.filter((machine) => {
-    if (!probeable(machine, local) || state.probing[machine.id]) return false;
+    if (!probeable(machine, local, force) || state.probing[machine.id]) return false;
     const last = probed[machine.id];
     return !last || last.key !== connectionKey(machine) || now - last.at >= PROBE_FRESH_MS;
   });
@@ -344,7 +376,7 @@ export async function probeMachines(force = false): Promise<void> {
       if (session) {
         try {
           const info = await session.ready(PROBE_TIMEOUT_MS);
-          probe = { version: info.serverVersion, selfUpdate: info.selfUpdate };
+          probe = { version: info.serverVersion, selfUpdate: info.selfUpdate, at: Date.now() };
         } catch {
           probe = null;
         } finally {
@@ -356,8 +388,9 @@ export async function probeMachines(force = false): Promise<void> {
       if (probe) {
         probes[machine.id] = probe;
         delete unreachable[machine.id];
-      } else {
-        // The last version it said stays; "offline" says the rest.
+      } else if (!heldByApp(machine.id, getRemoteState().activeMachineId)) {
+        // The last version it said stays; "offline" says the rest. The
+        // machine in use is reachable while the app's own connection answers.
         unreachable[machine.id] = true;
       }
       const stillProbing = { ...state.probing };
@@ -625,10 +658,23 @@ function cancelBatch(batch: Batch): void {
 
 /** Clears a run's row after a while, unless something replaced it. */
 function settle(machineId: string, run: HostRun): void {
-  if (run.kind === "updated") {
-    const probe = state.probes[machineId];
-    if (probe)
-      patch({ probes: { ...state.probes, [machineId]: { ...probe, version: run.version } } });
+  const probe = state.probes[machineId];
+  if (run.kind === "updated" && probe) {
+    patch({ probes: { ...state.probes, [machineId]: { ...probe, version: run.version } } });
+  }
+  // The machine's own feed just said there is nothing newer: a release it
+  // offered before (since pulled) is not offered again.
+  if (run.kind === "upToDate" && probe?.selfUpdate) {
+    patch({
+      probes: {
+        ...state.probes,
+        [machineId]: {
+          ...probe,
+          selfUpdate: withAvailable(probe.selfUpdate, null),
+          at: Date.now(),
+        },
+      },
+    });
   }
   if (run.kind === "failed" && run.failure.kind === "cancelled") {
     dismissRun(machineId);
@@ -746,7 +792,8 @@ export async function updateMachines(targets: ReadonlyArray<UpdateTarget>): Prom
 /** Updates one machine; never this app's own. */
 export async function updateMachine(machineId: string): Promise<BatchOutcome> {
   const machine = getRemoteState().machines.find((candidate) => candidate.id === machineId);
-  if (!machine) return "done";
+  // Removed on this device: nothing here updates it until Add back.
+  if (!machine || isRemovedHere(machineId)) return "done";
   const version = probeFor(machineId, getRemoteState().activeMachineId)?.version ?? "";
   return updateMachines([{ machineId, name: machine.name, fromVersion: version }]);
 }

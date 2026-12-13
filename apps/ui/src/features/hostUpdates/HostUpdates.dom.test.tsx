@@ -11,8 +11,9 @@ vi.mock("@/lib/store/appStore", () => ({
   useApp: () => null,
 }));
 vi.mock("@/features/remote/remoteStore", () => ({
+  onAccountTeardown: () => () => undefined,
   getRemoteState: () => ({ machines: [], activeMachineId: null }),
-  machineVerified: () => "unknown",
+  machineLink: () => "unknown",
   remoteUsesFixtures: () => false,
   shellKind: () => "web",
   useRemote: () => null,
@@ -48,6 +49,7 @@ function machine(overrides: Partial<FleetMachine> = {}): FleetMachine {
     paired: true,
     hostedByThisApp: false,
     thisAppUnknown: false,
+    removed: false,
     probe: { version: "2.1.0", selfUpdate: updatable },
     unreachable: false,
     running: false,
@@ -66,6 +68,20 @@ describe("HostVersionCell", () => {
   it("offers Update on a machine behind this app", () => {
     render(<HostVersionCell machine={machine()} target="2.2.0" />);
     expect(screen.getByText("2.1.0")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Update rein on orion" }));
+    expect(update).toHaveBeenCalledWith("m-orion");
+  });
+
+  it("offers Update when the machine's own feed has a newer release than this app (ADR-138)", () => {
+    // A phone on 2.1.0 and a desktop on 2.1.0 whose feed offers 2.2.0.
+    render(
+      <HostVersionCell
+        machine={machine({
+          probe: { version: "2.1.0", selfUpdate: { ...updatable, available_version: "2.2.0" } },
+        })}
+        target="2.1.0"
+      />,
+    );
     fireEvent.click(screen.getByRole("button", { name: "Update rein on orion" }));
     expect(update).toHaveBeenCalledWith("m-orion");
   });
@@ -194,7 +210,7 @@ describe("HostUpdateConfirm", () => {
     render(<HostUpdateConfirm />);
     expect(
       screen.getByText(
-        "Updating restarts rein on orion (2 running) and vega, and the turns running there stop.",
+        "Updating restarts rein on orion (2 running) and vega, and the turns and harness installs running there stop.",
       ),
     ).toBeTruthy();
     expect(screen.getByRole("button", { name: "Update and restart" })).toBeTruthy();

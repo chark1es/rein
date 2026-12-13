@@ -873,6 +873,10 @@ pub trait UpdateRunner: Send + Sync {
 }
 
 /// The real process runner: no shell, arguments as an array.
+///
+/// The command leads its own process tree (a process group, or a job object
+/// on Windows): dropping the run before it ends, as the daemon's install
+/// timeout does, ends the package manager and everything it started.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct ProcessUpdateRunner;
 
@@ -884,12 +888,14 @@ impl UpdateRunner for ProcessUpdateRunner {
         args: &[String],
         on_line: &(dyn Fn(UpdateLine) + Send + Sync),
     ) -> Result<i32, String> {
-        let mut child = tokio::process::Command::new(program)
+        let mut command = std::process::Command::new(program);
+        command
             .args(args)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
+            .stderr(Stdio::piped());
+        // Killed with its whole tree when this future is dropped early.
+        let (mut child, mut tree) = crate::models::spawn_tree(command)
             .map_err(|error| format!("could not run {program}: {error}"))?;
 
         let mut stdout = BufReader::new(
@@ -940,6 +946,8 @@ impl UpdateRunner for ProcessUpdateRunner {
             .wait()
             .await
             .map_err(|error| format!("could not wait for {program}: {error}"))?;
+        // It ended by itself: leave anything it started on purpose.
+        tree.exited();
         Ok(status.code().unwrap_or(-1))
     }
 }
@@ -1574,5 +1582,30 @@ mod tests {
         );
         assert_eq!(parse_registry_latest("not json"), None);
         assert_eq!(parse_registry_latest(""), None);
+    }
+
+    /// An install dropped before it ends (the daemon's time limit) takes
+    /// everything it started with it, not only the package manager.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_dropped_update_ends_its_whole_tree() {
+        let lines = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let seen = lines.clone();
+        let on_line = move |line: UpdateLine| seen.lock().expect("lines").push(line.text);
+        let args = vec!["-c".to_string(), "sleep 30 & echo $!; wait".to_string()];
+        let run = ProcessUpdateRunner.run("sh", &args, &on_line);
+        let outcome = tokio::time::timeout(Duration::from_millis(500), run).await;
+        assert!(outcome.is_err(), "the run should still be going");
+        let grandchild: i32 = lines.lock().expect("lines")[0]
+            .trim()
+            .parse()
+            .expect("sleep's pid");
+        for _ in 0..100 {
+            if !alive(grandchild) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("the install's child {grandchild} outlived the dropped run");
     }
 }

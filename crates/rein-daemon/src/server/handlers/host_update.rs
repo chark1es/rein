@@ -39,9 +39,10 @@ pub(super) async fn handle(
     Ok(ResponseBody::HostUpdate { refused })
 }
 
-/// Spawns this service's progress forwarder for one connection.
+/// Spawns this service's forwarders for one connection: each request's
+/// progress, and each change of the release this machine offers (ADR-138).
 pub(super) fn spawn(conn: &Connection) -> JoinHandle<()> {
-    tokio::spawn(forward_loop(
+    let progress = forward_loop(
         conn.state.host_updates.subscribe(),
         ForwardContext::for_connection(conn),
         ForwardConfig {
@@ -56,5 +57,28 @@ pub(super) fn spawn(conn: &Connection) -> JoinHandle<()> {
                 event,
             }))
         },
-    ))
+    );
+    let available = forward_loop(
+        conn.state.host_updates.subscribe_available(),
+        ForwardContext::for_connection(conn),
+        ForwardConfig {
+            label: "host update availability",
+            topic: Some(Topic::Hosts),
+            lag: LagPolicy::Skip,
+            full: FullPolicy::Drop,
+            after_replay: false,
+        },
+        |available_version: Option<String>, _last| {
+            Some(ForwardFrame::transient(ServerFrame::HostUpdateAvailable {
+                available_version,
+            }))
+        },
+    );
+    tokio::spawn(async move {
+        // Either ends only when the connection does; the other goes with it.
+        tokio::select! {
+            () = progress => {}
+            () = available => {}
+        }
+    })
 }

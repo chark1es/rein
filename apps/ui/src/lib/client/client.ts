@@ -3,9 +3,11 @@ import type {
   ClientRequest,
   DeviceInfo,
   Event,
+  HarnessUpdateEvent,
   HostUpdateEvent,
   ProtoErrorCode,
   ResponseBody,
+  SelfUpdate,
   ServerFrame,
   TerminalExitNotice,
   TransportStatus,
@@ -788,6 +790,20 @@ function withDeadline<T>(promise: Promise<T | null>, ms: number): Promise<T | nu
   });
 }
 
+/**
+ * A hello's `self_update` with the release a later push named instead
+ * (ADR-138); unchanged when no push came. A push that withdraws the release
+ * (`null`) leaves none.
+ */
+export function withAvailableVersion(
+  selfUpdate: SelfUpdate | null,
+  pushed: { version: string | null } | undefined,
+): SelfUpdate | null {
+  if (!selfUpdate || pushed === undefined) return selfUpdate;
+  const { available_version: _before, ...rest } = selfUpdate;
+  return pushed.version ? { ...rest, available_version: pushed.version } : rest;
+}
+
 /** The Network Information API's object, where the browser has one. */
 function networkInformation(): EventTarget | null {
   if (typeof navigator === "undefined") return null;
@@ -809,6 +825,16 @@ export class ReinClient {
   private readonly terminalListeners = new Set<(notice: TerminalExitNotice) => void>();
   private readonly readyListeners = new Set<(info: ReadyInfo) => void>();
   private readonly hostUpdateListeners = new Set<(event: HostUpdateEvent) => void>();
+  private readonly harnessListeners = new Set<(event: HarnessUpdateEvent) => void>();
+  private readonly availableListeners = new Set<(version: string | null) => void>();
+  /**
+   * Between a hello and the ready it leads to (the subscribe and its replay
+   * run in between), an availability push is held here instead of heard
+   * (ADR-138): the ready carries it, so no listener hears a push that the
+   * older hello then overrides. `undefined` while no push came.
+   */
+  private heldAvailable: { version: string | null } | undefined;
+  private holdingAvailable = false;
   private readonly pending = new Map<number, Pending>();
   /** The server frame being joined from chunks, if any. */
   private receivedChunk: { index: number; text: string } | null = null;
@@ -1099,6 +1125,26 @@ export class ReinClient {
   onHostUpdateEvent(listener: (event: HostUpdateEvent) => void): () => void {
     this.hostUpdateListeners.add(listener);
     return () => this.hostUpdateListeners.delete(listener);
+  }
+
+  /**
+   * Harness update output of this connection's machine (ADR-138), whether
+   * or not it is the computer in front: Settings → Providers follows other
+   * machines' updates on clients of their own.
+   */
+  onHarnessEvent(listener: (event: HarnessUpdateEvent) => void): () => void {
+    this.harnessListeners.add(listener);
+    return () => this.harnessListeners.delete(listener);
+  }
+
+  /**
+   * The newest release this connection's machine would install changed
+   * after its hello (ADR-138): `null` when there is none any more. An older
+   * daemon never sends it; its hello stays the answer.
+   */
+  onHostUpdateAvailable(listener: (version: string | null) => void): () => void {
+    this.availableListeners.add(listener);
+    return () => this.availableListeners.delete(listener);
   }
 
   /** Subscribes to ephemeral terminal exit notices. */
@@ -1450,6 +1496,9 @@ export class ReinClient {
       if (hello.type !== "hello") {
         throw new ReinRequestError(clientProto("internal", "helloUnexpected"));
       }
+      // Pushes from here on belong to this hello's ready, until it is sent.
+      this.holdingAvailable = true;
+      this.heldAvailable = undefined;
       this.accountLimitsSupported = hello.account_limits ?? false;
       this.usagePricesSupported = hello.usage_prices ?? false;
       this.usageHiddenModelsSupported = hello.usage_hidden_models ?? false;
@@ -1525,7 +1574,7 @@ export class ReinClient {
         const answer = await this.request(
           {
             type: "subscribe",
-            topics: ["all"],
+            topics: this.options.topics ?? ["all"],
             since_seq: resumeFrom > 0 ? resumeFrom : null,
             accepts_snapshot: true,
             ...(followedThreads ? { thread_ids: followedThreads } : {}),
@@ -1566,7 +1615,7 @@ export class ReinClient {
         // Unknown until the daemon measured two days, and from an older one.
         alwaysOn: hello.always_on ?? null,
         serverVersion: hello.server_version,
-        selfUpdate: hello.self_update ?? null,
+        selfUpdate: withAvailableVersion(hello.self_update ?? null, this.heldAvailable),
         deviceId: hello.device_id,
         // A daemon older than this field answers without it, and a signed-out
         // daemon has no machine to name.
@@ -1577,8 +1626,12 @@ export class ReinClient {
         followedThreads,
         daemonBootId: hello.daemon_boot_id ?? null,
       };
+      this.holdingAvailable = false;
+      this.heldAvailable = undefined;
       for (const listener of this.readyListeners) listener(ready);
     } catch (error) {
+      this.holdingAvailable = false;
+      this.heldAvailable = undefined;
       const proto = error instanceof ReinRequestError ? error.proto : null;
       // A refused credential or a daemon that does not speak this protocol
       // will refuse again: wait for the person instead of retrying.
@@ -1799,6 +1852,7 @@ export class ReinClient {
     // Harness update output is a live stream of the running command; a
     // reconnecting view re-reads the versions instead of replaying it.
     if (frame.kind === "harness_event") {
+      for (const listener of this.harnessListeners) listener(frame.event);
       emitHarnessFrame(this, frame.event);
       return;
     }
@@ -1813,6 +1867,18 @@ export class ReinClient {
     // An update of this machine moved on (ADR-095); not replayed.
     if (frame.kind === "host_update_event") {
       for (const listener of this.hostUpdateListeners) listener(frame.event);
+      return;
+    }
+
+    // The release this machine offers changed after its hello (ADR-138); a
+    // reconnect's hello says it again, so nothing is replayed.
+    if (frame.kind === "host_update_available") {
+      // The ready on its way says it, with whatever the hello said before.
+      if (this.holdingAvailable) {
+        this.heldAvailable = { version: frame.available_version };
+        return;
+      }
+      for (const listener of this.availableListeners) listener(frame.available_version);
       return;
     }
 

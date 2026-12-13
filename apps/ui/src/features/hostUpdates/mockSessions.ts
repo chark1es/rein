@@ -5,12 +5,23 @@
  * update itself and has a turn running, so every step of the flow can be
  * seen. With `?turnsLater=1` the turn starts only while the machine
  * downloads, so its commit is refused and it is asked about on its own.
+ * Each machine also lists the mock's providers, a little behind, and updates
+ * them with a few lines of output (Settings → Providers, ADR-138).
  * Nothing here reaches a daemon.
  */
 
 import { getRemoteState } from "@/features/remote/remoteStore";
-import type { ClientRequest, HostUpdateEvent, HostUpdateStage, ThreadSummary } from "@/gen";
+import type {
+  ClientRequest,
+  HarnessKind,
+  HarnessUpdateEvent,
+  HarnessVersionInfo,
+  HostUpdateEvent,
+  HostUpdateStage,
+  ThreadSummary,
+} from "@/gen";
 import { CLIENT_VERSION } from "@/lib/client/client";
+import { mockHarnessVersions } from "@/lib/client/mock";
 import type { ConnectionSnapshot, ReadyInfo } from "@/lib/client/types";
 import { getState as getAppState } from "@/lib/store/appStore";
 
@@ -37,12 +48,24 @@ function turnsLater(): boolean {
 }
 
 const versions = new Map<string, string>();
+/** Each machine's providers, kept across sessions so an update sticks. */
+const providers = new Map<string, HarnessVersionInfo[]>();
+
+function providersOf(machineId: string): HarnessVersionInfo[] {
+  const known = providers.get(machineId);
+  if (known) return known;
+  const rows = mockHarnessVersions();
+  providers.set(machineId, rows);
+  return rows;
+}
 
 function mockSession(machineId: string): HostSession {
   const inUse = getRemoteState().activeMachineId === machineId ? getAppState().serverVersion : null;
   const version = versions.get(machineId) ?? inUse ?? olderVersion(CLIENT_VERSION);
   versions.set(machineId, version);
   const updates = new Set<(event: HostUpdateEvent) => void>();
+  const harnessEvents = new Set<(event: HarnessUpdateEvent) => void>();
+  const updatingHarness = new Set<HarnessKind>();
   const readies = new Set<(info: ReadyInfo) => void>();
   const statuses = new Set<(snapshot: ConnectionSnapshot) => void>();
   const timers: Array<ReturnType<typeof setTimeout>> = [];
@@ -98,6 +121,52 @@ function mockSession(machineId: string): HostSession {
     );
   };
   const step = stepMs();
+  const harnessEvent = (event: HarnessUpdateEvent, at: number) => {
+    timers.push(
+      setTimeout(() => {
+        for (const listener of harnessEvents) listener(event);
+      }, at),
+    );
+  };
+  const updateHarness = (harness: HarnessKind) => {
+    const row = providersOf(machineId).find((candidate) => candidate.harness === harness);
+    if (!row || row.method.kind === "manual" || row.method.kind === "unavailable") {
+      throw new Error("rein cannot update this harness automatically on this host.");
+    }
+    // Like the daemon (ADR-138): a second ask joins the running update.
+    if (updatingHarness.has(harness)) return;
+    updatingHarness.add(harness);
+    const lines = ["Checking for updates…", `Downloading ${row.latest}…`, "Installed."];
+    lines.forEach((line, index) => {
+      harnessEvent({ type: "output", harness, stream: "stdout", line }, step * (index + 1));
+    });
+    timers.push(
+      setTimeout(
+        () => {
+          providers.set(
+            machineId,
+            providersOf(machineId).map((candidate) =>
+              candidate.harness === harness
+                ? { ...candidate, installed: candidate.latest, update_available: false }
+                : candidate,
+            ),
+          );
+          updatingHarness.delete(harness);
+          for (const listener of harnessEvents) {
+            listener({
+              type: "finished",
+              harness,
+              ok: true,
+              message: `Updated from ${row.installed} to ${row.latest}.`,
+              from_version: row.installed,
+              to_version: row.latest,
+            });
+          }
+        },
+        step * (lines.length + 1),
+      ),
+    );
+  };
   return {
     ready: () => Promise.resolve(info(versions.get(machineId) ?? version)),
     // biome-ignore lint/suspicious/noExplicitAny: the mock answers a few request types loosely.
@@ -143,6 +212,11 @@ function mockSession(machineId: string): HostSession {
         case "cancel_host_update":
           prepared = null;
           return { type: "host_update", refused: null };
+        case "list_harness_versions":
+          return { type: "harness_versions", harnesses: providersOf(machineId) };
+        case "update_harness":
+          updateHarness(body.harness);
+          return { type: "ack" };
         default:
           throw new Error(body.type);
       }
@@ -150,6 +224,10 @@ function mockSession(machineId: string): HostSession {
     onHostUpdate(listener) {
       updates.add(listener);
       return () => updates.delete(listener);
+    },
+    onHarnessEvent(listener) {
+      harnessEvents.add(listener);
+      return () => harnessEvents.delete(listener);
     },
     onReady(listener) {
       readies.add(listener);
@@ -162,6 +240,7 @@ function mockSession(machineId: string): HostSession {
     close() {
       // Timers keep running so a restart still lands after the dialog closes.
       updates.clear();
+      harnessEvents.clear();
       statuses.clear();
       readies.clear();
     },

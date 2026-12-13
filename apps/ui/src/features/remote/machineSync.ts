@@ -41,26 +41,17 @@ import {
 } from "@/lib/store/appStore";
 import { LOCAL_MACHINE, type MachineKey, machineIdOf, machineKeyFor } from "@/lib/store/machines";
 import { readActiveRemote, rememberRemote, remoteDescriptor } from "./active";
+import { machineTrusted, type TrustInput } from "./machineReach";
 import { remoteDescriptorFor, remoteStore, remoteUsesFixtures } from "./remoteStore";
 import { onRemovedMachinesChange, removedMachines } from "./removedMachines";
-import { isVerified, type VerifiedMachines } from "./verified";
 
 /** What the rules read. */
-export type WantedInput = {
+export type WantedInput = TrustInput & {
   signedIn: boolean;
   machines: readonly MachineSummary[];
-  /** This device's own id on the account, for the allowlist. */
-  deviceId: string | null;
-  verified: VerifiedMachines | null;
-  /** rein-connect's link between this device and a machine. */
-  link: (machineId: string) => "linked" | "unlinked" | "unknown";
-  /** The daemon key rein-connect publishes for a machine, hex; null when none. */
-  keyOf: (machineId: string) => string | null;
   removed: ReadonlySet<string>;
   /** The machine the desktop's own daemon is, when known. */
   ownMachineId: string | null;
-  /** The dev mock account: no keys or allowlist to check. */
-  fixtures?: boolean;
 };
 
 /** The account's computers this device keeps connected. */
@@ -70,14 +61,7 @@ export function wantedAccountMachines(input: WantedInput): MachineSummary[] {
     if (!machineEnabled(machine)) return false;
     if (input.removed.has(machine.id)) return false;
     if (input.ownMachineId !== null && machine.id === input.ownMachineId) return false;
-    if (input.link(machine.id) === "unlinked") return false;
-    if (input.fixtures) return true;
-    const key = input.keyOf(machine.id);
-    if (key === null) return false;
-    return (
-      machine.account_trusted === true ||
-      isVerified(input.verified, input.deviceId, machine.id, key)
-    );
+    return machineTrusted(input, machine);
   });
 }
 

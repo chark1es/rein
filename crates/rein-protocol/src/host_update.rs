@@ -69,6 +69,16 @@ pub struct SelfUpdate {
     /// installed again from another rein; someone retries it there.
     #[serde(default)]
     pub not_applied_version: Option<String>,
+    /// The newest release this machine's own update would install, when it
+    /// is newer than the version it runs (ADR-138). The machine reads it from
+    /// the same feed, channel and target its update installs from, and keeps
+    /// the answer for a few hours. Absent when it runs the newest release,
+    /// has not checked yet or cannot check, and from an older daemon: a
+    /// client then compares the machine with its own idea of the newest
+    /// release only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub available_version: Option<String>,
 }
 
 /// Why an update did not happen.
@@ -176,6 +186,47 @@ mod tests {
         let decoded: SelfUpdate = serde_json::from_str("{}").expect("defaults");
         assert_eq!(decoded, SelfUpdate::default());
         assert_eq!(decoded.method, SelfUpdateMethod::None);
+    }
+
+    #[test]
+    fn the_available_version_is_additive() {
+        // An older client reads a newer daemon's hello: the field is extra.
+        let with = SelfUpdate {
+            method: SelfUpdateMethod::Daemon,
+            allowed: true,
+            available_version: Some("2.6.0".into()),
+            ..SelfUpdate::default()
+        };
+        let value = serde_json::to_value(&with).expect("json");
+        assert_eq!(value["available_version"], "2.6.0");
+        assert_eq!(
+            serde_json::from_value::<SelfUpdate>(value).expect("back"),
+            with
+        );
+        // A daemon with nothing newer leaves it out.
+        let without = serde_json::to_value(SelfUpdate::default()).expect("json");
+        assert!(without.get("available_version").is_none());
+        // An older daemon's hello decodes to none.
+        let older: SelfUpdate = serde_json::from_str(
+            r#"{"method":"daemon","blocked":null,"allowed":true,"busy":false,"not_applied_version":null}"#,
+        )
+        .expect("older hello");
+        assert_eq!(older.available_version, None);
+    }
+
+    #[test]
+    fn a_later_release_is_its_own_frame() {
+        let frame = crate::ServerFrame::HostUpdateAvailable {
+            available_version: Some("2.6.0".into()),
+        };
+        let value = serde_json::to_value(&frame).expect("json");
+        assert_eq!(value["kind"], "host_update_available");
+        assert_eq!(value["available_version"], "2.6.0");
+        let none = serde_json::to_value(crate::ServerFrame::HostUpdateAvailable {
+            available_version: None,
+        })
+        .expect("json");
+        assert!(none["available_version"].is_null());
     }
 
     #[test]

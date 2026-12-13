@@ -121,6 +121,15 @@ pub enum ServerFrame {
         /// The request and its new stage.
         event: crate::HostUpdateEvent,
     },
+    /// The newest release this machine would install changed after the
+    /// client's `Hello` (ADR-138), on the `hosts` topic: what
+    /// [`crate::SelfUpdate::available_version`] would say now. Not replayed;
+    /// a reconnecting client reads it from its new `Hello`. A client that
+    /// does not know this frame ignores it.
+    HostUpdateAvailable {
+        /// The version, or `None` when there is none any more.
+        available_version: Option<String>,
+    },
     /// One harness's model list changed, outside the durable log.
     ///
     /// A reconnecting client re-reads every list with

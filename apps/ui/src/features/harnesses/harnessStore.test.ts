@@ -3,24 +3,45 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { HarnessVersionInfo } from "@/gen";
 import { ReinRequestError } from "@/lib/client/errors";
 
-const { request } = vi.hoisted(() => ({ request: vi.fn() }));
+const { request, front, noClient } = vi.hoisted(() => {
+  const request = vi.fn();
+  return {
+    request,
+    /** The client in front, and who hears when another comes. */
+    front: {
+      current: { request } as { request: typeof request },
+      changes: new Set<() => void>(),
+    },
+    /** `getClient` throws, as before any client exists. */
+    noClient: { on: false },
+  };
+});
 
 vi.mock("@/lib/store/appStore", () => ({
-  getClient: () => ({ request }),
-  onClientChange: () => () => undefined,
+  getClient: () => {
+    if (noClient.on) throw new Error("no client");
+    return front.current;
+  },
+  onClientChange: (listener: () => void) => {
+    front.changes.add(listener);
+    return () => front.changes.delete(listener);
+  },
   useApp: () => undefined,
 }));
 
+import type { AcpAgent } from "@/gen";
 import {
   applyHarnessEvent,
+  ensureHarnessEvents,
   getHarnessState,
   harnessUpdateCount,
+  loadAcpAgents,
   loadHarnessVersions,
   probeAcpAgent,
+  removeAcpAgent,
   resetHarnessStoreForTests,
+  setFinishFollowed,
   updateAcpAgent,
-  updateAllHarnesses,
-  updateHarness,
 } from "./harnessStore";
 
 function row(overrides: Partial<HarnessVersionInfo> = {}): HarnessVersionInfo {
@@ -39,6 +60,8 @@ describe("harness versions store", () => {
   beforeEach(() => {
     resetHarnessStoreForTests();
     request.mockReset();
+    front.current = { request };
+    noClient.on = false;
   });
 
   it("loads rows and counts the ones with an update", async () => {
@@ -64,15 +87,22 @@ describe("harness versions store", () => {
     expect(getHarnessState().rows).toEqual([]);
   });
 
-  it("streams output, then records the result and re-reads the versions", async () => {
-    request.mockResolvedValueOnce({ type: "ack" });
-    await updateHarness("codex");
-    expect(getHarnessState().updating.codex).toBe(true);
+  it("reports no client as a failed read, not an unhandled rejection", async () => {
+    noClient.on = true;
+    await expect(loadHarnessVersions()).resolves.toBe(false);
+    expect(getHarnessState()).toMatchObject({ loaded: true, loading: false, source: null });
+    expect(getHarnessState().error?.message).toBe("no client");
+    await expect(loadAcpAgents()).resolves.toBeUndefined();
+    expect(getHarnessState()).toMatchObject({ agentsLoaded: true, agentsLoading: false });
+    expect(getHarnessState().agentsError?.message).toBe("no client");
+  });
 
+  it("re-reads the versions when an update on the computer in front finishes", async () => {
+    request.mockResolvedValueOnce({ type: "harness_versions", harnesses: [row()] });
+    await loadHarnessVersions();
+    // Output belongs to the run in Settings → Harnesses (ADR-138), not here.
     applyHarnessEvent({ type: "output", harness: "codex", stream: "stdout", line: "added 1" });
-    applyHarnessEvent({ type: "output", harness: "codex", stream: "stderr", line: "warn" });
-    expect(getHarnessState().output.codex).toEqual(["added 1", "warn"]);
-
+    expect(request).toHaveBeenCalledTimes(1);
     request.mockResolvedValueOnce({
       type: "harness_versions",
       harnesses: [row({ installed: "0.169.0", update_available: false })],
@@ -85,92 +115,28 @@ describe("harness versions store", () => {
       from_version: "0.168.0",
       to_version: "0.169.0",
     });
-    expect(getHarnessState().updating.codex).toBe(false);
-    expect(getHarnessState().results.codex).toEqual({
-      ok: true,
-      message: "Updated Codex from 0.168.0 to 0.169.0.",
-    });
     await vi.waitFor(() => expect(getHarnessState().rows[0]?.installed).toBe("0.169.0"));
+    expect(harnessUpdateCount(getHarnessState())).toBe(0);
   });
 
-  it("updates every harness in turn, starting the next only when one finishes", async () => {
-    request.mockResolvedValue({ type: "ack" });
-    const all = updateAllHarnesses(["codex", "opencode"]);
-    expect(getHarnessState().updatingAll).toBe(true);
-    await vi.waitFor(() => expect(getHarnessState().updating.codex).toBe(true));
-    // OpenCode waits while Codex's install still runs.
-    expect(getHarnessState().updating.opencode).toBeUndefined();
-    expect(request).toHaveBeenCalledTimes(1);
-
-    // A second Update all while this one runs starts nothing.
-    await updateAllHarnesses(["codex"]);
-    expect(request).toHaveBeenCalledTimes(1);
-
-    const finished = (harness: "codex" | "opencode") =>
+  it("leaves a finished update's read to the machine's controller when one follows it", async () => {
+    request.mockResolvedValueOnce({ type: "harness_versions", harnesses: [row()] });
+    await loadHarnessVersions();
+    setFinishFollowed(() => true);
+    try {
       applyHarnessEvent({
         type: "finished",
-        harness,
+        harness: "codex",
         ok: true,
         message: "Updated.",
-        from_version: null,
-        to_version: null,
+        from_version: "0.168.0",
+        to_version: "0.169.0",
       });
-    finished("codex");
-    await vi.waitFor(() => expect(getHarnessState().updating.opencode).toBe(true));
-    expect(request).toHaveBeenCalledWith({ type: "update_harness", harness: "opencode" });
-
-    finished("opencode");
-    await all;
-    expect(getHarnessState().updatingAll).toBe(false);
-  });
-
-  it("moves on from a harness whose update was refused", async () => {
-    request
-      .mockRejectedValueOnce(
-        new ReinRequestError({ code: "conflict", message: "Busy.", hint: null }),
-      )
-      .mockResolvedValue({ type: "ack" });
-    const all = updateAllHarnesses(["codex", "opencode"]);
-    await vi.waitFor(() => expect(getHarnessState().updating.opencode).toBe(true));
-    expect(getHarnessState().results.codex?.ok).toBe(false);
-    applyHarnessEvent({
-      type: "finished",
-      harness: "opencode",
-      ok: true,
-      message: "Updated.",
-      from_version: null,
-      to_version: null,
-    });
-    await all;
-    expect(getHarnessState().updatingAll).toBe(false);
-  });
-
-  it("surfaces a refused update with its hint", async () => {
-    request.mockRejectedValueOnce(
-      new ReinRequestError({
-        code: "conflict",
-        message: "Codex is working on a turn.",
-        hint: "Finish or stop the turn, then try again.",
-      }),
-    );
-    await updateHarness("codex");
-    expect(getHarnessState().updating.codex).toBe(false);
-    expect(getHarnessState().results.codex?.ok).toBe(false);
-    expect(getHarnessState().results.codex?.message).toContain("working on a turn");
-  });
-
-  it("keeps only the most recent output lines", () => {
-    for (let index = 0; index < 250; index += 1) {
-      applyHarnessEvent({
-        type: "output",
-        harness: "codex",
-        stream: "stdout",
-        line: `line ${index}`,
-      });
+      // Read once, by the controller, not a second time here.
+      expect(request).toHaveBeenCalledTimes(1);
+    } finally {
+      setFinishFollowed(() => false);
     }
-    const lines = getHarnessState().output.codex ?? [];
-    expect(lines).toHaveLength(200);
-    expect(lines.at(-1)).toBe("line 249");
   });
 
   it("remembers a refused probe instead of retrying it", async () => {
@@ -308,5 +274,66 @@ describe("harness versions store", () => {
       working_dir: { kind: "thread_workspace" },
     });
     expect(getHarnessState().probes.demo).toBeUndefined();
+  });
+
+  it("reads the ACP agents of the computer that comes to the front, and drops the last one's late replies", async () => {
+    const agent = (id: string, name: string): AcpAgent => ({
+      id,
+      name,
+      command: "agent",
+      env: {},
+      working_dir: { kind: "thread_workspace" },
+      installed: true,
+      models: [],
+      modes: [],
+      efforts: [],
+    });
+    const atlas = vi.fn();
+    const orion = vi.fn();
+    front.current = { request: atlas };
+    ensureHarnessEvents();
+    atlas.mockResolvedValueOnce({ type: "acp_agents", agents: [agent("shared", "Atlas agent")] });
+    await loadAcpAgents();
+    expect(getHarnessState().agents.map((entry) => entry.name)).toEqual(["Atlas agent"]);
+
+    // A probe on Atlas is still running when Orion comes to the front.
+    let finishProbe: (value: unknown) => void = () => undefined;
+    atlas.mockReturnValueOnce(
+      new Promise((resolve) => {
+        finishProbe = resolve;
+      }),
+    );
+    const probe = probeAcpAgent("shared");
+    let finishList: (value: unknown) => void = () => undefined;
+    orion.mockReturnValueOnce(
+      new Promise((resolve) => {
+        finishList = resolve;
+      }),
+    );
+    front.current = { request: orion };
+    for (const listener of [...front.changes]) listener();
+    // Atlas's agents are gone at once, never shown under Orion's name.
+    expect(getHarnessState().agents).toEqual([]);
+    expect(getHarnessState().agentsLoaded).toBe(false);
+    expect(getHarnessState().probing).toEqual({});
+
+    // Atlas's late probe answer is dropped.
+    finishProbe({
+      type: "acp_agent_probe",
+      probe: { id: "shared", installed: true, models: [{ id: "atlas", name: "Atlas" }], modes: [] },
+    });
+    await probe;
+    expect(getHarnessState().probes).toEqual({});
+
+    finishList({ type: "acp_agents", agents: [agent("shared", "Orion agent")] });
+    await vi.waitFor(() => expect(getHarnessState().agentsLoaded).toBe(true));
+    expect(getHarnessState().agents.map((entry) => entry.name)).toEqual(["Orion agent"]);
+
+    // Remove goes to the computer whose list it is.
+    orion.mockResolvedValueOnce({ type: "ack" });
+    orion.mockResolvedValueOnce({ type: "acp_agents", agents: [] });
+    await removeAcpAgent("shared");
+    expect(orion).toHaveBeenCalledWith({ type: "remove_acp_agent", id: "shared" });
+    expect(atlas).not.toHaveBeenCalledWith({ type: "remove_acp_agent", id: "shared" });
   });
 });

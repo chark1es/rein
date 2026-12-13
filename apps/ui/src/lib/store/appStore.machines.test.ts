@@ -7,6 +7,7 @@ type Handlers = {
   status: Array<(snapshot: unknown) => void>;
   event: Array<(envelope: EventEnvelope) => void>;
   ready: Array<(info: ReadyInfo) => void>;
+  available: Array<(version: string | null) => void>;
 };
 
 type Body = { type: string; [key: string]: unknown };
@@ -24,7 +25,7 @@ const fake = vi.hoisted(() => {
   type Answer = (body: Body) => unknown;
   const made: FakeClient[] = [];
   function makeClient(name: string, answer: Answer): FakeClient {
-    const handlers: Handlers = { status: [], event: [], ready: [] };
+    const handlers: Handlers = { status: [], event: [], ready: [], available: [] };
     const requests: Body[] = [];
     const client = {
       name,
@@ -47,6 +48,10 @@ const fake = vi.hoisted(() => {
       },
       onReady: (listener: (info: ReadyInfo) => void) => {
         handlers.ready.push(listener);
+        return () => undefined;
+      },
+      onHostUpdateAvailable: (listener: (version: string | null) => void) => {
+        handlers.available.push(listener);
         return () => undefined;
       },
       start() {
@@ -278,6 +283,32 @@ describe("every computer at once (ADR-115)", () => {
     expect(state.elsewhere[LAPTOP]?.threads.t_1?.title).toBe("On the laptop");
     // Its hello said it is often offline; the device remembers that.
     expect(state.machines[LAPTOP]).toMatchObject({ name: "Laptop", alwaysOn: false });
+  });
+
+  it("keeps each computer's offered release current as its daemon finds one (ADR-138)", async () => {
+    const updatable = {
+      method: "daemon" as const,
+      blocked: null,
+      allowed: true,
+      busy: false,
+      not_applied_version: null,
+    };
+    const local = clientNamed("local");
+    const laptop = clientNamed("laptop");
+    for (const listener of local.handlers.ready) {
+      listener({ ...ready("host_desk", "m_desk"), selfUpdate: updatable });
+    }
+    for (const listener of laptop.handlers.ready) {
+      listener({ ...ready("host_laptop", "m_laptop", false), selfUpdate: updatable });
+    }
+    await settle();
+    for (const listener of local.handlers.available) listener("9.0.0");
+    for (const listener of laptop.handlers.available) listener("9.1.0");
+    expect(store.getState().selfUpdate?.available_version).toBe("9.0.0");
+    expect(store.getState().elsewhere[LAPTOP]?.selfUpdate?.available_version).toBe("9.1.0");
+    // The release was pulled: the front stops offering it.
+    for (const listener of local.handlers.available) listener(null);
+    expect(store.getState().selfUpdate?.available_version).toBeUndefined();
   });
 
   it("lists both computers' threads once each, even with the same id", () => {

@@ -8,6 +8,7 @@ import { useTranslation } from "react-i18next";
 
 import { ConfirmDialog } from "@/components/common/ConfirmDialog";
 import { LoadingState, Skeleton } from "@/components/ui/skeleton";
+import { useReachInputs } from "@/features/remote/machineReach";
 import { useRemote } from "@/features/remote/remoteStore";
 import { useAppUpdate } from "@/features/updates/appUpdateStore";
 import type { MachineSummary } from "@/gen";
@@ -17,7 +18,8 @@ import {
   collectUpdateTargets,
   type FleetMachine,
   type HostRun,
-  isBehind,
+  machineBehind,
+  machineTarget,
   runActive,
   skipReason,
 } from "./hostUpdateLogic";
@@ -51,11 +53,15 @@ export function useFleet(machines: MachineSummary[]): { list: FleetMachine[]; ta
   const status = useApp((state) => state.connection.status);
   const appUpdate = useAppUpdate((view) => view.update);
   const activeId = useRemote((state) => state.activeMachineId);
+  // A removal or Add back, a code compared, the account's links or devices:
+  // the eligibility rule reads them too (`machineReach.ts`).
+  const reach = useReachInputs();
   // biome-ignore lint/correctness/useExhaustiveDependencies: the store reads these; they only say when to read again.
   const list = useMemo(
     () => fleet(machines),
     [
       machines,
+      reach,
       probes,
       unreachable,
       runs,
@@ -74,7 +80,7 @@ export function useFleet(machines: MachineSummary[]): { list: FleetMachine[]; ta
   // biome-ignore lint/correctness/useExhaustiveDependencies: these decide which machines a probe asks.
   const signature = useMemo(
     () => probeSignature(machines),
-    [machines, activeId, localMachine, runs],
+    [machines, activeId, localMachine, runs, reach],
   );
   useEffect(() => {
     if (signature === "") return;
@@ -142,7 +148,7 @@ export function HostVersionCell({
     return note ?? <span className="q-muted">—</span>;
   }
 
-  const behind = !machine.hostedByThisApp && isBehind(version, target);
+  const behind = machineBehind(machine, target);
   const reason = behind ? skipReason(machine, target) : null;
   return (
     <span className="q-host-ver">
@@ -167,8 +173,7 @@ export function HostVersionAction({ machine, target }: { machine: FleetMachine; 
     if (run.kind !== "failed") return null;
     // Retry only what Update would offer now: a machine still behind with
     // nothing in the way. Otherwise the failure stays until it is dismissed.
-    const retryable =
-      !machine.hostedByThisApp && isBehind(version, target) && skipReason(machine, target) === null;
+    const retryable = machineBehind(machine, target) && skipReason(machine, target) === null;
     return retryable ? (
       <button
         type="button"
@@ -192,8 +197,7 @@ export function HostVersionAction({ machine, target }: { machine: FleetMachine; 
   }
 
   if (version === null) return null;
-  const behind = !machine.hostedByThisApp && isBehind(version, target);
-  if (!behind || skipReason(machine, target) !== null) return null;
+  if (!machineBehind(machine, target) || skipReason(machine, target) !== null) return null;
   return (
     <button
       type="button"
@@ -245,13 +249,20 @@ function OtherMachines({ machines, desktop }: { machines: MachineSummary[]; desk
   const runs = useHostUpdates((state) => state.runs);
   const probing = useHostUpdates((state) => Object.keys(state.probing).length > 0);
   const { targets, skipped } = collectUpdateTargets(list, target);
-  const behind = list.filter(
-    (machine) => !machine.hostedByThisApp && isBehind(machine.probe?.version ?? null, target),
-  ).length;
+  // A machine removed on this device is not counted: nothing here updates it.
+  const behindMachines = list.filter(
+    (machine) => !machine.removed && machineBehind(machine, target),
+  );
+  const behind = behindMachines.length;
+  // Each machine is held to its own newest release (ADR-138); one version
+  // names them only when they share it.
+  const versions = new Set(behindMachines.map((machine) => machineTarget(machine, target)));
   const running = list.filter((machine) => runs[machine.machineId] !== undefined);
   const summary =
     behind > 0
-      ? t("hostUpdate.behind", { count: behind, version: target })
+      ? versions.size === 1
+        ? t("hostUpdate.behind", { count: behind, version: [...versions][0] })
+        : t("hostUpdate.behindMixed", { count: behind })
       : probing
         ? null
         : t("hostUpdate.current", { version: target });
@@ -287,7 +298,12 @@ function OtherMachines({ machines, desktop }: { machines: MachineSummary[]; desk
       ))}
       {running.length === 0
         ? skipped
-            .filter((entry) => entry.reason !== "offline" && entry.reason !== "turnedOff")
+            .filter(
+              (entry) =>
+                entry.reason !== "offline" &&
+                entry.reason !== "turnedOff" &&
+                entry.reason !== "removed",
+            )
             .map((entry) => (
               <div key={entry.machineId} className="q-field q-field-sub">
                 <div className="lab">

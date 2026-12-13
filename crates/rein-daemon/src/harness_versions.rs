@@ -14,6 +14,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use rein_harness::versions::{
@@ -31,6 +32,13 @@ use tokio::time::Instant;
 use crate::harnesses::HarnessCatalog;
 use crate::hosts::HostInventory;
 use crate::threads::ThreadManager;
+
+/// The longest one package-manager install may run (ADR-138). Past it the
+/// install's whole process tree is killed, its `finished` says so, and the
+/// machine's install slot goes to the next one: a hung `npm i -g` must not
+/// block every later update on this machine. Generous, because a slow
+/// network legitimately takes minutes.
+pub const INSTALL_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 
 /// Asks whether a harness currently has a turn in flight.
 ///
@@ -79,7 +87,15 @@ pub struct HarnessVersionService {
     generation: AtomicU64,
     refresh: Mutex<()>,
     updates: broadcast::Sender<HarnessUpdateEvent>,
+    /// Harnesses with an update running or waiting for [`Self::install_slot`].
     running: Mutex<HashSet<HarnessKind>>,
+    /// One package-manager install at a time on this machine, whichever
+    /// device asked (ADR-138): two installs writing the same global prefix at
+    /// once can corrupt it. Tokio's mutex is fair, so waiting updates run in
+    /// the order they were asked for.
+    install_slot: Arc<Mutex<()>>,
+    /// How long one install may run ([`INSTALL_TIMEOUT`]).
+    install_timeout: Duration,
 }
 
 impl HarnessVersionService {
@@ -102,7 +118,23 @@ impl HarnessVersionService {
             refresh: Mutex::new(()),
             updates,
             running: Mutex::new(HashSet::new()),
+            install_slot: Arc::new(Mutex::new(())),
+            install_timeout: INSTALL_TIMEOUT,
         }
+    }
+
+    /// Harness installs running or waiting for this machine's install slot.
+    /// A restart would cut them off, so rein's own update counts them like
+    /// running turns (ADR-138).
+    pub async fn installs_in_flight(&self) -> usize {
+        self.running.lock().await.len()
+    }
+
+    /// The same service with a shorter install limit, for tests.
+    #[cfg(test)]
+    fn with_install_timeout(mut self, limit: Duration) -> Self {
+        self.install_timeout = limit;
+        self
     }
 
     /// Subscribes to update output and completion events.
@@ -294,43 +326,57 @@ impl HarnessVersionService {
     /// Starts one harness update, refusing when it is unsafe.
     ///
     /// Output and the result arrive on [`Self::subscribe`]; the request itself
-    /// answers as soon as the command is spawned.
+    /// answers as soon as the update is accepted. Updates run one at a time on
+    /// this machine (ADR-138): one asked for while another runs waits for it,
+    /// in order, and a harness that is already updating or waiting is not
+    /// asked twice: the request joins it, and its caller follows that
+    /// update's events.
+    ///
+    /// Every check runs before the harness is marked running, and the
+    /// install is spawned in the same step: a request only ever joins an
+    /// install that was admitted, and every admitted install ends with a
+    /// `finished` (its own result, a refusal once its turn came, or the
+    /// timeout), so no caller waits on one that never comes.
     pub async fn start_update(self: &Arc<Self>, kind: HarnessKind) -> Result<(), ProtoError> {
         let install = self
             .catalog
             .detect(kind)
             .ok_or_else(|| not_installed(kind))?;
+        let method = detect_update_method(kind, &install.path, Some(&install.version));
+
+        // Already running or waiting: its `finished` answers this request
+        // too. Checked before the turn, so a request that joins is not
+        // refused for a turn the running install already waited out.
+        if self.running.lock().await.contains(&kind) {
+            return Ok(());
+        }
+        // No lock is held across the busy check, so an active turn is not
+        // queued behind it.
+        self.check_turn(kind).await?;
+        let Some((program, args)) = update_command(&method, &install.path) else {
+            return Err(manual_or_unknown(kind, &method));
+        };
 
         {
             let mut running = self.running.lock().await;
             if !running.insert(kind) {
-                return Err(ProtoError::new(
-                    ProtoErrorCode::Conflict,
-                    format!("{} is already updating.", display_name(kind)),
-                    "Wait for the running update to finish.",
-                ));
+                // Admitted by another request meanwhile: join it.
+                return Ok(());
             }
         }
+        self.spawn_update(kind, install.version, program, args);
+        Ok(())
+    }
 
-        // Release the guard before any await so an active turn is not queued
-        // behind a lock held across the busy check.
-        let busy = self.busy.harness_busy(kind).await;
-        if busy {
-            self.running.lock().await.remove(&kind);
+    /// Refuses while a turn runs on `kind`: its CLI is in use.
+    async fn check_turn(&self, kind: HarnessKind) -> Result<(), ProtoError> {
+        if self.busy.harness_busy(kind).await {
             return Err(ProtoError::new(
                 ProtoErrorCode::Conflict,
                 format!("{} is working on a turn.", display_name(kind)),
                 "Finish or stop the turn, then try again.",
             ));
         }
-
-        let method = detect_update_method(kind, &install.path, Some(&install.version));
-        let Some((program, args)) = update_command(&method, &install.path) else {
-            self.running.lock().await.remove(&kind);
-            return Err(manual_or_unknown(kind, &method));
-        };
-
-        self.spawn_update(kind, install.version, program, args);
         Ok(())
     }
 
@@ -344,16 +390,46 @@ impl HarnessVersionService {
         let service = Arc::clone(self);
         tokio::spawn(async move {
             let sender = service.updates.clone();
-            let result = service
-                .runner
-                .run(&program, &args, &move |line: UpdateLine| {
+            let slot = match Arc::clone(&service.install_slot).try_lock_owned() {
+                Ok(slot) => slot,
+                Err(_) => {
                     let _ = sender.send(HarnessUpdateEvent::Output {
                         harness: kind,
-                        stream: line.stream,
-                        line: line.text,
+                        stream: rein_protocol::HarnessOutputStream::Stdout,
+                        line: format!(
+                            "Waiting for another update on this machine to finish before {} starts.",
+                            display_name(kind)
+                        ),
                     });
-                })
-                .await;
+                    Arc::clone(&service.install_slot).lock_owned().await
+                }
+            };
+
+            // A turn may have started on it while it waited.
+            let result = match service.check_turn(kind).await {
+                Err(error) => Err(match error.hint {
+                    Some(hint) => format!("{} {hint}", error.message),
+                    None => error.message,
+                }),
+                Ok(()) => {
+                    let on_line = move |line: UpdateLine| {
+                        let _ = sender.send(HarnessUpdateEvent::Output {
+                            harness: kind,
+                            stream: line.stream,
+                            line: line.text,
+                        });
+                    };
+                    let run = service.runner.run(&program, &args, &on_line);
+                    // Dropping the run past the limit kills its whole tree
+                    // (`ProcessUpdateRunner`).
+                    match tokio::time::timeout(service.install_timeout, run).await {
+                        Ok(result) => result.map_err(|error| {
+                            format!("{} could not be updated: {error}", display_name(kind))
+                        }),
+                        Err(_) => Err(timed_out(kind, service.install_timeout)),
+                    }
+                }
+            };
 
             // Re-detect after the command so the person sees the version that
             // is actually on disk, not the one the registry promised.
@@ -373,10 +449,7 @@ impl HarnessVersionService {
                         display_name(kind)
                     ),
                 ),
-                Err(error) => (
-                    false,
-                    format!("{} could not be updated: {error}", display_name(kind)),
-                ),
+                Err(message) => (false, message),
             };
 
             service.invalidate().await;
@@ -388,6 +461,7 @@ impl HarnessVersionService {
                 from_version: Some(from_version),
                 to_version,
             });
+            drop(slot);
         });
     }
 }
@@ -410,6 +484,15 @@ fn success_message(kind: HarnessKind, from: &str, to: Option<&str>) -> String {
         Some(to) => format!("{} is up to date at {to}.", display_name(kind)),
         None => format!("Updated {}.", display_name(kind)),
     }
+}
+
+/// The `finished` message of an install stopped at the time limit.
+fn timed_out(kind: HarnessKind, limit: Duration) -> String {
+    format!(
+        "The {} update did not finish within {} minutes, so rein stopped it. Check again, then try once more.",
+        display_name(kind),
+        limit.as_secs().div_ceil(60).max(1)
+    )
 }
 
 fn not_installed(kind: HarnessKind) -> ProtoError {
@@ -1091,17 +1174,326 @@ mod tests {
         assert_eq!(error.code, ProtoErrorCode::NotFound);
     }
 
+    /// A runner whose installs end only when the test lets them.
+    struct GatedRunner {
+        started: StdMutex<Vec<String>>,
+        gate: tokio::sync::Semaphore,
+    }
+
+    impl GatedRunner {
+        fn started(&self) -> Vec<String> {
+            self.started.lock().expect("started").clone()
+        }
+    }
+
+    #[async_trait]
+    impl UpdateRunner for GatedRunner {
+        async fn run(
+            &self,
+            _program: &str,
+            args: &[String],
+            _on_line: &(dyn Fn(UpdateLine) + Send + Sync),
+        ) -> Result<i32, String> {
+            self.started
+                .lock()
+                .expect("started")
+                .push(args.last().cloned().unwrap_or_default());
+            self.gate.acquire().await.expect("gate").forget();
+            Ok(0)
+        }
+    }
+
+    struct SwitchableBusy(std::sync::atomic::AtomicBool);
+
+    #[async_trait]
+    impl TurnBusy for SwitchableBusy {
+        async fn harness_busy(&self, kind: HarnessKind) -> bool {
+            kind == HarnessKind::ClaudeCode && self.0.load(Ordering::SeqCst)
+        }
+    }
+
+    /// Codex and Claude Code, both npm-global copies, over a gated runner.
+    fn two_harnesses() -> (
+        Arc<HarnessVersionService>,
+        Arc<GatedRunner>,
+        Arc<SwitchableBusy>,
+        broadcast::Receiver<HarnessUpdateEvent>,
+    ) {
+        let catalog = StaticHarnessCatalog::with(Arc::new(ProbeHarness {
+            kind: HarnessKind::Codex,
+            install: Some(install("0.168.0")),
+        }))
+        .and(Arc::new(ProbeHarness {
+            kind: HarnessKind::ClaudeCode,
+            install: Some(HarnessInstall {
+                path: PathBuf::from("/usr/lib/node_modules/@anthropic-ai/claude-code/cli.js"),
+                version: "2.1.0".into(),
+            }),
+        }));
+        let runner = Arc::new(GatedRunner {
+            started: StdMutex::new(Vec::new()),
+            gate: tokio::sync::Semaphore::new(0),
+        });
+        let busy = Arc::new(SwitchableBusy(std::sync::atomic::AtomicBool::new(false)));
+        let service = Arc::new(HarnessVersionService::new(
+            Arc::new(catalog),
+            Arc::new(FixedRegistry(Some("9.9.9"))),
+            runner.clone(),
+            busy.clone(),
+        ));
+        let events = service.subscribe();
+        (service, runner, busy, events)
+    }
+
+    async fn next_finish(
+        events: &mut broadcast::Receiver<HarnessUpdateEvent>,
+    ) -> (HarnessKind, bool) {
+        loop {
+            if let HarnessUpdateEvent::Finished { harness, ok, .. } =
+                events.recv().await.expect("event")
+            {
+                return (harness, ok);
+            }
+        }
+    }
+
+    async fn until(check: impl Fn() -> bool) {
+        for _ in 0..200 {
+            if check() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(check(), "condition never held");
+    }
+
+    /// No turns, for rein's own update's count.
+    struct NoTurns;
+
+    #[async_trait]
+    impl crate::host_update::ActiveTurns for NoTurns {
+        async fn active_turns(&self) -> usize {
+            0
+        }
+    }
+
+    /// rein's own update counts the installs running or waiting here as
+    /// work a restart would stop, until they finish (ADR-138).
     #[tokio::test]
-    async fn a_second_update_is_refused_while_one_runs() {
-        let (service, _, _) = service(Some(install("0.168.0")), Some("0.169.0"), false);
+    async fn rein_updates_count_running_and_waiting_installs_until_they_finish() {
+        use crate::host_update::ActiveTurns;
+        let (service, runner, _, mut events) = two_harnesses();
+        let work = crate::host_update::RestartWork {
+            turns: Arc::new(NoTurns),
+            installs: Arc::clone(&service),
+        };
+        assert_eq!(work.running_installs().await, 0);
+        service
+            .start_update(HarnessKind::Codex)
+            .await
+            .expect("codex starts");
+        service
+            .start_update(HarnessKind::ClaudeCode)
+            .await
+            .expect("claude code waits");
+        assert_eq!(work.running_installs().await, 2);
+        runner.gate.add_permits(2);
+        next_finish(&mut events).await;
+        next_finish(&mut events).await;
+        assert_eq!(work.running_installs().await, 0);
+    }
+
+    #[tokio::test]
+    async fn a_second_request_for_the_same_harness_joins_the_running_update() {
+        let (service, runner, _, mut events) = two_harnesses();
         service
             .start_update(HarnessKind::Codex)
             .await
             .expect("first update starts");
-        let error = service
+        until(|| runner.started().len() == 1).await;
+        // Another device, or this one after a reconnect, asks again.
+        service
             .start_update(HarnessKind::Codex)
             .await
-            .expect_err("second update is refused");
-        assert_eq!(error.code, ProtoErrorCode::Conflict);
+            .expect("the second request joins the first");
+        runner.gate.add_permits(1);
+        assert_eq!(next_finish(&mut events).await, (HarnessKind::Codex, true));
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert_eq!(runner.started().len(), 1, "installed once");
+    }
+
+    #[tokio::test]
+    async fn a_second_device_starting_another_harness_waits_for_the_running_install() {
+        let (service, runner, _, mut events) = two_harnesses();
+        service
+            .start_update(HarnessKind::Codex)
+            .await
+            .expect("codex starts");
+        until(|| runner.started().len() == 1).await;
+        service
+            .start_update(HarnessKind::ClaudeCode)
+            .await
+            .expect("claude code is accepted and waits");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        // One package-manager install at a time on this machine.
+        assert_eq!(runner.started(), vec!["@openai/codex@latest".to_string()]);
+        runner.gate.add_permits(1);
+        assert_eq!(next_finish(&mut events).await, (HarnessKind::Codex, true));
+        until(|| runner.started().len() == 2).await;
+        assert!(runner.started()[1].contains("claude-code"));
+        runner.gate.add_permits(1);
+        assert_eq!(
+            next_finish(&mut events).await,
+            (HarnessKind::ClaudeCode, true)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_waiting_update_is_refused_when_a_turn_started_meanwhile() {
+        let (service, runner, busy, mut events) = two_harnesses();
+        service
+            .start_update(HarnessKind::Codex)
+            .await
+            .expect("codex starts");
+        until(|| runner.started().len() == 1).await;
+        service
+            .start_update(HarnessKind::ClaudeCode)
+            .await
+            .expect("claude code waits");
+        busy.0.store(true, Ordering::SeqCst);
+        runner.gate.add_permits(1);
+        assert_eq!(next_finish(&mut events).await, (HarnessKind::Codex, true));
+        assert_eq!(
+            next_finish(&mut events).await,
+            (HarnessKind::ClaudeCode, false)
+        );
+        assert_eq!(runner.started().len(), 1);
+    }
+
+    /// A runner whose installs never end, and that notes when one is dropped.
+    struct HangingRunner {
+        dropped: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    struct DropFlag(Arc<std::sync::atomic::AtomicBool>);
+
+    impl Drop for DropFlag {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+
+    #[async_trait]
+    impl UpdateRunner for HangingRunner {
+        async fn run(
+            &self,
+            _program: &str,
+            _args: &[String],
+            _on_line: &(dyn Fn(UpdateLine) + Send + Sync),
+        ) -> Result<i32, String> {
+            let _flag = DropFlag(self.dropped.clone());
+            std::future::pending::<()>().await;
+            Ok(0)
+        }
+    }
+
+    #[tokio::test]
+    async fn a_hung_install_is_stopped_finished_and_frees_the_machine() {
+        let catalog = StaticHarnessCatalog::with(Arc::new(ProbeHarness {
+            kind: HarnessKind::Codex,
+            install: Some(install("0.168.0")),
+        }));
+        let dropped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let service = Arc::new(
+            HarnessVersionService::new(
+                Arc::new(catalog),
+                Arc::new(FixedRegistry(Some("9.9.9"))),
+                Arc::new(HangingRunner {
+                    dropped: dropped.clone(),
+                }),
+                Arc::new(Busy(false)),
+            )
+            .with_install_timeout(Duration::from_millis(50)),
+        );
+        let mut events = service.subscribe();
+        service
+            .start_update(HarnessKind::Codex)
+            .await
+            .expect("codex starts");
+        let message = loop {
+            if let HarnessUpdateEvent::Finished {
+                harness,
+                ok,
+                message,
+                ..
+            } = events.recv().await.expect("event")
+            {
+                assert_eq!(harness, HarnessKind::Codex);
+                assert!(!ok);
+                break message;
+            }
+        };
+        assert!(message.contains("did not finish"), "{message}");
+        // The run was dropped (the real runner kills its tree then), and
+        // the slot and the harness are free for the next request.
+        assert!(dropped.load(Ordering::SeqCst));
+        assert!(service.install_slot.try_lock().is_ok());
+        assert!(!service.running.lock().await.contains(&HarnessKind::Codex));
+    }
+
+    /// A busy check that waits for the test, then answers `busy`.
+    struct GatedBusy {
+        calls: std::sync::atomic::AtomicUsize,
+        gate: tokio::sync::Semaphore,
+    }
+
+    #[async_trait]
+    impl TurnBusy for GatedBusy {
+        async fn harness_busy(&self, _kind: HarnessKind) -> bool {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            self.gate.acquire().await.expect("gate").forget();
+            true
+        }
+    }
+
+    #[tokio::test]
+    async fn a_request_never_joins_an_install_that_was_refused() {
+        let catalog = StaticHarnessCatalog::with(Arc::new(ProbeHarness {
+            kind: HarnessKind::Codex,
+            install: Some(install("0.168.0")),
+        }));
+        let busy = Arc::new(GatedBusy {
+            calls: std::sync::atomic::AtomicUsize::new(0),
+            gate: tokio::sync::Semaphore::new(0),
+        });
+        let runner = Arc::new(GatedRunner {
+            started: StdMutex::new(Vec::new()),
+            gate: tokio::sync::Semaphore::new(0),
+        });
+        let service = Arc::new(HarnessVersionService::new(
+            Arc::new(catalog),
+            Arc::new(FixedRegistry(Some("9.9.9"))),
+            runner.clone(),
+            busy.clone(),
+        ));
+        // Two devices ask at once; a turn is running on Codex.
+        let first = tokio::spawn({
+            let service = service.clone();
+            async move { service.start_update(HarnessKind::Codex).await }
+        });
+        until(|| busy.calls.load(Ordering::SeqCst) == 1).await;
+        let second = tokio::spawn({
+            let service = service.clone();
+            async move { service.start_update(HarnessKind::Codex).await }
+        });
+        // The second is checked too, not acknowledged as joined.
+        until(|| busy.calls.load(Ordering::SeqCst) == 2).await;
+        busy.gate.add_permits(2);
+        let first = first.await.expect("first");
+        let second = second.await.expect("second");
+        assert_eq!(first.expect_err("refused").code, ProtoErrorCode::Conflict);
+        assert_eq!(second.expect_err("refused").code, ProtoErrorCode::Conflict);
+        assert!(runner.started().is_empty());
+        assert!(service.running.lock().await.is_empty());
     }
 }

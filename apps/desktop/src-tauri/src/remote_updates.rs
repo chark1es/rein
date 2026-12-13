@@ -31,6 +31,8 @@ const PREPARE_BUDGET: Duration = Duration::from_secs(20 * 60);
 #[derive(Default)]
 pub struct RemoteUpdates {
     inner: Mutex<Ledger>,
+    /// The newer release last told to the daemon; `None` before the first.
+    announced: Mutex<Option<Option<String>>>,
 }
 
 impl RemoteUpdates {
@@ -38,6 +40,32 @@ impl RemoteUpdates {
         self.inner
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn announced(&self) -> MutexGuard<'_, Option<Option<String>>> {
+        self.announced
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Records the release the updater offers now (`current`, its state
+    /// re-read; `emitted` only when that cannot be read) as the value to
+    /// announce; whether it differs from the last one. Re-reading means two
+    /// emits that race outside the updater's lock both record the newest
+    /// state, whichever runs last.
+    fn record_current(&self, current: Option<&UpdateStatus>, emitted: &UpdateStatus) -> bool {
+        self.changed(flow::available_version(current.unwrap_or(emitted)))
+    }
+
+    /// Records `available` as the value to announce; whether it differs from
+    /// the last one.
+    fn changed(&self, available: Option<String>) -> bool {
+        let mut announced = self.announced();
+        if announced.as_ref() == Some(&available) {
+            return false;
+        }
+        *announced = Some(available);
+        true
     }
 }
 
@@ -225,9 +253,73 @@ async fn commit(app: &AppHandle, request_id: String, version: String) {
 /// The hello the shell writes to a daemon it just started.
 pub fn hello(app: &AppHandle) -> FromShell {
     let status = app.try_state::<UpdateState>().map(|state| state.snapshot());
+    let available = status.as_ref().and_then(flow::available_version);
+    if let Some(remote) = app.try_state::<RemoteUpdates>() {
+        *remote.announced() = Some(available.clone());
+    }
     FromShell::Hello {
         version: crate::control::CONTROL_VERSION,
         enabled: status.as_ref().is_some_and(|status| status.enabled),
         not_applied_version: status.and_then(|status| status.not_applied_version),
+        available_version: available,
+    }
+}
+
+/// Tells the daemon about a change in the newer release this app knows of
+/// (ADR-138), so other reins can offer to update this machine even when
+/// their own build is older. Compared here, on every updater emit, so only a
+/// change starts the send; the send runs on a task of its own, because the
+/// updater's state changes in places that may hold the daemon's lock. Each
+/// send reads the newest value announced, so a late task never puts back an
+/// older one.
+pub fn announce_available(app: &AppHandle, status: &UpdateStatus) {
+    let Some(remote) = app.try_state::<RemoteUpdates>() else {
+        return;
+    };
+    // Emits run outside the updater's lock, so this one's `status` may
+    // already be older than the state: read the state again.
+    let current = app.try_state::<UpdateState>().map(|state| state.snapshot());
+    if !remote.record_current(current.as_ref(), status) {
+        return;
+    }
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let Some(remote) = app.try_state::<RemoteUpdates>() else {
+            return;
+        };
+        let version = remote.announced().clone().flatten();
+        crate::daemon::send_control(&app, &FromShell::Available { version });
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_change_of_the_known_release_is_sent() {
+        let remote = RemoteUpdates::default();
+        // The first value is always news, even "none".
+        assert!(remote.changed(None));
+        assert!(!remote.changed(None), "a progress tick changes nothing");
+        assert!(remote.changed(Some("2.6.0".into())));
+        assert!(!remote.changed(Some("2.6.0".into())));
+        assert!(remote.changed(Some("2.6.1".into())));
+        assert!(remote.changed(None));
+        assert_eq!(*remote.announced(), Some(None));
+    }
+
+    #[test]
+    fn a_late_emit_records_the_updater_state_not_its_own_older_value() {
+        let remote = RemoteUpdates::default();
+        let none = crate::update_machine::initial("2.5.0".to_owned(), true, true);
+        let mut offered = none.clone();
+        offered.available_version = Some("2.6.0".into());
+        // The emit carrying "2.6.0" runs after the state moved on to "none".
+        assert!(remote.record_current(Some(&none), &offered));
+        assert_eq!(*remote.announced(), Some(None));
+        // Without the state to read, the emitted value stands.
+        assert!(remote.record_current(None, &offered));
+        assert_eq!(*remote.announced(), Some(Some("2.6.0".into())));
     }
 }

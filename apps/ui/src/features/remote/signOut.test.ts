@@ -34,7 +34,7 @@ import { machineSessionKeys } from "@/lib/client/secure";
 import { peekSecret, rememberSecret } from "@/lib/platform/secrets";
 
 import { type ActiveRemote, readActiveRemote, writeActiveRemote } from "./active";
-import { deleteAccount, getRemoteState, signOut } from "./remoteStore";
+import { deleteAccount, getRemoteState, onAccountTeardown, signOut } from "./remoteStore";
 import { setConnectClient } from "./session";
 
 const ACTIVE: ActiveRemote = {
@@ -113,12 +113,34 @@ describe("signing out", () => {
       "rein.secure.session.mac_1",
       "rein.secure.session.mac_1.probe",
       "rein.secure.session.mac_1.update",
+      "rein.secure.session.mac_1.providers",
     ]);
     for (const key of keys) rememberSecret(key, "{}");
 
     await signOut();
 
     for (const key of keys) expect(peekSecret(key)).toBeNull();
+  });
+});
+
+describe("leaving the account", () => {
+  it("ends every side session's work before the app reconnects, page or no page", async () => {
+    vi.stubGlobal("fetch", () => Promise.resolve(new Response(null, { status: 204 })));
+    setConnectClient({ revokeSession: async () => undefined } as never);
+    const order: string[] = [];
+    const stop = onAccountTeardown(() => order.push(`teardown before ${host.restarts} restarts`));
+    // One feature's cleanup failing does not keep the person signed in.
+    const broken = onAccountTeardown(() => {
+      throw new Error("boom");
+    });
+    try {
+      await signOut();
+    } finally {
+      stop();
+      broken();
+    }
+    expect(order).toEqual(["teardown before 0 restarts"]);
+    expect(getRemoteState().phase).toBe("signed_out");
   });
 });
 
