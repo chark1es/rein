@@ -889,6 +889,7 @@
   "harnesses": {
     "title": "Harnesses",
     "lead": "The agent CLIs rein runs on this host. Latest versions come from the npm registry and are checked every few hours.",
+    "leadMachines": "The agent CLIs rein runs on each of your machines. Latest versions come from the npm registry and are checked every few hours.",
     "cliVersions": "CLI versions",
     "checkAgain": "Check again",
     "status": {
@@ -915,8 +916,25 @@
     "logLead": "Output from the last update.",
     "logEmpty": "No output yet.",
     "failed": "Failed",
+    "machines": {
+      "connected": "Connected",
+      "every": "All machines",
+      "everyUpdates_one": "{{count, number}} harness update on {{machines}}.",
+      "everyUpdates_other": "{{count, number}} harness updates on {{machines}}.",
+      "everyCurrent": "Nothing rein can update on the machines it reaches.",
+      "updateEverywhere": "Update all harnesses",
+      "unreachable": "Couldn’t reach this machine.",
+      "needsAdmin": "This device can read versions on {{name}} but not update them. Updating needs admin access there.",
+      "stale": "Couldn’t read the versions again: {{error}}",
+      "skip": {
+        "turnedOff": "Turned off on this account.",
+        "offline": "Offline. Its harnesses show here when it’s back.",
+        "notPaired": "This device isn’t paired with this machine, so it can’t read its harnesses."
+      }
+    },
     "acp": {
       "title": "Local ACP agents",
+      "titleOn": "Local ACP agents on {{name}}",
       "addButton": "Add ACP agent",
       "hint": "Any command that speaks the Agent Client Protocol over stdio. rein launches it with the arguments you write, literally, and no shell. It runs with this computer's privileges; install, sign in and update it yourself.",
       "empty": "No local ACP agents yet.",

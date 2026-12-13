@@ -879,6 +879,7 @@
   "harnesses": {
     "title": "Harness",
     "lead": "rein 在此主机上运行的智能体 CLI。最新版本来自 npm 仓库，每隔几小时检查一次。",
+    "leadMachines": "rein 在你每台机器上运行的智能体 CLI。最新版本来自 npm 注册表，每隔几小时检查一次。",
     "cliVersions": "CLI 版本",
     "checkAgain": "重新检查",
     "status": {
@@ -905,8 +906,24 @@
     "logLead": "上次更新的输出。",
     "logEmpty": "暂无输出。",
     "failed": "失败",
+    "machines": {
+      "connected": "已连接",
+      "every": "所有机器",
+      "everyUpdates_other": "{{machines}} 上有 {{count, number}} 个 Harness 更新。",
+      "everyCurrent": "rein 能连接的机器上没有可更新的内容。",
+      "updateEverywhere": "更新所有 Harness",
+      "unreachable": "无法连接这台机器。",
+      "needsAdmin": "此设备可以读取 {{name}} 上的版本，但无法更新。更新需要那台机器的管理员权限。",
+      "stale": "无法再次读取版本：{{error}}",
+      "skip": {
+        "turnedOff": "已在此账户中关闭。",
+        "offline": "离线。它重新上线后，Harness 会显示在这里。",
+        "notPaired": "此设备未与这台机器配对，因此无法读取它的 Harness。"
+      }
+    },
     "acp": {
       "title": "本地 ACP 智能体",
+      "titleOn": "{{name}} 上的本地 ACP 智能体",
       "addButton": "添加 ACP 智能体",
       "hint": "任何通过 stdio 使用 Agent Client Protocol 的命令。rein 会按你填写的参数原样启动它，不经过 shell。它以这台电脑的权限运行；安装、登录和更新需由你自己完成。",
       "empty": "还没有本地 ACP 智能体。",

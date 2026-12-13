@@ -172,6 +172,9 @@ class FakeMachine implements HostSession {
     this.updates.add(listener);
     return () => this.updates.delete(listener);
   }
+  onHarnessEvent() {
+    return () => {};
+  }
   onReady(listener: (info: ReadyInfo) => void) {
     this.readies.add(listener);
     return () => this.readies.delete(listener);

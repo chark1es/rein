@@ -56,6 +56,8 @@ const EXCLUDED: Record<string, string> = {
   "src/lib/client/mockMemory.ts": "the demo daemon's sample memories and its error replies",
   "src/features/ide/mockFs.ts": "the demo workspace's sample files",
   "src/features/attachments/demo.ts": "the demo transcript's sample attachment",
+  "src/features/hostUpdates/mockSessions.ts":
+    "the demo machines' sample harness updates and the daemon replies they stand in for",
   // The catalogue code itself: it holds no copy, only the means to load it.
   "src/lib/i18n/index.ts": "loads the catalogues; language names are each language's own",
   "src/lib/i18n/i18next.d.ts": "types the catalogue keys; no text",

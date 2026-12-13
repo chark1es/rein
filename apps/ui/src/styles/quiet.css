@@ -11633,3 +11633,12 @@ button.q-upd-notes {
     min-height: 44px;
   }
 }
+
+/* A quiet word beside a group heading: "Connected" beside the machine the
+   app is connected to on Settings → Harnesses (ADR-138). */
+.q-group-note {
+  margin-inline-start: 8px;
+  font-size: 12px;
+  font-weight: 400;
+  color: var(--fg-3);
+}

@@ -113,6 +113,7 @@ describe("signing out", () => {
       "rein.secure.session.mac_1",
       "rein.secure.session.mac_1.probe",
       "rein.secure.session.mac_1.update",
+      "rein.secure.session.mac_1.providers",
     ]);
     for (const key of keys) rememberSecret(key, "{}");
 

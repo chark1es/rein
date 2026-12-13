@@ -899,6 +899,7 @@
   "harnesses": {
     "title": "Harnesses",
     "lead": "Las CLI de agentes que rein ejecuta en este host. Las versiones más recientes vienen del registro de npm y se comprueban cada pocas horas.",
+    "leadMachines": "Las CLI de agentes que rein ejecuta en cada una de tus máquinas. Las versiones más recientes vienen del registro de npm y se comprueban cada pocas horas.",
     "cliVersions": "Versiones de las CLI",
     "checkAgain": "Volver a comprobar",
     "status": {
@@ -925,8 +926,26 @@
     "logLead": "Salida de la última actualización.",
     "logEmpty": "Todavía no hay salida.",
     "failed": "Fallido",
+    "machines": {
+      "connected": "Conectada",
+      "every": "Todas las máquinas",
+      "everyUpdates_one": "{{count, number}} actualización de harness en {{machines}}.",
+      "everyUpdates_many": "{{count, number}} actualizaciones de harnesses en {{machines}}.",
+      "everyUpdates_other": "{{count, number}} actualizaciones de harnesses en {{machines}}.",
+      "everyCurrent": "No hay nada que rein pueda actualizar en las máquinas a las que llega.",
+      "updateEverywhere": "Actualizar todos los harnesses",
+      "unreachable": "No se pudo conectar con esta máquina.",
+      "needsAdmin": "Este dispositivo puede leer las versiones de {{name}}, pero no actualizarlas. Para actualizar se necesita acceso de administrador allí.",
+      "stale": "No se pudieron volver a leer las versiones: {{error}}",
+      "skip": {
+        "turnedOff": "Desactivada en esta cuenta.",
+        "offline": "Sin conexión. Sus harnesses aparecerán aquí cuando vuelva.",
+        "notPaired": "Este dispositivo no está emparejado con esta máquina, así que no puede leer sus harnesses."
+      }
+    },
     "acp": {
       "title": "Agentes ACP locales",
+      "titleOn": "Agentes ACP locales en {{name}}",
       "addButton": "Añadir agente ACP",
       "hint": "Cualquier comando que hable Agent Client Protocol por stdio. rein lo lanza con los argumentos que escribas, literalmente y sin shell. Se ejecuta con los privilegios de este equipo; instálalo, inicia sesión y actualízalo tú.",
       "empty": "Aún no hay agentes ACP locales.",

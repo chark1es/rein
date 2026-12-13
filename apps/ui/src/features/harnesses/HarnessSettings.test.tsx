@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 
 import { readFileSync } from "node:fs";
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 vi.mock("@/lib/store/appStore", () => ({
@@ -32,7 +32,8 @@ const store = vi.hoisted(() => {
   };
 });
 
-vi.mock("./harnessStore", () => ({
+vi.mock("./harnessStore", async (original) => ({
+  harnessUpdatable: (await original<typeof import("./harnessStore")>()).harnessUpdatable,
   useHarnessVersions: () => undefined,
   useAcpAgents: () => undefined,
   useHarnesses: (selector: (state: unknown) => unknown) => selector(store.state),
@@ -46,7 +47,43 @@ vi.mock("./harnessStore", () => ({
   loadAcpAgentSpec: () => Promise.resolve({}),
 }));
 
-import type { HarnessVersionInfo } from "@/gen";
+const remote = vi.hoisted(() => ({
+  state: { machines: [] as unknown[], activeMachineId: null as string | null },
+  unpaired: new Set<string>(),
+}));
+vi.mock("@/features/remote/remoteStore", () => ({
+  useRemote: (selector: (state: unknown) => unknown) => selector(remote.state),
+  getRemoteState: () => remote.state,
+  machineVerified: (_state: unknown, id: string) => (remote.unpaired.has(id) ? "no" : "unknown"),
+}));
+
+const fleet = vi.hoisted(() => ({
+  state: { machines: {} as Record<string, unknown>, everywhere: false },
+  plan: { count: 0, machineIds: [] as string[] },
+  updateMachineHarness: vi.fn(() => Promise.resolve()),
+  updateAllOnMachine: vi.fn(() => Promise.resolve()),
+  updateEverywhere: vi.fn(() => Promise.resolve()),
+  retryMachine: vi.fn(),
+}));
+vi.mock("./fleetHarnessStore", async (original) => {
+  const real = await original<typeof import("./fleetHarnessStore")>();
+  return {
+    providersSkip: real.providersSkip,
+    providersSignature: () => "",
+    updatableOn: real.updatableOn,
+    useFleetProviders: (selector: (state: unknown) => unknown) => selector(fleet.state),
+    watchProviders: () => () => {},
+    syncProviderSessions: () => {},
+    loadMachine: () => Promise.resolve(true),
+    everywherePlan: () => fleet.plan,
+    updateMachineHarness: fleet.updateMachineHarness,
+    updateAllOnMachine: fleet.updateAllOnMachine,
+    updateEverywhere: fleet.updateEverywhere,
+    retryMachine: fleet.retryMachine,
+  };
+});
+
+import type { HarnessVersionInfo, MachineSummary } from "@/gen";
 import { HarnessSettings, statusText } from "./HarnessSettings";
 
 describe("ACP agent form layout", () => {
@@ -213,5 +250,131 @@ describe("harness rows, as T3 Code lists providers", () => {
     };
     render(<HarnessSettings />);
     expect(screen.getByText("Updating · added 1 package in 4s")).toBeTruthy();
+  });
+});
+
+describe("harnesses on every machine (ADR-138)", () => {
+  const machine = (id: string, overrides: Partial<MachineSummary> = {}): MachineSummary => ({
+    id,
+    name: id,
+    online: true,
+    last_seen: null,
+    daemon_device_id: null,
+    hosts: [{ id: `h-${id}`, name: id, kind: "host", distro: null, enabled: true }],
+    addresses: [],
+    ...overrides,
+  });
+  const codex: HarnessVersionInfo = {
+    harness: "codex",
+    installed: "0.172.0",
+    latest: "0.173.0",
+    update_available: true,
+    method: { kind: "npm", package: "@openai/codex", command: "npm i -g @openai/codex@latest" },
+    path: null,
+  };
+  const entry = (overrides: Record<string, unknown> = {}) => ({
+    phase: "ready",
+    rows: [codex],
+    error: null,
+    canUpdate: true,
+    loading: false,
+    updating: {},
+    output: {},
+    results: {},
+    updatingAll: false,
+    ...overrides,
+  });
+
+  afterEach(() => {
+    cleanup();
+    remote.state = { machines: [], activeMachineId: null };
+    remote.unpaired = new Set();
+    fleet.state = { machines: {}, everywhere: false };
+    fleet.plan = { count: 0, machineIds: [] };
+    fleet.updateMachineHarness.mockClear();
+    fleet.updateAllOnMachine.mockClear();
+    fleet.updateEverywhere.mockClear();
+    store.state = { ...store.base };
+  });
+
+  it("lists the connected machine first, then every other machine with its own updates", async () => {
+    remote.state = {
+      machines: [machine("orion"), machine("atlas")],
+      activeMachineId: "atlas",
+    };
+    store.state = { ...store.base, rows: [codex] };
+    fleet.state = { machines: { orion: entry() }, everywhere: false };
+    fleet.plan = { count: 2, machineIds: ["atlas", "orion"] };
+    render(<HarnessSettings />);
+
+    const headings = screen.getAllByRole("heading", { level: 2 }).map((node) => node.textContent);
+    expect(headings.slice(0, 2)).toEqual(["atlasConnected", "orion"]);
+    expect(screen.getByText("2 harness updates on atlas and orion.")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Update all harnesses" }));
+    expect(fleet.updateEverywhere).toHaveBeenCalled();
+
+    const orion = screen.getByRole("region", { name: "orion" });
+    fireEvent.click(within(orion).getByRole("button", { name: "Update all" }));
+    expect(fleet.updateAllOnMachine).toHaveBeenCalledWith("orion");
+    fireEvent.click(
+      within(orion).getByRole("button", { name: "Codex: Update available, view details" }),
+    );
+    fireEvent.click(await screen.findByRole("button", { name: "Update now" }));
+    expect(fleet.updateMachineHarness).toHaveBeenCalledWith("orion", "codex");
+    // The connected machine keeps its ACP agents, named for it.
+    expect(screen.getByRole("heading", { name: "Local ACP agents on atlas" })).toBeTruthy();
+  });
+
+  it("says why a machine is not asked, and offers Retry when it could not be reached", () => {
+    remote.unpaired = new Set(["stranger"]);
+    remote.state = {
+      machines: [
+        machine("atlas"),
+        machine("away", { online: false }),
+        machine("stranger"),
+        machine("lost"),
+      ],
+      activeMachineId: "atlas",
+    };
+    fleet.state = {
+      machines: { lost: entry({ phase: "unreachable", rows: [] }) },
+      everywhere: false,
+    };
+    render(<HarnessSettings />);
+    expect(screen.getByText("Offline. Its harnesses show here when it’s back.")).toBeTruthy();
+    expect(
+      screen.getByText(
+        "This device isn’t paired with this machine, so it can’t read its harnesses.",
+      ),
+    ).toBeTruthy();
+    expect(screen.getByText("Couldn’t reach this machine.")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    expect(fleet.retryMachine).toHaveBeenCalledWith("lost");
+    expect(screen.getByText("Nothing rein can update on the machines it reaches.")).toBeTruthy();
+  });
+
+  it("says a session without admin can only read versions, and offers no Update", async () => {
+    remote.state = { machines: [machine("atlas"), machine("orion")], activeMachineId: "atlas" };
+    fleet.state = { machines: { orion: entry({ canUpdate: false }) }, everywhere: false };
+    render(<HarnessSettings />);
+    expect(
+      screen.getByText(
+        "This device can read versions on orion but not update them. Updating needs admin access there.",
+      ),
+    ).toBeTruthy();
+    const orion = screen.getByRole("region", { name: "orion" });
+    expect(within(orion).queryByRole("button", { name: "Update all" })).toBeNull();
+    fireEvent.click(
+      within(orion).getByRole("button", { name: "Codex: Update available, view details" }),
+    );
+    expect(await screen.findByText("npm i -g @openai/codex@latest")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Update now" })).toBeNull();
+  });
+
+  it("keeps the one-machine page as it was", () => {
+    remote.state = { machines: [machine("atlas")], activeMachineId: "atlas" };
+    render(<HarnessSettings />);
+    expect(screen.getByRole("heading", { name: "CLI versions" })).toBeTruthy();
+    expect(screen.queryByText("All machines")).toBeNull();
   });
 });

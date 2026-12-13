@@ -84,6 +84,13 @@ export function useHarnesses<T>(selector: (value: HarnessState) => T): T {
   );
 }
 
+/** Whether rein can run this harness's update itself (Update now). */
+export function harnessUpdatable(row: HarnessVersionInfo): boolean {
+  const runnable =
+    row.method.kind === "self_update" || row.method.kind === "npm" || row.method.kind === "bun";
+  return row.update_available && runnable;
+}
+
 /** Harnesses whose installed copy is older than the registry's. */
 export function harnessUpdateCount(value: HarnessState): number {
   return value.rows.filter((row) => row.update_available).length;

@@ -12,7 +12,7 @@ import { pathsFor } from "@/features/remote/active";
 import { remoteDescriptorFor, remoteUsesFixtures } from "@/features/remote/remoteStore";
 import { mintRelayUrlFor } from "@/features/remote/session";
 import { machineAdmitted } from "@/features/remote/switchGate";
-import type { ClientRequest, HostUpdateEvent } from "@/gen";
+import type { ClientRequest, HarnessUpdateEvent, HostUpdateEvent } from "@/gen";
 import { ReinClient, type ResponseOf } from "@/lib/client/client";
 import { SecureTransport, type SideSessionPurpose, sideSessionKey } from "@/lib/client/secure";
 import type { ConnectionSnapshot, ReadyInfo } from "@/lib/client/types";
@@ -26,6 +26,8 @@ export interface HostSession {
     options?: { timeoutMs?: number },
   ): Promise<ResponseOf<T>>;
   onHostUpdate(listener: (event: HostUpdateEvent) => void): () => void;
+  /** Harness update output on that machine (ADR-138). */
+  onHarnessEvent(listener: (event: HarnessUpdateEvent) => void): () => void;
   /** Every later handshake, after the daemon restarted. */
   onReady(listener: (info: ReadyInfo) => void): () => void;
   onStatus(listener: (snapshot: ConnectionSnapshot) => void): () => void;
@@ -63,6 +65,7 @@ export function clientSession(client: ReinClient): HostSession {
     },
     request: (body, options) => client.request(body, options),
     onHostUpdate: (listener) => client.onHostUpdateEvent(listener),
+    onHarnessEvent: (listener) => client.onHarnessEvent(listener),
     onReady: (listener) => client.onReady(listener),
     onStatus: (listener) => client.onStatus(listener),
     close() {

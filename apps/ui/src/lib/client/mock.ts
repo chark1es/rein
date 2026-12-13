@@ -7032,7 +7032,7 @@ function harnessName(harness: HarnessKind): string {
 }
 
 /** Four harnesses in four states: self-update, npm, hand-run, and no source. */
-function mockHarnessVersions(): HarnessVersionInfo[] {
+export function mockHarnessVersions(): HarnessVersionInfo[] {
   return [
     {
       harness: "claude_code",

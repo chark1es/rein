@@ -879,6 +879,7 @@
   "harnesses": {
     "title": "Harness",
     "lead": "rein がこのホストで実行するエージェント CLI です。最新バージョンは npm レジストリから取得し、数時間ごとに確認します。",
+    "leadMachines": "rein が各マシンで実行するエージェント CLI です。最新バージョンは npm レジストリから取得し、数時間ごとに確認します。",
     "cliVersions": "CLI のバージョン",
     "checkAgain": "再確認",
     "status": {
@@ -905,8 +906,24 @@
     "logLead": "直近のアップデートの出力です。",
     "logEmpty": "まだ出力はありません。",
     "failed": "失敗",
+    "machines": {
+      "connected": "接続中",
+      "every": "すべてのマシン",
+      "everyUpdates_other": "{{machines}} に {{count, number}} 件の Harness 更新があります。",
+      "everyCurrent": "rein が接続できるマシンに更新できるものはありません。",
+      "updateEverywhere": "すべての Harness を更新",
+      "unreachable": "このマシンに接続できませんでした。",
+      "needsAdmin": "このデバイスは {{name}} のバージョンを読み取れますが、更新はできません。更新にはそのマシンの管理者アクセスが必要です。",
+      "stale": "バージョンを再取得できませんでした: {{error}}",
+      "skip": {
+        "turnedOff": "このアカウントでオフになっています。",
+        "offline": "オフラインです。戻ると Harness がここに表示されます。",
+        "notPaired": "このデバイスはこのマシンとペアリングされていないため、Harness を読み取れません。"
+      }
+    },
     "acp": {
       "title": "ローカル ACP エージェント",
+      "titleOn": "{{name}} のローカル ACP エージェント",
       "addButton": "ACP エージェントを追加",
       "hint": "stdio で Agent Client Protocol を話すコマンドなら何でも使えます。rein は入力した引数をそのまま使い、シェルを介さずに起動します。このコンピューターの権限で実行されます。インストール、サインイン、アップデートはご自身で行ってください。",
       "empty": "ローカル ACP エージェントはまだありません。",

@@ -3,6 +3,7 @@ import type {
   ClientRequest,
   DeviceInfo,
   Event,
+  HarnessUpdateEvent,
   HostUpdateEvent,
   ProtoErrorCode,
   ResponseBody,
@@ -809,6 +810,7 @@ export class ReinClient {
   private readonly terminalListeners = new Set<(notice: TerminalExitNotice) => void>();
   private readonly readyListeners = new Set<(info: ReadyInfo) => void>();
   private readonly hostUpdateListeners = new Set<(event: HostUpdateEvent) => void>();
+  private readonly harnessListeners = new Set<(event: HarnessUpdateEvent) => void>();
   private readonly pending = new Map<number, Pending>();
   /** The server frame being joined from chunks, if any. */
   private receivedChunk: { index: number; text: string } | null = null;
@@ -1099,6 +1101,16 @@ export class ReinClient {
   onHostUpdateEvent(listener: (event: HostUpdateEvent) => void): () => void {
     this.hostUpdateListeners.add(listener);
     return () => this.hostUpdateListeners.delete(listener);
+  }
+
+  /**
+   * Harness update output of this connection's machine (ADR-138), whether
+   * or not it is the computer in front: Settings → Providers follows other
+   * machines' updates on clients of their own.
+   */
+  onHarnessEvent(listener: (event: HarnessUpdateEvent) => void): () => void {
+    this.harnessListeners.add(listener);
+    return () => this.harnessListeners.delete(listener);
   }
 
   /** Subscribes to ephemeral terminal exit notices. */
@@ -1799,6 +1811,7 @@ export class ReinClient {
     // Harness update output is a live stream of the running command; a
     // reconnecting view re-reads the versions instead of replaying it.
     if (frame.kind === "harness_event") {
+      for (const listener of this.harnessListeners) listener(frame.event);
       emitHarnessFrame(this, frame.event);
       return;
     }
