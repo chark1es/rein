@@ -365,7 +365,7 @@ class Controller {
     this.stops.push(
       this.session.onStatus((snapshot) => {
         this.patch({ online: snapshot.status === "online" });
-        if (snapshot.status === "offline" && this.gone()) this.end();
+        if (snapshot.status === "offline") this.stoppedRetrying();
       }),
     );
     this.stops.push(this.session.onReady((info) => this.handshake(info)));
@@ -408,7 +408,30 @@ class Controller {
       return;
     }
     this.interrupt();
-    void this.load();
+    void this.load().finally(() => releaseIfIdle(this));
+  }
+
+  /**
+   * The connection stopped and will not retry by itself (`offline`: it was
+   * stopped, refused for good, or waits for a sign-in). What ran is settled
+   * as interrupted. A side session closes and its machine offers Retry,
+   * with the rows it last read; the app's own client ends this controller
+   * when it is no longer that machine's, and otherwise waits for it.
+   */
+  private stoppedRetrying(): void {
+    if (!this.current()) return;
+    if (this.gone()) {
+      this.end();
+      return;
+    }
+    this.interrupt();
+    if (this.kind === "side") {
+      this.patch({ phase: "unreachable", online: false, loading: false });
+      this.dispose();
+      if (watchers === 0) dropEntry(this.key);
+      return;
+    }
+    releaseIfIdle(this);
   }
 
   /** Applies one streamed update event from this machine. */
@@ -815,7 +838,9 @@ export function retryMachine(key: string): void {
   const controller = controllers.get(key);
   if (controller?.busy()) return;
   controller?.dispose();
-  dropEntry(key);
+  // Checking again; how its last updates ended stays on the rows meanwhile.
+  const previous = state.machines[key];
+  if (previous) setEntry(key, { ...blank(false), ...pickRun(previous) });
   syncProviderSessions();
 }
 

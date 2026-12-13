@@ -829,6 +829,82 @@ describe("a session that reconnects", () => {
   });
 });
 
+describe("a session that stops retrying", () => {
+  it("settles a single update as interrupted, closes, and offers Retry with the rows", async () => {
+    const orion = new FakeHost([row("codex")]);
+    account(null, [[summary("orion"), orion]]);
+    release = watchProviders();
+    await ready("orion");
+    const single = updateMachineHarness("orion", "codex");
+    await until(() => orion.updates().length === 1);
+    // The relay refused the session for good: the client gives up.
+    orion.setStatus("offline");
+    await single;
+    const entry = machine("orion");
+    expect(entry?.phase).toBe("unreachable");
+    expect(entry?.updating.codex).toBe(false);
+    expect(entry?.results.codex).toMatchObject({ interrupted: true });
+    expect(entry?.rows.map((candidate) => candidate.harness)).toEqual(["codex"]);
+    expect(orion.closed).toBe(true);
+    expect(orion.listening()).toBe(false);
+    // Retry opens a new session and keeps how the update ended.
+    orion.closed = false;
+    orion.status = "online";
+    retryMachine("orion");
+    await ready("orion");
+    expect(opened).toEqual(["orion:providers", "orion:providers"]);
+    expect(machine("orion")?.results.codex).toMatchObject({ interrupted: true });
+  });
+
+  it("settles the front's update when the app's client stops and waits for a sign-in", async () => {
+    const atlas = new FakeHost([row("codex")]);
+    account("atlas", [[summary("atlas"), atlas]]);
+    release = watchProviders();
+    await ready("atlas");
+    const single = updateMachineHarness("atlas", "codex");
+    await until(() => atlas.updates().length === 1);
+    // Still Atlas's client, but it stopped retrying.
+    atlas.setStatus("offline");
+    await single;
+    expect(machine("atlas")?.updating.codex).toBe(false);
+    expect(machine("atlas")?.results.codex).toMatchObject({ interrupted: true });
+    expect(atlas.listening()).toBe(true);
+  });
+
+  it("stops an Update all, says what never started, and closes after the page closed", async () => {
+    const orion = new FakeHost([row("codex"), row("opencode")]);
+    account(null, [[summary("orion"), orion]]);
+    release = watchProviders();
+    await ready("orion");
+    const run = updateAllOnMachine("orion");
+    await until(() => orion.updates().length === 1);
+    release();
+    release = null;
+    expect(orion.closed).toBe(false);
+    orion.setStatus("offline");
+    await run;
+    expect(orion.closed).toBe(true);
+    expect(machine("orion")).toBeUndefined();
+    expect(orion.updates()).toEqual(["codex"]);
+  });
+
+  it("closes a session whose missed finish a reconnect settled after the page closed", async () => {
+    const orion = new FakeHost([row("codex")]);
+    account(null, [[summary("orion"), orion]]);
+    release = watchProviders();
+    await ready("orion");
+    void updateMachineHarness("orion", "codex");
+    await until(() => orion.updates().length === 1);
+    release();
+    release = null;
+    orion.setStatus("degraded");
+    orion.reconnect();
+    await until(() => orion.closed);
+    expect(orion.listening()).toBe(false);
+    expect(machine("orion")).toBeUndefined();
+  });
+});
+
 describe("after the page closed", () => {
   it("follows a single update to its end, then closes the session", async () => {
     const orion = new FakeHost([row("codex")]);

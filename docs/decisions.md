@@ -10172,7 +10172,7 @@ install queue. Nothing in a run looks up "the current client" later:
   then gets the borrowed one.
 
 **One cleanup path.** Every way a run ends (a finish, a refusal, a failure, the end of an Update
-all, an interruption) goes through `releaseIfIdle`, which closes a controller that is idle and
+all, an interruption by a reconnect or a connection that stopped) goes through `releaseIfIdle`, which closes a controller that is idle and
 that no page needs, or whose machine now wants the other kind of connection; an open page then
 starts the right one. Closing the page closes idle controllers; busy ones close once their run
 ends. Leaving the account (sign-out or account deletion) runs `onAccountTeardown` hooks before the
@@ -10182,7 +10182,11 @@ covers probe and update sessions too), whether or not a page is open.
 **Reconnects.** Every handshake re-reads `SelfUpdate.allowed`; every reconnect also re-reads the
 list. Output streamed while the connection was down is lost, so rows that were updating are
 settled as interrupted ("Lost track of this update…", not "Failed") instead of spinning, and an
-Update all stops rather than start the next install on a guess. A row follows its connection's
+Update all stops rather than start the next install on a guess; the harnesses still waiting say
+they were not started. A connection that stops retrying (`offline`: stopped, refused for good, or
+waiting for a sign-in) settles its rows the same way. A side session then closes, and its machine
+shows "Couldn't reach this machine" with Retry above the rows it last read, so how each update
+ended stays visible; Retry opens a new session and keeps those results. A row follows its connection's
 status, so Update now is off while it reconnects.
 
 - A machine turned off, offline, or not paired with this device is not asked; its group says why.

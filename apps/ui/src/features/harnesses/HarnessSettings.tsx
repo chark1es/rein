@@ -839,21 +839,28 @@ function OtherMachineGroup({ machine }: { machine: MachineSummary }) {
       </LoadingState>
     );
   } else if (entry.phase === "unreachable") {
+    // A session that stopped keeps the rows it read, with how their updates
+    // ended, under its Retry.
     body = (
-      <div className="q-field">
-        <div className="lab">
-          <div className="s">{t("harnesses.machines.unreachable")}</div>
+      <>
+        <div className="q-field">
+          <div className="lab">
+            <div className="s">{t("harnesses.machines.unreachable")}</div>
+          </div>
+          <div className="ctl">
+            <button
+              type="button"
+              className="q-btn secondary"
+              onClick={() => retryMachine(machine.id)}
+            >
+              {t("common:retry")}
+            </button>
+          </div>
         </div>
-        <div className="ctl">
-          <button
-            type="button"
-            className="q-btn secondary"
-            onClick={() => retryMachine(machine.id)}
-          >
-            {t("common:retry")}
-          </button>
-        </div>
-      </div>
+        {entry.rows.map((row) => (
+          <MachineHarnessRow key={row.harness} machineKey={machine.id} row={row} />
+        ))}
+      </>
     );
   } else if (entry.phase === "failed") {
     body = <p className="q-muted">{entry.error}</p>;

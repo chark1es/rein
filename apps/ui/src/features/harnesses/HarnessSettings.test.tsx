@@ -442,6 +442,36 @@ describe("harnesses on every machine (ADR-138)", () => {
     expect(screen.getByText("Nothing rein can update on the machines it reaches.")).toBeTruthy();
   });
 
+  it("keeps the rows of a machine whose session stopped, with how their update ended", () => {
+    remote.state = { machines: [machine("atlas"), machine("orion")], activeMachineId: "atlas" };
+    fleet.state = {
+      machines: {
+        orion: other({
+          phase: "unreachable",
+          online: false,
+          results: {
+            codex: {
+              ok: false,
+              interrupted: true,
+              message:
+                "Lost track of this update when the connection dropped. Check again to see how it went.",
+            },
+          },
+        }),
+      },
+      everywhere: false,
+    };
+    render(<HarnessSettings />);
+    const orion = screen.getByRole("region", { name: "orion" });
+    expect(within(orion).getByText("Couldn’t reach this machine.")).toBeTruthy();
+    expect(within(orion).getByRole("button", { name: "Retry" })).toBeTruthy();
+    expect(
+      within(orion).getByText(
+        "Lost track of this update when the connection dropped. Check again to see how it went.",
+      ),
+    ).toBeTruthy();
+  });
+
   it("says a session without admin can only read versions, and offers no Update", async () => {
     remote.state = { machines: [machine("atlas"), machine("orion")], activeMachineId: "atlas" };
     fleet.state = { machines: { orion: other({ canUpdate: false }) }, everywhere: false };
