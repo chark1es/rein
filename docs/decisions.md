@@ -10201,9 +10201,21 @@ shows "Couldn't reach this machine" with Retry above the rows it last read, so h
 ended stays visible; Retry opens a new session and keeps those results. A row follows its connection's
 status, so Update now is off while it reconnects.
 
+**A request without an answer is not a refusal.** Only the daemon's own refusal of
+`update_harness` shows on the row and lets the queue go on to the next harness. When the request
+went out but its acknowledgement was lost (the connection dropped, or it timed out), the install
+may be running there, so the queue stops at once: the row says this app lost track of it and a
+late `finished` still settles it, and the harnesses still waiting say they were not started.
+Nothing more is sent on the next connection, which would otherwise start a second install after
+the page said the batch stopped.
+
 - **One eligibility rule decides which other machines get new work**
-  (`features/remote/machineReach.ts`): turned off, offline, or not reachable by this device are
-  skipped, and the group says why. Reachable uses the same trust and link rules as the computers
+  (`features/remote/machineReach.ts`): removed on this device, turned off, offline, or not
+  reachable by this device are skipped, and the group says why. A machine removed on this device
+  (`removedMachines.ts`, docs/computers.md) stays listed with "Removed on this device" and takes
+  nothing new until Add back, whatever its trust and even when a probe of it is cached; Settings
+  → Harnesses and both update pages follow removals, compared codes, links and devices as they
+  change (`useReachInputs`), not only the next change of the machine list. Reachable uses the same trust and link rules as the computers
   this device keeps connected (`machineSync.ts`, ADR-097, ADR-115): rein-connect must not refuse
   the link, and either the account vouches for the machine's daemon key (`account_trusted`) or
   this device compared its code. A linked machine the account vouches for counts even with no

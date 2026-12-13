@@ -41,8 +41,8 @@ import type {
   MachineSummary,
   SelfUpdate,
 } from "@/gen";
-import type { ReinClient } from "@/lib/client/client";
-import { toProtoError } from "@/lib/client/errors";
+import { neverDispatched, type ReinClient } from "@/lib/client/client";
+import { clientSource, ReinRequestError, toProtoError } from "@/lib/client/errors";
 import type { ReadyInfo } from "@/lib/client/types";
 import { i18n } from "@/lib/i18n";
 import {
@@ -341,6 +341,15 @@ function timedOutRest(): HarnessResult {
 function alreadyUpdating(error: unknown): boolean {
   const proto = toProtoError(error);
   return proto.code === "conflict" && /already updating/i.test(proto.message);
+}
+
+/**
+ * Whether the daemon itself answered the request with a refusal. Anything
+ * else (a dropped connection, a timeout, no socket) leaves its outcome
+ * unknown or says it never went: the install may be running there.
+ */
+function daemonRefused(error: unknown): boolean {
+  return error instanceof ReinRequestError && clientSource(error.proto) === null;
 }
 
 /** One harness waiting in a machine's install queue. */
@@ -650,7 +659,13 @@ class Controller {
 
   /**
    * Asks the daemon to update `harness`. Resolves whether it runs there now
-   * (started, or already running); a refusal is shown on the row.
+   * (started, or already running). Only the daemon's own refusal is shown on
+   * the row and lets the queue go on to the next harness. With no answer
+   * (the connection dropped before the acknowledgement, or it timed out)
+   * the install may be running there: the queue stops at once, so nothing
+   * more is sent on the next connection, the row says this app lost track of
+   * it (a late `finished` still settles it), and the harnesses still waiting
+   * say they were not started.
    */
   private async send(harness: HarnessKind): Promise<boolean> {
     const entry = this.entry();
@@ -669,6 +684,14 @@ class Controller {
       if (!now) return false;
       // Still running there: its `finished` settles the row.
       if (alreadyUpdating(error)) return true;
+      if (!daemonRefused(error)) {
+        const unsent = neverDispatched(error);
+        this.interrupt({
+          running: (kind) => (kind === harness && unsent ? notStarted() : interrupted()),
+          waiting: notStarted,
+        });
+        return false;
+      }
       this.patch({
         updating: { ...now.updating, [harness]: false },
         results: { ...now.results, [harness]: { ok: false, message: errorText(error) } },

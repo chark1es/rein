@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-
 import type {
+  ClientFrame,
   ClientRequest,
   HarnessKind,
   HarnessUpdateEvent,
@@ -8,8 +8,14 @@ import type {
   MachineSummary,
   ProtoError,
 } from "@/gen";
+import { ReinClient } from "@/lib/client/client";
 import { ReinRequestError, toProtoError } from "@/lib/client/errors";
-import type { ConnectionSnapshot, ReadyInfo } from "@/lib/client/types";
+import type {
+  ConnectionSnapshot,
+  ReadyInfo,
+  Transport,
+  TransportHandlers,
+} from "@/lib/client/types";
 import { i18n } from "@/lib/i18n";
 
 const remote = vi.hoisted(() => ({
@@ -135,7 +141,11 @@ import {
   clearRemovedMachines,
   removeMachineHere,
 } from "@/features/remote/removedMachines";
-import { type HostSession, setSessionOpenerForTests } from "../hostUpdates/hostSessions";
+import {
+  clientSession,
+  type HostSession,
+  setSessionOpenerForTests,
+} from "../hostUpdates/hostSessions";
 import {
   CHECK_LIMIT_MS,
   everywherePlan,
@@ -1288,6 +1298,121 @@ describe("switching the machine in front", () => {
     expect(machine("atlas")?.updating.codex).not.toBe(true);
     expect(atlas.updates()).toEqual(["codex"]);
     expect(rebuilt.updates()).toEqual([]);
+  });
+});
+
+/**
+ * One socket to a daemon, for the real `ReinClient`: it answers the
+ * handshake and the harness list, and records every install it is asked for
+ * without answering it; `onUpdate` decides what happens then.
+ */
+class DaemonSocket implements Transport {
+  readonly kind = "mock" as const;
+  handlers: TransportHandlers | null = null;
+  readonly updates: string[] = [];
+  constructor(
+    private readonly rows: HarnessVersionInfo[],
+    private readonly onUpdate: (socket: DaemonSocket) => void,
+  ) {}
+  connect(handlers: TransportHandlers): void {
+    this.handlers = handlers;
+    handlers.onOpen();
+  }
+  send(data: string | ArrayBuffer | Uint8Array): void {
+    if (typeof data !== "string") return;
+    const frame = JSON.parse(data) as ClientFrame;
+    const reply = (body: unknown) =>
+      this.handlers?.onMessage(
+        JSON.stringify({ kind: "response", id: frame.id, result: { Ok: body } }),
+      );
+    switch (frame.body.type) {
+      case "hello":
+        reply({
+          type: "hello",
+          protocol_version: 1,
+          server_version: "test",
+          device_id: "dev_test",
+          daemon_machine_id: "orion",
+          local_host: "host_test",
+          hosts: [],
+          daemon_timezone: "UTC",
+        });
+        return;
+      case "subscribe":
+        reply({ type: "subscribed", replay_through: 0 });
+        return;
+      case "list_harness_versions":
+        reply({ type: "harness_versions", harnesses: this.rows });
+        return;
+      case "update_harness":
+        this.updates.push(frame.body.harness);
+        this.onUpdate(this);
+        return;
+      default:
+        return;
+    }
+  }
+  close(): void {}
+  drop(): void {
+    this.handlers?.onClose({ code: 1006, reason: "", wasClean: false });
+  }
+}
+
+describe("a request whose answer is lost", () => {
+  it("stops the queue when the connection drops before the acknowledgement, and sends nothing on the next socket", async () => {
+    const sockets: DaemonSocket[] = [];
+    const client = new ReinClient({
+      transportLabel: "mock",
+      topics: ["hosts"],
+      reconnect: { baseMs: 1, jitter: 0, maxAttempts: 4 },
+      transportFactory: () => {
+        // The first socket drops once Codex is sent, before its ack.
+        const socket = new DaemonSocket([row("codex"), row("opencode")], (current) => {
+          if (current === sockets[0]) queueMicrotask(() => current.drop());
+        });
+        sockets.push(socket);
+        return socket;
+      },
+    });
+    remote.machines = [summary("orion")];
+    remote.activeMachineId = null;
+    setSessionOpenerForTests({
+      open: () => {
+        client.start();
+        return clientSession(client);
+      },
+    });
+    release = watchProviders();
+    await ready("orion");
+    const run = updateAllOnMachine("orion");
+    await run;
+    // The next socket came up and the list was read again over it.
+    await until(() => sockets.length >= 2 && machine("orion")?.online === true);
+    await tick();
+    expect(sockets[0]?.updates).toEqual(["codex"]);
+    expect(sockets.slice(1).flatMap((socket) => socket.updates)).toEqual([]);
+    expect(machine("orion")?.results.codex).toMatchObject({ ok: false, interrupted: true });
+    expect(machine("orion")?.results.codex?.message).toBe(i18n.t("settings:harnesses.interrupted"));
+    expect(machine("orion")?.results.opencode?.message).toBe(
+      i18n.t("settings:harnesses.notStarted"),
+    );
+    expect(machine("orion")?.updatingAll).toBe(false);
+    expect(machine("orion")?.queued).toEqual({});
+    release();
+    release = null;
+    client.stop();
+  });
+
+  it("goes on past the daemon's own refusal", async () => {
+    const orion = new FakeHost([row("codex"), row("opencode")]);
+    orion.refuse = "Codex is working on a turn.";
+    account(null, [[summary("orion"), orion]]);
+    release = watchProviders();
+    await ready("orion");
+    const run = updateAllOnMachine("orion");
+    await until(() => orion.updates().length === 2);
+    expect(orion.updates()).toEqual(["codex", "opencode"]);
+    await run;
   });
 });
 
