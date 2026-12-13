@@ -911,6 +911,7 @@
     "notStarted": "未开始：轮到它之前连接已中断。机器恢复连接后请再次更新。",
     "machines": {
       "connected": "已连接",
+      "connectedMachine": "当前连接的机器",
       "every": "所有机器",
       "checking": "正在检查每台机器…",
       "everyUpdates_other": "{{machines}} 上有 {{count, number}} 个 Harness 更新。",

@@ -931,6 +931,7 @@
     "notStarted": "No se inició: la conexión se cayó antes de su turno. Vuelve a actualizarlo cuando la máquina esté de vuelta.",
     "machines": {
       "connected": "Conectada",
+      "connectedMachine": "la máquina conectada",
       "every": "Todas las máquinas",
       "checking": "Comprobando cada máquina…",
       "everyUpdates_one": "{{count, number}} actualización de harness en {{machines}}.",

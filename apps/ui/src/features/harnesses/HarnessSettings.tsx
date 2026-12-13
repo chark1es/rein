@@ -56,6 +56,7 @@ import {
   providersSkip,
   retryMachine,
   syncProviderSessions,
+  THIS_MACHINE,
   updatableOn,
   updateAllOnMachine,
   updateEverywhere,
@@ -917,8 +918,17 @@ function EveryMachineField({ frontName }: { frontName: string | null }) {
   const machines = useRemote((state) => state.machines);
   // biome-ignore lint/correctness/useExhaustiveDependencies: the plan reads these stores; they say when to read it again.
   const plan = useMemo(() => everywherePlan(), [fleetMachines, machines]);
-  const names = plan.machineIds.map(
-    (id) => machines.find((machine) => machine.id === id)?.name ?? frontName ?? id,
+  // A machine in front that is on no account is named by its host, never
+  // by its internal key.
+  const hostName = useApp((state) =>
+    state.localHostId ? (state.hosts[state.localHostId]?.name ?? null) : null,
+  );
+  const names = plan.machineIds.map((id) =>
+    id === THIS_MACHINE
+      ? (hostName ?? t("harnesses.machines.connectedMachine"))
+      : (machines.find((machine) => machine.id === id)?.name ??
+        frontName ??
+        t("harnesses.machines.connectedMachine")),
   );
   return (
     <div className="q-field">

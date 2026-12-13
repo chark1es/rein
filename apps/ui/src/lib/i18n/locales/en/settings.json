@@ -921,6 +921,7 @@
     "notStarted": "Not started: the connection dropped before its turn. Update it again once the machine is back.",
     "machines": {
       "connected": "Connected",
+      "connectedMachine": "the connected machine",
       "every": "All machines",
       "checking": "Checking each machine…",
       "everyUpdates_one": "{{count, number}} harness update on {{machines}}.",

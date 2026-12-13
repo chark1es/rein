@@ -911,6 +911,7 @@
     "notStarted": "開始されませんでした。順番が来る前に接続が切れました。マシンが戻ったら、もう一度更新してください。",
     "machines": {
       "connected": "接続中",
+      "connectedMachine": "接続中のマシン",
       "every": "すべてのマシン",
       "checking": "各マシンを確認しています…",
       "everyUpdates_other": "{{machines}} に {{count, number}} 件の Harness 更新があります。",

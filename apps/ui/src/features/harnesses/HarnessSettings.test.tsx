@@ -10,6 +10,8 @@ const app = vi.hoisted(() => ({
     connection: { status: "online" },
     focus: null as string | null,
     daemonMachineId: null as string | null,
+    localHostId: null as string | null,
+    hosts: {} as Record<string, { name: string }>,
   },
 }));
 vi.mock("@/lib/store/appStore", () => ({
@@ -374,7 +376,7 @@ describe("harnesses on every machine (ADR-138)", () => {
     cleanup();
     remote.state = { machines: [], activeMachineId: null };
     remote.unpaired = new Set();
-    app.state = { ...app.state, focus: null, daemonMachineId: null };
+    app.state = { ...app.state, focus: null, daemonMachineId: null, localHostId: null, hosts: {} };
     fleet.state = { machines: {}, everywhere: false };
     fleet.plan = { count: 0, machineIds: [], checking: false };
     fleet.updateMachineHarness.mockClear();
@@ -567,6 +569,22 @@ describe("harnesses on every machine (ADR-138)", () => {
     expect(screen.queryByText("Not connected.")).toBeNull();
     expect(screen.getByText("Update available · 0.173.0")).toBeTruthy();
     expect(screen.getByRole("button", { name: "Update all" })).toBeTruthy();
+  });
+
+  it("names a front that is on no account by its host, never by its internal key", () => {
+    remote.state = { machines: [machine("orion")], activeMachineId: null };
+    fleet.state = {
+      machines: { [THIS_MACHINE]: entry({ rows: [codex] }), orion: other() },
+      everywhere: false,
+    };
+    fleet.plan = { count: 2, machineIds: [THIS_MACHINE, "orion"], checking: false };
+    const { unmount } = render(<HarnessSettings />);
+    expect(screen.getByText("2 harness updates on the connected machine and orion.")).toBeTruthy();
+    unmount();
+    app.state = { ...app.state, localHostId: "h-desk", hosts: { "h-desk": { name: "Desk" } } };
+    render(<HarnessSettings />);
+    expect(screen.getByText("2 harness updates on Desk and orion.")).toBeTruthy();
+    expect(screen.queryByText(/@this/)).toBeNull();
   });
 
   it("keeps the one-machine page as it was", () => {
