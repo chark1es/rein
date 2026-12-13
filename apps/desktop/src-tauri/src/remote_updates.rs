@@ -47,6 +47,17 @@ impl RemoteUpdates {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
+
+    /// Records `available` as the value to announce; whether it differs from
+    /// the last one.
+    fn changed(&self, available: Option<String>) -> bool {
+        let mut announced = self.announced();
+        if announced.as_ref() == Some(&available) {
+            return false;
+        }
+        *announced = Some(available);
+        true
+    }
 }
 
 fn ledger(app: &AppHandle) -> MutexGuard<'_, Ledger> {
@@ -247,23 +258,43 @@ pub fn hello(app: &AppHandle) -> FromShell {
 
 /// Tells the daemon about a change in the newer release this app knows of
 /// (ADR-138), so other reins can offer to update this machine even when
-/// their own build is older. Sent from a task of its own, because the
-/// updater's state changes in places that may hold the daemon's lock; each
-/// send reads the newest state, so a late one never wins over a newer one.
-pub fn announce_available(app: &AppHandle) {
+/// their own build is older. Compared here, on every updater emit, so only a
+/// change starts the send; the send runs on a task of its own, because the
+/// updater's state changes in places that may hold the daemon's lock. Each
+/// send reads the newest value announced, so a late task never puts back an
+/// older one.
+pub fn announce_available(app: &AppHandle, status: &UpdateStatus) {
+    let Some(remote) = app.try_state::<RemoteUpdates>() else {
+        return;
+    };
+    let available = flow::available_version(status);
+    if !remote.changed(available) {
+        return;
+    }
     let app = app.clone();
     tauri::async_runtime::spawn(async move {
         let Some(remote) = app.try_state::<RemoteUpdates>() else {
             return;
         };
-        let available = flow::available_version(&snapshot(&app));
-        {
-            let mut announced = remote.announced();
-            if announced.as_ref() == Some(&available) {
-                return;
-            }
-            *announced = Some(available.clone());
-        }
-        crate::daemon::send_control(&app, &FromShell::Available { version: available });
+        let version = remote.announced().clone().flatten();
+        crate::daemon::send_control(&app, &FromShell::Available { version });
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_change_of_the_known_release_is_sent() {
+        let remote = RemoteUpdates::default();
+        // The first value is always news, even "none".
+        assert!(remote.changed(None));
+        assert!(!remote.changed(None), "a progress tick changes nothing");
+        assert!(remote.changed(Some("2.6.0".into())));
+        assert!(!remote.changed(Some("2.6.0".into())));
+        assert!(remote.changed(Some("2.6.1".into())));
+        assert!(remote.changed(None));
+        assert_eq!(*remote.announced(), Some(None));
+    }
 }
