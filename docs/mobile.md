@@ -375,6 +375,14 @@ Hosts) → Relay → `demo.example.com` → Use.
 - **Interface updates.** A release build downloads signed newer builds of the web interface and
   runs them from the next start, with the built-in interface as the fallback; a debug build never
   checks. See [mobile-ota.md](mobile-ota.md).
+- **Updating your machines from the phone.** Settings → Hosts & devices (Machines) and
+  Settings → General → About offer **Update** for any machine behind the newest release that
+  machine's own feed offers, so a phone on an older store build can still update a desktop or a
+  server ([ADR-138](decisions.md#adr-138-each-machine-reports-its-own-newest-release-and-settings--harnesses-updates-every-machines-harnesses),
+  amending ADR-095). Settings → Harnesses lists every machine on the account with its harness
+  versions, a per-machine **Update all** and one **Update all harnesses**; each other machine is
+  reached through a session of its own while the page is open, and a device without admin access
+  there sees versions only.
 
 ## Agent alerts
 

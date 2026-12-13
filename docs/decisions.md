@@ -1505,7 +1505,8 @@ first authenticated record arrives, and `path_timeout_ms` after that.
 
 ## ADR-043: App updates live in the shell; harness updates live in the daemon
 
-**Status:** Accepted
+**Status:** Accepted. Amended by [ADR-138](#adr-138-each-machine-reports-its-own-newest-release-and-settings--harnesses-updates-every-machines-harnesses) (Settings → Harnesses updates every machine's
+harnesses, and the shell tells its daemon which newer release it knows of).
 
 Two things called "update" have different owners. The **desktop app** is replaced by the Tauri
 updater, so the shell owns the check, the four-hour timer, the download, stopping the daemon and the
@@ -5911,7 +5912,8 @@ existing list and `GetThread` paging already bound it).
 
 ## ADR-095: Desktop updates install silently, and any rein can update other machines
 
-**Status:** Accepted
+**Status:** Accepted. Amended by [ADR-138](#adr-138-each-machine-reports-its-own-newest-release-and-settings--harnesses-updates-every-machines-harnesses) (each machine reports its own newest
+release and is held to it, not only to this app's).
 
 Two problems, one feature. On Windows every desktop update showed the stock NSIS installer window,
 because the updater ran in `passive` mode (`/P`). And a person with rein on several machines had
@@ -10069,3 +10071,94 @@ depend on it.
   of it, and never moves while the button is held), a finger drag the system cancels, such as
   an edge swipe (the window stays where the finger last moved it), and a pen drag on the top
   row (the window moves, once per press).
+
+## ADR-138: Each machine reports its own newest release, and Settings → Harnesses updates every machine's harnesses
+
+**Status:** Accepted (2026-12-13). Amends ADR-095 and ADR-043.
+
+**Problem.** "On mobile I should have the ability to update the providers and update the app
+remotely." Two gaps stood in the way:
+
+1. **Remote rein updates compared machines with the wrong release.** ADR-095 held every machine to
+   `targetVersion()`: the newest of this app's own version and what this app's updater had found.
+   The phone and the web have no updater, so their target was their own version. A machine was
+   "behind" only when the phone was newer than it, and phone builds lag the desktop's. A phone on
+   2.5 never offered to update a desktop from 2.5 to 2.6, which is the normal case.
+2. **Harness updates reached only the machine on screen.** ADR-043 put harness updates in the
+   daemon and Settings → Harnesses talked to the connected machine only. Updating Codex on three
+   machines meant switching to each of them in turn.
+
+### Decision
+
+**Each machine says which release its own update would install.** `SelfUpdate` in `Hello` gains
+`available_version` (additive: `#[serde(default)]`, left out when empty, optional in TypeScript).
+It is set only when that release is newer than the running daemon. Where it comes from:
+
+- **A standalone `reind`** asks the same feed its update installs from (`Releases::latest`, the
+  configured repository, target and signing key) through a cache, `host_update::availability`:
+  - one check 30 s after startup, because a restart is when the running version changes;
+  - then only on demand: a `Hello` that finds the answer older than **six hours** starts one
+    check in the background and reports what is known now. The next probe (the UI probes every
+    minute while its list is open) sees the new answer. No connection ever waits for the feed and
+    connections add no requests: a phone opening and closing Settings all afternoon costs the
+    feed four requests at most, and a machine nobody looks at asks once per start;
+  - a failed check keeps the last answer and is retried after **30 minutes**, so an offline
+    machine asks at most twice an hour;
+  - a preparation's own read of the feed refreshes it too.
+
+  Six hours is the order of the release cadence and of the desktop app's four-hour check; a
+  person who wants it sooner sees it after the next daemon start or a preparation. A daemon that
+  cannot update itself from here (started by hand, an old service) still reports it, so the UI
+  can say "Update on that machine"; a build with no release source never checks.
+- **A desktop-hosted daemon** asks nothing itself. The app's updater already checks its feed
+  15 s after launch and every four hours (ADR-043); the shell says what it found over the control
+  channel (ADR-095): `available_version` in its `hello`, then an `available` line whenever the
+  newest of the offered and the downloaded version changes. An older daemon ignores the field and
+  drops the line; an older app sends neither, and the daemon reports nothing. With the app's
+  automatic check turned off nothing is reported either, which is the person's choice.
+
+**The UI holds each machine to its own target.** `machineTarget(machine, appTarget)` is the newest
+of this app's target (as before) and the machine's `available_version`. The version cell's Update
+and Retry, Update all, the summary on About and the phone's Machines card all use it; "didNotApply"
+compares the machine's own target. An older daemon that reports nothing keeps today's behaviour.
+When the machines that are behind share one target the summary names it ("2 machines run an older
+rein than 2.6.0"); otherwise it says they run an older rein than their newest release.
+
+**Settings → Harnesses lists every machine on the account.** The connected machine comes first
+with its full page (setup, ACP agents, as before), titled with its name and "Connected" when there
+are others. Every other machine gets a group of its own:
+
+- While the page is open, `fleetHarnessStore` opens a session to each reachable machine through
+  the ADR-095 opener, with a new side-session purpose `providers` (its own resume ticket, forgotten
+  at sign-out like the others). It sends `ListHarnessVersions` and `UpdateHarness`, and follows
+  `HarnessEvent` output through a per-client listener (`ReinClient.onHarnessEvent`), because the
+  shared frame bus drops frames from a computer that is not in front (ADR-115). Switching machines
+  is never needed and never happens.
+- A machine turned off, offline, or not paired with this device is not asked; its group says why.
+  A machine that does not answer its handshake says so and offers Retry. A machine that answered
+  with an error shows its message.
+- Updating needs the admin scope, as before. The session's `Hello` says whether it holds it
+  (`SelfUpdate.allowed`); without it the group says this device can read versions there but not
+  update them, and offers no Update buttons, only the manual command. An older daemon that does
+  not say is asked, and its refusal shows on the row.
+- Each machine's **Update all** runs its harnesses one at a time, as the connected machine's does.
+  **Update all harnesses** at the top runs every reachable machine at once, the connected one
+  included, each through its own list.
+- Closing the page closes idle sessions; a machine with an update still running keeps its session
+  until the update finishes, then closes it.
+
+The rows are the same component for every machine (`HarnessRow` with a `RowSource`), so a remote
+machine's row reads, opens its update and shows its log exactly like the connected one's. The
+page is the same at phone width; the existing group heading and row styles already wrap there.
+
+### Consequences
+
+- A phone on an older store build can update a desktop or server to the newest release, which was
+  the point. It still cannot update its own native shell; interface updates stay OTA (ADR-120).
+- A standalone daemon now reads its release feed without being asked to update: once per start
+  and at most every six hours while someone looks at it. It is the same unauthenticated GitHub
+  API read `reind update` makes.
+- The desktop control channel gains one message kind; both sides tolerate the other being older.
+- Settings → Harnesses opens one relay session per other online machine while it is open.
+- The demo's mock machines answer harness requests (`mockSessions.ts`), so the page shows every
+  state without a daemon.

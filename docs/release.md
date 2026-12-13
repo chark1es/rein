@@ -400,6 +400,19 @@ them, and the restarted daemon continues each one whose agent can resume its
 conversation. The others wait for **Continue**. With the setting off, the commit
 still refuses with `active_turns` until the person agrees to stop them.
 
+#### Which release another rein offers (ADR-138)
+
+Every daemon says in its `hello` which release its own update would install
+(`SelfUpdate.available_version`), and other reins hold it to the newest of that
+and their own idea of the newest release. So a phone or the web, which have no
+updater, still offer **Update** for a machine behind the newest release, even
+when the phone's own build is older. A standalone daemon reads the release feed
+for it once 30 s after it starts and then at most every six hours, only when a
+client connects (30 minutes after a failed read); a preparation's read refreshes
+it too. The bundled daemon of a desktop app reports what the app's own four-hour
+check found, sent by the app over the control channel. An older daemon or app
+reports nothing, and clients fall back to their own target.
+
 ## 4. Repository secrets and variables
 
 Set these under **Settings → Secrets and variables → Actions**. Names are used
