@@ -10223,7 +10223,10 @@ the page said the batch stopped.
   remote-update probe list, the fleet's `paired` flag, Update all harnesses' count and its
   dispatch, and a machine's own Update now and Update all: a machine switched off or gone offline
   while the page is open takes nothing new, while an install already asked of it keeps its
-  listener until its `finished`. The machine in front follows the same rule through `frontSkip`:
+  listener until its `finished`. A machine's queue asks the same rule again before it sends each
+  next install, page open or not: one removed or switched off mid-run sends nothing more, its
+  waiting rows say they were not started, the versions are not read again unless something still
+  shows them, and the session closes once the install already sent ends. The machine in front follows the same rule through `frontSkip`:
   the app is connected to it, so the relay's online flag and the trust rule do not apply, but a
   front switched off for the account (a signed-in desktop still reaches its own daemon over
   loopback) or removed here offers no Update now or Update all, says why in its group, and counts

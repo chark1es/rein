@@ -338,6 +338,14 @@ function notStarted(): HarnessResult {
   };
 }
 
+/**
+ * A result for a row whose turn never came because its machine stopped taking
+ * installs from this device first (removed here, turned off, offline).
+ */
+function notStartedSkipped(): HarnessResult {
+  return { ok: false, interrupted: true, message: i18n.t("settings:harnesses.notStartedSkipped") };
+}
+
 /** A result for a row whose `finished` did not come within `UPDATE_STEP_MS`. */
 function timedOut(): HarnessResult {
   return { ok: false, interrupted: true, message: i18n.t("settings:harnesses.timedOut") };
@@ -529,6 +537,13 @@ class Controller {
       updating: { ...entry.updating, [event.harness]: false },
       results: { ...entry.results, [event.harness]: { ok: event.ok, message: event.message } },
     });
+    // A machine that takes no more installs sends nothing next; unless a
+    // page shows it or the app's own list follows it, its versions need no
+    // read either.
+    if (!this.stillTakesWork() && !this.wanted() && !this.followsApp()) {
+      releaseIfIdle(this);
+      return;
+    }
     // The daemon re-detected the version; read it back before the next turn.
     const settling = this.load();
     this.settling = settling;
@@ -631,6 +646,23 @@ class Controller {
     return this.drain();
   }
 
+  /**
+   * Whether this machine still takes installs (`takesWork`). When it does
+   * not, the harnesses still waiting are dropped and say they were not
+   * started; an install already sent is still followed to its `finished`.
+   */
+  private stillTakesWork(): boolean {
+    if (this.takesWork()) return true;
+    const waiting = this.queue.splice(0).map((pending) => pending.harness);
+    const entry = this.entry();
+    if (entry && waiting.length > 0) {
+      const results = { ...entry.results };
+      for (const harness of waiting) results[harness] = notStartedSkipped();
+      this.patch({ queued: {}, results });
+    }
+    return false;
+  }
+
   /** The loop over the queue for the current run, started when there is none. */
   private drain(): Promise<void> {
     if (this.draining?.run === this.run) return this.draining.done;
@@ -656,6 +688,9 @@ class Controller {
       // needs it.
       await this.settling.catch(() => undefined);
       if (this.run !== run || this.queue[0] !== next) continue;
+      // Removed on this device or turned off since it was queued: nothing
+      // more goes to it.
+      if (!this.stillTakesWork()) return;
       this.queue.shift();
       const entry = this.entry();
       if (!entry) return;

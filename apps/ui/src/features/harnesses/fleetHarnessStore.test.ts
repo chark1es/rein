@@ -1228,6 +1228,55 @@ describe("after the page closed", () => {
     expect(machine("orion")).toBeUndefined();
   });
 
+  it("sends nothing more to a machine removed during its Update all, and closes once the sent install ends", async () => {
+    const orion = new FakeHost([row("codex"), row("opencode")]);
+    account(null, [[summary("orion"), orion]]);
+    release = watchProviders();
+    await ready("orion");
+    const run = updateAllOnMachine("orion");
+    await until(() => orion.updates().length === 1);
+    release();
+    release = null;
+    // Removed on this device while Codex installs; no page syncs.
+    removeMachineHere("orion");
+    const lists = orion.lists();
+    expect(orion.listening()).toBe(true);
+    orion.finish("codex");
+    // The install already sent settles; the one still waiting is not sent.
+    expect(machine("orion")?.results.codex?.ok).toBe(true);
+    expect(machine("orion")?.results.opencode?.message).toBe(
+      i18n.t("settings:harnesses.notStartedSkipped"),
+    );
+    await run;
+    await until(() => orion.closed);
+    expect(orion.updates()).toEqual(["codex"]);
+    expect(orion.lists()).toBe(lists);
+    expect(machine("orion")).toBeUndefined();
+  });
+
+  it("stops the queue when the machine goes while the versions are read again", async () => {
+    const orion = new FakeHost([row("codex"), row("opencode")]);
+    account(null, [[summary("orion"), orion]]);
+    release = watchProviders();
+    await ready("orion");
+    const run = updateAllOnMachine("orion");
+    await until(() => orion.updates().length === 1);
+    release();
+    release = null;
+    // Still eligible when Codex finishes, so its versions are read again;
+    // removed before that read answers.
+    const request = orion.request.bind(orion);
+    orion.request = async (body) => {
+      const answer = await request(body);
+      if (body.type === "list_harness_versions") removeMachineHere("orion");
+      return answer;
+    };
+    orion.finish("codex");
+    await run;
+    await until(() => orion.closed);
+    expect(orion.updates()).toEqual(["codex"]);
+  });
+
   it("closes the session after a refused update", async () => {
     const orion = new FakeHost([row("codex")]);
     orion.refuse = "Busy.";
