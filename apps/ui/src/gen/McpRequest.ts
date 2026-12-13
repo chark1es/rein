@@ -54,7 +54,13 @@ harness: HarnessKind,
 /**
  * Workspace to inspect for project-level configuration.
  */
-workspace: string | null, } | { "type": "resolve_conflict", 
+workspace: string | null, 
+/**
+ * Candidates to apply, by the name the preview listed. Absent
+ * applies every candidate, as older clients expect; older daemons
+ * ignore it and apply every candidate.
+ */
+names?: Array<string>, } | { "type": "resolve_conflict", 
 /**
  * Harness whose config produced the conflict.
  */

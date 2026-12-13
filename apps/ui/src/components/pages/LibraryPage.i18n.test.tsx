@@ -326,3 +326,34 @@ describe("the library pages in other languages", () => {
     expect(screen.getByRole("button", { name: "Aprobar una vez" })).toBeTruthy();
   });
 });
+
+describe("the empty MCP page", () => {
+  it("offers the servers the harnesses already have, next to adding one by hand", async () => {
+    setMcpRequesterForTests((request) => {
+      if (request.type === "list_servers")
+        return Promise.resolve({ type: "mcp_servers", servers: [] });
+      if (request.type !== "import") return Promise.reject(new Error(request.type));
+      const found = request.harness === "codex" ? [] : [{ ...github, name: "figma" }];
+      return Promise.resolve({
+        type: "mcp_import_preview",
+        preview: {
+          harness: request.harness,
+          origins: [],
+          candidates: found.map((server) => ({
+            name: server.name,
+            transport: server.transport,
+            origin: "~/.claude.json",
+            existing: false,
+          })),
+          conflicts: [],
+          selective: true,
+        },
+      });
+    });
+    await loadMcpServers();
+
+    render(<McpPage />);
+    expect(await screen.findByRole("button", { name: "Import 1 found server" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Add server" })).toBeTruthy();
+  });
+});

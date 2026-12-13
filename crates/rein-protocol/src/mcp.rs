@@ -428,6 +428,11 @@ pub struct McpImportPreview {
     pub candidates: Vec<McpImportCandidate>,
     /// Entries that collide by name with a different configuration.
     pub conflicts: Vec<McpImportConflict>,
+    /// Whether this daemon's [`McpRequest::ApplyImport`] honours `names`.
+    /// Older daemons omit it (read as `false`) and import every candidate,
+    /// so a client imports a subset from them one name at a time instead.
+    #[serde(default)]
+    pub selective: bool,
 }
 
 /// One tool exposed by the hub, with its namespace split out.
@@ -599,7 +604,7 @@ pub enum McpRequest {
         /// Workspace to inspect for project-level configuration.
         workspace: Option<String>,
     },
-    /// Apply every non-conflicting candidate from the last preview.
+    /// Apply the non-conflicting candidates from the last preview.
     ///
     /// Conflicts are never applied by this operation; they need an explicit
     /// [`McpRequest::ResolveConflict`]. Re-reading the same files makes this
@@ -609,6 +614,12 @@ pub enum McpRequest {
         harness: HarnessKind,
         /// Workspace to inspect for project-level configuration.
         workspace: Option<String>,
+        /// Candidates to apply, by the name the preview listed. Absent
+        /// applies every candidate, as older clients expect; older daemons
+        /// ignore it and apply every candidate.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        names: Option<Vec<String>>,
     },
     /// Apply one resolution from an [`McpImportPreview`].
     ResolveConflict {

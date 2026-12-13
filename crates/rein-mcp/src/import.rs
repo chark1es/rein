@@ -214,9 +214,19 @@ fn read_codex_file(path: &Path, scan: &mut ImportScan) -> Result<(), ImportError
     };
     let origin = path.display().to_string();
     scan.origins.push(origin.clone());
-    let value: toml::Value = toml::from_str(&text).map_err(|error| ImportError::Parse {
-        path: origin.clone(),
-        error: error.to_string(),
+    // The parser's full message quotes the offending line, which may hold a
+    // token; only its bare message and the line number leave this function.
+    let value: toml::Value = toml::from_str(&text).map_err(|error| {
+        let line = error
+            .span()
+            .map(|span| text[..span.start.min(text.len())].lines().count().max(1));
+        ImportError::Parse {
+            path: origin.clone(),
+            error: match line {
+                Some(line) => format!("{} (line {line})", error.message()),
+                None => error.message().to_owned(),
+            },
+        }
     })?;
     let Some(servers) = value.get("mcp_servers").and_then(toml::Value::as_table) else {
         return Ok(());
@@ -398,6 +408,7 @@ pub fn preview(
         origins: scan.origins,
         candidates,
         conflicts,
+        selective: true,
     }
 }
 
@@ -662,5 +673,21 @@ mod tests {
         assert!(record.tags.is_empty());
         let _ = McpSharePolicy::default();
         let _ = Utc::now();
+    }
+
+    /// A broken Codex file is reported without quoting the line, which may hold a token.
+    #[test]
+    fn a_codex_parse_error_never_quotes_the_file() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(home.path().join(".codex")).unwrap();
+        std::fs::write(
+            home.path().join(".codex").join("config.toml"),
+            "[mcp_servers.github]\nenv = { TOKEN = \"ghp_synthetic_secret\" \n",
+        )
+        .unwrap();
+        let error = read_native(HarnessKind::Codex, None, home.path()).unwrap_err();
+        let text = error.to_string();
+        assert!(!text.contains("ghp_synthetic_secret"), "{text}");
+        assert!(text.contains("line 2"), "{text}");
     }
 }

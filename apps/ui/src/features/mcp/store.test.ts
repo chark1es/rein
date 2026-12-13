@@ -8,6 +8,9 @@ import { lastToast } from "@/test/toasts";
 import { CONFLICT_CHOICES, conflictResolution } from "./labels";
 import {
   applyMcpEvent,
+  applyMcpImport,
+  detectedNewServers,
+  detectMcpImports,
   getMcpState,
   loadMcpServers,
   removeMcpServer,
@@ -55,6 +58,74 @@ afterEach(() => {
 });
 
 describe("MCP store", () => {
+  it("adds imported servers to the list instead of replacing it", async () => {
+    setMcpRequesterForTests(() => ok({ type: "mcp_servers", servers: [server()] }));
+    await loadMcpServers({ force: true });
+    const requests: McpRequest[] = [];
+    setMcpRequesterForTests((request) => {
+      requests.push(request);
+      return ok({ type: "mcp_servers", servers: [server({ id: "srv_2", name: "github" })] });
+    });
+
+    expect(await applyMcpImport("codex", null, ["github"])).toEqual(["github"]);
+
+    expect(requests).toEqual([
+      { type: "apply_import", harness: "codex", workspace: null, names: ["github"] },
+    ]);
+    expect(getMcpState().servers.map((entry) => entry.name)).toEqual(["github", "playwright"]);
+  });
+
+  it("reloads the list when an import fails part way", async () => {
+    setMcpRequesterForTests((request) =>
+      request.type === "apply_import"
+        ? Promise.reject(new ReinRequestError(protoError("internal", "disk full", null)))
+        : ok({ type: "mcp_servers", servers: [server({ name: "github" })] }),
+    );
+
+    expect(await applyMcpImport("codex", null, ["github", "linear"])).toBeNull();
+
+    await vi.waitFor(() =>
+      expect(getMcpState().servers.map((entry) => entry.name)).toEqual(["github"]),
+    );
+  });
+
+  it("detects every harness and counts a name found twice once", async () => {
+    setMcpRequesterForTests((request) => {
+      if (request.type !== "import") throw new Error(request.type);
+      if (request.harness === "antigravity") {
+        return Promise.reject(new ReinRequestError(protoError("internal", "bad json", null)));
+      }
+      const fresh = request.harness === "opencode" ? [] : ["github"];
+      return ok({
+        type: "mcp_import_preview",
+        preview: {
+          harness: request.harness,
+          origins: [],
+          candidates: fresh.map((name) => ({
+            name,
+            transport: server().transport,
+            origin: "~/x.json",
+            existing: false,
+          })),
+          conflicts: [],
+          selective: true,
+        },
+      });
+    });
+
+    const scans = await detectMcpImports(null);
+
+    expect(scans.map((scan) => scan.harness)).toEqual([
+      "claude_code",
+      "codex",
+      "opencode",
+      "antigravity",
+    ]);
+    // One unreadable file is reported in its own row, not thrown.
+    expect(scans[3]?.error).toBe("bad json");
+    expect(detectedNewServers(scans)).toEqual({ count: 1, harnesses: ["claude_code", "codex"] });
+  });
+
   it("keeps a failed list's error as sent and names the request as a kind", async () => {
     setMcpRequesterForTests(() =>
       Promise.reject(
