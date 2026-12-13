@@ -339,6 +339,7 @@ export function ProjectGroupSection({
             now={now}
             withProject={false}
             showHost={false}
+            folderName={group.chat ? null : group.name}
           />
         ) : null
       ) : group.threads.length === 0 ? (
@@ -355,6 +356,7 @@ export function ProjectGroupSection({
           now={now}
           withProject={false}
           showHost={false}
+          folderName={group.chat ? null : group.name}
         />
       )}
     </section>

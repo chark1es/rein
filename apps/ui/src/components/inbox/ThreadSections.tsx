@@ -51,6 +51,11 @@ type RowsProps = {
   withProject: boolean;
   showHost: boolean;
   projectNames?: Map<string, string>;
+  /**
+   * Rows under a project folder: the folder's name (as renamed), which names
+   * every row's project; null under the chats folder.
+   */
+  folderName?: string | null;
   className?: string;
   /** Each row's part in a drag, in the desktop sidebar's one list. */
   drag?: (thread: ThreadSummary) => RowDrag;
@@ -65,6 +70,7 @@ export function ThreadRows({
   withProject,
   showHost,
   projectNames,
+  folderName,
   className,
   drag,
 }: RowsProps) {
@@ -83,6 +89,13 @@ export function ThreadRows({
           resumeAt={thread.resume_at ?? thread.limit?.reset_at ?? null}
           now={now}
           context={withProject ? threadProject(thread, projectNames) : null}
+          project={
+            folderName !== undefined
+              ? folderName
+              : thread.chat
+                ? null
+                : threadProject(thread, projectNames)
+          }
           showHost={showHost}
           onOpen={() => openThread(thread.thread_id)}
           onIntent={() => prefetchThread(thread.thread_id)}
