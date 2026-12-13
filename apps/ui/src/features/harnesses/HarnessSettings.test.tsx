@@ -59,11 +59,21 @@ const remote = vi.hoisted(() => ({
 }));
 vi.mock("@/features/remote/remoteStore", () => ({
   useRemote: (selector: (state: unknown) => unknown) => selector(remote.state),
-  getRemoteState: () => remote.state,
-  machineVerified: (_state: unknown, id: string) => (remote.unpaired.has(id) ? "no" : "unknown"),
+  // Every machine is on this device's allowlist; an unpaired one is not linked.
+  getRemoteState: () => ({
+    ...remote.state,
+    device: { id: "dev_phone" },
+    verified: {
+      deviceId: "dev_phone",
+      machines: Object.fromEntries(
+        (remote.state.machines as Array<{ id: string }>).map((machine) => [machine.id, "key"]),
+      ),
+    },
+  }),
+  machineLink: (_state: unknown, id: string) => (remote.unpaired.has(id) ? "unlinked" : "linked"),
   onAccountTeardown: () => () => undefined,
   remoteUsesFixtures: () => false,
-  remoteDescriptorFor: () => null,
+  remoteDescriptorFor: (id: string) => ({ machineId: id, daemonNoiseKey: "key" }),
 }));
 
 const fleet = vi.hoisted(() => ({

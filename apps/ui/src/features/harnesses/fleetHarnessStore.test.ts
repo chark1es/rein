@@ -15,8 +15,19 @@ import { i18n } from "@/lib/i18n";
 const remote = vi.hoisted(() => ({
   machines: [] as MachineSummary[],
   activeMachineId: null as string | null,
+  /** Machines whose code this device never compared (absent from its allowlist). */
   unpaired: new Set<string>(),
+  /** Machines rein-connect does not link this device to. */
+  unlinked: new Set<string>(),
   teardowns: [] as Array<() => void>,
+  device: { id: "dev_phone" },
+  /** This device's allowlist: every machine but the unpaired ones. */
+  verified: {
+    deviceId: "dev_phone",
+    machines: new Proxy({} as Record<string, string>, {
+      get: (_target, id) => (typeof id === "string" && !remote.unpaired.has(id) ? "key" : undefined),
+    }),
+  },
 }));
 /** The app's own connections, as the app store keeps them (ADR-115). */
 const app = vi.hoisted(() => ({
@@ -51,9 +62,9 @@ const local = vi.hoisted(() => ({
 
 vi.mock("@/features/remote/remoteStore", () => ({
   getRemoteState: () => remote,
-  machineVerified: (_state: unknown, id: string) => (remote.unpaired.has(id) ? "no" : "unknown"),
+  machineLink: (_state: unknown, id: string) => (remote.unlinked.has(id) ? "unlinked" : "linked"),
   remoteUsesFixtures: () => false,
-  remoteDescriptorFor: () => null,
+  remoteDescriptorFor: (id: string) => ({ machineId: id, daemonNoiseKey: "key" }),
   onAccountTeardown: (teardown: () => void) => {
     remote.teardowns.push(teardown);
     return () => undefined;
@@ -369,6 +380,7 @@ beforeEach(() => {
   remote.machines = [];
   remote.activeMachineId = null;
   remote.unpaired = new Set();
+  remote.unlinked = new Set();
   app.focus = null;
   app.daemonMachineId = null;
   app.allowed = true;
@@ -445,6 +457,18 @@ describe("which machines are asked", () => {
     expect(providersSkip(summary("away", { online: false }))).toBe("offline");
     expect(providersSkip(summary("stranger"))).toBe("notPaired");
     expect(providersSkip(summary("orion"))).toBeNull();
+  });
+
+  it("asks a linked machine the account vouches for, with no code compared here", () => {
+    // The allowlist was begun and lists only Atlas; Orion joined later,
+    // linked and vouched for by the account (ADR-097), as the sidebar
+    // connects it (`machineSync.ts`).
+    remote.unpaired = new Set(["orion", "stray"]);
+    remote.unlinked = new Set(["stray"]);
+    expect(providersSkip(summary("orion", { account_trusted: true }))).toBeNull();
+    expect(providersSkip(summary("orion"))).toBe("notPaired");
+    // rein-connect refuses an unlinked machine, vouched for or not.
+    expect(providersSkip(summary("stray", { account_trusted: true }))).toBe("notPaired");
   });
 
   it("opens nothing while no page watches, and closes idle sessions when it closes", async () => {
@@ -1122,6 +1146,42 @@ describe("Update all harnesses", () => {
     vega.finish("opencode");
     await run;
     expect(getFleetProviders().everywhere).toBe(false);
+  });
+
+  it("plans and sends nothing new to a machine turned off while it installs, and still follows that install", async () => {
+    const atlas = new FakeHost([row("codex")]);
+    const orion = new FakeHost([row("codex"), row("opencode")]);
+    account("atlas", [
+      [summary("atlas"), atlas],
+      [summary("orion"), orion],
+    ]);
+    release = watchProviders();
+    await ready("atlas", "orion");
+    void updateMachineHarness("orion", "codex");
+    await until(() => orion.updates().length === 1);
+    // Orion is switched off for the account, and the page syncs.
+    remote.machines = [
+      summary("atlas"),
+      summary("orion", {
+        hosts: [{ id: "h-orion", name: "orion", kind: "host", distro: null, enabled: false }],
+      }),
+    ];
+    syncProviderSessions();
+    expect(everywherePlan()).toEqual({ count: 1, machineIds: ["atlas"], checking: false });
+    const run = updateEverywhere();
+    await until(() => atlas.updates().length === 1);
+    // Neither the fleet batch nor Orion's own Update all adds to it.
+    await updateAllOnMachine("orion");
+    await updateMachineHarness("orion", "opencode");
+    expect(getFleetProviders().machines.orion?.queued).toEqual({});
+    // The install asked before still settles over its listener, and then the
+    // session to a machine that takes no work closes.
+    expect(orion.listening()).toBe(true);
+    orion.finish("codex");
+    atlas.finish("codex");
+    await run;
+    await until(() => orion.closed);
+    expect(orion.updates()).toEqual(["codex"]);
   });
 
   it("waits for a slow machine instead of leaving it out", async () => {

@@ -10,12 +10,8 @@
  */
 
 import { useSyncExternalStore } from "react";
-import {
-  getRemoteState,
-  machineVerified,
-  remoteUsesFixtures,
-  shellKind,
-} from "@/features/remote/remoteStore";
+import { machineSkip, machineTrustedNow } from "@/features/remote/machineReach";
+import { getRemoteState, remoteUsesFixtures, shellKind } from "@/features/remote/remoteStore";
 import { readyVersion } from "@/features/updates/appUpdateLogic";
 import {
   getAppUpdateView,
@@ -295,7 +291,9 @@ export function fleet(machines: ReadonlyArray<MachineSummary>): FleetMachine[] {
     name: machine.name,
     online: machine.id === active ? getAppState().connection.status === "online" : machine.online,
     turnedOff: !machineEnabled(machine),
-    paired: machine.id === active || machineVerified(getRemoteState(), machine.id) !== "no",
+    // The account's trust and link rules (`machineReach.ts`); the machine in
+    // use is reached already.
+    paired: machine.id === active || machineTrustedNow(machine),
     hostedByThisApp: local !== null && machine.id === local,
     thisAppUnknown: unknown,
     probe: probeFor(machine.id, active),
@@ -313,19 +311,17 @@ export function fleet(machines: ReadonlyArray<MachineSummary>): FleetMachine[] {
 export { connectionKey } from "./hostSessions";
 
 /**
- * Whether a probe asks `machine`: online, on, paired, and another machine
- * than this app's own. The machine in use is asked only by a forced refresh
- * (`withActive`); otherwise its own connection says.
+ * Whether a probe asks `machine`: one the eligibility rule of remote work
+ * lets this device reach (`machineSkip`: on, online, trusted or compared),
+ * and another machine than this app's own. The machine in use is asked only
+ * by a forced refresh (`withActive`); otherwise its own connection says.
  */
 function probeable(machine: MachineSummary, local: string | null, withActive = false): boolean {
   const remote = getRemoteState();
   return (
-    machine.online &&
-    machineEnabled(machine) &&
+    machineSkip(machine) === null &&
     (withActive || machine.id !== remote.activeMachineId) &&
     machine.id !== local &&
-    // A machine this device never paired with refuses the session anyway.
-    machineVerified(remote, machine.id) !== "no" &&
     // A machine being updated is followed by its run.
     !runActive(state.runs[machine.id])
   );

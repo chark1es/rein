@@ -32,7 +32,8 @@
 
 import { useSyncExternalStore } from "react";
 
-import { getRemoteState, machineVerified, onAccountTeardown } from "@/features/remote/remoteStore";
+import { type MachineSkip, machineSkip } from "@/features/remote/machineReach";
+import { getRemoteState, onAccountTeardown } from "@/features/remote/remoteStore";
 import type {
   HarnessKind,
   HarnessUpdateEvent,
@@ -43,7 +44,6 @@ import type {
 import type { ReinClient } from "@/lib/client/client";
 import { toProtoError } from "@/lib/client/errors";
 import type { ReadyInfo } from "@/lib/client/types";
-import { machineEnabled } from "@/lib/host-switch";
 import { i18n } from "@/lib/i18n";
 import {
   type AppState,
@@ -87,7 +87,7 @@ const MAX_OUTPUT_LINES = 200;
 export const THIS_MACHINE = "@this";
 
 /** Why a machine on the account is not asked for its harnesses. */
-export type ProvidersSkip = "turnedOff" | "offline" | "notPaired";
+export type ProvidersSkip = MachineSkip;
 
 /** One machine's harnesses, as its controller read them. */
 export type MachineProviders = {
@@ -185,15 +185,12 @@ export function frontKey(app: AppState = getAppState()): string {
 }
 
 /**
- * Why `machine` is not asked for its harnesses, or `null` when it is. The
- * machine in front is always asked, through the app's own connection.
+ * Why `machine` is not asked for its harnesses, or `null` when it is: the
+ * one eligibility rule of remote work (`machineSkip`). The machine in front
+ * is always asked, through the app's own connection.
  */
 export function providersSkip(machine: MachineSummary): ProvidersSkip | null {
-  if (!machineEnabled(machine)) return "turnedOff";
-  if (!machine.online) return "offline";
-  // A machine this device never paired with refuses the session anyway.
-  if (machineVerified(getRemoteState(), machine.id) === "no") return "notPaired";
-  return null;
+  return machineSkip(machine);
 }
 
 /** The other machines on the account, in the relay's order. */
@@ -219,6 +216,19 @@ function wantedKind(key: string): "borrowed" | "side" | null {
   const machine = getRemoteState().machines.find((candidate) => candidate.id === key);
   if (!machine || providersSkip(machine) !== null) return null;
   return "side";
+}
+
+/**
+ * Whether machine `key` takes new installs now: the machine in front, or
+ * one the eligibility rule lets this device reach. A machine turned off or
+ * gone offline takes none, though what was asked of it is still followed.
+ */
+function takesWork(key: string): boolean {
+  if (key === frontKey()) {
+    const machine = getRemoteState().machines.find((candidate) => candidate.id === key);
+    return machine === undefined || machineSkip(machine, { online: true }) !== "turnedOff";
+  }
+  return wantedKind(key) !== null;
 }
 
 // ---------------------------------------------------------------------------
@@ -358,6 +368,11 @@ class Controller {
   /** Whether this controller reads the front's list again after its updates finish. */
   readsFinishesOfFront(): boolean {
     return this.current() && this.followsApp();
+  }
+
+  /** Whether this machine takes new installs now (`takesWork`) over this controller. */
+  takesWork(): boolean {
+    return this.current() && !this.gone() && takesWork(this.key);
   }
 
   /** Whether the borrowed client stopped being this machine's connection. */
@@ -536,7 +551,7 @@ class Controller {
    */
   private enqueue(harnesses: HarnessKind[]): Promise<void> {
     const entry = this.entry();
-    if (!entry || entry.canUpdate === false) return Promise.resolve();
+    if (!entry || entry.canUpdate === false || !this.takesWork()) return Promise.resolve();
     const added = harnesses.filter(
       (harness) =>
         entry.updating[harness] !== true &&
@@ -648,7 +663,7 @@ class Controller {
    */
   async updateAll(): Promise<void> {
     const entry = this.entry();
-    if (!entry || entry.updatingAll) return;
+    if (!entry || entry.updatingAll || !this.takesWork()) return;
     const harnesses = this.updatable();
     if (harnesses.length === 0) return;
     this.allToken += 1;
@@ -930,7 +945,7 @@ export function everywherePlan(): { count: number; machineIds: string[]; checkin
   const machineIds: string[] = [];
   let count = 0;
   for (const [key, entry] of Object.entries(state.machines)) {
-    if (!controllers.has(key)) continue;
+    if (!controllers.get(key)?.takesWork()) continue;
     const updatable = updatableOn(entry);
     if (updatable.length === 0) continue;
     count += updatable.length;
@@ -948,7 +963,10 @@ export async function updateEverywhere(): Promise<void> {
   if (state.everywhere || fleetChecking()) return;
   patch({ everywhere: true });
   try {
-    await Promise.all([...controllers.values()].map((controller) => controller.updateAll()));
+    // Planned and sent by the same rule: a machine turned off or gone offline
+    // since the page drew gets nothing new.
+    const eligible = [...controllers.values()].filter((controller) => controller.takesWork());
+    await Promise.all(eligible.map((controller) => controller.updateAll()));
   } finally {
     patch({ everywhere: false });
   }

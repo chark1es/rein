@@ -7,6 +7,11 @@ import type { ConnectionSnapshot, ReadyInfo } from "@/lib/client/types";
 const remote = vi.hoisted(() => ({
   machines: [] as MachineSummary[],
   activeMachineId: null as string | null,
+  /** Machines rein-connect does not link this device to. */
+  unlinked: new Set<string>(),
+  device: { id: "dev_phone" },
+  /** This device's allowlist (codes it compared); every machine unless a test says. */
+  verified: null as null | { deviceId: string; machines: Record<string, string> },
 }));
 const app = vi.hoisted(() => ({
   update: null as null | {
@@ -35,8 +40,15 @@ const app = vi.hoisted(() => ({
 
 vi.mock("@/features/remote/remoteStore", () => ({
   onAccountTeardown: () => () => undefined,
-  getRemoteState: () => remote,
-  machineVerified: () => "unknown",
+  getRemoteState: () => ({
+    ...remote,
+    verified: remote.verified ?? {
+      deviceId: "dev_phone",
+      machines: Object.fromEntries(remote.machines.map((machine) => [machine.id, "key"])),
+    },
+  }),
+  machineLink: (_state: unknown, id: string) => (remote.unlinked.has(id) ? "unlinked" : "linked"),
+  remoteDescriptorFor: (id: string) => ({ machineId: id, daemonNoiseKey: "key" }),
   remoteUsesFixtures: () => false,
   shellKind: () => "desktop",
   useRemote: () => null,
@@ -97,6 +109,7 @@ import {
   updateAllPlan,
   updateMachine,
 } from "./hostUpdateStore";
+import { skipReason } from "./hostUpdateLogic";
 import { confirmText, confirmTitle } from "./hostUpdateText";
 
 const updatable: SelfUpdate = {
@@ -258,6 +271,8 @@ beforeEach(() => {
   app.selfUpdateAt = null;
   remote.machines = [];
   remote.activeMachineId = null;
+  remote.unlinked = new Set();
+  remote.verified = null;
 });
 
 afterEach(() => {
@@ -716,6 +731,46 @@ describe("updating machines", () => {
     expect(opened.map(([id]) => id).sort()).toEqual(["m-orion", "m-vega"]);
     expect(getHostUpdates().probes["m-vega"]?.version).toBe("2.0.0");
     expect(getHostUpdates().unreachable["m-vega"]).toBe(true);
+  });
+
+  it("probes and pairs a linked machine the account vouches for, with no code compared here", async () => {
+    const atlas = new FakeMachine("atlas", "2.1.0");
+    const orion = new FakeMachine("orion", "2.1.0");
+    const stray = new FakeMachine("stray", "2.1.0");
+    const viewer = new FakeMachine("viewer", "2.0.0");
+    viewer.ready = () =>
+      Promise.resolve({ ...ready("2.0.0"), selfUpdate: { ...updatable, allowed: false } });
+    fleetOf(atlas, orion, stray, viewer);
+    // The allowlist was begun with Atlas and the viewer; Orion joined later,
+    // linked and vouched for by the account (ADR-097). The stray one is
+    // vouched for but not linked to this device.
+    remote.machines = remote.machines.map((machine) =>
+      machine.id === "m-orion" || machine.id === "m-stray"
+        ? { ...machine, account_trusted: true }
+        : machine,
+    );
+    remote.verified = {
+      deviceId: "dev_phone",
+      machines: { "m-atlas": "key", "m-viewer": "key" },
+    };
+    remote.unlinked = new Set(["m-stray"]);
+    await probeMachines(true);
+    expect(opened.map(([id]) => id).sort()).toEqual(["m-atlas", "m-orion", "m-viewer"]);
+    const paired = Object.fromEntries(
+      fleet(remote.machines).map((machine) => [machine.machineId, machine.paired]),
+    );
+    expect(paired).toEqual({
+      "m-atlas": true,
+      "m-orion": true,
+      "m-stray": false,
+      "m-viewer": true,
+    });
+    // A session without the admin scope still says its version; it is only
+    // not offered the install.
+    expect(getHostUpdates().probes["m-viewer"]?.version).toBe("2.0.0");
+    const viewerRow = fleet(remote.machines).find((machine) => machine.machineId === "m-viewer");
+    expect(viewerRow && skipReason(viewerRow, "2.1.0")).toBe("noPermission");
+    expect(updateAllPlan().targets.map((target) => target.machineId)).not.toContain("m-viewer");
   });
 
   it("a finished update leaves the row after a while", async () => {
