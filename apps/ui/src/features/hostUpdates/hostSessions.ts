@@ -12,7 +12,13 @@ import { pathsFor } from "@/features/remote/active";
 import { remoteDescriptorFor, remoteUsesFixtures } from "@/features/remote/remoteStore";
 import { mintRelayUrlFor } from "@/features/remote/session";
 import { machineAdmitted } from "@/features/remote/switchGate";
-import type { ClientRequest, HarnessUpdateEvent, HostUpdateEvent, MachineSummary } from "@/gen";
+import type {
+  ClientRequest,
+  HarnessUpdateEvent,
+  HostUpdateEvent,
+  MachineSummary,
+  Topic,
+} from "@/gen";
 import { ReinClient, type ResponseOf } from "@/lib/client/client";
 import { SecureTransport, type SideSessionPurpose, sideSessionKey } from "@/lib/client/secure";
 import type { ConnectionSnapshot, ReadyInfo } from "@/lib/client/types";
@@ -84,6 +90,9 @@ export function clientSession(client: ReinClient): HostSession {
   };
 }
 
+/** What a side session subscribes to: its machine's updates and harnesses. */
+export const SIDE_SESSION_TOPICS: Topic[] = ["hosts"];
+
 /** Real machines: a new encrypted client per session. */
 export const liveSessions: HostSessionOpener = {
   open(machineId, purpose) {
@@ -93,6 +102,10 @@ export const liveSessions: HostSessionOpener = {
       token: null,
       transportLabel: "encrypted",
       requestTimeoutMs: 15_000,
+      // Probes, updates and harness lists read hellos, replies and the
+      // `hosts` frames (update progress, harness output); none of that
+      // machine's thread traffic needs to cross the relay (ADR-138).
+      topics: SIDE_SESSION_TOPICS,
       // A restart can take a minute (a silent desktop install, a service's
       // restart delay); keep trying at a steady pace through it.
       reconnect: { baseMs: 1_000, maxMs: 4_000, jitter: 0.2, maxAttempts: 90 },
