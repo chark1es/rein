@@ -10129,7 +10129,11 @@ topic. It is not replayed; a reconnect's `Hello` says the same. Older clients ig
 they do not know (the UI's dispatch falls through, and no Rust client outside the daemon reads
 `ServerFrame`). The app keeps each connected computer's `selfUpdate` current from it, front and
 background alike, so the machine in use offers a release its daemon found after the phone
-connected. A forced refresh of the machines list also probes the machine in use, for an older
+connected. A push that arrives between a `Hello` and the ready it leads to (while the client
+subscribes and the gap replays) is not heard on its own: the client folds the latest one,
+withdrawal included, into that handshake's ready before any listener hears it, so the hello the
+app reads on a first connect or a reconnect already carries it, and the older hello never
+overrides it. A forced refresh of the machines list also probes the machine in use, for an older
 daemon that pushes nothing. Every answer carries when this app heard it (the hello and each push
 stamp `selfUpdateAt`; each successful probe its own time), and the most recent answer about the
 same running version wins, an explicit "nothing to offer" included, never simply the highest
@@ -10197,9 +10201,24 @@ shows "Couldn't reach this machine" with Retry above the rows it last read, so h
 ended stays visible; Retry opens a new session and keeps those results. A row follows its connection's
 status, so Update now is off while it reconnects.
 
-- A machine turned off, offline, or not paired with this device is not asked; its group says why.
-  A machine that does not answer its handshake says so and offers Retry. A machine that answered
-  with an error shows its message.
+- **One eligibility rule decides which other machines get new work**
+  (`features/remote/machineReach.ts`): turned off, offline, or not reachable by this device are
+  skipped, and the group says why. Reachable uses the same trust and link rules as the computers
+  this device keeps connected (`machineSync.ts`, ADR-097, ADR-115): rein-connect must not refuse
+  the link, and either the account vouches for the machine's daemon key (`account_trusted`) or
+  this device compared its code. A linked machine the account vouches for counts even with no
+  pairing record on this device. The same function feeds the harness controllers, the
+  remote-update probe list, the fleet's `paired` flag, Update all harnesses' count and its
+  dispatch, and a machine's own Update now and Update all: a machine switched off or gone offline
+  while the page is open takes nothing new, while an install already asked of it keeps its
+  listener until its `finished`. Whether this device may install there is still the admin scope
+  the machine's own handshake reports; a read-only device sees the versions.
+- **A side failure belongs to that side connection.** A side session that could not be reached
+  marks its machine "Couldn't reach this machine" for that machine over that connection only. The
+  machine coming to the front starts its borrowed controller at once, and the same machine
+  listed with other addresses is asked again. The front's Check again is always offered; on a
+  machine with no controller it tries again. Retry keeps the rows the machine last read on the
+  page until it answers. A machine that answered with an error shows its message.
 - Updating needs the admin scope, as before. The connection's `Hello` says whether it holds it
   (`SelfUpdate.allowed`), on the machine in front as on the others; without it the group says
   this device can read versions there but not update them, and offers no Update buttons, only the
@@ -10220,12 +10239,30 @@ status, so Update now is off while it reconnects.
   accepted and waits for the machine's one install slot (a fair lock, so in the order asked),
   with a line in its log saying it waits. A turn that started while it waited fails it when its
   turn comes. A request for a harness already running or waiting **joins** it: the daemon
-  answers `ack`, and its one `finished` answers both. An older daemon refuses that case as
-  "already updating"; the UI treats that refusal as still running and waits for `finished`,
-  never as done.
+  answers `ack`, and its one `finished` answers both. Every refusal check runs before a harness
+  is marked running, and the install is spawned in the same step, so a request only ever joins
+  an install that was admitted, and every admitted install ends with a `finished`. An older
+  daemon refuses that case as "already updating"; the UI treats that refusal as still running
+  and waits for `finished`, never as done.
+- **A run that cannot finish always settles.** The daemon gives one install **15 minutes**
+  (`INSTALL_TIMEOUT`, generous because a slow network takes minutes); past it the install's whole
+  process tree is killed (its process group, or its job object on Windows), its `finished` says
+  rein stopped it, and the machine's install slot goes to the next one, so a hung `npm i -g`
+  cannot block every later update there. The UI waits **10 minutes** for one install's
+  `finished` (it also covers a lost connection that keeps retrying): then the row says there was
+  no word from it and offers Check again, the rest of that machine's queue says it was not
+  started, the Update all ends, and `releaseIfIdle` closes the connection when no page needs it.
+  A `finished` heard later still settles the row.
 
 The rows are the same component for every machine (`HarnessRow` with a `RowSource`), so a remote
 machine's row reads, opens its update and shows its log exactly like the connected one's.
+
+**ACP agents belong to the client they came from.** The page now names the machine above the
+ACP agents ("Local ACP agents on atlas"), so the list must be that machine's. The harness store
+keeps the client the list came from (`agentsSource`); edits, removals, the edit form's read and
+probes go to that client. When another computer comes to the front the list and its probes are
+cleared and read again from the new one, a late reply from the last one is dropped, and an open
+editor closes, so Remove can never reach a machine other than the one whose agent it shows.
 
 **Every view and plan reads the controller's own list.** The machine in front's group, its Update
 all, Update all harnesses and the summary all read that machine's controller entry; Check again
@@ -10248,4 +10285,5 @@ page is the same at phone width; the existing group heading and row styles alrea
   subscribed to that machine's `hosts` topic only.
 - The daemon sends one more transient frame kind, `host_update_available`, on `hosts`.
 - The demo's mock machines answer harness requests (`mockSessions.ts`), so the page shows every
-  state without a daemon.
+  state without a daemon. The plain mock daemon names its machine (the mock account's atlas) in
+  its hello, so the mock account lists atlas once.
