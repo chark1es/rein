@@ -76,6 +76,27 @@ export function fleetTargetVersion(
   return target;
 }
 
+/**
+ * The version one machine should reach (ADR-138): the newest of this app's
+ * target and the release the machine's own update feed offers, as its daemon
+ * said in `hello`. A phone whose store build lags still offers a desktop the
+ * newest release; an older daemon that says nothing keeps `appTarget`.
+ */
+export function machineTarget(machine: Pick<FleetMachine, "probe">, appTarget: string): string {
+  return fleetTargetVersion(appTarget, [machine.probe?.selfUpdate?.available_version]);
+}
+
+/**
+ * Whether a machine runs an older rein than its own target. This app's own
+ * machine is never "behind" here: it updates with the app.
+ */
+export function machineBehind(machine: FleetMachine, appTarget: string): boolean {
+  return (
+    !machine.hostedByThisApp &&
+    isBehind(machine.probe?.version ?? null, machineTarget(machine, appTarget))
+  );
+}
+
 /** What this app knows about one machine on the account. */
 export type FleetMachine = {
   machineId: string;
@@ -134,8 +155,9 @@ function blockedReason(blocked: SelfUpdateBlock | null | undefined): SkipReason 
 
 /**
  * Splits machines into those "Update all" updates and those it skips with a
- * reason. A machine that already runs `target` (or newer), and this app's own
- * machine (it updates with the app, last), are neither.
+ * reason. A machine that already runs its target (or newer), and this app's
+ * own machine (it updates with the app, last), are neither. `target` is this
+ * app's; each machine is held to [`machineTarget`].
  */
 export function collectUpdateTargets(
   machines: ReadonlyArray<FleetMachine>,
@@ -146,7 +168,7 @@ export function collectUpdateTargets(
   for (const machine of machines) {
     if (machine.hostedByThisApp) continue;
     const version = machine.probe?.version ?? null;
-    if (version !== null && !isBehind(version, target)) continue;
+    if (version !== null && !isBehind(version, machineTarget(machine, target))) continue;
     const skip = (reason: SkipReason) =>
       skipped.push({ machineId: machine.machineId, name: machine.name, reason });
     const reason = skipReason(machine, target);
@@ -160,8 +182,8 @@ export function collectUpdateTargets(
 }
 
 /**
- * Why one machine cannot be updated from here now to `target`, or `null`
- * when it can.
+ * Why one machine cannot be updated from here now to its target (this app's
+ * `target` or the newer release the machine offers), or `null` when it can.
  */
 export function skipReason(machine: FleetMachine, target: string): SkipReason | null {
   if (machine.turnedOff) return "turnedOff";
@@ -180,7 +202,11 @@ export function skipReason(machine: FleetMachine, target: string): SkipReason | 
   // Installing it again would restart the machine without updating it
   // (T3 Code's `offersNotAppliedVersion`); someone retries it there.
   const notApplied = selfUpdate.not_applied_version;
-  if (notApplied && parse(notApplied) !== null && compareVersions(notApplied, target) === 0) {
+  if (
+    notApplied &&
+    parse(notApplied) !== null &&
+    compareVersions(notApplied, machineTarget(machine, target)) === 0
+  ) {
     return "didNotApply";
   }
   return null;

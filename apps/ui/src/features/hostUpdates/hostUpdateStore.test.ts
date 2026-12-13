@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { ClientRequest, HostUpdateEvent, MachineSummary, SelfUpdate } from "@/gen";
+import { CLIENT_VERSION } from "@/lib/client/client";
 import type { ConnectionSnapshot, ReadyInfo } from "@/lib/client/types";
 
 const remote = vi.hoisted(() => ({
@@ -77,6 +78,7 @@ import {
   runOnSession,
   setLoopbackForTests,
   updateAll,
+  updateAllPlan,
   updateMachine,
 } from "./hostUpdateStore";
 import { confirmText, confirmTitle } from "./hostUpdateText";
@@ -133,12 +135,20 @@ class FakeMachine implements HostSession {
   closed = false;
   /** What its hello says about continuing turns after a restart (ADR-117). */
   continueAfterRestart: boolean | null = null;
+  /** The newer release its own feed offers, as its hello says (ADR-138). */
+  available: string | null = null;
   constructor(
     readonly name: string,
     public version: string,
   ) {}
   ready = () =>
-    Promise.resolve({ ...ready(this.version), continueAfterRestart: this.continueAfterRestart });
+    Promise.resolve({
+      ...ready(this.version),
+      continueAfterRestart: this.continueAfterRestart,
+      ...(this.available
+        ? { selfUpdate: { ...updatable, available_version: this.available } }
+        : {}),
+    });
   // biome-ignore lint/suspicious/noExplicitAny: the fake answers loosely.
   async request(body: any): Promise<any> {
     this.sent.push(body);
@@ -319,6 +329,29 @@ describe("updating machines", () => {
 
   const prepared = (machine: FakeMachine) =>
     until(() => machine.sent.some((body) => body.type === "prepare_host_update"));
+
+  it("offers a machine its own newer release when this app has none (ADR-138)", async () => {
+    // A phone or the web: no updater of its own, so its target is its own
+    // version, the same as the desktop's. The desktop's feed has a newer one.
+    app.update = null;
+    const desktop = new FakeMachine("orion", CLIENT_VERSION);
+    desktop.available = "99.0.0";
+    const older = new FakeMachine("atlas", CLIENT_VERSION);
+    fleetOf(desktop, older);
+    await probeMachines(true);
+    expect(updateAllPlan().targets).toEqual([
+      { machineId: "m-orion", name: "orion", fromVersion: CLIENT_VERSION },
+    ]);
+    const run = updateMachine("m-orion");
+    await prepared(desktop);
+    desktop.emit({ stage: "ready_to_install", target_version: "99.0.0" });
+    await until(() => desktop.commits().length === 1);
+    desktop.restart("99.0.0");
+    await run;
+    expect(getHostUpdates().runs["m-orion"]).toEqual({ kind: "updated", version: "99.0.0" });
+    // The older daemon that says nothing was never touched.
+    expect(older.sent.some((body) => body.type === "prepare_host_update")).toBe(false);
+  });
 
   it("asks before stopping running turns, and a no changes nothing", async () => {
     const machine = new FakeMachine("orion", "2.1.0");

@@ -1494,6 +1494,7 @@
     "updateAll": "全部更新",
     "otherMachines": "其他机器",
     "behind_other": "有 {{count, number}} 台机器运行的 rein 早于 {{version}}。",
+    "behindMixed_other": "有 {{count, number}} 台机器运行的 rein 早于其最新版本。",
     "current": "从这里能连接的机器都运行 {{version}} 或更新版本。",
     "none": "你的 rein-connect 账户中的机器会显示在这里。",
     "thisAppLast": "此应用最后更新，因为它需要重启。",

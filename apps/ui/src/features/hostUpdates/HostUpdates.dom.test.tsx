@@ -70,6 +70,20 @@ describe("HostVersionCell", () => {
     expect(update).toHaveBeenCalledWith("m-orion");
   });
 
+  it("offers Update when the machine's own feed has a newer release than this app (ADR-138)", () => {
+    // A phone on 2.1.0 and a desktop on 2.1.0 whose feed offers 2.2.0.
+    render(
+      <HostVersionCell
+        machine={machine({
+          probe: { version: "2.1.0", selfUpdate: { ...updatable, available_version: "2.2.0" } },
+        })}
+        target="2.1.0"
+      />,
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Update rein on orion" }));
+    expect(update).toHaveBeenCalledWith("m-orion");
+  });
+
   it("offers no Update while this app does not know which machine is its own", () => {
     render(<HostVersionCell machine={machine({ thisAppUnknown: true })} target="2.2.0" />);
     expect(screen.getByText("Not checked yet")).toBeTruthy();

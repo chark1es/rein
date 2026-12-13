@@ -1517,6 +1517,8 @@
     "otherMachines": "Other machines",
     "behind_one": "{{count, number}} machine runs an older rein than {{version}}.",
     "behind_other": "{{count, number}} machines run an older rein than {{version}}.",
+    "behindMixed_one": "{{count, number}} machine runs an older rein than its newest release.",
+    "behindMixed_other": "{{count, number}} machines run an older rein than their newest release.",
     "current": "Every machine reachable from here runs {{version}} or newer.",
     "none": "Machines on your rein-connect account show here.",
     "thisAppLast": "This app updates last, because it restarts.",

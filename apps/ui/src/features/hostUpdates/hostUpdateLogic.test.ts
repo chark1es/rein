@@ -8,7 +8,9 @@ import {
   type FleetMachine,
   fleetTargetVersion,
   isBehind,
+  machineBehind,
   machinesToConfirm,
+  machineTarget,
   proveRestart,
   runActive,
   runFromStage,
@@ -191,6 +193,54 @@ describe("collectUpdateTargets", () => {
         "2.3.0",
       ),
     ).toBe(null);
+  });
+});
+
+describe("per-machine targets (ADR-138)", () => {
+  const offering = (version: string, available: string | null): FleetMachine["probe"] => ({
+    version,
+    selfUpdate: { ...updatable, ...(available ? { available_version: available } : {}) },
+  });
+
+  it("holds each machine to the newest of this app's target and its own release", () => {
+    // A phone on 2.5 and a desktop on 2.5 whose feed offers 2.6.
+    expect(machineTarget(machine({ probe: offering("2.5.0", "2.6.0") }), "2.5.0")).toBe("2.6.0");
+    // This app knows of a newer release than the machine's feed.
+    expect(machineTarget(machine({ probe: offering("2.5.0", "2.5.1") }), "2.6.0")).toBe("2.6.0");
+    // An older daemon says nothing: this app's target, as before.
+    expect(machineTarget(machine({ probe: offering("2.5.0", null) }), "2.5.0")).toBe("2.5.0");
+    expect(machineTarget(machine({ probe: null }), "2.5.0")).toBe("2.5.0");
+  });
+
+  it("offers a machine its own newer release when this app is older", () => {
+    const desktop = machine({ probe: offering("2.5.0", "2.6.0") });
+    expect(machineBehind(desktop, "2.5.0")).toBe(true);
+    expect(collectUpdateTargets([desktop], "2.5.0").targets).toEqual([
+      { machineId: "m-orion", name: "orion", fromVersion: "2.5.0" },
+    ]);
+    // Same machine, older daemon: current, as today.
+    const older = machine({ probe: offering("2.5.0", null) });
+    expect(machineBehind(older, "2.5.0")).toBe(false);
+    expect(collectUpdateTargets([older], "2.5.0")).toEqual({ targets: [], skipped: [] });
+    // A machine newer than this app with nothing newer offered is current.
+    expect(machineBehind(machine({ probe: offering("2.6.0", null) }), "2.5.0")).toBe(false);
+    // This app's own machine updates with the app, never from here.
+    expect(
+      machineBehind(machine({ hostedByThisApp: true, probe: offering("2.5.0", "2.6.0") }), "2.5.0"),
+    ).toBe(false);
+  });
+
+  it("skips a machine whose own release did not apply there before", () => {
+    const stuck = machine({
+      probe: {
+        version: "2.5.0",
+        selfUpdate: { ...updatable, available_version: "2.6.0", not_applied_version: "2.6.0" },
+      },
+    });
+    expect(skipReason(stuck, "2.5.0")).toBe("didNotApply");
+    expect(collectUpdateTargets([stuck], "2.5.0").skipped).toEqual([
+      { machineId: "m-orion", name: "orion", reason: "didNotApply" },
+    ]);
   });
 });
 

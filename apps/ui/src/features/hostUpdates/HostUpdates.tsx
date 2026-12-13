@@ -17,7 +17,8 @@ import {
   collectUpdateTargets,
   type FleetMachine,
   type HostRun,
-  isBehind,
+  machineBehind,
+  machineTarget,
   runActive,
   skipReason,
 } from "./hostUpdateLogic";
@@ -142,7 +143,7 @@ export function HostVersionCell({
     return note ?? <span className="q-muted">—</span>;
   }
 
-  const behind = !machine.hostedByThisApp && isBehind(version, target);
+  const behind = machineBehind(machine, target);
   const reason = behind ? skipReason(machine, target) : null;
   return (
     <span className="q-host-ver">
@@ -167,8 +168,7 @@ export function HostVersionAction({ machine, target }: { machine: FleetMachine; 
     if (run.kind !== "failed") return null;
     // Retry only what Update would offer now: a machine still behind with
     // nothing in the way. Otherwise the failure stays until it is dismissed.
-    const retryable =
-      !machine.hostedByThisApp && isBehind(version, target) && skipReason(machine, target) === null;
+    const retryable = machineBehind(machine, target) && skipReason(machine, target) === null;
     return retryable ? (
       <button
         type="button"
@@ -192,8 +192,7 @@ export function HostVersionAction({ machine, target }: { machine: FleetMachine; 
   }
 
   if (version === null) return null;
-  const behind = !machine.hostedByThisApp && isBehind(version, target);
-  if (!behind || skipReason(machine, target) !== null) return null;
+  if (!machineBehind(machine, target) || skipReason(machine, target) !== null) return null;
   return (
     <button
       type="button"
@@ -245,13 +244,17 @@ function OtherMachines({ machines, desktop }: { machines: MachineSummary[]; desk
   const runs = useHostUpdates((state) => state.runs);
   const probing = useHostUpdates((state) => Object.keys(state.probing).length > 0);
   const { targets, skipped } = collectUpdateTargets(list, target);
-  const behind = list.filter(
-    (machine) => !machine.hostedByThisApp && isBehind(machine.probe?.version ?? null, target),
-  ).length;
+  const behindMachines = list.filter((machine) => machineBehind(machine, target));
+  const behind = behindMachines.length;
+  // Each machine is held to its own newest release (ADR-138); one version
+  // names them only when they share it.
+  const versions = new Set(behindMachines.map((machine) => machineTarget(machine, target)));
   const running = list.filter((machine) => runs[machine.machineId] !== undefined);
   const summary =
     behind > 0
-      ? t("hostUpdate.behind", { count: behind, version: target })
+      ? versions.size === 1
+        ? t("hostUpdate.behind", { count: behind, version: [...versions][0] })
+        : t("hostUpdate.behindMixed", { count: behind })
       : probing
         ? null
         : t("hostUpdate.current", { version: target });

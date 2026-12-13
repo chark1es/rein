@@ -1494,6 +1494,7 @@
     "updateAll": "すべてアップデート",
     "otherMachines": "ほかのマシン",
     "behind_other": "{{count, number}} 台のマシンが {{version}} より古い rein を実行しています。",
+    "behindMixed_other": "{{count, number}} 台のマシンが最新リリースより古い rein を実行しています。",
     "current": "ここから接続できるマシンはすべて {{version}} 以降を実行しています。",
     "none": "rein-connect アカウントのマシンがここに表示されます。",
     "thisAppLast": "このアプリは再起動するため、最後にアップデートされます。",
