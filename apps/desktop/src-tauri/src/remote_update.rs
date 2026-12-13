@@ -67,6 +67,18 @@ pub fn available_version(state: &UpdateStatus) -> Option<String> {
         .cloned()
 }
 
+/// Whether a download of a release newer than the one downloaded here can
+/// start: the case where installing the download would fall short of the
+/// release [`available_version`] advertises.
+fn offers_newer_download(state: &UpdateStatus) -> bool {
+    match (&state.available_version, &state.downloaded_version) {
+        (Some(offered), Some(downloaded)) => {
+            machine::is_newer(offered, downloaded) && machine::can_download(state)
+        }
+        _ => false,
+    }
+}
+
 fn failed(failure: Failure, message: Option<&String>) -> Step {
     Step::Done(Stage::Failed {
         failure,
@@ -92,6 +104,17 @@ pub fn next_step(state: &UpdateStatus, attempts: Attempts) -> Step {
             },
             None,
         );
+    }
+    // A newer release is offered than the one downloaded here (its download
+    // failed, or has not started): this machine advertises that newer one
+    // (`available_version`), so the preparation downloads it again within
+    // the cap and fails rather than install the older download. The older
+    // one stays for a local "Restart to update".
+    if offers_newer_download(state) {
+        if attempts.downloads >= MAX_DOWNLOADS {
+            return failed(Failure::DownloadFailed, state.message.as_ref());
+        }
+        return Step::Download;
     }
     if machine::can_install(state) {
         if let Some(version) = &state.downloaded_version {
@@ -490,6 +513,73 @@ mod tests {
                 detail: Some("network blipped".into())
             })
         );
+    }
+
+    /// 2.5.0 runs, 2.6.0 is downloaded, then 2.7.0 is offered and its
+    /// download fails: the state the reducers leave.
+    fn newer_download_failed() -> UpdateStatus {
+        let running = machine::initial("2.5.0".to_owned(), true, true);
+        let offered = machine::on_update_available(&running, "2.6.0", None, 1);
+        let downloaded =
+            machine::on_download_complete(&machine::on_download_start(&offered), "2.6.0");
+        let newer = machine::on_update_available(&downloaded, "2.7.0", None, 2);
+        machine::on_download_failure(&machine::on_download_start(&newer), "network blipped", None)
+    }
+
+    #[test]
+    fn a_failed_newer_download_is_retried_instead_of_installing_the_older_one() {
+        let failed_once = newer_download_failed();
+        assert_eq!(available_version(&failed_once).as_deref(), Some("2.7.0"));
+        let once = Attempts {
+            checks: 1,
+            downloads: 1,
+        };
+        assert_eq!(next_step(&failed_once, once), Step::Download);
+        assert_eq!(
+            next_step(&failed_once, NONE),
+            Step::Download,
+            "a background download that failed is retried too"
+        );
+        let retried =
+            machine::on_download_complete(&machine::on_download_start(&failed_once), "2.7.0");
+        assert_eq!(
+            next_step(
+                &retried,
+                Attempts {
+                    checks: 1,
+                    downloads: 2
+                }
+            ),
+            Step::Ready("2.7.0".into())
+        );
+    }
+
+    #[test]
+    fn a_newer_download_that_keeps_failing_ends_in_a_failure_not_the_older_release() {
+        let mut state = newer_download_failed();
+        let mut attempts = Attempts {
+            checks: 1,
+            downloads: 1,
+        };
+        while attempts.downloads < MAX_DOWNLOADS {
+            assert_eq!(next_step(&state, attempts), Step::Download);
+            state = machine::on_download_failure(
+                &machine::on_download_start(&state),
+                "network blipped",
+                None,
+            );
+            attempts.downloads += 1;
+        }
+        assert_eq!(
+            next_step(&state, attempts),
+            Step::Done(Stage::Failed {
+                failure: Failure::DownloadFailed,
+                detail: Some("network blipped".into())
+            })
+        );
+        // The older download stays ready for a local "Restart to update".
+        assert_eq!(state.downloaded_version.as_deref(), Some("2.6.0"));
+        assert!(machine::can_install(&state));
     }
 
     #[test]

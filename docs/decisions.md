@@ -10121,6 +10121,10 @@ It is set only when that release is newer than the running daemon. Where it come
   newest of the offered and the downloaded version changes. An older daemon ignores the field and
   drops the line; an older app sends neither, and the daemon reports nothing. With the app's
   automatic check turned off nothing is reported either, which is the person's choice.
+  A remote preparation installs only the release the desktop advertises: when a newer release
+  than the downloaded one is offered (its download failed), it downloads that one again within
+  the existing three-download limit and otherwise fails with "did not download", never reporting
+  the older download ready. The older installer stays for a local "Restart to update".
 
 **A release found later reaches clients that are already connected.** Whenever what a machine
 offers changes (its cached check ends, a preparation reads the feed, the desktop app says so, the
