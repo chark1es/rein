@@ -159,6 +159,8 @@ const PAIR_SCOPE_ORDER: readonly PairScope[] = ["view", "approve", "terminal", "
 const NETWORK_PORT = 47810;
 
 const iso = (offsetMs = 0) => new Date(Date.now() + offsetMs).toISOString();
+/** The mock account's atlas (`remoteStore`), which the plain mock daemon is. */
+const MOCK_ATLAS_MACHINE_ID = "mock-machine-atlas";
 
 /**
  * Encodes a mock frame the way the daemon does: `u64` fields arrive as JSON
@@ -2628,7 +2630,10 @@ class MockDaemon {
           protocol_version: 1,
           server_version: "2.6.0-mock",
           device_id: "mock-device",
-          daemon_machine_id: this.computer?.machineId ?? null,
+          // The plain mock daemon is the mock account's atlas: naming it
+          // keeps atlas from being listed twice, as the machine in front and
+          // again as another machine on the account (ADR-138).
+          daemon_machine_id: this.computer?.machineId ?? MOCK_ATLAS_MACHINE_ID,
           local_host: this.computer?.host ?? "atlas",
           hosts: this.hosts,
           daemon_timezone: "Europe/Berlin",
