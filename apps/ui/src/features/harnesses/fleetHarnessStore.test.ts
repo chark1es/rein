@@ -140,6 +140,7 @@ import {
   resetFleetProvidersForTests,
   retryMachine,
   syncProviderSessions,
+  UPDATE_STEP_MS,
   updateAllOnMachine,
   updateEverywhere,
   updateMachineHarness,
@@ -946,6 +947,62 @@ describe("a session that stops retrying", () => {
     await until(() => orion.closed);
     expect(orion.listening()).toBe(false);
     expect(machine("orion")).toBeUndefined();
+  });
+});
+
+describe("an install whose end never comes", () => {
+  it("settles as timed out, stops the rest of the queue and closes the session after the page closed", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    const atlas = new FakeHost([row("codex")]);
+    const orion = new FakeHost([row("codex"), row("opencode")]);
+    account("atlas", [
+      [summary("atlas"), atlas],
+      [summary("orion"), orion],
+    ]);
+    release = watchProviders();
+    await ready("atlas", "orion");
+    const run = updateAllOnMachine("orion");
+    await until(() => orion.updates().length === 1);
+    // The network goes; the session keeps retrying, and the page closes.
+    orion.setStatus("connecting");
+    release();
+    release = null;
+    expect(orion.closed).toBe(false);
+    vi.advanceTimersByTime(UPDATE_STEP_MS);
+    await run;
+    await until(() => orion.closed);
+    expect(orion.updates()).toEqual(["codex"]);
+    expect(orion.listening()).toBe(false);
+  });
+
+  it("says so on the row, and offers Check again while the page is open", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    const atlas = new FakeHost([row("codex")]);
+    const orion = new FakeHost([row("codex"), row("opencode")]);
+    account("atlas", [
+      [summary("atlas"), atlas],
+      [summary("orion"), orion],
+    ]);
+    release = watchProviders();
+    await ready("atlas", "orion");
+    const run = updateAllOnMachine("orion");
+    await until(() => orion.updates().length === 1);
+    vi.advanceTimersByTime(UPDATE_STEP_MS);
+    await run;
+    const entry = machine("orion");
+    expect(entry?.updating.codex).toBe(false);
+    expect(entry?.updatingAll).toBe(false);
+    expect(entry?.results.codex?.message).toBe(i18n.t("settings:harnesses.timedOut"));
+    expect(entry?.results.opencode?.message).toBe(i18n.t("settings:harnesses.timedOutRest"));
+    // The page still reads the machine; Check again asks it afresh.
+    expect(orion.closed).toBe(false);
+    const lists = orion.lists();
+    expect(await loadMachine("orion")).toBe(true);
+    expect(orion.lists()).toBe(lists + 1);
+    // A `finished` heard late still settles the row.
+    orion.finish("codex");
+    await until(() => machine("orion")?.results.codex?.ok === true);
+    expect(orion.updates()).toEqual(["codex"]);
   });
 });
 

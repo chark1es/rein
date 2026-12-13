@@ -929,6 +929,8 @@
     "interrupted": "Se perdió el seguimiento de esta actualización al caerse la conexión. Vuelve a comprobar para ver cómo terminó.",
     "queued": "Esperando a que termine la actualización anterior.",
     "notStarted": "No se inició: la conexión se cayó antes de su turno. Vuelve a actualizarlo cuando la máquina esté de vuelta.",
+    "timedOut": "No hay noticias de esta actualización en 10 minutos. Vuelve a comprobar para ver cómo terminó.",
+    "timedOutRest": "No se inició: la actualización anterior no terminó a tiempo. Vuelve a actualizarlo después de comprobar.",
     "machines": {
       "connected": "Conectada",
       "connectedMachine": "la máquina conectada",

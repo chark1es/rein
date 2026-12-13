@@ -75,8 +75,12 @@ const READY_TIMEOUT_MS = 12_000;
  * for it: the handshake, then the list request.
  */
 export const CHECK_LIMIT_MS = 30_000;
-/** Longest an Update all waits for one harness before moving on. */
-const UPDATE_STEP_MS = 10 * 60_000;
+/**
+ * Longest this app waits for one install's `finished`. Past it the row says
+ * so, the rest of that machine's queue stops, and the connection is released
+ * when nothing needs it (a lost network must not keep it retrying for ever).
+ */
+export const UPDATE_STEP_MS = 10 * 60_000;
 /** Output kept per harness. */
 const MAX_OUTPUT_LINES = 200;
 
@@ -295,6 +299,16 @@ function notStarted(): HarnessResult {
     interrupted: true,
     message: i18n.t("settings:harnesses.notStarted"),
   };
+}
+
+/** A result for a row whose `finished` did not come within `UPDATE_STEP_MS`. */
+function timedOut(): HarnessResult {
+  return { ok: false, interrupted: true, message: i18n.t("settings:harnesses.timedOut") };
+}
+
+/** A result for a row whose turn never came because the one before it timed out. */
+function timedOutRest(): HarnessResult {
+  return { ok: false, interrupted: true, message: i18n.t("settings:harnesses.timedOutRest") };
 }
 
 /**
@@ -640,7 +654,11 @@ class Controller {
     }
   }
 
-  /** Resolves once `harness` has no update running, the run was stopped, or the step limit passed. */
+  /**
+   * Resolves once `harness` has no update running or the run was stopped.
+   * Past the step limit the update is settled as timed out and the run stops
+   * (`timedOut`): nothing waits on a `finished` that may never come.
+   */
   private whenIdle(harness: HarnessKind, run: number): Promise<void> {
     return new Promise((resolve) => {
       const done = () => {
@@ -651,10 +669,26 @@ class Controller {
       const check = () => {
         if (this.run !== run || this.entry()?.updating[harness] !== true) done();
       };
-      const timer = setTimeout(done, UPDATE_STEP_MS);
+      const timer = setTimeout(() => {
+        done();
+        if (this.run === run) this.timedOut(harness);
+      }, UPDATE_STEP_MS);
       listeners.add(check);
       check();
     });
+  }
+
+  /**
+   * `harness` said nothing within the step limit: its row says so and offers
+   * Check again, the rest of the queue stops, and the connection goes once
+   * nothing needs it. A `finished` heard later still settles the row.
+   */
+  private timedOut(harness: HarnessKind): void {
+    this.interrupt({
+      running: (kind) => (kind === harness ? timedOut() : interrupted()),
+      waiting: timedOutRest,
+    });
+    releaseIfIdle(this);
   }
 
   /**
@@ -682,7 +716,12 @@ class Controller {
    * interrupted (their end was not heard), the queue stops, and the
    * harnesses still waiting say they were not started.
    */
-  interrupt(): void {
+  interrupt(
+    results: { running: (harness: HarnessKind) => HarnessResult; waiting: () => HarnessResult } = {
+      running: interrupted,
+      waiting: notStarted,
+    },
+  ): void {
     this.run += 1;
     this.allToken += 1;
     const waiting = this.queue.splice(0).map((pending) => pending.harness);
@@ -692,14 +731,14 @@ class Controller {
       .filter(([, on]) => on)
       .map(([harness]) => harness as HarnessKind);
     if (updating.length === 0 && waiting.length === 0 && !entry.updatingAll) return;
-    const results = { ...entry.results };
     const stopped = { ...entry.updating };
+    const ended = { ...entry.results };
     for (const harness of updating) {
-      results[harness] = interrupted();
+      ended[harness] = results.running(harness);
       stopped[harness] = false;
     }
-    for (const harness of waiting) results[harness] = notStarted();
-    this.patch({ updating: stopped, queued: {}, updatingAll: false, results });
+    for (const harness of waiting) ended[harness] = results.waiting();
+    this.patch({ updating: stopped, queued: {}, updatingAll: false, results: ended });
   }
 
   /**

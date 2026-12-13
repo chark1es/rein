@@ -919,6 +919,8 @@
     "interrupted": "Lost track of this update when the connection dropped. Check again to see how it went.",
     "queued": "Waiting for the update before it to finish.",
     "notStarted": "Not started: the connection dropped before its turn. Update it again once the machine is back.",
+    "timedOut": "No word from this update in 10 minutes. Check again to see how it went.",
+    "timedOutRest": "Not started: the update before it didn’t finish in time. Update it again after you check.",
     "machines": {
       "connected": "Connected",
       "connectedMachine": "the connected machine",
