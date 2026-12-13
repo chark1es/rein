@@ -75,10 +75,6 @@
     "proxyModels_many": "{{count, number}} modelos de {{profile}}; el harness pasa por él.",
     "proxyModels_other": "{{count, number}} modelos de {{profile}}; el harness pasa por él.",
     "fastHint": "Nivel de servicio prioritario. Más uso.",
-    "worktree": {
-      "branchPlaceholder": "Nombre de la rama (opcional)",
-      "branchLabel": "Nombre de la rama del worktree nuevo"
-    },
     "attachFiles": "Adjuntar archivos",
     "attachTitle": "Adjuntar archivos (Ctrl/Cmd U)",
     "reconnectToAttach": "Vuelve a conectarte para adjuntar archivos.",
@@ -86,7 +82,6 @@
     "placeholder": "Describe la tarea. Usa @ para archivos y hosts, / para comandos. También puedes pegar o soltar imágenes.",
     "connecting": "Conectando…",
     "pairHost": "Vincula un host en línea antes de iniciar un hilo.",
-    "startShortcut": "iniciar",
     "starting": "Iniciando…",
     "start": "Iniciar",
     "checkStart": "Comprobar el inicio anterior",
@@ -138,7 +133,6 @@
       "project": "¿Qué construimos en <project>{{name}}</project>?",
       "withoutProject": "o empieza sin proyecto"
     },
-    "backgroundShortcut": "iniciar y redactar otro",
     "startedInBackground": "Se inició «{{title}}». Sigue redactando.",
     "backgroundStashed": "«{{title}}» no se inició, así que está guardado aparte en este borrador. Pulsa {{shortcut}} en un borrador vacío para recuperarlo.",
     "backgroundAppended": "«{{title}}» no se inició. Lo guardado aparte está lleno, así que está debajo del texto de este borrador."

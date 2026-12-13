@@ -1992,7 +1992,7 @@ describe("NewThreadView drafts", () => {
     expect(screen.queryByRole("radio", { name: "New worktree" })).toBeNull();
   });
 
-  it("starts a new worktree from origin by default, with a named branch", async () => {
+  it("starts a new worktree from origin by default, with a daemon-named branch", async () => {
     mock.createThread.mockResolvedValue(true);
     mock.state.hosts = { host_a: host("host_a", "atlas") };
     mock.state.localHostId = "host_a";
@@ -2002,12 +2002,10 @@ describe("NewThreadView drafts", () => {
     await waitFor(() => expect(textarea().disabled).toBe(false));
     // Local is the default: the thread runs in the project's own checkout,
     // which needs no sentence spelling out its path.
-    expect(screen.queryByLabelText("New worktree branch name")).toBeNull();
     expect(screen.queryByText(/Works in your checkout/)).toBeNull();
     fireEvent.click(screen.getByRole("radio", { name: "New worktree" }));
-    fireEvent.change(screen.getByLabelText("New worktree branch name"), {
-      target: { value: "feature/login" },
-    });
+    // No branch field: the daemon names the worktree's branch.
+    expect(screen.queryByRole("textbox", { name: /branch/i })).toBeNull();
     const origin = screen.getByRole("switch", {
       name: "Start the worktree from the remote's default branch",
     });
@@ -2025,7 +2023,7 @@ describe("NewThreadView drafts", () => {
     await waitFor(() => expect(mock.createThread).toHaveBeenCalledTimes(1));
     expect(mock.createThread.mock.calls[0]?.[0]).toMatchObject({
       workspacePath: DEFAULT_NEW_THREAD_WORKSPACE,
-      worktree: "feature/login",
+      worktree: true,
       startFromOrigin: true,
     });
   });
