@@ -108,7 +108,10 @@ export type MachineProviders = {
   online: boolean;
   /** A reload runs. */
   loading: boolean;
+  /** Asked of the daemon, its `finished` not heard yet. */
   updating: Partial<Record<HarnessKind, boolean>>;
+  /** Waiting in this machine's install queue for its turn. */
+  queued: Partial<Record<HarnessKind, boolean>>;
   output: Partial<Record<HarnessKind, string[]>>;
   results: Partial<Record<HarnessKind, HarnessResult>>;
   /** That machine's Update all works through its list. */
@@ -236,6 +239,7 @@ function blank(online: boolean): MachineProviders {
     online,
     loading: false,
     updating: {},
+    queued: {},
     output: {},
     results: {},
     updatingAll: false,
@@ -266,12 +270,50 @@ function interrupted(): HarnessResult {
   };
 }
 
+/** A result for a row whose turn in the queue never came: the connection went first. */
+function notStarted(): HarnessResult {
+  return {
+    ok: false,
+    interrupted: true,
+    message: i18n.t("settings:harnesses.notStarted"),
+  };
+}
+
+/**
+ * An older daemon refuses a harness that is already updating (a newer one
+ * joins it): that update runs, and its `finished` ends this one too.
+ */
+function alreadyUpdating(error: unknown): boolean {
+  const proto = toProtoError(error);
+  return proto.code === "conflict" && /already updating/i.test(proto.message);
+}
+
+/** One harness waiting in a machine's install queue. */
+type Pending = {
+  harness: HarnessKind;
+  /** How many of its updates had finished when it was asked for. */
+  finishes: number;
+};
+
 class Controller {
   private readonly stops: Array<() => void> = [];
   private closed = false;
-  /** Bumped by each Update all and by each interruption, so a stale queue stops. */
+  /** Bumped by each interruption, so a stale queue stops. */
   private run = 0;
   private checkTimer: ReturnType<typeof setTimeout> | null = null;
+  /**
+   * This machine's one install queue: Update now, its Update all and Update
+   * all harnesses all add to it, and it runs one harness at a time.
+   */
+  private readonly queue: Pending[] = [];
+  /** The loop working through `queue`, and the run it belongs to. */
+  private draining: { run: number; done: Promise<void> } | null = null;
+  /** Finished updates per harness, heard on this connection. */
+  private readonly finishes = new Map<HarnessKind, number>();
+  /** The read of the versions after the last finish, which the next turn waits for. */
+  private settling: Promise<unknown> = Promise.resolve();
+  /** The Update all that owns `updatingAll`. */
+  private allToken = 0;
 
   constructor(
     readonly key: string,
@@ -299,7 +341,12 @@ class Controller {
 
   busy(): boolean {
     const entry = this.entry();
-    return Boolean(entry && (entry.updatingAll || Object.values(entry.updating).some(Boolean)));
+    return Boolean(
+      entry &&
+        (entry.updatingAll ||
+          this.queue.length > 0 ||
+          Object.values(entry.updating).some(Boolean)),
+    );
   }
 
   /** Whether the borrowed client stopped being this machine's connection. */
@@ -363,12 +410,15 @@ class Controller {
       this.patch({ output: { ...entry.output, [event.harness]: lines } });
       return;
     }
+    this.finishes.set(event.harness, (this.finishes.get(event.harness) ?? 0) + 1);
     this.patch({
       updating: { ...entry.updating, [event.harness]: false },
       results: { ...entry.results, [event.harness]: { ok: event.ok, message: event.message } },
     });
-    // The daemon re-detected the version; read it back.
-    void this.load().finally(() => releaseIfIdle(this));
+    // The daemon re-detected the version; read it back before the next turn.
+    const settling = this.load();
+    this.settling = settling;
+    void settling.finally(() => releaseIfIdle(this));
   }
 
   /** Reads this machine's versions again. Resolves whether the list was read. */
@@ -418,10 +468,84 @@ class Controller {
     return updatableOn(this.entry());
   }
 
-  /** Updates one harness over this controller's own connection. */
-  async update(harness: HarnessKind): Promise<void> {
+  /** Update now: `harness` joins this machine's install queue. */
+  update(harness: HarnessKind): Promise<void> {
+    return this.enqueue([harness]);
+  }
+
+  /**
+   * Adds harnesses to this machine's install queue, leaving out any already
+   * waiting or running, and resolves once the queue has run dry or stopped.
+   */
+  private enqueue(harnesses: HarnessKind[]): Promise<void> {
     const entry = this.entry();
-    if (!entry || entry.canUpdate === false || entry.updating[harness]) return;
+    if (!entry || entry.canUpdate === false) return Promise.resolve();
+    const added = harnesses.filter(
+      (harness) =>
+        entry.updating[harness] !== true &&
+        !this.queue.some((pending) => pending.harness === harness),
+    );
+    if (added.length > 0) {
+      const queued = { ...entry.queued };
+      const results = { ...entry.results };
+      for (const harness of added) {
+        this.queue.push({ harness, finishes: this.finishes.get(harness) ?? 0 });
+        queued[harness] = true;
+        delete results[harness];
+      }
+      this.patch({ queued, results });
+    }
+    if (this.queue.length === 0) return this.draining?.done ?? Promise.resolve();
+    return this.drain();
+  }
+
+  /** The loop over the queue for the current run, started when there is none. */
+  private drain(): Promise<void> {
+    if (this.draining?.run === this.run) return this.draining.done;
+    const run = this.run;
+    // A stopped loop may still be settling: the next starts after it.
+    const previous = this.draining?.done ?? Promise.resolve();
+    const done: Promise<void> = previous
+      .then(() => this.work(run))
+      .finally(() => {
+        if (this.draining?.done === done) this.draining = null;
+        releaseIfIdle(this);
+      });
+    this.draining = { run, done };
+    return done;
+  }
+
+  /** Takes the queue one harness at a time until it is empty or the run stops. */
+  private async work(run: number): Promise<void> {
+    while (this.run === run && this.entry()) {
+      const next = this.queue[0];
+      if (!next) return;
+      // The versions read after the last finish say whether this one still
+      // needs it.
+      await this.settling.catch(() => undefined);
+      if (this.run !== run || this.queue[0] !== next) continue;
+      this.queue.shift();
+      const entry = this.entry();
+      if (!entry) return;
+      const { [next.harness]: _queued, ...queued } = entry.queued;
+      this.patch({ queued });
+      const row = entry.rows.find((candidate) => candidate.harness === next.harness);
+      // Finished meanwhile (another device, or a run this one lost track
+      // of), or up to date now: nothing to install.
+      if ((this.finishes.get(next.harness) ?? 0) !== next.finishes) continue;
+      if (!row || !harnessUpdatable(row)) continue;
+      if (entry.updating[next.harness] !== true && !(await this.send(next.harness))) continue;
+      await this.whenIdle(next.harness, run);
+    }
+  }
+
+  /**
+   * Asks the daemon to update `harness`. Resolves whether it runs there now
+   * (started, or already running); a refusal is shown on the row.
+   */
+  private async send(harness: HarnessKind): Promise<boolean> {
+    const entry = this.entry();
+    if (!entry) return false;
     const { [harness]: _result, ...results } = entry.results;
     this.patch({
       updating: { ...entry.updating, [harness]: true },
@@ -430,14 +554,17 @@ class Controller {
     });
     try {
       await this.session.request({ type: "update_harness", harness });
+      return true;
     } catch (error) {
       const now = this.entry();
-      if (!now) return;
+      if (!now) return false;
+      // Still running there: its `finished` settles the row.
+      if (alreadyUpdating(error)) return true;
       this.patch({
         updating: { ...now.updating, [harness]: false },
         results: { ...now.results, [harness]: { ok: false, message: errorText(error) } },
       });
-      releaseIfIdle(this);
+      return false;
     }
   }
 
@@ -459,49 +586,48 @@ class Controller {
   }
 
   /**
-   * Updates each harness in turn: two package-manager installs never write
-   * the same global prefix at once. Bound to this controller's connection
-   * from the first install to the last.
+   * Update all: every harness rein can update here joins the queue, which
+   * runs them one at a time. Resolves once the queue has run dry or stopped.
    */
   async updateAll(): Promise<void> {
     const entry = this.entry();
     if (!entry || entry.updatingAll) return;
     const harnesses = this.updatable();
     if (harnesses.length === 0) return;
-    this.run += 1;
-    const run = this.run;
+    this.allToken += 1;
+    const token = this.allToken;
     this.patch({ updatingAll: true });
     try {
-      for (const harness of harnesses) {
-        if (this.run !== run || !this.entry()) break;
-        if (this.entry()?.updating[harness] !== true) await this.update(harness);
-        await this.whenIdle(harness, run);
-      }
+      await this.enqueue(harnesses);
     } finally {
-      if (this.run === run) this.patch({ updatingAll: false });
+      if (this.allToken === token) this.patch({ updatingAll: false });
       releaseIfIdle(this);
     }
   }
 
   /**
    * The connection dropped or went: rows still updating are settled as
-   * interrupted (their end was not heard), and an Update all stops.
+   * interrupted (their end was not heard), the queue stops, and the
+   * harnesses still waiting say they were not started.
    */
   interrupt(): void {
     this.run += 1;
+    this.allToken += 1;
+    const waiting = this.queue.splice(0).map((pending) => pending.harness);
     const entry = this.entry();
     if (!entry) return;
     const updating = Object.entries(entry.updating)
       .filter(([, on]) => on)
       .map(([harness]) => harness as HarnessKind);
-    if (updating.length === 0 && !entry.updatingAll) return;
+    if (updating.length === 0 && waiting.length === 0 && !entry.updatingAll) return;
     const results = { ...entry.results };
     const stopped = { ...entry.updating };
     for (const harness of updating) {
       results[harness] = interrupted();
       stopped[harness] = false;
     }
-    this.patch({ updating: stopped, updatingAll: false, results });
+    for (const harness of waiting) results[harness] = notStarted();
+    this.patch({ updating: stopped, queued: {}, updatingAll: false, results });
   }
 
   /**
@@ -518,6 +644,7 @@ class Controller {
   dispose(): void {
     if (this.closed) return;
     this.run += 1;
+    this.queue.splice(0);
     if (this.checkTimer) clearTimeout(this.checkTimer);
     for (const stop of this.stops.splice(0)) stop();
     this.session.close();

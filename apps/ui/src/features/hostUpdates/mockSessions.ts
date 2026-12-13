@@ -133,7 +133,8 @@ function mockSession(machineId: string): HostSession {
     if (!row || row.method.kind === "manual" || row.method.kind === "unavailable") {
       throw new Error("rein cannot update this harness automatically on this host.");
     }
-    if (updatingHarness.has(harness)) throw new Error("This harness is already updating.");
+    // Like the daemon (ADR-138): a second ask joins the running update.
+    if (updatingHarness.has(harness)) return;
     updatingHarness.add(harness);
     const lines = ["Checking for updates…", `Downloading ${row.latest}…`, "Installed."];
     lines.forEach((line, index) => {

@@ -10193,10 +10193,24 @@ status, so Update now is off while it reconnects.
   this device can read versions there but not update them, and offers no Update buttons, only the
   manual command, and that machine counts for nothing in Update all harnesses. An older daemon
   that does not say is asked, and its refusal shows on the row.
-- Each machine's **Update all** runs its harnesses one at a time. **Update all harnesses** at the
-  top runs every reachable machine at once, the one in front included, each through its own list.
-  It waits until every machine has read its first list, failed, or run out of time (30 s), and
-  says it is checking meanwhile, so a slow relay machine is never left out of the count.
+- **One install queue per machine.** Update now, that machine's **Update all** and **Update all
+  harnesses** all add to its controller's one first-in, first-out queue, which runs one harness
+  at a time. The queue leaves out a harness already waiting or running, and skips one that has
+  finished (heard from any device) or is up to date by the time its turn comes, after the list
+  read following the previous finish. A waiting row says so. Different machines run side by side:
+  **Update all harnesses** runs every reachable machine at once, the one in front included. It
+  waits until every machine has read its first list, failed, or run out of time (30 s), and says
+  it is checking meanwhile, so a slow relay machine is never left out of the count.
+- **The daemon runs one package-manager install at a time**, whichever devices ask. We chose
+  queueing over refusing with a "busy" reason: a refusal would push the wait onto every client,
+  and two devices (or one after a reconnect) would race to retry. `start_update` still refuses at
+  once what can never run (not installed, a turn in progress, a manual install); anything else is
+  accepted and waits for the machine's one install slot (a fair lock, so in the order asked),
+  with a line in its log saying it waits. A turn that started while it waited fails it when its
+  turn comes. A request for a harness already running or waiting **joins** it: the daemon
+  answers `ack`, and its one `finished` answers both. An older daemon refuses that case as
+  "already updating"; the UI treats that refusal as still running and waits for `finished`,
+  never as done.
 
 The rows are the same component for every machine (`HarnessRow` with a `RowSource`), so a remote
 machine's row reads, opens its update and shows its log exactly like the connected one's. The

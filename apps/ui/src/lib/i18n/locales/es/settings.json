@@ -927,6 +927,8 @@
     "logEmpty": "Todavía no hay salida.",
     "failed": "Fallido",
     "interrupted": "Se perdió el seguimiento de esta actualización al caerse la conexión. Vuelve a comprobar para ver cómo terminó.",
+    "queued": "Esperando a que termine la actualización anterior.",
+    "notStarted": "No se inició: la conexión se cayó antes de su turno. Vuelve a actualizarlo cuando la máquina esté de vuelta.",
     "machines": {
       "connected": "Conectada",
       "every": "Todas las máquinas",

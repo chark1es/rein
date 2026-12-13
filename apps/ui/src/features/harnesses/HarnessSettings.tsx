@@ -103,7 +103,10 @@ function updateCommand(row: HarnessVersionInfo): string | null {
  * (`fleetHarnessStore`, ADR-138).
  */
 export type RowSource = {
+  /** Running, or waiting in the machine's install queue. */
   updating: boolean;
+  /** Waiting for its turn in the machine's install queue. */
+  queued?: boolean;
   output: string[] | undefined;
   result: HarnessResult | undefined;
   /** The session may update here; `false` leaves only the manual command. */
@@ -278,7 +281,11 @@ function RowStatus({ row, source }: { row: HarnessVersionInfo; source: RowSource
   if (updating) {
     return (
       <div className="s" role="status">
-        {last ? t("harnesses.updatingLine", { line: last }) : t("harnesses.updating")}
+        {source.queued
+          ? t("harnesses.queued")
+          : last
+            ? t("harnesses.updatingLine", { line: last })
+            : t("harnesses.updating")}
       </div>
     );
   }
@@ -789,9 +796,10 @@ function UpdateAllButton({
  */
 function MachineHarnessRow({ machineKey, row }: { machineKey: string; row: HarnessVersionInfo }) {
   const kind = row.harness;
-  const updating = useFleetProviders(
+  const running = useFleetProviders(
     (state) => state.machines[machineKey]?.updating[kind] === true,
   );
+  const queued = useFleetProviders((state) => state.machines[machineKey]?.queued[kind] === true);
   const output = useFleetProviders((state) => state.machines[machineKey]?.output[kind]);
   const result = useFleetProviders((state) => state.machines[machineKey]?.results[kind]);
   const allowed = useFleetProviders((state) => state.machines[machineKey]?.canUpdate !== false);
@@ -800,7 +808,8 @@ function MachineHarnessRow({ machineKey, row }: { machineKey: string; row: Harne
     <HarnessRow
       row={row}
       source={{
-        updating,
+        updating: running || queued,
+        queued: queued && !running,
         output,
         result,
         allowed,

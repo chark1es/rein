@@ -6493,7 +6493,8 @@ class MockDaemon {
       return;
     }
     if (this.harnessUpdating.has(harness)) {
-      this.err(id, "conflict", "This harness is already updating.", "Wait for it to finish.");
+      // Like the daemon (ADR-138): a second ask joins the running update.
+      this.ok(id, { type: "ack" });
       return;
     }
     if (harness === "claude_code" && this.mockTurnRunning("claude_code")) {

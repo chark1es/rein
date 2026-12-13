@@ -104,6 +104,7 @@ const entry = (overrides: Record<string, unknown> = {}) => ({
   online: true,
   loading: false,
   updating: {},
+  queued: {},
   output: {},
   results: {},
   updatingAll: false,
@@ -328,6 +329,16 @@ describe("harness rows, as T3 Code lists providers", () => {
     });
     render(<HarnessSettings />);
     expect(screen.getByText("Updating · added 1 package in 4s")).toBeTruthy();
+  });
+
+  it("says a harness waits its turn in the machine's queue", async () => {
+    store.state = { ...store.base, rows: [codex] };
+    front({ queued: { codex: true } });
+    render(<HarnessSettings />);
+    expect(screen.getByText("Waiting for the update before it to finish.")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Codex: Updating…, view details" }));
+    const update = await screen.findByRole("button", { name: "Updating…" });
+    expect((update as HTMLButtonElement).disabled).toBe(true);
   });
 });
 

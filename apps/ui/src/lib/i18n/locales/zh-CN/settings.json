@@ -907,6 +907,8 @@
     "logEmpty": "暂无输出。",
     "failed": "失败",
     "interrupted": "连接中断，未能跟进这次更新。请重新检查以查看结果。",
+    "queued": "正在等待前一个更新完成。",
+    "notStarted": "未开始：轮到它之前连接已中断。机器恢复连接后请再次更新。",
     "machines": {
       "connected": "已连接",
       "every": "所有机器",

@@ -10,6 +10,7 @@ import type {
 } from "@/gen";
 import { ReinRequestError, toProtoError } from "@/lib/client/errors";
 import type { ConnectionSnapshot, ReadyInfo } from "@/lib/client/types";
+import { i18n } from "@/lib/i18n";
 
 const remote = vi.hoisted(() => ({
   machines: [] as MachineSummary[],
@@ -164,6 +165,13 @@ class FakeHost implements HostSession {
   hold = false;
   /** The update request is refused with this message. */
   refuse: string | null = null;
+  /**
+   * An older daemon: a harness already updating there is refused with
+   * "already updating" (a newer one joins it).
+   */
+  oldDaemon = false;
+  /** Harnesses whose install runs on the daemon, as it knows. */
+  installing = new Set<HarnessKind>();
   status: ConnectionSnapshot["status"] = "online";
   constructor(public rows: HarnessVersionInfo[]) {}
   private info(reconnected: boolean): ReadyInfo {
@@ -200,6 +208,13 @@ class FakeHost implements HostSession {
       return { type: "harness_versions", harnesses: this.rows };
     }
     if (body.type === "update_harness") {
+      if (this.oldDaemon && this.installing.has(body.harness)) {
+        throw new ReinRequestError({
+          code: "conflict",
+          message: "Codex is already updating.",
+          hint: "Wait for the running update to finish.",
+        } as ProtoError);
+      }
       if (this.refuse) {
         throw new ReinRequestError({
           code: "forbidden",
@@ -207,6 +222,7 @@ class FakeHost implements HostSession {
           hint: null,
         } as ProtoError);
       }
+      this.installing.add(body.harness);
       return { type: "ack" };
     }
     throw new Error(body.type);
@@ -259,6 +275,7 @@ class FakeHost implements HostSession {
     }
   }
   finish(harness: HarnessKind) {
+    this.installing.delete(harness);
     this.rows = this.rows.map((entry) =>
       entry.harness === harness ? { ...entry, installed: "1.1.0", update_available: false } : entry,
     );
@@ -447,7 +464,8 @@ describe("updating on a machine", () => {
     account(null, [[summary("orion"), orion]]);
     release = watchProviders();
     await ready("orion");
-    await updateMachineHarness("orion", "codex");
+    void updateMachineHarness("orion", "codex");
+    await until(() => orion.updates().length === 1);
     expect(orion.updates()).toEqual(["codex"]);
     expect(machine("orion")?.updating.codex).toBe(true);
     orion.finish("codex");
@@ -464,7 +482,8 @@ describe("updating on a machine", () => {
     account(null, [[summary("orion"), orion]]);
     release = watchProviders();
     await ready("orion");
-    await updateMachineHarness("orion", "codex");
+    void updateMachineHarness("orion", "codex");
+    await until(() => orion.updates().length === 1);
     for (let index = 0; index < 250; index += 1) orion.output("codex", `line ${index}`);
     const lines = machine("orion")?.output.codex ?? [];
     expect(lines).toHaveLength(200);
@@ -545,6 +564,109 @@ describe("updating on a machine", () => {
   });
 });
 
+describe("one install queue per machine", () => {
+  it("installs each harness once when Update now is followed by Update all", async () => {
+    const orion = new FakeHost([row("opencode"), row("codex")]);
+    account(null, [[summary("orion"), orion]]);
+    release = watchProviders();
+    await ready("orion");
+    const single = updateMachineHarness("orion", "opencode");
+    await until(() => orion.updates().length === 1);
+    // Update all while OpenCode runs: Codex waits for it, and OpenCode is
+    // not asked again.
+    const all = updateAllOnMachine("orion");
+    expect(machine("orion")?.queued.codex).toBe(true);
+    await tick();
+    expect(orion.updates()).toEqual(["opencode"]);
+    orion.finish("opencode");
+    await until(() => orion.updates().length === 2);
+    orion.finish("codex");
+    await Promise.all([single, all]);
+    expect(orion.updates()).toEqual(["opencode", "codex"]);
+    expect(machine("orion")?.queued).toEqual({});
+    expect(machine("orion")?.updatingAll).toBe(false);
+  });
+
+  it("runs Update now after Update all, and once, when it is already queued", async () => {
+    const orion = new FakeHost([row("codex"), row("opencode")]);
+    account(null, [[summary("orion"), orion]]);
+    release = watchProviders();
+    await ready("orion");
+    const all = updateAllOnMachine("orion");
+    await until(() => orion.updates().length === 1);
+    void updateMachineHarness("orion", "opencode");
+    void updateEverywhere();
+    orion.finish("codex");
+    await until(() => orion.updates().length === 2);
+    orion.finish("opencode");
+    await all;
+    expect(orion.updates()).toEqual(["codex", "opencode"]);
+  });
+
+  it("skips a harness that another device finished while it waited", async () => {
+    const orion = new FakeHost([row("codex"), row("opencode")]);
+    account(null, [[summary("orion"), orion]]);
+    release = watchProviders();
+    await ready("orion");
+    const all = updateAllOnMachine("orion");
+    await until(() => orion.updates().length === 1);
+    // Another device updated OpenCode meanwhile; this one hears its finish.
+    orion.finish("opencode");
+    orion.finish("codex");
+    await all;
+    expect(orion.updates()).toEqual(["codex"]);
+  });
+
+  it("waits for the daemon's running install after an interrupt and a retry", async () => {
+    const orion = new FakeHost([row("codex"), row("opencode")]);
+    orion.oldDaemon = true;
+    account(null, [[summary("orion"), orion]]);
+    release = watchProviders();
+    await ready("orion");
+    const first = updateAllOnMachine("orion");
+    await until(() => orion.updates().length === 1);
+    orion.setStatus("degraded");
+    orion.reconnect();
+    await first;
+    // The rest of the list says it never started.
+    expect(machine("orion")?.results.opencode).toMatchObject({
+      interrupted: true,
+      message: i18n.t("settings:harnesses.notStarted"),
+    });
+    // Codex still installs there. Update all again: the daemon refuses
+    // Codex as already updating, and the queue waits for its finish.
+    const retry = updateAllOnMachine("orion");
+    await until(() => orion.updates().length === 2);
+    await tick();
+    expect(orion.updates()).toEqual(["codex", "codex"]);
+    expect(machine("orion")?.updating.codex).toBe(true);
+    expect(machine("orion")?.results.codex).toBeUndefined();
+    orion.finish("codex");
+    await until(() => orion.updates().length === 3);
+    expect(orion.updates()).toEqual(["codex", "codex", "opencode"]);
+    orion.finish("opencode");
+    await retry;
+  });
+
+  it("keeps different machines' queues running side by side", async () => {
+    const orion = new FakeHost([row("codex"), row("opencode")]);
+    const vega = new FakeHost([row("codex")]);
+    account(null, [
+      [summary("orion"), orion],
+      [summary("vega"), vega],
+    ]);
+    release = watchProviders();
+    await ready("orion", "vega");
+    const run = updateEverywhere();
+    await until(() => orion.updates().length === 1 && vega.updates().length === 1);
+    vega.finish("codex");
+    orion.finish("codex");
+    await until(() => orion.updates().length === 2);
+    orion.finish("opencode");
+    await run;
+  });
+});
+
 describe("a session that reconnects", () => {
   it("settles the update it lost track of, reads the list again and stops its Update all", async () => {
     const orion = new FakeHost([row("codex"), row("opencode")]);
@@ -607,7 +729,8 @@ describe("after the page closed", () => {
     account(null, [[summary("orion"), orion]]);
     release = watchProviders();
     await ready("orion");
-    await updateMachineHarness("orion", "codex");
+    void updateMachineHarness("orion", "codex");
+    await until(() => orion.updates().length === 1);
     release();
     release = null;
     expect(orion.closed).toBe(false);
