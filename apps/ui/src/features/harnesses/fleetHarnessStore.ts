@@ -76,11 +76,21 @@ const READY_TIMEOUT_MS = 12_000;
  */
 export const CHECK_LIMIT_MS = 30_000;
 /**
- * Longest this app waits for one install's `finished`. Past it the row says
- * so, the rest of that machine's queue stops, and the connection is released
- * when nothing needs it (a lost network must not keep it retrying for ever).
+ * The daemon's own limit on one install (`INSTALL_TIMEOUT` in
+ * crates/rein-daemon/src/harness_versions.rs): past it the daemon kills the
+ * install and sends a `finished` saying so.
  */
-export const UPDATE_STEP_MS = 10 * 60_000;
+export const DAEMON_INSTALL_LIMIT_MS = 15 * 60_000;
+/**
+ * Longest this app waits for one install's `finished`: longer than the
+ * daemon's own limit, so a slow install that ends within it is never called
+ * timed out here, and a hung one shows the daemon's own word about it. This
+ * wait covers daemons older than that limit and a lost connection. Past it
+ * the row says so, the rest of that machine's queue stops, and the
+ * connection is released when nothing needs it (a lost network must not
+ * keep it retrying for ever).
+ */
+export const UPDATE_STEP_MS = DAEMON_INSTALL_LIMIT_MS + 2 * 60_000;
 /** Output kept per harness. */
 const MAX_OUTPUT_LINES = 200;
 

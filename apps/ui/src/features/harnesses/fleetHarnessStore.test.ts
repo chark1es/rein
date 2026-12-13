@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type {
   ClientFrame,
@@ -148,6 +149,7 @@ import {
 } from "../hostUpdates/hostSessions";
 import {
   CHECK_LIMIT_MS,
+  DAEMON_INSTALL_LIMIT_MS,
   everywherePlan,
   getFleetProviders,
   loadMachine,
@@ -1100,6 +1102,65 @@ describe("an install whose end never comes", () => {
     await until(() => orion.closed);
     expect(orion.updates()).toEqual(["codex"]);
     expect(orion.listening()).toBe(false);
+  });
+
+  it("waits longer than the daemon's own install limit, read from the daemon's source", () => {
+    const source = readFileSync(
+      new URL("../../../../../crates/rein-daemon/src/harness_versions.rs", import.meta.url),
+      "utf8",
+    );
+    const minutes = /INSTALL_TIMEOUT: Duration = Duration::from_secs\((\d+) \* 60\)/.exec(source);
+    expect(minutes?.[1]).toBeDefined();
+    expect(Number(minutes?.[1]) * 60_000).toBe(DAEMON_INSTALL_LIMIT_MS);
+    expect(UPDATE_STEP_MS).toBeGreaterThan(DAEMON_INSTALL_LIMIT_MS);
+  });
+
+  it("never calls an install that takes 12 minutes timed out", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    const orion = new FakeHost([row("codex"), row("opencode")]);
+    account(null, [[summary("orion"), orion]]);
+    release = watchProviders();
+    await ready("orion");
+    const run = updateAllOnMachine("orion");
+    await until(() => orion.updates().length === 1);
+    vi.advanceTimersByTime(12 * 60_000);
+    expect(machine("orion")?.updating.codex).toBe(true);
+    expect(machine("orion")?.results.codex).toBeUndefined();
+    orion.finish("codex");
+    await until(() => orion.updates().length === 2);
+    orion.finish("opencode");
+    await run;
+    expect(machine("orion")?.results.codex?.ok).toBe(true);
+    expect(machine("orion")?.results.opencode?.ok).toBe(true);
+  });
+
+  it("shows the daemon's own word when it stops a hung install at its limit", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    const orion = new FakeHost([row("codex"), row("opencode")]);
+    account(null, [[summary("orion"), orion]]);
+    release = watchProviders();
+    await ready("orion");
+    const run = updateAllOnMachine("orion");
+    await until(() => orion.updates().length === 1);
+    vi.advanceTimersByTime(DAEMON_INSTALL_LIMIT_MS);
+    const stopped =
+      "The Codex update did not finish within 15 minutes, so rein stopped it. Check again, then try once more.";
+    orion.installing.delete("codex");
+    for (const listener of [...orion.events]) {
+      listener({
+        type: "finished",
+        harness: "codex",
+        ok: false,
+        message: stopped,
+        from_version: "1.0.0",
+        to_version: "1.0.0",
+      });
+    }
+    // The queue goes on to the next harness, not past the UI's own wait.
+    await until(() => orion.updates().length === 2);
+    expect(machine("orion")?.results.codex).toEqual({ ok: false, message: stopped });
+    orion.finish("opencode");
+    await run;
   });
 
   it("says so on the row, and offers Check again while the page is open", async () => {

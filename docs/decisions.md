@@ -10265,9 +10265,15 @@ the page said the batch stopped.
   (`INSTALL_TIMEOUT`, generous because a slow network takes minutes); past it the install's whole
   process tree is killed (its process group, or its job object on Windows), its `finished` says
   rein stopped it, and the machine's install slot goes to the next one, so a hung `npm i -g`
-  cannot block every later update there. The UI waits **10 minutes** for one install's
-  `finished` (it also covers a lost connection that keeps retrying): then the row says there was
-  no word from it and offers Check again, the rest of that machine's queue says it was not
+  cannot block every later update there. The UI waits **17 minutes** for one install's
+  `finished`, longer than the daemon's limit, so an install that ends within 15 minutes is never
+  called timed out here and a hung one shows the daemon's own "rein stopped it" (a UI test reads
+  `INSTALL_TIMEOUT` from the daemon's source and keeps the two in that order). We chose one longer
+  wait over restarting the wait on each output line: a quiet install (npm often prints nothing
+  for minutes) would look the same either way, and one number is easier to keep in step with the
+  daemon's. The UI's wait is still needed for daemons older than that limit and for a lost
+  connection that keeps retrying: past it the row says there was no word from it and offers
+  Check again, the rest of that machine's queue says it was not
   started, the Update all ends, and `releaseIfIdle` closes the connection when no page needs it.
   A `finished` heard later still settles the row.
 
