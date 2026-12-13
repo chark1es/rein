@@ -3,6 +3,7 @@ import {
   CircleCheckIcon,
   GitBranchIcon,
   type LucideIcon,
+  MessageSquareDashedIcon,
   MoreHorizontalIcon,
   PinIcon,
   PinOffIcon,
@@ -11,7 +12,6 @@ import {
 import { type PointerEvent as ReactPointerEvent, useCallback, useEffect, useRef } from "react";
 import { useTranslation } from "react-i18next";
 
-import { AgentGlyph } from "@/components/agent/AgentGlyph";
 import { EntityAvatar } from "@/components/agent/EntityAvatar";
 import { RowHarnesses, RowPullRequest } from "@/components/inbox/RowExtras";
 import { ThreadMenuItems } from "@/components/inbox/ThreadMenu";
@@ -21,13 +21,13 @@ import { Tip } from "@/components/ui/tooltip";
 import { settleAndAdvance } from "@/features/threads/flow";
 import type { HostSummary, ThreadSection, ThreadSummary } from "@/gen";
 import type { RowMachine } from "@/hooks/use-inbox-input";
-import { glyphForThread } from "@/lib/agent";
 import { harnessLabel, machineSeed } from "@/lib/entities";
 import { moveRowFocus } from "@/lib/focusAreas";
 import { absoluteTime, tokensPerSecond } from "@/lib/format";
+import { projectAbbreviation, projectName } from "@/lib/grouping";
 import { formatAge, formatNumber } from "@/lib/i18n";
 import type enSidebar from "@/lib/i18n/locales/en/sidebar.json";
-import { isSettled, isSnoozed, isUnread } from "@/lib/inbox";
+import { isSettled, isSnoozed, isUnread, isWorking } from "@/lib/inbox";
 import type { CommandId } from "@/lib/keybindings";
 import { threadLifecycleSupported, unsettleThread, useApp, wakeThread } from "@/lib/store/appStore";
 import type { DropVerb } from "@/lib/threadDrop";
@@ -75,6 +75,11 @@ type ThreadRowProps = {
    * threads span more than one host.
    */
   context?: string | null;
+  /**
+   * The project's name, as its folder or a rename calls it, for the state
+   * slot's two letters; null for a chat. Unset, it is the folder's name.
+   */
+  project?: string | null;
   /** Show the host on line two (threads span more than one host). */
   showHost?: boolean;
   /**
@@ -95,8 +100,15 @@ type ThreadRowProps = {
 
 type StatusKey = keyof typeof enSidebar.row.status;
 
-/** The row's status as a catalogue key and tone; the row words it. */
-function statusFor(thread: ThreadSummary): {
+/**
+ * The row's status as a catalogue key and tone; the row words it. It is the
+ * row's only word for its state, so a host that went away is said over work
+ * it can no longer confirm, as the thread's glyph does (glyphForThread).
+ */
+function statusFor(
+  thread: ThreadSummary,
+  hostOnline: boolean,
+): {
   key: StatusKey;
   tone: string;
   rate?: string;
@@ -107,11 +119,15 @@ function statusFor(thread: ThreadSummary): {
     thread.agent_state === "awaiting_approval" ||
     thread.agent_state === "error" ||
     thread.agent_state === "unreachable";
+  if (!hostOnline && isWorking(thread) && thread.agent_state !== "done") {
+    return { key: "unreachable", tone: "danger" };
+  }
   if ((thread.pending_guest_requests ?? 0) > 0 && !critical) {
     return { key: "request", tone: "you" };
   }
   // A turn that ended into a wait says what it waits on, quietly (ADR-078).
   if (!critical && isWaiting(thread)) {
+    if (!hostOnline) return { key: "unreachable", tone: "danger" };
     const waits = threadWaits(thread);
     return { key: "waiting", tone: "wait", what: waitsPhrase(waits), detail: waitsDetail(waits) };
   }
@@ -205,6 +221,7 @@ export function ThreadRow({
   resumeAt = null,
   now,
   context = null,
+  project: projectProp,
   showHost = false,
   machine = null,
   onOpen,
@@ -215,11 +232,11 @@ export function ThreadRow({
   const { t } = useTranslation("sidebar");
   const intent = useOpenIntent(onIntent);
   const lifecycle = useApp((state) => threadLifecycleSupported(state));
-  const hostOnline = host?.online ?? false;
-  const glyph = glyphForThread(thread, hostOnline);
-  const status = statusFor(thread);
+  const status = statusFor(thread, host?.online ?? false);
   const limited = thread.agent_state === "scheduled" || thread.agent_state === "rate_limited";
-  const snoozed = isSnoozed(thread, now);
+  // A host that went away is said over a snooze's wake time: nothing else on
+  // the row says so.
+  const snoozed = isSnoozed(thread, now) && status.key !== "unreachable";
   const statusText = snoozed
     ? snoozeWakeLabel(thread.snoozed_until, now)
     : resumeAt && limited
@@ -232,6 +249,14 @@ export function ThreadRow({
   // another one (a WSL distribution).
   const layout = useThreadRowLayout();
   const hostName = showHost ? (host?.name ?? thread.host) : null;
+  // The state slot names the project: a list of mixed projects can be read by
+  // its left edge, and the status word at the end of line 2 carries the state.
+  const project =
+    projectProp !== undefined
+      ? projectProp
+      : thread.chat
+        ? null
+        : projectName(thread.project_path ?? thread.workspace_path ?? "");
   const meta = [
     layout.project ? context : null,
     hostName && hostName.toLowerCase() !== machine?.name.toLowerCase() ? hostName : null,
@@ -317,7 +342,15 @@ export function ThreadRow({
           }}
         >
           <span className="q-row-st">
-            <AgentGlyph glyph={glyph} size={14} />
+            {project ? (
+              <span className="q-row-proj" title={project} aria-hidden="true">
+                {projectAbbreviation(project)}
+              </span>
+            ) : (
+              <span className="q-row-chat q-faint" title={t("chats.title")} aria-hidden="true">
+                <MessageSquareDashedIcon className="q-icon s12" strokeWidth={1.5} aria-hidden />
+              </span>
+            )}
           </span>
           <span className="q-row-main">
             <span className="q-row-l1">

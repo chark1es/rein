@@ -912,6 +912,8 @@ body {
   gap: 1px;
 }
 .q-row {
+  /* The state slot's width; line 2 pulls back by it (see .q-row-l2). */
+  --q-row-st-w: 14px;
   display: flex;
   gap: 10px;
   width: 100%;
@@ -923,18 +925,34 @@ body {
   cursor: pointer;
 }
 .q-side .q-row {
+  --q-row-st-w: 16px;
   padding: 7px 10px 8px;
 }
 .q-row-st {
-  width: 14px;
+  width: var(--q-row-st-w);
   height: 18px;
   display: grid;
   place-items: center;
   flex: none;
   color: var(--fg-3);
 }
-.q-side .q-row-st {
-  width: 16px;
+/* Every row names its project in the state slot: two letters at the slot's
+   width, so rows of different projects read apart at the list's left edge
+   while the status word at the end of line 2 carries the state. */
+.q-row-proj {
+  font: 600 10px / 1 var(--font);
+  letter-spacing: 0.02em;
+  color: var(--fg-2);
+  white-space: nowrap;
+  /* A wide pair ("WM" is about 19 px) is wider than the slot; the negative
+     margin lets it spill evenly to both sides instead of toward the title. */
+  margin-inline: -4px;
+}
+.q-ph-pg .q-row-proj {
+  font-size: 12px;
+}
+.q-row.dim .q-row-proj {
+  color: var(--fg-3);
 }
 .q-row + .q-row::before {
   content: "";
@@ -1282,6 +1300,13 @@ body {
 .q-pr-rows .q-row-l2 {
   gap: 6px;
   color: var(--fg-3);
+}
+/* Line 2 starts at the row's own left edge, not indented under the title: the
+   project and the computer are the row's own, not a footnote to its title. It
+   pulls back by the state slot and the row trigger's gap (gap-2.5, which is
+   0.625rem, so it holds at any root font size). */
+.q-inbox .q-row-l2 {
+  margin-inline-start: calc(-1 * (var(--q-row-st-w) + 0.625rem));
 }
 .q-pr-state {
   flex: none;
@@ -8381,12 +8406,12 @@ html.q-scanning #root {
   transform: rotate(-90deg);
 }
 .q-ph-pg .q-row {
+  --q-row-st-w: 20px;
   padding: 12px 16px 13px;
   gap: 12px;
   min-height: 66px;
 }
 .q-ph-pg .q-row-st {
-  width: 20px;
   height: 22px;
 }
 /* Phone sheets take focus when they open so typing stays out of the

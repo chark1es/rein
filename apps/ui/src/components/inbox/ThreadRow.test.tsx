@@ -20,6 +20,7 @@ vi.mock("@/lib/store/appStore", async (importOriginal) => ({
 import { closeArrange, useArrangeOpen } from "@/features/threads/arrange";
 import { closeCustomSnooze, useCustomSnooze } from "@/features/threads/customSnooze";
 import { ThreadRow } from "./ThreadRow";
+import { ThreadRows } from "./ThreadSections";
 
 const seenCustomSnooze: Array<readonly string[] | null> = [];
 const seenArrange: boolean[] = [];
@@ -222,6 +223,106 @@ describe("ThreadRow", () => {
       />,
     );
     expect(screen.getByText("Needs approval")).toBeTruthy();
+  });
+
+  it("names the project in the state slot of every row, whatever its state", () => {
+    for (const agent_state of ["done", "thinking", "awaiting_approval", "idle"] as const) {
+      const { unmount } = render(
+        <ThreadRow
+          thread={{ ...thread, agent_state, needs_attention: false, pending_guest_requests: 0 }}
+          host={host}
+          selected={false}
+          now={Date.now()}
+          onOpen={vi.fn()}
+        />,
+      );
+      const label = document.querySelector(".q-row-st .q-row-proj");
+      expect(label?.textContent).toBe("RE");
+      expect(label?.getAttribute("title")).toBe("rein");
+      unmount();
+    }
+  });
+
+  it("names a renamed project by its new name, not its folder's", () => {
+    render(
+      <ThreadRows
+        threads={[thread]}
+        hosts={{ [host.host_id]: host }}
+        selectedId={null}
+        now={Date.now()}
+        withProject
+        showHost={false}
+        projectNames={new Map([[`${host.host_id}\u0000/work/rein`, "Customer Portal"]])}
+      />,
+    );
+    const label = document.querySelector(".q-row-st .q-row-proj");
+    expect(label?.textContent).toBe("CP");
+    expect(label?.getAttribute("title")).toBe("Customer Portal");
+    expect(screen.getByText("Customer Portal")).toBeTruthy();
+  });
+
+  it("names every row under a folder by the folder's name", () => {
+    render(
+      <ThreadRows
+        threads={[thread]}
+        hosts={{ [host.host_id]: host }}
+        selectedId={null}
+        now={Date.now()}
+        withProject={false}
+        showHost={false}
+        folderName="Desktop app"
+      />,
+    );
+    expect(document.querySelector(".q-row-st .q-row-proj")?.textContent).toBe("DA");
+  });
+
+  it("says the host is unreachable over a snoozed thread's wake time", () => {
+    const now = Date.now();
+    render(
+      <ThreadRow
+        thread={{
+          ...thread,
+          agent_state: "thinking",
+          working: true,
+          section: "snoozed",
+          snoozed_until: new Date(now + 3_600_000).toISOString(),
+        }}
+        host={{ ...host, online: false }}
+        selected={false}
+        now={now}
+        onOpen={vi.fn()}
+      />,
+    );
+    const status = screen.getByText("Host unreachable");
+    expect(status.classList.contains("danger")).toBe(true);
+  });
+
+  it("says the host is unreachable over work it can no longer confirm", () => {
+    render(
+      <ThreadRow
+        thread={{ ...thread, agent_state: "thinking", working: true, section: "working" }}
+        host={{ ...host, online: false }}
+        selected={false}
+        now={Date.now()}
+        onOpen={vi.fn()}
+      />,
+    );
+    expect(screen.getByText("Host unreachable")).toBeTruthy();
+    expect(screen.queryByText("Thinking")).toBeNull();
+  });
+
+  it("shows the chats mark in place of a project, which a chat does not have", () => {
+    render(
+      <ThreadRow
+        thread={{ ...thread, chat: true, agent_state: "done" }}
+        host={host}
+        selected={false}
+        now={Date.now()}
+        onOpen={vi.fn()}
+      />,
+    );
+    expect(document.querySelector(".q-row-proj")).toBeNull();
+    expect(document.querySelector(".q-row-st .q-row-chat")?.getAttribute("title")).toBe("Chats");
   });
 });
 

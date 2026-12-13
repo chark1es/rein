@@ -36,13 +36,29 @@ export function isChatsKey(key: string): boolean {
 }
 
 export function projectName(workspacePath: string): string {
-  const parts = workspacePath.split("/").filter(Boolean);
+  // A Windows host names its folders with backslashes.
+  const parts = workspacePath.split(/[\\/]/).filter(Boolean);
   return parts.at(-1) ?? "Workspace";
 }
 
 export function monogram(name: string): string {
   const first = [...name].find((char) => /[a-z0-9]/i.test(char));
   return (first ?? "?").toUpperCase();
+}
+
+/**
+ * Two letters naming a project, for a place too narrow for its name (a thread
+ * row's state slot). A hyphenated or multi-word name gives one letter per
+ * word, so "rein" and "rein-connect" read apart; a single word gives its first
+ * two letters.
+ */
+export function projectAbbreviation(name: string): string {
+  // Letters and digits of any script count; characters, not UTF-16 units.
+  const words = name.split(/[^\p{L}\p{N}]+/u).filter(Boolean);
+  const initials = words.map((word) => [...word][0] ?? "");
+  const short = initials.length >= 2 ? initials.join("") : (words[0] ?? "");
+  // Upper-case first: a letter may grow ("ß" is "SS"), and the cap holds after.
+  return [...short.toUpperCase()].slice(0, 2).join("") || "?";
 }
 
 /** Groups keep the order in which their first thread appears in the list. */

@@ -32,6 +32,7 @@ import {
   useAnyProject,
   useProjectGroups,
   useProjectListsLoading,
+  useProjectNames,
 } from "@/features/projects/store";
 import { useThreadSettings } from "@/features/threads/settings";
 import type { HostSummary } from "@/gen";
@@ -172,6 +173,8 @@ export function PhoneInbox() {
   const route = useApp((state) => state.ui.route);
   const closedProjects = useApp((state) => state.ui.layout.closedProjects);
   const settings = useThreadSettings();
+  // A renamed project is named by its new name on line two and in the slot.
+  const projectNames = useProjectNames();
   const all = useMemo(() => Object.values(threads), [threads]);
   // Advances the moment a snooze wakes, so the thread leaves Snoozed on time.
   const now = useInboxNow(all);
@@ -251,6 +254,7 @@ export function PhoneInbox() {
             revealId={revealId}
             now={now}
             showHost={showHost}
+            projectNames={projectNames}
             folders={
               grouped
                 ? groups.map((group) => (
@@ -363,6 +367,7 @@ function PhoneFolder({
           now={now}
           withProject={false}
           showHost={false}
+          folderName={group.chat ? null : group.name}
         />
       )}
     </section>
