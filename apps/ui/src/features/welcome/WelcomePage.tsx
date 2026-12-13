@@ -11,7 +11,7 @@ import { useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
 
 import { LoadingState, Skeleton } from "@/components/ui/skeleton";
-import { CopyCommand } from "@/features/harnesses/HarnessSettings";
+import { CopyCommand } from "@/features/harnesses/CopyCommand";
 import { ImportPanel } from "@/features/projects/ImportPanel";
 import { vouchedForByAccount } from "@/features/remote/accountTrust";
 import { ConnectSignIn } from "@/features/remote/ConnectSignIn";

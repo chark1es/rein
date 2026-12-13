@@ -21,8 +21,7 @@ import type { HarnessKind, HarnessUpdateEvent, HarnessVersionInfo, MachineSummar
 import { toProtoError } from "@/lib/client/errors";
 import { machineEnabled } from "@/lib/host-switch";
 import { getState as getAppState } from "@/lib/store/appStore";
-import { type HostSession, sessionOpener } from "../hostUpdates/hostSessions";
-import { connectionKey } from "../hostUpdates/hostUpdateStore";
+import { connectionKey, type HostSession, sessionOpener } from "../hostUpdates/hostSessions";
 import {
   getHarnessState,
   type HarnessResult,

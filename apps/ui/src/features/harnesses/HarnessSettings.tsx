@@ -39,7 +39,6 @@ import { HARNESS_LABELS } from "@/lib/entities";
 import { formatList, i18n } from "@/lib/i18n";
 import { useApp } from "@/lib/store/appStore";
 import { cn } from "@/lib/utils";
-
 import {
   type AcpAgentForm,
   acpAgentSpecFromForm,
@@ -47,6 +46,7 @@ import {
   formFromAcpAgent,
   validateAcpAgentForm,
 } from "./acpForm";
+import { CopyCommand } from "./CopyCommand";
 import {
   everywherePlan,
   loadMachine,
@@ -95,40 +95,6 @@ export function statusText(row: HarnessVersionInfo): string {
 /** The command a person would type to update, when there is one. */
 function updateCommand(row: HarnessVersionInfo): string | null {
   return row.method.kind === "unavailable" ? null : row.method.command;
-}
-
-/** An update command with a Copy button that confirms for a moment. */
-export function CopyCommand({ command }: { command: string }) {
-  const { t } = useTranslation(["settings", "common"]);
-  const [copied, setCopied] = useState(false);
-  useEffect(() => {
-    if (!copied) return;
-    const timer = window.setTimeout(() => setCopied(false), 1_500);
-    return () => window.clearTimeout(timer);
-  }, [copied]);
-  return (
-    <div className="q-harness-cmd">
-      <code className="q-mono">{command}</code>
-      <button
-        type="button"
-        className="q-btn ghost q-harness-copy"
-        aria-label={copied ? t("common:copied") : t("harnesses.copyCommand")}
-        title={copied ? t("common:copied") : t("harnesses.copyCommand")}
-        onClick={() => {
-          void navigator.clipboard?.writeText(command).then(
-            () => setCopied(true),
-            () => undefined,
-          );
-        }}
-      >
-        {copied ? (
-          <CheckIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
-        ) : (
-          <CopyIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
-        )}
-      </button>
-    </div>
-  );
 }
 
 /**

@@ -12,10 +12,19 @@ import { pathsFor } from "@/features/remote/active";
 import { remoteDescriptorFor, remoteUsesFixtures } from "@/features/remote/remoteStore";
 import { mintRelayUrlFor } from "@/features/remote/session";
 import { machineAdmitted } from "@/features/remote/switchGate";
-import type { ClientRequest, HarnessUpdateEvent, HostUpdateEvent } from "@/gen";
+import type { ClientRequest, HarnessUpdateEvent, HostUpdateEvent, MachineSummary } from "@/gen";
 import { ReinClient, type ResponseOf } from "@/lib/client/client";
 import { SecureTransport, type SideSessionPurpose, sideSessionKey } from "@/lib/client/secure";
 import type { ConnectionSnapshot, ReadyInfo } from "@/lib/client/types";
+
+/**
+ * What a session to a machine depends on besides the machine: the daemon
+ * behind it and the addresses it is reached on. A probe or a session over
+ * another is stale.
+ */
+export function connectionKey(machine: MachineSummary): string {
+  return [machine.daemon_device_id ?? "", ...machine.addresses].join("|");
+}
 
 /** One machine's daemon, while this app asks it something. */
 export interface HostSession {

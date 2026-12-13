@@ -27,7 +27,7 @@ import { CLIENT_VERSION, ReinClient } from "@/lib/client/client";
 import { DEFAULT_WS_URL, readBootConfig } from "@/lib/client/config";
 import { machineEnabled } from "@/lib/host-switch";
 import { getState as getAppState } from "@/lib/store/appStore";
-import { type HostSession, sessionOpener } from "./hostSessions";
+import { connectionKey, type HostSession, sessionOpener } from "./hostSessions";
 import {
   collectUpdateTargets,
   type FleetMachine,
@@ -276,13 +276,7 @@ export function fleet(machines: ReadonlyArray<MachineSummary>): FleetMachine[] {
 // Probing
 // ---------------------------------------------------------------------------
 
-/**
- * What a machine's probe depends on besides the machine: the daemon behind
- * it and the addresses it is reached on. A probe over another is stale.
- */
-export function connectionKey(machine: MachineSummary): string {
-  return [machine.daemon_device_id ?? "", ...machine.addresses].join("|");
-}
+export { connectionKey } from "./hostSessions";
 
 /** Whether a probe asks `machine`: online, on, another machine, paired. */
 function probeable(machine: MachineSummary, local: string | null): boolean {
