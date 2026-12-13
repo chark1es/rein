@@ -546,6 +546,37 @@ describe("harnesses on every machine (ADR-138)", () => {
     expect(screen.getAllByRole("region", { name: "desk" })).toHaveLength(1);
   });
 
+  it("offers no update on this desktop's own daemon while its account switch is off, and says why", async () => {
+    // Reached over loopback, so the app is connected to it, but switched off
+    // for the account.
+    app.state = { ...app.state, focus: "local", daemonMachineId: "desk" };
+    remote.state = {
+      machines: [
+        machine("desk", {
+          hosts: [{ id: "h-desk", name: "desk", kind: "host", distro: null, enabled: false }],
+        }),
+        machine("orion"),
+      ],
+      activeMachineId: null,
+    };
+    store.state = { ...store.base, rows: [codex] };
+    fleet.state = {
+      machines: { desk: entry({ rows: [codex] }), orion: other() },
+      everywhere: false,
+    };
+    render(<HarnessSettings />);
+    const desk = screen.getByRole("region", { name: "desk" });
+    expect(within(desk).getByText("Turned off on this account.")).toBeTruthy();
+    expect(within(desk).queryByRole("button", { name: "Update all" })).toBeNull();
+    fireEvent.click(
+      within(desk).getByRole("button", { name: "Codex: Update available, view details" }),
+    );
+    expect(await screen.findByText("npm i -g @openai/codex@latest")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Update now" })).toBeNull();
+    expect(fleet.updateAllOnMachine).not.toHaveBeenCalled();
+    expect(fleet.updateMachineHarness).not.toHaveBeenCalled();
+  });
+
   it("waits for every machine before offering Update all harnesses", () => {
     remote.state = { machines: [machine("atlas"), machine("orion")], activeMachineId: "atlas" };
     fleet.state = {

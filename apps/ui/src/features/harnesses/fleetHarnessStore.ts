@@ -230,6 +230,10 @@ function wantedKind(key: string): "borrowed" | "side" | null {
  */
 function takesWork(key: string): boolean {
   if (key === frontKey()) {
+    // `machine` is undefined for a front on no account: the desktop's own
+    // daemon over loopback before its hello named its machine, a direct
+    // pairing, or a desktop not signed in (`THIS_MACHINE`). Nothing on the
+    // account can switch those off, so they take work (`frontSkip`).
     const machine = getRemoteState().machines.find((candidate) => candidate.id === key);
     return frontSkip(machine) === null;
   }

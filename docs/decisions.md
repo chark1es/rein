@@ -10223,7 +10223,12 @@ the page said the batch stopped.
   remote-update probe list, the fleet's `paired` flag, Update all harnesses' count and its
   dispatch, and a machine's own Update now and Update all: a machine switched off or gone offline
   while the page is open takes nothing new, while an install already asked of it keeps its
-  listener until its `finished`. Whether this device may install there is still the admin scope
+  listener until its `finished`. The machine in front follows the same rule through `frontSkip`:
+  the app is connected to it, so the relay's online flag and the trust rule do not apply, but a
+  front switched off for the account (a signed-in desktop still reaches its own daemon over
+  loopback) or removed here offers no Update now or Update all, says why in its group, and counts
+  for nothing in Update all harnesses. A front on no account (a direct pairing, or the desktop's
+  own daemon before its hello names its machine) cannot be switched off and takes work. Whether this device may install there is still the admin scope
   the machine's own handshake reports; a read-only device sees the versions.
 - **A side failure belongs to that side connection.** A side session that could not be reached
   marks its machine "Couldn't reach this machine" for that machine over that connection only. The

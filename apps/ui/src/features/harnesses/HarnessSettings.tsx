@@ -33,7 +33,7 @@ import {
   PopoverTrigger,
 } from "@/components/ui/popover";
 import { LoadingState, Skeleton, SkeletonFields } from "@/components/ui/skeleton";
-import { useReachInputs } from "@/features/remote/machineReach";
+import { frontSkip, useReachInputs } from "@/features/remote/machineReach";
 import { useRemote } from "@/features/remote/remoteStore";
 import type { AcpAgent, HarnessKind, HarnessVersionInfo, MachineSummary } from "@/gen";
 import { HARNESS_LABELS } from "@/lib/entities";
@@ -795,7 +795,16 @@ function UpdateAllButton({
  * a session of its own. Update now waits while that connection reconnects,
  * and stays off where this device may not update.
  */
-function MachineHarnessRow({ machineKey, row }: { machineKey: string; row: HarnessVersionInfo }) {
+function MachineHarnessRow({
+  machineKey,
+  row,
+  takesWork = true,
+}: {
+  machineKey: string;
+  row: HarnessVersionInfo;
+  /** `false` where the machine takes no new installs (turned off, removed here). */
+  takesWork?: boolean;
+}) {
   const kind = row.harness;
   const running = useFleetProviders((state) => state.machines[machineKey]?.updating[kind] === true);
   const queued = useFleetProviders((state) => state.machines[machineKey]?.queued[kind] === true);
@@ -811,7 +820,7 @@ function MachineHarnessRow({ machineKey, row }: { machineKey: string; row: Harne
         queued: queued && !running,
         output,
         result,
-        allowed,
+        allowed: allowed && takesWork,
         online,
         update: () => void updateMachineHarness(machineKey, kind),
       }}
@@ -1040,8 +1049,14 @@ export function HarnessSettings() {
   const front = useFleetProviders((state) => state.machines[key]);
   const frontOnline = front?.online ?? connection === "online";
   const rows = front?.rows ?? [];
-  const updatable = updatableOn(front);
+  // The same rule as every other machine's: the app is connected to it, so
+  // only the account's switch or a removal here stops new installs.
+  const skip = frontSkip(active ?? undefined);
+  const updatable = skip === null ? updatableOn(front) : [];
   const many = others.length > 0;
+  const frontRow = (row: HarnessVersionInfo) => (
+    <MachineHarnessRow key={row.harness} machineKey={key} row={row} takesWork={skip === null} />
+  );
 
   return (
     <div className="q-form">
@@ -1064,7 +1079,7 @@ export function HarnessSettings() {
             <UpdateAllButton
               updatable={updatable}
               running={front?.updatingAll === true}
-              disabled={!frontOnline}
+              disabled={!frontOnline || skip !== null}
               onClick={() => void updateAllOnMachine(key)}
             />
             {/* Always offered: a front that could not be read is asked afresh. */}
@@ -1076,7 +1091,9 @@ export function HarnessSettings() {
             />
           </div>
         </div>
-        {front?.canUpdate === false ? (
+        {skip !== null ? (
+          <p className="desc">{t(`harnesses.machines.skip.${skip}`)}</p>
+        ) : front?.canUpdate === false ? (
           <p className="desc">
             {active
               ? t("harnesses.machines.needsAdmin", { name: active.name })
@@ -1088,7 +1105,7 @@ export function HarnessSettings() {
             <SkeletonFields rows={4} />
           </LoadingState>
         ) : front.phase === "connecting" ? (
-          rows.map((row) => <MachineHarnessRow key={row.harness} machineKey={key} row={row} />)
+          rows.map(frontRow)
         ) : front.phase === "failed" || front.phase === "unreachable" ? (
           <p className="q-muted">{front.error ?? t("harnesses.machines.unreachable")}</p>
         ) : (
@@ -1096,9 +1113,7 @@ export function HarnessSettings() {
             {front.error ? (
               <p className="desc">{t("harnesses.machines.stale", { error: front.error })}</p>
             ) : null}
-            {rows.map((row) => (
-              <MachineHarnessRow key={row.harness} machineKey={key} row={row} />
-            ))}
+            {rows.map(frontRow)}
           </>
         )}
       </section>

@@ -155,6 +155,7 @@ import {
   resetFleetProvidersForTests,
   retryMachine,
   syncProviderSessions,
+  THIS_MACHINE,
   UPDATE_STEP_MS,
   updateAllOnMachine,
   updateEverywhere,
@@ -1521,6 +1522,49 @@ describe("Update all harnesses", () => {
     vi.advanceTimersByTime(CHECK_LIMIT_MS);
     expect(machine("stuck")?.phase).toBe("unreachable");
     expect(everywherePlan()).toEqual({ count: 1, machineIds: ["atlas"], checking: false });
+  });
+
+  it("gives no new work to this desktop's own daemon while its account switch is off", async () => {
+    // Reached over loopback (the app is connected to it), switched off for
+    // the account.
+    const desk = new FakeHost([row("codex")]);
+    const orion = new FakeHost([row("claude_code")]);
+    account(null, [
+      [
+        summary("desk", {
+          hosts: [{ id: "h-desk", name: "desk", kind: "host", distro: null, enabled: false }],
+        }),
+        null,
+      ],
+      [summary("orion"), orion],
+    ]);
+    app.focus = "local";
+    app.daemonMachineId = "desk";
+    app.clients.set("local", desk);
+    release = watchProviders();
+    await ready("desk", "orion");
+    expect(everywherePlan()).toEqual({ count: 1, machineIds: ["orion"], checking: false });
+    await updateAllOnMachine("desk");
+    await updateMachineHarness("desk", "codex");
+    const run = updateEverywhere();
+    await until(() => orion.updates().length === 1);
+    orion.finish("claude_code");
+    await run;
+    expect(desk.updates()).toEqual([]);
+  });
+
+  it("gives work to a front on no account: the desktop's own daemon before it names its machine", async () => {
+    const desk = new FakeHost([row("codex")]);
+    account(null, []);
+    app.focus = "local";
+    app.clients.set("local", desk);
+    release = watchProviders();
+    await ready(THIS_MACHINE);
+    const run = updateAllOnMachine(THIS_MACHINE);
+    await until(() => desk.updates().length === 1);
+    desk.finish("codex");
+    await run;
+    expect(desk.updates()).toEqual(["codex"]);
   });
 
   it("leaves the machine in front out while it is offline", async () => {
