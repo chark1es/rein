@@ -32,7 +32,7 @@
 
 import { useSyncExternalStore } from "react";
 
-import { type MachineSkip, machineSkip } from "@/features/remote/machineReach";
+import { frontSkip, type MachineSkip, machineSkip } from "@/features/remote/machineReach";
 import { getRemoteState, onAccountTeardown } from "@/features/remote/remoteStore";
 import type {
   HarnessKind,
@@ -224,13 +224,14 @@ function wantedKind(key: string): "borrowed" | "side" | null {
 
 /**
  * Whether machine `key` takes new installs now: the machine in front, or
- * one the eligibility rule lets this device reach. A machine turned off or
- * gone offline takes none, though what was asked of it is still followed.
+ * one the eligibility rule lets this device reach. A machine removed on this
+ * device, turned off or gone offline takes none, though what was asked of it
+ * is still followed.
  */
 function takesWork(key: string): boolean {
   if (key === frontKey()) {
     const machine = getRemoteState().machines.find((candidate) => candidate.id === key);
-    return machine === undefined || machineSkip(machine, { online: true }) !== "turnedOff";
+    return frontSkip(machine) === null;
   }
   return wantedKind(key) !== null;
 }

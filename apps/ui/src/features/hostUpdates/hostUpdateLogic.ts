@@ -106,6 +106,11 @@ export type FleetMachine = {
   /** Its main host is switched off for the account. */
   turnedOff: boolean;
   /**
+   * It was removed on this device (`removedMachines.ts`): this device stops
+   * connecting to it until Add back, so nothing here updates it.
+   */
+  removed: boolean;
+  /**
    * This device may open a session to it (it compared the machine's code);
    * `true` while that is not known.
    */
@@ -128,6 +133,7 @@ export type FleetMachine = {
 
 /** Why a machine is not updated from here. */
 export type SkipReason =
+  | "removed"
   | "offline"
   | "turnedOff"
   | "loading"
@@ -186,6 +192,9 @@ export function collectUpdateTargets(
  * `target` or the newer release the machine offers), or `null` when it can.
  */
 export function skipReason(machine: FleetMachine, target: string): SkipReason | null {
+  // Before any probe it has: one cached from before the removal does not
+  // make it a target.
+  if (machine.removed) return "removed";
   if (machine.turnedOff) return "turnedOff";
   if (machine.running) return "alreadyUpdating";
   if (!machine.online) return "offline";

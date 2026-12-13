@@ -946,6 +946,7 @@
       "needsAdminHere": "Este dispositivo puede ver las versiones aquí, pero no actualizarlas. Para actualizar se necesita acceso de administrador en esta máquina.",
       "stale": "No se pudieron volver a leer las versiones: {{error}}",
       "skip": {
+        "removed": "Quitada en este dispositivo. Vuelve a añadirla en Ajustes → Hosts y dispositivos para ver sus harnesses.",
         "turnedOff": "Desactivada en esta cuenta.",
         "offline": "Sin conexión. Sus harnesses aparecerán aquí cuando vuelva.",
         "notPaired": "Este dispositivo no está emparejado con esta máquina, así que no puede leer sus harnesses."
@@ -1575,6 +1576,7 @@
     "thisAppLast": "Esta app se actualiza al final, porque se reinicia.",
     "checkingMachines": "Comprobando tus máquinas",
     "skip": {
+      "removed": "Quitada en este dispositivo",
       "offline": "Sin conexión",
       "turnedOff": "Desactivada",
       "noPermission": "Sin permiso",

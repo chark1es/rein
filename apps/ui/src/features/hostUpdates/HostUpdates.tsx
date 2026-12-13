@@ -8,6 +8,7 @@ import { useTranslation } from "react-i18next";
 
 import { ConfirmDialog } from "@/components/common/ConfirmDialog";
 import { LoadingState, Skeleton } from "@/components/ui/skeleton";
+import { useReachInputs } from "@/features/remote/machineReach";
 import { useRemote } from "@/features/remote/remoteStore";
 import { useAppUpdate } from "@/features/updates/appUpdateStore";
 import type { MachineSummary } from "@/gen";
@@ -52,11 +53,15 @@ export function useFleet(machines: MachineSummary[]): { list: FleetMachine[]; ta
   const status = useApp((state) => state.connection.status);
   const appUpdate = useAppUpdate((view) => view.update);
   const activeId = useRemote((state) => state.activeMachineId);
+  // A removal or Add back, a code compared, the account's links or devices:
+  // the eligibility rule reads them too (`machineReach.ts`).
+  const reach = useReachInputs();
   // biome-ignore lint/correctness/useExhaustiveDependencies: the store reads these; they only say when to read again.
   const list = useMemo(
     () => fleet(machines),
     [
       machines,
+      reach,
       probes,
       unreachable,
       runs,
@@ -75,7 +80,7 @@ export function useFleet(machines: MachineSummary[]): { list: FleetMachine[]; ta
   // biome-ignore lint/correctness/useExhaustiveDependencies: these decide which machines a probe asks.
   const signature = useMemo(
     () => probeSignature(machines),
-    [machines, activeId, localMachine, runs],
+    [machines, activeId, localMachine, runs, reach],
   );
   useEffect(() => {
     if (signature === "") return;
@@ -244,7 +249,10 @@ function OtherMachines({ machines, desktop }: { machines: MachineSummary[]; desk
   const runs = useHostUpdates((state) => state.runs);
   const probing = useHostUpdates((state) => Object.keys(state.probing).length > 0);
   const { targets, skipped } = collectUpdateTargets(list, target);
-  const behindMachines = list.filter((machine) => machineBehind(machine, target));
+  // A machine removed on this device is not counted: nothing here updates it.
+  const behindMachines = list.filter(
+    (machine) => !machine.removed && machineBehind(machine, target),
+  );
   const behind = behindMachines.length;
   // Each machine is held to its own newest release (ADR-138); one version
   // names them only when they share it.
@@ -290,7 +298,12 @@ function OtherMachines({ machines, desktop }: { machines: MachineSummary[]; desk
       ))}
       {running.length === 0
         ? skipped
-            .filter((entry) => entry.reason !== "offline" && entry.reason !== "turnedOff")
+            .filter(
+              (entry) =>
+                entry.reason !== "offline" &&
+                entry.reason !== "turnedOff" &&
+                entry.reason !== "removed",
+            )
             .map((entry) => (
               <div key={entry.machineId} className="q-field q-field-sub">
                 <div className="lab">

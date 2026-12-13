@@ -12,6 +12,7 @@
 import { useSyncExternalStore } from "react";
 import { machineSkip, machineTrustedNow } from "@/features/remote/machineReach";
 import { getRemoteState, remoteUsesFixtures, shellKind } from "@/features/remote/remoteStore";
+import { isRemovedHere } from "@/features/remote/removedMachines";
 import { readyVersion } from "@/features/updates/appUpdateLogic";
 import {
   getAppUpdateView,
@@ -291,6 +292,7 @@ export function fleet(machines: ReadonlyArray<MachineSummary>): FleetMachine[] {
     name: machine.name,
     online: machine.id === active ? getAppState().connection.status === "online" : machine.online,
     turnedOff: !machineEnabled(machine),
+    removed: isRemovedHere(machine.id),
     // The account's trust and link rules (`machineReach.ts`); the machine in
     // use is reached already.
     paired: machine.id === active || machineTrustedNow(machine),
@@ -312,7 +314,8 @@ export { connectionKey } from "./hostSessions";
 
 /**
  * Whether a probe asks `machine`: one the eligibility rule of remote work
- * lets this device reach (`machineSkip`: on, online, trusted or compared),
+ * lets this device reach (`machineSkip`: not removed here, on, online,
+ * trusted or compared),
  * and another machine than this app's own. The machine in use is asked only
  * by a forced refresh (`withActive`); otherwise its own connection says.
  */
@@ -789,7 +792,8 @@ export async function updateMachines(targets: ReadonlyArray<UpdateTarget>): Prom
 /** Updates one machine; never this app's own. */
 export async function updateMachine(machineId: string): Promise<BatchOutcome> {
   const machine = getRemoteState().machines.find((candidate) => candidate.id === machineId);
-  if (!machine) return "done";
+  // Removed on this device: nothing here updates it until Add back.
+  if (!machine || isRemovedHere(machineId)) return "done";
   const version = probeFor(machineId, getRemoteState().activeMachineId)?.version ?? "";
   return updateMachines([{ machineId, name: machine.name, fromVersion: version }]);
 }

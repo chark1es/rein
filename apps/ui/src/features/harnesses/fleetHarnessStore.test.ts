@@ -130,6 +130,11 @@ vi.mock("./harnessStore", async (original) => {
   };
 });
 
+import {
+  addMachineBack,
+  clearRemovedMachines,
+  removeMachineHere,
+} from "@/features/remote/removedMachines";
 import { type HostSession, setSessionOpenerForTests } from "../hostUpdates/hostSessions";
 import {
   CHECK_LIMIT_MS,
@@ -379,6 +384,7 @@ let release: (() => void) | null = null;
 
 beforeEach(() => {
   resetFleetProvidersForTests();
+  clearRemovedMachines();
   remote.machines = [];
   remote.activeMachineId = null;
   remote.unpaired = new Set();
@@ -459,6 +465,53 @@ describe("which machines are asked", () => {
     expect(providersSkip(summary("away", { online: false }))).toBe("offline");
     expect(providersSkip(summary("stranger"))).toBe("notPaired");
     expect(providersSkip(summary("orion"))).toBeNull();
+  });
+
+  it("asks nothing of a machine removed on this device until it is added back", async () => {
+    // Trusted, online and on: only this device's removal keeps it out.
+    const atlas = new FakeHost([row("codex")]);
+    const orion = new FakeHost([row("opencode")]);
+    account("atlas", [
+      [summary("atlas"), atlas],
+      [summary("orion", { account_trusted: true }), orion],
+    ]);
+    removeMachineHere("orion");
+    expect(providersSkip(summary("orion", { account_trusted: true }))).toBe("removed");
+    release = watchProviders();
+    await ready("atlas");
+    expect(opened).toEqual([]);
+    expect(machine("orion")).toBeUndefined();
+    expect(everywherePlan()).toEqual({ count: 1, machineIds: ["atlas"], checking: false });
+    const run = updateEverywhere();
+    await until(() => atlas.updates().length === 1);
+    atlas.finish("codex");
+    await run;
+    await updateAllOnMachine("orion");
+    expect(orion.updates()).toEqual([]);
+    // Add back: it is asked and counted again.
+    addMachineBack("orion");
+    syncProviderSessions();
+    await ready("orion");
+    expect(opened).toEqual(["orion:providers"]);
+    expect(everywherePlan()).toEqual({ count: 1, machineIds: ["orion"], checking: false });
+  });
+
+  it("stops new work on a machine removed while its session is open, and follows what it asked", async () => {
+    const orion = new FakeHost([row("codex"), row("opencode")]);
+    account(null, [[summary("orion"), orion]]);
+    release = watchProviders();
+    await ready("orion");
+    void updateMachineHarness("orion", "codex");
+    await until(() => orion.updates().length === 1);
+    removeMachineHere("orion");
+    syncProviderSessions();
+    expect(everywherePlan().count).toBe(0);
+    await updateMachineHarness("orion", "opencode");
+    expect(orion.updates()).toEqual(["codex"]);
+    // The install asked before still settles, then the session closes.
+    orion.finish("codex");
+    await until(() => orion.closed);
+    expect(orion.updates()).toEqual(["codex"]);
   });
 
   it("asks a linked machine the account vouches for, with no code compared here", () => {

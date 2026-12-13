@@ -34,6 +34,7 @@ function machine(overrides: Partial<FleetMachine> = {}): FleetMachine {
     paired: true,
     hostedByThisApp: false,
     thisAppUnknown: false,
+    removed: false,
     probe: { version: "2.1.0", selfUpdate: updatable },
     unreachable: false,
     running: false,

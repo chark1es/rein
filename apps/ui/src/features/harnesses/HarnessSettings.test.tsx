@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 
 import { readFileSync } from "node:fs";
-import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 /** The app's front connection: `focus` is `local` or `machine:<id>`. */
@@ -106,6 +106,11 @@ vi.mock("./fleetHarnessStore", async (original) => {
   };
 });
 
+import {
+  addMachineBack,
+  clearRemovedMachines,
+  removeMachineHere,
+} from "@/features/remote/removedMachines";
 import type { HarnessVersionInfo, MachineSummary } from "@/gen";
 import { THIS_MACHINE } from "./fleetHarnessStore";
 import { HarnessSettings, statusText } from "./HarnessSettings";
@@ -384,6 +389,7 @@ describe("harnesses on every machine (ADR-138)", () => {
 
   afterEach(() => {
     cleanup();
+    clearRemovedMachines();
     remote.state = { machines: [], activeMachineId: null };
     remote.unpaired = new Set();
     app.state = { ...app.state, focus: null, daemonMachineId: null, localHostId: null, hosts: {} };
@@ -452,6 +458,27 @@ describe("harnesses on every machine (ADR-138)", () => {
     fireEvent.click(screen.getByRole("button", { name: "Retry" }));
     expect(fleet.retryMachine).toHaveBeenCalledWith("lost");
     expect(screen.getByText("Nothing rein can update on the machines it reaches.")).toBeTruthy();
+  });
+
+  it("says a machine was removed on this device as soon as it is, and lists it again on Add back", () => {
+    remote.state = {
+      machines: [machine("atlas"), machine("orion", { account_trusted: true })],
+      activeMachineId: "atlas",
+    };
+    fleet.state = { machines: { atlas: entry({ rows: [] }), orion: other() }, everywhere: false };
+    render(<HarnessSettings />);
+    const orion = () => screen.getByRole("region", { name: "orion" });
+    expect(within(orion()).getByRole("button", { name: "Update all" })).toBeTruthy();
+    // Nothing else changes: the page follows the removal itself.
+    act(() => removeMachineHere("orion"));
+    expect(
+      within(orion()).getByText(
+        "Removed on this device. Add it back in Settings → Hosts & devices to see its harnesses.",
+      ),
+    ).toBeTruthy();
+    expect(within(orion()).queryByRole("button", { name: "Update all" })).toBeNull();
+    act(() => addMachineBack("orion"));
+    expect(within(orion()).getByRole("button", { name: "Update all" })).toBeTruthy();
   });
 
   it("keeps the rows of a machine whose session stopped, with how their update ended", () => {

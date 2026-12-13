@@ -33,6 +33,7 @@ import {
   PopoverTrigger,
 } from "@/components/ui/popover";
 import { LoadingState, Skeleton, SkeletonFields } from "@/components/ui/skeleton";
+import { useReachInputs } from "@/features/remote/machineReach";
 import { useRemote } from "@/features/remote/remoteStore";
 import type { AcpAgent, HarnessKind, HarnessVersionInfo, MachineSummary } from "@/gen";
 import { HARNESS_LABELS } from "@/lib/entities";
@@ -928,8 +929,9 @@ function EveryMachineField({ frontName }: { frontName: string | null }) {
   const everywhere = useFleetProviders((state) => state.everywhere);
   const fleetMachines = useFleetProviders((state) => state.machines);
   const machines = useRemote((state) => state.machines);
+  const reach = useReachInputs();
   // biome-ignore lint/correctness/useExhaustiveDependencies: the plan reads these stores; they say when to read it again.
-  const plan = useMemo(() => everywherePlan(), [fleetMachines, machines]);
+  const plan = useMemo(() => everywherePlan(), [fleetMachines, machines, reach]);
   // A machine in front that is on no account is named by its host, never
   // by its internal key.
   const hostName = useApp((state) =>
@@ -988,9 +990,16 @@ function useOtherMachines(): {
   const activeId = useRemote((state) => state.activeMachineId);
   const frontId = useApp((state) => frontMachineId(state));
   const key = useApp((state) => frontKey(state));
+  // A removal or Add back, a code compared, the account's links or devices:
+  // the eligibility rule reads them too (`machineReach.ts`), and each group
+  // re-reads its skip reason on the render this causes.
+  const reach = useReachInputs();
   useEffect(() => watchProviders(), []);
   // biome-ignore lint/correctness/useExhaustiveDependencies: these decide which machines a controller goes to.
-  const signature = useMemo(() => providersSignature(machines), [machines, activeId, frontId]);
+  const signature = useMemo(
+    () => providersSignature(machines),
+    [machines, activeId, frontId, reach],
+  );
   // biome-ignore lint/correctness/useExhaustiveDependencies: a machine that came, went or changed connection opens or closes its controller.
   useEffect(() => {
     syncProviderSessions();

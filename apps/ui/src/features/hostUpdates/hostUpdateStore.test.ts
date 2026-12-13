@@ -94,6 +94,11 @@ vi.mock("@/features/updates/appUpdateStore", () => ({
   },
 }));
 
+import {
+  addMachineBack,
+  clearRemovedMachines,
+  removeMachineHere,
+} from "@/features/remote/removedMachines";
 import { type HostSession, type SessionPurpose, setSessionOpenerForTests } from "./hostSessions";
 import { skipReason } from "./hostUpdateLogic";
 import {
@@ -258,6 +263,7 @@ const alone: RunOptions = { consented: false, confirmTurns: async () => false };
 
 beforeEach(() => {
   resetHostUpdatesForTests();
+  clearRemovedMachines();
   // This app's own machine is none of the fleet's, unless a test says so.
   setLoopbackForTests(async () => ({ machineId: "m-here", version: "2.2.0" }));
   app.update = null;
@@ -775,6 +781,32 @@ describe("updating machines", () => {
     const viewerRow = fleet(remote.machines).find((machine) => machine.machineId === "m-viewer");
     expect(viewerRow && skipReason(viewerRow, "2.1.0")).toBe("noPermission");
     expect(updateAllPlan().targets.map((target) => target.machineId)).not.toContain("m-viewer");
+  });
+
+  it("leaves a machine removed on this device out until it is added back, cached probe or not", async () => {
+    downloaded("2.2.0");
+    const orion = new FakeMachine("orion", "2.1.0");
+    fleetOf(orion);
+    remote.machines = remote.machines.map((machine) => ({ ...machine, account_trusted: true }));
+    // Probed while it was still here: the probe stays cached.
+    await probeMachines(true);
+    expect(getHostUpdates().probes["m-orion"]?.version).toBe("2.1.0");
+    removeMachineHere("m-orion");
+    const row = fleet(remote.machines).find((machine) => machine.machineId === "m-orion");
+    expect(row?.removed).toBe(true);
+    expect(row && skipReason(row, "2.2.0")).toBe("removed");
+    expect(updateAllPlan().targets).toEqual([]);
+    expect(probeSignature(remote.machines)).toBe("");
+    opened.length = 0;
+    await probeMachines(true);
+    expect(opened).toEqual([]);
+    await updateAll();
+    await updateMachine("m-orion");
+    expect(orion.sent.some((body) => body.type === "prepare_host_update")).toBe(false);
+    // Add back: probed and offered again.
+    addMachineBack("m-orion");
+    expect(probeSignature(remote.machines)).not.toBe("");
+    expect(updateAllPlan().targets.map((target) => target.machineId)).toEqual(["m-orion"]);
   });
 
   it("a finished update leaves the row after a while", async () => {

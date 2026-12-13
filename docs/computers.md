@@ -70,8 +70,10 @@ It takes two days of running for a computer to know which kind it is.
 ## Removing a computer on this device
 
 Settings → Hosts → **Remove from this device** stops connecting to a computer here and forgets the
-threads this device saved from it. It stays on your account and on your other devices. **Add back**
-in the same row connects to it again. Signing out forgets the list.
+threads this device saved from it. It stays on your account and on your other devices. This
+device no longer updates rein or its harnesses there either: Settings → Harnesses and the version
+column say it was removed here, and Update all leaves it out. **Add back** in the same row connects
+to it again. Signing out forgets the list.
 
 ## New threads
 

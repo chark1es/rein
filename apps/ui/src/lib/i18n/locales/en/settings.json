@@ -935,6 +935,7 @@
       "needsAdminHere": "This device can read versions here but not update them. Updating needs admin access on this machine.",
       "stale": "Couldn’t read the versions again: {{error}}",
       "skip": {
+        "removed": "Removed on this device. Add it back in Settings → Hosts & devices to see its harnesses.",
         "turnedOff": "Turned off on this account.",
         "offline": "Offline. Its harnesses show here when it’s back.",
         "notPaired": "This device isn’t paired with this machine, so it can’t read its harnesses."
@@ -1550,6 +1551,7 @@
     "thisAppLast": "This app updates last, because it restarts.",
     "checkingMachines": "Checking your machines",
     "skip": {
+      "removed": "Removed on this device",
       "offline": "Offline",
       "turnedOff": "Turned off",
       "noPermission": "No permission",

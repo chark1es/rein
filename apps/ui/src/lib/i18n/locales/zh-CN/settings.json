@@ -924,6 +924,7 @@
       "needsAdminHere": "此设备可以查看这里的版本，但不能更新。更新需要这台机器的管理员权限。",
       "stale": "无法再次读取版本：{{error}}",
       "skip": {
+        "removed": "已在此设备上移除。在“设置 → 主机与设备”中重新添加后即可查看它的 Harness。",
         "turnedOff": "已在此账户中关闭。",
         "offline": "离线。它重新上线后，Harness 会显示在这里。",
         "notPaired": "此设备未与这台机器配对，因此无法读取它的 Harness。"
@@ -1525,6 +1526,7 @@
     "thisAppLast": "此应用最后更新，因为它需要重启。",
     "checkingMachines": "正在检查你的机器",
     "skip": {
+      "removed": "已在此设备上移除",
       "offline": "离线",
       "turnedOff": "已关闭",
       "noPermission": "无权限",
