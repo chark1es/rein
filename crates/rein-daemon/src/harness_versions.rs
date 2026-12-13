@@ -123,6 +123,13 @@ impl HarnessVersionService {
         }
     }
 
+    /// Harness installs running or waiting for this machine's install slot.
+    /// A restart would cut them off, so rein's own update counts them like
+    /// running turns (ADR-138).
+    pub async fn installs_in_flight(&self) -> usize {
+        self.running.lock().await.len()
+    }
+
     /// The same service with a shorter install limit, for tests.
     #[cfg(test)]
     fn with_install_timeout(mut self, limit: Duration) -> Self {
@@ -1258,6 +1265,42 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
         assert!(check(), "condition never held");
+    }
+
+    /// No turns, for rein's own update's count.
+    struct NoTurns;
+
+    #[async_trait]
+    impl crate::host_update::ActiveTurns for NoTurns {
+        async fn active_turns(&self) -> usize {
+            0
+        }
+    }
+
+    /// rein's own update counts the installs running or waiting here as
+    /// work a restart would stop, until they finish (ADR-138).
+    #[tokio::test]
+    async fn rein_updates_count_running_and_waiting_installs_until_they_finish() {
+        use crate::host_update::ActiveTurns;
+        let (service, runner, _, mut events) = two_harnesses();
+        let work = crate::host_update::RestartWork {
+            turns: Arc::new(NoTurns),
+            installs: Arc::clone(&service),
+        };
+        assert_eq!(work.running_installs().await, 0);
+        service
+            .start_update(HarnessKind::Codex)
+            .await
+            .expect("codex starts");
+        service
+            .start_update(HarnessKind::ClaudeCode)
+            .await
+            .expect("claude code waits");
+        assert_eq!(work.running_installs().await, 2);
+        runner.gate.add_permits(2);
+        next_finish(&mut events).await;
+        next_finish(&mut events).await;
+        assert_eq!(work.running_installs().await, 0);
     }
 
     #[tokio::test]

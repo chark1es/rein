@@ -123,6 +123,38 @@ pub trait ActiveTurns: Send + Sync {
     async fn continue_after_restart(&self) -> bool {
         false
     }
+
+    /// Harness installs running or waiting on this machine (ADR-138). A
+    /// restart kills an install's whole process tree mid-write, which can
+    /// leave a global package half-written, so they always count, even where
+    /// turns continue after a restart.
+    async fn running_installs(&self) -> usize {
+        0
+    }
+}
+
+/// The work a restart of this machine would stop: the turns, and the harness
+/// installs (ADR-138).
+pub struct RestartWork {
+    /// The running turns, and whether they continue after a restart.
+    pub turns: Arc<dyn ActiveTurns>,
+    /// The harness installs running or waiting.
+    pub installs: Arc<crate::harness_versions::HarnessVersionService>,
+}
+
+#[async_trait]
+impl ActiveTurns for RestartWork {
+    async fn active_turns(&self) -> usize {
+        self.turns.active_turns().await
+    }
+
+    async fn continue_after_restart(&self) -> bool {
+        self.turns.continue_after_restart().await
+    }
+
+    async fn running_installs(&self) -> usize {
+        self.installs.installs_in_flight().await
+    }
 }
 
 #[async_trait]
@@ -395,9 +427,16 @@ impl HostUpdateService {
             Err(refusal) => return Some(refusal),
         };
         // Running turns pause and continue after the restart when the machine
-        // continues threads after restarts (ADR-117): nothing to agree to.
-        if !stop_running_turns && !self.turns.continue_after_restart().await {
-            let count = self.turns.active_turns().await;
+        // continues threads after restarts (ADR-117): nothing to agree to. A
+        // harness install never continues, so it is asked about like a turn
+        // that would stop (ADR-138).
+        if !stop_running_turns {
+            let turns = if self.turns.continue_after_restart().await {
+                0
+            } else {
+                self.turns.active_turns().await
+            };
+            let count = turns + self.turns.running_installs().await;
             if count > 0 {
                 return Some(HostUpdateFailure::ActiveTurns {
                     count: u32::try_from(count).unwrap_or(u32::MAX),
@@ -867,6 +906,54 @@ mod tests {
         );
         prepared(&service, "r1").await;
         assert_eq!(service.commit("r1".into(), false).await, None);
+    }
+
+    /// Turns and harness installs, as a machine reports them.
+    struct Work {
+        turns: usize,
+        continues: bool,
+        installs: usize,
+    }
+
+    #[async_trait]
+    impl ActiveTurns for Work {
+        async fn active_turns(&self) -> usize {
+            self.turns
+        }
+
+        async fn continue_after_restart(&self) -> bool {
+            self.continues
+        }
+
+        async fn running_installs(&self) -> usize {
+            self.installs
+        }
+    }
+
+    /// A harness install holding the machine's install slot is asked about
+    /// like a running turn, even where turns continue after a restart: the
+    /// restart would kill it mid-write (ADR-138).
+    #[tokio::test]
+    async fn a_running_harness_install_stops_a_commit_unless_the_person_agreed() {
+        for continues in [false, true] {
+            let service = HostUpdateService::new(
+                Fake::new(SelfUpdateMethod::Daemon),
+                Arc::new(Work {
+                    turns: 1,
+                    continues,
+                    installs: 1,
+                }),
+                Arc::new(RestartSignal::default()),
+            );
+            prepared(&service, "r1").await;
+            let count = if continues { 1 } else { 2 };
+            assert_eq!(
+                service.commit("r1".into(), false).await,
+                Some(HostUpdateFailure::ActiveTurns { count })
+            );
+            // The refusal kept the preparation; a yes goes ahead.
+            assert_eq!(service.commit("r1".into(), true).await, None);
+        }
     }
 
     #[tokio::test]

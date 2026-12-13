@@ -10273,9 +10273,16 @@ the page said the batch stopped.
   for minutes) would look the same either way, and one number is easier to keep in step with the
   daemon's. The UI's wait is still needed for daemons older than that limit and for a lost
   connection that keeps retrying: past it the row says there was no word from it and offers
-  Check again, the rest of that machine's queue says it was not
-  started, the Update all ends, and `releaseIfIdle` closes the connection when no page needs it.
-  A `finished` heard later still settles the row.
+  Check again, the rest of that machine's queue says it was not started, the Update all ends,
+  and `releaseIfIdle` closes the connection when no page needs it. A `finished` heard later still
+  settles the row.
+- **rein's own update waits for a harness install.** A restart kills an install's whole process
+  tree, which can leave a global package half-written. The commit step of a remote rein update
+  (`HostUpdateService::commit`) counts the installs running or waiting for the install slot
+  (`RestartWork`) together with the running turns, and refuses with the same `active_turns`
+  answer, so the UI asks whether to stop that work exactly as it does for turns, and a yes goes
+  ahead. Installs count even where turns continue after a restart (ADR-117): an install never
+  continues.
 
 The rows are the same component for every machine (`HarnessRow` with a `RowSource`), so a remote
 machine's row reads, opens its update and shows its log exactly like the connected one's.

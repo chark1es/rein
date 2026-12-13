@@ -1012,9 +1012,13 @@ impl DaemonBuilder {
         );
 
         // Updating this machine from another rein (ADR-095).
+        // A restart stops running turns and harness installs (ADR-138).
         let host_updates = crate::host_update::HostUpdateService::production(
             &self.config.data_dir,
-            Arc::clone(&manager) as Arc<dyn crate::host_update::ActiveTurns>,
+            Arc::new(crate::host_update::RestartWork {
+                turns: Arc::clone(&manager) as Arc<dyn crate::host_update::ActiveTurns>,
+                installs: Arc::clone(&harness_versions),
+            }),
         )
         .await;
 
