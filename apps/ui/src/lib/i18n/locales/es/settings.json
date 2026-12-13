@@ -1615,14 +1615,14 @@
       "cancelled": "cancelada"
     },
     "confirmTitle": "¿Detener el trabajo en curso?",
-    "confirmBody": "Al actualizar se reinicia rein en {{machines}}, y los turnos en curso allí se detienen.",
+    "confirmBody": "Al actualizar se reinicia rein en {{machines}}, y los turnos y las instalaciones de harnesses en curso allí se detienen.",
     "confirmMachine_one": "{{name}} ({{count, number}} en curso)",
     "confirmMachine_many": "{{name}} ({{count, number}} en curso)",
     "confirmMachine_other": "{{name}} ({{count, number}} en curso)",
     "confirmMachineUnknown": "{{name}}",
     "confirmAction": "Actualizar y reiniciar",
     "confirmTitleContinue": "¿Actualizar y reiniciar?",
-    "confirmBodyContinue": "Al actualizar se reinicia rein en {{machines}}. Los turnos en ejecución se pausan. Cuando vuelva, la mayoría continúa sola; el resto espera a que pulses Continuar."
+    "confirmBodyContinue": "Al actualizar se reinicia rein en {{machines}}. Los turnos en ejecución se pausan y las instalaciones de harnesses en curso se detienen. Cuando vuelva, la mayoría continúa sola; el resto espera a que pulses Continuar."
   },
   "threadRows": {
     "title": "Filas de hilos",

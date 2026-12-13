@@ -1590,13 +1590,13 @@
       "cancelled": "cancelled"
     },
     "confirmTitle": "Stop running work?",
-    "confirmBody": "Updating restarts rein on {{machines}}, and the turns running there stop.",
+    "confirmBody": "Updating restarts rein on {{machines}}, and the turns and harness installs running there stop.",
     "confirmMachine_one": "{{name}} ({{count, number}} running)",
     "confirmMachine_other": "{{name}} ({{count, number}} running)",
     "confirmMachineUnknown": "{{name}}",
     "confirmAction": "Update and restart",
     "confirmTitleContinue": "Update and restart?",
-    "confirmBodyContinue": "Updating restarts rein on {{machines}}. Running turns pause. When it’s back, most continue on their own; the rest wait for you to press Continue."
+    "confirmBodyContinue": "Updating restarts rein on {{machines}}. Running turns pause, and any harness install still running stops. When it’s back, most continue on their own; the rest wait for you to press Continue."
   },
   "threadRows": {
     "title": "Thread rows",

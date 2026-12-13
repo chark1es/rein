@@ -210,7 +210,7 @@ describe("HostUpdateConfirm", () => {
     render(<HostUpdateConfirm />);
     expect(
       screen.getByText(
-        "Updating restarts rein on orion (2 running) and vega, and the turns running there stop.",
+        "Updating restarts rein on orion (2 running) and vega, and the turns and harness installs running there stop.",
       ),
     ).toBeTruthy();
     expect(screen.getByRole("button", { name: "Update and restart" })).toBeTruthy();

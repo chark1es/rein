@@ -1565,12 +1565,12 @@
       "cancelled": "キャンセルされました"
     },
     "confirmTitle": "実行中の作業を停止しますか？",
-    "confirmBody": "アップデートすると {{machines}} の rein が再起動し、実行中のターンは停止します。",
+    "confirmBody": "アップデートすると {{machines}} の rein が再起動し、実行中のターンと Harness のインストールは停止します。",
     "confirmMachine_other": "{{name}}（{{count, number}} 件実行中）",
     "confirmMachineUnknown": "{{name}}",
     "confirmAction": "アップデートして再起動",
     "confirmTitleContinue": "アップデートして再起動しますか？",
-    "confirmBodyContinue": "アップデートすると {{machines}} の rein が再起動します。実行中のターンは一時停止します。戻ったあと、ほとんどは自動で続行し、残りは「続行」を押すまで待機します。"
+    "confirmBodyContinue": "アップデートすると {{machines}} の rein が再起動します。実行中のターンは一時停止し、実行中の Harness のインストールは停止します。戻ったあと、ほとんどは自動で続行し、残りは「続行」を押すまで待機します。"
   },
   "threadRows": {
     "title": "スレッドの行",

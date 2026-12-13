@@ -1565,12 +1565,12 @@
       "cancelled": "已取消"
     },
     "confirmTitle": "停止正在运行的工作？",
-    "confirmBody": "更新会重启 {{machines}} 上的 rein，那里正在运行的轮次会停止。",
+    "confirmBody": "更新会重启 {{machines}} 上的 rein，那里正在运行的轮次和 Harness 安装会停止。",
     "confirmMachine_other": "{{name}}（{{count, number}} 个正在运行）",
     "confirmMachineUnknown": "{{name}}",
     "confirmAction": "更新并重启",
     "confirmTitleContinue": "更新并重启？",
-    "confirmBodyContinue": "更新会重启 {{machines}} 上的 rein。正在运行的轮次会暂停。恢复后，大多数会自动继续，其余的会等你点按“继续”。"
+    "confirmBodyContinue": "更新会重启 {{machines}} 上的 rein。正在运行的轮次会暂停，正在进行的 Harness 安装会停止。恢复后，大多数会自动继续，其余的会等你点按“继续”。"
   },
   "threadRows": {
     "title": "会话行",
