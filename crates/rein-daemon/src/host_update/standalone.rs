@@ -23,6 +23,7 @@ use async_trait::async_trait;
 use rein_protocol::{HostUpdateFailure, HostUpdateStage, SelfUpdateBlock, SelfUpdateMethod};
 use serde::{Deserialize, Serialize};
 
+use super::availability::ReleaseCheck;
 use super::{Backend, Capability, Failure, LaunchEnv, Progress, RestartSignal};
 use crate::service::Supervision;
 use crate::update::{self, ReleaseInfo};
@@ -160,6 +161,8 @@ pub struct StandaloneBackend {
     installer: Arc<dyn Installer>,
     restart: Arc<RestartSignal>,
     begin_timeout: Duration,
+    /// The feed's newest release, cached for `Hello` (ADR-138).
+    check: Option<Arc<ReleaseCheck>>,
 }
 
 impl StandaloneBackend {
@@ -178,6 +181,9 @@ impl StandaloneBackend {
             not_applied_version: read_not_applied(&record, &running),
             ..capability
         };
+        let check = releases
+            .as_ref()
+            .map(|releases| ReleaseCheck::new(Arc::clone(releases), running.clone()));
         Self {
             capability,
             releases,
@@ -188,7 +194,14 @@ impl StandaloneBackend {
             installer,
             restart,
             begin_timeout: BEGIN_TIMEOUT,
+            check,
         }
+    }
+
+    /// The cached check of this daemon's feed; `None` in a build with no
+    /// release source.
+    pub fn release_check(&self) -> Option<Arc<ReleaseCheck>> {
+        self.check.clone()
     }
 
     /// The same backend with another [`BEGIN_TIMEOUT`], for tests.
@@ -236,7 +249,7 @@ impl StandaloneBackend {
             blocked = ?capability.blocked,
             "remote updates of this machine"
         );
-        Arc::new(Self::new(
+        let backend = Self::new(
             capability,
             releases,
             current.unwrap_or_default(),
@@ -245,7 +258,13 @@ impl StandaloneBackend {
                 launch: launch.clone(),
             }),
             restart,
-        ))
+        );
+        // Even a daemon that cannot update itself from here says how far
+        // behind it is ("update on that machine").
+        if let Some(check) = backend.release_check() {
+            check.spawn_startup();
+        }
+        Arc::new(backend)
     }
 
     fn take_prepared(&self, request_id: &str) -> Option<Prepared> {
@@ -339,6 +358,10 @@ impl Backend for StandaloneBackend {
         self.capability.clone()
     }
 
+    fn available_version(&self) -> Option<String> {
+        self.check.as_ref().and_then(ReleaseCheck::available)
+    }
+
     async fn prepare(&self, request_id: &str, progress: Progress) -> HostUpdateStage {
         let Some(releases) = &self.releases else {
             return HostUpdateStage::Failed {
@@ -353,6 +376,9 @@ impl Backend for StandaloneBackend {
             Ok(release) => release,
             Err(error) => return failed(HostUpdateFailure::CheckFailed, format!("{error:#}")),
         };
+        if let Some(check) = &self.check {
+            check.record(&release.version);
+        }
         if !update::is_newer(&release.version, &self.running) {
             return HostUpdateStage::UpToDate;
         }
@@ -577,6 +603,52 @@ mod tests {
     fn newer() -> String {
         let current = semver::Version::parse(crate::version()).expect("semver");
         format!("{}.{}.{}", current.major, current.minor, current.patch + 1)
+    }
+
+    #[tokio::test]
+    async fn the_hello_reports_the_feeds_newer_release_once_checked() {
+        let dir = tempfile::tempdir().unwrap();
+        let (backend, _restart) = backend(dir.path(), &newer(), false, Arc::new(|_, _| Ok(())));
+        let check = backend.release_check().expect("a signed build checks");
+        assert!(check.refresh().await);
+        assert_eq!(backend.available_version(), Some(newer()));
+
+        // A machine on the newest release reports nothing.
+        let current = tempfile::tempdir().unwrap();
+        let (backend, _restart) = backend_on(current.path(), crate::version());
+        backend.release_check().unwrap().refresh().await;
+        assert_eq!(backend.available_version(), None);
+
+        // A build with no release source never checks.
+        let none = StandaloneBackend::new(
+            Capability::blocked(SelfUpdateBlock::DevBuild),
+            None,
+            dir.path().join("reind"),
+            dir.path(),
+            Arc::new(Scripted {
+                begin: Box::new(|| Ok(())),
+                replace: Arc::new(|_, _| Ok(())),
+            }),
+            Arc::new(RestartSignal::default()),
+        );
+        assert!(none.release_check().is_none());
+        assert_eq!(none.available_version(), None);
+    }
+
+    #[tokio::test]
+    async fn a_preparation_refreshes_what_the_hello_reports() {
+        let dir = tempfile::tempdir().unwrap();
+        let (backend, _restart) = backend(dir.path(), &newer(), false, Arc::new(|_, _| Ok(())));
+        backend.prepare("r1", quiet()).await;
+        assert_eq!(
+            backend.release_check().unwrap().known(),
+            Some(newer()),
+            "known without another request"
+        );
+    }
+
+    fn backend_on(dir: &Path, latest: &str) -> (StandaloneBackend, Arc<RestartSignal>) {
+        backend(dir, latest, false, Arc::new(|_, _| Ok(())))
     }
 
     #[tokio::test]

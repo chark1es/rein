@@ -19,6 +19,7 @@
 //! This module owns what both share: one update at a time, the preparation's
 //! lifetime, the refusals, every bound on waiting, and the progress frames.
 
+pub mod availability;
 pub mod desktop;
 pub mod standalone;
 
@@ -77,6 +78,13 @@ impl Capability {
 pub trait Backend: Send + Sync {
     /// How this machine updates now (a desktop app can attach or go away).
     fn capability(&self) -> Capability;
+
+    /// The newest release this machine's update would install, when it is
+    /// newer than the running version, as last read from its feed (ADR-138).
+    /// Never waits for the feed; may start a check in the background.
+    fn available_version(&self) -> Option<String> {
+        None
+    }
 
     /// Checks and downloads. Returns the terminal stage: ready to install, up
     /// to date or failed. `progress` gets the stages before it.
@@ -238,6 +246,7 @@ impl HostUpdateService {
             allowed,
             busy,
             not_applied_version: capability.not_applied_version,
+            available_version: self.backend.available_version(),
         }
     }
 
@@ -549,6 +558,7 @@ mod tests {
         commit_gate: Mutex<bool>,
         commit_release: Notify,
         cancels: AtomicUsize,
+        available: Mutex<Option<String>>,
     }
 
     impl Fake {
@@ -568,6 +578,7 @@ mod tests {
                 commit_gate: Mutex::new(false),
                 commit_release: Notify::new(),
                 cancels: AtomicUsize::new(0),
+                available: Mutex::new(None),
             })
         }
 
@@ -582,6 +593,10 @@ mod tests {
     impl Backend for Fake {
         fn capability(&self) -> Capability {
             self.capability.lock().unwrap().clone()
+        }
+
+        fn available_version(&self) -> Option<String> {
+            self.available.lock().unwrap().clone()
         }
 
         async fn prepare(&self, _request_id: &str, progress: Progress) -> HostUpdateStage {
@@ -679,6 +694,19 @@ mod tests {
         assert_eq!(hello.method, SelfUpdateMethod::None);
         assert_eq!(hello.blocked, Some(SelfUpdateBlock::NoService));
         assert!(!hello.allowed);
+    }
+
+    #[tokio::test]
+    async fn the_hello_carries_the_machines_own_newest_release() {
+        let fake = Fake::new(SelfUpdateMethod::Daemon);
+        let service = service(Arc::clone(&fake), 0);
+        assert_eq!(service.self_update(true).available_version, None);
+        *fake.available.lock().unwrap() = Some("9.9.9".into());
+        assert_eq!(
+            service.self_update(false).available_version.as_deref(),
+            Some("9.9.9"),
+            "reported whatever the connection's scope"
+        );
     }
 
     #[tokio::test]
