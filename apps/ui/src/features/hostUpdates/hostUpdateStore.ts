@@ -269,8 +269,7 @@ function probeFor(machineId: string, active: string | null): Probe | null {
     const app = getAppState();
     if (app.connection.status === "online" && app.serverVersion) {
       const at = app.selfUpdateAt ?? 0;
-      const probeWins =
-        probed !== null && probed.version === app.serverVersion && probed.at > at;
+      const probeWins = probed !== null && probed.version === app.serverVersion && probed.at > at;
       const own = app.selfUpdate?.available_version ?? null;
       const available = probeWins ? (probed.selfUpdate?.available_version ?? null) : own;
       return {
