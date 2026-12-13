@@ -31,11 +31,19 @@ const PREPARE_BUDGET: Duration = Duration::from_secs(20 * 60);
 #[derive(Default)]
 pub struct RemoteUpdates {
     inner: Mutex<Ledger>,
+    /// The newer release last told to the daemon; `None` before the first.
+    announced: Mutex<Option<Option<String>>>,
 }
 
 impl RemoteUpdates {
     fn lock(&self) -> MutexGuard<'_, Ledger> {
         self.inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn announced(&self) -> MutexGuard<'_, Option<Option<String>>> {
+        self.announced
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
@@ -225,9 +233,37 @@ async fn commit(app: &AppHandle, request_id: String, version: String) {
 /// The hello the shell writes to a daemon it just started.
 pub fn hello(app: &AppHandle) -> FromShell {
     let status = app.try_state::<UpdateState>().map(|state| state.snapshot());
+    let available = status.as_ref().and_then(flow::available_version);
+    if let Some(remote) = app.try_state::<RemoteUpdates>() {
+        *remote.announced() = Some(available.clone());
+    }
     FromShell::Hello {
         version: crate::control::CONTROL_VERSION,
         enabled: status.as_ref().is_some_and(|status| status.enabled),
         not_applied_version: status.and_then(|status| status.not_applied_version),
+        available_version: available,
     }
+}
+
+/// Tells the daemon about a change in the newer release this app knows of
+/// (ADR-138), so other reins can offer to update this machine even when
+/// their own build is older. Sent from a task of its own, because the
+/// updater's state changes in places that may hold the daemon's lock; each
+/// send reads the newest state, so a late one never wins over a newer one.
+pub fn announce_available(app: &AppHandle) {
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let Some(remote) = app.try_state::<RemoteUpdates>() else {
+            return;
+        };
+        let available = flow::available_version(&snapshot(&app));
+        {
+            let mut announced = remote.announced();
+            if announced.as_ref() == Some(&available) {
+                return;
+            }
+            *announced = Some(available.clone());
+        }
+        crate::daemon::send_control(&app, &FromShell::Available { version: available });
+    });
 }

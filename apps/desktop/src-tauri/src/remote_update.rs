@@ -48,6 +48,25 @@ pub fn offers_not_applied_version(state: &UpdateStatus) -> bool {
             == state.not_applied_version.as_ref()
 }
 
+/// The newer release this app's updater knows of, for other reins
+/// (ADR-138): the newest of the offered and the downloaded version that is
+/// newer than this app. `None` for a build that cannot update itself, so a
+/// development build never advertises the feed.
+pub fn available_version(state: &UpdateStatus) -> Option<String> {
+    if !state.enabled {
+        return None;
+    }
+    [&state.available_version, &state.downloaded_version]
+        .into_iter()
+        .flatten()
+        .filter(|version| machine::is_newer(version, &state.current_version))
+        .fold(None::<&String>, |best, version| match best {
+            Some(best) if !machine::is_newer(version, best) => Some(best),
+            _ => Some(version),
+        })
+        .cloned()
+}
+
 fn failed(failure: Failure, message: Option<&String>) -> Step {
     Step::Done(Stage::Failed {
         failure,
@@ -337,6 +356,27 @@ mod tests {
         let mut state = state();
         edit(&mut state);
         state
+    }
+
+    #[test]
+    fn the_newest_known_release_is_announced() {
+        assert_eq!(available_version(&state()), None);
+        let offered = with(|state| state.available_version = Some("1.3.0".into()));
+        assert_eq!(available_version(&offered).as_deref(), Some("1.3.0"));
+        let both = with(|state| {
+            state.available_version = Some("1.3.0".into());
+            state.downloaded_version = Some("1.4.0".into());
+        });
+        assert_eq!(available_version(&both).as_deref(), Some("1.4.0"));
+        let stale = with(|state| state.available_version = Some("1.2.3".into()));
+        assert_eq!(
+            available_version(&stale),
+            None,
+            "the running version is no update"
+        );
+        let mut disabled = offered.clone();
+        disabled.enabled = false;
+        assert_eq!(available_version(&disabled), None);
     }
 
     #[test]

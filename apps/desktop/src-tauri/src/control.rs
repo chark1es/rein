@@ -45,7 +45,13 @@ pub enum FromShell {
         version: u32,
         enabled: bool,
         not_applied_version: Option<String>,
+        /// The newer release this app's updater knows of (ADR-138); an older
+        /// daemon ignores the field.
+        available_version: Option<String>,
     },
+    /// The newer release this app's updater knows of changed (ADR-138). An
+    /// older daemon drops the line.
+    Available { version: Option<String> },
     /// A stage of one request.
     Report { request_id: String, state: Stage },
 }
@@ -151,8 +157,19 @@ mod tests {
                 version: CONTROL_VERSION,
                 enabled: true,
                 not_applied_version: Some("2.3.0".into()),
+                available_version: Some("2.6.0".into()),
             }),
-            b"{\"type\":\"hello\",\"version\":1,\"enabled\":true,\"not_applied_version\":\"2.3.0\"}\n"
+            b"{\"type\":\"hello\",\"version\":1,\"enabled\":true,\"not_applied_version\":\"2.3.0\",\"available_version\":\"2.6.0\"}\n"
+        );
+        assert_eq!(
+            encode(&FromShell::Available {
+                version: Some("2.6.0".into())
+            }),
+            b"{\"type\":\"available\",\"version\":\"2.6.0\"}\n"
+        );
+        assert_eq!(
+            encode(&FromShell::Available { version: None }),
+            b"{\"type\":\"available\",\"version\":null}\n"
         );
         assert_eq!(
             encode(&FromShell::Report {
