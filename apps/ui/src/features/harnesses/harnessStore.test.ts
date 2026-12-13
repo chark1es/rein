@@ -18,6 +18,7 @@ import {
   loadHarnessVersions,
   probeAcpAgent,
   resetHarnessStoreForTests,
+  setFinishFollowed,
   updateAcpAgent,
 } from "./harnessStore";
 
@@ -82,6 +83,26 @@ describe("harness versions store", () => {
     });
     await vi.waitFor(() => expect(getHarnessState().rows[0]?.installed).toBe("0.169.0"));
     expect(harnessUpdateCount(getHarnessState())).toBe(0);
+  });
+
+  it("leaves a finished update's read to the machine's controller when one follows it", async () => {
+    request.mockResolvedValueOnce({ type: "harness_versions", harnesses: [row()] });
+    await loadHarnessVersions();
+    setFinishFollowed(() => true);
+    try {
+      applyHarnessEvent({
+        type: "finished",
+        harness: "codex",
+        ok: true,
+        message: "Updated.",
+        from_version: "0.168.0",
+        to_version: "0.169.0",
+      });
+      // Read once, by the controller, not a second time here.
+      expect(request).toHaveBeenCalledTimes(1);
+    } finally {
+      setFinishFollowed(() => false);
+    }
   });
 
   it("remembers a refused probe instead of retrying it", async () => {

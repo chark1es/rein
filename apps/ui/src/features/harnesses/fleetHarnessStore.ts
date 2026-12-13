@@ -64,6 +64,8 @@ import {
   type HarnessResult,
   harnessUpdatable,
   loadHarnessVersions,
+  setFinishFollowed,
+  subscribeHarnesses,
 } from "./harnessStore";
 
 /** How long a machine's handshake may take before it counts as unreachable. */
@@ -343,10 +345,13 @@ class Controller {
     const entry = this.entry();
     return Boolean(
       entry &&
-        (entry.updatingAll ||
-          this.queue.length > 0 ||
-          Object.values(entry.updating).some(Boolean)),
+        (entry.updatingAll || this.queue.length > 0 || Object.values(entry.updating).some(Boolean)),
     );
+  }
+
+  /** Whether this controller reads the front's list again after its updates finish. */
+  readsFinishesOfFront(): boolean {
+    return this.current() && this.followsApp();
   }
 
   /** Whether the borrowed client stopped being this machine's connection. */
@@ -364,6 +369,11 @@ class Controller {
       }),
     );
     this.stops.push(this.session.onReady((info) => this.handshake(info)));
+    if (this.borrowed) {
+      // Any read of the app's list from this machine's client (the sidebar,
+      // a client change, Check again) is this controller's list too.
+      this.stops.push(subscribeHarnesses(() => this.follow()));
+    }
     this.checkTimer = setTimeout(() => {
       if (this.entry()?.phase === "connecting") this.patch({ phase: "unreachable" });
     }, CHECK_LIMIT_MS);
@@ -421,25 +431,43 @@ class Controller {
     void settling.finally(() => releaseIfIdle(this));
   }
 
+  /** Whether this controller reads through the app's own list now. */
+  private followsApp(): boolean {
+    return this.borrowed !== null && this.borrowed.client === clientFor(getAppState().focus);
+  }
+
+  /**
+   * Takes the app's list when its last read came from this machine's client:
+   * what every view and plan of this machine reads is this controller's.
+   */
+  private follow(): void {
+    if (!this.borrowed) return;
+    const harness = getHarnessState();
+    const entry = this.entry();
+    if (!entry || harness.loading || harness.source !== this.borrowed.client) return;
+    if (harness.error) {
+      const error = errorText(harness.error);
+      // A list read before stays; the error says it is not fresh.
+      const phase = entry.rows.length > 0 ? "ready" : "failed";
+      if (entry.error !== error || entry.phase !== phase) this.patch({ phase, error });
+      return;
+    }
+    if (entry.rows !== harness.rows || entry.phase !== "ready" || entry.error !== null) {
+      this.patch({ phase: "ready", rows: harness.rows, error: null });
+    }
+  }
+
   /** Reads this machine's versions again. Resolves whether the list was read. */
   async load(): Promise<boolean> {
     if (!this.entry()) return false;
     this.patch({ loading: true });
     // The front's list is the app's own (the sidebar counts it too), read
     // through the same client this controller borrowed.
-    if (this.borrowed && this.borrowed.client === clientFor(getAppState().focus)) {
+    if (this.followsApp()) {
       const read = await loadHarnessVersions();
-      const harness = getHarnessState();
       if (!this.entry()) return false;
-      this.patch(
-        read
-          ? { phase: "ready", rows: harness.rows, error: null, loading: false }
-          : {
-              loading: false,
-              phase: (this.entry()?.rows.length ?? 0) > 0 ? "ready" : "failed",
-              error: harness.error ? errorText(harness.error) : null,
-            },
-      );
+      this.follow();
+      this.patch({ loading: false });
       return read;
     }
     try {
@@ -820,6 +848,12 @@ export function teardownFleetProviders(): void {
 }
 
 onAccountTeardown(teardownFleetProviders);
+
+// A finished update on the machine in front is read back by its controller,
+// which follows the app's list, so the list is not read twice.
+setFinishFollowed(() =>
+  [...controllers.values()].some((controller) => controller.readsFinishesOfFront()),
+);
 
 // ---------------------------------------------------------------------------
 // Updating

@@ -68,7 +68,6 @@ import {
   type HarnessResult,
   harnessUpdatable,
   loadAcpAgentSpec,
-  loadHarnessVersions,
   probeAcpAgent,
   removeAcpAgent,
   updateAcpAgent,
@@ -796,9 +795,7 @@ function UpdateAllButton({
  */
 function MachineHarnessRow({ machineKey, row }: { machineKey: string; row: HarnessVersionInfo }) {
   const kind = row.harness;
-  const running = useFleetProviders(
-    (state) => state.machines[machineKey]?.updating[kind] === true,
-  );
+  const running = useFleetProviders((state) => state.machines[machineKey]?.updating[kind] === true);
   const queued = useFleetProviders((state) => state.machines[machineKey]?.queued[kind] === true);
   const output = useFleetProviders((state) => state.machines[machineKey]?.output[kind]);
   const result = useFleetProviders((state) => state.machines[machineKey]?.results[kind]);
@@ -987,22 +984,18 @@ export function HarnessSettings() {
   const { t } = useTranslation(["settings", "common"]);
   useHarnessVersions();
   useAcpAgents();
-  const rows = useHarnesses((state) => state.rows);
-  const loaded = useHarnesses((state) => state.loaded);
-  const loading = useHarnesses((state) => state.loading);
-  const error = useHarnesses((state) => state.error);
   const agents = useHarnesses((state) => state.agents);
   const agentsLoaded = useHarnesses((state) => state.agentsLoaded);
   const agentsError = useHarnesses((state) => state.agentsError);
   const [editing, setEditing] = useState<AcpAgent | "new" | null>(null);
   const connection = useApp((state) => state.connection.status);
   const { active, others, key } = useOtherMachines();
+  // The machine in front reads, renders and plans from its controller's
+  // list, like every other machine (ADR-138).
   const front = useFleetProviders((state) => state.machines[key]);
   const frontOnline = front?.online ?? connection === "online";
-  const updatable =
-    front?.canUpdate === false || !frontOnline
-      ? []
-      : rows.filter(harnessUpdatable).map((row) => row.harness);
+  const rows = front?.rows ?? [];
+  const updatable = updatableOn(front);
   const many = others.length > 0;
 
   return (
@@ -1032,8 +1025,8 @@ export function HarnessSettings() {
             <RefreshButton
               variant="ghost"
               label={t("harnesses.checkAgain")}
-              disabled={loading || connection !== "online"}
-              onRefresh={loadHarnessVersions}
+              disabled={!front || front.loading || !frontOnline}
+              onRefresh={() => loadMachine(key)}
             />
           </div>
         </div>
@@ -1044,14 +1037,21 @@ export function HarnessSettings() {
               : t("harnesses.machines.needsAdminHere")}
           </p>
         ) : null}
-        {!loaded ? (
+        {!front || front.phase === "connecting" ? (
           <LoadingState label={t("common:loading")}>
             <SkeletonFields rows={4} />
           </LoadingState>
-        ) : error ? (
-          <p className="q-muted">{error.message}</p>
+        ) : front.phase === "failed" || front.phase === "unreachable" ? (
+          <p className="q-muted">{front.error ?? t("harnesses.machines.unreachable")}</p>
         ) : (
-          rows.map((row) => <MachineHarnessRow key={row.harness} machineKey={key} row={row} />)
+          <>
+            {front.error ? (
+              <p className="desc">{t("harnesses.machines.stale", { error: front.error })}</p>
+            ) : null}
+            {rows.map((row) => (
+              <MachineHarnessRow key={row.harness} machineKey={key} row={row} />
+            ))}
+          </>
         )}
       </section>
 

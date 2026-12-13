@@ -8,6 +8,7 @@ import type {
   HarnessVersionInfo,
   ProtoError,
 } from "@/gen";
+import type { ReinClient } from "@/lib/client/client";
 import { toProtoError } from "@/lib/client/errors";
 import { onHarnessFrame } from "@/lib/client/frames";
 import { getClient, onClientChange } from "@/lib/store/appStore";
@@ -21,6 +22,12 @@ export type HarnessResult = {
 
 export type HarnessState = {
   rows: HarnessVersionInfo[];
+  /**
+   * The client the last read of `rows` (or its error) came from: a machine's
+   * controller in Settings → Harnesses follows this list only while it is
+   * that machine's (ADR-138).
+   */
+  source: ReinClient | null;
   loaded: boolean;
   loading: boolean;
   error: ProtoError | null;
@@ -38,6 +45,7 @@ export type HarnessState = {
 
 const initialState: HarnessState = {
   rows: [],
+  source: null,
   loaded: false,
   loading: false,
   error: null,
@@ -63,6 +71,23 @@ function patch(next: Partial<HarnessState>): void {
 
 export function getHarnessState(): HarnessState {
   return state;
+}
+
+/** Hears every change to this list, for stores that follow it. */
+export function subscribeHarnesses(listener: Listener): () => void {
+  listeners.add(listener);
+  return () => listeners.delete(listener);
+}
+
+/**
+ * Says whether a finished update on the computer in front is read back by
+ * someone else: Settings → Harnesses' controller for that machine reads this
+ * list again itself (ADR-138), so it is not read twice.
+ */
+let finishFollowed: () => boolean = () => false;
+
+export function setFinishFollowed(check: () => boolean): void {
+  finishFollowed = check;
 }
 
 export function useHarnesses<T>(selector: (value: HarnessState) => T): T {
@@ -95,8 +120,9 @@ export function harnessUpdateCount(value: HarnessState): number {
  */
 export function applyHarnessEvent(event: HarnessUpdateEvent): void {
   if (event.type !== "finished") return;
-  // The daemon re-detected the version and dropped its cache; read it back.
-  if (state.loaded) void loadHarnessVersions();
+  // The daemon re-detected the version and dropped its cache; read it back,
+  // unless the machine's controller does.
+  if (state.loaded && !finishFollowed()) void loadHarnessVersions();
 }
 
 /** Subscribes to update results once, however many screens ask. */
@@ -113,16 +139,17 @@ export function ensureHarnessEvents(): void {
 /** Reloads the versions; resolves whether the list was refreshed. */
 export async function loadHarnessVersions(): Promise<boolean> {
   patch({ loading: true, error: null });
+  const client = getClient();
   try {
-    const response = await getClient().request({ type: "list_harness_versions" });
+    const response = await client.request({ type: "list_harness_versions" });
     if (response.type !== "harness_versions") {
       patch({ loading: false });
       return false;
     }
-    patch({ rows: response.harnesses, loaded: true, loading: false, error: null });
+    patch({ rows: response.harnesses, source: client, loaded: true, loading: false, error: null });
     return true;
   } catch (error) {
-    patch({ loaded: true, loading: false, error: toProtoError(error) });
+    patch({ source: client, loaded: true, loading: false, error: toProtoError(error) });
     return false;
   }
 }

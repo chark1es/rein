@@ -10213,7 +10213,15 @@ status, so Update now is off while it reconnects.
   never as done.
 
 The rows are the same component for every machine (`HarnessRow` with a `RowSource`), so a remote
-machine's row reads, opens its update and shows its log exactly like the connected one's. The
+machine's row reads, opens its update and shows its log exactly like the connected one's.
+
+**Every view and plan reads the controller's own list.** The machine in front's group, its Update
+all, Update all harnesses and the summary all read that machine's controller entry; Check again
+goes through the controller. The front's controller reads through the app's own list (the
+sidebar counts it too) and follows every read of it whose answer came from the client it
+borrowed (`HarnessState.source`), whoever started it, so a refresh elsewhere that reveals an
+update enables both batch actions here. A finished update on the front is read back once, by its
+controller; the app's list does not read it a second time while a controller follows it. The
 page is the same at phone width; the existing group heading and row styles already wrap there.
 
 ### Consequences

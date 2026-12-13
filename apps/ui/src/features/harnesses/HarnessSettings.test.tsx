@@ -42,6 +42,8 @@ vi.mock("./harnessStore", async (original) => ({
   useHarnesses: (selector: (state: unknown) => unknown) => selector(store.state),
   loadHarnessVersions: () => Promise.resolve(),
   getHarnessState: () => store.state,
+  subscribeHarnesses: () => () => undefined,
+  setFinishFollowed: () => undefined,
   probeAcpAgent: () => Promise.resolve(null),
   addAcpAgent: () => Promise.resolve(null),
   updateAcpAgent: () => Promise.resolve(null),
@@ -69,6 +71,7 @@ const fleet = vi.hoisted(() => ({
   updateAllOnMachine: vi.fn(() => Promise.resolve()),
   updateEverywhere: vi.fn(() => Promise.resolve()),
   retryMachine: vi.fn(),
+  loadMachine: vi.fn((_key: string) => Promise.resolve(true)),
 }));
 vi.mock("./fleetHarnessStore", async (original) => {
   const real = await original<typeof import("./fleetHarnessStore")>();
@@ -82,7 +85,7 @@ vi.mock("./fleetHarnessStore", async (original) => {
     useFleetProviders: (selector: (state: unknown) => unknown) => selector(fleet.state),
     watchProviders: () => () => {},
     syncProviderSessions: () => {},
-    loadMachine: () => Promise.resolve(true),
+    loadMachine: fleet.loadMachine,
     everywherePlan: () => fleet.plan,
     updateMachineHarness: fleet.updateMachineHarness,
     updateAllOnMachine: fleet.updateAllOnMachine,
@@ -111,11 +114,14 @@ const entry = (overrides: Record<string, unknown> = {}) => ({
   ...overrides,
 });
 
-/** The machine in front off the account, as its controller reads it. */
+/** The machine in front off the account, as its controller reads it: the app's list by default. */
 function front(overrides: Record<string, unknown> = {}) {
   fleet.state = {
     ...fleet.state,
-    machines: { ...fleet.state.machines, [THIS_MACHINE]: entry(overrides) },
+    machines: {
+      ...fleet.state.machines,
+      [THIS_MACHINE]: entry({ rows: store.state.rows, ...overrides }),
+    },
   };
 }
 
@@ -228,6 +234,7 @@ describe("harness rows, as T3 Code lists providers", () => {
 
   it("offers only the command for an install rein won't change", async () => {
     store.state = { ...store.base, rows: [opencode] };
+    front();
     render(<HarnessSettings />);
     fireEvent.click(
       screen.getByRole("button", { name: "OpenCode: Update available, view details" }),
@@ -382,7 +389,10 @@ describe("harnesses on every machine (ADR-138)", () => {
       activeMachineId: "atlas",
     };
     store.state = { ...store.base, rows: [codex] };
-    fleet.state = { machines: { atlas: entry(), orion: other() }, everywhere: false };
+    fleet.state = {
+      machines: { atlas: entry({ rows: [codex] }), orion: other() },
+      everywhere: false,
+    };
     fleet.plan = { count: 2, machineIds: ["atlas", "orion"], checking: false };
     render(<HarnessSettings />);
 
@@ -456,7 +466,10 @@ describe("harnesses on every machine (ADR-138)", () => {
     app.state = { ...app.state, focus: "local", daemonMachineId: "desk" };
     remote.state = { machines: [machine("desk"), machine("orion")], activeMachineId: null };
     store.state = { ...store.base, rows: [codex] };
-    fleet.state = { machines: { desk: entry(), orion: other() }, everywhere: false };
+    fleet.state = {
+      machines: { desk: entry({ rows: [codex] }), orion: other() },
+      everywhere: false,
+    };
     render(<HarnessSettings />);
     const headings = screen.getAllByRole("heading", { level: 2 }).map((node) => node.textContent);
     expect(headings.filter((text) => text?.startsWith("desk"))).toEqual(["deskConnected"]);
@@ -490,6 +503,40 @@ describe("harnesses on every machine (ADR-138)", () => {
     );
     const update = await screen.findByRole("button", { name: "Update now" });
     expect((update as HTMLButtonElement).disabled).toBe(true);
+  });
+
+  it("renders the machine in front from its controller's list, and Check again reads through it", async () => {
+    remote.state = { machines: [machine("atlas"), machine("orion")], activeMachineId: "atlas" };
+    // The app's list is stale; the controller's says Codex has an update.
+    store.state = { ...store.base, rows: [] };
+    fleet.state = {
+      machines: { atlas: entry({ rows: [codex] }), orion: other() },
+      everywhere: false,
+    };
+    const load = vi.fn(() => Promise.resolve(true));
+    fleet.loadMachine.mockImplementation(load);
+    render(<HarnessSettings />);
+    const atlas = screen.getByRole("region", { name: "atlas" });
+    expect(within(atlas).getByText("Update available · 0.173.0")).toBeTruthy();
+    fireEvent.click(within(atlas).getByRole("button", { name: "Update all" }));
+    expect(fleet.updateAllOnMachine).toHaveBeenCalledWith("atlas");
+    fireEvent.click(within(atlas).getByRole("button", { name: /^Check again/ }));
+    expect(load).toHaveBeenCalledWith("atlas");
+  });
+
+  it("shows the front's failed first read, then its list once a refresh succeeds", () => {
+    remote.state = { machines: [machine("atlas")], activeMachineId: "atlas" };
+    fleet.state = {
+      machines: { atlas: entry({ phase: "failed", rows: [], error: "Not connected." }) },
+      everywhere: false,
+    };
+    const { rerender } = render(<HarnessSettings />);
+    expect(screen.getByText("Not connected.")).toBeTruthy();
+    fleet.state = { machines: { atlas: entry({ rows: [codex] }) }, everywhere: false };
+    rerender(<HarnessSettings />);
+    expect(screen.queryByText("Not connected.")).toBeNull();
+    expect(screen.getByText("Update available · 0.173.0")).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Update all" })).toBeTruthy();
   });
 
   it("keeps the one-machine page as it was", () => {

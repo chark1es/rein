@@ -32,7 +32,21 @@ const app = vi.hoisted(() => ({
 }));
 /** The app-wide list of the front's harnesses (`harnessStore`). */
 const local = vi.hoisted(() => ({
-  harness: { rows: [] as unknown[], error: null as unknown },
+  harness: {
+    rows: [] as unknown[],
+    error: null as unknown,
+    loading: false,
+    source: null as unknown,
+  },
+  listeners: new Set<() => void>(),
+  /** Reads of the app's list. */
+  reads: 0,
+  /** Whether the app's list leaves a front finish's read to a controller. */
+  followed: (() => false) as () => boolean,
+  set(next: Record<string, unknown>) {
+    local.harness = { ...local.harness, ...next };
+    for (const listener of [...local.listeners]) listener();
+  },
 }));
 
 vi.mock("@/features/remote/remoteStore", () => ({
@@ -80,15 +94,24 @@ vi.mock("./harnessStore", async (original) => {
   return {
     ...real,
     getHarnessState: () => local.harness,
+    setFinishFollowed: (check: () => boolean) => {
+      local.followed = check;
+    },
+    subscribeHarnesses: (listener: () => void) => {
+      local.listeners.add(listener);
+      return () => local.listeners.delete(listener);
+    },
     // The app's own list, read through whichever client is in front.
     loadHarnessVersions: async () => {
+      local.reads += 1;
       const client = app.clients.get(app.focus ?? "local") as FakeHost;
+      local.set({ loading: true });
       try {
         const response = await client.request({ type: "list_harness_versions" });
-        local.harness = { rows: response.harnesses, error: null };
+        local.set({ rows: response.harnesses, error: null, loading: false, source: client });
         return true;
       } catch (error) {
-        local.harness = { ...local.harness, error: toProtoError(error) };
+        local.set({ error: toProtoError(error), loading: false, source: client });
         return false;
       }
     },
@@ -100,6 +123,7 @@ import {
   CHECK_LIMIT_MS,
   everywherePlan,
   getFleetProviders,
+  loadMachine,
   providersSkip,
   resetFleetProvidersForTests,
   retryMachine,
@@ -349,7 +373,9 @@ beforeEach(() => {
   app.daemonMachineId = null;
   app.allowed = true;
   app.clients = new Map();
-  local.harness = { rows: [], error: null };
+  local.harness = { rows: [], error: null, loading: false, source: null };
+  local.listeners.clear();
+  local.reads = 0;
   opened.length = 0;
 });
 
@@ -561,6 +587,86 @@ describe("updating on a machine", () => {
     expect(everywherePlan().count).toBe(0);
     orion.setStatus("online");
     expect(machine("orion")?.online).toBe(true);
+  });
+});
+
+describe("the machine in front reads one list", () => {
+  it("enables both batch actions when any refresh of the app's list reveals an update", async () => {
+    const atlas = new FakeHost([row("codex", false)]);
+    const orion = new FakeHost([row("opencode", false)]);
+    account("atlas", [
+      [summary("atlas"), atlas],
+      [summary("orion"), orion],
+    ]);
+    release = watchProviders();
+    await ready("atlas", "orion");
+    expect(everywherePlan().count).toBe(0);
+    // A new Codex is out; the sidebar (or a client change) reads the app's
+    // list again, not this page.
+    atlas.rows = [row("codex")];
+    const harnessStore = await import("./harnessStore");
+    await harnessStore.loadHarnessVersions();
+    expect(machine("atlas")?.rows[0]?.update_available).toBe(true);
+    expect(everywherePlan()).toMatchObject({ count: 1, machineIds: ["atlas"] });
+    const run = updateAllOnMachine("atlas");
+    await until(() => atlas.updates().length === 1);
+    atlas.finish("codex");
+    await run;
+    expect(atlas.updates()).toEqual(["codex"]);
+  });
+
+  it("goes from a failed first read to the list once Check again succeeds", async () => {
+    const atlas = new FakeHost([row("codex")]);
+    let fail = true;
+    const request = atlas.request.bind(atlas);
+    // biome-ignore lint/suspicious/noExplicitAny: the fake answers loosely.
+    atlas.request = async (body: any) => {
+      if (fail && body.type === "list_harness_versions") throw new Error("not connected");
+      return request(body);
+    };
+    account("atlas", [[summary("atlas"), atlas]]);
+    release = watchProviders();
+    await until(() => machine("atlas")?.phase === "failed");
+    expect(everywherePlan().count).toBe(0);
+    fail = false;
+    expect(await loadMachine("atlas")).toBe(true);
+    expect(machine("atlas")).toMatchObject({ phase: "ready", error: null });
+    expect(everywherePlan()).toMatchObject({ count: 1, machineIds: ["atlas"] });
+  });
+
+  it("ignores a read of the app's list from another machine's client", async () => {
+    const atlas = new FakeHost([row("codex")]);
+    const orion = new FakeHost([row("opencode")]);
+    account("atlas", [
+      [summary("atlas"), atlas],
+      [summary("orion"), orion],
+    ]);
+    release = watchProviders();
+    await ready("atlas", "orion");
+    // A list that came from Orion's client says nothing about Atlas.
+    local.set({ rows: [row("claude_code")], error: null, loading: false, source: orion });
+    expect(machine("atlas")?.rows.map((entry) => entry.harness)).toEqual(["codex"]);
+  });
+
+  it("reads the front's list once after its update finishes", async () => {
+    const atlas = new FakeHost([row("codex")]);
+    account("atlas", [[summary("atlas"), atlas]]);
+    release = watchProviders();
+    await ready("atlas");
+    const run = updateAllOnMachine("atlas");
+    await until(() => atlas.updates().length === 1);
+    const reads = local.reads;
+    // The app's own list hears the same finish and leaves the read to this
+    // machine's controller.
+    expect(local.followed()).toBe(true);
+    atlas.finish("codex");
+    await run;
+    expect(local.reads).toBe(reads + 1);
+    // With no page and no run, the app's list reads it itself again.
+    release?.();
+    release = null;
+    await until(() => machine("atlas") === undefined);
+    expect(local.followed()).toBe(false);
   });
 });
 
