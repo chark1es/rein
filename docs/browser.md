@@ -19,7 +19,7 @@ in the Preview server list everywhere else. A ⌘ or Ctrl click still goes to yo
 
 ## Tabs and addresses
 
-- Each thread has its own tabs. **+** opens a new one; up to 12 can be open in the app at once.
+- Each thread has its own tabs, on its own computer. **+** opens a new one; up to 12 can be open in the app at once.
 - The address bar takes a full address (`https://example.com/a`), a host (`example.com`,
   `localhost:5173`, `127.0.0.1:8000/api`) or a bare port (`5173`). Loopback and `.localhost`, `.local`
   and `.test` names get `http`, anything else `https`. It does not search: text that is not an
@@ -27,7 +27,13 @@ in the Preview server list everywhere else. A ⌘ or Ctrl click still goes to yo
 - **`localhost` means the thread's computer, wherever you are.** On that computer the page loads
   directly. From another computer it loads through the preview tunnel's local forward, and only for a
   port the thread's server list names; the address bar keeps showing `localhost:<port>`. A port the
-  thread did not start says so, and so does a computer whose Preview tunnel is off.
+  thread did not start says so, and so does a computer whose Preview tunnel is off. Another
+  computer's `https://localhost` does not open (the tunnel carries plain `http`).
+- That holds for everything a page does, not only what you type: a redirect, a link, Back and
+  Forward, and a popup. A page from another computer's thread that heads for `localhost` goes to
+  the thread's server when that port is listed (so a sign-in callback to `localhost:5173` works) and
+  is stopped otherwise; it never reaches your own computer's services. It never opens addresses on
+  your own network (`192.168.…`, `10.…` and the like) either.
 - A link that opens a new window opens a new tab instead. Downloads are refused.
 - **Viewport** (the square, phone, tablet or monitor icon): Fill the panel, Phone (390 × 844), Tablet
   (820 × 1180) or Desktop (1440 × 900). A preset larger than the panel is shrunk with page zoom, so the
@@ -41,17 +47,22 @@ in the Preview server list everywhere else. A ⌘ or Ctrl click still goes to yo
 - **Draw on a screenshot** (the pencil): the draft gets a picture of the tab and the drawing editor
   opens on it (pen, arrow, box and text). Save keeps the drawing; Restore puts the original back.
 - What a page says about itself is the page's own text. Treat it as such when you send it on.
+- Both go to the draft on the computer they started on. If that computer disconnects, or you bring
+  another to the front before the picture is ready, nothing is added and the tab says so.
 
 ## What a page can reach
 
 - A tab opens `http` and `https` pages and `about:blank`, and nothing else: no files, no `data:` or
   `javascript:` links, and never rein's own pages. A page that tries to go somewhere else is stopped
-  and the tab says so.
+  and the tab says so. A page's own frames may still show content it made itself (a `data:` image,
+  a `blob:` PDF), which macOS asks about separately.
 - A page cannot call rein, read its storage or hear its messages: the desktop app answers commands
   from its own view only, and its permissions are bound to that view.
 - The browser keeps its own cookies and storage, apart from the app's: a profile folder on Windows,
   and its own data store on macOS 14 and later. On older Macs the browser keeps nothing between
   visits, because WebKit would otherwise share the app's store.
+- A link that opens a new window in a page opens a new tab; in rein's own window it still opens your
+  system browser.
 
 ## Agents in the browser (Labs)
 
@@ -71,11 +82,20 @@ Turn on **Settings → Labs → Agent browser access** on a computer to give its
 - The tabs live in your desktop app, so an agent reaches a browser only while a rein desktop app on
   macOS or Windows has opened its Browser tab for that computer (it then offers its tabs to the
   computer in front). Otherwise the tool tells the agent to ask you to open it.
+- The desktop app acts on an agent's call only while the computer has accepted it as a host. It
+  offers again on reconnect, when that computer comes to the front, and when the switch is turned
+  on from any device.
 - An agent uses only tabs it opened in its own thread (up to four), never yours and never another
-  thread's. Its tabs keep no cookies or storage, so it does not act as you on sites you are signed in
-  to.
+  thread's. Closing one of its tabs yourself frees its place. On the thread's own computer an
+  agent's tab still reaches only the `localhost` ports the thread's server list names.
+- Its tabs keep no cookies or storage, so it does not act as you on sites you are signed in to. On
+  Windows each agent tab gets a throwaway data folder that is deleted when it closes; a computer
+  that cannot make one does not host agents' tabs.
+- An agent's tab opens in the background without taking the keyboard, at a real page size, so its
+  screenshots are useful before you look at it.
 - An agent's tab shows a robot icon and a banner. While the agent has it, the page ignores your
-  typing and clicks and names the agent. **Take control** gives you the tab: the agent's clicks,
+  typing and clicks and names the agent, from the moment each page starts loading and inside its
+  frames too. **Take control** gives you the tab: the agent's clicks,
   typing and navigation then wait (it may still read the page and take screenshots) until you
   **Give back**.
 - An agent's clicks and typing are script events. They work for forms and most apps; a page that
@@ -91,3 +111,7 @@ Turn on **Settings → Labs → Agent browser access** on a computer to give its
   reloads or quits.
 - While one of rein's menus or dialogs is open over the panel the page is hidden, because a native
   page would draw on top of it.
+- The rules about `localhost` and your network apply to the pages a tab opens, not to the images,
+  scripts and frames inside a page, and a site name that points at a private address is taken at
+  its word (ADR-148).
+- The lock over an agent's page lives in the page: a page can lift it for itself.

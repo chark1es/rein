@@ -16,6 +16,10 @@ All notable changes to rein are recorded here. The format follows
   **Settings → Labs → Agent browser access** (off by default) a computer's agents get tools to open,
   read, click and type in their own tabs while you watch; **Take control** pauses them until you
   give the tab back. Linux, the phone and the web app say the browser is in the desktop app for now.
+  A page from another computer's thread can never reach your own computer's `localhost` or network,
+  even by a redirect or a link: a link to one of the thread's servers goes through the tunnel
+  instead. On the phone and the web, a `localhost` link opens that server's page from the Preview
+  tab's server list.
 - **Settle, snooze and pin many threads at once.** In the sidebar, `⌘`-click (`Ctrl`-click off a
   Mac) picks threads one by one and `⇧`-click picks a run of them; right-click any picked thread
   for Pin, Unpin, Settle, Un-settle, Snooze and Wake on all of them, each saying how many it
