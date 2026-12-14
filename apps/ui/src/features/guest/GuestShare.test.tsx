@@ -2,6 +2,7 @@
 
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { ensureNamespaces } from "@/lib/i18n";
 
 const harness = vi.hoisted(() => ({
   state: {
@@ -63,6 +64,8 @@ vi.mock("@/lib/store/appStore", () => ({
 
 import { GuestRequestCard } from "@/components/thread/GuestRequestCard";
 import { GuestShareDialog } from "./GuestShareDialog";
+
+await ensureNamespaces(["composer", "dialogs"]);
 
 beforeEach(() => {
   harness.state.sharing = {};

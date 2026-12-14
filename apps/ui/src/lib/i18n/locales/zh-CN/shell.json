@@ -18,7 +18,8 @@
     "stillStarting": "仍在 {{host}} 上启动。",
     "stillStartingHint": "获取分支可能需要几分钟。准备好后线程会在这里打开，无需再次启动。",
     "stillStartingOfflineHint": "启动时连接断开了。重新连接后 rein 会再次询问服务器，无需再次启动。",
-    "goHome": "返回开始页"
+    "goHome": "返回开始页",
+    "chatTitle": "我们要做什么？"
   },
   "phoneIde": {
     "title": "IDE 是桌面视图。",
@@ -52,7 +53,9 @@
     "autoSettle": "在 {{host}} 上更改对话的自动了结失败。",
     "reorder": "在 {{host}} 上恢复对话位置失败。",
     "continue": "在 {{host}} 上继续线程失败。",
-    "continueAfterRestart": "在 {{host}} 上更改“重启后继续”失败。"
+    "continueAfterRestart": "在 {{host}} 上更改“重启后继续”失败。",
+    "snoozeSettingsFailed": "稍后提醒选项未更改",
+    "autoSettleSettingsFailed": "自动了结规则未能更改"
   },
   "approval": {
     "approveFailed": "无法向 {{host}} 发送批准。",
@@ -69,7 +72,8 @@
     "handoff": "新的会话将从保留的对话继续。",
     "leftAlone": "被忽略的文件保持原样：{{files}}。",
     "failed": "无法回退 {{title}}。",
-    "failedUntitled": "无法回退此对话。"
+    "failedUntitled": "无法回退此对话。",
+    "ignoredMore_other": "另外 {{count, number}} 个"
   },
   "fork": {
     "failed": "无法从这个回合分叉。"
@@ -95,7 +99,9 @@
     "checkServer": "请检查服务器状态和参数。",
     "approvalsFailed": "无法读取共享工具的审批。",
     "answerFailed": "无法答复该审批。",
-    "callBlocked": "该调用仍被阻止。"
+    "callBlocked": "该调用仍被阻止。",
+    "syncResolveFailed": "无法解决冲突",
+    "syncConfirmFailed": "无法确认这台电脑"
   },
   "skills": {
     "addFailed": "无法添加该技能。",
@@ -510,5 +516,142 @@
       "unsupportedVersion1": "更新 {{name}} 和此设备上的 rein，使两者版本一致。"
     },
     "yourComputer": "你的电脑"
+  },
+  "deviceAutoName": {
+    "browser": "浏览器",
+    "browserOn": "{{system}} 上的 {{browser}}",
+    "androidPhone": "Android 手机",
+    "windowsPc": "Windows 电脑",
+    "computer": "电脑"
+  },
+  "deviceApproval": {
+    "region": "你账号上的新设备",
+    "unnamed": "一台新设备",
+    "waitingTitle": "等待批准",
+    "waitingBody": "你的账号 {{account}} 要求批准新设备。请在已登录的设备上打开 rein 并批准这台设备。请确认它显示的是这个代码：",
+    "expires": "{{time}} 后过期",
+    "cancel": "取消并退出登录",
+    "waitingRow": "{{name}} 想加入你的账号，代码 {{code}}（剩余 {{time}}）。",
+    "signedInRow": "{{name}} 登录了你的账号。",
+    "approve": "批准",
+    "remove": "移除",
+    "itsMe": "是我"
+  },
+  "localMachine": {
+    "disconnect": "断开连接",
+    "disconnectFrom": "断开与 {{name}} 的连接",
+    "useLocal": "使用本地",
+    "useThis": "使用这台机器",
+    "useLocalLabel": "使用本地——断开与 {{name}} 的连接",
+    "useThisLabel": "使用这台机器——断开与 {{name}} 的连接",
+    "mobileTitle": "断开与 {{name}} 的连接。在你选择其他机器之前，此应用保持离线。",
+    "desktopTitle": "断开与 {{name}} 的连接，并使用这台机器上的守护进程"
+  },
+  "remoteErrors": {
+    "connect": {
+      "callbackState": "登录回调缺少 state 参数。",
+      "denied": "登录被拒绝。",
+      "deviceRemoved": "此设备已从你的账户中移除。请重新登录后再使用。",
+      "expired": "该授权码已过期。",
+      "noSignInWindow": "此应用无法打开登录窗口。",
+      "revokedDuringSignIn": "登录期间，此设备已从你的账户中移除。它现在已换用新的密钥，请重新登录。",
+      "status": "rein-connect 返回了 {{status}}。",
+      "sessionEnded": "你的 rein-connect 会话已结束。请重新登录以访问你的电脑。",
+      "signInNotSaved": "rein 无法在此设备上保存你的登录信息。重新启动 rein 后，你可能需要重新登录。"
+    },
+    "removeDeviceRefused": "此 rein-connect 版本过旧，无法在这里管理设备。请在电脑上的 rein 应用中操作，或更新 rein-connect。",
+    "deleteSignedOut": "此设备未登录。请重新登录后再删除账户。",
+    "cantReach": "无法访问 {{target}}。",
+    "renameSignedOut": "登录 rein-connect 后才能重命名未连接的电脑。",
+    "librarySyncNotConfirmed": "rein-connect 没有确认这项更改，所以什么都没有变。"
+  },
+  "remoteToasts": {
+    "pairingFailed": "无法创建配对。",
+    "renameFailed": "无法重命名设备。",
+    "revoked": "设备已撤销。它的下一个请求将失败。",
+    "revokeFailed": "无法撤销设备。",
+    "approved": "已批准该设备。",
+    "approveFailed": "无法批准该设备。",
+    "settingFailed": "无法更改此设置。",
+    "accountDeleted": "你的 rein 账户已删除。",
+    "paired": "已与 {{name}} 配对。",
+    "hostEnableFailed": "无法启用 {{name}}。",
+    "hostDisableFailed": "无法停用 {{name}}。"
+  },
+  "pairingErrors": {
+    "notPairingLink": "该二维码不是 rein 配对链接。",
+    "expired": "该配对码已过期。请在主机上生成新的配对码。",
+    "signInToScan": "请先登录 rein-connect，然后重新扫描配对码。",
+    "signInToScanWeb": "请先登录 rein-connect，然后再次打开配对链接。",
+    "signInToType": "请先登录 rein-connect，然后重新输入代码。",
+    "otherConnect": "此代码属于 {{url}}。请先退出登录，再在那里登录。",
+    "otherRelayApp": "该链接属于另一个 rein-connect 中继。此网页应用只登录提供它的中继，请改为打开 {{url}}。",
+    "claimFailed": "无法完成该配对。",
+    "notApproved": "{{name}} 尚未批准此设备。请在 {{name}} 上打开“设置 → 设备”，确认相同的代码，然后重试。",
+    "codesDiffer": "代码不一致，因此此设备已被撤销。请在你信任的网络中重新配对。",
+    "missingDaemonOrToken": "此配对链接缺少守护进程地址或 token。请从主机重新复制完整链接。"
+  },
+  "pairingLinkErrors": {
+    "linkFailed": "无法使用该链接",
+    "notPairingLink": "这不是 rein 配对链接或配对码。",
+    "daemonLinkDevOnly": "守护进程链接仅适用于调试构建。请使用 rein-connect 或 reind pair --direct 生成的链接。",
+    "badDirectLink": "该配对链接不完整或已损坏。请在电脑上重新运行 reind pair --direct，然后扫描或复制新的链接。",
+    "directLinkInsecure": "网页版无法打开此链接：它以未加密的方式（ws://）直接连接电脑，而网页版只打开加密连接。请改为用此账户让那台电脑登录 rein-connect，它会自动出现在这里。",
+    "badDirectLinkHosted": "该配对链接不完整或已损坏。请改为用此账户让这台电脑登录 rein-connect，它会自动出现在这里。",
+    "daemonLinkHosted": "守护进程链接仅在调试版本中可用。请改为用此账户让这台电脑登录 rein-connect。",
+    "enterUrl": "请输入守护进程 URL。",
+    "badScheme": "守护进程 URL 必须是 ws:// 或 wss://（http/https 也可以）。"
+  },
+  "appearanceReset": {
+    "title": "外观已重置",
+    "body": "已恢复 Quiet，并关闭自定义 CSS。你的主题和 CSS 仍会保留。"
+  },
+  "machineColors": {
+    "offline": "这台电脑未连接。"
+  },
+  "composerToasts": {
+    "unrecorded": {
+      "title": "已送达，但此对话未能记录。",
+      "description": "{{host}} 已收到你的消息，但对话记录中缺少这一行。",
+      "descriptionAnyHost": "主机已收到你的消息，但对话记录中缺少这一行。"
+    },
+    "unclear": {
+      "title": "可能已送达，也可能没有。",
+      "draft": "{{message}} 你的草稿会留在输入框中，直到它的排队行出现后再清除。",
+      "queue": "{{message}} 请先检查该回合再重试。"
+    },
+    "sendFailed": {
+      "title": "无法将回复发送到 {{host}}。",
+      "titleAnyHost": "无法将回复发送到主机。",
+      "description": "{{message}} 你的草稿仍在输入框中。",
+      "kept": "{{message}} 它会留在对话中并标记为“未发送”，你可以重试。"
+    },
+    "notSent": {
+      "title": "有一条回复未发送。",
+      "description": "{{host}} 两分钟内都无法连接。这条回复会留在对话中并标记为“未发送”，你可以重试。",
+      "descriptionAnyHost": "主机两分钟内都无法连接。这条回复会留在对话中并标记为“未发送”，你可以重试。"
+    },
+    "outboxFull": "此对话中已有太多回复在等待发送。你的草稿仍在输入框中。",
+    "outboxFullRetry": "此对话中已有太多回复在等待发送。这条回复会留在这里；等它们发出后再重试。",
+    "queueFailed": {
+      "edit": "无法编辑排队的消息。",
+      "remove": "无法移除排队的消息。",
+      "move": "无法移动排队的消息。",
+      "send": "无法发送排队的消息。",
+      "steer": "无法引导排队的消息。"
+    }
+  },
+  "glance": {
+    "title": "智能体",
+    "needsYou_other": "{{count, number}} 个需要你处理",
+    "working_other": "{{count, number}} 个正在运行",
+    "empty": "没有正在运行的智能体",
+    "stale": "打开 rein 以刷新",
+    "untitled": "未命名对话",
+    "state": {
+      "approval": "需要批准",
+      "attention": "需要你处理",
+      "working": "运行中"
+    }
   }
 }

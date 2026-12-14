@@ -2,52 +2,6 @@
   "page": {
     "label": "Ajustes"
   },
-  "nav": {
-    "back": "Volver a los hilos",
-    "backTitle": "Volver a los hilos  Esc",
-    "backToSettings": "Volver a Ajustes",
-    "search": "Buscar en ajustes",
-    "clearSearch": "Borrar búsqueda",
-    "searchEmpty": "No hay ajustes que coincidan",
-    "tools": "Herramientas",
-    "harnessUpdates": "Hay actualizaciones de harness",
-    "hostsCount": "{{hosts}}, {{devices}}",
-    "hostCount_one": "{{count}} host",
-    "hostCount_many": "{{count}} hosts",
-    "hostCount_other": "{{count}} hosts",
-    "deviceCount_one": "{{count}} dispositivo",
-    "deviceCount_many": "{{count}} dispositivos",
-    "deviceCount_other": "{{count}} dispositivos",
-    "groups": {
-      "Machines": "Máquinas",
-      "Account": "Cuenta"
-    },
-    "sections": {
-      "general": "General",
-      "appearance": "Apariencia",
-      "notifications": "Notificaciones",
-      "chat": "Chat",
-      "shortcuts": "Atajos",
-      "threads": "Hilos",
-      "schedules": "Tareas programadas",
-      "source-control": "Control de versiones",
-      "hosts": "Hosts y dispositivos",
-      "harnesses": "Harnesses",
-      "worktrees": "Worktrees",
-      "providers": "Proveedores",
-      "resume": "Reanudación automática",
-      "forges": "Forjas",
-      "labs": "Labs",
-      "account": "Cuenta y relay",
-      "access": "Compartir y acceso",
-      "memory": "Memoria",
-      "voice": "Voz",
-      "secrets": "Secretos"
-    },
-    "addMcp": "Añadir servidor MCP",
-    "mcpServers": "Servidores MCP",
-    "skills": "Skills"
-  },
   "errors": {
     "didNotStick": "El cambio no se aplicó."
   },
@@ -128,10 +82,6 @@
     "languageSystem": "Sistema",
     "languageFollowsSystem": "Sigue al sistema: {{language}}",
     "languageThisDevice": "Se aplica a este dispositivo",
-    "resetToast": {
-      "title": "Apariencia restablecida",
-      "body": "Vuelve Quiet y el CSS personalizado está desactivado. Tu tema y tu CSS se conservan."
-    },
     "themes": {
       "label": "Paleta",
       "create": "Crear tema",
@@ -219,7 +169,6 @@
       "title": "Colores de los equipos",
       "lead": "Dale un color a cada equipo. Se guarda en ese equipo, así que todos los dispositivos lo muestran junto a sus hilos y carpetas.",
       "empty": "Conecta un equipo para darle un color.",
-      "offline": "Este equipo no está conectado.",
       "tint": "Teñir la barra de título",
       "tintHint": "Con un hilo abierto, la barra de título toma un toque del color de su equipo. Solo en este dispositivo.",
       "update": "Actualiza rein en {{name}} para darle un color.",
@@ -363,8 +312,7 @@
       "mergedHint": "Un hilo se resuelve cuando su pull request vinculado se fusiona después de tu último mensaje. Si se cierra después de tu último mensaje, lo resuelve aunque esto esté desactivado, siempre que Resolver hilos inactivos esté activado.",
       "mergedUpdateDaemon": "Actualiza rein en esta máquina para resolver los hilos cuando su pull request se fusione.",
       "note": "Estas reglas se aplican en esta máquina cada minuto, aunque tus apps estén cerradas. Cambiarlas no devuelve los hilos que ya se resolvieron.",
-      "updateDaemon": "Actualiza rein en esta máquina para cambiar la resolución automática. Mientras tanto, resuelve los hilos tras 24 horas de inactividad, como antes.",
-      "failed": "No se pudieron cambiar las reglas de resolución automática"
+      "updateDaemon": "Actualiza rein en esta máquina para cambiar la resolución automática. Mientras tanto, resuelve los hilos tras 24 horas de inactividad, como antes."
     },
     "sidebar": {
       "title": "Barra lateral",
@@ -410,8 +358,7 @@
       "max_many": "Hasta {{count, number}} opciones",
       "max_other": "Hasta {{count, number}} opciones",
       "reset": "Restablecer",
-      "updateDaemon": "Actualiza rein en esta máquina para elegir las opciones de posponer. Hasta entonces, los menús ofrecen dentro de 1 hora, dentro de 3 horas, esta noche, mañana y la próxima semana.",
-      "failed": "Las opciones de posponer no cambiaron"
+      "updateDaemon": "Actualiza rein en esta máquina para elegir las opciones de posponer. Hasta entonces, los menús ofrecen dentro de 1 hora, dentro de 3 horas, esta noche, mañana y la próxima semana."
     },
     "restarts": {
       "title": "Reinicios",
@@ -665,7 +612,6 @@
     "connectedMachine": "Máquina conectada",
     "connectedTo": "Conectado a {{machine}} a través de rein-connect",
     "connectingTo": "Conectando con {{machine}}…",
-    "cantReach": "No se puede acceder a {{target}}.",
     "onlineMobile": "Esta app puede desconectarse y seguir funcionando sin conexión.",
     "onlineDesktop": "El daemon local también está siempre disponible.",
     "downMobile": "La ruta remota no funciona. Elige otra máquina o desconéctate.",
@@ -685,9 +631,7 @@
       "label": "{{name}} activado",
       "confirmTitle": "¿Desactivar {{name}}?",
       "confirmBody": "Se cerrará tu conexión con él. Seguirá desactivado en todos los dispositivos con sesión en esta cuenta hasta que vuelvas a activarlo.",
-      "confirm": "Desactivar",
-      "enableFailed": "No se pudo activar {{name}}.",
-      "disableFailed": "No se pudo desactivar {{name}}."
+      "confirm": "Desactivar"
     },
     "loadingHosts": "Cargando hosts…",
     "noHostsYet": "Ningún host responde todavía. Inicia el daemon o conecta una máquina remota arriba.",
@@ -779,8 +723,7 @@
       "lineBreak": "El nombre debe caber en una línea.",
       "save": "Guardar nombre",
       "failed": "No se pudo cambiar el nombre de {{name}}",
-      "olderRelay": "Este rein-connect aún no puede cambiar el nombre de los equipos. Actualiza rein-connect o ejecuta reind name en el equipo.",
-      "signedOut": "Inicia sesión en rein-connect para cambiar el nombre de un equipo que no está conectado."
+      "olderRelay": "Este rein-connect aún no puede cambiar el nombre de los equipos. Actualiza rein-connect o ejecuta reind name en el equipo."
     }
   },
   "network": {
@@ -891,38 +834,8 @@
       "noCode": "Aún no hay código",
       "generate": "Generar un código de vinculación"
     },
-    "toasts": {
-      "pairingFailed": "No se pudo crear la vinculación.",
-      "renameFailed": "No se pudo cambiar el nombre del dispositivo.",
-      "revoked": "Dispositivo revocado. Su próxima solicitud fallará.",
-      "revokeFailed": "No se pudo revocar el dispositivo.",
-      "approved": "Dispositivo aprobado.",
-      "approveFailed": "No se pudo aprobar el dispositivo.",
-      "settingFailed": "No se pudo cambiar el ajuste."
-    },
-    "errors": {
-      "removeRefused": "Esta versión de rein-connect es demasiado antigua para gestionar dispositivos desde aquí. Usa la app de rein en tu computadora o actualiza rein-connect."
-    },
     "includesApp": "Incluye la app de rein",
-    "autoName": {
-      "browser": "Navegador",
-      "browserOn": "{{browser}} en {{system}}",
-      "androidPhone": "Teléfono Android",
-      "windowsPc": "PC con Windows",
-      "computer": "Computadora"
-    },
     "approval": {
-      "region": "Dispositivos nuevos en tu cuenta",
-      "unnamed": "Un dispositivo nuevo",
-      "waitingTitle": "Esperando aprobación",
-      "waitingBody": "Tu cuenta {{account}} pide aprobar los dispositivos nuevos. Abre rein en un dispositivo que ya tenga la sesión iniciada y aprueba este. Comprueba que muestre este código:",
-      "expires": "Caduca en {{time}}",
-      "cancel": "Cancelar y cerrar sesión",
-      "waitingRow": "{{name}} quiere unirse a tu cuenta, código {{code}} (quedan {{time}}).",
-      "signedInRow": "{{name}} inició sesión en tu cuenta.",
-      "approve": "Aprobar",
-      "remove": "Quitar",
-      "itsMe": "Soy yo",
       "require": "Pedir aprobación para dispositivos nuevos",
       "requireHint": "Un nuevo inicio de sesión espera hasta 10 minutos a que lo apruebes desde un dispositivo que ya tenga la sesión iniciada.",
       "approveComputer": "Aprobar un equipo",
@@ -945,8 +858,7 @@
     "librarySync": {
       "label": "Sincronizar skills y servidores MCP",
       "hint": "Mantén al día todos los equipos de esta cuenta: añadir, cambiar, quitar o desactivar uno en un equipo hace lo mismo en los demás en segundos.",
-      "needsRelay": "Necesita la actualización de rein-connect. Hasta entonces, todos los equipos siguen sincronizando.",
-      "notConfirmed": "rein-connect no confirmó el cambio, así que no se cambió nada."
+      "needsRelay": "Necesita la actualización de rein-connect. Hasta entonces, todos los equipos siguen sincronizando."
     },
     "account": "Cuenta",
     "signedIn": "Sesión iniciada",
@@ -970,9 +882,7 @@
       "typeLabel": "Escribe <code>{{word}}</code> para confirmar",
       "confirm": "Eliminar cuenta",
       "deleting": "Eliminando…",
-      "failed": "Tu cuenta no se eliminó.",
-      "done": "Tu cuenta de rein se eliminó.",
-      "signedOut": "Este dispositivo no tiene la sesión iniciada. Vuelve a iniciar sesión para eliminar tu cuenta."
+      "failed": "Tu cuenta no se eliminó."
     }
   },
   "connect": {
@@ -1006,28 +916,7 @@
       "connecting": "Conectando con {{name}}…",
       "claimingPairing": "Reclamando el emparejamiento…",
       "generatingCode": "Generando un código…"
-    },
-    "errors": {
-      "callbackState": "A la respuesta del inicio de sesión le falta su parámetro state.",
-      "denied": "Se denegó el inicio de sesión.",
-      "deviceRemoved": "Este dispositivo se quitó de tu cuenta. Vuelve a iniciar sesión para usarlo.",
-      "expired": "Ese código ha caducado.",
-      "noSignInWindow": "Esta aplicación no puede abrir una ventana de inicio de sesión.",
-      "revokedDuringSignIn": "Este dispositivo se quitó de tu cuenta mientras iniciabas sesión. Ya tiene una clave nueva, así que vuelve a iniciar sesión.",
-      "status": "rein-connect respondió {{status}}.",
-      "sessionEnded": "Tu sesión de rein-connect terminó. Vuelve a iniciar sesión para llegar a tus computadoras.",
-      "signInNotSaved": "rein no pudo guardar tu inicio de sesión en este dispositivo. Es posible que se cierre tu sesión al reiniciar rein."
     }
-  },
-  "localMachine": {
-    "disconnect": "Desconectar",
-    "disconnectFrom": "Desconectar de {{name}}",
-    "useLocal": "Usar local",
-    "useThis": "Usar esta máquina",
-    "useLocalLabel": "Usar local: desconectar de {{name}}",
-    "useThisLabel": "Usar esta máquina: desconectar de {{name}}",
-    "mobileTitle": "Desconectar de {{name}}. Esta app sigue sin conexión hasta que elijas otra máquina.",
-    "desktopTitle": "Desconectar de {{name}} y usar el daemon de esta máquina"
   },
   "harnesses": {
     "title": "Harnesses",
@@ -1800,22 +1689,5 @@
     "languageHint": "Un código de dos letras como en o ja. Déjalo vacío para detectar el idioma.",
     "offline": "Conéctate al host para ver y cambiar sus ajustes de dictado.",
     "loadFailed": "No se pudieron leer los ajustes de dictado del host."
-  },
-  "glance": {
-    "title": "Agentes",
-    "needsYou_one": "{{count, number}} te necesita",
-    "needsYou_many": "{{count, number}} te necesitan",
-    "needsYou_other": "{{count, number}} te necesitan",
-    "working_one": "{{count, number}} trabajando",
-    "working_many": "{{count, number}} trabajando",
-    "working_other": "{{count, number}} trabajando",
-    "empty": "Ningún agente en marcha",
-    "stale": "Abre rein para actualizar",
-    "untitled": "Hilo sin título",
-    "state": {
-      "approval": "Requiere aprobación",
-      "attention": "Te necesita",
-      "working": "Trabajando"
-    }
   }
 }

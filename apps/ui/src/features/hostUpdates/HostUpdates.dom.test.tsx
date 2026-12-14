@@ -4,7 +4,7 @@ import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { SelfUpdate } from "@/gen";
-import { setLocalePreference } from "@/lib/i18n";
+import { ensureNamespaces, setLocalePreference } from "@/lib/i18n";
 
 vi.mock("@/lib/store/appStore", () => ({
   getState: () => ({ connection: { status: "offline" }, serverVersion: null, selfUpdate: null }),
@@ -31,6 +31,8 @@ import {
   patchHostUpdatesForTests,
   resetHostUpdatesForTests,
 } from "./hostUpdateStore";
+
+await ensureNamespaces(["settings"]);
 
 const updatable: SelfUpdate = {
   method: "daemon",

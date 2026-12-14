@@ -2,6 +2,7 @@
 
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { ensureNamespaces } from "@/lib/i18n";
 
 import type { DesktopShellBridge } from "@/lib/platform/desktopShell";
 
@@ -13,6 +14,16 @@ vi.mock("@/lib/platform/desktopShell", async (importOriginal) => ({
 }));
 
 import { StartupSettings } from "./SettingsPage";
+
+await ensureNamespaces([
+  "commands",
+  "composer",
+  "dialogs",
+  "issues",
+  "memory",
+  "pullRequests",
+  "settings",
+]);
 
 afterEach(() => {
   cleanup();

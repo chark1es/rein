@@ -10779,12 +10779,10 @@ prints whole WebSocket frames, which would include an answer (and any other requ
 never the card's text. Guest links do not receive card events. A client folds a card into its turn
 and closes a still-waiting card when the turn completes, which also covers a daemon restart.
 
-**The UI loads on demand.** The card and Settings → Secrets are one lazy chunk with their own
-styles and their own `secrets` namespace, whose English also loads on demand. The chunk imports no
-vendor module that the startup bundle shares with other lazy screens (it draws its icons as inline
-SVG, compiles JSX to `React.createElement` and reads words through rein's i18n module), because
-rolldown splits any such shared module into a startup chunk of its own. Startup grows by about
-half a kilobyte.
+**The UI loads with the screens that show it.** The card is part of the thread pane and Settings →
+Secrets part of Settings, both loaded on demand since ADR-114's lazy panes, with their own styles
+and a `secrets` namespace each pane's loader awaits. The startup bundle gains only the client-side
+fold of the two events, the hello check and one error string.
 
 ### Consequences
 

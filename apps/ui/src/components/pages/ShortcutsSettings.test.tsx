@@ -3,10 +3,13 @@
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it } from "vitest";
 
-import { setLocalePreference } from "@/lib/i18n";
-import { rebind, resetAllBindings, resetBinding } from "@/lib/keybindings";
+import { ensureNamespaces, setLocalePreference } from "@/lib/i18n";
+import { rebind } from "@/lib/keybindingLabels";
+import { resetAllBindings, resetBinding } from "@/lib/keybindings";
 
 import { SettingsPage } from "./SettingsPage";
+
+await ensureNamespaces(["settings", "commands"]);
 
 afterEach(async () => {
   cleanup();

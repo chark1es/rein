@@ -1,8 +1,9 @@
 // @vitest-environment jsdom
+
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
-
 import type { HarnessKind, McpImportCandidate, McpImportConflict } from "@/gen";
+import { ensureNamespaces } from "@/lib/i18n";
 import { stubPhoneLayout, stubPopupApis } from "@/test/popups";
 import type { McpHarnessScan } from "./store";
 
@@ -34,6 +35,8 @@ vi.mock("@/features/mcp/store", () => ({
 }));
 
 import { McpImportDialog, McpServerDialog } from "./McpDialogs";
+
+await ensureNamespaces(["dialogs", "library"]);
 
 function candidate(
   name: string,

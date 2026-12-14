@@ -1,24 +1,14 @@
-/*
- * Classic JSX runtime: this lazy chunk then shares only `react` with the
- * startup bundle, not `react/jsx-runtime`, which would otherwise be split
- * into a startup chunk of its own (ADR-151).
- */
-/** @jsxRuntime classic */
-/** @jsx React.createElement */
-/** @jsxFrag React.Fragment */
-// biome-ignore lint/correctness/noUnusedImports: the classic JSX pragma above compiles to React.createElement.
-import * as React from "react";
 import "@/styles/secrets.css";
 
+import { ExternalLinkIcon, EyeIcon, EyeOffIcon, KeyRoundIcon, LockIcon } from "lucide-react";
 import { type FormEvent, useId, useState } from "react";
+import { useTranslation } from "react-i18next";
 import type { SecretRequestField } from "@/gen";
 import { errorWords, ReinRequestError } from "@/lib/client/errors";
 import { absoluteTime } from "@/lib/format";
 import { openExternalUrl } from "@/lib/platform/openExternal";
 import { threadTarget } from "@/lib/store/appStore";
 import type { SecretRequestItem } from "@/lib/store/projection";
-import { ExternalGlyph, EyeGlyph, EyeOffGlyph, KeyGlyph, LockGlyph } from "./icons";
-import { useSecretsWords } from "./words";
 
 /**
  * Sends the person's answer to the thread's own computer. The values go in
@@ -58,10 +48,10 @@ export function SecretCard({ item, threadId }: { item: SecretRequestItem; thread
 }
 
 function SecretLine({ item }: { item: SecretRequestItem }) {
-  const t = useSecretsWords();
+  const { t } = useTranslation("secrets");
   return (
     <div className="q-secret-line" data-status={item.status}>
-      <KeyGlyph />
+      <KeyRoundIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
       <span className="lbl">{item.request.label}</span>
       <span aria-hidden>·</span>
       <span className="st">{t(`status.${item.status}`)}</span>
@@ -70,7 +60,7 @@ function SecretLine({ item }: { item: SecretRequestItem }) {
 }
 
 function SecretForm({ item, threadId }: { item: SecretRequestItem; threadId: string }) {
-  const t = useSecretsWords();
+  const { t } = useTranslation("secrets");
   const { request } = item;
   const [values, setValues] = useState<Record<string, string>>({});
   const [busy, setBusy] = useState<"save" | "decline" | null>(null);
@@ -112,7 +102,7 @@ function SecretForm({ item, threadId }: { item: SecretRequestItem; threadId: str
     >
       <div className="q-secret-head">
         <span className="q-secret-tag">
-          <KeyGlyph />
+          <KeyRoundIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
           {t("card.tag")}
         </span>
         <span className="q-faint">
@@ -129,7 +119,7 @@ function SecretForm({ item, threadId }: { item: SecretRequestItem; threadId: str
           className="q-btn ghost q-secret-link"
           onClick={() => void openExternalUrl(request.url ?? "")}
         >
-          <ExternalGlyph />
+          <ExternalLinkIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
           <span>{t("card.openPage", { host: hostOf(request.url) })}</span>
         </button>
       ) : null}
@@ -147,7 +137,7 @@ function SecretForm({ item, threadId }: { item: SecretRequestItem; threadId: str
         ))}
       </fieldset>
       <p className="q-secret-note">
-        <LockGlyph />
+        <LockIcon className="q-icon s12" strokeWidth={1.5} aria-hidden />
         <span>{t("card.privacy")}</span>
       </p>
       {error ? (
@@ -190,7 +180,7 @@ function SecretInput({
   value: string;
   onChange: (value: string) => void;
 }) {
-  const t = useSecretsWords();
+  const { t } = useTranslation("secrets");
   const id = useId();
   const [shown, setShown] = useState(false);
   const masked = field.secret && !shown;
@@ -223,7 +213,11 @@ function SecretInput({
             aria-pressed={shown}
             onClick={() => setShown((current) => !current)}
           >
-            {shown ? <EyeOffGlyph /> : <EyeGlyph />}
+            {shown ? (
+              <EyeOffIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
+            ) : (
+              <EyeIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
+            )}
           </button>
         ) : null}
       </div>

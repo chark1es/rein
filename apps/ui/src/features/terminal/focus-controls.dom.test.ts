@@ -1,8 +1,13 @@
 // @vitest-environment jsdom
-import { afterEach, describe, expect, it } from "vitest";
 
-import { rebind, resetAllBindings, resetBinding } from "@/lib/keybindings";
+import { afterEach, describe, expect, it } from "vitest";
+import { ensureNamespaces } from "@/lib/i18n";
+
+import { rebind } from "@/lib/keybindingLabels";
+import { resetAllBindings, resetBinding } from "@/lib/keybindings";
 import { focusTerminalControls, leavesTerminal, registerTerminalControls } from "./focus-controls";
+
+await ensureNamespaces(["commands", "settings"]);
 
 const cleanups: Array<() => void> = [];
 

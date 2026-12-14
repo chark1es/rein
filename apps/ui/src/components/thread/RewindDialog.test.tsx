@@ -4,8 +4,10 @@ import { act, cleanup, fireEvent, render, screen } from "@testing-library/react"
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import type { RewindMethod, ThreadSummary } from "@/gen";
-import { setLocalePreference } from "@/lib/i18n";
+import { ensureNamespaces, setLocalePreference } from "@/lib/i18n";
 import { RewindDialog } from "./RewindDialog";
+
+await ensureNamespaces(["dialogs"]);
 
 const mock = vi.hoisted(() => ({
   rewindThread: vi.fn(async () => ({}) as never),

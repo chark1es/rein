@@ -11,7 +11,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { Trans, useTranslation } from "react-i18next";
 import { ChipSelect } from "@/components/common/ChipSelect";
 import { PhoneLargeTitle } from "@/components/shell/PhoneNav";
-import { Markdown } from "@/components/thread/Markdown";
+import { ForgeMarkdown } from "@/components/thread/ForgeMarkdown";
 import {
   Menu,
   MenuCheckboxItem,
@@ -1356,7 +1356,7 @@ function IssueDetail({
         />
       ) : (
         <div className="q-issue-description">
-          <Markdown text={body || t("detail.noDescription")} forgeHtml />
+          <ForgeMarkdown text={body || t("detail.noDescription")} />
         </div>
       )}
       {canWrite && (capabilities.labels || capabilities.assignees) ? (
@@ -1494,7 +1494,7 @@ function IssueDetail({
                 <b>{item.author || t("detail.someone")}</b>
                 <span className="q-faint">{relativeIssueAge(item.created_at)}</span>
               </header>
-              <Markdown text={item.body} forgeHtml />
+              <ForgeMarkdown text={item.body} />
             </div>
           ) : (
             <div key={item.id} className="q-issue-comment">
@@ -1502,7 +1502,7 @@ function IssueDetail({
                 <b>{item.author || t("detail.someone")}</b>
                 <span className="q-faint">{relativeIssueAge(item.created_at)}</span>
               </header>
-              <Markdown text={item.body} forgeHtml />
+              <ForgeMarkdown text={item.body} />
             </div>
           ),
         )}

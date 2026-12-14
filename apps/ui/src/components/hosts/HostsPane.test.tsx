@@ -14,9 +14,11 @@ vi.mock("@/lib/store/appStore", () => ({
   useApp: (selector: (state: unknown) => unknown) => selector(mock.state),
 }));
 
-import { setLocalePreference } from "@/lib/i18n";
+import { ensureNamespaces, setLocalePreference } from "@/lib/i18n";
 
 import { HostsPane } from "./HostsPane";
+
+await ensureNamespaces(["pairing"]);
 
 const HOUR = 3_600_000;
 

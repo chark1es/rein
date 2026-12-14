@@ -60,22 +60,6 @@
     "match": "一致する",
     "waitingHost": "ホストを待っています…"
   },
-  "errors": {
-    "notPairingLink": "その QR コードは rein のペアリングリンクではありません。",
-    "expired": "そのペアリングコードは期限切れです。ホストで新しいコードを生成してください。",
-    "signInToScan": "先に rein-connect にサインインしてから、ペアリングコードをもう一度スキャンしてください。",
-    "signInToScanWeb": "先に rein-connect にサインインしてから、ペアリングリンクをもう一度開いてください。",
-    "signInToType": "先に rein-connect にサインインしてから、コードをもう一度入力してください。",
-    "otherConnect": "このコードは {{url}} のものです。サインアウトして、先にそちらでサインインしてください。",
-    "otherRelayApp": "このリンクは別の rein-connect リレーのものです。この Web アプリは配信元のリレーにのみサインインするため、代わりに {{url}} を開いてください。",
-    "claimFailed": "ペアリングを完了できませんでした。",
-    "notApproved": "{{name}} はまだこのデバイスを承認していません。{{name}} で「設定 → デバイス」を開き、同じコードを確認してから、もう一度お試しください。",
-    "codesDiffer": "コードが一致しなかったため、このデバイスは取り消されました。信頼できるネットワークからもう一度ペアリングしてください。",
-    "missingDaemonOrToken": "このペアリングリンクにはデーモンのアドレスまたはトークンがありません。ホストからリンク全体をもう一度コピーしてください。"
-  },
-  "toasts": {
-    "paired": "{{name}} とペアリングしました。"
-  },
   "hostsPane": {
     "pairDevice": "デバイスをペアリング",
     "pairingLater": "ペアリングはフェーズ 2 で提供されます",
@@ -87,15 +71,8 @@
   },
   "add": {
     "errors": {
-      "linkFailed": "そのリンクは使用できませんでした",
-      "notPairingLink": "rein のペアリングリンクまたはコードではありません。",
       "notCode": "コードは ABCD-EFGH のような 8 文字の英数字です。",
-      "daemonLinkDevOnly": "デーモンのリンクはデバッグビルドでのみ使えます。rein-connect か reind pair --direct のリンクを使ってください。",
-      "signInForCode": "コードを使うには、上で rein-connect にサインインしてください。",
-      "badDirectLink": "このペアリングリンクは不完全か破損しています。コンピューターで reind pair --direct をもう一度実行し、新しいリンクをスキャンまたはコピーしてください。",
-      "directLinkInsecure": "Web アプリではこのリンクを開けません。暗号化せずに（ws://）コンピューターへ直接接続するリンクですが、Web アプリは暗号化された接続しか開きません。代わりにそのコンピューターでこのアカウントの rein-connect にサインインすると、ここに自動で表示されます。",
-      "badDirectLinkHosted": "このペアリングリンクは不完全か破損しています。代わりにコンピューターでこのアカウントの rein-connect にサインインすると、ここに自動で表示されます。",
-      "daemonLinkHosted": "デーモンリンクはデバッグビルドでのみ使えます。代わりにコンピューターでこのアカウントの rein-connect にサインインしてください。"
+      "signInForCode": "コードを使うには、上で rein-connect にサインインしてください。"
     },
     "back": "戻る",
     "title": "コンピューターを追加",
@@ -170,9 +147,7 @@
       "accessToken": "アクセストークン",
       "tokenPlaceholder": "64 文字の 16 進トークン",
       "connect": "接続",
-      "saving": "ペアリングを保存しています…",
-      "enterUrl": "デーモンの URL を入力してください。",
-      "badScheme": "デーモンの URL は ws:// または wss:// にしてください（http/https も使えます）。"
+      "saving": "ペアリングを保存しています…"
     }
   },
   "approve": {

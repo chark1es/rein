@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { ScheduleTask } from "@/gen";
+import { ensureNamespaces } from "@/lib/i18n";
 import {
   cronProblem,
   describeDestination,
@@ -10,6 +11,8 @@ import {
   validateDraft,
   withKind,
 } from "./scheduleForm";
+
+await ensureNamespaces(["settings"]);
 
 const task: ScheduleTask = {
   task_id: "sch_1",

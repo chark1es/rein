@@ -3,24 +3,27 @@ import {
   Component,
   type ComponentProps,
   type ComponentType,
+  createElement,
   type ErrorInfo,
   type LazyExoticComponent,
   lazy,
   type ReactNode,
+  type RefObject,
   Suspense,
+  useEffect,
+  useRef,
 } from "react";
 import { useTranslation } from "react-i18next";
 
+import { ModalLoadFailed, PendingModalFrame } from "@/components/shell/PendingModalFrame";
 import {
-  Dialog,
-  DialogBody,
-  DialogContent,
-  DialogHeader,
-  DialogTitle,
-} from "@/components/ui/dialog";
+  ThreadLoadClockProvider,
+  ThreadLoadingSkeleton,
+} from "@/components/thread/ThreadSkeletons";
 import { LoadingState, Skeleton, SkeletonText } from "@/components/ui/skeleton";
 import { closeSideChatAsk, useSideChatAsk } from "@/features/sideChats/sideChatStore";
 import { closeMoveThread, useMovingThread } from "@/features/threads/extras";
+import { ensureNamespaces, type Namespace } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
 
 /*
@@ -50,51 +53,244 @@ export class PaneLoadError extends Error {
 }
 
 /**
- * A lazily loaded screen that can be imported again. React keeps a rejected
- * lazy import for good, so a retry swaps in a fresh lazy component once the
- * import has succeeded.
+ * A lazily loaded screen that can be imported again. Once its code is in
+ * (after a preload, a first open or a Retry) `current` renders it straight
+ * away, without suspending, so a warmed dialog opens on its first frame and
+ * no keystroke lands on a placeholder. Until then `current` suspends on the
+ * import. React keeps a rejected lazy import for good, so `reset` swaps in a
+ * fresh one for the next attempt.
  */
 export type LazyPane<P> = {
-  current: LazyExoticComponent<ComponentType<P>>;
+  current: ComponentType<P>;
   /** Imports again; resolves once the code is in, rejects if it is not. */
   retry: () => Promise<void>;
+  /** Discards a cached rejected import so the next open tries afresh. */
+  reset: () => void;
+  /** Starts loading the chunk in the background (e.g. on hover, idle, or OTA probation). */
+  preload: () => Promise<void>;
 };
 
-export function lazyPane<P>(load: () => Promise<ComponentType<P> | undefined>): LazyPane<P> {
-  const imported = async () => {
-    let loaded: ComponentType<P> | undefined;
-    try {
-      loaded = await load();
-    } catch (error) {
-      throw new PaneLoadError(error);
+export function lazyPane<P>(
+  load: () => Promise<ComponentType<P> | undefined>,
+  namespaces: readonly Namespace[] = [],
+): LazyPane<P> {
+  let ready: ComponentType<P> | null = null;
+  let inFlight: Promise<ComponentType<P>> | null = null;
+  const imported = (): Promise<ComponentType<P>> => {
+    if (ready) return Promise.resolve(ready);
+    if (!inFlight) {
+      const attempt = (async () => {
+        let loaded: ComponentType<P> | undefined;
+        try {
+          const [component] = await Promise.all([load(), ensureNamespaces(namespaces)]);
+          loaded = component;
+        } catch (error) {
+          throw new PaneLoadError(error);
+        }
+        // Vite resolves a failed import to nothing once a reload is under way.
+        if (!loaded) throw new PaneLoadError(undefined);
+        ready = loaded;
+        return loaded;
+      })();
+      inFlight = attempt;
+      attempt.catch(() => {
+        if (inFlight === attempt) inFlight = null;
+      });
     }
-    // Vite resolves a failed import to nothing once a reload is under way.
-    if (!loaded) throw new PaneLoadError(undefined);
-    return { default: loaded };
+    return inFlight;
   };
-  const pane: LazyPane<P> = {
-    current: lazy(imported),
+  let pending: LazyExoticComponent<ComponentType<P>> = lazy(async () => ({
+    default: await imported(),
+  }));
+  // biome-ignore lint/correctness/noComponentHookFactories: one component per loader, made once at module load (every `lazyPane` call is top-level), so its identity never changes between renders.
+  function Pane(props: P) {
+    const Loaded = ready;
+    if (Loaded) return createElement(Loaded as ComponentType<object>, props as object);
+    return createElement(pending as unknown as ComponentType<object>, props as object);
+  }
+  return {
+    current: Pane,
     retry: async () => {
-      const ready = await imported();
-      pane.current = lazy(async () => ready);
+      await imported();
+    },
+    reset: () => {
+      if (ready) return;
+      inFlight = null;
+      pending = lazy(async () => ({ default: await imported() }));
+    },
+    preload: async () => {
+      await imported();
     },
   };
-  return pane;
 }
 
-const ide = lazyPane(() => import("@/features/ide/IdePane").then((module) => module?.IdePane));
-const usage = lazyPane(() =>
-  import("@/features/usage/UsagePage").then((module) => module?.UsagePage),
+/**
+ * The i18n namespaces each lazy screen needs before its first render. Each
+ * loader awaits its list with the code, so a screen never shows a raw key.
+ * Tests preload from these lists, and `scripts/bundle-report.mjs` checks that
+ * every lazy namespace a screen's static code reads is in its list
+ * (docs/performance.md).
+ */
+export const PANE_NAMESPACES = {
+  ide: ["ide", "dialogs", "composer", "memory", "pullRequests", "issues"],
+  usage: ["usage", "dialogs"],
+  terminal: ["commands"],
+  settings: ["settings", "commands", "dialogs", "library", "memory", "pairing", "usage", "secrets"],
+  threadExtras: ["dialogs"],
+  pullRequests: ["pullRequests", "dialogs"],
+  issues: ["issues", "dialogs"],
+  mcpPage: ["library", "dialogs", "settings"],
+  skillsPage: ["library", "dialogs", "settings"],
+  memory: ["memory", "dialogs", "settings"],
+  pairing: ["pairing", "settings"],
+  addComputer: ["pairing", "settings"],
+  approveComputer: ["pairing", "settings"],
+  welcome: ["welcome", "settings", "dialogs"],
+  rightPanel: ["ide", "preview", "dialogs"],
+  previewPanel: ["preview", "ide"],
+  threadPane: [
+    "composer",
+    "dialogs",
+    "commands",
+    "memory",
+    "usage",
+    "pullRequests",
+    "issues",
+    "ide",
+    "secrets",
+  ],
+  newThreadView: ["composer", "dialogs", "commands"],
+} as const satisfies Record<string, readonly Namespace[]>;
+
+const ide = lazyPane(
+  () => import("@/features/ide/IdePane").then((module) => module?.IdePane),
+  PANE_NAMESPACES.ide,
 );
-const terminal = lazyPane(() =>
-  import("@/features/terminal/TerminalPanel").then((module) => module?.TerminalPanel),
+const usage = lazyPane(
+  () => import("@/features/usage/UsagePage").then((module) => module?.UsagePage),
+  PANE_NAMESPACES.usage,
 );
-const settings = lazyPane<{ section?: string | undefined }>(() =>
-  import("@/components/pages/SettingsPage").then((module) => module?.SettingsPage),
+const terminal = lazyPane(
+  () => import("@/features/terminal/TerminalPanel").then((module) => module?.TerminalPanel),
+  PANE_NAMESPACES.terminal,
 );
-const threadExtras = lazyPane(() =>
-  import("@/features/threads/ThreadExtrasDialogs").then((module) => module?.ThreadExtrasDialogs),
+const settings = lazyPane<{ section?: string | undefined }>(
+  () => import("@/components/pages/SettingsPage").then((module) => module?.SettingsPage),
+  PANE_NAMESPACES.settings,
 );
+const threadExtras = lazyPane(
+  () =>
+    import("@/features/threads/ThreadExtrasDialogs").then((module) => module?.ThreadExtrasDialogs),
+  PANE_NAMESPACES.threadExtras,
+);
+const pullRequests = lazyPane(
+  () => import("@/features/forge/PullRequestsPage").then((module) => module?.PullRequestsPage),
+  PANE_NAMESPACES.pullRequests,
+);
+const issues = lazyPane(
+  () => import("@/features/issues/IssuesPage").then((module) => module?.IssuesPage),
+  PANE_NAMESPACES.issues,
+);
+const mcpPage = lazyPane(
+  () => import("@/features/mcp/McpPage").then((module) => module?.McpPage),
+  PANE_NAMESPACES.mcpPage,
+);
+const skillsPage = lazyPane(
+  () => import("@/features/skills/SkillsPage").then((module) => module?.SkillsPage),
+  PANE_NAMESPACES.skillsPage,
+);
+const memory = lazyPane<{ path: string }>(
+  () => import("@/features/memory/MemoryPage").then((module) => module?.MemoryPage),
+  PANE_NAMESPACES.memory,
+);
+const pairing = lazyPane(
+  () => import("@/components/pages/PairingPage").then((module) => module?.PairingPage),
+  PANE_NAMESPACES.pairing,
+);
+const addComputer = lazyPane(
+  () => import("@/features/remote/AddComputerPage").then((module) => module?.AddComputerPage),
+  PANE_NAMESPACES.addComputer,
+);
+const approveComputer = lazyPane(
+  () =>
+    import("@/features/remote/ApproveComputerPage").then((module) => module?.ApproveComputerPage),
+  PANE_NAMESPACES.approveComputer,
+);
+const welcome = lazyPane(
+  () => import("@/features/welcome/WelcomePage").then((module) => module?.WelcomePage),
+  PANE_NAMESPACES.welcome,
+);
+const rightPanel = lazyPane(
+  () => import("@/components/panel/RightPanel").then((module) => module?.RightPanel),
+  PANE_NAMESPACES.rightPanel,
+);
+const previewPanel = lazyPane(
+  () => import("@/features/preview/PreviewPanel").then((module) => module?.PreviewPanel),
+  PANE_NAMESPACES.previewPanel,
+);
+const threadPane = lazyPane(
+  () => import("@/components/thread/ThreadPane").then((module) => module?.ThreadPane),
+  PANE_NAMESPACES.threadPane,
+);
+const newThreadView = lazyPane(
+  () => import("@/features/newThread/NewThreadView").then((module) => module?.NewThreadView),
+  PANE_NAMESPACES.newThreadView,
+);
+
+export const preloadPanes = {
+  ide: ide.preload,
+  usage: usage.preload,
+  terminal: terminal.preload,
+  settings: settings.preload,
+  pullRequests: pullRequests.preload,
+  issues: issues.preload,
+  mcp: mcpPage.preload,
+  skills: skillsPage.preload,
+  memory: memory.preload,
+  rightPanel: rightPanel.preload,
+  thread: threadPane.preload,
+  newThread: newThreadView.preload,
+};
+
+/**
+ * The element that opened a lazy modal, kept from the moment `open` turns
+ * true until the modal is closed: through the pending frame, an error frame,
+ * Retry and the real dialog. Read during render, before any frame or dialog
+ * takes focus. After a close, if focus was lost (it sits on the body because
+ * the surface that held it went away), it goes back to the opener.
+ */
+export function useModalOpener(open: boolean): RefObject<HTMLElement | null> {
+  const opener = useRef<HTMLElement | null>(null);
+  const wasOpen = useRef(false);
+  if (open && !wasOpen.current && typeof document !== "undefined") {
+    const active = document.activeElement;
+    opener.current = active instanceof HTMLElement && active !== document.body ? active : null;
+  }
+  wasOpen.current = open;
+  useEffect(() => {
+    if (open) return;
+    const timer = returnFocusIfLost(opener.current);
+    return () => window.clearTimeout(timer);
+  }, [open]);
+  return opener;
+}
+
+/**
+ * After a modal closes, puts focus back on `opener` if it was lost: the
+ * surface that held it went away and left it on the body. A real dialog that
+ * opened behind a pending frame recorded the frame, not the opener, as where
+ * focus returns, so this finishes its job. Focus the person moved on purpose
+ * is left alone.
+ */
+export function returnFocusIfLost(opener: HTMLElement | null): number | undefined {
+  if (!opener) return undefined;
+  return window.setTimeout(() => {
+    const active = document.activeElement;
+    if (opener.isConnected && (!active || active === document.body)) {
+      opener.focus({ preventScroll: true });
+    }
+  });
+}
 
 /** Reloads the page; replaced in tests. */
 export const pageReload = { run: () => window.location.reload() };
@@ -104,6 +300,8 @@ type BoundaryProps = {
   failed: (retry: () => void, retrying: boolean) => ReactNode;
   children: (attempt: number) => ReactNode;
   retry: () => Promise<void>;
+  /** Changing this key clears a caught error (e.g. closing and reopening a dialog). */
+  resetKey?: number | undefined;
 };
 type BoundaryState = { error: Error | null; attempt: number; retrying: boolean };
 
@@ -118,6 +316,12 @@ export class PaneLoadBoundary extends Component<BoundaryProps, BoundaryState> {
 
   static getDerivedStateFromError(error: unknown): Partial<BoundaryState> {
     return { error: error instanceof Error ? error : new Error(String(error)) };
+  }
+
+  override componentDidUpdate(prevProps: BoundaryProps): void {
+    if (prevProps.resetKey !== this.props.resetKey && this.state.error) {
+      this.setState((state) => ({ error: null, attempt: state.attempt + 1, retrying: false }));
+    }
   }
 
   override componentDidCatch(error: Error, info: ErrorInfo): void {
@@ -242,12 +446,11 @@ function TerminalArriving() {
 }
 
 export function IdePane() {
-  const { t } = useTranslation("ide");
   return (
     <PaneLoadBoundary
       retry={ide.retry}
       failed={(retry, retrying) => (
-        <main className="q-main" aria-label={t("label")} style={{ flex: 1 }}>
+        <main className="q-main" aria-label="IDE" style={{ flex: 1 }}>
           <LoadFailed retry={retry} retrying={retrying} />
         </main>
       )}
@@ -256,7 +459,7 @@ export function IdePane() {
         <Suspense
           key={attempt}
           fallback={
-            <main className="q-main" aria-label={t("label")} style={{ flex: 1 }}>
+            <main className="q-main" aria-label="IDE" style={{ flex: 1 }}>
               <EditorArriving />
             </main>
           }
@@ -269,12 +472,12 @@ export function IdePane() {
 }
 
 export function UsagePage() {
-  const { t } = useTranslation("usage");
+  const { t } = useTranslation("sidebar");
   return (
     <PaneLoadBoundary
       retry={usage.retry}
       failed={(retry, retrying) => (
-        <main className="q-main" aria-label={t("title")}>
+        <main className="q-main" aria-label={t("footer.usage")}>
           <LoadFailed retry={retry} retrying={retrying} />
         </main>
       )}
@@ -283,7 +486,7 @@ export function UsagePage() {
         <Suspense
           key={attempt}
           fallback={
-            <main className="q-main" aria-label={t("title")}>
+            <main className="q-main" aria-label={t("footer.usage")}>
               <PageArriving />
             </main>
           }
@@ -329,9 +532,9 @@ export function TerminalPanel(props: ComponentProps<typeof terminal.current>) {
 
 /** Settings, any section; its code loads when Settings first opens. */
 export function SettingsPage(props: { section?: string | undefined }) {
-  const { t } = useTranslation("settings");
+  const { t } = useTranslation("sidebar");
   const frame = (body: ReactNode) => (
-    <main className="q-main" aria-label={t("page.label")}>
+    <main className="q-main" aria-label={t("footer.settings")}>
       {body}
     </main>
   );
@@ -362,19 +565,38 @@ export function SettingsPage(props: { section?: string | undefined }) {
  * already shows its title, so the person sees their click land.
  */
 export function ThreadExtrasDialogs() {
+  const { t } = useTranslation(["sidebar", "thread"]);
   const moving = useMovingThread();
   const asking = useSideChatAsk();
+  const opener = useModalOpener(Boolean(moving || asking));
   if (!moving && !asking) return null;
-  const frame = (body: ReactNode) => (
-    <ExtrasDialogFrame moving={moving !== null}>{body}</ExtrasDialogFrame>
-  );
+  const title = moving ? t("sidebar:extras.moveTitle") : t("thread:sideChat.askTitle");
+  const close = () => {
+    closeMoveThread();
+    closeSideChatAsk();
+  };
+  const dismissError = () => {
+    threadExtras.reset();
+    close();
+  };
   return (
     <PaneLoadBoundary
       retry={threadExtras.retry}
-      failed={(retry, retrying) => frame(<LoadFailed retry={retry} retrying={retrying} />)}
+      failed={(retry, retrying) => (
+        <PendingModalFrame title={title} onClose={dismissError} opener={opener}>
+          <ModalLoadFailed retry={retry} retrying={retrying} />
+        </PendingModalFrame>
+      )}
     >
       {(attempt) => (
-        <Suspense key={attempt} fallback={frame(<DialogArriving />)}>
+        <Suspense
+          key={attempt}
+          fallback={
+            <PendingModalFrame title={title} onClose={close} opener={opener}>
+              <DialogArriving />
+            </PendingModalFrame>
+          }
+        >
           <threadExtras.current />
         </Suspense>
       )}
@@ -382,31 +604,300 @@ export function ThreadExtrasDialogs() {
   );
 }
 
-function ExtrasDialogFrame({ moving, children }: { moving: boolean; children: ReactNode }) {
-  const { t } = useTranslation(["sidebar", "thread"]);
+export function ThreadPane(props: ComponentProps<typeof threadPane.current>) {
+  const { t } = useTranslation("thread");
+  const frame = (body: ReactNode) => (
+    <main className="q-main" aria-label={t("pane.loading")}>
+      {body}
+    </main>
+  );
   return (
-    <Dialog
-      open
-      onOpenChange={(next) => {
-        if (next) return;
-        closeMoveThread();
-        closeSideChatAsk();
-      }}
+    <ThreadLoadClockProvider>
+      <PaneLoadBoundary
+        retry={threadPane.retry}
+        failed={(retry, retrying) => frame(<LoadFailed retry={retry} retrying={retrying} />)}
+      >
+        {(attempt) => (
+          <Suspense
+            key={attempt}
+            fallback={frame(
+              <ThreadLoadingSkeleton key={props.threadId} threadId={props.threadId} />,
+            )}
+          >
+            <threadPane.current {...props} />
+          </Suspense>
+        )}
+      </PaneLoadBoundary>
+    </ThreadLoadClockProvider>
+  );
+}
+
+/** Matches the home draft's hero heading and composer footprint so opening a draft never flashes blank. */
+function NewThreadArriving() {
+  const { t } = useTranslation(["shell", "common"]);
+  return (
+    <div className="q-center-empty">
+      <div className="flex w-full max-w-[680px] flex-col items-center gap-6 px-4 pb-[10vh]">
+        <h1 className="q-hero-title text-balance text-center">{t("shell:start.chatTitle")}</h1>
+        <LoadingState
+          label={t("common:loading")}
+          className="w-full"
+          bodyClassName="flex w-full flex-col gap-3"
+        >
+          <Skeleton shape="block" width="100%" height={116} style={{ borderRadius: 16 }} />
+          <div className="flex items-center justify-between gap-2 px-1">
+            <div className="flex gap-2">
+              <Skeleton shape="block" width={92} height={24} style={{ borderRadius: 8 }} />
+              <Skeleton shape="block" width={76} height={24} style={{ borderRadius: 8 }} />
+            </div>
+            <Skeleton shape="block" width={64} height={28} style={{ borderRadius: 8 }} />
+          </div>
+        </LoadingState>
+      </div>
+    </div>
+  );
+}
+
+export function NewThreadView() {
+  const { t } = useTranslation("sidebar");
+  return (
+    <LazyMainPage
+      pane={newThreadView}
+      props={{}}
+      label={t("newThread")}
+      skeleton={<NewThreadArriving />}
+    />
+  );
+}
+
+/** The right panel arriving: its tab strip and a list of rows. */
+function RightPanelArriving() {
+  const { t } = useTranslation("common");
+  return (
+    <LoadingState
+      label={t("loading")}
+      className="flex min-h-0 flex-1 flex-col"
+      bodyClassName="flex flex-col gap-3 p-4"
     >
-      <DialogContent size="sm">
-        <DialogHeader>
-          <DialogTitle>
-            {moving ? t("sidebar:extras.moveTitle") : t("thread:sideChat.askTitle")}
-          </DialogTitle>
-        </DialogHeader>
-        <DialogBody className="gap-3">{children}</DialogBody>
-      </DialogContent>
-    </Dialog>
+      <div className="flex gap-3">
+        <Skeleton width={56} height={12} />
+        <Skeleton width={44} height={12} />
+        <Skeleton width={52} height={12} />
+      </div>
+      {["72%", "58%", "84%", "64%"].map((width) => (
+        <Skeleton key={width} width={width} height={10} />
+      ))}
+    </LoadingState>
+  );
+}
+
+/** A list page arriving: its heading and a few rows. */
+function ListPageArriving() {
+  const { t } = useTranslation("common");
+  return (
+    <LoadingState label={t("loading")} className="q-page" bodyClassName="q-wrap">
+      <div className="flex flex-col gap-3">
+        <Skeleton width={140} height={16} />
+        {["a", "b", "c", "d"].map((key) => (
+          <Skeleton key={key} shape="block" width="100%" height={48} />
+        ))}
+      </div>
+    </LoadingState>
+  );
+}
+
+/** A full-area lazy page using a consistent main landmark, skeleton and Retry. */
+function LazyMainPage<P extends object>({
+  pane,
+  props,
+  label,
+  skeleton,
+}: {
+  pane: LazyPane<P>;
+  props: P;
+  label: string;
+  skeleton: ReactNode;
+}) {
+  const frame = (body: ReactNode) => (
+    <main className="q-main" aria-label={label}>
+      {body}
+    </main>
+  );
+  return (
+    <PaneLoadBoundary
+      retry={pane.retry}
+      failed={(retry, retrying) => frame(<LoadFailed retry={retry} retrying={retrying} />)}
+    >
+      {(attempt) => (
+        <Suspense key={attempt} fallback={frame(skeleton)}>
+          <pane.current {...props} />
+        </Suspense>
+      )}
+    </PaneLoadBoundary>
+  );
+}
+
+export function PullRequestsPage() {
+  const { t } = useTranslation("sidebar");
+  return (
+    <LazyMainPage
+      pane={pullRequests}
+      props={{}}
+      label={t("footer.pr")}
+      skeleton={<ListPageArriving />}
+    />
+  );
+}
+
+export function IssuesPage() {
+  const { t } = useTranslation("sidebar");
+  return (
+    <LazyMainPage
+      pane={issues}
+      props={{}}
+      label={t("footer.issues")}
+      skeleton={<ListPageArriving />}
+    />
+  );
+}
+
+export function LibraryPage({ path }: { path?: string }) {
+  const { t } = useTranslation("sidebar");
+  const skillsPath = path?.replace(/\/+$/, "").endsWith("/skills") ?? false;
+  return (
+    <LazyMainPage
+      pane={skillsPath ? skillsPage : mcpPage}
+      props={{}}
+      label={t("footer.settings")}
+      skeleton={
+        <div className="q-page">
+          <FormArriving />
+        </div>
+      }
+    />
+  );
+}
+
+export function MemoryPage({ path }: { path: string }) {
+  const { t } = useTranslation("sidebar");
+  return (
+    <LazyMainPage
+      pane={memory}
+      props={{ path }}
+      label={t("footer.memory")}
+      skeleton={<ListPageArriving />}
+    />
+  );
+}
+
+export function PairingPage() {
+  const { t } = useTranslation("sidebar");
+  return (
+    <LazyMainPage
+      pane={pairing}
+      props={{}}
+      label={t("hosts.title")}
+      skeleton={
+        <div className="q-page">
+          <FormArriving />
+        </div>
+      }
+    />
+  );
+}
+
+export function AddComputerPage() {
+  const { t } = useTranslation("sidebar");
+  return (
+    <LazyMainPage
+      pane={addComputer}
+      props={{}}
+      label={t("hosts.title")}
+      skeleton={
+        <div className="q-page">
+          <FormArriving />
+        </div>
+      }
+    />
+  );
+}
+
+export function ApproveComputerPage() {
+  const { t } = useTranslation("sidebar");
+  return (
+    <LazyMainPage
+      pane={approveComputer}
+      props={{}}
+      label={t("hosts.title")}
+      skeleton={
+        <div className="q-page">
+          <FormArriving />
+        </div>
+      }
+    />
+  );
+}
+
+export function WelcomePage() {
+  const { t } = useTranslation("common");
+  return (
+    <LazyMainPage
+      pane={welcome}
+      props={{}}
+      label={t("loading")}
+      skeleton={
+        <div className="q-page">
+          <FormArriving />
+        </div>
+      }
+    />
+  );
+}
+
+export function RightPanel(props: ComponentProps<typeof rightPanel.current>) {
+  const { t } = useTranslation("thread");
+  const frame = (body: ReactNode) => (
+    <aside className="q-rp" aria-label={t("panel.label")}>
+      {body}
+    </aside>
+  );
+  return (
+    <PaneLoadBoundary
+      retry={rightPanel.retry}
+      failed={(retry, retrying) => frame(<LoadFailed retry={retry} retrying={retrying} />)}
+    >
+      {(attempt) => (
+        <Suspense key={attempt} fallback={frame(<RightPanelArriving />)}>
+          <rightPanel.current {...props} />
+        </Suspense>
+      )}
+    </PaneLoadBoundary>
+  );
+}
+
+export function PreviewPanel(props: ComponentProps<typeof previewPanel.current>) {
+  const { t } = useTranslation("thread");
+  const frame = (body: ReactNode) => (
+    <main className="q-main" aria-label={t("panel.preview")}>
+      {body}
+    </main>
+  );
+  return (
+    <PaneLoadBoundary
+      retry={previewPanel.retry}
+      failed={(retry, retrying) => frame(<LoadFailed retry={retry} retrying={retrying} />)}
+    >
+      {(attempt) => (
+        <Suspense key={attempt} fallback={frame(<PageArriving />)}>
+          <previewPanel.current {...props} />
+        </Suspense>
+      )}
+    </PaneLoadBoundary>
   );
 }
 
 /** A dialog's form arriving: a field and a line of help. */
-function DialogArriving() {
+export function DialogArriving() {
   const { t } = useTranslation("common");
   return (
     <LoadingState label={t("loading")} bodyClassName="flex flex-col gap-3">

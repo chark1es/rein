@@ -1,8 +1,8 @@
 // @vitest-environment jsdom
+
 import { act, useState } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-
 import type {
   FsBranchList,
   FsDiff,
@@ -15,6 +15,7 @@ import type {
   ThreadId,
   TurnId,
 } from "@/gen";
+import { ensureNamespaces } from "@/lib/i18n";
 
 import {
   type IdeSession,
@@ -23,6 +24,8 @@ import {
   type WorkspaceOption,
 } from "./useIdeSession";
 import { IDE_WORKSPACES_FULL } from "./workspaceCache";
+
+await ensureNamespaces(["ide"]);
 
 type Request = { type: string; path?: string; against?: FsDiff["against"] };
 

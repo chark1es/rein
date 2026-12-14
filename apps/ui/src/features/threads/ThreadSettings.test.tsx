@@ -2,8 +2,8 @@
 
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-
 import type { ThreadLifecycleSettings } from "@/gen";
+import { ensureNamespaces } from "@/lib/i18n";
 
 const mock = vi.hoisted(() => ({
   request: vi.fn(),
@@ -41,6 +41,8 @@ import {
   SidebarThreadSettings,
   SuggestionSettings,
 } from "./ThreadSettings";
+
+await ensureNamespaces(["settings"]);
 
 let stored: ThreadLifecycleSettings;
 

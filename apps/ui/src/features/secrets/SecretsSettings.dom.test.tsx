@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 
 import type { ClientRequest, SecretsStatus } from "@/gen";
 
@@ -33,7 +33,12 @@ vi.mock("@/lib/store/appStore", async (importOriginal) => {
   };
 });
 
-import { SecretsSettingsPage } from "./settingsPage";
+import { ensureNamespaces } from "@/lib/i18n";
+import { SecretsSettings } from "./SecretsSettings";
+
+beforeAll(async () => {
+  await ensureNamespaces(["secrets"]);
+});
 
 afterEach(() => {
   cleanup();
@@ -52,7 +57,7 @@ describe("Settings → Secrets (ADR-151)", () => {
       },
       delivered_files: 2,
     };
-    render(<SecretsSettingsPage />);
+    render(<SecretsSettings />);
     expect(
       await screen.findByText("Signed in to my.1password.com", {}, { timeout: 5000 }),
     ).toBeTruthy();
@@ -83,7 +88,7 @@ describe("Settings → Secrets (ADR-151)", () => {
       },
       delivered_files: 0,
     };
-    render(<SecretsSettingsPage />);
+    render(<SecretsSettings />);
     expect(await screen.findByText("Not installed", {}, { timeout: 5000 })).toBeTruthy();
     expect(screen.getByRole("button", { name: "Install the 1Password CLI" })).toBeTruthy();
     expect(screen.queryByText(/Signed in/)).toBeNull();

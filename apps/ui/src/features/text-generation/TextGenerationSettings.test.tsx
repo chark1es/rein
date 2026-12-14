@@ -3,6 +3,7 @@
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { useState } from "react";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { ensureNamespaces } from "@/lib/i18n";
 
 const mocks = vi.hoisted(() => ({
   request: vi.fn(),
@@ -32,6 +33,8 @@ vi.mock("@/features/harnesses/harnessStore", () => ({
 import type { TitleModelMode } from "@/gen";
 import { AddGenerator, ModePicker, ThreadSettings } from "./TextGenerationSettings";
 import { resetTextGenerationForTests } from "./textGenerationStore";
+
+await ensureNamespaces(["settings"]);
 
 // Radix's dropdown expects these pointer-capture APIs, which jsdom lacks.
 beforeAll(() => {

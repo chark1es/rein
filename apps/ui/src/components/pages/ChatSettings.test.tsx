@@ -2,7 +2,6 @@
 
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-
 import { readPromptInstructions, readPromptModel } from "@/features/text-generation/promptModel";
 import { resetTextGenerationForTests } from "@/features/text-generation/textGenerationStore";
 import {
@@ -11,9 +10,20 @@ import {
   setFollowUpBehavior,
   setMultilineEnter,
 } from "@/lib/chatSettings";
+import { ensureNamespaces } from "@/lib/i18n";
 import { setToolCallMode, toolCallMode } from "@/lib/toolCallMode";
 
 import { SettingsPage } from "./SettingsPage";
+
+await ensureNamespaces([
+  "commands",
+  "composer",
+  "dialogs",
+  "issues",
+  "memory",
+  "pullRequests",
+  "settings",
+]);
 
 beforeEach(() => {
   window.localStorage.clear();

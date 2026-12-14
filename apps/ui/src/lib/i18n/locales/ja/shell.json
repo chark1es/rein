@@ -18,7 +18,8 @@
     "stillStarting": "{{host}} でまだ開始中です。",
     "stillStartingHint": "ブランチの取得には数分かかることがあります。準備ができるとスレッドがここで開きます。もう一度開始する必要はありません。",
     "stillStartingOfflineHint": "開始中に接続が切れました。再接続すると rein がサーバーにもう一度確認します。もう一度開始する必要はありません。",
-    "goHome": "スタートに戻る"
+    "goHome": "スタートに戻る",
+    "chatTitle": "何に取り組みましょうか？"
   },
   "phoneIde": {
     "title": "IDE はデスクトップ向けの表示です。",
@@ -52,7 +53,9 @@
     "autoSettle": "{{host}} でスレッドの自動整理を変更できませんでした。",
     "reorder": "{{host}} でスレッドの位置を戻せませんでした。",
     "continue": "{{host}} でスレッドを続行できませんでした。",
-    "continueAfterRestart": "{{host}} で「再起動後に続行」を変更できませんでした。"
+    "continueAfterRestart": "{{host}} で「再起動後に続行」を変更できませんでした。",
+    "snoozeSettingsFailed": "スヌーズの選択肢は変更されませんでした",
+    "autoSettleSettingsFailed": "自動整理のルールを変更できませんでした"
   },
   "approval": {
     "approveFailed": "{{host}} に承認を送信できませんでした。",
@@ -69,7 +72,8 @@
     "handoff": "新しいセッションが、残した会話から続けます。",
     "leftAlone": "無視されたファイルはそのままです: {{files}}。",
     "failed": "{{title}} を巻き戻せませんでした。",
-    "failedUntitled": "スレッドを巻き戻せませんでした。"
+    "failedUntitled": "スレッドを巻き戻せませんでした。",
+    "ignoredMore_other": "ほか {{count, number}} 件"
   },
   "fork": {
     "failed": "そのターンからフォークできませんでした。"
@@ -95,7 +99,9 @@
     "checkServer": "サーバーの状態と引数を確認してください。",
     "approvalsFailed": "共有ツールの承認を読み込めませんでした。",
     "answerFailed": "その承認に応答できませんでした。",
-    "callBlocked": "呼び出しはブロックされたままです。"
+    "callBlocked": "呼び出しはブロックされたままです。",
+    "syncResolveFailed": "競合を解決できませんでした",
+    "syncConfirmFailed": "コンピューターを確認できませんでした"
   },
   "skills": {
     "addFailed": "そのスキルを追加できませんでした。",
@@ -510,5 +516,142 @@
       "unsupportedVersion1": "{{name}} とこのデバイスの rein を更新し、同じバージョンにしてください。"
     },
     "yourComputer": "コンピューター"
+  },
+  "deviceAutoName": {
+    "browser": "ブラウザー",
+    "browserOn": "{{system}} の {{browser}}",
+    "androidPhone": "Android スマートフォン",
+    "windowsPc": "Windows PC",
+    "computer": "コンピューター"
+  },
+  "deviceApproval": {
+    "region": "アカウントの新しいデバイス",
+    "unnamed": "新しいデバイス",
+    "waitingTitle": "承認待ち",
+    "waitingBody": "アカウント {{account}} では新しいデバイスの承認が必要です。すでにサインインしているデバイスで rein を開き、このデバイスを承認してください。このコードが表示されているか確認してください:",
+    "expires": "あと {{time}} で期限切れ",
+    "cancel": "キャンセルしてサインアウト",
+    "waitingRow": "{{name}} がアカウントへの参加を求めています。コード {{code}}（残り {{time}}）。",
+    "signedInRow": "{{name}} がアカウントにサインインしました。",
+    "approve": "承認",
+    "remove": "削除",
+    "itsMe": "自分です"
+  },
+  "localMachine": {
+    "disconnect": "接続を切る",
+    "disconnectFrom": "{{name}} との接続を切る",
+    "useLocal": "ローカルを使う",
+    "useThis": "このマシンを使う",
+    "useLocalLabel": "ローカルを使う — {{name}} との接続を切る",
+    "useThisLabel": "このマシンを使う — {{name}} との接続を切る",
+    "mobileTitle": "{{name}} との接続を切ります。別のマシンを選ぶまで、このアプリはオフラインのままです。",
+    "desktopTitle": "{{name}} との接続を切り、このマシンのデーモンを使います"
+  },
+  "remoteErrors": {
+    "connect": {
+      "callbackState": "サインインのコールバックに state がありません。",
+      "denied": "サインインが拒否されました。",
+      "deviceRemoved": "このデバイスはアカウントから削除されました。使うにはもう一度サインインしてください。",
+      "expired": "コードの有効期限が切れました。",
+      "noSignInWindow": "このアプリではサインイン用のウィンドウを開けません。",
+      "revokedDuringSignIn": "サインイン中にこのデバイスがアカウントから削除されました。新しいキーに切り替えたので、もう一度サインインしてください。",
+      "status": "rein-connect が {{status}} を返しました。",
+      "sessionEnded": "rein-connect のセッションが終了しました。コンピューターにアクセスするには、もう一度サインインしてください。",
+      "signInNotSaved": "このデバイスにサインイン情報を保存できませんでした。rein を再起動するとサインアウトされる可能性があります。"
+    },
+    "removeDeviceRefused": "この rein-connect は古いため、ここからデバイスを管理できません。コンピューターの rein アプリを使うか、rein-connect を更新してください。",
+    "deleteSignedOut": "このデバイスはサインインしていません。もう一度サインインしてからアカウントを削除してください。",
+    "cantReach": "{{target}} に接続できません。",
+    "renameSignedOut": "接続していないコンピューターの名前を変更するには、rein-connect にサインインしてください。",
+    "librarySyncNotConfirmed": "rein-connect が変更を確認しなかったため、何も変更されていません。"
+  },
+  "remoteToasts": {
+    "pairingFailed": "ペアリングを作成できませんでした。",
+    "renameFailed": "デバイスの名前を変更できませんでした。",
+    "revoked": "デバイスを取り消しました。次のリクエストから失敗します。",
+    "revokeFailed": "デバイスを取り消せませんでした。",
+    "approved": "デバイスを承認しました。",
+    "approveFailed": "デバイスを承認できませんでした。",
+    "settingFailed": "設定を変更できませんでした。",
+    "accountDeleted": "rein アカウントを削除しました。",
+    "paired": "{{name}} とペアリングしました。",
+    "hostEnableFailed": "{{name}} を有効にできませんでした。",
+    "hostDisableFailed": "{{name}} を無効にできませんでした。"
+  },
+  "pairingErrors": {
+    "notPairingLink": "その QR コードは rein のペアリングリンクではありません。",
+    "expired": "そのペアリングコードは期限切れです。ホストで新しいコードを生成してください。",
+    "signInToScan": "先に rein-connect にサインインしてから、ペアリングコードをもう一度スキャンしてください。",
+    "signInToScanWeb": "先に rein-connect にサインインしてから、ペアリングリンクをもう一度開いてください。",
+    "signInToType": "先に rein-connect にサインインしてから、コードをもう一度入力してください。",
+    "otherConnect": "このコードは {{url}} のものです。サインアウトして、先にそちらでサインインしてください。",
+    "otherRelayApp": "このリンクは別の rein-connect リレーのものです。この Web アプリは配信元のリレーにのみサインインするため、代わりに {{url}} を開いてください。",
+    "claimFailed": "ペアリングを完了できませんでした。",
+    "notApproved": "{{name}} はまだこのデバイスを承認していません。{{name}} で「設定 → デバイス」を開き、同じコードを確認してから、もう一度お試しください。",
+    "codesDiffer": "コードが一致しなかったため、このデバイスは取り消されました。信頼できるネットワークからもう一度ペアリングしてください。",
+    "missingDaemonOrToken": "このペアリングリンクにはデーモンのアドレスまたはトークンがありません。ホストからリンク全体をもう一度コピーしてください。"
+  },
+  "pairingLinkErrors": {
+    "linkFailed": "そのリンクは使用できませんでした",
+    "notPairingLink": "rein のペアリングリンクまたはコードではありません。",
+    "daemonLinkDevOnly": "デーモンのリンクはデバッグビルドでのみ使えます。rein-connect か reind pair --direct のリンクを使ってください。",
+    "badDirectLink": "このペアリングリンクは不完全か破損しています。コンピューターで reind pair --direct をもう一度実行し、新しいリンクをスキャンまたはコピーしてください。",
+    "directLinkInsecure": "Web アプリではこのリンクを開けません。暗号化せずに（ws://）コンピューターへ直接接続するリンクですが、Web アプリは暗号化された接続しか開きません。代わりにそのコンピューターでこのアカウントの rein-connect にサインインすると、ここに自動で表示されます。",
+    "badDirectLinkHosted": "このペアリングリンクは不完全か破損しています。代わりにコンピューターでこのアカウントの rein-connect にサインインすると、ここに自動で表示されます。",
+    "daemonLinkHosted": "デーモンリンクはデバッグビルドでのみ使えます。代わりにコンピューターでこのアカウントの rein-connect にサインインしてください。",
+    "enterUrl": "デーモンの URL を入力してください。",
+    "badScheme": "デーモンの URL は ws:// または wss:// にしてください（http/https も使えます）。"
+  },
+  "appearanceReset": {
+    "title": "外観をリセットしました",
+    "body": "Quiet に戻し、カスタム CSS をオフにしました。自分のテーマと CSS は残っています。"
+  },
+  "machineColors": {
+    "offline": "このコンピューターは接続されていません。"
+  },
+  "composerToasts": {
+    "unrecorded": {
+      "title": "配信されましたが、このスレッドに記録できませんでした。",
+      "description": "{{host}} はメッセージを受け取りましたが、トランスクリプトの行がありません。",
+      "descriptionAnyHost": "ホストはメッセージを受け取りましたが、トランスクリプトの行がありません。"
+    },
+    "unclear": {
+      "title": "配信されたかどうか不明です。",
+      "draft": "{{message}} 下書きは、キューの行が表示されるまでコンポーザーに残り、その後消去されます。",
+      "queue": "{{message}} 再試行する前にターンを確認してください。"
+    },
+    "sendFailed": {
+      "title": "{{host}} に返信を送信できませんでした。",
+      "titleAnyHost": "ホストに返信を送信できませんでした。",
+      "description": "{{message}} 下書きはコンポーザーに残っています。",
+      "kept": "{{message}} スレッドに「未送信」として残るので、再試行できます。"
+    },
+    "notSent": {
+      "title": "返信が送信されませんでした。",
+      "description": "{{host}} に 2 分間接続できませんでした。返信はスレッドに「未送信」として残るので、再試行できます。",
+      "descriptionAnyHost": "ホストに 2 分間接続できませんでした。返信はスレッドに「未送信」として残るので、再試行できます。"
+    },
+    "outboxFull": "このスレッドでは、送信を待っている返信が多すぎます。下書きはコンポーザーに残っています。",
+    "outboxFullRetry": "このスレッドでは、送信を待っている返信が多すぎます。この返信はここに残ります。それらが送信されてから再試行してください。",
+    "queueFailed": {
+      "edit": "キュー内のメッセージを編集できませんでした。",
+      "remove": "キュー内のメッセージを削除できませんでした。",
+      "move": "キュー内のメッセージを移動できませんでした。",
+      "send": "キュー内のメッセージを送信できませんでした。",
+      "steer": "キュー内のメッセージをステアできませんでした。"
+    }
+  },
+  "glance": {
+    "title": "エージェント",
+    "needsYou_other": "{{count, number}} 件が対応待ち",
+    "working_other": "{{count, number}} 件が実行中",
+    "empty": "実行中のエージェントはありません",
+    "stale": "rein を開いて更新",
+    "untitled": "無題のスレッド",
+    "state": {
+      "approval": "承認待ち",
+      "attention": "対応待ち",
+      "working": "実行中"
+    }
   }
 }

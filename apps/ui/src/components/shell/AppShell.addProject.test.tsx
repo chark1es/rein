@@ -184,8 +184,8 @@ describe("Add project across the phone breakpoint (ADR-134)", () => {
   it("keeps an unanswered add's view and takes its reply in the same opening", async () => {
     daemon.hold.add("add_project");
     render(<AppShell />);
-    expect(picker()).not.toBeNull();
     const add = await screen.findByRole("button", { name: /^Add/ });
+    expect(picker()).not.toBeNull();
     await waitFor(() => expect((add as HTMLButtonElement).disabled).toBe(false));
     fireEvent.click(add);
     await screen.findByRole("button", { name: "Adding…" });

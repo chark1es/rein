@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 
 import type { ClientRequest, SecretRequest } from "@/gen";
 import type { SecretRequestItem } from "@/lib/store/projection";
@@ -25,8 +25,13 @@ vi.mock("@/lib/store/appStore", async (importOriginal) => {
   };
 });
 
+import { ensureNamespaces } from "@/lib/i18n";
 import { getState } from "@/lib/store/appStore";
-import { SecretCardItem } from "./lazy";
+import { SecretCard } from "./SecretCard";
+
+beforeAll(async () => {
+  await ensureNamespaces(["secrets"]);
+});
 
 function item(
   overrides: Partial<SecretRequest> = {},
@@ -56,7 +61,7 @@ afterEach(() => {
 
 describe("SecretCard (ADR-151)", () => {
   it("masks the value, saves it in one request and keeps it out of the store", async () => {
-    render(<SecretCardItem item={item()} threadId="th_1" />);
+    render(<SecretCard item={item()} threadId="th_1" />);
     const input = (await screen.findByLabelText(
       "Deploy token",
       { selector: "input" },
@@ -89,7 +94,7 @@ describe("SecretCard (ADR-151)", () => {
 
   it("labels each value of a multi-field card and shows a plain field as text", async () => {
     render(
-      <SecretCardItem
+      <SecretCard
         item={item(
           {
             fields: [
@@ -126,14 +131,14 @@ describe("SecretCard (ADR-151)", () => {
       message: "this secret request is no longer waiting",
       hint: "Ask the agent to request it again if it still needs it.",
     });
-    render(<SecretCardItem item={item()} threadId="th_1" />);
+    render(<SecretCard item={item()} threadId="th_1" />);
     fireEvent.click(await screen.findByRole("button", { name: "Decline" }, { timeout: 5000 }));
     await waitFor(() => expect(sent.requests[0]).toMatchObject({ answer: { type: "decline" } }));
     expect((await screen.findByRole("alert")).textContent).toContain("no longer waiting");
   });
 
   it("is one quiet line once it ended", async () => {
-    render(<SecretCardItem item={item({}, "timed_out")} threadId="th_1" />);
+    render(<SecretCard item={item({}, "timed_out")} threadId="th_1" />);
     expect(await screen.findByText("No answer in time", {}, { timeout: 5000 })).toBeTruthy();
     expect(screen.getByText("Deploy token")).toBeTruthy();
     expect(screen.queryByRole("textbox")).toBeNull();

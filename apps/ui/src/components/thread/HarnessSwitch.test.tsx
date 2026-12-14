@@ -5,9 +5,12 @@ import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vite
 import { CommandPalette } from "@/components/dialogs/CommandPalette";
 import { resetModelStoreForTests } from "@/features/models/modelStore";
 import type { HarnessModelCatalog, ThreadSummary } from "@/gen";
+import { ensureNamespaces } from "@/lib/i18n";
 import type { SwitchHarnessResult } from "@/lib/store/appStore";
 import { installPopupStubs } from "@/test/popups";
 import { HarnessSwitch, HarnessSwitchCommand } from "./HarnessSwitch";
+
+await ensureNamespaces(["commands", "composer", "dialogs", "settings"]);
 
 const mock = vi.hoisted(() => ({
   switchThreadHarness: vi.fn(async (): Promise<SwitchHarnessResult> => ({ ok: true, dropped: [] })),

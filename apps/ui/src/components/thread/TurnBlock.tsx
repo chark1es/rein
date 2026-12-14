@@ -17,7 +17,7 @@ import { AgentGlyph } from "@/components/agent/AgentGlyph";
 import { Menu, MenuContent, MenuItem, MenuTrigger } from "@/components/ui/menu";
 import { MessageAttachments } from "@/features/attachments/MessageAttachments";
 import { ChangeSetCard } from "@/features/changes/ChangeSetCard";
-import { SecretCardItem } from "@/features/secrets/lazy";
+import { SecretCard } from "@/features/secrets/SecretCard";
 import { useRevealedTool } from "@/features/threadFind/store";
 import type { PlanStep, ThreadSummary } from "@/gen";
 import { useSmoothText } from "@/hooks/use-smooth-text";
@@ -356,7 +356,7 @@ function Item({
     case "thread_moved":
       return <ThreadMovedLine item={item} />;
     case "secret_request":
-      return <SecretCardItem item={item} threadId={threadId} />;
+      return <SecretCard item={item} threadId={threadId} />;
   }
 }
 
