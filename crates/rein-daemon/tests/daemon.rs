@@ -8382,7 +8382,10 @@ async fn project_config_is_scoped_to_served_folders_and_runs_only_once_approved(
         other => panic!("unexpected {other:?}"),
     };
     assert!(view.present);
-    assert_eq!(view.trust, Some(rein_protocol::ProjectConfigTrust::Untrusted));
+    assert_eq!(
+        view.trust,
+        Some(rein_protocol::ProjectConfigTrust::Untrusted)
+    );
     assert_eq!(view.warnings.len(), 1, "the unknown field is reported");
     let hash = view.hash.clone().expect("hash");
 
