@@ -4357,17 +4357,15 @@ mod tests {
         let reply = |text: Option<String>| -> ServerFrame {
             serde_json::from_str(&text.expect("a reply")).expect("server frame")
         };
+        // Noise sessions are private too; they also need a paired device's
+        // scopes, which other tests cover.
+        assert!(SessionOrigin::secure([3; 32]).private_channel);
+        assert!(SessionOrigin::relay(None, Some([4; 32])).private_channel);
         let origins = [
             ("plain loopback", SessionOrigin::local(), false),
             (
                 "desktop loopback",
                 SessionOrigin::local_authenticated(),
-                true,
-            ),
-            ("direct Noise", SessionOrigin::secure([3; 32]), true),
-            (
-                "relayed Noise",
-                SessionOrigin::relay(None, Some([4; 32])),
                 true,
             ),
         ];

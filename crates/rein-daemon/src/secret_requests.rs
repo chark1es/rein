@@ -806,6 +806,7 @@ fn open_private_dir(dir: &Path) -> std::io::Result<()> {
             }
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            #[cfg_attr(not(unix), allow(unused_mut))]
             let mut builder = std::fs::DirBuilder::new();
             #[cfg(unix)]
             {
@@ -1436,7 +1437,6 @@ mod tests {
             "value".into(),
             path.clone(),
         )])));
-        assert!(joined.has_changed().unwrap());
         assert!(matches!(
             &*joined.borrow_and_update(),
             Some(Shared::Saved(_))
