@@ -69,6 +69,7 @@ import type { LinearIssueSummary } from "./LinearIssueSummary";
 import type { LinearProjectTeam } from "./LinearProjectTeam";
 import type { LinearTeam } from "./LinearTeam";
 import type { LocalServersView } from "./LocalServersView";
+import type { MachineAppearance } from "./MachineAppearance";
 import type { McpImportPreview } from "./McpImportPreview";
 import type { McpServerView } from "./McpServerView";
 import type { McpShareApproval } from "./McpShareApproval";
@@ -341,7 +342,17 @@ daemon_boot_id?: string,
  * daemon omits it (`false`); a client then says the computer needs an
  * update instead of sending a request it cannot parse.
  */
-local_servers?: boolean, } | { "type": "host_update", 
+local_servers?: boolean, 
+/**
+ * Whether this daemon stores a computer colour and answers
+ * [`crate::ClientRequest::SetMachineAppearance`] (ADR-150). An older
+ * daemon omits it, and clients say to update it to pick a colour.
+ */
+machine_appearance?: boolean, 
+/**
+ * This computer's look (ADR-150); default from an older daemon.
+ */
+appearance?: MachineAppearance, } | { "type": "host_update", 
 /**
  * Why the request was refused; absent when it was accepted.
  */
@@ -492,7 +503,11 @@ prompt: RewoundPrompt, } | { "type": "rewind_plan",
 /**
  * The planned method and whether file restore is available.
  */
-plan: RewindPlan, } | { "type": "git_settings", 
+plan: RewindPlan, } | { "type": "machine_appearance", 
+/**
+ * What is saved now.
+ */
+appearance: MachineAppearance, } | { "type": "git_settings", 
 /**
  * The saved settings.
  */

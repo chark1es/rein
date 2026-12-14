@@ -24,6 +24,7 @@ import type { HostId } from "./HostId";
 import type { IssueScope } from "./IssueScope";
 import type { LinearProjectTeam } from "./LinearProjectTeam";
 import type { LocalServersRequest } from "./LocalServersRequest";
+import type { MachineAppearance } from "./MachineAppearance";
 import type { McpRequest } from "./McpRequest";
 import type { McpServerInput } from "./McpServerInput";
 import type { MemoryRequest } from "./MemoryRequest";
@@ -2335,4 +2336,8 @@ host: HostId, } | { "type": "local_servers",
 /**
  * The operation.
  */
-request: LocalServersRequest, };
+request: LocalServersRequest, } | { "type": "set_machine_appearance", 
+/**
+ * The new look.
+ */
+appearance: MachineAppearance, };

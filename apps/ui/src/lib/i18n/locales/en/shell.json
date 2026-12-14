@@ -394,6 +394,10 @@
     "localServersUnsupported": {
       "message": "This computer can't list dev servers yet.",
       "hint": "Update rein on that computer to open the servers its threads start."
+    },
+    "machineAppearanceUnsupported": {
+      "message": "This computer can't keep a color yet.",
+      "hint": "Update rein on that computer, then pick its color again."
     }
   },
   "notifications": {

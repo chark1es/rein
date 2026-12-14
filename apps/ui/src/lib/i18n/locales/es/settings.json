@@ -108,7 +108,7 @@
   },
   "appearance": {
     "title": "Apariencia",
-    "lead": "rein sigue al sistema de forma predeterminada. El tema se aplica a este dispositivo.",
+    "lead": "rein sigue la configuración del sistema de forma predeterminada. Los temas y el CSS personalizado se aplican a este dispositivo; los colores de cada equipo se guardan en ese equipo.",
     "theme": "Tema",
     "colorScheme": "Esquema de color",
     "followsSystem": "Sigue la configuración del sistema",
@@ -126,7 +126,114 @@
     "interfaceLanguage": "Idioma de la interfaz",
     "languageSystem": "Sistema",
     "languageFollowsSystem": "Sigue al sistema: {{language}}",
-    "languageThisDevice": "Se aplica a este dispositivo"
+    "languageThisDevice": "Se aplica a este dispositivo",
+    "resetToast": {
+      "title": "Apariencia restablecida",
+      "body": "Vuelve Quiet y el CSS personalizado está desactivado. Tu tema y tu CSS se conservan."
+    },
+    "themes": {
+      "label": "Paleta",
+      "create": "Crear tema",
+      "about": {
+        "quiet": "El predeterminado: grafito frío, ajustado para claro y oscuro.",
+        "paper": "Papel y carbón más cálidos.",
+        "contrast": "Texto más oscuro, líneas más marcadas y metadatos más claros.",
+        "graphite": "Grises neutros, con un oscuro más profundo para pantallas OLED.",
+        "custom": "Tus propios colores. rein mantiene legible cada color de texto."
+      },
+      "names": {
+        "quiet": "Quiet",
+        "paper": "Papel",
+        "contrast": "Alto contraste",
+        "graphite": "Grafito",
+        "custom": "Mi tema"
+      }
+    },
+    "safeMode": {
+      "on": "Modo seguro: tu tema y tu CSS personalizado están desactivados en esta ventana. Abre rein sin ?safe-mode para recuperarlos."
+    },
+    "editor": {
+      "title": "Tu tema",
+      "lead": "Elige cuatro colores para cada modo. rein calcula el resto y ajusta los metadatos, los enlaces y los colores de estado para que sigan siendo legibles.",
+      "name": "Nombre",
+      "mode": "Modo que editar",
+      "seeds": {
+        "page": "Página",
+        "sidebar": "Barra lateral",
+        "text": "Texto",
+        "accent": "Acento"
+      },
+      "hexLabel": "{{name}} en hexadecimal",
+      "preview": {
+        "thread": "Arreglar el test de auth inestable",
+        "other": "Actualizar dependencias",
+        "title": "Arreglar el test de auth inestable",
+        "meta": "atlas · Claude Code · 4 min",
+        "code": "cargo test -p auth",
+        "link": "Necesita aprobación",
+        "button": "Aprobar"
+      },
+      "contrast": "Texto sobre la página: {{ratio}}:1",
+      "lowContrast": "El texto sobre la página tiene {{ratio}}:1, por debajo de 4,5:1. Elige un texto más oscuro o una página más clara para que siga siendo legible.",
+      "unreadable": {
+        "message": "{{where}}, parte del texto no llega a 4,5:1 con estos colores, ni siquiera después de que rein lo ajuste. {{advice}}{{accent}}",
+        "light": "En modo claro",
+        "dark": "En modo oscuro",
+        "both": "En ambos modos",
+        "advice": "Acerca la luminosidad de la página y la barra lateral, y aléjala de la del texto.",
+        "accent": " Otro color de acento también puede ayudar."
+      },
+      "export": "Exportar JSON",
+      "import": "Importar JSON",
+      "importFailed": "No se pudo importar el tema",
+      "importProblems": {
+        "notJson": "El archivo no es JSON.",
+        "notTheme": "El archivo no es un tema de rein. Necesita format rein.theme y cuatro colores hexadecimales para claro y oscuro.",
+        "newer": "El tema se creó con una versión más reciente de rein. Actualiza rein para importarlo."
+      },
+      "imported": "Se importó {{name}}",
+      "reset": "Empezar de nuevo desde Quiet"
+    },
+    "css": {
+      "title": "CSS personalizado",
+      "phone": "El CSS personalizado está disponible en las apps de escritorio y web. En el teléfono, una hoja de estilos rota podría no dejar forma de volver.",
+      "lead": "Estilos que se aplican después del tema, solo en este dispositivo. Usa atributos data- como [data-slot=\"button\"]; los nombres de clase cambian entre versiones.",
+      "toggle": "Usar CSS personalizado",
+      "on": "Aplicado en este dispositivo",
+      "off": "Desactivado",
+      "label": "Hoja de estilos",
+      "help": "Se bloquea cargar desde otros sitios: @import, image-set() y url() que no sea data: o #id.",
+      "problems": {
+        "tooLong": "La hoja de estilos es demasiado larga. Mantenla por debajo de 32.000 caracteres.",
+        "import": "@import está bloqueado: una hoja de estilos no puede cargar otros archivos.",
+        "url": "url() solo puede apuntar a data: o #id: una hoja de estilos no puede cargar desde otros sitios.",
+        "imageSet": "image-set() y src() están bloqueados: una hoja de estilos no puede cargar desde otros sitios."
+      },
+      "apply": "Aplicar",
+      "risks": "El CSS personalizado puede ocultar botones, volver ilegible el texto o tapar la ventana, y una actualización de rein puede cambiar lo que seleccionan tus reglas.",
+      "recover": "Si rompe la ventana, pulsa",
+      "recoverUrl": "para volver a Quiet con el CSS personalizado desactivado, o abre rein con"
+    },
+    "machineColors": {
+      "title": "Colores de los equipos",
+      "lead": "Dale un color a cada equipo. Se guarda en ese equipo, así que todos los dispositivos lo muestran junto a sus hilos y carpetas.",
+      "empty": "Conecta un equipo para darle un color.",
+      "offline": "Este equipo no está conectado.",
+      "tint": "Teñir la barra de título",
+      "tintHint": "Con un hilo abierto, la barra de título toma un toque del color de su equipo. Solo en este dispositivo.",
+      "update": "Actualiza rein en {{name}} para darle un color.",
+      "checking": "Esperando la respuesta de {{name}}.",
+      "none": "Sin color",
+      "pickLabel": "Color de {{name}}",
+      "names": {
+        "graphite": "Grafito",
+        "teal": "Verde azulado",
+        "moss": "Musgo",
+        "violet": "Violeta",
+        "rose": "Rosa",
+        "copper": "Cobre"
+      }
+    }
   },
   "notifications": {
     "title": "Notificaciones",

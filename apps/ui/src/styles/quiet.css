@@ -1204,6 +1204,32 @@ body {
   overflow: hidden;
   text-overflow: ellipsis;
 }
+/* A computer's colour (ADR-150): a small rounded square beside its name,
+   never a dot, so it never reads as a status. */
+.q-mc {
+  display: inline-block;
+  flex: none;
+  width: 8px;
+  height: 8px;
+  border-radius: 2px;
+  background: var(--mc);
+}
+.q-pg-mcs {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  flex: none;
+}
+/* The marks belong to the computers the header names after them. */
+.q-pg-mcs + .hn {
+  margin-inline-start: -3px;
+}
+/* The title bar wears the open thread's computer colour, faintly, when the
+   person turned the tint on. */
+.q-th-head.q-tinted,
+.q-ph-nav.q-tinted {
+  background: color-mix(in oklch, var(--mc) 9%, var(--bg));
+}
 .q-row-machine + .q-row-meta {
   margin-inline-start: -4px;
 }
