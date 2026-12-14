@@ -368,18 +368,40 @@ impl UpstreamFactory for DefaultUpstreamFactory {
         limits: &UpstreamLimits,
         events: broadcast::Sender<UpstreamEvent>,
     ) -> Result<ConnectedUpstream, UpstreamError> {
+        // `op://` values are read only now, when the server really starts,
+        // and live only in this call's memory (ADR-151).
+        let resolve = |values: &BTreeMap<String, String>| {
+            let values = values.clone();
+            async move {
+                if !values
+                    .values()
+                    .any(|value| crate::references::is_reference(value))
+                {
+                    return Ok(values);
+                }
+                crate::references::OnePassword::shared()
+                    .resolve_map(&values)
+                    .await
+                    .map_err(|error| UpstreamError::Unavailable(error.to_string()))
+            }
+        };
         match config {
             UpstreamConfig::Stdio {
                 command,
                 args,
                 cwd,
                 env,
-            } => stdio::connect(name, command, args, cwd.as_deref(), env, limits, events).await,
+            } => {
+                let env = resolve(env).await?;
+                stdio::connect(name, command, args, cwd.as_deref(), &env, limits, events).await
+            }
             UpstreamConfig::Http { url, headers } => {
-                http::connect_streamable(name, url, headers, limits, events).await
+                let headers = resolve(headers).await?;
+                http::connect_streamable(name, url, &headers, limits, events).await
             }
             UpstreamConfig::Sse { url, headers } => {
-                http::connect_legacy_sse(name, url, headers, limits, events).await
+                let headers = resolve(headers).await?;
+                http::connect_legacy_sse(name, url, &headers, limits, events).await
             }
             UpstreamConfig::Remote { machine, tunnel } => {
                 crate::sharing::RemoteUpstream::connect(

@@ -179,6 +179,10 @@ pub use schedules::{
     ScheduleDraft, ScheduleEvent, ScheduleRun, ScheduleRunOutcome, ScheduleSpec, ScheduleTask,
     WEBHOOK_RATE_LIMIT_PER_MINUTE, parse_once_date, parse_schedule_time,
 };
+pub use secrets::{
+    OnePasswordMode, OnePasswordStatus, SecretAnswer, SecretDelivery, SecretReferenceCheck,
+    SecretRequest, SecretRequestField, SecretRequestStatus, SecretValues, SecretsStatus,
+};
 pub use server::{
     DirectDevice, Event, ProtoError, ProtoErrorCode, ResponseBody, SeqEvent, ServerFrame,
     THREAD_LIFECYCLE,
@@ -214,10 +218,6 @@ pub use text_generation::{
 pub use transport::{
     TransportPathKind, TransportPathState, TransportPathStatus, TransportSessionState,
     TransportStatus,
-};
-pub use secrets::{
-    OnePasswordMode, OnePasswordStatus, SecretAnswer, SecretDelivery, SecretReferenceCheck,
-    SecretRequest, SecretRequestField, SecretRequestStatus, SecretValues, SecretsStatus,
 };
 pub use usage::*;
 pub use worktrees::{
