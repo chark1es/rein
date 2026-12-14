@@ -47,6 +47,7 @@ export function TerminalView({
   host,
   cwd,
   shell = null,
+  attachTo = null,
   active,
   onShell,
   onPhase,
@@ -60,6 +61,8 @@ export function TerminalView({
   cwd: string;
   /** Shell this session opens with; read when it (re)starts, never remounts it. */
   shell?: TerminalShellChoice | null;
+  /** An existing terminal to attach to instead of opening one (ADR-147). */
+  attachTo?: string | null;
   active: boolean;
   /** The executable the daemon spawned. */
   onShell?: (shell: string) => void;
@@ -115,6 +118,7 @@ export function TerminalView({
       cwd,
       element,
       shell: shellRef.current,
+      attachTo,
       inputDescribedBy: hintId,
       reducedMotion,
       onStatus: setStatus,
@@ -130,7 +134,7 @@ export function TerminalView({
       controller.dispose();
       controllerRef.current = null;
     };
-  }, [client, threadId, host, cwd, attempt]);
+  }, [client, threadId, host, cwd, attachTo, attempt]);
 
   useEffect(() => {
     phaseRef.current?.(status.phase);

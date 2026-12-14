@@ -355,13 +355,15 @@ jobs:
       - uses: taiki-e/install-action@cfdb7ed4ccc7c7dce37759eae89dc5674b469b39 # v2.90.3
         with:
           tool: cargo-nextest@0.9.151
+      # rein.json's tests run here too: Windows paths and cmd.exe quoting
+      # (ADR-147) behave differently from every other platform.
       # Run both Windows-only unit test groups in a single Cargo invocation so
       # rein-harness compiles alongside rein-daemon with unified features instead
       # of sequentially after it.
       - run: >-
           cargo nextest run --locked --profile ci
           -p rein-daemon -p rein-harness --lib
-          -E '(package(rein-daemon) & (test(terminal::session) | test(local_servers::))) | (package(rein-harness) & test(windows_cmd_shim))'
+          -E '(package(rein-daemon) & (test(terminal::session) | test(project_config::) | test(local_servers::))) | (package(rein-harness) & test(windows_cmd_shim))'
 
   wasm:
     name: Browser transport wasm is current

@@ -464,7 +464,8 @@
       "access": "共有とアクセス",
       "memory": "メモリ",
       "voice": "音声",
-      "secrets": "シークレット"
+      "secrets": "シークレット",
+      "projects": "プロジェクト"
     },
     "addMcp": "MCP サーバーを追加",
     "mcpServers": "MCP サーバー",

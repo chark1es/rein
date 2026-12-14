@@ -478,7 +478,8 @@
       "access": "Sharing & access",
       "memory": "Memory",
       "voice": "Voice",
-      "secrets": "Secrets"
+      "secrets": "Secrets",
+      "projects": "Projects"
     },
     "addMcp": "Add MCP server",
     "mcpServers": "MCP servers",

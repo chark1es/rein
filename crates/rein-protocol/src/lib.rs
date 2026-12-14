@@ -54,6 +54,7 @@ pub mod mcp;
 pub mod mcp_sync;
 pub mod memory;
 mod notifications;
+pub mod project_config;
 pub mod projects;
 mod proxy;
 mod relay_status;
@@ -170,6 +171,13 @@ pub use memory::{
     MemoryTier, MemoryVerification,
 };
 pub use notifications::{AgentActivity, AgentAlertSettings, AgentAlertState};
+pub use project_config::{
+    MAX_PROJECT_ACTIONS, PROJECT_CONFIG_FILE, ProjectAction, ProjectActionEvent, ProjectActionIcon,
+    ProjectActionRun, ProjectActionSkip, ProjectActionTrigger, ProjectConfig,
+    ProjectConfigDefaults, ProjectConfigOverrides, ProjectConfigTrust, ProjectConfigView,
+    ProjectConfigWarning, ProjectConfigWarningKind, ProjectSettingSource, ResolvedProjectSettings,
+    WorktreeSubmodules,
+};
 pub use projects::{
     CloneStage, CloneState, DirectoryEntry, DirectoryListing, Project, ProjectClone,
     ProjectCloneEvent, ProjectSettings, ProjectSource,

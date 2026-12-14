@@ -492,7 +492,8 @@
       "access": "Compartir y acceso",
       "memory": "Memoria",
       "voice": "Voz",
-      "secrets": "Secretos"
+      "secrets": "Secretos",
+      "projects": "Proyectos"
     },
     "addMcp": "Añadir servidor MCP",
     "mcpServers": "Servidores MCP",

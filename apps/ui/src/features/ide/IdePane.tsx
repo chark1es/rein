@@ -185,6 +185,11 @@ export function IdePane() {
 
   const [panel, setPanel] = useState<"search" | "diff" | null>(null);
   const [terminalMounted, setTerminalMounted] = useState(terminalOpen);
+  // Anything that opens the terminal through the store (a project action's
+  // "Show output", the shortcut) mounts the panel, not only the header button.
+  useEffect(() => {
+    if (terminalOpen) setTerminalMounted(true);
+  }, [terminalOpen]);
   const [cursor, setCursor] = useState<CursorPosition>({ line: 1, column: 1 });
   const [pendingClose, setPendingClose] = useState<IdeTab | null>(null);
   const [closing, setClosing] = useState(false);
