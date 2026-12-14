@@ -1,5 +1,6 @@
 import "@/styles/appearance.css";
 import { Radio, RadioGroup } from "@ui-sdk/react/radio";
+import type { TFunction } from "i18next";
 import { CheckIcon, DownloadIcon, UploadIcon } from "lucide-react";
 import { type CSSProperties, useId, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
@@ -30,6 +31,7 @@ import { MACHINE_COLOR_ORDER, MACHINE_COLORS } from "@/lib/theme/machineColors";
 import {
   BUILT_IN_THEMES,
   type CustomTheme,
+  type DerivedTheme,
   deriveTheme,
   type Mode,
   type PaletteId,
@@ -39,6 +41,7 @@ import {
   type Seeds,
   startingCustomTheme,
   TEXT_FLOOR,
+  type ThemeToken,
   type Tokens,
 } from "@/lib/theme/palette";
 import { cn } from "@/lib/utils";
@@ -199,6 +202,29 @@ function ThemePreview({ tokens }: { tokens: Tokens }) {
   );
 }
 
+/** The tokens an accent seed decides; when one falls short, the accent can help. */
+const ACCENT_TOKENS: readonly ThemeToken[] = ["accent-fg", "accent-tx", "focus"];
+
+/**
+ * What the editor says when some text stays below its floor: which mode
+ * falls short, and the seeds that can fix it. The accent is named only when
+ * a token it decides is among those short.
+ */
+export function unreadableWarning(
+  derived: Record<Mode, DerivedTheme>,
+  t: TFunction<["settings", "common"]>,
+): string | null {
+  const light = derived.light.unreadable;
+  const dark = derived.dark.unreadable;
+  if (light.length === 0 && dark.length === 0) return null;
+  const accent = [...light, ...dark].some((token) => ACCENT_TOKENS.includes(token));
+  const advice = t(
+    accent ? "appearance.editor.unreadable.adviceAccent" : "appearance.editor.unreadable.advice",
+  );
+  const which = light.length > 0 && dark.length > 0 ? "both" : light.length > 0 ? "light" : "dark";
+  return t(`appearance.editor.unreadable.${which}`, { advice });
+}
+
 /** The person's own theme: four colours per mode, a preview, import and export. */
 export function CustomThemeEditor() {
   const { t } = useTranslation(["settings", "common"]);
@@ -212,9 +238,14 @@ export function CustomThemeEditor() {
   const fg = parseColor(seeds.fg);
   const bg = parseColor(seeds.bg);
   const ratio = fg && bg ? contrast(fg, bg) : 0;
-  // Worked out on every edit: the preview's tokens, and whether any text
-  // still falls short once rein has moved it as far as it can.
+  // Worked out on every edit, for both modes: the preview's tokens, and
+  // whether any text still falls short once rein has moved it as far as it
+  // can, so a shortfall in the mode not on screen still shows.
   const derived = deriveTheme(seeds);
+  const warning = unreadableWarning(
+    { light: deriveTheme(theme.light), dark: deriveTheme(theme.dark) },
+    t,
+  );
   const update = (key: keyof Seeds, value: string) =>
     setCustomTheme({ ...theme, [mode]: { ...seeds, [key]: value } });
 
@@ -292,9 +323,7 @@ export function CustomThemeEditor() {
                     ratio: formatNumber(ratio, { maximumFractionDigits: 1 }),
                   })}
             </p>
-            {derived.unreadable.length > 0 ? (
-              <p className="q-theme-ratio low">{t("appearance.editor.unreadable")}</p>
-            ) : null}
+            {warning ? <p className="q-theme-ratio low">{warning}</p> : null}
           </div>
           <ThemePreview tokens={derived.tokens} />
         </div>

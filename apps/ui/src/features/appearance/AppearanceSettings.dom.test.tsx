@@ -2,12 +2,13 @@
 import { cleanup, render, screen } from "@testing-library/react";
 import { afterEach, beforeAll, describe, expect, it } from "vitest";
 
+import { i18n } from "@/lib/i18n";
 import { getState, store } from "@/lib/store/appStore";
 import { LOCAL_MACHINE, type MachineInfo } from "@/lib/store/machines";
 import { loadPalette, reloadAppearance, setCustomTheme } from "@/lib/theme/appearance";
-import { startingCustomTheme } from "@/lib/theme/palette";
+import { type DerivedTheme, deriveTheme, startingCustomTheme } from "@/lib/theme/palette";
 import { installPopupStubs } from "@/test/popups";
-import { CustomThemeEditor, MachineColorsSection } from "./AppearanceSettings";
+import { CustomThemeEditor, MachineColorsSection, unreadableWarning } from "./AppearanceSettings";
 
 beforeAll(async () => {
   installPopupStubs();
@@ -66,19 +67,57 @@ describe("the computer colour picker (ADR-150)", () => {
 });
 
 describe("the theme editor's warning (ADR-150)", () => {
-  function edit(light: { bg: string; side: string; fg: string; accent: string }) {
+  type SeedSet = { bg: string; side: string; fg: string; accent: string };
+  // A light page beside a near-black sidebar: no grey reads on both.
+  const SPLIT: SeedSet = { bg: "#ffffff", side: "#222222", fg: "#111111", accent: "#1f6fd1" };
+  const GREY: SeedSet = { bg: "#666666", side: "#666666", fg: "#ffffff", accent: "#9fc5ff" };
+
+  function edit(light: SeedSet, dark?: SeedSet) {
     store.setState({ ...getState(), ui: { ...getState().ui, theme: "light" } });
-    setCustomTheme({ ...startingCustomTheme(), light });
+    const start = startingCustomTheme();
+    setCustomTheme({ ...start, light, dark: dark ?? start.dark });
     render(<CustomThemeEditor />);
   }
 
-  it("says when the colours leave some text unreadable", () => {
-    edit({ bg: "#ffffff", side: "#222222", fg: "#111111", accent: "#1f6fd1" });
-    expect(screen.getByText(/Some text can’t reach 4\.5:1 on these colors/)).toBeTruthy();
+  it("says when the colours leave some text unreadable, and in which mode", () => {
+    edit(SPLIT);
+    const warning = screen.getByText(/some text can’t reach 4\.5:1 on these colors/);
+    expect(warning.textContent).toMatch(/^In light mode,/);
   });
 
   it("says nothing when rein can keep it all readable", () => {
-    edit({ bg: "#666666", side: "#666666", fg: "#ffffff", accent: "#9fc5ff" });
-    expect(screen.queryByText(/Some text can’t reach 4\.5:1/)).toBeNull();
+    edit(GREY);
+    expect(screen.queryByText(/some text can’t reach 4\.5:1/)).toBeNull();
+  });
+
+  it("warns about dark mode while the light colours are on screen (council r2)", () => {
+    edit(GREY, { bg: "#111111", side: "#eeeeee", fg: "#f4f4f4", accent: "#1f6fd1" });
+    const warning = screen.getByText(/some text can’t reach 4\.5:1/);
+    expect(warning.textContent).toMatch(/^In dark mode,/);
+  });
+
+  it("names both modes when both fall short", () => {
+    edit(SPLIT, { bg: "#111111", side: "#eeeeee", fg: "#f4f4f4", accent: "#1f6fd1" });
+    expect(screen.getByText(/some text can’t reach 4\.5:1/).textContent).toMatch(
+      /^In light and dark mode,/,
+    );
+  });
+
+  it("points at the page and sidebar, not the accent, when the accent is fine (council r2)", () => {
+    edit(SPLIT);
+    const warning = screen.getByText(/some text can’t reach 4\.5:1/).textContent ?? "";
+    expect(warning).toContain("Bring the page and sidebar closer in lightness");
+    expect(warning).not.toMatch(/accent/i);
+  });
+
+  it("names the accent only when a colour it decides falls short", () => {
+    const t = i18n.getFixedT("en", ["settings", "common"] as const);
+    const fine = deriveTheme(startingCustomTheme().light);
+    const short = (tokens: DerivedTheme["unreadable"]) => ({ ...fine, unreadable: tokens });
+    expect(unreadableWarning({ light: fine, dark: fine }, t)).toBeNull();
+    expect(unreadableWarning({ light: short(["fg-3"]), dark: fine }, t)).not.toMatch(/accent/);
+    expect(unreadableWarning({ light: fine, dark: short(["accent-tx"]) }, t)).toMatch(
+      /^In dark mode,.*pick an accent with more contrast against the page\.$/,
+    );
   });
 });
