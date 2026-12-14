@@ -291,9 +291,11 @@ export function PhoneInbox() {
             }
           />
         )}
-        {noComputer ? null : <PhoneLoadGate />}
         <div className="h-4" />
       </div>
+      {/* Below the list, not over it: the pill's height comes out of the
+          list's, so the last section stays readable and tappable (ADR-140). */}
+      {noComputer ? null : <PhoneLoadGate />}
     </>
   );
 }

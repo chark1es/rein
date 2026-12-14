@@ -7434,5 +7434,6 @@ function mockHostLoad(): HostLoad {
       { thread_id: "thr_a", harness: "claude_code", memory_bytes: 4.5 * 1024 ** 3 },
       { thread_id: "thr_d", harness: "codex", memory_bytes: 1.25 * 1024 ** 3 },
     ],
+    agents_by: "memory",
   };
 }

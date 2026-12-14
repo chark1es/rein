@@ -10412,28 +10412,54 @@ and lets the notice be hidden until cleared, for an hour or until tomorrow.
   Thresholds are a share of the total capped in bytes (memory: 10 %/3 GiB and 5 %/1 GiB; disk:
   10 %/10 GiB and 3 %/2 GiB) or load per core (1.5 and 3, counted only while under 10 % idle).
   A level is left only 25 % past its threshold (load: below three quarters; idle: 25 %), a rise
-  must hold for 2 samples and a fall for 3. Each kind's problem is dated when it leaves none
-  (`since`), and the date survives elevated ↔ severe.
+  must hold for 2 samples and a fall for 3. Each threshold counts its own run of samples ("at
+  least elevated", "at least severe", "at most elevated", "none"), so readings that alternate
+  between elevated and severe still raise elevated. Each kind's problem is dated when it leaves
+  none (`since`), and the date survives elevated ↔ severe. Disk quotes the free space of the
+  volume that earned its level (the worst graded, then the least free), never a healthier one.
 - **Agents are attributed by process tree** (`agents.rs`, pure): the harness's pid is read once
-  as its session goes live (`HarnessSession::process_id`, kept on the live slot with its Linux
-  start time). While memory or CPU is elevated, and only then, the sampler reads the process
+  as its session goes live (`HarnessSession::process_id`, kept on the live slot with the OS's
+  start time for it). While memory or CPU is elevated, and only then, the sampler reads the process
   table (`/proc/<pid>/stat`, or `ps` on macOS) and sums resident memory and CPU-time deltas over
   each harness's descendants by parent id. A harness nested in another's tree keeps its own
   subtree; a reused pid (same pid, new start time) starts its rate from nothing. The three
   heaviest by the resource that is short (memory on a tie, or before a CPU rate exists) are
-  sent, memory rounded up to within an eighth.
+  sent, memory rounded up to within an eighth, with `agents_by` naming the measure used. Clients
+  show that figure in the list and on the row marks, so both always agree with the order.
 - **One state, sent on change.** `HostLoad` is in `Hello` and, on change, a transient
   `HostLoadChanged` frame on the `hosts` topic. A level change goes at once; a change only in the
   figures or agents waits 30 s after the last update. Each computer reports its own; the client
-  keeps one state per connected computer and forgets a computer's when it goes offline.
-- **Force stop reuses the stop and retire paths.** `ForceStopAgent` (approve scope, like
-  `Interrupt`) interrupts a running turn and gives it 3 s to end, then retires the session as an
-  idle one is (ADR-123): the next start waits for the old process to be gone. A turn that does
-  not end has its harness's process group killed (`taskkill /T` on Windows), after the start
-  time confirms the pid still names it; the pump's exit handling then ends the turn.
-- **OOM protection on Linux.** Each harness is raised to `oom_score_adj` 300 as it goes live
-  (no privilege needed; later children inherit it). The daemon tries to lower itself to −500,
-  which needs `CAP_SYS_RESOURCE`; when refused it logs once and relies on the raised agents.
+  keeps one state per connected computer. It shows a computer's only while its connection is
+  online (a retrying socket hides the notice, the row marks and Stop, and they come back with the
+  connection) and forgets it when the connection goes offline. A focus change replays a kept
+  connection's hello for the front's features, but never its load: a newer push would be undone.
+  The sampler's task is aborted with the daemon's other background tasks at shutdown.
+- **Force stop is one state machine under one deadline.** `ForceStopAgent` (approve scope, like
+  `Interrupt`) first marks the live session's generation as retiring (`force_stopping`). While
+  the slot holds that generation nothing is delivered to it (`advance_queue`, `deliver` and
+  `claim_delivery` all check), so a message queued behind the stopped turn is promoted but held,
+  and runs once, on a fresh session. It then interrupts the running turn; the Stop and the turn's
+  settlement share one 3 s deadline, so a wedged adapter holds the request for 3 s, not 6. If
+  the turn ended, the session is retired as an idle one is (ADR-123), the hold is lifted and the
+  held turn advances: the next start waits for the old process to be gone. If not, the harness's
+  process tree is ended (`killpg`, or `taskkill /T` through a held process handle on Windows),
+  but only when the OS still reports the start time recorded at go-live (`/proc/<pid>/stat` on
+  Linux, `proc_pidinfo` on macOS, `GetProcessTimes` on Windows). Pid 0 and 1 are refused, a
+  process never identified is refused and reported as an error, a pid that now names another
+  process (or none) is left alone, and a failed signal is an error, not an ack. After a kill the
+  hold lasts until the pump's exit handling detaches the dead session (30 s at most), then the
+  held turn moves to a fresh session. The OS calls sit behind an `AgentKiller` trait, so tests
+  drive the stuck-turn path with a fake.
+- **OOM protection on Linux: only agents move.** Every harness is spawned with
+  `oom_score_adj` 300, written in the child between fork and exec (`agent_process::as_agent`,
+  next to `process_group(0)`), so the harness and everything it ever starts (MCP servers during
+  the handshake, builds, tools) carry it with no window. The daemon does **not** lower its own
+  score. A lowered score is inherited at fork by every other process it starts (terminals and
+  their shells, git, dev servers, previews), and resetting each of those spawn sites is fragile:
+  one missed or future site would shield a runaway build from the OOM killer at the expense of
+  the person's database. Raised agents already go first, and the daemon and its other children
+  keep the ordinary score they were started with. An administrator who sets `OOMScoreAdjust=`
+  on the unit still gets agents at least at 300.
 - **The client notice is lazy.** The startup bundle holds a small store and a gate that asks
   whether any computer warns; the notice, its words' logic, hide rules and styles load on first
   use. Hides are per device (`localStorage`), per computer and kind, and record the level and

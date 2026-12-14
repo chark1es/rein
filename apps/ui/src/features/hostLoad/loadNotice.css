@@ -148,15 +148,12 @@
   color: var(--fg-3);
 }
 
-/* The phone's pill: at the bottom of the inbox while it scrolls. */
+/* The phone's pill: a footer under the inbox's list, never over its rows. */
 .q-load-pill-row {
-  position: sticky;
-  bottom: 12px;
-  z-index: 2;
+  flex: none;
   display: flex;
   justify-content: center;
-  padding: 8px 16px 0;
-  pointer-events: none;
+  padding: 8px 16px 12px;
 }
 .q-load-pill {
   display: flex;
@@ -174,7 +171,6 @@
   font-size: 14px;
   line-height: 18px;
   color: var(--fg);
-  pointer-events: auto;
   touch-action: pan-y;
   cursor: pointer;
 }

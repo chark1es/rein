@@ -22,13 +22,18 @@ several computers in trouble, one notice covers them all and lists each.
 
 **The agents using the most.** While memory is short or the computer is overloaded, the notice
 lists the three agents using the most of it, with the thread each one works in, and how much it
-uses: memory, or CPU cores when the CPU is what is short. An agent's use counts everything it
+uses: memory, or CPU cores when the CPU is the worse shortage (the first few seconds after a
+problem starts list memory, until there is a CPU rate to compare). The thread rows' marks show
+the same figure as the list. An agent's use counts everything it
 started, such as the shell, the test run and the language server. Open the list with the arrow
 on the notice, or by tapping the pill on the phone. Choosing a thread opens it.
 
 **Stop** ends that agent to free the computer for the rest. Its running turn stops, as Stop does,
-and its harness and every process it started are closed. If the turn does not end within a few
-seconds, its processes are killed. The thread stays, and your next message there starts the
+and its harness and every process it started are closed. If the turn does not end within 3
+seconds, its processes are killed, but only after rein confirms the process is still that agent
+(a process the system cannot confirm is left alone, and Stop says it could not end it). A
+message you queued behind the stopped turn is not lost: it waits until the old agent is gone and
+then runs once, on a fresh agent. The thread stays, and your next message there starts the
 agent again where the conversation left off. The thread's row in the list carries a small memory
 (or CPU) mark while its agent is one of those named, even while the notice is hidden.
 
@@ -42,8 +47,10 @@ A hide is kept on this device only, for that computer and that problem. It shows
 
 - the problem gets worse (from Low on memory to Almost out of memory, say);
 - a different problem starts (disk space while memory was hidden);
-- the problem clears and comes back later (each time the computer dates it anew);
-- the hour or the night is over.
+- the hour or the night is over (for **for 1 hour** and **until tomorrow**);
+- the problem clears and comes back later (for **until it clears** only: each time the computer
+  dates the problem anew. A timed hide keeps hiding a problem that came back before its time is
+  up).
 
 ## How it is measured
 
@@ -53,11 +60,13 @@ file reads; the list of processes is read only while memory is short or the CPU 
 | | Low | Almost out / badly | Clears above |
 | --- | --- | --- | --- |
 | Memory available | under 10 % of memory, at most 3 GB | under 5 %, at most 1 GB | 1.25 × the threshold |
-| Disk free, on the fullest volume rein uses | under 10 % of the volume, at most 10 GB | under 3 %, at most 2 GB | 1.25 × the threshold |
+| Disk free, on the volume rein uses that is shortest of space | under 10 % of the volume, at most 10 GB | under 3 %, at most 2 GB | 1.25 × the threshold |
 | One-minute load per core, while under 10 % of CPU time is idle | 1.5 or more | 3 or more | below 0.75 × the threshold, or 25 % idle |
 
-A level is reported only after two samples in a row agree, and it clears only after three, so a
-reading that hovers at a threshold never makes the notice come and go. The volumes checked are
+A level is reported only after two samples in a row cross its threshold, and it clears only
+after three, so a reading that hovers at a threshold never makes the notice come and go. Each
+threshold counts on its own: readings that swing between Low and Almost out still raise Low. The
+free space shown is that of the volume the warning is about. The volumes checked are
 the daemon's data folder, the folder new projects are cloned into, and every registered project
 (up to 32), each volume once.
 
@@ -66,8 +75,9 @@ already follows. A change only in the figures or in which agents are named waits
 seconds after the last update, so a loaded computer does not keep sending.
 
 Every computer reports its own state, so the notice works the same for this computer and for
-every other computer on your account. A computer that is offline shows nothing, because what it
-last said may no longer be true.
+every other computer on your account. While a computer's connection is down or retrying, its
+notice, its row marks and its Stop buttons are hidden, because what it last said may no longer be
+true and a Stop could not reach it; they come back when it reconnects.
 
 ## Platforms
 
@@ -86,10 +96,13 @@ When Linux runs out of memory, the kernel kills the process with the highest OOM
 daemon should be the last to go: it holds every thread, and an agent it loses comes back on the
 next message.
 
-- Every agent's harness is given an `oom_score_adj` of 300 as it starts, and the processes it
-  starts afterwards inherit it. Raising a score needs no privilege, so this works for every rein.
-- The daemon also tries to lower its own to −500. The kernel allows that only to a process with
-  `CAP_SYS_RESOURCE`: a daemon run as root or as a system service, or one whose systemd unit sets
-  `OOMScoreAdjust=`. An ordinary user's daemon (`reind service install` installs a user service)
-  is not allowed, logs that once at start, and keeps the score it had. Its agents still score
-  well above it, so the kernel picks one of them first.
+- Every agent's harness starts with an `oom_score_adj` of 300, set before the harness runs, so
+  everything it starts (its tools, MCP servers, builds) carries it from the first moment.
+  Raising a score needs no privilege, so this works for every rein.
+- The daemon does not change its own score, and neither do the other processes it starts:
+  terminals, git, dev servers and previews keep the ordinary score. (Lowering the daemon would
+  pass the lower score to all of those, so a runaway build in a rein terminal would outlast the
+  rest of the machine.) Agents still score well above the daemon, so the kernel picks one of
+  them first.
+- If you set `OOMScoreAdjust=` on the service yourself, the daemon and its other processes take
+  that score, and agents still start at 300 or more.

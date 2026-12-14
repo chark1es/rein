@@ -16,7 +16,15 @@ const NOW = new Date(2026, 11, 14, 15, 30).getTime();
 const HOUR = 60 * 60 * 1000;
 
 function load(patch: Partial<HostLoad>): HostLoad {
-  return { memory: "none", disk: "none", cpu: "none", since: {}, agents: [], ...patch };
+  return {
+    memory: "none",
+    disk: "none",
+    cpu: "none",
+    since: {},
+    agents: [],
+    agents_by: "memory",
+    ...patch,
+  };
 }
 
 const shortMemory = load({ memory: "elevated", since: { memory: "2026-12-14T15:00:00Z" } });

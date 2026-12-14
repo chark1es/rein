@@ -10,16 +10,15 @@ import { useTranslation } from "react-i18next";
 import { formatNumber } from "@/lib/i18n";
 import { useApp } from "@/lib/store/appStore";
 
-import { formatSize, getHostLoads, useLoadCulprit } from "./hostLoadStore";
+import { culpritLoad, formatSize, getHostLoads, showsCpu, useLoadCulprit } from "./hostLoadStore";
 
 export function RowLoadMark({ rowId }: { rowId: string }) {
   const { t } = useTranslation("sidebar");
   const front = useApp((state) => state.focus);
   const agent = useLoadCulprit(rowId, front);
   if (!agent) return null;
-  // By CPU only where CPU, not memory, is what is short.
-  const load = Object.values(getHostLoads()).find((entry) => entry.agents.includes(agent));
-  const byCpu = load?.memory === "none" && agent.cpu_cores !== undefined;
+  // The figure the computer ranked its agents by, as the notice's list shows.
+  const byCpu = showsCpu(culpritLoad(getHostLoads(), rowId, front), agent);
   const label = byCpu
     ? t("load.rowCpu", { count: agent.cpu_cores, cores: formatNumber(agent.cpu_cores ?? 0) })
     : t("load.rowMemory", { size: formatSize(agent.memory_bytes) });

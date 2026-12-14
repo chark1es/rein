@@ -15,7 +15,15 @@ import {
 } from "./hostLoadStore";
 
 function load(patch: Partial<HostLoad>): HostLoad {
-  return { memory: "none", disk: "none", cpu: "none", since: {}, agents: [], ...patch };
+  return {
+    memory: "none",
+    disk: "none",
+    cpu: "none",
+    since: {},
+    agents: [],
+    agents_by: "memory",
+    ...patch,
+  };
 }
 
 const heavy = load({

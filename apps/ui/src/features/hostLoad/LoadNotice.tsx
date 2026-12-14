@@ -64,7 +64,7 @@ import {
   readDismissals,
   writeDismissals,
 } from "./hostLoadLogic";
-import { formatSize, useHostLoads } from "./hostLoadStore";
+import { formatSize, showsCpu, useHostLoads } from "./hostLoadStore";
 
 const KIND_ICONS = { memory: MemoryStickIcon, disk: HardDriveIcon, cpu: CpuIcon } as const;
 
@@ -169,11 +169,16 @@ function useSubline(shown: Shown): string[] {
   ];
 }
 
-/** The facts under the title; a line breaks between them, never inside one ("7 GB"). */
-function Facts({ parts }: { parts: readonly string[] }) {
+/**
+ * The facts under the title. A line breaks between two facts, never inside
+ * one ("7 GB"): each is unbreakable and ends with its separator, so a
+ * wrapped line ends with the dot and the next starts with a fact.
+ */
+export function Facts({ parts }: { parts: readonly string[] }) {
   return parts.map((part, index) => (
-    <span key={part} className="q-load-fact">
-      {index > 0 ? ` · ${part}` : part}
+    <span key={part}>
+      {index > 0 ? " " : null}
+      <span className="q-load-fact">{index < parts.length - 1 ? `${part} ·` : part}</span>
     </span>
   ));
 }
@@ -204,7 +209,6 @@ function AgentList({ target, named }: { target: LoadTarget; named: boolean }) {
     });
   }, [agents]);
   const [confirm, setConfirm] = useState<{ agent: LoadAgent; title: string } | null>(null);
-  const byCpu = levelOf(target.load, "cpu") !== "none" && target.load.memory === "none";
 
   return (
     <div className="q-load-block">
@@ -214,10 +218,12 @@ function AgentList({ target, named }: { target: LoadTarget; named: boolean }) {
             {machineName(target.machine, machines[target.machine]?.name)}
           </span>
           <span className="q-load-machine-facts">
-            {[
-              ...target.kinds.map((kind) => titleOf(kind, levelOf(target.load, kind))),
-              ...facts(target.load, target.kinds),
-            ].join(" · ")}
+            <Facts
+              parts={[
+                ...target.kinds.map((kind) => titleOf(kind, levelOf(target.load, kind))),
+                ...facts(target.load, target.kinds),
+              ]}
+            />
           </span>
         </div>
       ) : null}
@@ -230,8 +236,9 @@ function AgentList({ target, named }: { target: LoadTarget; named: boolean }) {
                 titles[index] || t("load.agentOf", { harness: harnessLabel(agent.harness) });
               const rowId = rowIdOf(target.machine, agent.thread_id, front);
               const done = stopped.has(agent.thread_id);
+              // The figure the computer ranked by, so the list reads in order.
               const amount =
-                byCpu && agent.cpu_cores !== undefined
+                showsCpu(target.load, agent) && agent.cpu_cores !== undefined
                   ? t("load.cores", {
                       count: agent.cpu_cores,
                       cores: formatNumber(agent.cpu_cores),
@@ -385,6 +392,8 @@ function SidebarNoticeBody({ shown }: { shown: Shown }) {
 
 /** How far a swipe goes before it hides the pill. */
 const SWIPE_HIDE_PX = 72;
+/** A pointer that moved less than this between down and up is a tap. */
+const SWIPE_TAP_SLOP_PX = 6;
 
 /** The phone's pill at the bottom of the inbox; a tap opens the details. */
 export function PhoneLoadPill() {
@@ -400,17 +409,23 @@ function PhonePillBody({ shown }: { shown: Shown }) {
   const Icon = KIND_ICONS[shown.title.kind];
   const swipe = useRef<{ x: number; id: number } | null>(null);
   const [offset, setOffset] = useState(0);
+  // How far the last gesture went. A ref, not state: the click that follows
+  // pointerup must still see it after the offset is reset.
+  const dragged = useRef(0);
   const multi = shown.targets.length > 1;
 
   const onPointerDown = (event: PointerEvent<HTMLButtonElement>) => {
     swipe.current = { x: event.clientX, id: event.pointerId };
+    dragged.current = 0;
   };
   const onPointerMove = (event: PointerEvent<HTMLButtonElement>) => {
     if (swipe.current?.id !== event.pointerId) return;
-    setOffset(event.clientX - swipe.current.x);
+    const moved = event.clientX - swipe.current.x;
+    dragged.current = Math.max(dragged.current, Math.abs(moved));
+    setOffset(moved);
   };
   const onPointerEnd = () => {
-    const moved = Math.abs(offset);
+    const moved = dragged.current;
     swipe.current = null;
     setOffset(0);
     // Swiped away: hidden until the problem clears (T3).
@@ -437,7 +452,9 @@ function PhonePillBody({ shown }: { shown: Shown }) {
             details: subline.join(" · "),
           })}
           onClick={() => {
-            if (Math.abs(offset) < 6) setOpen(true);
+            // A swipe that stopped short is not a tap.
+            if (dragged.current < SWIPE_TAP_SLOP_PX) setOpen(true);
+            dragged.current = 0;
           }}
           onPointerDown={onPointerDown}
           onPointerMove={onPointerMove}

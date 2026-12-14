@@ -36,6 +36,7 @@ const shortMemory: HostLoad = {
     { thread_id: "t_big", harness: "claude_code", memory_bytes: 4 * GIB },
     { thread_id: "t_small", harness: "codex", memory_bytes: GIB },
   ],
+  agents_by: "memory",
 };
 
 beforeAll(async () => {
@@ -105,10 +106,66 @@ describe("SidebarLoadNotice", () => {
     });
     act(() => setHostLoad("local", shortMemory));
     render(<SidebarLoadNotice />);
-    expect(screen.getByText("atlas")).toBeTruthy();
-    // Each fact is one piece, so a line never breaks inside "700 MB".
-    const fact = screen.getByText(/· 700\s?MB of memory left/);
+    // Each fact is one piece, so a line never breaks inside "700 MB", and
+    // its separator ends the fact before it: a wrapped line never starts
+    // with a dot.
+    const name = screen.getByText("atlas ·");
+    expect(name.className).toBe("q-load-fact");
+    const fact = screen.getByText(/^700\s?MB of memory left$/);
     expect(fact.className).toBe("q-load-fact");
+    // A real space between the two is where the line may break.
+    expect(fact.parentElement?.textContent).toMatch(/^ 700/);
+    expect(fact.closest(".q-load-sub")?.textContent).toMatch(/^atlas · 700\s?MB of memory left$/);
+  });
+
+  it("shows the figure the computer ranked its agents by, in the list and on the rows", () => {
+    // CPU is the worse shortage and a rate exists: ranked, and shown, by CPU.
+    const overloaded: HostLoad = {
+      ...shortMemory,
+      memory: "elevated",
+      cpu: "severe",
+      since: { memory: "2026-12-14T15:00:00Z", cpu: "2026-12-14T15:00:00Z" },
+      agents: [
+        { thread_id: "t_small", harness: "codex", memory_bytes: GIB, cpu_cores: 3.5 },
+        { thread_id: "t_big", harness: "claude_code", memory_bytes: 4 * GIB, cpu_cores: 0.5 },
+      ],
+      agents_by: "cpu",
+    };
+    act(() => setHostLoad("local", overloaded));
+    const { container } = render(
+      <>
+        <SidebarLoadNotice />
+        <RowLoadMark rowId="t_small" />
+      </>,
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Show the agents using the most" }));
+    const amounts = [...container.querySelectorAll(".q-load-agent-amount")].map(
+      (node) => node.textContent,
+    );
+    expect(amounts).toEqual(["3.5 cores", "0.5 cores"]);
+    expect(container.querySelector("[data-load-mark]")?.getAttribute("aria-label")).toBe(
+      "Using 3.5 cores while the computer is overloaded",
+    );
+    // The first sample has no rate: the computer ranked by memory, and both
+    // views say memory even though CPU is the worse shortage.
+    act(() =>
+      setHostLoad("local", {
+        ...overloaded,
+        agents: [
+          { thread_id: "t_big", harness: "claude_code", memory_bytes: 4 * GIB },
+          { thread_id: "t_small", harness: "codex", memory_bytes: GIB },
+        ],
+        agents_by: "memory",
+      }),
+    );
+    const memory = [...container.querySelectorAll(".q-load-agent-amount")].map(
+      (node) => node.textContent,
+    );
+    expect(memory[0]).toMatch(/^4\s?GB$/);
+    expect(memory[1]).toMatch(/^1\s?GB$/);
+    expect(container.querySelector("[data-load-mark]")?.getAttribute("aria-label")).toMatch(
+      /Using 1\s?GB while memory is short/,
+    );
   });
 
   it("hides for an hour on this device, and a worse level shows again", async () => {
@@ -133,6 +190,24 @@ describe("PhoneLoadPill", () => {
     fireEvent.pointerUp(pill, { clientX: 120, pointerId: 1 });
     expect(screen.queryByRole("button", { name: /Almost out of memory/ })).toBeNull();
     expect(localStorage.getItem("rein.loadNotice.hidden")).toContain('"until":null');
+  });
+
+  it("opens its sheet on a tap, but not after a swipe that stopped short", () => {
+    act(() => setHostLoad("local", shortMemory));
+    render(<PhoneLoadPill />);
+    const pill = screen.getByRole("button", { name: /Almost out of memory/ });
+    // 40 px: not far enough to hide it, too far to be a tap.
+    fireEvent.pointerDown(pill, { clientX: 10, pointerId: 1 });
+    fireEvent.pointerMove(pill, { clientX: 50, pointerId: 1 });
+    fireEvent.pointerUp(pill, { clientX: 50, pointerId: 1 });
+    fireEvent.click(pill);
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(screen.getByRole("button", { name: /Almost out of memory/ })).toBeTruthy();
+    // A tap opens it.
+    fireEvent.pointerDown(pill, { clientX: 10, pointerId: 2 });
+    fireEvent.pointerUp(pill, { clientX: 11, pointerId: 2 });
+    fireEvent.click(pill);
+    expect(screen.getByRole("dialog")).toBeTruthy();
   });
 });
 

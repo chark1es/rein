@@ -899,6 +899,7 @@ describe("ReinClient", () => {
       cpu: "none" as const,
       since: {},
       agents: [],
+      agents_by: "memory" as const,
     });
     let answerSubscribe: Reply | null = null;
     const { client, transports } = harness(

@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import type { HostSummary, ThreadSummary } from "@/gen";
+import type { HostLoad, HostSummary, ThreadSummary } from "@/gen";
 import type { EventEnvelope, ReadyInfo } from "@/lib/client/types";
 
 type Handlers = {
@@ -9,6 +9,7 @@ type Handlers = {
   ready: Array<(info: ReadyInfo) => void>;
   available: Array<(version: string | null) => void>;
   appearance: Array<(appearance: { color: string | null }) => void>;
+  hostLoad: Array<(load: HostLoad) => void>;
 };
 
 type Body = { type: string; [key: string]: unknown };
@@ -26,7 +27,14 @@ const fake = vi.hoisted(() => {
   type Answer = (body: Body) => unknown;
   const made: FakeClient[] = [];
   function makeClient(name: string, answer: Answer): FakeClient {
-    const handlers: Handlers = { status: [], event: [], ready: [], available: [], appearance: [] };
+    const handlers: Handlers = {
+      status: [],
+      event: [],
+      ready: [],
+      available: [],
+      appearance: [],
+      hostLoad: [],
+    };
     const requests: Body[] = [];
     const client = {
       name,
@@ -55,7 +63,10 @@ const fake = vi.hoisted(() => {
         handlers.available.push(listener);
         return () => undefined;
       },
-      onHostLoad: () => () => undefined,
+      onHostLoad: (listener: (load: HostLoad) => void) => {
+        handlers.hostLoad.push(listener);
+        return () => undefined;
+      },
       onMachineAppearance: (listener: (appearance: { color: string | null }) => void) => {
         handlers.appearance.push(listener);
         return () => undefined;
@@ -318,6 +329,82 @@ describe("every computer at once (ADR-115)", () => {
     // The release was pulled: the front stops offering it.
     for (const listener of local.handlers.available) listener(null);
     expect(store.getState().selfUpdate?.available_version).toBeUndefined();
+  });
+
+  describe("load warnings (ADR-140)", () => {
+    const warning: HostLoad = {
+      memory: "severe",
+      disk: "none",
+      cpu: "none",
+      since: { memory: "2026-12-14T15:00:00Z" },
+      agents: [{ thread_id: "t_1", harness: "claude_code", memory_bytes: 4 * 1024 ** 3 }],
+      agents_by: "memory",
+    };
+    const calm: HostLoad = {
+      memory: "none",
+      disk: "none",
+      cpu: "none",
+      since: {},
+      agents: [],
+      agents_by: "memory",
+    };
+
+    async function laptopSays(hello: HostLoad) {
+      const laptop = clientNamed("laptop");
+      for (const listener of laptop.handlers.ready) {
+        listener({ ...ready("host_laptop", "m_laptop", false), hostLoad: hello });
+      }
+      await settle();
+      return laptop;
+    }
+
+    it("keeps a clear pushed after the hello when the computer comes to the front", async () => {
+      const loads = await import("@/features/hostLoad/hostLoadStore");
+      const laptop = await laptopSays(warning);
+      expect(loads.getHostLoads()[LAPTOP]?.memory).toBe("severe");
+      for (const listener of laptop.handlers.hostLoad) listener(calm);
+      expect(loads.getHostLoads()[LAPTOP]?.memory).toBe("none");
+      // The focus replays the laptop's hello; its old warning must not return.
+      store.focusMachine(LAPTOP);
+      await settle();
+      expect(loads.getHostLoads()[LAPTOP]?.memory).toBe("none");
+      expect(loads.getHostLoads()[LAPTOP]?.agents).toEqual([]);
+    });
+
+    it("keeps a warning pushed after the hello when the computer comes to the front", async () => {
+      const loads = await import("@/features/hostLoad/hostLoadStore");
+      const laptop = await laptopSays(calm);
+      for (const listener of laptop.handlers.hostLoad) listener(warning);
+      store.focusMachine(LAPTOP);
+      await settle();
+      expect(loads.getHostLoads()[LAPTOP]?.memory).toBe("severe");
+      // And back again: the laptop's word stays its own.
+      store.focusMachine("local");
+      await settle();
+      expect(loads.getHostLoads()[LAPTOP]?.memory).toBe("severe");
+    });
+
+    it("hides a computer's warning while its socket is down and shows it again when back", async () => {
+      const loads = await import("@/features/hostLoad/hostLoadStore");
+      const laptop = await laptopSays(warning);
+      expect(loads.loadCulprit(loads.getHostLoads(), scopedThreadId(LAPTOP, "t_1"), "local")).not
+        .toBeNull();
+      // The socket dropped; the client retries.
+      for (const listener of laptop.handlers.status) {
+        listener({ ...online(), status: "degraded", attempt: 1 });
+      }
+      expect(loads.getHostLoads()[LAPTOP]).toBeUndefined();
+      expect(
+        loads.loadCulprit(loads.getHostLoads(), scopedThreadId(LAPTOP, "t_1"), "local"),
+      ).toBeNull();
+      // Back: what it said shows again until its next hello says more.
+      for (const listener of laptop.handlers.status) listener(online());
+      expect(loads.getHostLoads()[LAPTOP]?.memory).toBe("severe");
+      // Gone for good: forgotten.
+      for (const listener of laptop.handlers.status) listener({ ...online(), status: "offline" });
+      for (const listener of laptop.handlers.status) listener(online());
+      expect(loads.getHostLoads()[LAPTOP]).toBeUndefined();
+    });
   });
 
   it("shows each computer's colour from its daemon and follows changes from any device (ADR-150)", async () => {

@@ -15,7 +15,18 @@ import { type MachineKey, splitThreadId } from "@/lib/store/machines";
 
 type Loads = Readonly<Record<MachineKey, HostLoad>>;
 
+/** What each computer last said, and the connection that said it. */
+type Said = { readonly load: HostLoad; readonly from: ReinClient | null };
+
+let said: Readonly<Record<MachineKey, Said>> = {};
+/** What is shown: what reachable computers said. */
 let loads: Loads = {};
+/**
+ * Connections that are down or retrying: what they said is kept but not
+ * shown, so an unreachable computer offers no Stop. It shows again when
+ * the connection is back.
+ */
+const unreachable = new WeakSet<ReinClient>();
 const listeners = new Set<() => void>();
 
 function emit(): void {
@@ -27,22 +38,52 @@ function subscribe(listener: () => void): () => void {
   return () => listeners.delete(listener);
 }
 
-/** Every connected computer's load, by computer. */
+/** Recomputes what is shown; tells the listeners when it changed. */
+function update(): void {
+  const next: Record<MachineKey, HostLoad> = {};
+  for (const [key, entry] of Object.entries(said)) {
+    if (entry.from === null || !unreachable.has(entry.from)) next[key] = entry.load;
+  }
+  const keys = Object.keys(next);
+  const same =
+    keys.length === Object.keys(loads).length && keys.every((key) => loads[key] === next[key]);
+  if (same) return;
+  loads = next;
+  emit();
+}
+
+/** Every reachable computer's load, by computer. */
 export function getHostLoads(): Loads {
   return loads;
 }
 
-/** Sets one computer's load; `null` forgets it (offline, or an older daemon). */
-export function setHostLoad(key: MachineKey, load: HostLoad | null): void {
+/**
+ * Sets one computer's load as `from` said it; `null` forgets it (offline,
+ * or an older daemon).
+ */
+export function setHostLoad(
+  key: MachineKey,
+  load: HostLoad | null,
+  from: ReinClient | null = null,
+): void {
   if (load === null) {
-    if (!(key in loads)) return;
-    const { [key]: _gone, ...rest } = loads;
-    loads = rest;
+    if (!(key in said)) return;
+    const { [key]: _gone, ...rest } = said;
+    said = rest;
   } else {
-    if (loads[key] === load) return;
-    loads = { ...loads, [key]: load };
+    said = { ...said, [key]: { load, from } };
   }
-  emit();
+  update();
+}
+
+/**
+ * A connection's state changed: what its computer said shows only while it
+ * is online (ADR-140).
+ */
+export function noteHostLoadConnection(app: ReinClient, online: boolean): void {
+  if (online) unreachable.delete(app);
+  else unreachable.add(app);
+  update();
 }
 
 /** A size in gigabytes or megabytes, in the active language. */
@@ -78,18 +119,34 @@ export function useAnyHostLoad(): boolean {
   return useSyncExternalStore(subscribe, any, any);
 }
 
+/** The load of the computer a merged-list row is on, while memory or CPU is short. */
+export function culpritLoad(all: Loads, rowId: string, front: MachineKey | null): HostLoad | null {
+  const { machine } = splitThreadId(rowId);
+  const key = machine ?? front;
+  if (key === null) return null;
+  const load = all[key];
+  if (!load || (load.memory === "none" && load.cpu === "none")) return null;
+  return load;
+}
+
 /**
  * The thread's agent, when its computer names it among the heaviest while
  * memory or CPU is short: its row is marked. `rowId` is the merged list's id
  * and `front` the computer in front.
  */
 export function loadCulprit(all: Loads, rowId: string, front: MachineKey | null): LoadAgent | null {
-  const { machine, threadId } = splitThreadId(rowId);
-  const key = machine ?? front;
-  if (key === null) return null;
-  const load = all[key];
-  if (!load || (load.memory === "none" && load.cpu === "none")) return null;
-  return load.agents.find((agent) => agent.thread_id === threadId) ?? null;
+  const load = culpritLoad(all, rowId, front);
+  const { threadId } = splitThreadId(rowId);
+  return load?.agents.find((agent) => agent.thread_id === threadId) ?? null;
+}
+
+/**
+ * Whether an agent's figure is its CPU: the computer ranked its agents by
+ * CPU and has a rate for it. List and row marks both follow the computer's
+ * own ranking, so they never disagree with its order.
+ */
+export function showsCpu(load: HostLoad | null | undefined, agent: LoadAgent): boolean {
+  return load?.agents_by === "cpu" && agent.cpu_cores !== undefined;
 }
 
 export function useLoadCulprit(rowId: string, front: MachineKey | null): LoadAgent | null {
@@ -114,7 +171,7 @@ export function noteHostLoad(app: ReinClient, key: MachineKey | null, load: Host
     return;
   }
   spokeFor.set(app, key);
-  setHostLoad(key, load);
+  setHostLoad(key, load, app);
 }
 
 /** A connection went offline: what it said is stale. */
@@ -136,6 +193,6 @@ export function wireHostLoad(app: ReinClient, keyOf: () => MachineKey | null): v
 
 /** Resets the store between tests. */
 export function resetHostLoadsForTests(): void {
-  loads = {};
-  emit();
+  said = {};
+  update();
 }

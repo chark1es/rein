@@ -11,8 +11,10 @@ All notable changes to rein are recorded here. The format follows
   space, or overloaded, a quiet notice at the bottom of the sidebar (a pill on the phone) says so
   and names the computer. It lists the agents using the most, with a **Stop** that ends one to
   free the computer, and marks their threads in the list. Hide it until it clears, for an hour or
-  until tomorrow; a worse problem shows again. On Linux, the kernel now picks an agent before the
-  daemon when memory runs out. See docs/load-warnings.md.
+  until tomorrow; a worse problem shows again. A message queued behind a stopped agent runs
+  once, on a fresh agent, and Stop only ends processes it can confirm are that agent's. On Linux,
+  every agent starts with a higher OOM score, so the kernel picks an agent before the daemon or
+  your other programs when memory runs out. See docs/load-warnings.md.
 
 - **Themes, your own theme and custom CSS.** Settings → Appearance now offers Quiet, Paper, High
   contrast and Graphite, each with a light and a dark half. **Create theme** picks four colours
