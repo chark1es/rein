@@ -16,8 +16,8 @@ use rein_daemon::config::Config;
 use rein_daemon::daemon::DaemonBuilder;
 use rein_protocol::{
     BinaryFrame, BinaryKind, ClientFrame, ClientRequest, DeviceId, DeviceInfo, HostId,
-    LocalServerDiscovery, LocalServerSource, LocalServersRequest, LocalServersView,
-    ProtoErrorCode, ResponseBody, ServerFrame, ThreadId, TunnelAvailability, TunnelCloseReason,
+    LocalServerDiscovery, LocalServerSource, LocalServersRequest, LocalServersView, ProtoErrorCode,
+    ResponseBody, ServerFrame, ThreadId, TunnelAvailability, TunnelCloseReason,
 };
 use tokio::net::TcpStream;
 use tokio::sync::oneshot;
@@ -367,7 +367,10 @@ async fn a_terminal_s_server_is_listed_and_reachable_through_the_tunnel() {
     assert!(acked_request);
     let response = String::from_utf8_lossy(&response);
     assert!(response.starts_with("HTTP/1.0 200"), "{response}");
-    assert!(response.ends_with("hello from the dev server"), "{response}");
+    assert!(
+        response.ends_with("hello from the dev server"),
+        "{response}"
+    );
 
     // HTTP/1.0: the server closed, so the client closes its half too.
     client
@@ -379,7 +382,9 @@ async fn a_terminal_s_server_is_listed_and_reachable_through_the_tunnel() {
 
     // Turning the setting off is heard by the watcher and refuses tunnels.
     match client
-        .request(local(LocalServersRequest::SetTunnelEnabled { enabled: false }))
+        .request(local(LocalServersRequest::SetTunnelEnabled {
+            enabled: false,
+        }))
         .await
         .unwrap()
     {

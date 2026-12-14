@@ -41,7 +41,10 @@ pub(crate) fn port_of(field: u32) -> u16 {
 
 /// A process image name without its `.exe`.
 pub(crate) fn exe_name(wide: &[u16]) -> Option<String> {
-    let end = wide.iter().position(|&unit| unit == 0).unwrap_or(wide.len());
+    let end = wide
+        .iter()
+        .position(|&unit| unit == 0)
+        .unwrap_or(wide.len());
     let name = String::from_utf16_lossy(&wide[..end]);
     let name = name
         .strip_suffix(".exe")
@@ -253,6 +256,30 @@ mod tests {
         );
         assert_eq!(listening_row(7, field, None), None);
         assert_eq!(listening_row(7, 0, Some(true)), None);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_real_listener_of_this_process_is_found() {
+        use super::super::Probe;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let pid = std::process::id();
+        let found = IpHelper.listening(&[pid].into_iter().collect()).unwrap();
+        assert!(
+            found
+                .iter()
+                .any(|socket| socket.pid == pid && socket.port == port && !socket.all_interfaces),
+            "{found:?}"
+        );
+        let me = IpHelper
+            .processes()
+            .unwrap()
+            .into_iter()
+            .find(|row| row.pid == pid)
+            .unwrap();
+        assert!(me.ppid > 0);
+        assert!(me.name.is_some());
     }
 
     #[test]

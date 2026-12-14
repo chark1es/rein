@@ -9,7 +9,7 @@
 
 use std::collections::HashMap;
 
-use super::scan::{Listening, ProcessRow};
+use super::scan::ProcessRow;
 
 /// `TCP_LISTEN` in the `st` column.
 const LISTEN_STATE: &str = "0A";
@@ -132,7 +132,10 @@ impl super::Probe for Proc {
         Ok(rows)
     }
 
-    fn listening(&self, pids: &std::collections::HashSet<u32>) -> std::io::Result<Vec<Listening>> {
+    fn listening(
+        &self,
+        pids: &std::collections::HashSet<u32>,
+    ) -> std::io::Result<Vec<super::scan::Listening>> {
         if pids.is_empty() {
             return Ok(Vec::new());
         }
@@ -162,7 +165,7 @@ impl super::Probe for Proc {
                     continue;
                 };
                 if let Some(&(port, all_interfaces)) = sockets.get(&inode) {
-                    found.push(Listening {
+                    found.push(super::scan::Listening {
                         pid,
                         port,
                         all_interfaces,

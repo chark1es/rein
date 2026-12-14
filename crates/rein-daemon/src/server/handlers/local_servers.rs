@@ -28,9 +28,8 @@ pub(in crate::server) fn defers_reply(request: &ClientRequest) -> bool {
     matches!(
         request,
         ClientRequest::LocalServers {
-            request: LocalServersRequest::Watch {
-                thread_id: Some(_)
-            } | LocalServersRequest::OpenTunnel { .. }
+            request: LocalServersRequest::Watch { thread_id: Some(_) }
+                | LocalServersRequest::OpenTunnel { .. }
         }
     )
 }
@@ -232,4 +231,76 @@ async fn follow(
 /// Nothing to forward per connection: a watch's follower is its own task.
 pub(super) fn spawn(_conn: &Connection) -> JoinHandle<()> {
     tokio::spawn(async {})
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::local_servers::tests::{agent_root, service_with, vite_probe};
+
+    #[test]
+    fn a_device_without_the_terminal_scope_sees_the_list_but_may_not_tunnel() {
+        let dir = tempfile::tempdir().unwrap();
+        let service = service_with(dir.path(), vite_probe(5173), vec![agent_root("t1")]);
+        let devices = DeviceRegistry::in_memory();
+        let viewer = [7u8; 32];
+        let operator = [8u8; 32];
+        devices
+            .insert_scoped(
+                "dev_view",
+                viewer,
+                vec![PairScope::View, PairScope::Approve],
+            )
+            .unwrap();
+        devices
+            .insert_scoped(
+                "dev_term",
+                operator,
+                vec![PairScope::View, PairScope::Terminal],
+            )
+            .unwrap();
+        assert_eq!(
+            availability(&service, &devices, &SessionOrigin::secure(viewer)),
+            TunnelAvailability::NotPermitted
+        );
+        assert_eq!(
+            availability(&service, &devices, &SessionOrigin::secure(operator)),
+            TunnelAvailability::Available
+        );
+        // An unknown key is denied too: missing authority is never assumed.
+        assert_eq!(
+            availability(&service, &devices, &SessionOrigin::secure([9u8; 32])),
+            TunnelAvailability::NotPermitted
+        );
+        assert_eq!(
+            availability(&service, &devices, &SessionOrigin::local()),
+            TunnelAvailability::Available
+        );
+        // The setting is checked first: off is off for everyone.
+        service.set_tunnel_enabled(false).unwrap();
+        assert_eq!(
+            availability(&service, &devices, &SessionOrigin::local()),
+            TunnelAvailability::TurnedOff
+        );
+    }
+
+    #[test]
+    fn only_the_waiting_requests_leave_the_loop() {
+        let thread = || ThreadId::new("t1");
+        let request = |request| ClientRequest::LocalServers { request };
+        assert!(defers_reply(&request(LocalServersRequest::Watch {
+            thread_id: Some(thread())
+        })));
+        assert!(defers_reply(&request(LocalServersRequest::OpenTunnel {
+            thread_id: thread(),
+            port: 5173
+        })));
+        assert!(!defers_reply(&request(LocalServersRequest::Watch {
+            thread_id: None
+        })));
+        assert!(!defers_reply(&request(LocalServersRequest::CloseTunnel {
+            stream_id: 1
+        })));
+        assert!(!defers_reply(&request(LocalServersRequest::GetSettings)));
+    }
 }

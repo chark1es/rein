@@ -126,16 +126,16 @@ pub use ids::{
     AttachmentId, AttachmentIdError, DeviceId, HostId, QueuedMessageId, ScheduleTaskId, SubagentId,
     TerminalId, ThreadId, TurnId,
 };
-pub use local_servers::{
-    LocalServer, LocalServerDiscovery, LocalServerSource, LocalServersRequest, LocalServersView,
-    PreviewTunnelSettings, TUNNEL_CHUNK, TUNNEL_WINDOW, TunnelAvailability, TunnelCloseReason,
-};
 pub use import::{
     ImportEvent, ImportProgress, ImportProject, ImportScan, ImportSource, ImportedSource,
     migrated_claim_key, path_keyed_source_fingerprint, path_keyed_source_key,
     path_keyed_source_size, path_source_key, source_key,
 };
 pub use issues::*;
+pub use local_servers::{
+    LocalServer, LocalServerDiscovery, LocalServerSource, LocalServersRequest, LocalServersView,
+    PreviewTunnelSettings, TUNNEL_CHUNK, TUNNEL_WINDOW, TunnelAvailability, TunnelCloseReason,
+};
 pub use mcp::{
     AgentToolSettings, McpCaller, McpConflictResolution, McpEnabledMatrix, McpHarnessToggle,
     McpImportCandidate, McpImportConflict, McpImportPreview, McpMachineToggle, McpRequest,

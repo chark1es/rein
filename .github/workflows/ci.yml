@@ -353,7 +353,7 @@ jobs:
       - run: >-
           cargo nextest run --locked --profile ci
           -p rein-daemon -p rein-harness --lib
-          -E '(package(rein-daemon) & test(terminal::session)) | (package(rein-harness) & test(windows_cmd_shim))'
+          -E '(package(rein-daemon) & (test(terminal::session) | test(local_servers::))) | (package(rein-harness) & test(windows_cmd_shim))'
 
   wasm:
     name: Browser transport wasm is current

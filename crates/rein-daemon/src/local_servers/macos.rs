@@ -72,8 +72,7 @@ pub(crate) fn parse_lsof(raw: &str) -> Vec<Listening> {
                 let Some((host, port)) = name.rsplit_once(':') else {
                     continue;
                 };
-                let (Some(all_interfaces), Ok(port)) = (classify(host), port.parse::<u16>())
-                else {
+                let (Some(all_interfaces), Ok(port)) = (classify(host), port.parse::<u16>()) else {
                     continue;
                 };
                 if port != 0 {
@@ -120,10 +119,7 @@ impl super::Probe for LsofProbe {
             .map(u32::to_string)
             .collect::<Vec<_>>()
             .join(",");
-        let args = [
-            "-nP", "-a", "-iTCP", "-sTCP:LISTEN", "-Fpn", "-p", &list,
-        ]
-        .map(str::to_owned);
+        let args = ["-nP", "-a", "-iTCP", "-sTCP:LISTEN", "-Fpn", "-p", &list].map(str::to_owned);
         // `lsof` exits 1 when nothing matched; its output is still the answer.
         let finished = run("/usr/sbin/lsof", &args)?;
         Ok(parse_lsof(&String::from_utf8_lossy(&finished.stdout)))

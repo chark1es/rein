@@ -381,7 +381,9 @@ async fn run(
             .remove(&stream_id);
     }
     if let Some(reason) = reason {
-        let _ = tx.send(Outbound::Text(closed_frame(stream_id, reason))).await;
+        let _ = tx
+            .send(Outbound::Text(closed_frame(stream_id, reason)))
+            .await;
     }
 }
 
@@ -443,7 +445,9 @@ mod tests {
             .open(&service, &ThreadId::new("t1"), port)
             .await
             .unwrap();
-        tunnels.data(id, b"GET / HTTP/1.1\r\n\r\n".to_vec()).unwrap();
+        tunnels
+            .data(id, b"GET / HTTP/1.1\r\n\r\n".to_vec())
+            .unwrap();
         tunnels.data(id, Vec::new()).unwrap();
         // The write is acknowledged with the running total.
         let ack = binary(next_frame(&mut rx).await);

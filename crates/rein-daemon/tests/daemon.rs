@@ -417,6 +417,8 @@ impl Client {
                 | ServerFrame::ScheduleEvent { .. }
                 | ServerFrame::ImportEvent { .. }
                 | ServerFrame::ProjectCloneEvent { .. }
+                | ServerFrame::LocalServersChanged { .. }
+                | ServerFrame::TunnelClosed { .. }
                 | ServerFrame::Watermark { .. } => {}
             }
         }

@@ -513,7 +513,10 @@ pub(crate) mod tests {
     #[test]
     fn discovery_is_off_only_for_zero_and_unsupported_without_a_probe() {
         assert_eq!(discovery_from_env(None, true), LocalServerDiscovery::On);
-        assert_eq!(discovery_from_env(Some("1"), true), LocalServerDiscovery::On);
+        assert_eq!(
+            discovery_from_env(Some("1"), true),
+            LocalServerDiscovery::On
+        );
         assert_eq!(
             discovery_from_env(Some("0"), true),
             LocalServerDiscovery::OffByEnvironment

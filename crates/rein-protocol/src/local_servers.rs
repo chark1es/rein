@@ -229,9 +229,7 @@ mod tests {
         assert_eq!(server.process_name, None);
     }
 
-    #[test]
-    fn the_window_fits_several_chunks() {
-        assert!(TUNNEL_WINDOW >= 4 * TUNNEL_CHUNK as u64);
-        assert!(TUNNEL_CHUNK < 512 * 1024 - crate::BINARY_HEADER_LEN);
-    }
+    // The window fits several chunks, and a chunk fits one secure frame.
+    const _: () = assert!(TUNNEL_WINDOW >= 4 * TUNNEL_CHUNK as u64);
+    const _: () = assert!(TUNNEL_CHUNK < 512 * 1024 - crate::BINARY_HEADER_LEN);
 }
