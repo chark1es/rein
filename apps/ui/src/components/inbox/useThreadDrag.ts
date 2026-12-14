@@ -337,8 +337,6 @@ export function useThreadDrag(input: {
         ? groupUnder(root, current.row, current.clientX, current.clientY)
         : null;
     const joins = under !== null && under !== own ? under : null;
-    const leaves = own !== null && inList && joins === null && under !== own;
-    current.groupDrop = joins ? { join: joins } : leaves ? { leave: true } : null;
     const target =
       inList && arrange && joins === null ? resolveDropTarget(items, current.key, slot) : null;
     const thread = threads[current.key];
@@ -360,6 +358,14 @@ export function useThreadDrag(input: {
           })
         : null;
     const valid = plan !== null && plan.kind !== "none";
+    // Settling by dragging keeps the thread in its group, as in T3.
+    const leaves =
+      own !== null &&
+      inList &&
+      joins === null &&
+      under !== own &&
+      !(valid && target?.section === "settled");
+    current.groupDrop = joins ? { join: joins } : leaves ? { leave: true } : null;
     current.plan = valid ? plan : null;
     current.dropSection = valid && target ? target.section : null;
 

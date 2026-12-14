@@ -8,6 +8,7 @@ type Handlers = {
   event: Array<(envelope: EventEnvelope) => void>;
   ready: Array<(info: ReadyInfo) => void>;
   available: Array<(version: string | null) => void>;
+  groups: Array<(enabled: boolean) => void>;
 };
 
 type Body = { type: string; [key: string]: unknown };
@@ -25,7 +26,7 @@ const fake = vi.hoisted(() => {
   type Answer = (body: Body) => unknown;
   const made: FakeClient[] = [];
   function makeClient(name: string, answer: Answer): FakeClient {
-    const handlers: Handlers = { status: [], event: [], ready: [], available: [] };
+    const handlers: Handlers = { status: [], event: [], ready: [], available: [], groups: [] };
     const requests: Body[] = [];
     const client = {
       name,
@@ -52,6 +53,10 @@ const fake = vi.hoisted(() => {
       },
       onHostUpdateAvailable: (listener: (version: string | null) => void) => {
         handlers.available.push(listener);
+        return () => undefined;
+      },
+      onThreadGroupsChanged: (listener: (enabled: boolean) => void) => {
+        handlers.groups.push(listener);
         return () => undefined;
       },
       start() {
@@ -309,6 +314,24 @@ describe("every computer at once (ADR-115)", () => {
     // The release was pulled: the front stops offering it.
     for (const listener of local.handlers.available) listener(null);
     expect(store.getState().selfUpdate?.available_version).toBeUndefined();
+  });
+
+  it("follows each computer's own Thread groups switch, on every device (ADR-145)", async () => {
+    const local = clientNamed("local");
+    const laptop = clientNamed("laptop");
+    for (const listener of local.handlers.ready) {
+      listener({ ...ready("host_desk", "m_desk"), threadGroups: false });
+    }
+    for (const listener of laptop.handlers.ready) {
+      listener({ ...ready("host_laptop", "m_laptop", false), threadGroups: false });
+    }
+    await settle();
+    // Another device turned it on for the laptop only.
+    for (const listener of laptop.handlers.groups) listener(true);
+    expect(store.getState().threadGroups).toBe(false);
+    expect(store.getState().elsewhere[LAPTOP]?.threadGroups).toBe(true);
+    for (const listener of local.handlers.groups) listener(true);
+    expect(store.getState().threadGroups).toBe(true);
   });
 
   it("lists both computers' threads once each, even with the same id", () => {
