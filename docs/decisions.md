@@ -10539,6 +10539,96 @@ in could not be named, and `reind name` would need the network); a CLI that talk
 daemon over its socket (the file works with the daemon stopped, and the daemon already watches
 files the CLI writes); a menu inside each hosts-menu row.
 
+## ADR-149: MCP Apps render inline through the hub; math in replies loads lazily
+
+**Status:** Accepted (2026-12-14).
+
+**Problem.** T3 Code renders MCP Apps (the `io.modelcontextprotocol/ui` extension, revision
+2026-01-26) under their tool calls, and typesets LaTeX in agent replies. rein showed neither: the
+hub dropped every tool's `_meta`, so it could not even tell a tool had a view, and replies showed
+TeX as raw text. The startup bundle was 893.7 KB of its 900 KB gzip budget, so neither KaTeX nor
+an app renderer could load at startup.
+
+### Decision
+
+**The hub forwards apps, because it sees both halves.** Every harness reaches every server through
+rein's one hub (ADR-006). The hub now keeps `_meta` on tool definitions, results and resource
+contents and passes it through. When a harness calls a tool whose `_meta.ui.resourceUri` is a
+`ui://` resource, under a thread's token, the hub remembers the call (server, tool, resource,
+bounded arguments and result) for that thread. When the harness reports the finished call, the
+daemon takes it (once, by thread, harness name `mcp__rein__<server>__<tool>` and arguments) and
+attaches it to the `ToolCall` as `mcp_app`, which the journal keeps with the call. So an app
+survives a restart and needs no extra state. A tool marked app-only (`visibility: ["app"]`) is left
+out of a harness's `tools/list` and refused if the harness calls it by name.
+
+**The daemon reads the app, never the client.** `ReadAppDocument` fetches the `ui://` resource from
+the server (only a resource one of the server's tools declares, and only `text/html` with the
+`mcp-app` profile, at most 5 MiB). A document is sent in parts that each fit one secure-transport
+frame once JSON-escaped (384 KiB of escaped text), with a digest so every part comes from the same
+copy (kept two minutes). It works the same on the desktop, the phone, the web app and through the
+relay.
+
+**The app runs in a sandbox with only what it declared.** The client builds the document from a
+trusted prefix: our doctype, a CSP allowing only the origins the app declared in `_meta.ui.csp`
+(`default-src 'none'`, no `'self'`, `connect-src 'none'` when it declared none), and a bootstrap
+script. The app's HTML follows with its doctype dropped; nothing scans it, so it cannot get ahead
+of the policy. The daemon keeps declared origins to scheme-qualified hosts (an optional `*.`
+wildcard and a port), so a value like `'unsafe-eval'` never widens it. The frame is
+`sandbox="allow-scripts allow-forms"`, without same-origin, popups or top navigation, with `allow`
+listing only the features the app asked for. Like the HTML preview, the shells serve it from the
+`rein-preview` origin (a `srcdoc` would inherit the window's `script-src 'self'`), the hosted web
+app uses its loader page, and the browser build uses `srcdoc`. Android WebViews without
+document-start scripts get the preview's notice instead of an app whose scripts never run.
+
+**The bridge checks every message, and the hub checks again.** The host side of the MCP Apps
+JSON-RPC bridge accepts JSON-RPC 2.0 objects of at most 1 MiB with a known method; anything else
+gets a JSON-RPC error. It answers `ui/initialize` (theme, style variables, width, locale,
+platform), sends `tool-input` and `tool-result` once the app says it is ready, follows
+`size-changed` (80 to 2000 px), and sends host-context changes on theme and width. An app's
+`tools/call`, `resources/read`, `ui/open-link` and `ui/message` run with at most four waiting.
+`CallAppTool` runs a tool only of the app's own server, under the thread's MCP scope (the harness's
+enable matrix and allowed servers and tools), and only one whose `visibility` includes `app`. A tool
+not annotated read-only, every link and every message to the thread waits for the person's yes in
+a bar above the app. Fixing the read-only check exposed that `ToolAnnotations` read and wrote
+snake_case, so `readOnlyHint` from servers was dropped and rein's own hints never reached
+harnesses; they are camelCase now and the old spelling is still read. The bootstrap reports
+`pagehide`, and the bridge stops when the app leaves its page, so a page it navigates to never
+inherits the bridge.
+
+**A per-server switch, on each computer.** `SetAppsEnabled` turns a server's apps off on this
+computer (`mcp_apps_disabled` in `mcp.db`, beside but not in the synced definition, by server name).
+With apps off the tools still run; the hub records no app, and refuses its document and tool calls.
+
+**Math loads only for blocks that may hold it.** A startup check (`mayContainMath`) lets through
+`\(`, `\[`, a ```` ```math ```` fence, or a `$` that a later `$` on the same line could close and
+that does not follow a space, so `$5 and $10` never loads anything. A block that passes renders
+plain until a lazy chunk arrives with the scanner and KaTeX. The scanner follows T3 Code's rules:
+`$…$` is one line, its opener is not followed by a space, tab or comma, its closer is not preceded
+by a space and not followed by a digit, and `\$` is a dollar; `$$…$$`, `\[…\]` and `\(…\)` may span
+lines; nothing in code is math. It swaps each formula for a private-use placeholder before
+Markdown parses (Markdown would turn `\{` into `{`) and a rehype step puts the formula back. KaTeX
+runs with `trust: false`, so a formula adds no links or attributes. Copying gives back the TeX as
+written. Settings → Appearance → **Math in replies** turns it off on this device; it is on by default
+(T3 Code's is off by default; rein's agents write math often enough that raw TeX reads worse).
+
+### Not done
+
+- Full-screen apps, `ui/update-model-context`, file downloads and per-app sign-in are not offered;
+  an app asking for them is told so. A link opens in the system browser, never a thread route.
+- Apps from rein's own tool providers are not supported; only upstream servers (local or shared)
+  render apps.
+- A frame can still navigate itself and put data in the URL; browsers have no `navigate-to`. The
+  bridge stops at once, but what the URL carried is gone (T3 Code has the same limit).
+
+### Consequences
+
+- Startup grew 1.8 KB gzip (893.7 to 895.5 KB): the strings, the detection check and the slot.
+  The math chunk (78.6 KB gzip, plus 8.1 KB of CSS and fonts loaded on demand) and the app frame
+  (5.6 KB gzip) load only when a reply needs them.
+- The protocol gains `ToolCall.mcp_app`, `McpServerView.apps_enabled`, five MCP requests and four
+  responses, all optional for older peers; an older daemon never attaches an app, and the client
+  says to update a computer that refuses the new requests.
+
 ## ADR-150: Themes are derived token overrides; custom CSS has a way back; a computer's colour lives on its daemon
 
 **Status:** Accepted (2026-12-13).
@@ -10632,93 +10722,3 @@ make the app change colour as the person moves between threads.
   `ServerFrame::MachineAppearance` and two hello fields, all optional for older peers.
 - tokens.css is still the source of truth for Quiet; a change there flows into derived themes
   through `QUIET_SEEDS` (tested equal to tokens.css) and the status hues in `palette.ts`.
-
-## ADR-149: MCP Apps render inline through the hub; math in replies loads lazily
-
-**Status:** Accepted (2026-12-14).
-
-**Problem.** T3 Code renders MCP Apps (the `io.modelcontextprotocol/ui` extension, revision
-2026-01-26) under their tool calls, and typesets LaTeX in agent replies. rein showed neither: the
-hub dropped every tool's `_meta`, so it could not even tell a tool had a view, and replies showed
-TeX as raw text. The startup bundle was 893.7 KB of its 900 KB gzip budget, so neither KaTeX nor
-an app renderer could load at startup.
-
-### Decision
-
-**The hub forwards apps, because it sees both halves.** Every harness reaches every server through
-rein's one hub (ADR-006). The hub now keeps `_meta` on tool definitions, results and resource
-contents and passes it through. When a harness calls a tool whose `_meta.ui.resourceUri` is a
-`ui://` resource, under a thread's token, the hub remembers the call (server, tool, resource,
-bounded arguments and result) for that thread. When the harness reports the finished call, the
-daemon takes it (once, by thread, harness name `mcp__rein__<server>__<tool>` and arguments) and
-attaches it to the `ToolCall` as `mcp_app`, which the journal keeps with the call. So an app
-survives a restart and needs no extra state. A tool marked app-only (`visibility: ["app"]`) is left
-out of a harness's `tools/list` and refused if the harness calls it by name.
-
-**The daemon reads the app, never the client.** `ReadAppDocument` fetches the `ui://` resource from
-the server (only a resource one of the server's tools declares, and only `text/html` with the
-`mcp-app` profile, at most 5 MiB). A document is sent in parts that each fit one secure-transport
-frame once JSON-escaped (384 KiB of escaped text), with a digest so every part comes from the same
-copy (kept two minutes). It works the same on the desktop, the phone, the web app and through the
-relay.
-
-**The app runs in a sandbox with only what it declared.** The client builds the document from a
-trusted prefix: our doctype, a CSP allowing only the origins the app declared in `_meta.ui.csp`
-(`default-src 'none'`, no `'self'`, `connect-src 'none'` when it declared none), and a bootstrap
-script. The app's HTML follows with its doctype dropped; nothing scans it, so it cannot get ahead
-of the policy. The daemon keeps declared origins to scheme-qualified hosts (an optional `*.`
-wildcard and a port), so a value like `'unsafe-eval'` never widens it. The frame is
-`sandbox="allow-scripts allow-forms"`, without same-origin, popups or top navigation, with `allow`
-listing only the features the app asked for. Like the HTML preview, the shells serve it from the
-`rein-preview` origin (a `srcdoc` would inherit the window's `script-src 'self'`), the hosted web
-app uses its loader page, and the browser build uses `srcdoc`. Android WebViews without
-document-start scripts get the preview's notice instead of an app whose scripts never run.
-
-**The bridge checks every message, and the hub checks again.** The host side of the MCP Apps
-JSON-RPC bridge accepts JSON-RPC 2.0 objects of at most 1 MiB with a known method; anything else
-gets a JSON-RPC error. It answers `ui/initialize` (theme, style variables, width, locale,
-platform), sends `tool-input` and `tool-result` once the app says it is ready, follows
-`size-changed` (80 to 2000 px), and sends host-context changes on theme and width. An app's
-`tools/call`, `resources/read`, `ui/open-link` and `ui/message` run with at most four waiting.
-`CallAppTool` runs a tool only of the app's own server, under the thread's MCP scope (the harness's
-enable matrix and allowed servers and tools), and only one whose `visibility` includes `app`. A tool
-not annotated read-only, every link and every message to the thread waits for the person's yes in
-a bar above the app. Fixing the read-only check exposed that `ToolAnnotations` read and wrote
-snake_case, so `readOnlyHint` from servers was dropped and rein's own hints never reached
-harnesses; they are camelCase now and the old spelling is still read. The bootstrap reports
-`pagehide`, and the bridge stops when the app leaves its page, so a page it navigates to never
-inherits the bridge.
-
-**A per-server switch, on each computer.** `SetAppsEnabled` turns a server's apps off on this
-computer (`mcp_apps_disabled` in `mcp.db`, beside but not in the synced definition, by server name).
-With apps off the tools still run; the hub records no app, and refuses its document and tool calls.
-
-**Math loads only for blocks that may hold it.** A startup check (`mayContainMath`) lets through
-`\(`, `\[`, a ```` ```math ```` fence, or a `$` that a later `$` on the same line could close and
-that does not follow a space, so `$5 and $10` never loads anything. A block that passes renders
-plain until a lazy chunk arrives with the scanner and KaTeX. The scanner follows T3 Code's rules:
-`$…$` is one line, its opener is not followed by a space, tab or comma, its closer is not preceded
-by a space and not followed by a digit, and `\$` is a dollar; `$$…$$`, `\[…\]` and `\(…\)` may span
-lines; nothing in code is math. It swaps each formula for a private-use placeholder before
-Markdown parses (Markdown would turn `\{` into `{`) and a rehype step puts the formula back. KaTeX
-runs with `trust: false`, so a formula adds no links or attributes. Copying gives back the TeX as
-written. Settings → Appearance → **Math in replies** turns it off on this device; it is on by default
-(T3 Code's is off by default; rein's agents write math often enough that raw TeX reads worse).
-
-### Not done
-
-- Full-screen apps, `ui/update-model-context`, file downloads and per-app sign-in are not offered;
-  an app asking for them is told so. A link opens in the system browser, never a thread route.
-- Apps from rein's own tool providers are not supported; only upstream servers (local or shared)
-  render apps.
-- A frame can still navigate itself and put data in the URL; browsers have no `navigate-to`. The
-  bridge stops at once, but what the URL carried is gone (T3 Code has the same limit).
-
-### Consequences
-
-- Startup grew 1.8 KB gzip (893.7 to 895.5 KB): the strings, the detection check and the slot.
-  The math chunk (78.6 KB gzip, plus 8.1 KB of CSS and fonts loaded on demand) and the app frame
-  (5.6 KB gzip) load only when a reply needs them.
-- The protocol gains `ToolCall.mcp_app`, `McpServerView.apps_enabled`, five MCP requests and four
-  responses, all optional for older peers; an older daemon never attaches an app, and the client
-  says to update a computer that refuses the new requests.
