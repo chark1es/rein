@@ -20,6 +20,7 @@ import {
   useThreadSettings,
 } from "@/features/threads/settings";
 import type { RuntimeMode } from "@/gen";
+import { machineName } from "@/hooks/use-inbox-input";
 import { errorWords } from "@/lib/client/errors";
 import {
   restartContinueSupported,
@@ -341,6 +342,46 @@ export function SidebarThreadSettings() {
 }
 
 /**
+ * Settings → Labs → Thread groups (ADR-145): the computer in front's own
+ * switch, off by default. Every device follows it, so it is read from the
+ * daemon's hello and its broadcasts, never from this device.
+ */
+export function ThreadGroupsSetting() {
+  const { t } = useTranslation("settings");
+  const enabled = useApp((state) => state.threadGroups);
+  const computer = useApp((state) =>
+    state.focus ? machineName(state.focus, state.machines[state.focus]?.name) : "",
+  );
+  const { settings, saving } = useLifecycleSettings();
+  const older = enabled === null;
+  return (
+    <>
+      <div className="q-field">
+        <div className="lab">
+          <div className="t">{t("labs.threadGroups")}</div>
+          <div className="s">{t("labs.threadGroupsHint")}</div>
+        </div>
+        <div className="ctl">
+          <Switch
+            checked={enabled === true}
+            aria-label={t("labs.threadGroups")}
+            disabled={older || saving || settings === null}
+            onCheckedChange={() =>
+              void saveLifecycleSettings({ thread_groups: enabled !== true }, "threadGroups")
+            }
+          />
+        </div>
+      </div>
+      <p className="q-field-note">
+        {older
+          ? t("labs.threadGroupsOlder", { computer })
+          : t("labs.threadGroupsNote", { computer })}
+      </p>
+    </>
+  );
+}
+
+/**
  * Settings → Labs → Sidebar: T3's "boring sidebar" (Labs → Group by
  * project), per device and off by default.
  */
@@ -364,6 +405,7 @@ export function GroupByProjectSetting() {
         </div>
       </div>
       <p className="q-field-note">{t("labs.groupByProjectNote")}</p>
+      <ThreadGroupsSetting />
     </div>
   );
 }

@@ -215,17 +215,20 @@ export function cleanGroupName(input: string): string | null {
  * group joins it; any other name, a settled group's included, creates a new
  * group.
  */
-export function groupForName(
-  name: string,
-  listed: readonly MergedGroup[],
-): MergedGroup | null {
+export function groupForName(name: string, listed: readonly MergedGroup[]): MergedGroup | null {
   const wanted = name.trim().toLocaleLowerCase();
   return listed.find((group) => group.name.toLocaleLowerCase() === wanted) ?? null;
 }
 
 /** A new group named `name`, with a random id so two groups of one name stay apart. */
 export function newGroup(name: string, now: Date, random: () => string): ThreadGroup {
-  return { id: `grp_${random().replace(/[^A-Za-z0-9]/g, "").slice(0, 40)}`, name, named_at: now.toISOString() };
+  return {
+    id: `grp_${random()
+      .replace(/[^A-Za-z0-9]/g, "")
+      .slice(0, 40)}`,
+    name,
+    named_at: now.toISOString(),
+  };
 }
 
 /**

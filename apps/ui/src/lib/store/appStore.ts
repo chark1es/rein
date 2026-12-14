@@ -29,8 +29,8 @@ import type {
   RewoundPrompt,
   RuntimeMode,
   SelfUpdate,
-  ThreadId,
   ThreadGroup,
+  ThreadId,
   ThreadOrderKey,
   ThreadSummary,
   TurnId,
@@ -4441,6 +4441,17 @@ export function noteContinueAfterRestart(enabled: boolean | undefined): void {
   if (state.continueAfterRestart === null) return;
   const next = enabled !== false;
   if (state.continueAfterRestart !== next) setState({ ...state, continueAfterRestart: next });
+}
+
+/**
+ * Keeps the connected daemon's Thread groups switch current after a save
+ * (ADR-145), before its broadcast arrives. An older daemon (`null`) stays
+ * as it is.
+ */
+export function noteThreadGroups(enabled: boolean | null | undefined): void {
+  const state = getState();
+  if (state.threadGroups === null || enabled === undefined || enabled === null) return;
+  if (state.threadGroups !== enabled) setState({ ...state, threadGroups: enabled });
 }
 
 /**

@@ -44,8 +44,8 @@ import { monogram } from "@/lib/grouping";
 import { formatNumber } from "@/lib/i18n";
 import { inboxForState, needsAttention, routeThreadId, shelfRows } from "@/lib/inbox";
 import { openNewThread, toggleProject, useApp } from "@/lib/store/appStore";
-import { cn } from "@/lib/utils";
 import { groupOf } from "@/lib/threadGroups";
+import { cn } from "@/lib/utils";
 
 /**
  * The connection while it is coming up and nothing is wrong yet (ADR-092):

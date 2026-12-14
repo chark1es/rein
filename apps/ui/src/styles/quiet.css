@@ -11642,3 +11642,196 @@ button.q-upd-notes {
   font-weight: 400;
   color: var(--fg-3);
 }
+
+/* Thread groups (ADR-145): a heading over the group's rows in Pinned and
+   Active. Neutral like a project folder; only the needs-you word and a drop
+   target take the accent. */
+.q-tg + .q-tg {
+  margin-top: 4px;
+}
+.q-tg + .q-rows,
+.q-rows + .q-tg {
+  margin-top: 8px;
+}
+.q-tg-h {
+  display: flex;
+  align-items: center;
+  position: relative;
+}
+.q-tg-tog {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  height: 28px;
+  padding: 0 8px 0 10px;
+  border-radius: 6px;
+  color: var(--fg-2);
+  cursor: default;
+  transition: background var(--duration-micro);
+}
+.q-tg-ic {
+  flex: none;
+  color: var(--fg-3);
+}
+.q-tg-nm {
+  min-width: 0;
+  font-weight: 600;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.q-tg-grow {
+  flex: 1;
+}
+.q-tg-ct {
+  flex: none;
+  font-size: 12px;
+  color: var(--fg-3);
+}
+.q-tg-urg {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--fg-3);
+  white-space: nowrap;
+}
+.q-tg-urg.needsYou,
+.q-tg-urg.unread {
+  color: var(--accent-tx);
+}
+.q-tg-chev {
+  flex: none;
+  color: var(--fg-3);
+  transition: transform var(--duration-popup) var(--ease-enter);
+}
+.q-tg-more {
+  position: absolute;
+  right: 26px;
+  width: 24px;
+  height: 24px;
+  opacity: 0;
+  background: var(--bg-side);
+  transition: opacity var(--duration-micro);
+}
+/* Phone: a 44 px heading in thumb reach, its ⋯ always shown. */
+.q-tg-ph .q-tg-tog {
+  height: 44px;
+  padding: 0 52px 0 16px;
+  border-radius: 0;
+  font-size: 15px;
+}
+.q-tg-ph .q-tg-ct,
+.q-tg-ph .q-tg-urg {
+  font-size: 14px;
+}
+.q-tg-ph .q-tg-more {
+  right: 8px;
+  width: 44px;
+  height: 44px;
+  opacity: 1;
+  background: transparent;
+}
+@media (hover: hover) {
+  .q-tg-tog:hover {
+    background: var(--hover);
+  }
+}
+.q-tg-tog:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: -2px;
+}
+.q-tg-h.act .q-tg-nm {
+  color: var(--fg);
+}
+.q-tg-tog[aria-expanded="false"] .q-tg-chev {
+  transform: rotate(-90deg);
+}
+.q-tg-h:hover .q-tg-more,
+.q-tg-h:focus-within .q-tg-more,
+.q-tg-more[data-state="open"] {
+  opacity: 1;
+}
+@media (hover: hover) {
+  .q-tg-more:hover {
+    background: var(--hover);
+  }
+}
+.q-tg-h[data-drop-target] .q-tg-tog {
+  color: var(--accent-tx);
+  background: var(--accent-soft);
+}
+.q-tg-h[data-drop-target] .q-tg-ic,
+.q-tg-h[data-drop-target] .q-tg-chev {
+  color: var(--accent-tx);
+}
+@media (prefers-reduced-motion: reduce) {
+  .q-tg-chev {
+    transition: none;
+  }
+}
+/* Add to group: the groups to pick, then Create group. */
+.q-tg-pick {
+  display: flex;
+  flex-direction: column;
+  max-height: 240px;
+  overflow-y: auto;
+}
+.q-tg-pick-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  min-height: 32px;
+  padding: 0 8px;
+  border-radius: 6px;
+  color: var(--fg);
+  font-size: 13px;
+  text-align: left;
+}
+.q-tg-pick-nm {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.q-tg-pick-row[aria-selected="true"] {
+  background: var(--sel);
+}
+@media (hover: hover) {
+  .q-tg-pick-row:hover {
+    background: var(--hover);
+  }
+}
+.q-tg-pick-row:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: -2px;
+}
+.q-tg-pick-row:disabled {
+  opacity: 0.45;
+}
+.q-tg-create {
+  color: var(--fg-2);
+}
+@media (pointer: coarse) {
+  .q-tg-pick-row {
+    min-height: 44px;
+    font-size: 16px;
+  }
+}
+/* The new-thread draft says which group the thread joins. */
+.q-nt-group {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  margin: 0;
+  padding: 0 4px;
+  font-size: 12px;
+  color: var(--fg-2);
+}

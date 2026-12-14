@@ -334,7 +334,9 @@ export function ThreadSections({
     (section: ThreadSection) =>
     (thread: ThreadSummary): RowDrag => ({
       section,
-      ...(anyDrag ? { onPointerDown: (event) => drag.onRowPointerDown(event, thread, section) } : {}),
+      ...(anyDrag
+        ? { onPointerDown: (event) => drag.onRowPointerDown(event, thread, section) }
+        : {}),
       ...(dragEnabled
         ? {
             onSweepPointerDown: (event, action) =>

@@ -339,7 +339,8 @@ export function useThreadDrag(input: {
     const joins = under !== null && under !== own ? under : null;
     const leaves = own !== null && inList && joins === null && under !== own;
     current.groupDrop = joins ? { join: joins } : leaves ? { leave: true } : null;
-    const target = inList && arrange && joins === null ? resolveDropTarget(items, current.key, slot) : null;
+    const target =
+      inList && arrange && joins === null ? resolveDropTarget(items, current.key, slot) : null;
     const thread = threads[current.key];
     const plan =
       target && thread

@@ -5,6 +5,7 @@ import {
   ChevronDownIcon,
   FolderGit2Icon,
   FolderIcon,
+  Layers2Icon,
   MessageSquareDashedIcon,
   PaperclipIcon,
   RefreshCwIcon,
@@ -220,7 +221,7 @@ type EnvMode = "local" | "worktree";
  * offers to start from the local branch instead.
  */
 export function NewThreadView() {
-  const { t } = useTranslation(["dialogs", "common", "composer", "settings"]);
+  const { t } = useTranslation(["dialogs", "common", "composer", "settings", "sidebar"]);
   const open = useApp((state) => state.ui.newThreadOpen);
   const onStartScreen = useApp((state) => state.ui.route.kind === "inbox");
   const hosts = useApp((state) => state.hosts);
@@ -262,6 +263,10 @@ export function NewThreadView() {
   );
 
   const preset = useApp((state) => state.ui.newThreadPreset);
+  // **New thread in group** (ADR-145): the person can still start it outside
+  // the group; a new draft asks again.
+  const [groupDropped, setGroupDropped] = useState<object | null>(null);
+  const draftGroup = preset?.group && groupDropped !== preset ? preset.group : null;
   const chooserOpen = useApp((state) => state.ui.newThreadChooserOpen);
   const chat = preset?.chat === true;
   const [host, setHost] = useState<HostId | "">("");
@@ -956,7 +961,7 @@ export function NewThreadView() {
       // client, and is refused if the draft moved since the press.
       ...(preset.machine ? { machine: preset.machine } : {}),
       // **New thread in group** (ADR-145): it joins the group when it starts.
-      ...(preset.group ? { group: preset.group } : {}),
+      ...(draftGroup ? { group: draftGroup } : {}),
       // Only what the person picked is sent; an untouched form leaves the
       // model and level to the harness's own configuration (see
       // `modelToSend`), as does an agent that names no models.
@@ -1561,6 +1566,23 @@ export function NewThreadView() {
                   </Button>
                 </div>
               </div>
+            ) : null}
+            {draftGroup ? (
+              <p className="q-nt-group">
+                <Layers2Icon className="q-icon s14 q-tg-ic" strokeWidth={1.5} aria-hidden />
+                <span className="min-w-0 truncate">
+                  {t("sidebar:groups.draft", { name: draftGroup.name })}
+                </span>
+                <button
+                  type="button"
+                  className="q-ibtn"
+                  aria-label={t("sidebar:groups.draftRemove")}
+                  title={t("sidebar:groups.draftRemove")}
+                  onClick={() => setGroupDropped(preset)}
+                >
+                  <XIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
+                </button>
+              </p>
             ) : null}
             {savedStart && !starting ? (
               <p role="status" className="m-0 px-1 text-xs text-fg-2">

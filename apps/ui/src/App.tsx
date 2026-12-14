@@ -10,6 +10,7 @@ import { startComputerSignIn } from "@/features/remote/computerSignIn";
 import { startMachineSync } from "@/features/remote/machineSync";
 import { initializeRemote } from "@/features/remote/remoteStore";
 import { initializeSubagents } from "@/features/subagents/subagentStore";
+import { startThreadGroupSync } from "@/features/threads/groups";
 import { startPhoneOta } from "@/features/updates/phoneOtaStore";
 import { startUsageWatch } from "@/features/usage/usageStore";
 import { useKeyboardShortcuts } from "@/hooks/use-keyboard-shortcuts";
@@ -35,6 +36,8 @@ export function App() {
     // Signing in on the desktop also makes this computer reachable (ADR-096).
     startComputerSignIn();
     initializeSubagents();
+    // A computer that missed a group rename or ungroup catches up (ADR-145).
+    startThreadGroupSync();
     // The toaster (a child) is listening by now: say why a link that opened
     // the app could not be used.
     reportLaunchLinkFailures();

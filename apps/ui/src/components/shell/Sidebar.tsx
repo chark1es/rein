@@ -116,10 +116,10 @@ import {
   useApp,
 } from "@/lib/store/appStore";
 import { LOCAL_MACHINE, type MachineKey } from "@/lib/store/machines";
+import { groupOf } from "@/lib/threadGroups";
 import { cn } from "@/lib/utils";
 import { hostStatus } from "./hostStatus";
 import { sidebarSpeaksFor, useConnectionProblem } from "./useConnectionProblem";
-import { groupOf } from "@/lib/threadGroups";
 
 const SKELETON_WIDTHS: Array<[string, string]> = [
   ["78%", "42%"],

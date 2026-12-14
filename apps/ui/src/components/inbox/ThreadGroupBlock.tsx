@@ -20,13 +20,13 @@ import {
   MenuTrigger,
 } from "@/components/ui/menu";
 import { Tip } from "@/components/ui/tooltip";
+import { openGroupRename } from "@/features/threads/groupDialogs";
 import {
   pinThreadGroup,
   startThreadInGroup,
   toggleGroup,
   ungroupThreadGroup,
 } from "@/features/threads/groups";
-import { openGroupRename } from "@/features/threads/groupDialogs";
 import type { ThreadSummary } from "@/gen";
 import { formatNumber } from "@/lib/i18n";
 import { groupUrgency, type MergedGroup } from "@/lib/threadGroups";
@@ -94,7 +94,10 @@ export function ThreadGroupBlock({
       data-group-drop={group.id}
       data-drag-slide=""
     >
-      <div className={cn("q-tg-h", active && "act")} {...(dropTarget ? { "data-drop-target": "" } : {})}>
+      <div
+        className={cn("q-tg-h", active && "act")}
+        {...(dropTarget ? { "data-drop-target": "" } : {})}
+      >
         <Menu>
           <MenuContextTrigger
             role="button"
@@ -115,21 +118,21 @@ export function ThreadGroupBlock({
               strokeWidth={1.5}
               aria-hidden
             />
-            <span className="nm" title={group.name}>
+            <span className="q-tg-nm" title={group.name}>
               {group.name}
             </span>
-            <span className="grow" />
+            <span className="q-tg-grow" />
             {urgency ? (
               <span className={cn("q-tg-urg", urgency)}>
                 {urgency === "needsYou" ? <span className="q-dot you" aria-hidden /> : null}
                 {t(`groups.urgency.${urgency}`)}
               </span>
             ) : closed ? (
-              <span className="ct q-num" title={t("groups.count", { count: rows.length })}>
+              <span className="q-tg-ct q-num" title={t("groups.count", { count: rows.length })}>
                 {formatNumber(rows.length)}
               </span>
             ) : null}
-            <ChevronDownIcon className="q-icon s14 chev" strokeWidth={1.5} aria-hidden />
+            <ChevronDownIcon className="q-icon s14 q-tg-chev" strokeWidth={1.5} aria-hidden />
           </MenuContextTrigger>
           {menu}
         </Menu>

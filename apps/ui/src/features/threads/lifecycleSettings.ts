@@ -18,6 +18,7 @@ import { DEFAULT_SNOOZE_PRESETS, type SnoozePresetSetting } from "@/lib/snooze";
 import {
   getClient,
   noteContinueAfterRestart,
+  noteThreadGroups,
   pushToast,
   threadLifecycleSupported,
   useApp,
@@ -141,20 +142,25 @@ export async function loadLifecycleSettings(): Promise<void> {
 /** Saves a change; the daemon answers with what it stored, which the page then shows. */
 export async function saveLifecycleSettings(
   patch: Partial<ThreadLifecycleSettings>,
-  failure: "autoSettle" | "snooze" = "autoSettle",
+  failure: "autoSettle" | "snooze" | "threadGroups" = "autoSettle",
 ): Promise<boolean> {
   const current = state.settings;
   if (!current) return false;
   const next: ThreadLifecycleSettings = { ...current, ...patch };
   update({ saving: true, error: null, settings: next });
+  // The Thread groups switch is sent only when this save changes it: another
+  // device may have turned it on since this one read the settings, and the
+  // daemon keeps the stored value when it is left out (ADR-145).
+  const { thread_groups: _groups, ...withoutGroups } = next;
   try {
     const response = await getClient().request({
       type: "set_thread_lifecycle_settings",
-      settings: next,
+      settings: patch.thread_groups === undefined ? withoutGroups : next,
     });
     if (response.type === "thread_lifecycle_settings") {
       update({ saving: false, settings: response.settings });
       noteContinueAfterRestart(response.settings.continue_after_restart);
+      noteThreadGroups(response.settings.thread_groups);
       return true;
     }
     update({ saving: false, settings: current });
@@ -167,7 +173,9 @@ export async function saveLifecycleSettings(
       title:
         failure === "snooze"
           ? i18n.t("settings:threads.snooze.failed")
-          : i18n.t("settings:threads.autoSettle.failed"),
+          : failure === "threadGroups"
+            ? i18n.t("settings:labs.threadGroupsFailed")
+            : i18n.t("settings:threads.autoSettle.failed"),
       description: errorWords(proto).message,
     });
     return false;

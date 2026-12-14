@@ -22,7 +22,13 @@ import {
   type MergedGroup,
 } from "@/lib/threadGroups";
 import { closeGroupDialog, useGroupDialog } from "./groupDialogs";
-import { groupOfRow, makeGroup, renameThreadGroup, setThreadsGroup, useThreadGroups } from "./groups";
+import {
+  groupOfRow,
+  makeGroup,
+  renameThreadGroup,
+  setThreadsGroup,
+  useThreadGroups,
+} from "./groups";
 
 /** Mounted once by the shell, beside the other thread dialogs (ADR-145). */
 export function ThreadGroupDialogs() {
@@ -113,8 +119,8 @@ function AssignForm({ ids, groups }: { ids: string[]; groups: Map<string, Merged
                     onClick={() => void join(group)}
                   >
                     <Layers2Icon className="q-icon s14 q-tg-ic" strokeWidth={1.5} aria-hidden />
-                    <span className="nm">{group.name}</span>
-                    <span className="ct q-num">
+                    <span className="q-tg-pick-nm">{group.name}</span>
+                    <span className="q-tg-ct q-num">
                       {t("groups.count", { count: group.members.length })}
                     </span>
                   </button>
@@ -132,8 +138,8 @@ function AssignForm({ ids, groups }: { ids: string[]; groups: Map<string, Merged
                 disabled={busy}
                 onClick={() => void join(null)}
               >
-                <PlusIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
-                <span className="nm">{t("groups.dialog.create", { name })}</span>
+                <PlusIcon className="q-icon s14 q-tg-ic" strokeWidth={1.5} aria-hidden />
+                <span className="q-tg-pick-nm">{t("groups.dialog.create", { name })}</span>
               </button>
             ) : null}
           </DialogBody>
