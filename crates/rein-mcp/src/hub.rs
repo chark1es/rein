@@ -1528,9 +1528,7 @@ impl McpHub {
                 records
                     .iter()
                     .find(|record| record.id == share.server_id)
-                    .map(|record| {
-                        (record.name.clone(), share.policy, record.revision.clone())
-                    })
+                    .map(|record| (record.name.clone(), share.policy, record.revision.clone()))
             })
             .collect();
         grants.sort_by(|left, right| left.0.cmp(&right.0));

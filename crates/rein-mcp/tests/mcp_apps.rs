@@ -492,10 +492,7 @@ async fn another_endpoint_is_another_server_for_the_apps_it_showed() {
     grants.borrow_and_update();
     let cwd = std::env::temp_dir().to_string_lossy().into_owned();
     hub.upsert(fixture_input(Some(cwd))).await.unwrap();
-    assert!(
-        grants.has_changed().unwrap(),
-        "peers hear the new revision"
-    );
+    assert!(grants.has_changed().unwrap(), "peers hear the new revision");
     let moved = revision(hub.grants_for(&HostId::new("host_b")).await.unwrap());
     assert_ne!(moved, shared);
     assert!(is_gone(

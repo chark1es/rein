@@ -522,10 +522,11 @@ impl SqliteRegistry {
         let columns = sqlx::query("PRAGMA table_info(mcp_servers)")
             .fetch_all(&self.pool)
             .await?;
-        if !columns
-            .iter()
-            .any(|column| column.try_get::<String, _>("name").is_ok_and(|name| name == "revision"))
-        {
+        if !columns.iter().any(|column| {
+            column
+                .try_get::<String, _>("name")
+                .is_ok_and(|name| name == "revision")
+        }) {
             sqlx::query("ALTER TABLE mcp_servers ADD COLUMN revision TEXT NOT NULL DEFAULT ''")
                 .execute(&self.pool)
                 .await?;

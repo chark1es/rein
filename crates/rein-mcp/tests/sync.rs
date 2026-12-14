@@ -3552,7 +3552,10 @@ async fn a_sync_rename_keeps_the_upstream_revision_its_apps_are_bound_to() {
     );
     assert_eq!(value_of(&b, "charts-b").await, Some(token("b")));
     assert_eq!(after.revision, before.revision);
-    assert_eq!(b.hub.server_identity("charts-b").await, Some(identity.clone()));
+    assert_eq!(
+        b.hub.server_identity("charts-b").await,
+        Some(identity.clone())
+    );
     assert_eq!(
         b.hub.upstream_revision("charts-b").await,
         Some(before.revision.clone()),
@@ -3591,7 +3594,13 @@ async fn a_sync_rename_keeps_the_upstream_revision_its_apps_are_bound_to() {
     b.sync.sync_now().await;
     a.sync.sync_now().await;
     assert_eq!(
-        a.hub.registry().get("charts").await.unwrap().unwrap().revision,
+        a.hub
+            .registry()
+            .get("charts")
+            .await
+            .unwrap()
+            .unwrap()
+            .revision,
         changed.revision
     );
 }

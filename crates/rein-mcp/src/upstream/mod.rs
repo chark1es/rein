@@ -914,7 +914,11 @@ impl Managed {
     /// (ADR-149), or its refusal when this entry runs another revision. A
     /// shared server's owner checks it again: the revision crosses the peer
     /// link in [`crate::apps::PEER_REVISION_PARAM`].
-    fn app_params(&self, revision: Option<&str>, mut params: Value) -> Result<Value, UpstreamError> {
+    fn app_params(
+        &self,
+        revision: Option<&str>,
+        mut params: Value,
+    ) -> Result<Value, UpstreamError> {
         let Some(revision) = revision else {
             return Ok(params);
         };
