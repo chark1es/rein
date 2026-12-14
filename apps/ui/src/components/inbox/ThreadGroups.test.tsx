@@ -349,10 +349,13 @@ describe("dragging threads into and out of a group (ADR-145)", () => {
       () => document.querySelector("[data-group-drop='g1']"),
       (y) => y < 40,
     );
+    // The last measured element is the settled row; below it is still the list.
+    const rows = document.querySelectorAll("[data-drag-item], [data-drag-marker]");
+    expect(rows[rows.length - 1]?.getAttribute("data-drag-item")).toBe("done");
     press(row("r1") as HTMLElement, 20);
-    moveTo(5000);
+    moveTo(590);
     expect(row("r1")?.textContent).not.toContain("Remove from group");
-    release(5000);
+    release(590);
     expect(calls.setThreadsGroup).not.toHaveBeenCalled();
   });
 
