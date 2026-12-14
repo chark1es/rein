@@ -13,7 +13,9 @@ All notable changes to rein are recorded here. The format follows
   says which harnesses its login shell is missing. It then installs a signed reind there (or
   keeps a newer one), starts it, and connects through an SSH tunnel the app keeps open and
   reconnects after sleep. **Remove** revokes this app on the computer and closes the tunnel.
-  Linux and macOS computers. See docs/computers.md (ADR-142).
+  It says when rein would stop while you're signed out of the computer (`loginctl
+  enable-linger`), and works with an SSH `ControlMaster` for computers behind 2FA. Linux and
+  macOS computers. See docs/computers.md (ADR-142).
 - **See a dev server running on another computer, from any device.** When the agent or a terminal
   in a thread starts a dev server, the thread's **Preview** tab lists it under **Servers** as
   `localhost:<port>`. **Open** shows the page right in the tab: directly on the same computer, and

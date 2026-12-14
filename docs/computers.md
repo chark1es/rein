@@ -82,30 +82,44 @@ phone and the web app don't offer this.
   or keeps a password, and never forwards your agent. A computer that would ask for a password or
   a passphrase says **Signing in needs you**: add your key with `ssh-copy-id`. For a computer
   behind 2FA, turn on `ControlMaster` in `~/.ssh/config` and open an SSH session to it in a
-  terminal first; rein reuses that connection.
-- **Host keys.** The first time, rein shows the computer's key fingerprint. Compare it with
-  `ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub` on the computer before you choose **Trust
-  and continue**. rein keeps keys you trusted in its own file and never adds one by itself. A key
-  that changed is refused: if you reinstalled the computer, remove its old key from your
-  `known_hosts`.
-- **Test connection** checks that SSH signs in, that the computer runs Linux (x86_64 or ARM64) or
-  macOS, and which of `claude`, `codex` and `opencode` its login shell finds. A harness rein runs
+  terminal first; rein reuses that connection, and stops using it when you remove the computer.
+  Windows' built-in OpenSSH can't share a connection this way, so from a Windows desktop a
+  computer that asks for a code each time can't be added over SSH: use a key the computer accepts
+  without a code (with `ssh-agent` holding its passphrase), or pair it another way under **Add
+  host** (sign it in to your account, or a pairing code).
+- **Host keys.** The first time, rein shows the computer's key fingerprint and the command that
+  prints it on the computer (`ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub`, or the `rsa` or
+  `ecdsa` file for those key types). Compare them before you choose **Trust and continue**. rein
+  keeps keys you trusted in its own file and never adds one by itself; your own `known_hosts` is
+  read exactly as your config says. A key that changed is refused: if you reinstalled the
+  computer, remove its old key from your `known_hosts`.
+- **Test connection** checks that SSH signs in, that the computer runs Linux (x86_64, or ARM64
+  with glibc 2.35 or newer) or macOS, and which of `claude`, `codex` and `opencode` its login
+  shell finds. On Linux with systemd it also says whether rein keeps running while you're signed
+  out: if not, rein stops when the tunnel closes (this computer sleeps or quits), along with any
+  agent running there. Run `loginctl enable-linger` on that computer to keep it running. A harness rein runs
   there must be on the login shell's `PATH`; check with
   `ssh user@host "sh -lc 'command -v claude codex opencode'"`.
 - **Installing rein there.** If the computer already has reind as new as the newest release (or
-  newer), rein keeps it. Otherwise this app downloads the release, checks its signature exactly as
+  newer), rein keeps it. A reind older than 2.7.0 can't pair over SSH: rein installs a newer one,
+  or, when it can't download one, asks you to update reind on that computer. If an older reind
+  is running there, rein restarts it onto the new one. Otherwise this app downloads the release, checks its signature exactly as
   `reind update` does, copies it to `~/.rein/bin/reind` and checks it again there. It never
   installs a binary that isn't signed, so a development build of the app can only add computers
   that already have reind. reind then runs as your user's service (or in the background where
   there is no service manager), or the one already running is used.
 - **The tunnel.** rein pairs over an SSH tunnel to the computer's own loopback port, which this
-  app keeps open while it runs: network access on that computer stays off, and the tunnel listens
-  on `127.0.0.1` here only. After sleep or a network change it reconnects by itself; **Reconnect**
+  app keeps open while it runs: network access on that computer stays off, the pairing works only
+  through that tunnel (never over its LAN listener, if that is on), and the tunnel listens on
+  `127.0.0.1` here only. **Add** says the computer is added only once this app has paired with
+  it; if the computer refuses, it says so and nothing is left half-added. After sleep or a network change it reconnects by itself; **Reconnect**
   in Settings → Hosts → Over SSH dials at once. The computer is then connected like any other, with
   its threads in the one inbox.
 - **Pair again** opens a new pairing if the first one didn't finish or you revoked this app on the
-  computer. **Remove** revokes this app on the computer, closes the tunnel and forgets it here;
-  rein stays installed there. If the computer can't be reached, remove this app from its paired
+  computer. This app uses a key of its own for each computer added over SSH, so **Remove**
+  revokes only that key there (another alias of the same computer stays paired), closes the
+  tunnel and forgets it here, its saved threads included; rein stays installed there. A computer
+  that is also signed in to your account shows once, as the one added over SSH. If the computer can't be reached, remove this app from its paired
   devices under Settings → Hosts → This computer on that computer.
 
 ## Naming a computer

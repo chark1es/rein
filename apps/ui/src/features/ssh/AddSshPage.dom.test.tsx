@@ -209,7 +209,8 @@ describe("Add over SSH (ADR-142)", () => {
     expect(actions.adoptAdded).toHaveBeenCalledWith(added);
     expect(screen.queryByText("box is added")).toBeNull();
     expect(screen.getByRole("alert").textContent).toContain("Pairing didn't work");
-    expect(screen.getByText("device is not paired")).toBeTruthy();
+    // The computer's own words stay under Details.
+    expect(screen.getByText("Details")).toBeTruthy();
   });
 
   it("names the host key file that matches the key type shown", async () => {

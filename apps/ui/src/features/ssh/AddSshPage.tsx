@@ -35,7 +35,11 @@ import { noteSshComputerAdded } from "./sshComputers";
  */
 export function fingerprintCommand(keyType: string | undefined): string {
   const file =
-    keyType?.toUpperCase() === "RSA" ? "rsa" : keyType?.toUpperCase() === "ECDSA" ? "ecdsa" : "ed25519";
+    keyType?.toUpperCase() === "RSA"
+      ? "rsa"
+      : keyType?.toUpperCase() === "ECDSA"
+        ? "ecdsa"
+        : "ed25519";
   return `ssh-keygen -lf /etc/ssh/ssh_host_${file}_key.pub`;
 }
 

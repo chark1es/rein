@@ -9,6 +9,8 @@ import {
   createSecureTransportFactory,
   directEndpointUrl,
   ensureDeviceIdentity,
+  ensureNamedIdentity,
+  forgetNamedIdentity,
   HIDDEN_TICK_MS,
   IDLE_TICK_MS,
   kindForEndpoint,
@@ -32,6 +34,9 @@ const secrets = vi.hoisted(() => {
     forgetSecret: (key: string) => {
       store.delete(key);
     },
+    deleteSecret: async (key: string) => {
+      store.delete(key);
+    },
   };
 });
 
@@ -43,6 +48,7 @@ vi.mock("@/lib/platform/secrets", () => ({
   peekSecret: secrets.peekSecret,
   setSecret: secrets.setSecret,
   forgetSecret: secrets.forgetSecret,
+  deleteSecret: secrets.deleteSecret,
   onSecretNotSaved: () => () => undefined,
   onSecretSaved: () => () => undefined,
 }));
@@ -321,6 +327,71 @@ describe("secure transport cancellation", () => {
 });
 
 describe("a computer added over SSH (ADR-142)", () => {
+  it("keeps a key of its own per computer, apart from the device's, and renews it once forgotten", async () => {
+    const own = await ensureDeviceIdentity();
+    const box = await ensureNamedIdentity("rein.ssh.identity.box");
+    const alias = await ensureNamedIdentity("rein.ssh.identity.alias");
+    expect(new Set([own, box, alias]).size).toBe(3);
+    // Kept: the same computer gets the same key again.
+    expect(await ensureNamedIdentity("rein.ssh.identity.box")).toBe(box);
+    // Removing one forgets only its key; the device's and the other stay.
+    await forgetNamedIdentity("rein.ssh.identity.box");
+    const renewed = await ensureNamedIdentity("rein.ssh.identity.box");
+    expect(renewed).not.toBe(box);
+    expect(await ensureNamedIdentity("rein.ssh.identity.alias")).toBe(alias);
+    expect(await ensureDeviceIdentity()).toBe(own);
+  });
+
+  it("dials with the computer's own key, read on every attempt", async () => {
+    const previous = globalThis.WebSocket;
+    Object.defineProperty(globalThis, "WebSocket", {
+      value: FakeSocket,
+      configurable: true,
+      writable: true,
+    });
+    try {
+      let key = "identity-for-box";
+      const factory = createSecureTransportFactory({
+        remote: {
+          daemonPublic: "aa".repeat(32),
+          paths: [{ kind: "direct", endpoint: "ws://127.0.0.1:52012/secure" }],
+          machineId: "ssh:fedcba9876543210",
+          sessionKey: "test.ssh.session.identity",
+          identity: async () => key,
+        },
+      });
+      const context = { url: "ws://127.0.0.1:52012/secure", token: null, attempt: 0 };
+      const handlers = {
+        onOpen: () => undefined,
+        onMessage: () => undefined,
+        onClose: () => undefined,
+        onError: () => undefined,
+      };
+      const before = cores.length;
+      const first = factory(context);
+      first.connect(handlers);
+      await waitFor(() => cores.length === before + 1);
+      expect((cores[before] as FakeCore & { config: { identity?: string } }).config.identity).toBe(
+        "identity-for-box",
+      );
+      first.close();
+      key = "renewed-identity";
+      const second = factory({ ...context, attempt: 1 });
+      second.connect(handlers);
+      await waitFor(() => cores.length === before + 2);
+      expect(
+        (cores[before + 1] as FakeCore & { config: { identity?: string } }).config.identity,
+      ).toBe("renewed-identity");
+      second.close();
+    } finally {
+      Object.defineProperty(globalThis, "WebSocket", {
+        value: previous,
+        configurable: true,
+        writable: true,
+      });
+    }
+  });
+
   it("presents its one-time secret until a handshake succeeds, then never again", async () => {
     const previous = globalThis.WebSocket;
     Object.defineProperty(globalThis, "WebSocket", {

@@ -9,12 +9,7 @@ import { identity_public } from "@/gen/transport-wasm/rein_transport_wasm";
 import { decodeDirectPairing } from "@/lib/client/secure";
 import { loadTransportWasm } from "@/lib/client/wasm";
 import { forgetSecret } from "@/lib/platform/secrets";
-import {
-  type SshAdded,
-  type SshFailure,
-  type SshShell,
-  sshShell,
-} from "@/lib/platform/sshShell";
+import { type SshAdded, type SshFailure, type SshShell, sshShell } from "@/lib/platform/sshShell";
 import {
   clientFor,
   connectedMachines,
