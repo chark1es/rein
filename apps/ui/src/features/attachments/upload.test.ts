@@ -216,7 +216,7 @@ describe("formatBytes", () => {
         request,
         sendBinary: vi.fn(),
         onBinary: () => () => undefined,
-      } as unknown as Parameters<typeof AttachmentUploader>[0];
+      } as unknown as ConstructorParameters<typeof AttachmentUploader>[0];
 
       const uploader = new FreshUploader(fakeClient, new File(["hello"], "note.txt"));
       const runPromise = uploader.start();

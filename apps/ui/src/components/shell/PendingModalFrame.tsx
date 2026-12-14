@@ -42,19 +42,31 @@ export function PendingModalFrame({
   const isPhone = useIsPhone();
   const titleId = useId();
   const dialogRef = useRef<HTMLDivElement | null>(null);
+  const previousRef = useRef<HTMLElement | null>(null);
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
 
+  const dismiss = () => {
+    const previous = previousRef.current;
+    previousRef.current = null;
+    onCloseRef.current();
+    if (previous?.isConnected) {
+      previous.focus({ preventScroll: true });
+    }
+  };
+  const dismissRef = useRef(dismiss);
+  dismissRef.current = dismiss;
+
   useEffect(() => {
-    const previous = document.activeElement instanceof HTMLElement ? document.activeElement : null;
-    const dialog = dialogRef.current;
-    dialog?.focus({ preventScroll: true });
+    previousRef.current =
+      document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    dialogRef.current?.focus({ preventScroll: true });
 
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key === "Escape") {
         event.preventDefault();
         event.stopPropagation();
-        onCloseRef.current();
+        dismissRef.current();
         return;
       }
       if (event.key !== "Tab") return;
@@ -87,15 +99,6 @@ export function PendingModalFrame({
     window.addEventListener("keydown", onKeyDown, true);
     return () => {
       window.removeEventListener("keydown", onKeyDown, true);
-      // Restore focus only if the real lazy dialog did not already take it.
-      const active = document.activeElement;
-      const stillOwned =
-        !active ||
-        active === document.body ||
-        (dialog !== null && (active === dialog || dialog.contains(active)));
-      if (stillOwned && previous?.isConnected) {
-        previous.focus({ preventScroll: true });
-      }
     };
   }, []);
 
@@ -110,7 +113,7 @@ export function PendingModalFrame({
         aria-hidden="true"
         data-slot="pending-modal-backdrop"
         className="fixed inset-0 bg-scrim/60"
-        onClick={onClose}
+        onClick={dismiss}
       />
       <div
         ref={dialogRef}
@@ -143,7 +146,7 @@ export function PendingModalFrame({
             type="button"
             aria-label={t("close")}
             className="hit-area relative -mt-1 -me-2 inline-flex size-8 shrink-0 cursor-default items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-accent hover:text-foreground outline-none focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-ring"
-            onClick={onClose}
+            onClick={dismiss}
           >
             <XIcon className="size-4" aria-hidden="true" />
           </button>
