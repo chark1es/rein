@@ -532,7 +532,11 @@ describe("what the MCP page says and allows while syncing (ADR-136 rule 9)", () 
 
 describe("the MCP Apps switch on the MCP page (ADR-149)", () => {
   it("a switch another client of this computer flips shows here, and the next click flips it back (ADR-149)", async () => {
-    const ready: McpServerView = { ...waiting, status: "ready", sync: null };
+    const ready: McpServerView = {
+      ...waiting,
+      status: "ready",
+      sync: { from_machine: "desk", waiting: false, held_back: false },
+    };
     const sent: McpRequest[] = [];
     setMcpRequesterForTests((request) => {
       sent.push(request);
