@@ -1043,6 +1043,7 @@ const DEMO_THREAD_IDS = new Set(["thr_a", "thr_h", "thr_j", "thr_l", "thr_p"]);
  */
 const MOCK_SUGGESTIONS: Record<string, string> = {
   thr_h: "Run the terminal tests on Windows too",
+  thr_j: "Add a test that replays an old DPoP proof after the nonce rotates, and check that both the desktop and the phone refuse it",
 };
 const MOCK_FOLLOW_UPS = [
   "Run the full test suite",
