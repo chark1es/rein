@@ -16,7 +16,12 @@ vi.mock("@/features/threads/groups", async (importOriginal) => ({
 }));
 
 import { reloadClosedGroups } from "@/features/threads/groups";
-import { setWorkingSection } from "@/features/threads/settings";
+import {
+  getThreadSettings,
+  reloadThreadSettings,
+  setWorkingSection,
+  toggleSection,
+} from "@/features/threads/settings";
 import { partitionThreads } from "@/lib/inbox";
 import { ThreadSections } from "./ThreadSections";
 
@@ -160,6 +165,7 @@ const optionTitles = () =>
 beforeAll(installPopupStubs);
 beforeEach(() => {
   window.localStorage.clear();
+  reloadThreadSettings();
   reloadClosedGroups();
   setWorkingSection(true);
   calls.setThreadsGroup.mockClear();
@@ -331,6 +337,7 @@ describe("dragging threads into and out of a group (ADR-145)", () => {
   it("keeps a member in its group when it is released over Settled, even without reordering", () => {
     // Two computers listed: reordering is off, but the drop still lands
     // somewhere, and Settled is not "outside the group".
+    if (!getThreadSettings().openSections.settled) toggleSection("settled");
     renderList(
       [
         ...ROWS,
@@ -343,8 +350,6 @@ describe("dragging threads into and out of a group (ADR-145)", () => {
       ],
       { lifecycle: 2, laptop: { rows: [thread("lap", { title: "Laptop thread" })], groups: true } },
     );
-    const shelf = screen.queryByRole("button", { name: /^Settled/ });
-    if (shelf && shelf.getAttribute("aria-expanded") === "false") fireEvent.click(shelf);
     stubLayout(
       () => document.querySelector("[data-group-drop='g1']"),
       (y) => y < 40,
