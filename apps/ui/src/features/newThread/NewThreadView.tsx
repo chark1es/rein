@@ -1750,15 +1750,16 @@ export function NewThreadView() {
         data-testid="new-thread-view"
       >
         <div className="q-ph-nav">
+          {/* Names the screen it returns to: the inbox ("Back to inbox", as a
+              thread's does), or over a thread just Back. Its name always
+              holds the word it shows. */}
           <button
             type="button"
             className="navbtn"
-            aria-label={t("newThread.close")}
+            aria-label={onStartScreen ? t("thread:header.back") : undefined}
             onClick={closeNewThread}
           >
             <ChevronLeftIcon className="q-icon s22 -ms-1" strokeWidth={1.5} aria-hidden />
-            {/* Names the screen it returns to: the inbox, or (over a
-                thread) just Back. */}
             {onStartScreen ? t("thread:header.inbox") : t("newThread.back")}
           </button>
           <span className="ttl">{title}</span>

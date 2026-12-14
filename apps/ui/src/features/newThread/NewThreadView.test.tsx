@@ -2389,7 +2389,7 @@ describe("NewThreadView drafts", () => {
 
     render(<NewThreadView />);
     await waitFor(() => expect(textarea().disabled).toBe(false));
-    fireEvent.click(screen.getByRole("button", { name: "Close new thread" }));
+    fireEvent.click(screen.getByRole("button", { name: "Back to inbox" }));
     expect(mock.closeNewThread).toHaveBeenCalled();
   });
 
@@ -2401,14 +2401,16 @@ describe("NewThreadView drafts", () => {
 
     const view = render(<NewThreadView />);
     await waitFor(() => expect(textarea().disabled).toBe(false));
-    expect(screen.getByRole("button", { name: "Close new thread" }).textContent).toBe("Inbox");
+    // Its name holds the word it shows.
+    expect(screen.getByRole("button", { name: "Back to inbox" }).textContent).toBe("Inbox");
     view.unmount();
 
     // Over a thread it goes back to that thread, not the inbox.
     mock.state.ui.route = { kind: "thread" };
     render(<NewThreadView />);
     await waitFor(() => expect(textarea().disabled).toBe(false));
-    expect(screen.getByRole("button", { name: "Close new thread" }).textContent).toBe("Back");
+    expect(screen.getByRole("button", { name: "Back" }).textContent).toBe("Back");
+    expect(screen.queryByRole("button", { name: "Close new thread" })).toBeNull();
   });
 
   it("drops the heading on a short phone and puts the project and computer over the composer", async () => {
