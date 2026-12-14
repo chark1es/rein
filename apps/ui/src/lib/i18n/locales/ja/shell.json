@@ -649,5 +649,15 @@
       "attention": "対応待ち",
       "working": "実行中"
     }
+  },
+  "bulk": {
+    "notConnected": "そのコンピューターは接続されていません。",
+    "failed_settle_other": "{{count, number}} 件中 {{done, number}} 件のスレッドを整理しました",
+    "failed_unsettle_other": "{{count, number}} 件中 {{done, number}} 件のスレッドの整理を解除しました",
+    "failed_snooze_other": "{{count, number}} 件中 {{done, number}} 件のスレッドをスヌーズしました",
+    "failed_wake_other": "{{count, number}} 件中 {{done, number}} 件のスレッドのスヌーズを解除しました",
+    "failed_pin_other": "{{count, number}} 件中 {{done, number}} 件のスレッドをピン留めしました",
+    "failed_unpin_other": "{{count, number}} 件中 {{done, number}} 件のスレッドのピン留めを外しました",
+    "failedOn_other": "{{computer}} の {{count, number}} 件のスレッドは変わりませんでした。"
   }
 }
