@@ -19,11 +19,9 @@ import { isSettled } from "@/lib/inbox";
 import {
   type AppState,
   clientFor,
-  connectedMachines,
   getState,
   openNewThreadOn,
   pinThread,
-  sliceFor,
   store,
   threadTarget,
   unpinThread,
@@ -44,9 +42,25 @@ import { pushToast } from "@/lib/toast";
 // Which computers list groups
 // ---------------------------------------------------------------------------
 
+/**
+ * One computer's connection fields: the store's own for the computer in
+ * front, its copy in `elsewhere` otherwise (`sliceFor`, read straight from
+ * the state so a selector needs nothing else).
+ */
+function sliceIn(key: MachineKey | null, state: AppState) {
+  return key === null || key === state.focus ? state : state.elsewhere[key];
+}
+
+/** Every connected computer, the one in front first (`connectedMachines`). */
+function machinesIn(state: AppState): MachineKey[] {
+  const keys = state.focus === null ? [] : [state.focus];
+  for (const key of Object.keys(state.elsewhere)) if (!keys.includes(key)) keys.push(key);
+  return keys;
+}
+
 /** Whether a computer has Thread groups on (an older daemon has no switch). */
 export function groupsOnMachine(key: MachineKey | null, state: AppState = getState()): boolean {
-  return sliceFor(key, state)?.threadGroups === true;
+  return sliceIn(key, state)?.threadGroups === true;
 }
 
 /** Whether a merged-list row's computer lists groups. */
@@ -56,8 +70,8 @@ export function groupsOnFor(state: AppState): InGroups {
 
 /** Every connected computer's switch, as one string, so a selector compares equal. */
 function switchesKey(state: AppState): string {
-  return connectedMachines(state)
-    .map((key) => `${key}=${sliceFor(key, state)?.threadGroups ?? "-"}`)
+  return machinesIn(state)
+    .map((key) => `${key}=${sliceIn(key, state)?.threadGroups ?? "-"}`)
     .join("\u0000");
 }
 
@@ -70,7 +84,7 @@ export function useInGroups(): InGroups {
 
 /** Whether any connected computer lists groups. */
 export function useAnyGroups(): boolean {
-  return useApp((state) => connectedMachines(state).some((key) => groupsOnMachine(key, state)));
+  return useApp((state) => machinesIn(state).some((key) => groupsOnMachine(key, state)));
 }
 
 /** Whether the thread `id` names is on a computer that lists groups. */
@@ -173,7 +187,7 @@ export async function ungroupThreadGroup(group: MergedGroup): Promise<boolean> {
   let ok = true;
   for (const key of memberMachines(group)) {
     const client = clientFor(key);
-    const online = sliceFor(key)?.connection.status === "online";
+    const online = sliceIn(key, getState())?.connection.status === "online";
     if (!client || !online) {
       rememberUngroup(key, group.id, at);
       continue;
@@ -206,7 +220,7 @@ export function startThreadInGroup(group: MergedGroup): boolean {
   const state = getState();
   const lead = [...group.members].reverse().find((member) => {
     const key = machineOfRow(member.thread_id, state.focus);
-    return groupsOnMachine(key, state) && sliceFor(key, state)?.connection.status === "online";
+    return groupsOnMachine(key, state) && sliceIn(key, state)?.connection.status === "online";
   });
   if (!lead) {
     pushToast({ variant: "error", title: i18n.t("sidebar:groups.toasts.noComputer") });
@@ -215,7 +229,7 @@ export function startThreadInGroup(group: MergedGroup): boolean {
   const key = machineOfRow(lead.thread_id, state.focus);
   if (key === null) return false;
   const { threadId } = threadTarget(lead.thread_id, state);
-  const own = sliceFor(key, state)?.threads[threadId] ?? lead;
+  const own = sliceIn(key, state)?.threads[threadId] ?? lead;
   return openNewThreadOn(
     own.chat
       ? { machine: key, host: own.host }
@@ -307,13 +321,13 @@ const inFlight = new Set<string>();
  * sent once at a time, and the daemon ignores a repeat.
  */
 export function syncThreadGroups(state: AppState = getState()): void {
-  const machines = connectedMachines(state).filter(
-    (key) => groupsOnMachine(key, state) && sliceFor(key, state)?.connection.status === "online",
+  const machines = machinesIn(state).filter(
+    (key) => groupsOnMachine(key, state) && sliceIn(key, state)?.connection.status === "online",
   );
   if (machines.length === 0) return;
   const rows: Array<{ machine: MachineKey; thread: ThreadSummary }> = [];
   for (const machine of machines) {
-    for (const thread of Object.values(sliceFor(machine, state)?.threads ?? {})) {
+    for (const thread of Object.values(sliceIn(machine, state)?.threads ?? {})) {
       rows.push({ machine, thread });
     }
   }
@@ -376,9 +390,9 @@ export function startThreadGroupSync(): () => void {
   let last: unknown = null;
   const unsubscribe = store.subscribe(() => {
     const state = getState();
-    const marker = `${switchesKey(state)}|${connectedMachines(state)
+    const marker = `${switchesKey(state)}|${machinesIn(state)
       .map((key) => {
-        const slice = sliceFor(key, state);
+        const slice = sliceIn(key, state);
         return `${slice?.connection.status}`;
       })
       .join(",")}`;
@@ -415,7 +429,7 @@ export function groupOfRow(id: string, state: AppState = getState()): string | n
   const key = machineOfRow(id, state.focus);
   if (!groupsOnMachine(key, state)) return null;
   const { threadId } = threadTarget(id, state);
-  return sliceFor(key, state)?.threads[threadId]?.group?.id ?? null;
+  return sliceIn(key, state)?.threads[threadId]?.group?.id ?? null;
 }
 
 /** A group as every connected computer's rows make it up now, outside React. */

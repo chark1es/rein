@@ -16,6 +16,7 @@ vi.mock("@/lib/store/appStore", () => ({
   getClient: () => ({ request: mock.request }),
   pushToast: vi.fn(),
   noteContinueAfterRestart: (enabled: boolean | undefined) => mock.noted.push(enabled),
+  noteThreadGroups: () => undefined,
   restartContinueSupported: (state: { continueAfterRestart: boolean | null }) =>
     state.continueAfterRestart !== null,
   threadLifecycleSupported: (state: { threadLifecycle: number }) => state.threadLifecycle >= 2,
@@ -98,6 +99,19 @@ describe("Settings → Threads → Auto-settle", () => {
     );
     // The daemon's answer is what the page shows.
     expect(days.value).toBe("14");
+  });
+
+  it("never sends a Thread groups switch it did not change (ADR-145)", async () => {
+    // Another device may have turned Thread groups on since this one read
+    // the settings; an unrelated save leaves the stored switch alone.
+    stored = { ...stored, thread_groups: false };
+    render(<AutoSettleSettings />);
+    const keep = await screen.findByRole("switch", { name: "Keep threads with a pull request" });
+    await act(async () => {
+      fireEvent.click(keep);
+    });
+    await waitFor(() => expect(sent().at(-1)?.keep_pull_requests).toBe(true));
+    expect(sent().at(-1)).not.toHaveProperty("thread_groups");
   });
 
   it("refuses a day count outside 1 to 90 and puts the saved one back", async () => {
