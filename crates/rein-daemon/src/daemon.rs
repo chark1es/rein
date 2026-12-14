@@ -961,6 +961,23 @@ impl DaemonBuilder {
         worktrees.start();
         schedules.start();
 
+        // Durable workflows (ADR-152): definitions in `<data dir>/workflows`,
+        // runs in their own `workflows.db`. A Labs feature, off by default;
+        // the service opens either way so the page can show the folder.
+        let workflows = Arc::new(
+            crate::workflows::WorkflowService::open(
+                &self.config.data_dir,
+                Arc::new(crate::workflows::ManagerAgentHost::new(
+                    Arc::clone(&manager),
+                    hosts.local_id().clone(),
+                )),
+                Arc::new(crate::threads::SystemClock),
+            )
+            .await
+            .map_err(|error| anyhow::anyhow!("open workflows: {error}"))?,
+        );
+        workflows.start();
+
         let harness_versions = Arc::new(crate::harness_versions::HarnessVersionService::new(
             Arc::clone(&catalog),
             self.harness_registry
@@ -1095,6 +1112,7 @@ impl DaemonBuilder {
             guest,
             schedules,
             memory,
+            workflows,
         })
     }
 }
@@ -1153,6 +1171,8 @@ pub struct Daemon {
     schedules: Arc<ScheduleService>,
     /// Cross-harness memory (ADR-085).
     memory: Arc<crate::memory::MemoryService>,
+    /// Durable workflows (ADR-152).
+    workflows: Arc<crate::workflows::WorkflowService>,
     /// The network-listener setting resolved at build time.
     network_access_enabled: bool,
 }
@@ -1308,6 +1328,11 @@ impl Daemon {
     /// Cross-harness memory (tests and diagnostics).
     pub fn memory(&self) -> Arc<crate::memory::MemoryService> {
         Arc::clone(&self.memory)
+    }
+
+    /// Durable workflows (tests and diagnostics).
+    pub fn workflows(&self) -> Arc<crate::workflows::WorkflowService> {
+        Arc::clone(&self.workflows)
     }
 
     /// Binds the primary and optional extra listener.
@@ -1478,6 +1503,7 @@ impl Daemon {
             ),
             schedules: Arc::clone(&self.schedules),
             memory: Arc::clone(&self.memory),
+            workflows: Arc::clone(&self.workflows),
             uptime: Arc::clone(&uptime),
         };
 
@@ -1782,6 +1808,9 @@ impl BoundDaemon {
             task.abort();
         }
         schedules.shutdown().await;
+        // Before the thread manager: a driver aborted here records nothing,
+        // so its run resumes on the next start.
+        state.workflows.shutdown().await;
         forge.shutdown();
         pr_links.shutdown();
         mcp.shutdown().await;

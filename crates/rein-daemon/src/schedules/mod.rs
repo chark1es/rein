@@ -39,6 +39,7 @@ pub use math::{
 };
 pub use webhook::{
     MAX_RENDERED_PROMPT_BYTES, UNTRUSTED_NOTICE, WebhookRequest, placeholder_count, render_prompt,
+    sanitize as sanitize_webhook_request, wrap_untrusted,
 };
 
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -1995,7 +1996,7 @@ fn new_webhook_path() -> String {
     format!("{WEBHOOK_PREFIX}{}", crate::auth::generate_token())
 }
 
-fn constant_time_eq(left: &str, right: &str) -> bool {
+pub(crate) fn constant_time_eq(left: &str, right: &str) -> bool {
     left.len() == right.len() && left.as_bytes().ct_eq(right.as_bytes()).unwrap_u8() == 1
 }
 

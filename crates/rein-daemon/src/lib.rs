@@ -93,6 +93,7 @@ pub mod thread_waits;
 pub mod threads;
 pub mod update;
 pub mod uptime;
+pub mod workflows;
 pub mod worktrees;
 
 pub use cli::{Cli, Command};
@@ -169,6 +170,10 @@ pub async fn run(config: Config, command: Command) -> anyhow::Result<()> {
             scopes,
         } => pair(&config, direct, label, scopes).await,
         Command::Service { command } => service::run(&config, command),
+        Command::Workflow { command } => {
+            println!("{}", workflows::cli::run(&config, command).await?);
+            Ok(())
+        }
         Command::Update {
             check,
             version,

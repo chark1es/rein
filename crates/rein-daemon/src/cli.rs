@@ -152,6 +152,13 @@ pub enum Command {
         #[command(subcommand)]
         command: crate::service::ServiceCommand,
     },
+    /// List, start, follow and cancel workflows (Settings → Labs →
+    /// Workflows must be on to start one).
+    Workflow {
+        /// What to do.
+        #[command(subcommand)]
+        command: crate::workflows::cli::WorkflowCommand,
+    },
     /// Install the latest signed release, or roll back the last update.
     Update {
         /// Print the current and latest versions without changing anything.

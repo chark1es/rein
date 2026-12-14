@@ -1371,7 +1371,7 @@ impl Inner {
 ///
 /// A turn's text is split into one message per stretch between tool calls, so
 /// the parts are joined in order rather than the last one kept.
-fn latest_reply(events: impl IntoIterator<Item = Event>) -> String {
+pub(crate) fn latest_reply(events: impl IntoIterator<Item = Event>) -> String {
     let mut turn = None;
     let mut parts: Vec<String> = Vec::new();
     for event in events {
