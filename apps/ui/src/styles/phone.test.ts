@@ -92,3 +92,16 @@ describe("phone.css", () => {
     expect(imports.at(-1)).toBe("phone");
   });
 });
+
+describe("the phone draft", () => {
+  it("caps the box's growth so Start stays on a short screen", () => {
+    const css = code(phone);
+    const at = css.indexOf(".q-draft-comp textarea {");
+    expect(at).toBeGreaterThan(-1);
+    expect(css.slice(at, css.indexOf("}", at))).toMatch(/max-height: min\(208px, 28dvh\)/);
+  });
+
+  it("keeps the composer at the bottom when the heading is left out", () => {
+    expect(rule(code(phone), ".q-draft-ph-dock.short")).toMatch(/margin-top: auto/);
+  });
+});

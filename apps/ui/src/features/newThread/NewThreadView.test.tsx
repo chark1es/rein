@@ -86,6 +86,8 @@ const mock = vi.hoisted(() => {
     running: new Set<string>(),
     /** The phone layout is on. */
     phone: false,
+    /** The window is short, as a phone's is with its keyboard up. */
+    short: false,
     /** The attachment tray key the draft last asked for. */
     trayKey: "",
     /** Every tray matcher the draft asked to clear. */
@@ -148,6 +150,9 @@ vi.mock("@/features/proxy/proxyStore", () => ({
 
 vi.mock("@/hooks/use-media-query", () => ({
   useIsPhone: () => mock.phone,
+  // A short window (a phone with its keyboard up) is the only other query the draft asks.
+  useMediaQuery: (query: string) => query.includes("max-height") && mock.short,
+  usePrefersReducedMotion: () => false,
 }));
 
 // Dictation stands in as a button that adds spoken words after the box's text,
@@ -422,6 +427,7 @@ describe("NewThreadView drafts", () => {
     mock.state.ui.newThreadChooserOpen = false;
     mock.state.ui.route = { kind: "thread" };
     mock.phone = false;
+    mock.short = false;
     // The chooser (or a project's own action) names the folder.
     mock.state.ui.newThreadPreset = { host: "host_a", workspace: DEFAULT_NEW_THREAD_WORKSPACE };
     mock.harness.agents = [];
@@ -2235,6 +2241,38 @@ describe("NewThreadView drafts", () => {
     await waitFor(() => expect(textarea().disabled).toBe(false));
     fireEvent.click(screen.getByRole("button", { name: "Close new thread" }));
     expect(mock.closeNewThread).toHaveBeenCalled();
+  });
+
+  it("drops the heading on a short phone and puts the project and computer over the composer", async () => {
+    mock.state.hosts = { host_a: host("host_a", "atlas") };
+    mock.state.localHostId = "host_a";
+    mock.state.ui.newThreadPreset = { host: "host_a", workspace: "/tmp/api" };
+    mock.phone = true;
+    mock.short = true;
+
+    render(<NewThreadView />);
+    await waitFor(() => expect(textarea().disabled).toBe(false));
+    expect(screen.queryByRole("heading", { level: 1 })).toBeNull();
+    const context = screen.getByTestId("draft-context");
+    expect(within(context).getByRole("button", { name: "Change project (api)" })).toBeTruthy();
+    expect(within(context).getByRole("button", { name: "Host: atlas" })).toBeTruthy();
+    // It sits over the composer.
+    const composer = screen.getByRole("group", { name: "New thread message" });
+    expect(
+      context.compareDocumentPosition(composer) & Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
+  });
+
+  it("keeps the heading on a phone with room for it", async () => {
+    mock.state.hosts = { host_a: host("host_a", "atlas") };
+    mock.state.localHostId = "host_a";
+    mock.state.ui.newThreadPreset = { host: "host_a", workspace: "/tmp/api" };
+    mock.phone = true;
+
+    render(<NewThreadView />);
+    await waitFor(() => expect(textarea().disabled).toBe(false));
+    expect(screen.getByRole("heading", { level: 1 }).textContent).toContain("api");
+    expect(screen.queryByTestId("draft-context")).toBeNull();
   });
 
   it("names the computer as T3's phone does: 'on ‹machine›' with a right chevron", async () => {

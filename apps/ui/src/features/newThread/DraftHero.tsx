@@ -290,8 +290,12 @@ function DraftProjectList({
   );
 }
 
-/** The "No project" choice on a phone's chat hero, beside the machine. */
-export function PhoneNoProject({ label }: { label: string }) {
+/**
+ * The project as a phone control (T3's folder chip): "No project" beside the
+ * machine on a chat's heading, and the project itself in the row over the
+ * composer when the screen is too short for the heading.
+ */
+export function PhoneProjectChip({ label }: { label: string }) {
   const { t } = useTranslation("dialogs");
   return (
     <button

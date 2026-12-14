@@ -283,10 +283,15 @@
   }
   .q-draft-ph-dock {
     flex: none;
+    min-height: 0;
     display: flex;
     flex-direction: column;
     gap: 6px;
     padding: 6px 12px max(12px, env(safe-area-inset-bottom, 0px));
+  }
+  /* No heading above it: the composer still waits at the bottom. */
+  .q-draft-ph-dock.short {
+    margin-top: auto;
   }
   .q-draft-ph-dock .q-draft-notes {
     position: static;
@@ -365,10 +370,13 @@
   .q-draft-comp .q-comp-in {
     padding: 12px 16px 4px;
   }
+  /* The box grows to about a quarter of the screen, so Start and the
+     controls stay on a short screen too. */
   .q-draft-comp textarea {
     font-size: 16px;
     line-height: 22px;
     min-height: 44px;
+    max-height: min(208px, 28dvh);
   }
   .q-draft-comp .q-comp-f {
     padding: 0 8px 8px;

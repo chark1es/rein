@@ -65,7 +65,7 @@ import { EnhancePromptButton } from "@/features/text-generation/EnhancePromptBut
 import { useThreadSettings } from "@/features/threads/settings";
 import { DictationButton } from "@/features/voice/DictationButton";
 import type { HarnessKind, HostId, ProtoError, RuntimeMode } from "@/gen";
-import { useIsPhone } from "@/hooks/use-media-query";
+import { useIsPhone, useMediaQuery } from "@/hooks/use-media-query";
 import { draftPrompts } from "@/lib/composerHistory";
 import { type ComposerPicker, useComposerPicker } from "@/lib/composerPickers";
 import {
@@ -128,7 +128,7 @@ import {
   DraftHero,
   type DraftHeroMode,
   PhoneDraftHero,
-  PhoneNoProject,
+  PhoneProjectChip,
   useDockTransition,
 } from "./DraftHero";
 import { DraftMachineChip, machineTrigger } from "./DraftMachineChip";
@@ -232,6 +232,9 @@ export function NewThreadView() {
   const localHostId = useApp((state) => state.localHostId);
   const connection = useApp((state) => state.connection.status);
   const isPhone = useIsPhone();
+  // Too short for the heading (a phone with its keyboard up): T3 Code's
+  // compact draft, with the project and machine over the composer instead.
+  const short = useMediaQuery("(max-height: 600px)");
   // Where this draft was opened. A start that fails moves the route to the
   // start screen under the draft; one opened over a thread still closes.
   const [openedOnStart, setOpenedOnStart] = useState<boolean | null>(null);
@@ -1708,14 +1711,22 @@ export function NewThreadView() {
           <span className="ttl">{title}</span>
           <span className="q-ph-nav-actions" />
         </div>
-        <div className="q-draft-ph-hero">
-          <PhoneDraftHero mode={hero.mode} projectName={hero.projectName}>
-            {chat ? <PhoneNoProject label={targetName} /> : null}
-            {machine}
-          </PhoneDraftHero>
-        </div>
-        <div className="q-draft-ph-dock">
+        {short ? null : (
+          <div className="q-draft-ph-hero">
+            <PhoneDraftHero mode={hero.mode} projectName={hero.projectName}>
+              {chat ? <PhoneProjectChip label={targetName} /> : null}
+              {machine}
+            </PhoneDraftHero>
+          </div>
+        )}
+        <div className={cn("q-draft-ph-dock", short && "short")}>
           {notes}
+          {short ? (
+            <div className="q-draft-strip" data-testid="draft-context">
+              <PhoneProjectChip label={targetName} />
+              {machine}
+            </div>
+          ) : null}
           {workspacePicker || originSwitch || folderNote ? (
             <div className="q-draft-strip">
               {workspacePicker}
