@@ -10479,6 +10479,7 @@ make the app change colour as the person moves between threads.
   `ServerFrame::MachineAppearance` and two hello fields, all optional for older peers.
 - tokens.css is still the source of truth for Quiet; a change there flows into derived themes
   through `QUIET_SEEDS` (tested equal to tokens.css) and the status hues in `palette.ts`.
+
 ## ADR-155: Claude's prompts are answered over stdio, every subagent asks on its parent's card, and the Subagents tab lists every subagent
 
 **Status:** Accepted (2026-12-13). Amends ADR-005 (Claude Code adapter), ADR-038 and ADR-078.
