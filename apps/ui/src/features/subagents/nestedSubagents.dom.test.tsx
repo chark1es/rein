@@ -1,0 +1,315 @@
+// @vitest-environment jsdom
+
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+
+import { ApprovalCard } from "@/components/thread/ApprovalCard";
+import type { NativeSubagent, SubagentView, ThreadSummary } from "@/gen";
+import { getState, store } from "@/lib/store/appStore";
+import { createThreadLog, type ThreadLog } from "@/lib/store/projection";
+import { installPopupStubs } from "@/test/popups";
+
+import { SubagentsPanel } from "./SubagentsPanel";
+import { subagentStore } from "./subagentStore";
+
+const request = vi.hoisted(() => vi.fn());
+vi.mock("@/lib/store/appStore", async (original) => {
+  const actual = await original<typeof import("@/lib/store/appStore")>();
+  return {
+    ...actual,
+    getClient: () => ({ request }),
+    threadTarget: (id: string) => ({ key: null, threadId: id, client: { request } }),
+  };
+});
+
+const initial = getState();
+const initialSubagents = subagentStore.getState();
+
+beforeAll(installPopupStubs);
+afterEach(() => {
+  cleanup();
+  store.setState(initial);
+  subagentStore.setState(initialSubagents);
+  request.mockReset();
+});
+
+const thread = {
+  thread_id: "thr_parent",
+  host: "host_laptop",
+  harness: "claude_code",
+  title: "Ship the release",
+  workspace_path: "/home/you/api",
+  agent_state: "thinking",
+  active_turn_id: "turn_1",
+  waits: [],
+} as unknown as ThreadSummary;
+
+function view(overrides: Partial<SubagentView> = {}): SubagentView {
+  return {
+    subagent_id: "sa_remote",
+    parent_thread_id: thread.thread_id,
+    child_thread_id: "thr_child",
+    task: "Run the GPU benchmarks",
+    harness: "claude_code",
+    host: "host_studio",
+    model: "claude-opus-5-5",
+    isolation: "shared",
+    workspace_path: "/Users/you/api",
+    branch: null,
+    depth: 1,
+    state: "running",
+    agent_state: "thinking",
+    progress: {
+      turns_started: 1,
+      turns_completed: 0,
+      tokens: 1_000,
+      elapsed_ms: 5_000,
+      current: "working",
+    },
+    budget: { max_turns: 20, max_wall_time_secs: 900, max_tokens: 50_000 },
+    context: { kind: "none" },
+    credential: { label: "Studio's sign-in", shared_with_parent: false },
+    created_at: new Date(Date.now() - 60_000).toISOString(),
+    started_at: new Date(Date.now() - 60_000).toISOString(),
+    finished_at: null,
+    result: null,
+    ...overrides,
+  };
+}
+
+function native(overrides: Partial<NativeSubagent> = {}): NativeSubagent {
+  return {
+    task_id: "agent_1",
+    tool_call_id: null,
+    title: "Profile the kernels",
+    prompt: null,
+    agent_type: "Explore",
+    model: null,
+    status: "running",
+    background: false,
+    depth: 1,
+    parent_task_id: null,
+    started_at: new Date(Date.now() - 30_000).toISOString(),
+    finished_at: null,
+    activity: null,
+    tool_uses: 1,
+    tokens: 500,
+    summary: null,
+    harness: "claude_code",
+    session_id: null,
+    ...overrides,
+  };
+}
+
+/** A child on Studio running a harness subagent and a rein subagent of its own. */
+function remoteWithNested(overrides: Partial<SubagentView> = {}): SubagentView {
+  return view({
+    remote: {
+      machine_id: "m_studio",
+      machine_name: "Studio",
+      reachable: true,
+      last_seen: new Date().toISOString(),
+      native_subagents: [native()],
+      subagents: [
+        view({
+          subagent_id: "sa_grandchild",
+          parent_thread_id: "thr_child",
+          child_thread_id: "thr_grandchild",
+          task: "Collect the traces",
+          harness: "codex",
+          depth: 1,
+        }),
+      ],
+    },
+    ...overrides,
+  });
+}
+
+function loaded(items: ThreadLog["turns"][number]["items"]): ThreadLog {
+  const log = createThreadLog();
+  log.loaded = true;
+  log.turns.push({
+    id: "turn_1",
+    startedAt: new Date().toISOString(),
+    status: "running",
+    items,
+    usage: null,
+    changes: null,
+  });
+  return log;
+}
+
+function seed(subagent: SubagentView, log: ThreadLog = loaded([])): void {
+  store.setState({
+    ...getState(),
+    threads: { [thread.thread_id]: thread },
+    logs: { [thread.thread_id]: log },
+  });
+  subagentStore.setState({
+    ...subagentStore.getState(),
+    byThread: {
+      [thread.thread_id]: {
+        views: { [subagent.subagent_id]: subagent },
+        loading: false,
+        loaded: true,
+        error: null,
+      },
+    },
+  });
+}
+
+describe("the subagents of a child on another computer", () => {
+  it("nest under the child, on its computer", () => {
+    seed(remoteWithNested());
+    render(<SubagentsPanel thread={thread} />);
+    const live = screen.getByTestId("subagents-active");
+    const rows = [...live.querySelectorAll("[data-subagent-row]")].map((row) =>
+      row.getAttribute("data-subagent-row"),
+    );
+    expect(rows[0]).toBe("sa:sa_remote");
+    expect(rows).toContain("nested:sa_remote:native:agent_1");
+    expect(rows).toContain("sa:sa_grandchild");
+    const nested = live.querySelector('[data-subagent-row="nested:sa_remote:native:agent_1"]');
+    expect(nested?.textContent).toContain("Profile the kernels");
+    expect(nested?.textContent).toContain("Studio");
+  });
+
+  it("stop through the child, by their own ids", async () => {
+    seed(remoteWithNested());
+    request.mockResolvedValue({ type: "ack" });
+    render(<SubagentsPanel thread={thread} />);
+    fireEvent.click(screen.getByRole("button", { name: "Stop Profile the kernels" }));
+    expect(request).toHaveBeenCalledWith({
+      type: "subagent",
+      request: { type: "stop_nested_subagent", subagent_id: "sa_remote", nested_id: "agent_1" },
+    });
+    await waitFor(() => expect(subagentStore.getState().cancelling).toBeNull());
+    fireEvent.click(screen.getByRole("button", { name: "Stop Collect the traces" }));
+    expect(request).toHaveBeenLastCalledWith({
+      type: "subagent",
+      request: {
+        type: "stop_nested_subagent",
+        subagent_id: "sa_remote",
+        nested_id: "sa_grandchild",
+      },
+    });
+    await waitFor(() => expect(subagentStore.getState().cancelling).toBeNull());
+  });
+
+  it("read as stopped once the child's run ended", () => {
+    const ended = remoteWithNested({
+      state: "completed",
+      agent_state: "done",
+      finished_at: new Date().toISOString(),
+    });
+    const remote = ended.remote;
+    if (!remote) throw new Error("a remote child");
+    // Its rein subagent finished; its harness's own was left "running".
+    remote.subagents = (remote.subagents ?? []).map((child) => ({
+      ...child,
+      state: "completed",
+      agent_state: "done",
+      finished_at: new Date().toISOString(),
+    }));
+    seed(ended);
+    render(<SubagentsPanel thread={thread} />);
+    fireEvent.click(screen.getByRole("button", { name: /Finished · 3/ }));
+    const row = document.querySelector('[data-subagent-row="nested:sa_remote:native:agent_1"]');
+    expect(row?.textContent).toContain("Stopped");
+  });
+
+  it("are named on the parent's card when they ask", () => {
+    seed(
+      remoteWithNested({ state: "awaiting_approval", agent_state: "awaiting_approval" }),
+      loaded([
+        {
+          kind: "approval",
+          itemId: "approval:remote:cue_9",
+          approvalId: "remote:cue_9",
+          approvalKind: "command",
+          prompt: "[Subagent] nsys profile ./bench",
+          options: [],
+          subagentId: "sa_remote",
+          nativeSubagent: "sa_grandchild",
+        },
+      ]),
+    );
+    render(<ApprovalCard threadId={thread.thread_id} shortcuts={false} />);
+    expect(screen.getByText("Asked by subagent “Collect the traces” on Studio")).toBeTruthy();
+  });
+});
+
+describe("a follow-up to a finished subagent", () => {
+  it("sends the message to the child and follows it again", async () => {
+    const finished = view({
+      subagent_id: "sa_local",
+      host: "host_laptop",
+      state: "completed",
+      agent_state: "done",
+      finished_at: new Date().toISOString(),
+      result: {
+        text: "Benchmarks are in.",
+        usage: {} as never,
+        files_changed: [],
+        error: null,
+      },
+    });
+    seed(finished);
+    request.mockResolvedValue({
+      type: "subagent",
+      subagent: { ...finished, state: "running", finished_at: null, result: null },
+    });
+    render(<SubagentsPanel thread={thread} />);
+    fireEvent.click(screen.getByRole("button", { name: /Finished · 1/ }));
+    fireEvent.click(document.querySelector("[data-subagent-row] button") as HTMLElement);
+    const box = await screen.findByLabelText("Follow up");
+    fireEvent.change(box, { target: { value: "Now compare with last week" } });
+    fireEvent.click(screen.getByRole("button", { name: "Send follow-up" }));
+    await waitFor(() =>
+      expect(request).toHaveBeenCalledWith({
+        type: "subagent",
+        request: {
+          type: "follow_up_subagent",
+          subagent_id: "sa_local",
+          message: "Now compare with last week",
+        },
+      }),
+    );
+    await waitFor(() =>
+      expect(subagentStore.getState().byThread[thread.thread_id]?.views.sa_local?.state).toBe(
+        "running",
+      ),
+    );
+  });
+
+  it("is not offered for a harness's own subagent, which says why", () => {
+    const log = loaded([
+      {
+        kind: "native_subagent",
+        itemId: "native:agent_9",
+        subagent: native({
+          task_id: "agent_9",
+          title: "Summarise the logs",
+          status: "completed",
+          finished_at: new Date().toISOString(),
+        }),
+      },
+    ]);
+    store.setState({
+      ...getState(),
+      threads: { [thread.thread_id]: thread },
+      logs: { [thread.thread_id]: log },
+    });
+    subagentStore.setState({
+      ...subagentStore.getState(),
+      byThread: {
+        [thread.thread_id]: { views: {}, loading: false, loaded: true, error: null },
+      },
+    });
+    render(<SubagentsPanel thread={thread} />);
+    expect(document.querySelector("[data-subagent-follow-up]")).toBeNull();
+    expect(document.querySelector("[data-subagent-no-follow-up]")?.textContent).toContain(
+      "message the thread",
+    );
+  });
+});

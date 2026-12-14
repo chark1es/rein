@@ -43,22 +43,25 @@ export function NativeTranscript({
   thread,
   subagent,
   row,
+  threadId = thread.thread_id,
   onBack,
 }: {
   thread: ThreadSummary;
   subagent: NativeSubagent;
   row: SubagentRow;
+  /** The thread whose harness ran it, when not `thread`: a remote child's. */
+  threadId?: string;
   onBack: () => void;
 }) {
   const { t } = useTranslation("thread");
   const now = useNow(row.active);
   const { transcript, loading, error, reload } = useNativeTranscript(
-    thread.thread_id,
+    threadId,
     subagent,
     row.active,
   );
   const entries = transcript?.entries ?? [];
-  const scope = `native:${thread.thread_id}:${subagent.task_id}`;
+  const scope = `native:${threadId}:${subagent.task_id}`;
   return (
     <section className="q-sub-tx" aria-label={t("subagents.transcript.label", { name: row.title })}>
       <div className="q-sub-tx-h">

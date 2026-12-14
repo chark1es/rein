@@ -435,7 +435,9 @@
       "cancelFailed": "Could not cancel.",
       "stopped": "Subagent stopped.",
       "stopFailed": "Could not stop the subagent.",
-      "notConnected": "Not connected to {{name}}."
+      "notConnected": "Not connected to {{name}}.",
+      "followUpSent": "Follow-up sent.",
+      "followUpFailed": "Could not send the follow-up."
     },
     "stopRow": "Stop {{name}}",
     "liveLabel": "Working subagents",
@@ -454,6 +456,12 @@
       "truncated": "Older steps are left out.",
       "empty": "Nothing yet.",
       "unsupported": "OpenCode does not share its subagents’ transcripts with rein yet. The row keeps its task, progress and report."
+    },
+    "followUp": {
+      "label": "Follow up",
+      "placeholder": "What should it do next?",
+      "send": "Send follow-up",
+      "native": "{{harness}} runs its own subagents inside the thread; to ask for more, message the thread."
     },
     "remote": {
       "unreachable": "Can't reach {{name}}"

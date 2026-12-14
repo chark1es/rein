@@ -7,6 +7,8 @@ import {
   elapsedLabel,
   groupSubagents,
   nativeSubagentsOf,
+  nestedId,
+  nestedRows,
   placeSubagentLines,
   rowFromNative,
   rowFromView,
@@ -224,5 +226,44 @@ describe("placing subagent lines in a turn", () => {
       "tool:read_2",
       "native:nested",
     ]);
+  });
+});
+
+describe("nestedRows (ADR-157)", () => {
+  it("nests a remote child's own subagents under it, reached through it", () => {
+    const child = view({
+      subagent_id: "sa_remote",
+      state: "running",
+      remote: {
+        machine_id: "m_studio",
+        machine_name: "Studio",
+        reachable: true,
+        last_seen: null,
+        native_subagents: [
+          native({ task_id: "a1" }),
+          native({ task_id: "a2", parent_task_id: "a1", depth: 2 }),
+        ],
+        subagents: [view({ subagent_id: "sa_gc", parent_thread_id: "thr_child", depth: 1 })],
+      },
+    });
+    const rows = nestedRows(child);
+    expect(rows.map((row) => [row.key, row.parentKey])).toEqual([
+      ["nested:sa_remote:native:a1", "sa:sa_remote"],
+      ["nested:sa_remote:native:a2", "nested:sa_remote:native:a1"],
+      ["sa:sa_gc", "sa:sa_remote"],
+    ]);
+    expect(rows.every((row) => row.via?.subagent_id === "sa_remote")).toBe(true);
+    expect(rows.map(nestedId)).toEqual(["a1", "a2", "sa_gc"]);
+    const groups = groupSubagents([rowFromView(child), ...rows]);
+    expect(groups.active.map((row) => [row.key, row.depth])).toEqual([
+      ["sa:sa_remote", 1],
+      ["nested:sa_remote:native:a1", 2],
+      ["nested:sa_remote:native:a2", 3],
+      ["sa:sa_gc", 2],
+    ]);
+  });
+
+  it("has nothing for a child on this computer", () => {
+    expect(nestedRows(view({}))).toEqual([]);
   });
 });

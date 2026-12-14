@@ -452,7 +452,9 @@
       "cancelFailed": "No se pudo cancelar.",
       "stopped": "Subagente detenido.",
       "stopFailed": "No se pudo detener el subagente.",
-      "notConnected": "No hay conexión con {{name}}."
+      "notConnected": "No hay conexión con {{name}}.",
+      "followUpSent": "Seguimiento enviado.",
+      "followUpFailed": "No se pudo enviar el seguimiento."
     },
     "stopRow": "Detener {{name}}",
     "liveLabel": "Subagentes en marcha",
@@ -471,6 +473,12 @@
       "truncated": "Se omiten los pasos más antiguos.",
       "empty": "Nada todavía.",
       "unsupported": "OpenCode todavía no comparte con rein las transcripciones de sus subagentes. La fila conserva su tarea, progreso e informe."
+    },
+    "followUp": {
+      "label": "Seguimiento",
+      "placeholder": "¿Qué debe hacer ahora?",
+      "send": "Enviar seguimiento",
+      "native": "{{harness}} ejecuta sus propios subagentes dentro del hilo; para pedir más, escribe en el hilo."
     },
     "remote": {
       "unreachable": "No se puede contactar con {{name}}"

@@ -7,7 +7,7 @@
  * where it lives, and list the computers the Delegate dialog can send to.
  */
 
-import type { HarnessKind, HostSummary, Project, SubagentView } from "@/gen";
+import type { HarnessKind, HostSummary, Project, SubagentView, ThreadSummary } from "@/gen";
 import { harnessLabel, machineSeed } from "@/lib/entities";
 import { tildePath } from "@/lib/format";
 import { hostEnabled } from "@/lib/host-switch";
@@ -22,6 +22,8 @@ import {
 } from "@/lib/store/appStore";
 import { type MachineKey, machineIdOf, scopedThreadId } from "@/lib/store/machines";
 import type { ThreadHostOption } from "@/lib/thread-hosts";
+
+import type { SubagentRow } from "./subagentRows";
 
 /** `SpawnSubagentRequest.workspace` for a new folder on the other computer. */
 export const NEW_FOLDER_WORKSPACE = ":new";
@@ -65,28 +67,56 @@ export function machineKeyOf(machineId: string, state: AppState = getState()): M
 }
 
 /**
- * Opens a subagent's child thread where it lives: on this computer, or on the
- * computer that runs it, brought to the front. False (with a message) when the
- * app is not connected to that computer.
+ * The app's id for `threadId`, a thread on the computer that runs `remote`'s
+ * child: scoped to that computer unless it is the one in front. `null` while
+ * the app is not connected to it.
  */
-export function openSubagentThread(view: SubagentView): boolean {
+export function threadIdOn(remote: SubagentView, threadId: string): string | null {
+  if (!remote.remote) return threadId;
+  const state = getState();
+  const key = remote.remote.machine_id ? machineKeyOf(remote.remote.machine_id, state) : null;
+  if (key === null) return null;
+  return key === state.focus ? threadId : scopedThreadId(key, threadId);
+}
+
+/**
+ * Opens a subagent's child thread where it lives: on this computer, or on the
+ * computer that runs it, brought to the front. A subagent nested in a child
+ * on another computer (`via`) lives on that computer too. False (with a
+ * message) when the app is not connected to that computer.
+ */
+export function openSubagentThread(view: SubagentView, via?: SubagentView): boolean {
   const child = view.child_thread_id;
   if (!child) return false;
-  if (!view.remote) {
+  const holder = via ?? view;
+  if (!holder.remote) {
     openThread(child);
     return true;
   }
-  const state = getState();
-  const key = view.remote.machine_id ? machineKeyOf(view.remote.machine_id, state) : null;
-  if (key === null) {
+  const id = threadIdOn(holder, child);
+  if (id === null) {
     pushToast({
       variant: "error",
-      title: i18n.t("thread:subagents.toasts.notConnected", { name: view.remote.machine_name }),
+      title: i18n.t("thread:subagents.toasts.notConnected", { name: holder.remote.machine_name }),
     });
     return false;
   }
-  openThread(key === state.focus ? child : scopedThreadId(key, child));
+  openThread(id);
   return true;
+}
+
+/**
+ * The thread a harness subagent's transcript is read from: the parent
+ * thread's, or for one nested in a child on another computer, that child's
+ * thread there.
+ */
+export function readingThreadId(
+  thread: Pick<ThreadSummary, "thread_id">,
+  row: SubagentRow,
+): string {
+  const child = row.via?.child_thread_id;
+  if (!row.via || !child) return thread.thread_id;
+  return threadIdOn(row.via, child) ?? child;
 }
 
 /** One computer the Delegate dialog offers. */

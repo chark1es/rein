@@ -27,6 +27,7 @@ import { DelegateDialog } from "@/features/subagents/DelegateDialog";
 import { NativeTranscript } from "@/features/subagents/NativeTranscript";
 import {
   openSubagentThread,
+  readingThreadId,
   subagentComputer,
   unreachableLabel,
 } from "@/features/subagents/remoteSubagents";
@@ -127,18 +128,21 @@ function phoneState(view: SubagentView): string {
 
 function PhoneSubagent({
   view,
+  via,
   parentThreadId,
   onReview,
 }: {
   view: SubagentView;
+  /** The child on another computer this one is nested in (ADR-157). */
+  via?: SubagentView;
   parentThreadId: string;
   onReview: () => void;
 }) {
   const { t } = useTranslation("thread");
   const hosts = useApp((state) => state.hosts);
-  const computer = subagentComputer(view, hosts);
+  const computer = subagentComputer(via ?? view, hosts);
   const hostName = computer.name;
-  const unreachable = unreachableLabel(view);
+  const unreachable = unreachableLabel(via ?? view);
   const waiting = view.state === "awaiting_approval";
   const failed = view.state === "failed" || view.state === "budget_exceeded";
   return (
@@ -178,7 +182,7 @@ function PhoneSubagent({
             style={{ flex: 1 }}
             disabled={!view.child_thread_id}
             onClick={() => {
-              openSubagentThread(view);
+              openSubagentThread(view, via);
             }}
           >
             {t("approval.phone.details")}
@@ -309,6 +313,7 @@ export function PhonePanelSheet({
       <PhoneSubagent
         key={row.key}
         view={row.source.view}
+        {...(row.via ? { via: row.via } : {})}
         parentThreadId={thread.thread_id}
         onReview={review}
       />
@@ -388,6 +393,7 @@ export function PhonePanelSheet({
                 thread={thread}
                 subagent={readingRow.source.subagent}
                 row={readingRow}
+                threadId={readingThreadId(thread, readingRow)}
                 onBack={() => setReading(null)}
               />
             </div>

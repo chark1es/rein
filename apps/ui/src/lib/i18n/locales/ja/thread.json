@@ -418,7 +418,9 @@
       "cancelFailed": "キャンセルできませんでした。",
       "stopped": "サブエージェントを停止しました。",
       "stopFailed": "サブエージェントを停止できませんでした。",
-      "notConnected": "{{name}} に接続していません。"
+      "notConnected": "{{name}} に接続していません。",
+      "followUpSent": "フォローアップを送信しました。",
+      "followUpFailed": "フォローアップを送信できませんでした。"
     },
     "stopRow": "{{name}} を停止",
     "liveLabel": "作業中のサブエージェント",
@@ -437,6 +439,12 @@
       "truncated": "古いステップは省略しています。",
       "empty": "まだありません。",
       "unsupported": "OpenCode はまだサブエージェントの記録を rein と共有していません。行にはタスク、進捗、報告が残ります。"
+    },
+    "followUp": {
+      "label": "フォローアップ",
+      "placeholder": "次に何をさせますか？",
+      "send": "フォローアップを送信",
+      "native": "{{harness}} は自身のサブエージェントをスレッド内で実行します。追加の依頼はスレッドにメッセージしてください。"
     },
     "remote": {
       "unreachable": "{{name}} に接続できません"

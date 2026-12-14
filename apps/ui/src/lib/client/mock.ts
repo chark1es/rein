@@ -3735,6 +3735,42 @@ class MockDaemon {
           });
           return;
         }
+        if (request.type === "stop_nested_subagent") {
+          // The mock runs no nested subagents on other computers.
+          this.err(frame.id, "not_found", "That nested subagent is gone.", null);
+          return;
+        }
+        if (request.type === "follow_up_subagent") {
+          const current = this.subagents.get(request.subagent_id);
+          if (!current) {
+            this.err(frame.id, "not_found", "That subagent is gone.", null);
+            return;
+          }
+          if (!["completed", "failed", "cancelled", "budget_exceeded"].includes(current.state)) {
+            this.err(frame.id, "conflict", "The subagent is still working.", null);
+            return;
+          }
+          const next: SubagentView = {
+            ...current,
+            state: "starting",
+            agent_state: "thinking",
+            started_at: iso(),
+            finished_at: null,
+            result: null,
+            progress: {
+              turns_started: 0,
+              turns_completed: 0,
+              tokens: 0,
+              elapsed_ms: 0,
+              current: "working",
+            },
+          };
+          this.subagents.set(next.subagent_id, next);
+          this.emitSubagent(next, "subagent_spawned");
+          this.ok(frame.id, { type: "subagent", subagent: next });
+          this.advanceSubagent(next.subagent_id);
+          return;
+        }
         const parent = this.threads.get(request.request.parent_thread);
         const task = request.request.task.trim() || "Untitled delegation";
         const view = makeSubagent({
@@ -6505,7 +6541,7 @@ class MockDaemon {
       view.state = "running";
       view.agent_state = "thinking";
       view.started_at = iso();
-      view.child_thread_id = uid("thr");
+      view.child_thread_id = view.child_thread_id ?? uid("thr");
       view.progress = {
         turns_started: 1,
         turns_completed: 0,

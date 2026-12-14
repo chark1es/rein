@@ -39,6 +39,12 @@ export type SubagentRow = {
   model: string | null;
   /** Which kind it is, with the record behind it. */
   source: { kind: "rein"; view: SubagentView } | { kind: "native"; subagent: NativeSubagent };
+  /**
+   * The parent's subagent this one is nested in, when it runs inside a child
+   * on another computer (ADR-157): stopping it, answering it and opening it
+   * go through that child.
+   */
+  via?: SubagentView;
 };
 
 export type SubagentGroups = {
@@ -161,6 +167,57 @@ export function rowFromNative(
     model: subagent.model,
     source: { kind: "native", subagent },
   };
+}
+
+/**
+ * The subagents a child on another computer runs itself, as that computer
+ * reported them (ADR-157): its harness's own and the rein subagents it
+ * started, nested under the child's row.
+ */
+export function nestedRows(view: SubagentView): SubagentRow[] {
+  const remote = view.remote;
+  if (!remote) return [];
+  const own = `sa:${view.subagent_id}`;
+  const ended = isTerminalState(view.state);
+  const natives = (remote.native_subagents ?? []).map((subagent): SubagentRow => {
+    let status = nativeStatus(subagent, undefined);
+    // Its session ended with the child's run: a row left working is stopped.
+    if (ended && isActiveStatus(status)) status = "stopped";
+    return {
+      key: `nested:${view.subagent_id}:native:${subagent.task_id}`,
+      title: subagent.title,
+      status,
+      active: isActiveStatus(status),
+      depth: Math.max(1, view.depth) + Math.max(1, subagent.depth),
+      parentKey: subagent.parent_task_id
+        ? `nested:${view.subagent_id}:native:${subagent.parent_task_id}`
+        : own,
+      startedAt: subagent.started_at,
+      finishedAt: subagent.finished_at,
+      model: subagent.model,
+      source: { kind: "native", subagent },
+      via: view,
+    };
+  });
+  const children = (remote.subagents ?? []).map((child): SubagentRow => {
+    const row = rowFromView(child);
+    return { ...row, depth: Math.max(1, view.depth) + 1, parentKey: own, via: view };
+  });
+  return [...natives, ...children];
+}
+
+function isTerminalState(state: SubagentView["state"]): boolean {
+  return (
+    state === "completed" ||
+    state === "failed" ||
+    state === "cancelled" ||
+    state === "budget_exceeded"
+  );
+}
+
+/** The id a nested row is stopped by through its child: a task id or a subagent id. */
+export function nestedId(row: SubagentRow): string {
+  return row.source.kind === "native" ? row.source.subagent.task_id : row.source.view.subagent_id;
 }
 
 type Node = { row: SubagentRow; children: Node[]; subtreeActive: boolean; sortTime: number };

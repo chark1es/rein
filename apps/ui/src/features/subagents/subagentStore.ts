@@ -29,6 +29,8 @@ import { unreachableLabel } from "./remoteSubagents";
 import {
   groupSubagents,
   nativeSubagentsOf,
+  nestedId,
+  nestedRows,
   rowFromNative,
   rowFromView,
   type SubagentGroups,
@@ -188,7 +190,7 @@ export function useSubagentRows(threadId: ThreadId): SubagentGroups & { rows: Su
   const thread = useApp((state) => state.threads[threadId]);
   return useMemo(() => {
     const rows = [
-      ...views.map(rowFromView),
+      ...views.flatMap((view) => [rowFromView(view), ...nestedRows(view)]),
       ...nativeSubagentsOf(log).map((subagent) => rowFromNative(subagent, thread)),
     ];
     return { ...groupSubagents(rows), rows };
@@ -469,6 +471,70 @@ export async function cancelSubagent(view: SubagentView): Promise<void> {
 }
 
 /**
+ * Stops a subagent nested in a child on another computer (ADR-157): the
+ * child's own harness subagent or a rein subagent it started. The request
+ * goes through the parent's daemon to that computer, which decides; the
+ * row updates from the child's next report.
+ */
+export async function stopNestedSubagent(row: SubagentRow): Promise<boolean> {
+  const via = row.via;
+  if (!via) return false;
+  patch({ cancelling: row.key as SubagentId, error: null });
+  try {
+    await getClient().request({
+      type: "subagent",
+      request: {
+        type: "stop_nested_subagent",
+        subagent_id: via.subagent_id,
+        nested_id: nestedId(row),
+      },
+    });
+    pushToast({ variant: "success", title: i18n.t("thread:subagents.toasts.stopped") });
+    return true;
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    patch({ error: message });
+    pushToast({
+      variant: "error",
+      title: i18n.t("thread:subagents.toasts.stopFailed"),
+      description: message,
+    });
+    return false;
+  } finally {
+    patch({ cancelling: null });
+  }
+}
+
+/**
+ * Hands a finished rein subagent a follow-up message (T3 Code's follow-up):
+ * its thread continues with a new turn, on its own computer, and the record
+ * follows it again.
+ */
+export async function followUpSubagent(view: SubagentView, message: string): Promise<boolean> {
+  const text = message.trim();
+  if (!text) return false;
+  try {
+    const response = await getClient().request({
+      type: "subagent",
+      request: { type: "follow_up_subagent", subagent_id: view.subagent_id, message: text },
+    });
+    if (response.type === "subagent") {
+      upsert(response.subagent.parent_thread_id, response.subagent);
+    }
+    pushToast({ variant: "success", title: i18n.t("thread:subagents.toasts.followUpSent") });
+    return true;
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    pushToast({
+      variant: "error",
+      title: i18n.t("thread:subagents.toasts.followUpFailed"),
+      description: message,
+    });
+    return false;
+  }
+}
+
+/**
  * Stops one of the harness's own subagents (ADR-155). The harness reports it
  * stopped through the thread's stream, which updates the row.
  */
@@ -525,8 +591,20 @@ export function useApprovalAsker(
     }
     return undefined;
   });
+  // A subagent nested in a child on another computer asked (ADR-157): the
+  // child's record names it among the subagents that computer reported.
+  const nestedTitle = useSubagentStore((state) => {
+    if (!approval?.subagentId || !approval.nativeSubagent) return undefined;
+    const remote = state.byThread[threadId]?.views[approval.subagentId]?.remote;
+    if (!remote) return undefined;
+    return (
+      remote.native_subagents?.find((nested) => nested.task_id === approval.nativeSubagent)
+        ?.title ??
+      remote.subagents?.find((nested) => nested.subagent_id === approval.nativeSubagent)?.task
+    );
+  });
   if (!approval?.subagentId && !approval?.nativeSubagent) return undefined;
-  return reinTask ?? nativeTitle ?? null;
+  return nestedTitle ?? reinTask ?? nativeTitle ?? null;
 }
 
 /**

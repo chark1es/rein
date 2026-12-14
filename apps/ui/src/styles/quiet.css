@@ -8876,6 +8876,25 @@ html.q-scanning #root {
   max-height: 240px;
   overflow: auto;
 }
+/* A follow-up for a finished subagent, and the note where none is possible. */
+.q-sub-follow {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 14px;
+  font-size: 12px;
+}
+.q-sub-follow-in {
+  height: auto;
+  min-height: 52px;
+  padding: 6px 8px;
+  resize: vertical;
+  line-height: 18px;
+}
+.q-sub-note {
+  margin: 12px 0 0;
+  font-size: 12px;
+}
 .q-spin {
   animation: q-spin 1s linear infinite;
 }

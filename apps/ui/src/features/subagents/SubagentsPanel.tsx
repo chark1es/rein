@@ -26,15 +26,22 @@ import { cn } from "@/lib/utils";
 
 import { DelegateDialog } from "./DelegateDialog";
 import { NativeTranscript } from "./NativeTranscript";
-import { openSubagentThread, subagentComputer, unreachableLabel } from "./remoteSubagents";
+import {
+  openSubagentThread,
+  readingThreadId,
+  subagentComputer,
+  unreachableLabel,
+} from "./remoteSubagents";
 import { SubagentHoverCard } from "./SubagentHoverCard";
-import { elapsedLabel, rowStatusLabel, type SubagentRow } from "./subagentRows";
+import { elapsedLabel, rowFromView, rowStatusLabel, type SubagentRow } from "./subagentRows";
 import {
   cancelSubagent,
   clearSubagentFocus,
+  followUpSubagent,
   loadSubagents,
   openDelegate,
   stopNativeSubagent,
+  stopNestedSubagent,
   subagentStore,
   useNow,
   useSubagentError,
@@ -145,23 +152,24 @@ function SubagentNode({
   const { t } = useTranslation("thread");
   const view = row.source.kind === "rein" ? row.source.view : null;
   const native = row.source.kind === "native" ? row.source.subagent : null;
-  const host = view?.host ?? thread.host;
-  const harness = view?.harness ?? thread.harness;
+  const host = view?.host ?? row.via?.host ?? thread.host;
+  const harness = view?.harness ?? native?.harness ?? row.via?.harness ?? thread.harness;
   const hosts = useApp((state) => state.hosts);
-  // A child on another computer names that computer and wears its face
-  // (ADR-157).
-  const computer = subagentComputer(view ?? { host }, hosts);
+  // A child on another computer names that computer and wears its face, and
+  // so do the subagents nested in it (ADR-157).
+  const computer = subagentComputer(row.via ?? view ?? { host }, hosts);
   const hostName = computer.name;
   const percent = view ? budgetPercent(view) : 0;
   const waiting = row.status === "waiting";
   const unreachable = view ? unreachableLabel(view) : null;
   const line = view ? progressLine(view) : native ? nativeLine(native, row) : "";
   const cancelling = useSubagentStore((state) => state.cancelling);
-  const stopKey = view ? view.subagent_id : `native:${native?.task_id ?? ""}`;
+  const stopKey = row.via ? row.key : view ? view.subagent_id : `native:${native?.task_id ?? ""}`;
   const stopping = cancelling === stopKey;
   const stop = () => {
     if (cancelling !== null) return;
-    if (view) void cancelSubagent(view);
+    if (row.via) void stopNestedSubagent(row);
+    else if (view) void cancelSubagent(view);
     else if (native) void stopNativeSubagent(thread.thread_id, native.task_id);
   };
   // Deeper rows indent one step each, at most three, as T3 Code's panel does.
@@ -275,7 +283,8 @@ function NativeDetails({
   const { t } = useTranslation("thread");
   const [confirming, setConfirming] = useState<string | null>(null);
   const cancelling = useSubagentStore((state) => state.cancelling);
-  const stopping = cancelling === `native:${subagent.task_id}`;
+  const stopping = cancelling === (row.via ? row.key : `native:${subagent.task_id}`);
+  const harness = subagent.harness ?? row.via?.harness ?? thread.harness;
   return (
     <div className="q-insp-sec">
       <h3>{subagent.title}</h3>
@@ -286,7 +295,7 @@ function NativeDetails({
         </dd>
         <dt>{t("subagents.details.runsOn")}</dt>
         <dd>
-          {harnessLabel(subagent.harness ?? thread.harness)} ·{" "}
+          {harnessLabel(harness)} ·{" "}
           {subagent.background
             ? t("subagents.native.background")
             : t("subagents.native.foreground")}
@@ -336,7 +345,8 @@ function NativeDetails({
                 disabled={stopping}
                 onClick={() => {
                   setConfirming(null);
-                  void stopNativeSubagent(thread.thread_id, subagent.task_id);
+                  if (row.via) void stopNestedSubagent(row);
+                  else void stopNativeSubagent(thread.thread_id, subagent.task_id);
                 }}
               >
                 {stopping ? (
@@ -356,18 +366,30 @@ function NativeDetails({
           )
         ) : null}
       </div>
+      {row.active ? null : (
+        // T3 Code keeps a harness's own subagents read-only: only the thread
+        // that ran them can ask for more.
+        <p className="q-faint q-sub-note" data-subagent-no-follow-up>
+          {t("subagents.followUp.native", { harness: harnessLabel(harness) })}
+        </p>
+      )}
     </div>
   );
 }
 
-function Details({ view }: { view: SubagentView }) {
+function Details({ view, via }: { view: SubagentView; via?: SubagentView }) {
   const { t } = useTranslation("thread");
   const hosts = useApp((state) => state.hosts);
-  const hostName = subagentComputer(view, hosts).name;
-  const unreachable = unreachableLabel(view);
+  const hostName = subagentComputer(via ?? view, hosts).name;
+  const unreachable = unreachableLabel(via ?? view);
   const [confirmingId, setConfirmingId] = useState<string | null>(null);
   const confirming = confirmingId === view.subagent_id;
   const cancelling = useSubagentStore((state) => state.cancelling);
+  const stopKey = via ? `sa:${view.subagent_id}` : view.subagent_id;
+  const cancel = () => {
+    if (via) void stopNestedSubagent({ ...rowFromView(view), via });
+    else void cancelSubagent(view);
+  };
 
   const budget = [
     view.budget.max_turns ? t("subagents.details.turns", { count: view.budget.max_turns }) : null,
@@ -431,7 +453,7 @@ function Details({ view }: { view: SubagentView }) {
           className="q-btn secondary"
           disabled={!view.child_thread_id}
           onClick={() => {
-            openSubagentThread(view);
+            openSubagentThread(view, via);
           }}
         >
           {t("subagents.details.openThread")}
@@ -445,10 +467,10 @@ function Details({ view }: { view: SubagentView }) {
               <button
                 type="button"
                 className="q-btn danger"
-                disabled={cancelling === view.subagent_id}
-                onClick={() => void cancelSubagent(view)}
+                disabled={cancelling === stopKey}
+                onClick={cancel}
               >
-                {cancelling === view.subagent_id ? (
+                {cancelling === stopKey ? (
                   <LoaderIcon className="q-icon s14 q-spin" strokeWidth={1.5} aria-hidden />
                 ) : null}
                 {t("subagents.details.cancel")}
@@ -465,7 +487,63 @@ function Details({ view }: { view: SubagentView }) {
           )
         ) : null}
       </div>
+      {isTerminal(view.state) && !via ? <FollowUp view={view} /> : null}
     </div>
+  );
+}
+
+/**
+ * A follow-up for a finished subagent (T3 Code's follow-up): its thread
+ * continues with this message, on its own computer, and the row follows the
+ * new turn.
+ */
+function FollowUp({ view }: { view: SubagentView }) {
+  const { t } = useTranslation("thread");
+  const [text, setText] = useState("");
+  const [sending, setSending] = useState(false);
+  const send = async () => {
+    if (!text.trim() || sending) return;
+    setSending(true);
+    const ok = await followUpSubagent(view, text);
+    setSending(false);
+    if (ok) setText("");
+  };
+  return (
+    <form
+      className="q-sub-follow"
+      data-subagent-follow-up
+      onSubmit={(event) => {
+        event.preventDefault();
+        void send();
+      }}
+    >
+      <label className="q-faint" htmlFor={`follow-up-${view.subagent_id}`}>
+        {t("subagents.followUp.label")}
+      </label>
+      <textarea
+        id={`follow-up-${view.subagent_id}`}
+        className="q-input q-sub-follow-in"
+        rows={2}
+        value={text}
+        placeholder={t("subagents.followUp.placeholder")}
+        disabled={sending}
+        onChange={(event) => setText(event.target.value)}
+        onKeyDown={(event) => {
+          if (event.key === "Enter" && (event.metaKey || event.ctrlKey)) {
+            event.preventDefault();
+            void send();
+          }
+        }}
+      />
+      <div style={{ display: "flex", justifyContent: "flex-end" }}>
+        <button type="submit" className="q-btn secondary" disabled={!text.trim() || sending}>
+          {sending ? (
+            <LoaderIcon className="q-icon s14 q-spin" strokeWidth={1.5} aria-hidden />
+          ) : null}
+          {t("subagents.followUp.send")}
+        </button>
+      </div>
+    </form>
   );
 }
 
@@ -590,6 +668,7 @@ export function SubagentsPanel({ thread }: { thread: ThreadSummary }) {
             thread={thread}
             subagent={readingRow.source.subagent}
             row={readingRow}
+            threadId={readingThreadId(thread, readingRow)}
             onBack={() => setReading(null)}
           />
         ) : error && total === 0 ? (
@@ -686,7 +765,11 @@ export function SubagentsPanel({ thread }: { thread: ThreadSummary }) {
               ) : null}
             </div>
             {selected?.source.kind === "rein" ? (
-              <Details view={selected.source.view} />
+              <Details
+                key={selected.key}
+                view={selected.source.view}
+                {...(selected.via ? { via: selected.via } : {})}
+              />
             ) : selected?.source.kind === "native" ? (
               <NativeDetails
                 row={selected}
