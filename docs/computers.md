@@ -72,6 +72,42 @@ of the day (a laptop that sleeps) says so, and while another of your computers i
 the computer you used last and another one answers first, the app opens on the one that answers.
 It takes two days of running for a computer to know which kind it is.
 
+## Adding a computer over SSH
+
+The desktop app can add a computer you already reach with `ssh` (ADR-142). Open **Settings →
+Hosts → Add host**, then **Over SSH**, and type `user@host` or an alias from your SSH config. The
+phone and the web app don't offer this.
+
+- **Your own SSH.** rein runs the system `ssh` with your config, keys and agent. It never asks for
+  or keeps a password, and never forwards your agent. A computer that would ask for a password or
+  a passphrase says **Signing in needs you**: add your key with `ssh-copy-id`. For a computer
+  behind 2FA, turn on `ControlMaster` in `~/.ssh/config` and open an SSH session to it in a
+  terminal first; rein reuses that connection.
+- **Host keys.** The first time, rein shows the computer's key fingerprint. Compare it with
+  `ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub` on the computer before you choose **Trust
+  and continue**. rein keeps keys you trusted in its own file and never adds one by itself. A key
+  that changed is refused: if you reinstalled the computer, remove its old key from your
+  `known_hosts`.
+- **Test connection** checks that SSH signs in, that the computer runs Linux (x86_64 or ARM64) or
+  macOS, and which of `claude`, `codex` and `opencode` its login shell finds. A harness rein runs
+  there must be on the login shell's `PATH`; check with
+  `ssh user@host "sh -lc 'command -v claude codex opencode'"`.
+- **Installing rein there.** If the computer already has reind as new as the newest release (or
+  newer), rein keeps it. Otherwise this app downloads the release, checks its signature exactly as
+  `reind update` does, copies it to `~/.rein/bin/reind` and checks it again there. It never
+  installs a binary that isn't signed, so a development build of the app can only add computers
+  that already have reind. reind then runs as your user's service (or in the background where
+  there is no service manager), or the one already running is used.
+- **The tunnel.** rein pairs over an SSH tunnel to the computer's own loopback port, which this
+  app keeps open while it runs: network access on that computer stays off, and the tunnel listens
+  on `127.0.0.1` here only. After sleep or a network change it reconnects by itself; **Reconnect**
+  in Settings → Hosts → Over SSH dials at once. The computer is then connected like any other, with
+  its threads in the one inbox.
+- **Pair again** opens a new pairing if the first one didn't finish or you revoked this app on the
+  computer. **Remove** revokes this app on the computer, closes the tunnel and forgets it here;
+  rein stays installed there. If the computer can't be reached, remove this app from its paired
+  devices under Settings → Hosts → This computer on that computer.
+
 ## Naming a computer
 
 A computer goes by its host name until you name it (ADR-141). To rename it, use the pencil on its

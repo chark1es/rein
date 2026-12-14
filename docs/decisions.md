@@ -10649,6 +10649,96 @@ in could not be named, and `reind name` would need the network); a CLI that talk
 daemon over its socket (the file works with the daemon stopped, and the daemon already watches
 files the CLI writes); a menu inside each hosts-menu row.
 
+## ADR-142: The desktop adds a computer over SSH and owns the tunnel to it
+
+**Status:** Accepted.
+
+**The problem.** A computer joined rein by signing in to rein-connect, by a pairing code, or by
+`reind up` run on it (ADR-097, ADR-121). A server you already reach with `ssh` (a build box, a
+cloud VM, a machine behind a jump host) needed a terminal session on it, a browser sign-in and an
+account, or network access and a QR code. T3 Code's desktop adds such a host from one field
+("Desktop-managed SSH"): it installs its runtime there, starts or reuses a server and forwards a
+port to it.
+
+**What happens.** Settings → Hosts → Add (the Add a computer page) → **Over SSH** opens a page with
+one field: `user@host` or an alias from the person's SSH config. Only the desktop shows it; the
+phone, the hosted web app and a daemon-served page have no SSH (the option is not shown).
+
+1. **SSH is the person's own.** The shell (`apps/desktop/src-tauri/src/ssh/`) runs the system
+   `ssh` with the person's config, keys and agent. It never asks for, stores or forwards a
+   password: every call is `BatchMode=yes`, so a host that would prompt fails at once with a kind
+   the page words (`auth_needed`: add a key, or open a ControlMaster session for a 2FA host).
+   Every call also sets `ForwardAgent=no`, `ForwardX11=no`, `PermitLocalCommand=no` and ends its
+   options with `--`. The destination is checked before any process runs (`target.rs`): no
+   leading `-`, no spaces, quotes, `%` tokens, slashes or shell metacharacters.
+2. **Host keys are never accepted silently.** Calls use `StrictHostKeyChecking=yes` against the
+   person's known-hosts files (as `ssh -G` resolves them) plus a file of keys confirmed in rein
+   (`<app config>/ssh_known_hosts`). An unknown key is read without signing in (`accept-new` into
+   an empty scratch file with every authentication method off, so nothing runs on the host); the
+   page shows its SHA-256 fingerprints and the command that prints them on the host, and only
+   **Trust and continue** appends exactly those lines to rein's file. A changed key is refused
+   with no way past it in rein.
+3. **Test connection** runs one POSIX probe through `sh -s` on standard input (so the login
+   shell's quoting never matters): `uname -s`/`-m`, each harness CLI in a login shell
+   (`sh -lc 'command -v …'`), and any reind already there. The page lists SSH, the system (with
+   "no build" for an OS or CPU rein does not ship), which harnesses are missing with the
+   `sh -lc` command to check, and whether reind stays or is installed.
+4. **Install or keep reind.** A reind on the host at least as new as the newest release (rein's
+   own `~/.rein/bin/reind`, or one on the login shell's `PATH`) is kept, newest first. Otherwise
+   the desktop's own bundled reind runs `reind fetch-release --target <triple> --out <file>`,
+   which downloads the release and verifies it exactly as `reind update` does: minisign over
+   `SHA256SUMS` with the compiled-in key, then the archive's hash, then extraction. A build with
+   no key (a development build) refuses, so an unsigned binary is never copied. The bytes go to
+   `~/.rein/bin/reind.part` through `cat` on standard input, and the host checks the SHA-256
+   (`sha256sum` or `shasum -a 256`) before the file is made executable and moved into place. x86_64
+   Linux takes the static musl build; aarch64 Linux the gnu build; macOS the universal archive.
+5. **Start it.** `reind pair --ssh --wait-secs 0` answers at once if a daemon runs; otherwise
+   `reind service install` (systemd user unit or launch agent), or `nohup reind serve` where no
+   service manager runs (a container), and the pairing is asked again with a 30 s wait.
+6. **Pair over the tunnel.** `reind pair --ssh`, run on the host over SSH, writes a direct
+   pairing (ADR-010) whose only endpoint is the daemon's own loopback listener and prints one JSON
+   line: the `rein://pair` link with its one-time secret, the loopback host and port, the
+   daemon's Noise key and version. Network access stays off: `/secure` is always served on
+   loopback, and the secret travels inside the SSH session the person authenticated. The desktop
+   asks for every scope (approve, terminal, files, admin), since signing in over SSH already
+   gives the person the whole account there; with no `--scope` it grants the safe default, as
+   `pair --direct` does. It lives two minutes.
+7. **The tunnel is the shell's.** Each computer gets an `ssh -N -L 127.0.0.1:<port>:<daemon>`
+   process, bound to this computer's loopback only and with `ExitOnForwardFailure=yes`, started
+   with the app and stopped when the computer is removed or the app quits. It is up once
+   `/healthz` answers through it. When it ends (sleep, a network change, the host rebooting;
+   keep-alives every 15 s, three missed) it is dialed again after 1 s, doubling to 30 s, and at
+   once when the view asks (`ssh_reconnect`, called when a dial finds it waiting). The local port
+   is kept while it is free and written back when it moves; the view follows. The pure rules
+   (`flow.rs`) say which add step may follow which and how the back-off grows.
+8. **The view connects like any computer.** A computer added over SSH is `ssh:<id>` in the app
+   store (ADR-115), kept by `machineSync` beside the desktop's own daemon and the account's
+   computers. Its client is the encrypted transport of a direct pairing with one path,
+   `ws://127.0.0.1:<port>/secure`, read again on every dial. The first handshake presents the
+   one-time secret (`RemoteTransportConfig.pendingPsk`, kept in the secret store until the
+   handshake succeeds, `onPaired`); later ones are this device's key, which that handshake
+   allowlisted. **Pair again** mints a new pairing; a new daemon key starts a new session.
+   Its threads are not saved for offline reading on this device.
+9. **Removing it.** Settings → Hosts → Over SSH → **Remove** first revokes this device on the
+   computer over the tunnel (`revoke_direct_device` with this device's Noise key) while it
+   still works, then the shell stops the tunnel and forgets the computer. If the computer cannot
+   be reached, the message says so and where to revoke it on that computer. rein stays installed
+   there.
+
+**Testing.** No SSH server runs in CI: the shell's tests point `Programs` at fake `ssh` and
+`ssh-keygen` scripts (argument building, BatchMode and strict options, failure kinds, the key scan
+writing only rein's scratch file, the host-side checksum, `pair --ssh` exit 3 for a stopped
+daemon), and the forward supervisor's tests run a fake `ssh -N` and a tiny `/healthz` daemon. The
+daemon's tests sign a fake release with a test minisign key and check that another key, a missing
+signature, a tampered archive and an unsigned build all refuse.
+
+**Rejected.** Downloading on the host with `curl` and verifying there (the host has no trusted
+reind yet to verify with); accepting new host keys with `accept-new` in the person's own file
+(silent trust); allowlisting the desktop's key on the host directly from the CLI (the running
+daemon would not see a file edit, and the direct-pairing path already records scopes and is
+tested); a SOCKS or remote forward (only one loopback port is needed, and a remote forward would
+expose this computer to the host).
+
 ## ADR-143: Suggested next prompt comes from the harness's own cached request
 
 **Status:** Accepted

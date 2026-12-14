@@ -7,6 +7,13 @@ All notable changes to rein are recorded here. The format follows
 
 ### Added
 
+- **Add a computer over SSH from the desktop app.** In Settings → Hosts → Add host → **Over
+  SSH**, type `user@host` or an SSH alias. rein uses your own `ssh`, config and keys (never a
+  password), shows a new computer's key fingerprint before trusting it, and **Test connection**
+  says which harnesses its login shell is missing. It then installs a signed reind there (or
+  keeps a newer one), starts it, and connects through an SSH tunnel the app keeps open and
+  reconnects after sleep. **Remove** revokes this app on the computer and closes the tunnel.
+  Linux and macOS computers. See docs/computers.md (ADR-142).
 - **A notice when a computer runs short.** When one of your computers is low on memory or disk
   space, or overloaded, a quiet notice at the bottom of the sidebar (a pill on the phone) says so
   and names the computer. It lists the agents using the most, with a **Stop** that ends one to
