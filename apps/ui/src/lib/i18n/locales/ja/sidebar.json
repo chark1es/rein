@@ -93,7 +93,8 @@
     "errors": {
       "noNoiseKey": "{{name}} はまだ接続用の鍵を公開していません。そのマシンで {{command}} をもう一度実行してください。"
     },
-    "removeHere": "このデバイスから {{name}} を削除"
+    "removeHere": "このデバイスから {{name}} を削除",
+    "rename": "{{name}} の名前を変更…"
   },
   "snoozed": {
     "wakesIn": "{{age}}後に再表示",

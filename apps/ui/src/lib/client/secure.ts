@@ -18,7 +18,7 @@ import { forgetSavedTarget } from "@/lib/store/cache/instance";
 import { markColdStart, markFrame, markResume } from "./connectTiming";
 import { directEndpointUrl, normalizeSecureUrl } from "./endpoint";
 import { type ClientErrorSource, clientProto, clientSource, ReinRequestError } from "./errors";
-import { emitRelayPresence } from "./relayPresence";
+import { emitRelayMachineRenamed, emitRelayPresence } from "./relayPresence";
 import type { Transport, TransportContext, TransportFactory, TransportHandlers } from "./types";
 import { loadTransportWasm } from "./wasm";
 
@@ -1288,6 +1288,11 @@ export class SecureTransport implements Transport {
     if (event.type === "presence") {
       // A daemon of this account came or went; the machine list wants it.
       emitRelayPresence((event as { presence?: unknown }).presence);
+      return;
+    }
+    if (event.type === "machine_renamed") {
+      // A computer of this account was renamed (ADR-141).
+      emitRelayMachineRenamed((event as { renamed?: unknown }).renamed);
       return;
     }
     if (event.type !== "frame" || !event.frame) return;

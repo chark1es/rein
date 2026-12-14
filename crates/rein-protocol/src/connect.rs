@@ -410,6 +410,14 @@ pub enum RelayServerEvent {
         #[ts(optional, type = "number")]
         revision: Option<i64>,
     },
+    /// A machine of the account was renamed (ADR-141). Broadcast to every
+    /// device of the owner, its own daemon included, which takes the name if
+    /// a person renamed it through rein-connect. Older daemons and apps
+    /// ignore it and read the name with the machine list.
+    MachineRenamed {
+        /// The machine and its new name.
+        renamed: MachineRenamed,
+    },
     /// A relay-level error, scoped to a session when `conn_id` is present.
     ///
     /// An error with a `conn_id` ends that session; one without is
@@ -723,6 +731,29 @@ fn default_enabled() -> bool {
 pub struct MachineHostEnabledUpdate {
     /// The new state.
     pub enabled: bool,
+}
+
+/// Body of `PUT /v1/machines/:id/name` (ADR-141).
+///
+/// The machine's daemon sends it after a person renamed the computer through
+/// it; any app signed in to the account sends it for a computer that is out of
+/// reach, and the daemon takes the name when it next connects. `None` (or a
+/// blank name) names the machine after its daemon's own host again.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct MachineRenameRequest {
+    /// The new name, under [`crate::normalize_computer_name`]'s rules.
+    #[serde(default)]
+    pub name: Option<String>,
+}
+
+/// Answer to `PUT /v1/machines/:id/name`, and the body of
+/// [`RelayServerEvent::MachineRenamed`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct MachineRenamed {
+    /// The machine.
+    pub machine_id: String,
+    /// Its name now.
+    pub name: String,
 }
 
 /// One host a daemon reports for its machine.

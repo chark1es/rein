@@ -348,7 +348,12 @@ checks: ForgeChecks, } | { "type": "hosts_changed",
 /**
  * Every host this daemon offers, as `ListHosts` returns them.
  */
-hosts: Array<HostSummary>, } | { "type": "skills_changed", 
+hosts: Array<HostSummary>, 
+/**
+ * The computer's name, as `hello` reports it (ADR-141). Sent also
+ * when only the name changed. Absent from an older daemon.
+ */
+computer_name?: string, } | { "type": "skills_changed", 
 /**
  * Host whose skills changed.
  */

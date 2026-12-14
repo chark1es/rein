@@ -726,7 +726,7 @@ impl ConnectClient {
         };
         let name = machine_name
             .map(ToOwned::to_owned)
-            .unwrap_or_else(hosts::hostname);
+            .unwrap_or_else(|| sign_in_name(&self.data_dir));
         let request = DeviceGrantStartRequest {
             provider: provider.to_owned(),
             device: DeviceRegistration {
@@ -1186,6 +1186,23 @@ impl ConnectClient {
         let path = format!("/v1/machines/{machine_id}/hosts");
         self.authorized_empty(Method::PUT, &path, Some(&MachineHostsUpdate { hosts }))
             .await
+    }
+
+    /// Gives this daemon's machine its name on rein-connect (ADR-141).
+    /// Answers with the name rein-connect recorded.
+    pub async fn rename_machine(&self, name: &str) -> Result<rein_protocol::MachineRenamed> {
+        let machine_id = self
+            .machine_id()
+            .ok_or_else(|| anyhow::anyhow!("not signed in"))?;
+        let path = format!("/v1/machines/{machine_id}/name");
+        let request = rein_protocol::MachineRenameRequest {
+            name: Some(name.to_owned()),
+        };
+        let body = serde_json::to_vec(&request).context("serialise request body")?;
+        // Decoded with its status and code, so a rein-connect older than
+        // computer names (no such route) is told apart from a refusal.
+        let response = self.authorized_any(Method::PUT, &path, Some(body)).await?;
+        decode(response, "rename this computer on rein-connect").await
     }
 
     /// Replaces the advertised address list for this daemon's machine.
@@ -1723,6 +1740,19 @@ impl rein_mcp::sync::McpSyncApi for ConnectClient {
     }
 }
 
+/// The name a computer signs in under when no `--name` was given (ADR-141):
+/// the one a person gave it, or else its host name, the Windows computer's
+/// inside WSL, as before computer names. A WSL distribution's name is the
+/// same on every PC ("Ubuntu"), so it is not what tells computers apart on
+/// rein-connect; the first reconcile treats the host name as no name
+/// (`computer_name::reconcile`) and pushes the distribution's.
+fn sign_in_name(data_dir: &std::path::Path) -> String {
+    crate::computer_name::read(data_dir)
+        .ok()
+        .and_then(|stored| stored.name)
+        .unwrap_or_else(hosts::hostname)
+}
+
 async fn decode<T: DeserializeOwned>(response: reqwest::Response, what: &str) -> Result<T> {
     if !response.status().is_success() {
         let status = response.status();
@@ -1752,6 +1782,19 @@ fn random_nonce() -> String {
 mod tests {
     use super::*;
     use rein_transport::keys::load_or_create;
+
+    /// A computer nobody named signs in under its host name, the Windows
+    /// computer's inside WSL, which tells PCs apart where a distribution's
+    /// name does not (ADR-141).
+    #[test]
+    fn a_computer_signs_in_under_its_own_name_or_its_host_name() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(sign_in_name(dir.path()), hosts::hostname());
+        crate::computer_name::rename_on_disk(dir.path(), Some("Studio".into())).unwrap();
+        assert_eq!(sign_in_name(dir.path()), "Studio");
+        crate::computer_name::rename_on_disk(dir.path(), None).unwrap();
+        assert_eq!(sign_in_name(dir.path()), hosts::hostname());
+    }
 
     #[test]
     fn proof_binds_method_path_timestamp_and_nonce() {
