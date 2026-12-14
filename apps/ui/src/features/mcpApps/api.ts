@@ -36,9 +36,11 @@ export class AppRequestError extends Error {
     message: string,
     /**
      * `outdated`: the computer's rein predates MCP Apps. `off`: the app's
-     * server has its apps turned off on that computer.
+     * server has its apps turned off on that computer. `gone`: the server
+     * that showed the app was removed or replaced. `cancelled`: the frame
+     * stopped wanting the answer (turned off, closed).
      */
-    readonly kind: "outdated" | "offline" | "refused" | "off",
+    readonly kind: "outdated" | "offline" | "refused" | "off" | "gone" | "cancelled",
   ) {
     super(message);
   }
@@ -63,6 +65,21 @@ export function isAppsOffRefusal(error: unknown): boolean {
   return proto.code === "conflict" && /^MCP Apps are off\b/.test(proto.message ?? "");
 }
 
+/**
+ * The daemon's refusal for an app whose server is gone or was replaced
+ * (removed, given another endpoint, or shared again as another server):
+ * code `conflict`, message "... is not the server that showed this app ..."
+ * (ADR-149).
+ */
+export function isAppGoneRefusal(error: unknown): boolean {
+  if (!(error instanceof ReinRequestError)) return false;
+  const proto = error.proto as { code?: string; message?: string };
+  return (
+    proto.code === "conflict" &&
+    /is not the server that showed this app any more/.test(proto.message ?? "")
+  );
+}
+
 /** Test seam: replace the request path with a deterministic responder. */
 type Sender = (threadId: string, request: McpRequest) => Promise<{ type: string } & object>;
 let sender: Sender | null = null;
@@ -84,6 +101,8 @@ async function send(threadId: string, build: (own: string) => McpRequest) {
     if (isOutdatedRefusal(error)) throw new AppRequestError("outdated", "outdated");
     // i18n-ignore-next-line: the frame shows its own words for apps that are off
     if (isAppsOffRefusal(error)) throw new AppRequestError("off", "off");
+    // i18n-ignore-next-line: the frame shows its own words for a replaced server
+    if (isAppGoneRefusal(error)) throw new AppRequestError("gone", "gone");
     const message =
       error instanceof ReinRequestError
         ? ((error.proto as { message?: string }).message ?? error.message)
@@ -95,8 +114,19 @@ async function send(threadId: string, build: (own: string) => McpRequest) {
   }
 }
 
-/** Reads the whole document, a part at a time. */
-export async function loadAppDocument({ threadId, toolCallId }: AppTarget): Promise<AppDocument> {
+/**
+ * Reads the whole document, a part at a time. Once `signal` is aborted (the
+ * frame was turned off or closed) no further part is asked for and the load
+ * fails as `cancelled`, whatever arrives later.
+ */
+export async function loadAppDocument(
+  { threadId, toolCallId }: AppTarget,
+  signal?: AbortSignal,
+): Promise<AppDocument> {
+  const live = () => {
+    // i18n-ignore-next-line: never shown; the frame that stopped drops it
+    if (signal?.aborted) throw new AppRequestError("cancelled", "cancelled");
+  };
   let html = "";
   let offset = 0;
   let digest: string | undefined;
@@ -107,6 +137,7 @@ export async function loadAppDocument({ threadId, toolCallId }: AppTarget): Prom
     tool?: unknown;
   } | null = null;
   for (let part = 0; part < MAX_PARTS; part += 1) {
+    live();
     const response = await send(threadId, (own) => ({
       type: "read_app_document",
       thread_id: own,
@@ -114,6 +145,7 @@ export async function loadAppDocument({ threadId, toolCallId }: AppTarget): Prom
       offset,
       ...(digest ? { digest } : {}),
     }));
+    live();
     if (response.type !== "mcp_app_document" || !("document" in response)) {
       // i18n-ignore-next-line: only a daemon bug answers this way; the frame shows it under its own failure words
       throw new AppRequestError("unexpected answer", "refused");
@@ -151,8 +183,9 @@ export async function loadAppDocument({ threadId, toolCallId }: AppTarget): Prom
 
 /**
  * A tool definition complete enough for the MCP Apps SDK's `toolInfo.tool`:
- * a name and an object `inputSchema`. Anything less is left out, because the
- * SDK rejects `ui/initialize` with a partial one.
+ * a name and an `inputSchema` of `type: "object"`, as the SDK's schema
+ * requires. Anything less is left out, because the SDK rejects
+ * `ui/initialize` with a partial one.
  */
 export function completeTool(value: unknown): Record<string, unknown> | null {
   if (typeof value !== "object" || value === null || Array.isArray(value)) return null;
@@ -160,6 +193,7 @@ export function completeTool(value: unknown): Record<string, unknown> | null {
   const schema = tool.inputSchema;
   if (typeof tool.name !== "string" || tool.name === "") return null;
   if (typeof schema !== "object" || schema === null || Array.isArray(schema)) return null;
+  if ((schema as Record<string, unknown>).type !== "object") return null;
   return tool;
 }
 

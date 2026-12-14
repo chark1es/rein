@@ -328,6 +328,12 @@ export type AppToolGate = {
   /** Asks the person, showing the real tool name, its title and all arguments. */
   confirm(tool: string, title: string | null, args: Record<string, unknown>): Promise<boolean>;
   call(name: string, args: Record<string, unknown>): Promise<AppToolResult>;
+  /**
+   * Whether the frame that asked is still the live one. Checked after every
+   * wait: a lookup answered after the app was turned off or closed never
+   * raises an approval or runs the tool.
+   */
+  live?(): boolean;
 };
 
 /**
@@ -340,10 +346,13 @@ export async function runAppTool(
   name: string,
   args: Record<string, unknown>,
 ): Promise<AppToolResult> {
+  const stopped = () => gate.live !== undefined && !gate.live();
   const info = await gate.info(name);
+  if (stopped()) throw new AppRefusal("the app has stopped");
   if (!info.callable) throw new AppRefusal("this app cannot call that tool");
   if (!info.read_only && !(await gate.confirm(name, info.title, args))) {
     throw new AppRefusal("declined by the person");
   }
+  if (stopped()) throw new AppRefusal("the app has stopped");
   return gate.call(name, args);
 }

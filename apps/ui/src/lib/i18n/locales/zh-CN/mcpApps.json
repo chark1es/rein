@@ -17,6 +17,7 @@
     "open": "打开",
     "send": "发送",
     "off": "此线程所在电脑已关闭 {{server}} 的应用。",
+    "gone": "显示此应用后，{{server}} 已更改。请再次运行该工具以查看。",
     "arguments": "参数",
     "message": "消息",
     "showAll": "全部显示",

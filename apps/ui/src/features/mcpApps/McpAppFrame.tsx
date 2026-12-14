@@ -80,6 +80,7 @@ type FrameState =
   | { kind: "failed"; error: AppRequestError | Error }
   | { kind: "stopped" }
   | { kind: "off" }
+  | { kind: "gone" }
   | { kind: "blocked"; device: boolean };
 
 /** How long the approval bar's buttons ignore clicks after it appears. */
@@ -131,6 +132,9 @@ export default function McpAppFrame({
   const frame = useRef<HTMLIFrameElement | null>(null);
   const box = useRef<HTMLDivElement | null>(null);
   const bridge = useRef<AppBridge | null>(null);
+  // The load in progress: turning apps off aborts it, so a document that
+  // arrives afterwards never mounts (a new load gets a new one).
+  const loading = useRef<AbortController | null>(null);
   const live = useRef({
     theme,
     width: 0,
@@ -147,33 +151,38 @@ export default function McpAppFrame({
   // Read the document once per app (a re-render must not reload it).
   // biome-ignore lint/correctness/useExhaustiveDependencies: the theme only seeds the first paint
   useEffect(() => {
-    let cancelled = false;
+    const controller = new AbortController();
+    loading.current?.abort();
+    loading.current = controller;
+    const { signal } = controller;
     let prepared: string | null = null;
     setState({ kind: "loading" });
     void (async () => {
       const capabilities = await previewCapabilities();
       if (capabilities?.platform === "android" && capabilities.documentStartScripts === false) {
-        if (!cancelled) setState({ kind: "blocked", device: true });
+        if (!signal.aborted) setState({ kind: "blocked", device: true });
         return;
       }
       if (capabilities?.documentStartScripts === "unknown") {
-        if (!cancelled) setState({ kind: "blocked", device: false });
+        if (!signal.aborted) setState({ kind: "blocked", device: false });
         return;
       }
-      const doc = await loadAppDocument(target);
+      const doc = await loadAppDocument(target, signal);
+      if (signal.aborted) return;
       const proof = newDocumentProof();
       const srcdoc = buildAppDocument(doc.html, doc.csp, live.current.theme, proof);
       const shell = hasPreviewOrigin() ? await preparePreviewFrame(srcdoc, "mcp-app") : null;
       prepared = shell?.url ?? null;
-      if (cancelled) {
+      // Turned off or closed while the document was on its way: never mount.
+      if (signal.aborted) {
         void releasePreviewFrame(prepared);
         return;
       }
       setState({ kind: "ready", doc, srcdoc, url: prepared, proof });
     })().catch((error: unknown) => {
-      if (cancelled) return;
-      if (error instanceof AppRequestError && error.kind === "off") {
-        setState({ kind: "off" });
+      if (signal.aborted) return;
+      if (error instanceof AppRequestError && (error.kind === "off" || error.kind === "gone")) {
+        setState({ kind: error.kind });
         return;
       }
       setState({
@@ -182,26 +191,37 @@ export default function McpAppFrame({
       });
     });
     return () => {
-      cancelled = true;
+      controller.abort();
+      if (loading.current === controller) loading.current = null;
       void releasePreviewFrame(prepared);
     };
   }, [target, attempt]);
 
   // The owning computer's apps switch reaches this app at once (ADR-149):
   // only that computer's events, so a same-named server elsewhere is not it.
+  // The server is matched by its identity, which a rename keeps, so the
+  // switch under a server's new name still reaches an app it showed under
+  // the old one; an older daemon sends only the name.
   useEffect(() => {
     const client = threadTarget(threadId).client;
     if (!client) return;
     return client.onEvent(({ event }) => {
-      if (event.type !== "mcp_apps_changed" || event.server !== app.server) return;
+      if (event.type !== "mcp_apps_changed") return;
+      const ours =
+        event.server_id && app.server_id
+          ? event.server_id === app.server_id
+          : event.server === app.server;
+      if (!ours) return;
       if (!event.enabled) {
+        // Whatever is still on its way for this app is dropped.
+        loading.current?.abort();
         setState({ kind: "off" });
       } else {
         setState((current) => (current.kind === "off" ? { kind: "loading" } : current));
         setAttempt((n) => n + 1);
       }
     });
-  }, [threadId, app.server]);
+  }, [threadId, app.server, app.server_id]);
 
   /** Waits for the person's answer in the bar above the app; one at a time. */
   const confirm = useCallback((next: AskRequest): Promise<boolean> => {
@@ -251,6 +271,10 @@ export default function McpAppFrame({
     const srcdoc = state.srcdoc;
     live.current.tool = state.doc.tool;
     let stopped = false;
+    // Nothing is asked once this document is gone: an answer that arrives
+    // after it was turned off or closed never raises an approval.
+    const ask = (next: AskRequest) =>
+      stopped ? Promise.reject(new AppRefusal("the app has stopped")) : confirm(next);
     const appBridge = createAppBridge({
       post: (message) => link.post(message),
       hostContext,
@@ -262,7 +286,8 @@ export default function McpAppFrame({
           {
             info: (tool) => appToolInfo(target, tool),
             confirm: (tool, title, input) =>
-              confirm({ kind: "tool", tool, title, args: formatArguments(input) }),
+              ask({ kind: "tool", tool, title, args: formatArguments(input) }),
+            live: () => !stopped,
             call: (tool, input) => {
               // The person may have answered after the app went away.
               if (stopped) return Promise.reject(new AppRefusal("the app has stopped"));
@@ -272,16 +297,20 @@ export default function McpAppFrame({
           name,
           args,
         ),
-      readResource: (uri) => readAppResource(target, uri),
+      readResource: async (uri) => {
+        const contents = await readAppResource(target, uri);
+        if (stopped) throw new AppRefusal("the app has stopped");
+        return contents;
+      },
       openLink: async (url) => {
         const host = new URL(url).host;
-        if (!(await confirm({ kind: "link", host })) || stopped) {
+        if (!(await ask({ kind: "link", host })) || stopped) {
           throw new AppRefusal("declined by the person");
         }
         await openExternalUrl(url);
       },
       sendMessage: async (text) => {
-        if (!(await confirm({ kind: "message", text })) || stopped) {
+        if (!(await ask({ kind: "message", text })) || stopped) {
           throw new AppRefusal("declined by the person");
         }
         const sent = await sendMessage(threadId, text);
@@ -377,6 +406,9 @@ export default function McpAppFrame({
   } else if (state.kind === "off") {
     // Turned off on the thread's computer: a quiet line, nothing to retry.
     body = <p className="q-mcp-app-note">{t("mcpApp.off", { server })}</p>;
+  } else if (state.kind === "gone") {
+    // The server that showed it was removed or replaced: nothing to retry.
+    body = <p className="q-mcp-app-note">{t("mcpApp.gone", { server })}</p>;
   } else if (state.kind === "blocked") {
     body = (
       <div className="q-mcp-app-note" role="alert">

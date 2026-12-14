@@ -17,6 +17,7 @@
     "open": "Abrir",
     "send": "Enviar",
     "off": "Las apps de {{server}} están desactivadas en el ordenador de este hilo.",
+    "gone": "{{server}} cambió desde que se mostró esta app. Vuelve a ejecutar la herramienta para verla.",
     "arguments": "Argumentos",
     "message": "Mensaje",
     "showAll": "Mostrar todo",

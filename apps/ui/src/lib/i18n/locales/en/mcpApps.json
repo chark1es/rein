@@ -17,6 +17,7 @@
     "open": "Open",
     "send": "Send",
     "off": "Apps are off for {{server}} on this thread’s computer.",
+    "gone": "{{server}} changed since this app was shown. Run the tool again to see it.",
     "arguments": "Arguments",
     "message": "Message",
     "showAll": "Show all",

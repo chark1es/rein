@@ -1,6 +1,6 @@
 import { readFileSync } from "node:fs";
 import { describe, expect, it, vi } from "vitest";
-
+import { completeTool } from "./api";
 import {
   APP_MAX_HEIGHT,
   APP_MIN_HEIGHT,
@@ -281,6 +281,47 @@ describe("runAppTool", () => {
     await runAppTool(allowed, "x", {});
     expect(allowed.call).toHaveBeenCalled();
   });
+
+  it("never asks or runs once the frame stopped while the lookup was on its way", async () => {
+    let answer: (info: { callable: boolean; read_only: boolean; title: string | null }) => void =
+      () => undefined;
+    let live = true;
+    const late = {
+      info: vi.fn(
+        () =>
+          new Promise<{ callable: boolean; read_only: boolean; title: string | null }>(
+            (resolve) => {
+              answer = resolve;
+            },
+          ),
+      ),
+      confirm: vi.fn(async () => true),
+      call: vi.fn(async () => ({ content: [] })),
+      live: () => live,
+    };
+    const running = runAppTool(late, "x", {});
+    // Apps turned off (or the frame closed) before the daemon answered.
+    live = false;
+    answer({ callable: true, read_only: false, title: null });
+    await expect(running).rejects.toBeInstanceOf(AppRefusal);
+    expect(late.confirm).not.toHaveBeenCalled();
+    expect(late.call).not.toHaveBeenCalled();
+  });
+
+  it("does not run a tool the person allowed after the frame stopped", async () => {
+    let live = true;
+    const checks = {
+      info: vi.fn(async () => ({ callable: true, read_only: false, title: null })),
+      confirm: vi.fn(async () => {
+        live = false;
+        return true;
+      }),
+      call: vi.fn(async () => ({ content: [] })),
+      live: () => live,
+    };
+    await expect(runAppTool(checks, "x", {})).rejects.toBeInstanceOf(AppRefusal);
+    expect(checks.call).not.toHaveBeenCalled();
+  });
 });
 
 /**
@@ -366,6 +407,26 @@ describe("ui/initialize against the MCP Apps SDK schema", () => {
       }),
     });
     expect(schemaErrors(schema, withTool, schema)).toEqual([]);
+  });
+
+  it("leaves out a tool whose inputSchema is not an object schema", () => {
+    const base = host().hostContext();
+    for (const inputSchema of [{}, { type: "string" }, { properties: {} }]) {
+      const tool = completeTool({ name: "chart", inputSchema });
+      expect(tool).toBeNull();
+      // What the frame sends with that answer: no toolInfo at all.
+      const sent = initialize({
+        hostContext: () => ({ ...base, ...(tool ? { toolInfo: { tool } } : {}) }),
+      });
+      expect(schemaErrors(schema, sent, schema)).toEqual([]);
+      // Sent as it was, the SDK would refuse it.
+      const raw = initialize({
+        hostContext: () => ({ ...base, toolInfo: { tool: { name: "chart", inputSchema } } }),
+      });
+      expect(schemaErrors(schema, raw, schema)).not.toEqual([]);
+    }
+    const good = completeTool({ name: "chart", inputSchema: { type: "object" } });
+    expect(good).not.toBeNull();
   });
 
   it("rejects the name-only toolInfo the SDK would refuse", () => {

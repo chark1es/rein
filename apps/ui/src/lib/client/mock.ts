@@ -105,6 +105,7 @@ import { decodeBinaryFrame, encodeBinaryFrame, BinaryKind as TerminalBinaryKind 
 import type { MockComputer } from "./mockComputer";
 import { MockForge } from "./mockForge";
 import {
+  DEMO_APP,
   DEMO_APP_SERVER,
   DEMO_APP_TOOL_CALL_ID,
   DEMO_MATH_REPLY,
@@ -4864,6 +4865,8 @@ class MockDaemon {
       this.sendTransient({
         type: "mcp_apps_changed",
         server: server.name,
+        // The identity the demo's app was journaled with (ADR-149).
+        server_id: (server.name === DEMO_APP_SERVER ? DEMO_APP.server_id : null) ?? server.id,
         enabled: request.enabled,
       });
       return;

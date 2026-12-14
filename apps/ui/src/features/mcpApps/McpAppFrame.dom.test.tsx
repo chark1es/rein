@@ -38,7 +38,13 @@ vi.mock("@/lib/store/appStore", () => ({
 }));
 
 import { ReinRequestError } from "@/lib/client/errors";
-import { AppRequestError, completeTool, isAppsOffRefusal, setAppSenderForTests } from "./api";
+import {
+  AppRequestError,
+  completeTool,
+  isAppGoneRefusal,
+  isAppsOffRefusal,
+  setAppSenderForTests,
+} from "./api";
 import McpAppFrame, { ASK_ARM_MS, AskBar } from "./McpAppFrame";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -150,6 +156,94 @@ describe("an app's frame", () => {
     expect(laptop.querySelector("iframe")).not.toBeNull();
   });
 
+  it("never mounts a document that arrives after apps were turned off", async () => {
+    let deliver: (reply: unknown) => void = () => undefined;
+    let asked = 0;
+    setAppSenderForTests(() => {
+      asked += 1;
+      return new Promise((resolve) => {
+        deliver = resolve as (reply: unknown) => void;
+      });
+    });
+    const container = await render(<McpAppFrame threadId="desk/thr_1" toolCall={call} />);
+    await settle();
+    expect(asked).toBe(1);
+    await act(async () => {
+      computers.emit("desk", { type: "mcp_apps_changed", server: "charts", enabled: false });
+    });
+    // The slow read answers now; the frame was turned off meanwhile.
+    await act(async () => {
+      deliver(documentReply);
+    });
+    await settle();
+    expect(container.querySelector("iframe")).toBeNull();
+    expect(container.textContent).toContain("Apps are off for charts");
+    expect(asked).toBe(1);
+  });
+
+  it("asks for no further part once it was turned off mid-document", async () => {
+    let deliver: (reply: unknown) => void = () => undefined;
+    const offsets: number[] = [];
+    setAppSenderForTests((_thread, request) => {
+      offsets.push((request as { offset: number }).offset);
+      return new Promise((resolve) => {
+        deliver = resolve as (reply: unknown) => void;
+      });
+    });
+    const container = await render(<McpAppFrame threadId="desk/thr_1" toolCall={call} />);
+    await settle();
+    await act(async () => {
+      computers.emit("desk", { type: "mcp_apps_changed", server: "charts", enabled: false });
+    });
+    await act(async () => {
+      deliver({
+        ...documentReply,
+        document: { ...documentReply.document, next_offset: 12, total_bytes: 24 },
+      });
+    });
+    await settle();
+    expect(offsets).toEqual([0]);
+    expect(container.querySelector("iframe")).toBeNull();
+  });
+
+  it("follows its server through a rename: the switch under the new name closes it", async () => {
+    setAppSenderForTests(async () => documentReply);
+    const container = await render(<McpAppFrame threadId="desk/thr_1" toolCall={call} />);
+    await settle();
+    // Another server that now has the old name is not this app's.
+    await act(async () => {
+      computers.emit("desk", {
+        type: "mcp_apps_changed",
+        server: "charts",
+        server_id: "srv_other",
+        enabled: false,
+      });
+    });
+    expect(container.querySelector("iframe")).not.toBeNull();
+    // Its own server, renamed to "diagrams", is turned off.
+    await act(async () => {
+      computers.emit("desk", {
+        type: "mcp_apps_changed",
+        server: "diagrams",
+        server_id: "srv_charts",
+        enabled: false,
+      });
+    });
+    expect(container.querySelector("iframe")).toBeNull();
+    expect(container.textContent).toContain("Apps are off for charts");
+  });
+
+  it("shows a quiet line for an app whose server was replaced", async () => {
+    setAppSenderForTests(async () => {
+      throw new AppRequestError("gone", "gone");
+    });
+    const container = await render(<McpAppFrame threadId="desk/thr_1" toolCall={call} />);
+    await settle();
+    expect(container.textContent).toContain("charts changed since this app was shown");
+    expect(container.querySelector("button")).toBeNull();
+    expect(container.querySelector("[role=alert]")).toBeNull();
+  });
+
   it("shows a quiet line, not a failure, for an app whose apps are off on replay", async () => {
     setAppSenderForTests(async () => {
       throw new AppRequestError("off", "off");
@@ -173,6 +267,15 @@ describe("the daemon's answers", () => {
     expect(
       isAppsOffRefusal(new ReinRequestError({ code: "conflict", message: "x", hint: null })),
     ).toBe(false);
+    const gone = new ReinRequestError({
+      code: "conflict",
+      message: '"charts" is not the server that showed this app any more',
+      hint: null,
+    });
+    expect(isAppGoneRefusal(gone)).toBe(true);
+    expect(isAppsOffRefusal(gone)).toBe(false);
+    expect(isAppGoneRefusal(off)).toBe(false);
+    expect(completeTool({ name: "chart", inputSchema: {} })).toBeNull();
     expect(completeTool({ name: "chart" })).toBeNull();
     expect(completeTool({ name: "chart", inputSchema: "x" })).toBeNull();
     expect(completeTool({ name: "chart", inputSchema: { type: "object" } })).toEqual({
