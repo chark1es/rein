@@ -10566,11 +10566,34 @@ child it already started.
 
 **The computer that runs the child enforces the policy (ADR-039).** It checks the harness is
 installed there, applies its own depth limit to the parent's reported depth, fills and enforces the
-budgets, picks the folder and makes the worktree. It never trusts the parent for policy: a peer's
-child is capped at accept-edits (`RuntimeMode::clamped_to(AutoAcceptEdits)`), because that computer
-cannot see the parent's turn or grant, so it never runs a peer's child unattended; commands still
-ask, on the parent's card. A computer only ever sees, stops or answers children it asked for
-itself; any other id reads as not found.
+budgets, picks the folder and makes the worktree, and checks the model, effort and fast tier
+against its own harnesses' lists. A computer only ever sees, stops or answers children it asked
+for itself; any other id reads as not found.
+
+**Permissions are inherited (the user's decision).** Every subagent runs in its parent thread's
+permission mode, full access included: rein's own children here and on another computer, and the
+harness's own subagents, which run inside the parent's session under its mode and ask on its card
+with no extra restriction from rein. A child on another computer gets the mode the parent's
+daemon sends in the spawn, which that computer accepts because the request comes from one of the
+account's own daemons, by its key; the only limit it applies is its owner's own
+(`SubagentOptions::peer_mode_ceiling`, unset by default). An earlier draft capped a peer's child at
+accept-edits; that is gone. As in T3 Code, the mode is read when the child starts: changing the
+parent's mode later applies to the subagents it starts after that, not to running ones.
+
+**The parent picks the target, through rein's MCP tools (T3 Code's orchestrator).** The parent
+agent decides what to spawn. `subagent_capabilities` lists this computer and each of the account's
+other computers (asked over the peer route with `capabilities`; an unreachable one says why), each
+installed harness and its models with their effort levels, default effort and known fast tier, all
+from the harnesses' own model lists (`HarnessModelService`; no id is hard-coded), plus the mode
+every child runs in. `spawn_subagent` takes the whole target: `harness`, `model`, `effort`, `fast`,
+`host`, `workspace`, `isolation`. Omitted fields keep the documented defaults (the parent's harness;
+the parent's model, effort and fast on the parent's harness, else the harness's own); the
+permission mode is never a field. The computer that runs the child checks the target against its
+lists and refuses a model it does not list, an effort the model does not take, or fast where the
+model is known to lack it, naming what it does offer. `get_subagent_result` waits with a bounded
+timeout and returns the handoff; a timed-out wait says `wait_timed_out` and leaves the child
+running, as T3 Code's wait does. The Delegate dialog keeps its pickers and shows the permission
+mode as inherited from the thread.
 
 **The folder, the way T3 Code picks one.** The project the caller named (`workspace`: a project's
 name, id or path there), else the one project there that is a checkout of the parent's repository
@@ -10641,11 +10664,13 @@ child out of reach reads "Can't reach <computer>". Open thread opens the child o
 
 ### Consequences
 
-- The peer route now starts work, not only shares tools. That is why the receiving side caps the
-  mode, uses only registered projects, owns budgets and depth, and checks the peer is still on the
-  account before every request; a computer removed from the account loses the session at once.
-- A peer's child cannot run with full access even under a full-access parent. Accepting edits
-  without asking is the most it gets; everything else asks on the parent's card.
+- The peer route now starts work, not only shares tools. That is why the receiving side uses only
+  registered projects, owns budgets, depth and the model check, applies its owner's mode limit, and
+  checks the peer is still on the account before every request; a computer removed from the
+  account loses the session at once.
+- A full-access parent's child on another computer runs with full access there too. That is the
+  user's choice: the account's own daemons trust each other's requests the way one daemon trusts
+  its own threads.
 - Elapsed time and tokens shown on the parent come from the other computer's reports; budgets are
   enforced there only.
 - The real two-computer path (relay and tailnet, sleeping laptops) is covered only by in-process

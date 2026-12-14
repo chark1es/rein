@@ -20,13 +20,16 @@ See [On another computer](#on-another-computer).
 ### From a parent agent
 
 Every harness session is injected with the `rein` MCP server. A model calls the
-six delegation tools under that namespace, for example `rein__spawn_subagent`:
+delegation tools under that namespace, for example `rein__spawn_subagent`. As
+with T3 Code's orchestrator, the parent decides what to spawn: it reads
+`subagent_capabilities` and names the target in `spawn_subagent`.
 
 | Tool | Purpose |
 | --- | --- |
-| `spawn_subagent` | Create the child, start its first turn, return its id immediately. |
+| `subagent_capabilities` | List this computer and the account's other computers, their harnesses, and each harness's models with effort levels and fast tier, from the harnesses' own lists. |
+| `spawn_subagent` | Create the child on the chosen harness, model, effort and computer, start its first turn, return its id immediately. |
 | `get_subagent_status` | Read state, budget counters and the current activity. |
-| `get_subagent_result` | Wait up to `wait_secs` (default 30, max 180) and return the handoff. |
+| `get_subagent_result` | Wait up to `wait_secs` (default 30, max 180) and return the handoff; a timed-out wait says `wait_timed_out` and the child keeps running. |
 | `cancel_subagent` | Interrupt the child and clean up its worktree. |
 | `list_subagents` | List this thread's children, newest first. |
 | `follow_up_subagent` | Send a finished child a follow-up `message`; its thread continues and `get_subagent_result` waits for the new answer. |
@@ -38,6 +41,7 @@ Spawn arguments:
   "task": "Add the retry loop and run the tests",
   "harness": "codex",
   "model": "gpt-5-codex",
+  "effort": "high",
   "isolation": "worktree",
   "context": {"kind": "files", "paths": ["src/retry.rs"], "summary": "See the failing test"},
   "budget": {"max_turns": 12, "max_wall_time_secs": 600, "max_tokens": 20000}
@@ -47,7 +51,12 @@ Spawn arguments:
 `harness` defaults to the parent's harness; `model` defaults to the parent's
 model when it is absent or blank and the child runs on the parent's harness (on
 another harness it runs that harness's own default), while `"default"` runs the
-harness's own default model, as it does for a thread; `isolation` is `shared` (default) or `worktree`. `host` names
+harness's own default model, as it does for a thread; `effort` and `fast` default to the parent's on the
+parent's harness and to the harness's own otherwise. A model, effort or fast
+tier the target harness does not list is refused with what it does list
+(models come from `subagent_capabilities`, never a fixed list). There is no
+permission field: the child runs in the parent's mode. `isolation` is `shared`
+(default) or `worktree`. `host` names
 another computer of the account (by its name, host id or rein-connect machine
 id; the tool's description lists them) and `workspace` a project there; both
 are optional, see [On another computer](#on-another-computer). Context is one of:
@@ -103,11 +112,12 @@ peers (the list MCP sharing uses, ADR-037). A subagent can run on any of them:
   (`machine_id`, `machine_name`), says whether it can be reached now
   (`reachable`) and when it was last heard from. `get_subagent_status`,
   `get_subagent_result` and `list_subagents` read it like any record.
-- **Policy is the other computer's.** The harness must be installed there; its
-  nesting limit, default budgets and budget enforcement apply; it never runs a
-  peer's child with full access (accept-edits at most, everything else asks on
-  the parent's card). It only lets a computer see, stop or answer the children
-  that computer started.
+- **Policy is the other computer's.** The harness must be installed there and
+  the model, effort and fast tier must be ones its lists offer; its nesting
+  limit, default budgets and budget enforcement apply. The child runs in the
+  parent's permission mode, full access included, unless that computer's owner
+  set a lower limit for other computers' children. It only lets a computer
+  see, stop or answer the children that computer started.
 - **Folder.** `workspace` (a project's name, id or path there, or `":new"` for
   a new folder there), else that computer's one checkout of the parent's
   repository, else the project at the same place under home, else a new folder
@@ -307,6 +317,12 @@ The daemon, not the parent model, enforces:
 - **Hosts** — another computer of the same account runs the child itself and
   enforces this policy there (see [On another computer](#on-another-computer));
   any other host is refused with the list of computers.
+- **Permissions** — every subagent runs in its parent's permission mode, full
+  access included, on this computer or another, and so do the harness's own
+  subagents, which share the parent's session. The mode is read when the child
+  starts: changing the parent's mode applies to the subagents it starts next,
+  not to running ones (as in T3 Code). The Delegate dialog shows it as
+  inherited rather than offering a choice.
 - **Approvals** — the child inherits the parent's runtime mode. A child's
   approval is mirrored onto the parent thread as `sa:<approval id>` with a
   `[Subagent]` prompt prefix and the child's `SubagentId`. Answering either the
