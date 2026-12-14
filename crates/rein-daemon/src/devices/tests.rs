@@ -220,6 +220,13 @@ async fn the_settings_survive_a_restart() {
     let data = tempfile::tempdir().unwrap();
     let service = fake.service(data.path(), true);
     service.set_settings(None, Some(true)).unwrap();
+    let mut changes = service.subscribe();
+    service.set_settings(Some(false), None).unwrap();
+    assert!(
+        !changes.try_recv().unwrap().enabled,
+        "every connection hears it"
+    );
+    service.set_settings(Some(true), None).unwrap();
     let again = fake.service(data.path(), false);
     assert_eq!(
         again.settings(),

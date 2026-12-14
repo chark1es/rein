@@ -346,9 +346,11 @@ daemon_boot_id?: string,
  */
 local_servers?: boolean, 
 /**
- * Whether the daemon answers `Devices` requests and sends
- * `device_frame` binary frames (ADR-153). An older daemon omits it
- * (`false`); a client then says the computer needs an update.
+ * This machine's Labs → **Devices** switch, from a daemon that
+ * answers `Devices` requests and sends `device_frame` binary frames
+ * (ADR-153). Later changes come as [`ServerFrame::DevicesEnabled`] on
+ * the `hosts` topic. An older daemon omits it, and clients show no
+ * Device tab for it.
  */
 devices?: boolean, 
 /**

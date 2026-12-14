@@ -2073,7 +2073,7 @@ impl Connection {
                             thread_watch: true,
                             daemon_boot_id: Some(self.state.manager.boot_id().to_owned()),
                             local_servers: true,
-                            devices: true,
+                            devices: Some(self.state.device_hub.settings().enabled),
                             host_load: Some(self.state.host_load.current()),
                             thread_groups: Some(self.state.manager.thread_groups_enabled().await),
                             computer_name: Some(self.state.hosts.computer_name()),

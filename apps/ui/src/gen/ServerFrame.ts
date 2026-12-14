@@ -117,7 +117,11 @@ stream_id: number,
 /**
  * Why.
  */
-reason: TunnelCloseReason, } | { "kind": "device_stream_ended", 
+reason: TunnelCloseReason, } | { "kind": "devices_enabled", 
+/**
+ * Whether it is on.
+ */
+enabled: boolean, } | { "kind": "device_stream_ended", 
 /**
  * The watch's stream id.
  */

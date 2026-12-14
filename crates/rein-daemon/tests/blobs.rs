@@ -272,6 +272,7 @@ impl Client {
                 | ServerFrame::LocalServersChanged { .. }
                 | ServerFrame::TunnelClosed { .. }
                 | ServerFrame::DeviceStreamEnded { .. }
+                | ServerFrame::DevicesEnabled { .. }
                 | ServerFrame::ThreadGroupsChanged { .. }
                 | ServerFrame::Watermark { .. } => {}
             }

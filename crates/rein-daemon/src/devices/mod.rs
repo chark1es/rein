@@ -32,7 +32,7 @@ use rein_protocol::{
     DeviceStreamEnd, DeviceSummary, ProtoError, ProtoErrorCode, ServerFrame,
 };
 use serde::{Deserialize, Serialize};
-use tokio::sync::{Notify, mpsc, watch};
+use tokio::sync::{Notify, broadcast, mpsc, watch};
 use tokio::task::JoinHandle;
 
 use crate::server::Outbound;
@@ -137,6 +137,8 @@ pub struct DeviceService {
     env: ToolEnv,
     timing: Timing,
     settings: watch::Sender<DeviceSettings>,
+    /// Each change of the switches, for every connection's forwarder.
+    changes: broadcast::Sender<DeviceSettings>,
     settings_write: Mutex<()>,
     streams: Mutex<HashMap<String, Arc<Stream>>>,
     /// Each device's screen size in device pixels, from its newest still.
@@ -179,6 +181,7 @@ impl DeviceService {
             env,
             timing,
             settings: watch::Sender::new(settings),
+            changes: broadcast::channel(8).0,
             settings_write: Mutex::new(()),
             streams: Mutex::new(HashMap::new()),
             screens: Mutex::new(HashMap::new()),
@@ -218,7 +221,13 @@ impl DeviceService {
             .map_err(|error| format!("could not encode the device settings: {error}"))?;
         crate::rewind::write_atomic(&self.settings_path, &bytes)?;
         self.settings.send_replace(next);
+        let _ = self.changes.send(next);
         Ok(next)
+    }
+
+    /// Each later change of the switches.
+    pub fn subscribe(&self) -> broadcast::Receiver<DeviceSettings> {
+        self.changes.subscribe()
     }
 
     fn require_enabled(&self) -> Result<(), ProtoError> {

@@ -200,6 +200,12 @@ pub enum ServerFrame {
         /// Why.
         reason: crate::local_servers::TunnelCloseReason,
     },
+    /// This machine's Labs → **Devices** switch changed (ADR-153), on the
+    /// `hosts` topic.
+    DevicesEnabled {
+        /// Whether it is on.
+        enabled: bool,
+    },
     /// A device screen this connection watched stopped coming (ADR-153). Its
     /// stream id is not reused on the connection.
     DeviceStreamEnded {
@@ -421,12 +427,14 @@ pub enum ResponseBody {
         #[serde(default)]
         #[ts(as = "Option<bool>", optional)]
         local_servers: bool,
-        /// Whether the daemon answers `Devices` requests and sends
-        /// `device_frame` binary frames (ADR-153). An older daemon omits it
-        /// (`false`); a client then says the computer needs an update.
-        #[serde(default)]
-        #[ts(as = "Option<bool>", optional)]
-        devices: bool,
+        /// This machine's Labs → **Devices** switch, from a daemon that
+        /// answers `Devices` requests and sends `device_frame` binary frames
+        /// (ADR-153). Later changes come as [`ServerFrame::DevicesEnabled`] on
+        /// the `hosts` topic. An older daemon omits it, and clients show no
+        /// Device tab for it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        devices: Option<bool>,
         /// This machine's load warnings (ADR-140); later changes come as
         /// [`ServerFrame::HostLoadChanged`] on the `hosts` topic. A daemon
         /// that predates them omits it, and answers no `ForceStopAgent`.

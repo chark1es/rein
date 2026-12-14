@@ -8,13 +8,17 @@
 use std::sync::Arc;
 
 use rein_protocol::{
-    ClientRequest, DevicesRequest, DevicesView, PairScope, ProtoError, ProtoErrorCode, ResponseBody,
+    ClientRequest, DevicesRequest, DevicesView, PairScope, ProtoError, ProtoErrorCode,
+    ResponseBody, ServerFrame, Topic,
 };
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
 use crate::devices::ConnectionDevices;
 use crate::remote::SessionOrigin;
+use crate::server::forward::{
+    ForwardConfig, ForwardContext, ForwardFrame, FullPolicy, LagPolicy, forward_loop,
+};
 use crate::server::{AppState, Connection, Outbound, error_frame, record_audit, response_frame};
 
 /// Requests owned by this service.
@@ -164,7 +168,26 @@ pub(super) async fn handle(
     }
 }
 
-/// Nothing to forward per connection: each watch forwards from its own task.
-pub(super) fn spawn(_conn: &Connection) -> JoinHandle<()> {
-    tokio::spawn(async {})
+/// Sends each later change of the Devices switch to this connection, on the
+/// `hosts` topic, so its Device tab appears or goes without a reconnect.
+/// Each watch's stills forward from their own task.
+pub(super) fn spawn(conn: &Connection) -> JoinHandle<()> {
+    tokio::spawn(forward_loop(
+        conn.state.device_hub.subscribe(),
+        ForwardContext::for_connection(conn),
+        ForwardConfig {
+            label: "devices switch",
+            topic: Some(Topic::Hosts),
+            // Each frame carries the whole switch, so the next one makes
+            // good a missed one.
+            lag: LagPolicy::Skip,
+            full: FullPolicy::Drop,
+            after_replay: false,
+        },
+        |settings, _last| {
+            Some(ForwardFrame::transient(ServerFrame::DevicesEnabled {
+                enabled: settings.enabled,
+            }))
+        },
+    ))
 }
