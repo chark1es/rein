@@ -2679,6 +2679,47 @@ describe("NewThreadView drafts", () => {
     expect(group?.contains(screen.getByRole("button", { name: "Attach files" }))).toBe(false);
   });
 
+  it("marks the phone's controls row as scrolling while it is wider than its room", async () => {
+    let scroll = 400;
+    let left = 0;
+    const scrollWidth = vi
+      .spyOn(HTMLElement.prototype, "scrollWidth", "get")
+      .mockImplementation(function (this: HTMLElement) {
+        return this.classList.contains("q-tctrls") ? scroll : 0;
+      });
+    const clientWidth = vi
+      .spyOn(HTMLElement.prototype, "clientWidth", "get")
+      .mockImplementation(function (this: HTMLElement) {
+        return this.classList.contains("q-tctrls") ? 200 : 0;
+      });
+    const scrollLeft = vi
+      .spyOn(HTMLElement.prototype, "scrollLeft", "get")
+      .mockImplementation(() => left);
+    try {
+      mock.state.hosts = { host_a: host("host_a", "atlas") };
+      mock.state.localHostId = "host_a";
+      mock.phone = true;
+      render(<NewThreadView />);
+      await waitFor(() => expect(textarea().disabled).toBe(false));
+      const row = document.querySelector(".q-draft-comp .q-tctrls") as HTMLElement;
+      expect(row.hasAttribute("data-overflow")).toBe(true);
+      expect(row.hasAttribute("data-at-end")).toBe(false);
+      // Scrolled to its end: nothing more is hidden there.
+      left = 200;
+      fireEvent.scroll(row);
+      expect(row.hasAttribute("data-at-end")).toBe(true);
+      // Wide enough: no fade at all.
+      scroll = 200;
+      left = 0;
+      fireEvent.scroll(row);
+      expect(row.hasAttribute("data-overflow")).toBe(false);
+    } finally {
+      scrollWidth.mockRestore();
+      clientWidth.mockRestore();
+      scrollLeft.mockRestore();
+    }
+  });
+
   it("asks just 'Ask anything' on a phone, with T3's plus to attach", async () => {
     mock.state.hosts = { host_a: host("host_a", "atlas") };
     mock.state.localHostId = "host_a";

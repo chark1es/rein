@@ -136,4 +136,10 @@ describe("the phone draft", () => {
     expect(picker).toMatch(/flex: 0 1 auto/);
     expect(picker).toMatch(/min-width: 0/);
   });
+
+  it("fades the sideways-scrolling controls row only while more of it is hidden", () => {
+    expect(rule(code(phone), ".q-draft-comp .q-tctrls[data-overflow]:not([data-at-end])")).toMatch(
+      /mask-image: linear-gradient\(to right, #000 calc\(100% - 28px\), transparent\)/,
+    );
+  });
 });

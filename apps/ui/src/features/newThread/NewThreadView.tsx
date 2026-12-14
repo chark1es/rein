@@ -412,6 +412,8 @@ export function NewThreadView() {
   /** The next project change came from "or start without a project". */
   const focusPickerNext = useRef(false);
   const originSwitchId = useId();
+  /** The phone's sideways-scrolling model and permission row. */
+  const controlsRef = useRef<HTMLDivElement | null>(null);
   /** The origin error's Retry / Start from local branch row. */
   const originActionsRef = useRef<HTMLDivElement | null>(null);
   const workspaceHintId = useId();
@@ -1292,6 +1294,31 @@ export function NewThreadView() {
   const docked = starting && !isPhone;
   const dockRef = useDockTransition(docked);
 
+  // The phone's controls row scrolls sideways when it is wider than its
+  // room (a 320 px screen). It says so: its trailing edge fades while more
+  // is hidden there (phone.css), and stops fading at the end.
+  useEffect(() => {
+    const row = controlsRef.current;
+    if (!open || !isPhone || !row) return;
+    const update = () => {
+      const overflow = row.scrollWidth > row.clientWidth + 1;
+      row.toggleAttribute("data-overflow", overflow);
+      row.toggleAttribute(
+        "data-at-end",
+        overflow && row.scrollLeft + row.clientWidth >= row.scrollWidth - 1,
+      );
+    };
+    update();
+    row.addEventListener("scroll", update, { passive: true });
+    const observer = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(update);
+    observer?.observe(row);
+    for (const child of row.children) observer?.observe(child);
+    return () => {
+      row.removeEventListener("scroll", update);
+      observer?.disconnect();
+    };
+  }, [open, isPhone]);
+
   // A refused start's notice can land out of sight: in the phone's scroll
   // area, or under a tall desktop composer in a short window. Bring its
   // Retry / Start from local branch into view. On a desktop it waits for the
@@ -1451,6 +1478,7 @@ export function NewThreadView() {
   // and the speed tier), at the composer's trailing edge before Send.
   const controls = (
     <div
+      ref={controlsRef}
       className={cn(
         "q-tctrls",
         // One row on a phone that scrolls sideways, so the box keeps its height

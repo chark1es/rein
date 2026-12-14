@@ -444,6 +444,11 @@
   .q-draft-ph-dock > .q-draft-comp {
     flex: none;
   }
+  /* The controls row that scrolls sideways fades at its trailing edge while
+     more of it is hidden there, so a cut-off control reads as scrollable. */
+  .q-draft-comp .q-tctrls[data-overflow]:not([data-at-end]) {
+    mask-image: linear-gradient(to right, #000 calc(100% - 28px), transparent);
+  }
   /* The start screen's way back is a touch-sized control. */
   .q-hero-pick {
     height: 36px;
