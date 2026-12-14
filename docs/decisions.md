@@ -10343,8 +10343,12 @@ sidebar, text and accent colour for light and for dark. One function (`deriveTok
 rest of DESIGN.md's tokens from them on Quiet's own ladder, measured from tokens.css (a test keeps
 the ladder within a hair of Quiet's hand-tuned values). It then lifts every text, accent, focus and
 status colour, step by step in lightness, until it clears its WCAG floor against the surfaces it
-sits on: 4.5:1 for text, 3:1 for the focus ring and input borders. Body text on the page is the one
-pair left to the person, and the editor warns below 4.5:1. The contrast test checks every built-in
+sits on: 4.5:1 for text, 3:1 for the focus ring and input borders. The lift tries toward ink first
+and then the other way (a mid-grey page can need lighter metadata), and the result is checked
+again after rounding. Seeds that leave no readable colour (a white page beside a near-black
+sidebar) get the colour that reads best, and the editor says some text falls short. The accent's
+label is white, or ink darkened as far as needed. Body text on the page is the one pair left to the
+person, and the editor warns below 4.5:1. The contrast test checks every built-in
 against DESIGN.md's checked pairs through this same code, so a new built-in cannot ship unreadable.
 We chose derivation over hand-written token sets per theme, and over a free-for-all editor of all
 35 tokens: four colours are what people actually want to change, and derivation makes a readable
@@ -10359,12 +10363,17 @@ xterm palette), and High contrast switches code blocks to GitHub's high-contrast
 **No flash.** On every change the app saves what it put on the page (`rein.themeBoot`: the CSS,
 the page colours and the custom CSS). `theme-boot.js`, already a blocking script in `<head>`, paints
 that copy before the app's script runs, on the desktop, the phone and the web alike. The boot script
-holds no theme logic, so it cannot drift from the app's.
+holds no theme logic, so it cannot drift from the app's. Once the app has put its own appearance on
+the page (`data-palette-rev`), the boot script's late step adds no custom CSS. The copy carries the
+version of the custom CSS rules its sheet passed, and the boot script paints only a sheet checked
+under the current rules. A change made in safe mode writes the copy from what is saved, so the next
+normal start never repaints a sheet that was turned off.
 
 **Custom CSS is per device, refuses remote loads and has a way back.** It goes last in `<body>`,
 after every sheet the app loads. A sheet with `@import`, `image-set()`, `src()` or a `url()` other
-than `data:` or `#id` is refused, after decoding CSS escapes, so a sheet can never send what is on
-screen to a server (the apps' CSP also blocks remote images). Two ways back: the
+than `data:` or `#id` is refused, after decoding CSS escapes. The check reads the sheet twice, as
+written and with comments removed by a tokenizer that knows strings from comments, and refuses if
+either reading finds one. So a sheet can never send what is on screen to a server (the apps' CSP also blocks remote images). Two ways back: the
 `appearance.reset` chord (⌘⌥⇧0 / Ctrl+Alt+Shift+0, in the registry, rebindable, works from text
 fields) switches to Quiet and turns custom CSS off but keeps both to fix; `?safe-mode` leaves the
 theme and custom CSS off for one window without changing anything saved. The phone does not offer
@@ -10373,7 +10382,8 @@ custom CSS, because a broken sheet there has neither a keyboard nor an address b
 **A computer's colour lives on its daemon.** The person picks one of six named colours (or none)
 per computer. The daemon saves it in `<data_dir>/machine-appearance.json`, reports it in its hello
 (`appearance`, with `machine_appearance: true` so a client knows the daemon can store one), answers
-the admin-scoped `SetMachineAppearance`, and pushes each change as a transient
+the admin-scoped `SetMachineAppearance` (the client refuses to send it to a daemon whose hello
+did not say it can, and the picker stays off until it has), and pushes each change as a transient
 `machine_appearance` frame on the `hosts` topic. So every device shows the same colour and a change
 reaches connected devices at once. A client remembers the last colour per computer
 (`rein.machines.colors`) for when that computer is offline, and says to update an older daemon,
@@ -10397,8 +10407,10 @@ make the app change colour as the person moves between threads.
 
 ### Consequences
 
-- The startup bundle grows by the theme maths and the appearance store (about 9 KB gzip, within the
-  900 KB budget); the Appearance page's own styles load with the page.
+- The startup bundle carries only the appearance store, the custom CSS check and the theme names.
+  The theme maths (`palette.ts`, `color.ts`) loads when the theme changes, or once after startup to
+  refresh the boot copy. The Appearance page, its styles and the theme file helpers load with
+  Settings.
 - The protocol gains `ClientRequest::SetMachineAppearance`, `ResponseBody::MachineAppearance`,
   `ServerFrame::MachineAppearance` and two hello fields, all optional for older peers.
 - tokens.css is still the source of truth for Quiet; a change there flows into derived themes

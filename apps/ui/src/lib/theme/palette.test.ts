@@ -6,6 +6,7 @@ import { contrast, parseColor } from "./color";
 import {
   BUILT_IN_THEMES,
   type CustomTheme,
+  deriveTheme,
   deriveTokens,
   type Mode,
   paletteCss,
@@ -130,6 +131,57 @@ describe("custom themes", () => {
       const tokens = deriveTokens(awkward[mode]);
       const bad = failures(tokens).filter((failure) => !failure.startsWith("fg/"));
       expect(bad, mode).toEqual([]);
+    }
+  });
+
+  it("lifts metadata lighter on a mid-grey page with white text (council r1)", () => {
+    // #666666 counts as a light page, so toward ink is darker, where no grey
+    // reaches 4.5:1. Lighter does.
+    const derived = deriveTheme({
+      bg: "#666666",
+      side: "#666666",
+      fg: "#ffffff",
+      accent: "#9fc5ff",
+    });
+    expect(failures(derived.tokens)).toEqual([]);
+    expect(derived.unreadable).toEqual([]);
+  });
+
+  it("reports what a light page beside a dark sidebar cannot keep readable", () => {
+    const derived = deriveTheme({
+      bg: "#ffffff",
+      side: "#222222",
+      fg: "#111111",
+      accent: "#1f6fd1",
+    });
+    // No grey reaches 4.5:1 on both white and near-black.
+    expect(derived.unreadable).toEqual(expect.arrayContaining(["fg", "fg-2", "fg-3"]));
+    // Metadata takes the grey that reads best on both, and everything else
+    // still clears its floor.
+    const rest = failures(derived.tokens).filter((failure) => !/^fg(-2|-3)?\//.test(failure));
+    expect(rest).toEqual([]);
+  });
+
+  it("gives the accent's label 4.5:1 on a mid-grey accent", () => {
+    // White reaches only 4.4:1 on #777777; ink darkened far enough clears it.
+    for (const mode of ["light", "dark"] as const) {
+      const seeds =
+        mode === "light"
+          ? { bg: "#ffffff", side: "#f4f4f4", fg: "#111111", accent: "#777777" }
+          : { bg: "#151515", side: "#101010", fg: "#eeeeee", accent: "#777777" };
+      const derived = deriveTheme(seeds);
+      expect(failures(derived.tokens).filter((f) => f.startsWith("accent-fg/"))).toEqual([]);
+      expect(derived.unreadable).not.toContain("accent-fg");
+    }
+  });
+
+  it("reports nothing for any built-in", () => {
+    for (const theme of BUILT_IN_THEMES) {
+      if (!theme.modes) continue;
+      for (const mode of ["light", "dark"] as const) {
+        const { seeds, ladder } = theme.modes[mode];
+        expect(deriveTheme(seeds, ladder).unreadable, `${theme.id} ${mode}`).toEqual([]);
+      }
     }
   });
 

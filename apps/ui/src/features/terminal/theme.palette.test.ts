@@ -1,10 +1,16 @@
 // @vitest-environment jsdom
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, beforeAll, describe, expect, it } from "vitest";
 
-import { reloadAppearance, setPalette } from "@/lib/theme/appearance";
+import { loadPalette, reloadAppearance, setPalette } from "@/lib/theme/appearance";
 import { parseColor, toHex } from "@/lib/theme/color";
 import { paletteTokens } from "@/lib/theme/palette";
 import { currentTerminalTheme, terminalTheme } from "./theme";
+
+// The colour maths loads on demand; here it is loaded up front so each
+// change applies at once.
+beforeAll(async () => {
+  await loadPalette();
+});
 
 afterEach(() => {
   window.localStorage.clear();

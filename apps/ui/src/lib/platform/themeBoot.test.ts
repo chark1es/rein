@@ -2,14 +2,17 @@
 
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 
 import { applyTheme, THEME_COLOR } from "@/lib/store/appStore";
 import {
+  CUSTOM_CSS_RULES,
   CUSTOM_CSS_STYLE_ID,
   KEYS,
+  loadPalette,
   PALETTE_STYLE_ID,
   reloadAppearance,
+  resetAppearance,
   setCustomCss,
   setPalette,
   themeColorFor,
@@ -49,7 +52,20 @@ function root() {
   };
 }
 
+beforeAll(async () => {
+  await loadPalette();
+});
+
+/** A new page: nothing the app put there before. */
+function freshPage() {
+  document.getElementById(PALETTE_STYLE_ID)?.remove();
+  document.getElementById(CUSTOM_CSS_STYLE_ID)?.remove();
+  delete document.documentElement.dataset.paletteRev;
+  delete document.documentElement.dataset.palette;
+}
+
 afterEach(() => {
+  freshPage();
   document.getElementById(PALETTE_STYLE_ID)?.remove();
   document.getElementById(CUSTOM_CSS_STYLE_ID)?.remove();
   document.documentElement.className = "";
@@ -151,8 +167,7 @@ describe("theme-boot.js with a theme (ADR-150)", () => {
     save();
     const painted = document.getElementById(PALETTE_STYLE_ID)?.textContent ?? "";
     const color = themeColorFor(mode);
-    document.getElementById(PALETTE_STYLE_ID)?.remove();
-    document.getElementById(CUSTOM_CSS_STYLE_ID)?.remove();
+    freshPage();
     document.head.innerHTML = '<meta name="theme-color" content="#fdfdfe">';
     document.documentElement.className = "";
     return { painted, color };
@@ -200,5 +215,86 @@ describe("theme-boot.js with a theme (ADR-150)", () => {
     boot();
     expect(document.getElementById(PALETTE_STYLE_ID)).toBeNull();
     expect(root().theme).toBe("light");
+  });
+
+  it("paints custom CSS only when it passed the app's current rules", () => {
+    expect(SOURCE).toContain(`record.cssRules === ${CUSTOM_CSS_RULES}`);
+    systemDark(false);
+    // A copy written before the rules changed (no version) is left for the
+    // app to check again.
+    window.localStorage.setItem(
+      KEYS.boot,
+      JSON.stringify({
+        v: 1,
+        css: "",
+        color: { light: "#fdfdfe", dark: "#131416" },
+        customCss: "body { background: url(/x.png); }",
+      }),
+    );
+    boot();
+    document.dispatchEvent(new Event("DOMContentLoaded"));
+    expect(document.getElementById(CUSTOM_CSS_STYLE_ID)).toBeNull();
+  });
+});
+
+describe("a reset made in safe mode, then a normal start (ADR-150, council r1)", () => {
+  /** A sheet that hides the page, saved; then a safe-mode window resets. */
+  function resetInSafeMode() {
+    window.localStorage.setItem("rein.theme", "light");
+    document.documentElement.className = "light";
+    window.history.replaceState(null, "", "/");
+    reloadAppearance();
+    setPalette("paper");
+    setCustomCss("body { display: none; }");
+    freshPage();
+    window.history.replaceState(null, "", "/?safe-mode=1");
+    reloadAppearance();
+    resetAppearance();
+    freshPage();
+    document.documentElement.className = "";
+  }
+
+  it("paints nothing old when the boot step runs before the app", () => {
+    systemDark(false);
+    resetInSafeMode();
+    boot();
+    document.dispatchEvent(new Event("DOMContentLoaded"));
+    expect(document.getElementById(CUSTOM_CSS_STYLE_ID)).toBeNull();
+    expect(document.getElementById(PALETTE_STYLE_ID)).toBeNull();
+    reloadAppearance();
+    expect(document.getElementById(CUSTOM_CSS_STYLE_ID)).toBeNull();
+    expect(document.getElementById(PALETTE_STYLE_ID)?.textContent).toBe("");
+  });
+
+  it("paints nothing old when the app runs before the boot step's late part", () => {
+    systemDark(false);
+    resetInSafeMode();
+    boot();
+    reloadAppearance();
+    document.dispatchEvent(new Event("DOMContentLoaded"));
+    expect(document.getElementById(CUSTOM_CSS_STYLE_ID)).toBeNull();
+  });
+
+  it("adds nothing the app took away, even from a stale copy", () => {
+    systemDark(false);
+    // A copy that still holds a sheet the app has since turned off.
+    window.localStorage.setItem(
+      KEYS.boot,
+      JSON.stringify({
+        v: 1,
+        key: "quiet",
+        css: "",
+        color: { light: "#fdfdfe", dark: "#131416" },
+        customCss: "body { display: none; }",
+        cssRules: CUSTOM_CSS_RULES,
+      }),
+    );
+    boot();
+    // The app runs (module scripts run before DOMContentLoaded) with the
+    // sheet off, and removes it.
+    document.documentElement.className = "light";
+    reloadAppearance();
+    document.dispatchEvent(new Event("DOMContentLoaded"));
+    expect(document.getElementById(CUSTOM_CSS_STYLE_ID)).toBeNull();
   });
 });

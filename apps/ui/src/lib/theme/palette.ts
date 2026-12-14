@@ -11,15 +11,17 @@
  */
 
 import { contrast, formatOklch, mix, type Oklch, parseColor, toHex } from "./color";
+import {
+  type BuiltInId,
+  type CustomTheme,
+  type Mode,
+  type PaletteId,
+  QUIET_THEME_COLOR,
+  type Seeds,
+} from "./themeIds";
 
-export type Mode = "light" | "dark";
-
-/** The colours a theme is made from, per mode. Built-ins may use oklch(). */
-export type Seeds = { bg: string; side: string; fg: string; accent: string };
-
-export const SEED_KEYS = ["bg", "side", "fg", "accent"] as const satisfies ReadonlyArray<
-  keyof Seeds
->;
+export type { BuiltInId, CustomTheme, Mode, PaletteId, Seeds } from "./themeIds";
+export { SEED_KEYS } from "./themeIds";
 
 /** The tokens a theme sets; the rest of tokens.css follows from them. */
 export const THEME_TOKENS = [
@@ -159,24 +161,94 @@ function must(value: string): Oklch {
   return color;
 }
 
+/** The lowest contrast `color` has against any colour in `against`. */
+function weakest(color: Oklch, against: Oklch[]): number {
+  return Math.min(...against.map((other) => contrast(color, other)));
+}
+
 /**
- * `color` moved in lightness, a step at a time, toward ink (darker on a light
- * page, lighter on a dark one) until it reaches `floor` against every colour
- * in `against`. Chroma eases off as it goes, so it never leaves the gamut.
+ * Walks `color` in lightness, a step at a time, one way (`+1` lighter, `-1`
+ * darker) until it clears `target` against every colour in `against`, or
+ * the end of the range. Chroma eases off as it goes, so it never leaves the
+ * gamut. Returns the first colour that clears, or the best one passed.
+ */
+function walk(color: Oklch, against: Oklch[], target: number, way: 1 | -1) {
+  let out = color;
+  let best = color;
+  let bestScore = weakest(color, against);
+  for (let step = 0; step < 101; step++) {
+    const score = weakest(out, against);
+    if (score >= target) return { color: out, ok: true };
+    if (score > bestScore) {
+      best = out;
+      bestScore = score;
+    }
+    if ((way > 0 && out.l >= 1) || (way < 0 && out.l <= 0)) break;
+    out = { ...out, l: Math.min(1, Math.max(0, out.l + way * 0.01)), c: out.c * 0.985 };
+  }
+  return { color: best, ok: false };
+}
+
+/**
+ * `color`, moved in lightness until it reaches `floor` against every colour
+ * in `against`. It tries toward ink first (darker on a light page, lighter on
+ * a dark one), then the other way, since a mid-grey page can need text
+ * lighter than itself. When neither way gets there, the colour that reads
+ * best is returned, and `deriveTheme` reports the shortfall.
  */
 function lift(color: Oklch, against: Oklch[], floor: number, darkPage: boolean): Oklch {
-  let out = color;
-  for (let step = 0; step < 100; step++) {
-    if (against.every((other) => contrast(out, other) >= floor + 0.05)) return out;
-    const l = out.l + (darkPage ? 0.01 : -0.01);
-    if (l < 0 || l > 1) return out;
-    out = { ...out, l, c: out.c * 0.985 };
-  }
-  return out;
+  const target = floor + 0.05;
+  if (weakest(color, against) >= target) return color;
+  const first = walk(color, against, target, darkPage ? 1 : -1);
+  if (first.ok) return first.color;
+  const second = walk(color, against, target, darkPage ? -1 : 1);
+  if (second.ok) return second.color;
+  return weakest(first.color, against) >= weakest(second.color, against)
+    ? first.color
+    : second.color;
 }
+
+/**
+ * The pairs a derived theme must keep readable, as [text, surfaces, floor]:
+ * DESIGN.md's checked pairs. A pair below its floor after the lift is one
+ * these seeds cannot support, and the editor says so.
+ */
+export const READABLE_PAIRS: ReadonlyArray<readonly [ThemeToken, readonly ThemeToken[], number]> = [
+  ["fg", ["bg", "bg-side"], TEXT_FLOOR],
+  ["fg-2", ["bg", "bg-side", "sel", "bg-sunk", "bg-raised"], TEXT_FLOOR],
+  ["fg-3", ["bg", "bg-side", "sel", "bg-sunk", "bg-raised"], TEXT_FLOOR],
+  ["accent-fg", ["accent"], TEXT_FLOOR],
+  ["accent-tx", ["bg", "sel", "accent-soft", "bg-raised"], TEXT_FLOOR],
+  ["warn", ["bg", "warn-soft"], TEXT_FLOOR],
+  ["ok", ["bg"], TEXT_FLOOR],
+  ["danger", ["bg", "danger-soft"], TEXT_FLOOR],
+  ["add-tx", ["add-bg"], TEXT_FLOOR],
+  ["del-tx", ["del-bg"], TEXT_FLOOR],
+  ["syn-kw", ["bg-sunk"], TEXT_FLOOR],
+  ["syn-str", ["bg-sunk"], TEXT_FLOOR],
+  ["syn-fn", ["bg-sunk"], TEXT_FLOOR],
+  ["syn-cm", ["bg-sunk"], TEXT_FLOOR],
+  ["focus", ["bg"], UI_FLOOR],
+  ["line-strong", ["bg"], UI_FLOOR],
+];
+
+export type DerivedTheme = {
+  tokens: Tokens;
+  /**
+   * The text tokens still below their floor on some surface after the lift:
+   * empty unless the seeds leave no readable colour (a light page beside a
+   * dark sidebar, say). `fg` is the person's own pick and is never moved.
+   */
+  unreadable: ThemeToken[];
+};
 
 /** The full token set for one mode's seeds. */
 export function deriveTokens(seeds: Seeds, ladder?: Partial<Ladder>): Tokens {
+  return deriveTheme(seeds, ladder).tokens;
+}
+
+/** The token set for one mode's seeds, and the pairs they cannot keep readable. */
+export function deriveTheme(seeds: Seeds, ladder?: Partial<Ladder>): DerivedTheme {
   const bg = must(seeds.bg);
   const side = must(seeds.side);
   const fg = must(seeds.fg);
@@ -202,8 +274,11 @@ export function deriveTokens(seeds: Seeds, ladder?: Partial<Ladder>): Tokens {
   const fg3 = lift(mix(fg, bg, step.fg3), readOn, TEXT_FLOOR, darkPage);
 
   const accentHi = { ...accent, l: accent.l - (darkPage ? 0.045 : 0.05) };
-  const white = must("oklch(0.995 0 0)");
-  const ink = { l: 0.2, c: 0.01, h: accent.h };
+  // The button label: white when it reads, else ink darkened as far as it
+  // must go. Pure white or black always clears 4.5:1 on some side of any
+  // accent, so one of the two does.
+  const white = { l: 1, c: 0, h: accent.h };
+  const ink = lift({ l: 0.2, c: 0.01, h: accent.h }, [accent], TEXT_FLOOR, false);
   const accentFg =
     contrast(white, accent) >= TEXT_FLOOR || contrast(white, accent) >= contrast(ink, accent)
       ? white
@@ -272,25 +347,26 @@ export function deriveTokens(seeds: Seeds, ladder?: Partial<Ladder>): Tokens {
   };
   const out = {} as Tokens;
   for (const key of THEME_TOKENS) out[key] = formatOklch(tokens[key]);
-  return out;
+  // Checked on the colours as written to the page, after rounding.
+  const unreadable: ThemeToken[] = [];
+  for (const [text, surfaces, floor] of READABLE_PAIRS) {
+    const color = parseColor(out[text]);
+    if (!color) continue;
+    const on = surfaces.flatMap((surface) => parseColor(out[surface]) ?? []);
+    if (weakest(color, on) < floor) unreadable.push(text);
+  }
+  return { tokens: out, unreadable };
 }
 
 // ---------------------------------------------------------------------------
 // Built-in themes
 // ---------------------------------------------------------------------------
 
-export type BuiltInId = "quiet" | "paper" | "contrast" | "graphite";
-export type PaletteId = BuiltInId | "custom";
-
 export type BuiltInTheme = {
   id: BuiltInId;
   /** Seeds per mode; `null` for Quiet, which is tokens.css. */
   modes: Record<Mode, { seeds: Seeds; ladder?: Partial<Ladder> }> | null;
-  /** The Shiki themes code blocks use with it. */
-  code: Record<Mode, string>;
 };
-
-const GITHUB = { light: "github-light-default", dark: "github-dark-default" } as const;
 
 /**
  * Quiet's own seeds (tokens.css), which a new custom theme starts from.
@@ -312,7 +388,7 @@ export const QUIET_SEEDS: Record<Mode, Seeds> = {
 };
 
 export const BUILT_IN_THEMES: readonly BuiltInTheme[] = [
-  { id: "quiet", modes: null, code: GITHUB },
+  { id: "quiet", modes: null },
   {
     // Warm paper and warm charcoal; the accent stays the blue that means you.
     id: "paper",
@@ -334,7 +410,6 @@ export const BUILT_IN_THEMES: readonly BuiltInTheme[] = [
         },
       },
     },
-    code: GITHUB,
   },
   {
     // Darker text, stronger hairlines and metadata close to body text.
@@ -359,7 +434,6 @@ export const BUILT_IN_THEMES: readonly BuiltInTheme[] = [
         ladder: { fg2: 0.14, fg3: 0.24, line: 0.17, line2: 0.31, lineStrong: 0.58, sel: 0.1 },
       },
     },
-    code: { light: "github-light-high-contrast", dark: "github-dark-high-contrast" },
   },
   {
     // Untinted greys, and a deeper dark for OLED phones.
@@ -382,7 +456,6 @@ export const BUILT_IN_THEMES: readonly BuiltInTheme[] = [
         },
       },
     },
-    code: GITHUB,
   },
 ];
 
@@ -393,13 +466,6 @@ export function builtInTheme(id: string): BuiltInTheme | undefined {
 // ---------------------------------------------------------------------------
 // The person's own theme
 // ---------------------------------------------------------------------------
-
-/** A custom theme as saved on this device and exported as JSON. */
-export type CustomTheme = { name: string; light: Seeds; dark: Seeds };
-
-/** The export format's marker, so an import can say what a file is not. */
-export const THEME_FORMAT = "rein.theme";
-export const THEME_VERSION = 1;
 
 /** A new custom theme: Quiet's seeds, as hex so the colour fields show them. */
 export function startingCustomTheme(from: BuiltInId = "quiet"): CustomTheme {
@@ -448,16 +514,11 @@ export function paletteCss(id: PaletteId, custom: CustomTheme | null): string {
 
 /** The page colour per mode as hex, for the browser's `theme-color`. */
 export function paletteThemeColor(id: PaletteId, custom: CustomTheme | null): Record<Mode, string> {
-  const out = { light: "#fdfdfe", dark: "#131416" };
+  const out = { ...QUIET_THEME_COLOR };
   for (const mode of ["light", "dark"] as const) {
     const tokens = paletteTokens(id, mode, custom);
     const bg = tokens ? parseColor(tokens.bg) : null;
     if (bg) out[mode] = toHex(bg);
   }
   return out;
-}
-
-/** The Shiki theme code blocks use for a palette in `mode`. */
-export function paletteCodeTheme(id: PaletteId, mode: Mode): string {
-  return (builtInTheme(id) ?? builtInTheme("quiet"))?.code[mode] ?? GITHUB[mode];
 }

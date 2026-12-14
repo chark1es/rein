@@ -32,8 +32,14 @@ from those four, on Quiet's own steps.
 
 rein keeps your theme readable. Metadata, links, the accent's label, status colours and code are
 moved lighter or darker until each one reaches 4.5:1 against the surfaces it sits on (3:1 for the
-focus ring and input borders). The one pair rein leaves to you is body text on the page. The
-editor shows that ratio and warns below 4.5:1.
+focus ring and input borders). rein tries toward the text colour first and then the other way, so
+a mid-grey page can still get light metadata. The accent's label is white, or ink darkened as far
+as it needs; one of the two always reaches 4.5:1. The one pair rein leaves to you is body text on
+the page and sidebar. The editor shows the page ratio and warns below 4.5:1.
+
+Some colours leave no readable choice. For example, with a white page beside a near-black sidebar,
+no grey reaches 4.5:1 on both. rein then uses the colour that reads best, and the editor warns that
+some text falls short, so you can bring the page and sidebar closer together.
 
 The preview beside the colours draws a sidebar row, a heading, metadata, a code line, a link and a
 primary button in the mode you are editing, so you can judge the mode that is not on screen.
@@ -60,9 +66,10 @@ apps. It is off until you apply one.
 - Target `data-` attributes (for example `[data-slot="button"]`) rather than class names, which
   change between releases.
 - Anything that loads from elsewhere is refused: `@import`, `image-set()`, `src()` and any `url()`
-  other than `data:` or `#id`, however it is spelt (CSS escapes included). A style sheet can
-  therefore never send what is on screen to a server. The app's content security policy blocks
-  remote images as well.
+  other than `data:` or `#id`, however it is spelt (CSS escapes, or comment markers inside
+  quoted strings, included). The sheet is checked as written and with its comments taken out, so
+  a `url()` inside a comment is refused too. A style sheet can therefore never send what is on
+  screen to a server. The app's content security policy blocks remote images as well.
 - The phone does not offer custom CSS. A broken sheet there could leave no way back to Settings.
 
 **Risks.** Custom CSS can hide buttons, make text unreadable or cover the window, and a rein update
@@ -76,8 +83,9 @@ If a theme or a style sheet breaks the window:
   Quiet comes back and custom CSS turns off; your own theme and your sheet are kept, to fix and
   turn on again.
 - Or open rein with `?safe-mode` in the address (the web app, or a browser pointed at a daemon).
-  The theme and custom CSS stay off for that window only, and nothing saved changes. Settings →
-  Appearance says safe mode is on.
+  The theme and custom CSS stay off for that window only, and opening it changes nothing saved.
+  Settings → Appearance says safe mode is on. A change you make there (the reset chord, say) is
+  saved, and the next normal start paints what you saved, not the sheet from before.
 
 The chord can be rebound in Settings → Shortcuts like any other.
 
@@ -101,7 +109,8 @@ page, the sidebar and a selected row in every built-in theme.
 thread's computer colour.
 
 Setting a colour needs the admin scope on that computer. A computer on an older rein keeps no
-colour: the picker says to update it first.
+colour: the picker says to update it first. The picker stays off until the computer has said it
+can keep a colour, and the app never sends a colour to one that has not.
 
 ## Out of scope
 
@@ -110,11 +119,18 @@ Background images and publishing a theme for others to pick (T3 Code's environme
 
 ## How it works
 
-- `apps/ui/src/lib/theme/palette.ts` derives a theme's tokens from its seeds and checks them.
+- `apps/ui/src/lib/theme/palette.ts` derives a theme's tokens from its seeds and checks them. It is
+  not in the startup bundle: it loads when you change the theme, and once after startup to bring
+  the boot copy up to date.
 - `apps/ui/src/lib/theme/appearance.ts` keeps the per-device settings, puts the theme in a
   `<style id="rein-palette">` in `<head>` and custom CSS last in `<body>`, and saves a copy for the
-  next boot (`rein.themeBoot`).
+  next boot (`rein.themeBoot`). At startup it reuses that copy's sheet, so Quiet, the reset chord
+  and safe mode never wait for palette.ts.
+- `apps/ui/src/lib/theme/customCss.ts` checks custom CSS. The boot copy records which version of
+  the check its sheet passed; after the rules change, theme-boot.js leaves an older sheet for the
+  app to check again.
 - `apps/ui/public/theme-boot.js` paints that copy before the app's script runs, so a reload on the
-  desktop, the phone or the web never flashes Quiet first.
+  desktop, the phone or the web never flashes Quiet first. Once the app has put its own appearance
+  on the page, the boot script adds nothing more.
 - The daemon's `machine_appearance` service stores the computer colour, reports it in the hello
   and pushes changes on the `hosts` topic.

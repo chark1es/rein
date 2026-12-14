@@ -173,6 +173,7 @@
       },
       "contrast": "Text on the page: {{ratio}}:1",
       "lowContrast": "Text on the page is {{ratio}}:1, below 4.5:1. Pick a darker text or a lighter page to keep it readable.",
+      "unreadable": "Some text can’t reach 4.5:1 on these colors, even after rein adjusts it. Bring the page and sidebar closer in lightness, or pick an accent further from white and black.",
       "export": "Export JSON",
       "import": "Import JSON",
       "importFailed": "Couldn’t import the theme",
@@ -212,6 +213,7 @@
       "tint": "Tint the title bar",
       "tintHint": "While a thread is open, the title bar takes a trace of its computer’s color. On this device only.",
       "update": "Update rein on {{name}} to give it a color.",
+      "checking": "Waiting for {{name}} to answer.",
       "none": "No color",
       "pickLabel": "Color for {{name}}",
       "names": {

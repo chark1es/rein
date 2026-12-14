@@ -1,14 +1,15 @@
 // @vitest-environment jsdom
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
 
 import {
+  type BootRecord,
   CUSTOM_CSS_MAX,
   CUSTOM_CSS_STYLE_ID,
   customCssProblem,
   getAppearance,
   KEYS,
+  loadPalette,
   PALETTE_STYLE_ID,
-  parseThemeJson,
   reloadAppearance,
   resetAppearance,
   setCustomCss,
@@ -16,7 +17,6 @@ import {
   setCustomTheme,
   setPalette,
   themeColorFor,
-  themeJson,
 } from "./appearance";
 import { startingCustomTheme } from "./palette";
 
@@ -28,9 +28,25 @@ function customSheet(): HTMLElement | null {
   return document.getElementById(CUSTOM_CSS_STYLE_ID);
 }
 
-function boot(): { css: string; customCss: string; color: { light: string; dark: string } } | null {
+function boot(): BootRecord | null {
   const raw = window.localStorage.getItem(KEYS.boot);
   return raw ? JSON.parse(raw) : null;
+}
+
+// The colour maths loads on demand (appearance.lazy.test.ts covers that);
+// loaded up front here, every change applies at once.
+beforeAll(async () => {
+  await loadPalette();
+});
+
+/** Everything this device has saved, to compare before and after. */
+function saved(): Record<string, string | null> {
+  const out: Record<string, string | null> = {};
+  for (let i = 0; i < window.localStorage.length; i++) {
+    const key = window.localStorage.key(i) as string;
+    out[key] = window.localStorage.getItem(key);
+  }
+  return out;
 }
 
 beforeEach(() => {
@@ -106,26 +122,6 @@ describe("themes on the page", () => {
   });
 });
 
-describe("theme files", () => {
-  it("reads back what it exports", () => {
-    const theme = { ...startingCustomTheme("paper"), name: "Warm" };
-    const result = parseThemeJson(themeJson(theme));
-    expect(result).toEqual({ ok: true, theme });
-  });
-
-  it("refuses files that are not rein themes, and colours that could break out of CSS", () => {
-    expect(parseThemeJson("not json")).toEqual({ ok: false, reason: "notJson" });
-    expect(parseThemeJson("{}")).toEqual({ ok: false, reason: "notTheme" });
-    const theme = JSON.parse(themeJson(startingCustomTheme()));
-    expect(parseThemeJson(JSON.stringify({ ...theme, version: 99 }))).toEqual({
-      ok: false,
-      reason: "newer",
-    });
-    theme.dark.fg = "#fff;}*{color:red";
-    expect(parseThemeJson(JSON.stringify(theme))).toEqual({ ok: false, reason: "notTheme" });
-  });
-});
-
 describe("custom CSS", () => {
   it("allows inline data and fragment references", () => {
     expect(customCssProblem('[data-slot="button"] { border-radius: 2px; }')).toBeNull();
@@ -143,6 +139,34 @@ describe("custom CSS", () => {
     expect(customCssProblem("a { background: u\\rl(https://example.com/a) }")).toBe("url");
     expect(customCssProblem("a { background: image-set('x.png' 1x) }")).toBe("imageSet");
     expect(customCssProblem("a { background: src('x.png') }")).toBe("imageSet");
+    // A comment marker inside a quoted string is text, not a comment: the
+    // url() between the two strings is live (council r1, both reviewers).
+    expect(
+      customCssProblem(
+        'a::before{content:"/*"} body{background:url(https://evil.example/x)} b::after{content:"*/"}',
+      ),
+    ).toBe("url");
+    expect(customCssProblem("a{content:'/*'} body{background:url(x.png)} b{content:'*/'}")).toBe(
+      "url",
+    );
+    expect(
+      customCssProblem('a{content:"/*"} b{background:image-set("x.png" 1x)} c{content:"*/"}'),
+    ).toBe("imageSet");
+    expect(customCssProblem('a{content:"/*"} @import "x.css"; b{content:"*/"}')).toBe("import");
+    // An escaped quote does not end the string.
+    expect(
+      customCssProblem('a{content:"\\"/*"} body{background:url(/x.png)} b{content:"*/"}'),
+    ).toBe("url");
+    // A comment marker inside an unquoted url() is part of the address.
+    expect(
+      customCssProblem("a{background:url(data:x/*)} b{background:url(https://evil.example)} */"),
+    ).toBe("url");
+    // A quote inside a real comment opens no string.
+    expect(customCssProblem('/* " */ body{background:url(https://evil.example/x)} /* " */')).toBe(
+      "url",
+    );
+    // A comment cannot split url( from its address.
+    expect(customCssProblem("a{background:url(/**/https://evil.example)}")).toBe("url");
     expect(customCssProblem("a{}".repeat(CUSTOM_CSS_MAX))).toBe("tooLong");
   });
 
@@ -189,19 +213,62 @@ describe("the way back", () => {
   it("?safe-mode leaves the theme and CSS off for this window without changing what is saved", () => {
     setPalette("paper");
     setCustomCss("* { display: none; }");
-    const saved = window.localStorage.getItem(KEYS.boot);
+    const before = saved();
     window.history.replaceState(null, "", "/?safe-mode=1");
     reloadAppearance();
     expect(getAppearance().safeMode).toBe(true);
     expect(paletteSheet()).toBe("");
     expect(customSheet()).toBeNull();
     expect(document.documentElement.dataset.palette).toBe("quiet");
-    expect(window.localStorage.getItem(KEYS.boot)).toBe(saved);
-    expect(window.localStorage.getItem(KEYS.palette)).toBe("paper");
+    // Entering safe mode writes nothing at all.
+    expect(saved()).toEqual(before);
     // Without the flag, everything comes back.
     window.history.replaceState(null, "", "/");
     reloadAppearance();
     expect(paletteSheet()).not.toBe("");
     expect(customSheet()).not.toBeNull();
+  });
+
+  it("a reset in safe mode rewrites the boot copy from what is saved", () => {
+    setPalette("paper");
+    setCustomCss("* { display: none; }");
+    window.history.replaceState(null, "", "/?safe-mode=1");
+    reloadAppearance();
+    resetAppearance();
+    // Quiet and no sheet saved, so the next normal boot paints neither.
+    expect(boot()).toBeNull();
+    expect(getAppearance().customCss).toBe("* { display: none; }");
+  });
+
+  it("a theme picked in safe mode is what the next normal boot paints", () => {
+    setCustomCss("* { display: none; }");
+    window.history.replaceState(null, "", "/?safe-mode=1");
+    reloadAppearance();
+    setCustomCssOn(false);
+    setPalette("graphite");
+    // Still Quiet on this window...
+    expect(paletteSheet()).toBe("");
+    // ...while the copy holds the saved theme and no sheet.
+    expect(boot()).toMatchObject({ key: "graphite", customCss: "" });
+    expect(boot()?.css).toContain("html:root.light {");
+  });
+
+  it("keeps a sheet saved under older rules off, and out of the boot copy", () => {
+    const old = 'a{content:"/*"} body{background:url(/x.png)} b{content:"*/"}';
+    window.localStorage.setItem(KEYS.css, old);
+    window.localStorage.setItem(KEYS.cssOn, "true");
+    window.localStorage.setItem(
+      KEYS.boot,
+      JSON.stringify({
+        v: 1,
+        css: "",
+        color: { light: "#fdfdfe", dark: "#131416" },
+        customCss: old,
+      }),
+    );
+    reloadAppearance();
+    expect(getAppearance().customCssOn).toBe(false);
+    expect(customSheet()).toBeNull();
+    expect(boot()).toBeNull();
   });
 });

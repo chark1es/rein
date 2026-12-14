@@ -345,6 +345,63 @@ describe("the desktop sidebar's sections", () => {
     }
   });
 
+  it("marks each computer's colour on its rows and folder headers while two are connected (ADR-150)", () => {
+    seed([thread("t_here", "Work on the mac")]);
+    const laptop = "machine:m_laptop";
+    store.setState({
+      ...getState(),
+      focus: "local",
+      machines: {
+        local: {
+          key: "local",
+          name: "Mac",
+          kind: "local",
+          machineId: null,
+          alwaysOn: null,
+          color: "teal",
+        },
+        [laptop]: {
+          key: laptop,
+          name: "Studio",
+          kind: "account",
+          machineId: "m_laptop",
+          alwaysOn: null,
+          color: "violet",
+        },
+      },
+      elsewhere: {
+        [laptop]: {
+          ...emptySlice(),
+          loadingThreads: false,
+          threads: { t_far: thread("t_far", "Work on the studio") },
+        },
+      },
+    });
+    const mark = (element: Element | null) =>
+      element?.querySelector(".q-mc")?.getAttribute("data-color") ?? null;
+    for (const groupByProject of [false, true]) {
+      setGroupByProject(groupByProject);
+      render(<Sidebar />);
+      expect(mark(screen.getByRole("option", { name: /Work on the studio/ }))).toBe("violet");
+      expect(mark(screen.getByRole("option", { name: /Work on the mac/ }))).toBe("teal");
+      if (groupByProject) {
+        // The folder is on both computers: one mark each, in its header.
+        const marks = [...document.querySelectorAll(".q-pg-mcs .q-mc")].map((el) =>
+          el.getAttribute("data-color"),
+        );
+        expect(marks.sort()).toEqual(["teal", "violet"]);
+      }
+      cleanup();
+    }
+    // With one computer connected, rows and folders carry no marks.
+    store.setState({ ...getState(), elsewhere: {} });
+    setGroupByProject(true);
+    render(<Sidebar />);
+    expect(document.querySelector(".q-mc")).toBeNull();
+    cleanup();
+    setGroupByProject(false);
+  });
+
   it("shows a registered project no computer has a thread in, with every thread list empty (ADR-134)", async () => {
     seed([]);
     resetProjectsForTests();

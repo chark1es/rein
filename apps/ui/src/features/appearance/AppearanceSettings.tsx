@@ -18,13 +18,11 @@ import { pushToast, resolvedTheme, setMachineColor, useApp } from "@/lib/store/a
 import { LOCAL_MACHINE, type MachineKey, machineIdOf } from "@/lib/store/machines";
 import {
   type CustomCssProblem,
-  parseThemeJson,
   setCustomCss,
   setCustomCssOn,
   setCustomTheme,
   setPalette,
   setTitlebarTint,
-  themeJson,
   useAppearance,
 } from "@/lib/theme/appearance";
 import { contrast, isHex, parseColor } from "@/lib/theme/color";
@@ -32,7 +30,7 @@ import { MACHINE_COLOR_ORDER, MACHINE_COLORS } from "@/lib/theme/machineColors";
 import {
   BUILT_IN_THEMES,
   type CustomTheme,
-  deriveTokens,
+  deriveTheme,
   type Mode,
   type PaletteId,
   paletteTokens,
@@ -41,8 +39,10 @@ import {
   type Seeds,
   startingCustomTheme,
   TEXT_FLOOR,
+  type Tokens,
 } from "@/lib/theme/palette";
 import { cn } from "@/lib/utils";
+import { downloadTheme, parseThemeJson } from "./themeFile";
 
 /** The colours a theme card draws: page, sidebar, text and accent. */
 function swatch(id: PaletteId, mode: Mode, custom: CustomTheme | null): Seeds {
@@ -170,9 +170,8 @@ function SeedField({
  * A miniature of the app in the edited mode, drawn from the derived tokens,
  * so the mode not on screen can be judged too.
  */
-function ThemePreview({ seeds }: { seeds: Seeds }) {
+function ThemePreview({ tokens }: { tokens: Tokens }) {
   const { t } = useTranslation("settings");
-  const tokens = useMemo(() => deriveTokens(seeds), [seeds]);
   const vars = Object.fromEntries(
     Object.entries(tokens).map(([key, value]) => [`--${key}`, value]),
   ) as CSSProperties;
@@ -213,18 +212,13 @@ export function CustomThemeEditor() {
   const fg = parseColor(seeds.fg);
   const bg = parseColor(seeds.bg);
   const ratio = fg && bg ? contrast(fg, bg) : 0;
+  // Worked out on every edit: the preview's tokens, and whether any text
+  // still falls short once rein has moved it as far as it can.
+  const derived = deriveTheme(seeds);
   const update = (key: keyof Seeds, value: string) =>
     setCustomTheme({ ...theme, [mode]: { ...seeds, [key]: value } });
 
-  const exportTheme = () => {
-    const blob = new Blob([themeJson(theme)], { type: "application/json" });
-    const url = URL.createObjectURL(blob);
-    const link = document.createElement("a");
-    link.href = url;
-    link.download = `${(theme.name || "rein-theme").replace(/[^\w.-]+/g, "-")}.json`;
-    link.click();
-    URL.revokeObjectURL(url);
-  };
+  const exportTheme = () => downloadTheme(theme);
 
   const importTheme = async (file: File) => {
     const result = parseThemeJson(await file.text());
@@ -298,8 +292,11 @@ export function CustomThemeEditor() {
                     ratio: formatNumber(ratio, { maximumFractionDigits: 1 }),
                   })}
             </p>
+            {derived.unreadable.length > 0 ? (
+              <p className="q-theme-ratio low">{t("appearance.editor.unreadable")}</p>
+            ) : null}
           </div>
-          <ThemePreview seeds={seeds} />
+          <ThemePreview tokens={derived.tokens} />
         </div>
         <div className="q-theme-actions">
           <button type="button" className="q-btn secondary" onClick={exportTheme}>
@@ -460,7 +457,9 @@ function ColorPicker({ row }: { row: ColorRow }) {
   const { t } = useTranslation("settings");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const disabled = busy || row.supported === false;
+  // Only a computer that said it keeps a colour gets the picker: an older
+  // daemon, or one whose hello has not arrived yet, cannot store one.
+  const disabled = busy || row.supported !== true;
   const choose = async (color: MachineColor | null) => {
     if (color === row.color) return;
     setBusy(true);
@@ -481,9 +480,11 @@ function ColorPicker({ row }: { row: ColorRow }) {
           {error ??
             (row.supported === false
               ? t("appearance.machineColors.update", { name: row.name })
-              : row.color
-                ? t(`appearance.machineColors.names.${row.color}`)
-                : t("appearance.machineColors.none"))}
+              : row.supported === undefined
+                ? t("appearance.machineColors.checking", { name: row.name })
+                : row.color
+                  ? t(`appearance.machineColors.names.${row.color}`)
+                  : t("appearance.machineColors.none"))}
         </div>
       </div>
       <RadioGroup<MachineColor | "none">

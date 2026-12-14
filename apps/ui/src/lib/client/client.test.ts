@@ -782,6 +782,44 @@ describe("ReinClient", () => {
     }
   });
 
+  it("never sends a colour picked during a slow hello to a daemon that cannot keep one (ADR-150)", async () => {
+    const hellos: Reply[] = [];
+    const { client, transports } = harness(
+      () =>
+        new FakeTransport((frame, reply) => {
+          if (frame.body.type !== "hello") return false;
+          // The hello waits, so the write below is queued behind it.
+          hellos.push(reply);
+          return true;
+        }),
+    );
+    client.start();
+    const queued = client
+      .request({ type: "set_machine_appearance", appearance: { color: "teal" } })
+      .catch((caught: unknown) => caught);
+    await settle();
+    expect(hellos).toHaveLength(1);
+    // An older daemon: its hello says nothing about a computer colour.
+    hellos[0]?.({
+      type: "hello",
+      protocol_version: 1,
+      server_version: "2.5.0",
+      device_id: "dev_test",
+      daemon_machine_id: null,
+      local_host: "host_test",
+      hosts: [],
+      daemon_timezone: "UTC",
+    });
+    const error = await queued;
+    expect(error).toBeInstanceOf(ReinRequestError);
+    expect(clientSource((error as ReinRequestError).proto)?.kind).toBe(
+      "machineAppearanceUnsupported",
+    );
+    const sent = (transports[0]?.sent ?? []).map((frame) => frame.body.type);
+    expect(sent).not.toContain("set_machine_appearance");
+    client.stop();
+  });
+
   it("folds a release pushed while subscribing into that handshake's ready (ADR-138)", async () => {
     vi.useFakeTimers();
     try {

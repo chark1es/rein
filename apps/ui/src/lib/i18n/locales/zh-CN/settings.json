@@ -171,6 +171,7 @@
       },
       "contrast": "页面上的文字：{{ratio}}:1",
       "lowContrast": "页面上的文字为 {{ratio}}:1，低于 4.5:1。请选择更深的文字或更浅的页面以保持可读。",
+      "unreadable": "即使经过 rein 调整，部分文字在这些颜色上仍达不到 4.5:1。请让页面和侧边栏的亮度更接近，或选择离白色和黑色更远的强调色。",
       "export": "导出 JSON",
       "import": "导入 JSON",
       "importFailed": "无法导入主题",
@@ -210,6 +211,7 @@
       "tint": "为标题栏着色",
       "tintHint": "打开线程时，标题栏会带上该线程所在电脑的淡淡颜色。仅限此设备。",
       "update": "请先更新 {{name}} 上的 rein，才能为它设置颜色。",
+      "checking": "正在等待 {{name}} 响应。",
       "none": "无颜色",
       "pickLabel": "{{name}} 的颜色",
       "names": {

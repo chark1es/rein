@@ -1,19 +1,24 @@
 import { useSyncExternalStore } from "react";
 
-import { isHex } from "./color";
+import { CUSTOM_CSS_RULES, type CustomCssProblem, customCssProblem } from "./customCss";
 import {
-  BUILT_IN_THEMES,
+  BUILT_IN_IDS,
   type CustomTheme,
+  isHexColor,
   type Mode,
   type PaletteId,
   paletteCodeTheme,
-  paletteCss,
-  paletteThemeColor,
+  QUIET_THEME_COLOR,
   SEED_KEYS,
   type Seeds,
-  THEME_FORMAT,
-  THEME_VERSION,
-} from "./palette";
+} from "./themeIds";
+
+export {
+  CUSTOM_CSS_MAX,
+  CUSTOM_CSS_RULES,
+  type CustomCssProblem,
+  customCssProblem,
+} from "./customCss";
 
 /**
  * This device's appearance beyond light and dark (ADR-150): the theme, the
@@ -24,6 +29,13 @@ import {
  * public/theme-boot.js reads `rein.themeBoot`, a copy of what to put on the
  * page that this module writes on every change, so a reload paints the right
  * theme before the app's script runs.
+ *
+ * The colour maths (palette.ts) is not in the startup bundle. At startup the
+ * theme's sheet comes from that boot copy, which theme-boot.js has already
+ * painted; palette.ts is loaded when the theme changes, when the copy is
+ * missing or for another theme, and once after startup to bring a copy
+ * written by an older build up to date. Quiet, the reset and safe mode need
+ * none of it.
  */
 
 export const KEYS = {
@@ -38,9 +50,6 @@ export const KEYS = {
 /** The element ids theme-boot.js and this module share. */
 export const PALETTE_STYLE_ID = "rein-palette";
 export const CUSTOM_CSS_STYLE_ID = "rein-custom-css";
-
-/** Largest custom CSS kept, in characters. */
-export const CUSTOM_CSS_MAX = 32_000;
 
 export type Appearance = {
   palette: PaletteId;
@@ -59,10 +68,21 @@ export type Appearance = {
 /** What theme-boot.js reads. Keep its reader in step. */
 export type BootRecord = {
   v: 1;
+  /** Which theme `css` and `color` are for (`paletteKey`). */
+  key: string;
   css: string;
   color: Record<Mode, string>;
   customCss: string;
+  /** The custom CSS rules `customCss` passed (`CUSTOM_CSS_RULES`). */
+  cssRules: number;
 };
+
+type PaletteModule = typeof import("./palette");
+
+/** A theme's sheet and page colours, ready to put on the page. */
+type Painted = { key: string; css: string; color: Record<Mode, string> };
+
+const QUIET: Painted = { key: "quiet", css: "", color: QUIET_THEME_COLOR };
 
 function storage(): Storage | null {
   try {
@@ -89,7 +109,7 @@ function write(key: string, value: string | null): void {
   }
 }
 
-const PALETTE_IDS = new Set<string>([...BUILT_IN_THEMES.map((theme) => theme.id), "custom"]);
+const PALETTE_IDS = new Set<string>([...BUILT_IN_IDS, "custom"]);
 
 /** Whether the URL asks for safe mode: `?safe-mode` (any value but `0`). */
 export function safeModeRequested(search: string): boolean {
@@ -114,7 +134,7 @@ function seedsFrom(value: unknown): Seeds | null {
     const colour = record[key];
     // Only `#rrggbb`: these strings go into a style sheet, so nothing else
     // may reach it.
-    if (!isHex(colour)) return null;
+    if (!isHexColor(colour)) return null;
     out[key] = colour.toLowerCase();
   }
   return out;
@@ -130,72 +150,31 @@ export function customThemeFrom(value: unknown): CustomTheme | null {
   return { name: cleanName(record.name), light, dark };
 }
 
-export type ImportResult =
-  | { ok: true; theme: CustomTheme }
-  | { ok: false; reason: "notJson" | "notTheme" | "newer" };
-
-/** Reads an exported theme file. */
-export function parseThemeJson(text: string): ImportResult {
-  let value: unknown;
-  try {
-    value = JSON.parse(text);
-  } catch {
-    return { ok: false, reason: "notJson" };
-  }
-  if (!value || typeof value !== "object") return { ok: false, reason: "notTheme" };
-  const record = value as Record<string, unknown>;
-  if (record.format !== THEME_FORMAT) return { ok: false, reason: "notTheme" };
-  if (typeof record.version === "number" && record.version > THEME_VERSION) {
-    return { ok: false, reason: "newer" };
-  }
-  const theme = customThemeFrom(record);
-  return theme ? { ok: true, theme } : { ok: false, reason: "notTheme" };
-}
-
-/** The file a theme exports to. */
-export function themeJson(theme: CustomTheme): string {
-  return `${JSON.stringify(
-    {
-      format: THEME_FORMAT,
-      version: THEME_VERSION,
-      name: theme.name,
-      light: theme.light,
-      dark: theme.dark,
-    },
-    null,
-    2,
-  )}\n`;
-}
-
-export type CustomCssProblem = "tooLong" | "import" | "url" | "imageSet";
-
-/** CSS with its escapes decoded, so `\75rl(` reads as `url(`. */
-function unescapeCss(css: string): string {
-  return css
-    .replace(/\/\*[\s\S]*?\*\//g, "")
-    .replace(/\\([0-9a-f]{1,6})\s?/gi, (_, hex: string) => {
-      const code = Number.parseInt(hex, 16);
-      return code > 0 && code <= 0x10ffff ? String.fromCodePoint(code) : "";
-    })
-    .replace(/\\([^\n])/g, "$1");
-}
-
 /**
- * Why custom CSS is refused, or `null` when it is fine. Anything that loads
- * from elsewhere is refused (like T3 Code): `@import`, `image-set()` and a
- * `url()` other than `data:` or `#id`, so a style sheet can never send what
- * is on screen to a server.
+ * Names what a theme's sheet depends on: the theme, and for the person's own
+ * its colours (not its name). Two equal keys paint the same sheet.
  */
-export function customCssProblem(css: string): CustomCssProblem | null {
-  if (css.length > CUSTOM_CSS_MAX) return "tooLong";
-  const text = unescapeCss(css).toLowerCase();
-  if (text.includes("@import")) return "import";
-  if (/image-set\s*\(|(^|[^a-z-])src\s*\(/.test(text)) return "imageSet";
-  for (const match of text.matchAll(/url\s*\(\s*(['"]?)\s*([^)'"]*)/g)) {
-    const target = (match[2] ?? "").trim();
-    if (!target.startsWith("data:") && !target.startsWith("#")) return "url";
+function paletteKey(palette: PaletteId, custom: CustomTheme | null): string {
+  if (palette !== "custom") return palette;
+  return custom ? `custom:${JSON.stringify([custom.light, custom.dark])}` : "quiet";
+}
+
+function readBoot(): BootRecord | null {
+  try {
+    const parsed = JSON.parse(read(KEYS.boot) ?? "null") as Partial<BootRecord> | null;
+    if (
+      parsed?.v !== 1 ||
+      typeof parsed.key !== "string" ||
+      typeof parsed.css !== "string" ||
+      !isHexColor(parsed.color?.light) ||
+      !isHexColor(parsed.color?.dark)
+    ) {
+      return null;
+    }
+    return parsed as BootRecord;
+  } catch {
+    return null;
   }
-  return null;
 }
 
 function load(): Appearance {
@@ -214,8 +193,8 @@ function load(): Appearance {
         ? (palette as PaletteId)
         : "quiet",
     custom,
-    // A saved sheet that would be refused now is not applied.
     customCss: css,
+    // A saved sheet that would be refused now is not applied.
     customCssOn: read(KEYS.cssOn) === "true" && customCssProblem(css) === null,
     titlebarTint: read(KEYS.tint) === "true",
     safeMode: typeof window !== "undefined" && safeModeRequested(window.location.search),
@@ -225,6 +204,89 @@ function load(): Appearance {
 let state: Appearance = load();
 const listeners = new Set<() => void>();
 
+/** The last sheet worked out or read from the boot copy, by its key. */
+let painted: Painted | null = null;
+let paletteModule: PaletteModule | null = null;
+let paletteLoading: Promise<PaletteModule> | null = null;
+/** Whether the boot copy has been checked against this build's palette.ts. */
+let refreshScheduled = false;
+
+function seedFromBoot(): void {
+  const record = readBoot();
+  painted = record ? { key: record.key, css: record.css, color: record.color } : null;
+}
+seedFromBoot();
+
+/** Loads the colour maths; resolves at once once loaded. */
+export function loadPalette(): Promise<PaletteModule> {
+  if (!paletteLoading) {
+    paletteLoading = import("./palette").then(
+      (module) => {
+        paletteModule = module;
+        return module;
+      },
+      (error: unknown) => {
+        // Offline with a stale cache, say: try again on the next change.
+        paletteLoading = null;
+        throw error;
+      },
+    );
+  }
+  return paletteLoading;
+}
+
+/** Whether palette.ts has been loaded, for tests of the startup path. */
+export function paletteLoaded(): boolean {
+  return paletteModule !== null;
+}
+
+/**
+ * A theme's sheet and page colours if they are known now: Quiet always; any
+ * other from the boot copy or, once loaded, from palette.ts. `null` while
+ * palette.ts is still on its way.
+ */
+function resolve(palette: PaletteId, custom: CustomTheme | null): Painted | null {
+  const key = paletteKey(palette, custom);
+  if (key === "quiet") return QUIET;
+  if (painted?.key === key) return painted;
+  if (!paletteModule) return null;
+  painted = {
+    key,
+    css: paletteModule.paletteCss(palette, custom),
+    color: paletteModule.paletteThemeColor(palette, custom),
+  };
+  return painted;
+}
+
+/**
+ * Brings a sheet read from the boot copy up to date with this build once
+ * the app is idle: an update may derive a theme a little differently.
+ */
+function scheduleRefresh(): void {
+  if (refreshScheduled || paletteModule) return;
+  refreshScheduled = true;
+  const run = () => {
+    void loadPalette()
+      .then(() => {
+        // Worked out again from palette.ts, not taken from the boot copy.
+        painted = null;
+        applyAppearance();
+      })
+      .catch(() => undefined);
+  };
+  const idle = (window as Window & { requestIdleCallback?: (fn: () => void, o?: object) => number })
+    .requestIdleCallback;
+  if (idle) idle(run, { timeout: 5_000 });
+  else setTimeout(run, 2_000);
+}
+
+/** Applies again once palette.ts is here, for a theme it must work out. */
+function applyWhenLoaded(): void {
+  void loadPalette()
+    .then(() => applyAppearance())
+    .catch(() => undefined);
+}
+
 export function getAppearance(): Appearance {
   return state;
 }
@@ -232,6 +294,7 @@ export function getAppearance(): Appearance {
 /** Re-reads what is saved, for tests and after storage changes elsewhere. */
 export function reloadAppearance(): void {
   state = load();
+  seedFromBoot();
   applyAppearance();
   for (const listener of listeners) listener();
 }
@@ -244,6 +307,9 @@ function setAppearance(next: Appearance): void {
   write(KEYS.cssOn, next.customCssOn ? "true" : null);
   write(KEYS.tint, next.titlebarTint ? "true" : null);
   applyAppearance();
+  // In safe mode the page shows Quiet, but the next normal boot must paint
+  // what is now saved, not the copy from before this change.
+  if (next.safeMode) saveBoot({ ...next, safeMode: false });
   for (const listener of listeners) listener();
 }
 
@@ -254,12 +320,16 @@ function effectivePalette(appearance: Appearance = state): PaletteId {
 
 /** The browser `theme-color` for a resolved mode, following the theme. */
 export function themeColorFor(mode: Mode): string {
-  return paletteThemeColor(effectivePalette(), state.custom)[mode];
+  const palette = effectivePalette();
+  const known = resolve(palette, state.custom);
+  if (known) return known.color[mode];
+  // Still loading: the colour last painted stands until it is here.
+  return (painted ?? QUIET).color[mode];
 }
 
-/** The Shiki theme code blocks use now. */
-export function codeThemeFor(mode: Mode): string {
-  return paletteCodeTheme(effectivePalette(), mode);
+/** The Shiki theme code blocks use now: Quiet's in safe mode. */
+export function codeThemeFor(mode: Mode, appearance: Appearance = state): string {
+  return paletteCodeTheme(effectivePalette(appearance), mode);
 }
 
 /** Bumped on every applied change, so watchers of the page can re-read tokens. */
@@ -278,6 +348,33 @@ function styleElement(id: string, parent: HTMLElement): HTMLStyleElement {
 }
 
 /**
+ * Writes the boot copy for `saved`, what is saved on this device (never the
+ * safe-mode view). A theme palette.ts must still work out is left out until
+ * it has, so the next boot never paints a sheet that is no longer chosen.
+ */
+function saveBoot(saved: Appearance): void {
+  const known = resolve(saved.palette, saved.custom);
+  if (!known) {
+    // Written again from whatever is saved by then, safe mode or not.
+    void loadPalette()
+      .then(() => saveBoot({ ...state, safeMode: false }))
+      .catch(() => undefined);
+  }
+  const sheet = known ?? QUIET;
+  const customCss =
+    saved.customCssOn && customCssProblem(saved.customCss) === null ? saved.customCss : "";
+  const record: BootRecord = {
+    v: 1,
+    key: sheet.key,
+    css: sheet.css,
+    color: sheet.color,
+    customCss,
+    cssRules: CUSTOM_CSS_RULES,
+  };
+  write(KEYS.boot, sheet.css || customCss ? JSON.stringify(record) : null);
+}
+
+/**
  * Puts the appearance on the page and saves the boot copy. The theme's sheet
  * goes in `<head>` (its selectors outrank tokens.css anywhere); custom CSS
  * goes last in `<body>`, after every sheet the app loads, so it wins ties.
@@ -285,30 +382,32 @@ function styleElement(id: string, parent: HTMLElement): HTMLStyleElement {
 export function applyAppearance(): void {
   if (typeof document === "undefined") return;
   const palette = effectivePalette();
-  const css = paletteCss(palette, state.custom);
-  const custom = !state.safeMode && state.customCssOn ? state.customCss : "";
-  styleElement(PALETTE_STYLE_ID, document.head).textContent = css;
-  const customStyle = document.getElementById(CUSTOM_CSS_STYLE_ID);
-  if (custom && document.body)
-    styleElement(CUSTOM_CSS_STYLE_ID, document.body).textContent = custom;
-  else customStyle?.remove();
   const root = document.documentElement;
-  root.dataset.palette = palette;
+  const known = resolve(palette, state.custom);
+  if (known) {
+    styleElement(PALETTE_STYLE_ID, document.head).textContent = known.css;
+    root.dataset.palette = palette;
+    const mode: Mode = root.classList.contains("dark") ? "dark" : "light";
+    for (const meta of document.querySelectorAll<HTMLMetaElement>('meta[name="theme-color"]')) {
+      meta.content = known.color[mode];
+    }
+    if (palette !== "quiet" && !paletteModule) scheduleRefresh();
+  } else {
+    // What is on the page stays until palette.ts is here.
+    applyWhenLoaded();
+  }
+  const custom = !state.safeMode && state.customCssOn ? state.customCss : "";
+  if (custom && document.body) {
+    styleElement(CUSTOM_CSS_STYLE_ID, document.body).textContent = custom;
+  } else {
+    document.getElementById(CUSTOM_CSS_STYLE_ID)?.remove();
+  }
+  // theme-boot.js reads this: once it is set, the app decides what is on
+  // the page, so a late boot step adds nothing the app took away.
   revision += 1;
   root.dataset.paletteRev = String(revision);
-  const mode: Mode = root.classList.contains("dark") ? "dark" : "light";
-  for (const meta of document.querySelectorAll<HTMLMetaElement>('meta[name="theme-color"]')) {
-    meta.content = themeColorFor(mode);
-  }
   // Safe mode changes nothing saved, the boot copy included.
-  if (state.safeMode) return;
-  const record: BootRecord = {
-    v: 1,
-    css,
-    color: paletteThemeColor(palette, state.custom),
-    customCss: custom,
-  };
-  write(KEYS.boot, css || custom ? JSON.stringify(record) : null);
+  if (!state.safeMode) saveBoot(state);
 }
 
 export function setPalette(palette: PaletteId): void {

@@ -175,6 +175,7 @@
       },
       "contrast": "Texto sobre la página: {{ratio}}:1",
       "lowContrast": "El texto sobre la página tiene {{ratio}}:1, por debajo de 4,5:1. Elige un texto más oscuro o una página más clara para que siga siendo legible.",
+      "unreadable": "Parte del texto no llega a 4,5:1 con estos colores, ni siquiera después de que rein lo ajuste. Acerca la luminosidad de la página y la barra lateral, o elige un color de acento más alejado del blanco y del negro.",
       "export": "Exportar JSON",
       "import": "Importar JSON",
       "importFailed": "No se pudo importar el tema",
@@ -214,6 +215,7 @@
       "tint": "Teñir la barra de título",
       "tintHint": "Con un hilo abierto, la barra de título toma un toque del color de su equipo. Solo en este dispositivo.",
       "update": "Actualiza rein en {{name}} para darle un color.",
+      "checking": "Esperando la respuesta de {{name}}.",
       "none": "Sin color",
       "pickLabel": "Color de {{name}}",
       "names": {

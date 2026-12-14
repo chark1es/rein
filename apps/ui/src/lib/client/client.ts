@@ -997,6 +997,8 @@ export class ReinClient {
   /** Whether the daemon answers the thread extras (`hello.thread_extras`, ADR-112). */
   private threadExtrasSupported = false;
   private promptEnhancementSupported = false;
+  /** Whether the daemon stores a computer colour (ADR-150). */
+  private machineAppearanceSupported = false;
   private snapshot: ConnectionSnapshot;
   private readonly transportFactory: (context: {
     url: string;
@@ -1306,6 +1308,11 @@ export class ReinClient {
     if (THREAD_EXTRAS_REQUESTS.has(body.type) && !this.threadExtrasSupported) {
       throw new ReinRequestError(clientProto("unsupported", "threadExtrasUnsupported"));
     }
+    // Checked after the handshake, so a colour picked while a slow hello was
+    // still on its way never reaches a daemon that cannot store it.
+    if (body.type === "set_machine_appearance" && !this.machineAppearanceSupported) {
+      throw new ReinRequestError(clientProto("unsupported", "machineAppearanceUnsupported"));
+    }
     for (;;) {
       try {
         return await this.dispatch(body, { timeoutMs: Math.max(1, deadline - Date.now()) });
@@ -1528,6 +1535,7 @@ export class ReinClient {
       this.threadWatchSupported = hello.thread_watch ?? false;
       this.threadExtrasSupported = hello.thread_extras ?? false;
       this.promptEnhancementSupported = hello.prompt_enhancement ?? false;
+      this.machineAppearanceSupported = hello.machine_appearance ?? false;
 
       const reconnected = this.everReady;
       this.everReady = true;

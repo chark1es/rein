@@ -51,12 +51,23 @@
       style.textContent = record.css;
       document.head.appendChild(style);
     }
-    if (record && typeof record.customCss === "string" && record.customCss) {
+    // Custom CSS only when it passed the app's current rules
+    // (CUSTOM_CSS_RULES in src/lib/theme/customCss.ts): a sheet saved under
+    // older rules waits for the app to check it again.
+    if (
+      record &&
+      record.cssRules === 2 &&
+      typeof record.customCss === "string" &&
+      record.customCss
+    ) {
       // Last in <body>, after every app sheet, as the app keeps it.
       const css = record.customCss;
       document.addEventListener(
         "DOMContentLoaded",
         () => {
+          // The app ran first (module scripts run before this event) and
+          // decided what is on the page: a sheet it took away stays away.
+          if (root.dataset.paletteRev) return;
           if (document.getElementById("rein-custom-css")) return;
           const style = document.createElement("style");
           style.id = "rein-custom-css";

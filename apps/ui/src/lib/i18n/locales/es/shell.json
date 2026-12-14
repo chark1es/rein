@@ -393,6 +393,10 @@
     "threadExtrasUnsupported": {
       "message": "Este daemon todavía no puede hacer eso con los hilos.",
       "hint": "Actualiza rein en esa máquina para regenerar títulos, mover hilos y abrir chats laterales."
+    },
+    "machineAppearanceUnsupported": {
+      "message": "Este ordenador todavía no puede guardar un color.",
+      "hint": "Actualiza rein en ese ordenador y vuelve a elegir su color."
     }
   },
   "notifications": {
