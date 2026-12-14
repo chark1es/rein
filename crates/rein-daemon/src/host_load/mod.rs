@@ -13,8 +13,8 @@
 //! does not stream updates.
 
 pub(crate) mod agents;
+pub(crate) mod kill;
 pub(crate) mod levels;
-pub(crate) mod oom;
 pub(crate) mod system;
 
 use std::path::PathBuf;
@@ -22,7 +22,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
-use rein_protocol::{HostLoad, LoadKind, LoadLevel};
+use rein_protocol::{HostLoad, LoadKind, LoadLevel, LoadMeasure};
 use tokio::sync::broadcast;
 
 use self::agents::{CpuMemory, Proc, Root};
@@ -106,6 +106,18 @@ impl VolumeSource for ProjectVolumes {
 pub struct HostLoadService {
     current: Mutex<HostLoad>,
     changes: broadcast::Sender<HostLoad>,
+    /// Whether the sampling loop is alive: set as it starts, cleared when its
+    /// task ends or is aborted.
+    sampling: Arc<std::sync::atomic::AtomicBool>,
+}
+
+/// Clears [`HostLoadService::sampling`] when the loop's future is dropped.
+struct SamplingGuard(Arc<std::sync::atomic::AtomicBool>);
+
+impl Drop for SamplingGuard {
+    fn drop(&mut self) {
+        self.0.store(false, std::sync::atomic::Ordering::SeqCst);
+    }
 }
 
 impl Default for HostLoadService {
@@ -120,6 +132,7 @@ impl HostLoadService {
         Self {
             current: Mutex::new(HostLoad::default()),
             changes: broadcast::channel(16).0,
+            sampling: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         }
     }
 
@@ -131,32 +144,23 @@ impl HostLoadService {
             .clone()
     }
 
+    /// Whether the sampler runs now.
+    pub fn is_sampling(&self) -> bool {
+        self.sampling.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
     /// Every change from now on.
     pub fn subscribe(&self) -> broadcast::Receiver<HostLoad> {
         self.changes.subscribe()
     }
 
-    /// Lowers the daemon's OOM score where allowed, then samples this
-    /// machine until the daemon stops.
+    /// Samples this machine until the returned task is aborted, as the
+    /// daemon's shutdown does.
     pub(crate) fn start(
         self: &Arc<Self>,
         agents: Arc<dyn AgentSource>,
         volumes: Arc<dyn VolumeSource>,
     ) -> tokio::task::JoinHandle<()> {
-        match oom::protect_daemon() {
-            oom::DaemonProtection::Lowered => {
-                tracing::info!(
-                    adj = oom::DAEMON_SCORE_ADJ,
-                    "the OOM killer picks agents before this daemon"
-                );
-            }
-            oom::DaemonProtection::NotAllowed => {
-                tracing::info!(
-                    "this daemon may not lower its own OOM score; agents are raised instead"
-                );
-            }
-            oom::DaemonProtection::Unavailable => {}
-        }
         let probe: Arc<dyn Probe> = Arc::new(SystemProbe {
             reader: Mutex::new(system::SystemReader::default()),
         });
@@ -170,6 +174,9 @@ impl HostLoadService {
         agents: Arc<dyn AgentSource>,
         volumes: Arc<dyn VolumeSource>,
     ) {
+        self.sampling
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let _guard = SamplingGuard(Arc::clone(&self.sampling));
         let mut sampler = Sampler::new(probe, agents, volumes);
         let mut ticks = tokio::time::interval(SAMPLE_INTERVAL);
         ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -255,7 +262,7 @@ impl Sampler {
         let memory = self.grader.level(LoadKind::Memory);
         let cpu = self.grader.level(LoadKind::Cpu);
         let disk = self.grader.level(LoadKind::Disk);
-        let agents = if memory > LoadLevel::None || cpu > LoadLevel::None {
+        let (agents, agents_by) = if memory > LoadLevel::None || cpu > LoadLevel::None {
             self.heaviest(cpu > memory).await
         } else {
             // Rates start over the next time the table is read.
@@ -263,7 +270,7 @@ impl Sampler {
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .clear();
-            Vec::new()
+            (Vec::new(), LoadMeasure::Memory)
         };
         let load = HostLoad {
             memory,
@@ -275,10 +282,11 @@ impl Sampler {
                 .flatten()
                 .map(agents::round_down_coarsely),
             disk_free_bytes: (disk > LoadLevel::None)
-                .then(|| sample.volumes.iter().map(|volume| volume.free).min())
+                .then(|| self.grader.shown_volume(&sample))
                 .flatten()
-                .map(agents::round_down_coarsely),
+                .map(|volume| agents::round_down_coarsely(volume.free)),
             agents,
+            agents_by,
         };
         self.decide(load)
     }
@@ -303,12 +311,13 @@ impl Sampler {
         Some(load)
     }
 
-    /// The heaviest agents now, by CPU when that is the worse shortage and
-    /// a rate exists, else by memory.
-    async fn heaviest(&mut self, by_cpu: bool) -> Vec<rein_protocol::LoadAgent> {
+    /// The heaviest agents now, and what they were ranked by: CPU when that
+    /// is the worse shortage and a rate exists (from the second read on),
+    /// else memory. Clients show the figure named, so list and rows agree.
+    async fn heaviest(&mut self, cpu_worse: bool) -> (Vec<rein_protocol::LoadAgent>, LoadMeasure) {
         let roots = self.agents.live_agents().await;
         if roots.is_empty() {
-            return Vec::new();
+            return (Vec::new(), LoadMeasure::Memory);
         }
         let probe = Arc::clone(&self.probe);
         let cpu = Arc::clone(&self.cpu);
@@ -323,7 +332,12 @@ impl Sampler {
             .flatten()
             .unwrap_or_default();
         let has_rate = usage.iter().any(|usage| usage.cpu_cores.is_some());
-        agents::heaviest(&usage, by_cpu && has_rate)
+        let by = if cpu_worse && has_rate {
+            LoadMeasure::Cpu
+        } else {
+            LoadMeasure::Memory
+        };
+        (agents::heaviest(&usage, by), by)
     }
 
     /// Runs `work` on a blocking thread, giving up on it (this tick only)
@@ -487,6 +501,39 @@ mod tests {
         assert_eq!(calm.memory, LoadLevel::None);
         assert!(calm.agents.is_empty());
         assert_ne!(calm, first);
+    }
+
+    /// With CPU worse than memory, agents are ranked by memory until a CPU
+    /// rate exists (the first read has none), then by CPU, and the state says
+    /// which, so a client shows the figure the list is ordered by.
+    #[tokio::test]
+    async fn the_ranking_measure_is_sent_with_the_agents() {
+        let probe = fake(Sample {
+            memory_available: Some(1500 * MIB),
+            memory_total: Some(16 * GIB),
+            load_per_core: Some(4.0),
+            cpu_idle: Some(0.0),
+            ..Sample::default()
+        });
+        let mut sampler = sampler(&probe);
+        assert_eq!(sampler.tick().await, None);
+        let first = sampler.tick().await.expect("a level change");
+        assert_eq!(first.cpu, LoadLevel::Severe);
+        assert_eq!(first.memory, LoadLevel::Elevated);
+        // No rate yet: by memory, and said so.
+        assert_eq!(first.agents_by, LoadMeasure::Memory);
+        assert_eq!(first.agents[0].thread_id.as_str(), "t_big");
+        // The small agent spins; a rate exists from the next read.
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        probe.table.lock().unwrap()[0].cpu_ms = 1_000;
+        let (agents, by) = sampler.heaviest(true).await;
+        assert_eq!(by, LoadMeasure::Cpu);
+        assert_eq!(agents[0].thread_id.as_str(), "t_small");
+        assert!(agents[0].cpu_cores.is_some());
+        // Memory the worse shortage: by memory even with a rate.
+        let (agents, by) = sampler.heaviest(false).await;
+        assert_eq!(by, LoadMeasure::Memory);
+        assert_eq!(agents[0].thread_id.as_str(), "t_big");
     }
 
     #[tokio::test]

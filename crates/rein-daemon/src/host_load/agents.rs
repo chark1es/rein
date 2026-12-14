@@ -197,16 +197,12 @@ fn round_cores(cores: f64) -> f32 {
     rounded as f32
 }
 
-/// The heaviest agents by memory, or by CPU when `by_cpu`, rounded for the
-/// wire. Ranked by exact use: rounding first could tie two and drop the
-/// larger.
-pub(crate) fn heaviest(usage: &[Usage], by_cpu: bool) -> Vec<LoadAgent> {
-    let size = |usage: &Usage| {
-        if by_cpu {
-            usage.cpu_cores.unwrap_or(0.0)
-        } else {
-            usage.memory_bytes as f64
-        }
+/// The heaviest agents by `by`, rounded for the wire. Ranked by exact use:
+/// rounding first could tie two and drop the larger.
+pub(crate) fn heaviest(usage: &[Usage], by: rein_protocol::LoadMeasure) -> Vec<LoadAgent> {
+    let size = |usage: &Usage| match by {
+        rein_protocol::LoadMeasure::Cpu => usage.cpu_cores.unwrap_or(0.0),
+        rein_protocol::LoadMeasure::Memory => usage.memory_bytes as f64,
     };
     let mut ranked: Vec<&Usage> = usage.iter().filter(|usage| size(usage) > 0.0).collect();
     ranked.sort_by(|left, right| size(right).total_cmp(&size(left)));
@@ -404,13 +400,13 @@ mod tests {
             usage("t_d", 500, None),
             usage("t_e", 0, None),
         ];
-        let by_memory = heaviest(&all, false);
+        let by_memory = heaviest(&all, rein_protocol::LoadMeasure::Memory);
         let ids: Vec<&str> = by_memory.iter().map(|a| a.thread_id.as_str()).collect();
         assert_eq!(ids, ["t_b", "t_a", "t_d"]);
         // 1010 MiB and 1000 MiB both round up to 1024 MiB.
         assert_eq!(by_memory[0].memory_bytes, 1024 * MIB);
         assert_eq!(by_memory[1].memory_bytes, 1024 * MIB);
-        let by_cpu = heaviest(&all, true);
+        let by_cpu = heaviest(&all, rein_protocol::LoadMeasure::Cpu);
         let ids: Vec<&str> = by_cpu.iter().map(|a| a.thread_id.as_str()).collect();
         assert_eq!(ids, ["t_b", "t_c", "t_a"]);
         assert_eq!(by_cpu[0].cpu_cores, Some(3.0));

@@ -1016,6 +1016,11 @@ struct Inner {
     text_generation: std::sync::OnceLock<Arc<dyn TextGeneration>>,
     /// Memory for turns (ADR-087), installed once by the daemon assembly.
     memory: std::sync::OnceLock<Arc<dyn crate::memory::MemoryContextSource>>,
+    /// What identifies and ends an agent's processes for a force stop
+    /// (ADR-140); the machine's own unless a test installs another.
+    agent_killer: std::sync::OnceLock<Arc<dyn crate::host_load::kill::AgentKiller>>,
+    /// A force stop's grace; [`FORCE_STOP_GRACE`] unless a test shortens it.
+    force_stop_grace: std::sync::OnceLock<Duration>,
     /// Names this daemon run in memory session keys, so a session after a
     /// restart is never mistaken for one that already had its core memories.
     memory_boot: String,
@@ -1528,37 +1533,22 @@ struct AgentFacts {
 /// requests while a harness accepts input.
 type SharedSession = Arc<Mutex<Box<dyn HarnessSession>>>;
 
-/// How long a force stop waits for the Stop, and then for the turn to end,
-/// before it ends the agent's processes itself (ADR-140).
+/// How long a force stop gives the running turn, Stop and settlement
+/// together, before it ends the agent's processes itself (ADR-140).
 const FORCE_STOP_GRACE: Duration = Duration::from_secs(3);
+
+/// How long a force stop that ended an agent's processes keeps turns off its
+/// session while the session's own exit handling takes it down.
+const FORCE_STOP_RELEASE_WAIT: Duration = Duration::from_secs(30);
 
 /// A live session's harness process (ADR-140).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct AgentProcess {
     pid: u32,
-    /// Its start time where the platform says it cheaply (Linux), so a
-    /// force stop never signals a later process that reused the pid.
-    start: Option<u64>,
-}
-
-impl AgentProcess {
-    /// The process `pid`, just started: the kernel picks it after the agents
-    /// (where allowed) and its start time is noted.
-    fn live(pid: u32) -> Self {
-        crate::host_load::oom::expose_agent(pid);
-        Self {
-            pid,
-            start: crate::host_load::system::start_time(pid),
-        }
-    }
-
-    /// Whether `pid` still names this process.
-    fn still_running(&self) -> bool {
-        match self.start {
-            Some(start) => crate::host_load::system::start_time(self.pid) == Some(start),
-            None => true,
-        }
-    }
+    /// Its OS start time, read as the session went live, so a force stop
+    /// never signals a later process that reused the pid. `None` where the
+    /// OS did not say; such a process is never signalled.
+    identity: Option<crate::host_load::kill::ProcessIdentity>,
 }
 
 /// One journaled message with the ids a handoff needs to leave prompts out.
@@ -1639,6 +1629,10 @@ struct ThreadRecord {
     /// (ADR-123). The next startup waits for it, so two processes never hold
     /// the same provider conversation at once.
     retiring: Option<tokio::sync::watch::Receiver<bool>>,
+    /// The session generation a force stop is retiring (ADR-140). While the
+    /// slot still holds it, no turn is delivered to that session: a message
+    /// queued behind the stopped turn waits and runs once, on a fresh one.
+    force_stopping: Option<u64>,
     /// Bumped when the harness compacts the conversation: what memory a
     /// session received before is gone from its context, so memory session
     /// keys change and the core tier is sent again (ADR-087).
@@ -4707,6 +4701,19 @@ impl ThreadRecord {
         Some((session, done))
     }
 
+    /// Whether a force stop holds turns off the session in the slot now.
+    fn force_stop_holds(&self) -> bool {
+        self.force_stopping.is_some() && self.force_stopping == self.live_generation()
+    }
+
+    /// The live session's generation; `None` while starting or empty.
+    fn live_generation(&self) -> Option<u64> {
+        match &self.session {
+            SessionSlot::Live { generation, .. } => Some(*generation),
+            SessionSlot::None | SessionSlot::Starting(_) => None,
+        }
+    }
+
     /// Whether `generation`'s session is one the pump detached as dying.
     fn is_dying_session(&self, generation: u64) -> bool {
         self.dying_sessions.contains_key(&generation)
@@ -5439,6 +5446,8 @@ impl ThreadManager {
             meter: std::sync::OnceLock::new(),
             text_generation: std::sync::OnceLock::new(),
             memory: std::sync::OnceLock::new(),
+            agent_killer: std::sync::OnceLock::new(),
+            force_stop_grace: std::sync::OnceLock::new(),
             memory_boot: uuid::Uuid::now_v7().simple().to_string(),
             worktrees: std::sync::OnceLock::new(),
             managed_root: std::sync::OnceLock::new(),
@@ -6809,6 +6818,7 @@ impl ThreadManager {
             session_gen: 0,
             session_idle: None,
             retiring: None,
+            force_stopping: None,
             memory_epoch: 0,
             native_memory: None,
             skip_native_memory: false,
@@ -7090,6 +7100,7 @@ impl ThreadManager {
             session_gen: 0,
             session_idle: None,
             retiring: None,
+            force_stopping: None,
             memory_epoch: 0,
             native_memory: None,
             skip_native_memory: false,
@@ -7645,6 +7656,7 @@ impl ThreadManager {
             session_gen: 0,
             session_idle: None,
             retiring: None,
+            force_stopping: None,
             memory_epoch: 0,
             native_memory: None,
             skip_native_memory: false,
@@ -10406,66 +10418,152 @@ impl ThreadManager {
 
     /// Force-stops a thread's agent to free its machine (ADR-140).
     ///
-    /// A running turn is stopped as Stop does, and given a few seconds to
-    /// end; the session is then retired, which ends the harness and every
-    /// process it started, and the next message starts a fresh one. A turn
-    /// that does not end in time has its harness's process tree killed: the
-    /// session's own exit handling then ends the turn. A thread with no
-    /// live agent has nothing to stop, and that is not an error.
+    /// One state machine, under one deadline:
+    ///
+    /// 1. The live session is marked as retiring before anything else, so
+    ///    from then on no turn is delivered to it: a message queued behind
+    ///    the running turn waits, and runs once, on a fresh session.
+    /// 2. A running turn is stopped as Stop does. The Stop and the turn's
+    ///    settlement share one grace period, so a wedged adapter holds the
+    ///    request for at most that long.
+    /// 3. If the turn ended, the session is retired: the harness and every
+    ///    process it started end, and the next turn starts a fresh session
+    ///    once that is done.
+    /// 4. If it did not, the harness's process tree is ended, but only when
+    ///    the OS still reports the process recorded as the session went live.
+    ///    The session's own exit handling then ends the turn, and the turn
+    ///    waiting behind it moves to a fresh session.
+    ///
+    /// A thread with no live agent has nothing to stop; that is not an error.
+    /// A process that cannot be verified is left alone, and so is reported.
     pub async fn force_stop_agent(&self, thread_id: &ThreadId) -> Result<(), ManagerError> {
+        let deadline = tokio::time::Instant::now() + self.inner.force_stop_grace();
         let handle = self.inner.handle(thread_id).await?;
-        let (running, generation) = {
-            let record = handle.lock().await;
-            (
-                record.active.is_some(),
-                match &record.session {
-                    SessionSlot::Live { generation, .. } => Some(*generation),
-                    SessionSlot::None | SessionSlot::Starting(_) => None,
-                },
-            )
+        let (generation, running) = {
+            let mut record = handle.lock().await;
+            let Some(generation) = record.live_generation() else {
+                return Ok(());
+            };
+            // A turn whose prompt has not been claimed yet is not running on
+            // this session; it moves to the fresh one like a queued message.
+            let running = record
+                .active
+                .as_ref()
+                .filter(|active| active.dispatch.state() != DispatchState::Pending)
+                .map(|active| active.turn_id.clone());
+            record.force_stopping = Some(generation);
+            if running.is_none() {
+                self.inner.retire_force_stopped(&handle, record, generation);
+                return Ok(());
+            }
+            (generation, running)
         };
-        if running {
-            // A Stop that waits on a wedged session must not hold this one.
-            match tokio::time::timeout(FORCE_STOP_GRACE, self.interrupt(thread_id)).await {
-                Ok(Ok(())) | Err(_) => {}
-                Ok(Err(error)) => {
-                    tracing::debug!(%thread_id, %error, "force stop: the turn's stop was refused");
+        let Some(running) = running else {
+            return Ok(());
+        };
+        match tokio::time::timeout_at(deadline, self.interrupt(thread_id)).await {
+            Ok(Ok(())) | Err(_) => {}
+            Ok(Err(error)) => {
+                tracing::debug!(%thread_id, %error, "force stop: the turn's stop was refused");
+            }
+        }
+        loop {
+            let record = handle.lock().await;
+            if record.live_generation() != Some(generation) {
+                // The session went away on its own (it died, or a restart
+                // replaced it): nothing is left to retire.
+                drop(record);
+                self.inner.release_force_stop(&handle, generation).await;
+                return Ok(());
+            }
+            let turn_ended = record
+                .active
+                .as_ref()
+                .is_none_or(|active| active.turn_id != running);
+            // What runs now is the turn the settlement promoted, held off this
+            // session; anything else was claimed some other way and is ended
+            // with the agent below.
+            let only_held = record
+                .active
+                .as_ref()
+                .is_none_or(|active| active.dispatch.state() == DispatchState::Pending);
+            if turn_ended && only_held {
+                self.inner.retire_force_stopped(&handle, record, generation);
+                return Ok(());
+            }
+            if tokio::time::Instant::now() >= deadline {
+                break;
+            }
+            drop(record);
+            let next = (tokio::time::Instant::now() + Duration::from_millis(50)).min(deadline);
+            tokio::time::sleep_until(next).await;
+        }
+        self.end_stuck_agent(&handle, thread_id, generation).await
+    }
+
+    /// Ends the processes of `generation`'s harness for a force stop whose
+    /// turn did not end in time, provided they are provably that harness's.
+    async fn end_stuck_agent(
+        &self,
+        handle: &ThreadHandle,
+        thread_id: &ThreadId,
+        generation: u64,
+    ) -> Result<(), ManagerError> {
+        use crate::host_load::kill::{KillOutcome, KillRefusal, verify};
+        let process = {
+            let record = handle.lock().await;
+            match &record.session {
+                SessionSlot::Live {
+                    generation: current,
+                    process,
+                    ..
+                } if *current == generation => *process,
+                // Gone in the meantime: nothing of this session to end.
+                SessionSlot::Live { .. } | SessionSlot::None | SessionSlot::Starting(_) => {
+                    drop(record);
+                    self.inner.release_force_stop(handle, generation).await;
+                    return Ok(());
                 }
             }
-            let deadline = tokio::time::Instant::now() + FORCE_STOP_GRACE;
-            while handle.lock().await.active.is_some() && tokio::time::Instant::now() < deadline {
-                tokio::time::sleep(Duration::from_millis(100)).await;
-            }
-        }
-        let Some(generation) = generation else {
-            return Ok(());
         };
-        let mut record = handle.lock().await;
-        if record.active.is_none() {
-            // The turn ended (or none ran): retire the session the way an idle
-            // one is, so the next start waits for this process to be gone.
-            let retired = record.retire_idle_session(generation);
-            drop(record);
-            if let Some((session, done)) = retired {
-                self.inner
-                    .retire_in_background(thread_id.clone(), session, done);
+        let killer = self.inner.agent_killer();
+        let target = match process {
+            None => Err(KillRefusal::NoProcess),
+            Some(process) => verify(process.pid, process.identity, killer.identify(process.pid))
+                .map(|identity| identity.map(|identity| (process.pid, identity))),
+        };
+        let outcome = match target {
+            Ok(Some((pid, identity))) => {
+                tracing::info!(%thread_id, pid, "force stop: ending the agent's processes");
+                let killer = Arc::clone(&killer);
+                tokio::task::spawn_blocking(move || killer.end_tree(pid, identity))
+                    .await
+                    .unwrap_or_else(|error| Err(KillRefusal::Failed(error.to_string())))
             }
-            return Ok(());
+            Ok(None) => Ok(KillOutcome::NotRunning),
+            Err(refusal) => Err(refusal),
+        };
+        match outcome {
+            Ok(_) => {
+                // The harness is gone (or was already): its session's exit
+                // handling ends the turn and detaches it. Turns stay off it
+                // until then, and then move to a fresh session.
+                self.inner
+                    .release_force_stop_when_gone(handle.clone(), generation);
+                Ok(())
+            }
+            Err(refusal) => {
+                // Nothing was ended: the session keeps its turns as before.
+                self.inner.release_force_stop(handle, generation).await;
+                tracing::warn!(%thread_id, %refusal, "force stop: the agent's processes were left running");
+                Err(match refusal {
+                    KillRefusal::Failed(_) => ManagerError::Internal(refusal.to_string()),
+                    KillRefusal::NoProcess
+                    | KillRefusal::ReservedPid(_)
+                    | KillRefusal::NoIdentity(_) => ManagerError::Conflict(refusal.to_string()),
+                })
+            }
         }
-        // The turn did not end: end its harness's processes. Still under the
-        // record lock, so the slot still names the session the pid belongs to.
-        if let SessionSlot::Live {
-            generation: current,
-            process: Some(process),
-            ..
-        } = &record.session
-            && *current == generation
-            && process.still_running()
-        {
-            tracing::info!(%thread_id, pid = process.pid, "force stop: ending the agent's processes");
-            crate::host_load::system::end_process_tree(process.pid);
-        }
-        Ok(())
     }
 
     /// Interrupts the running turn.
@@ -14557,6 +14655,7 @@ impl Inner {
                 session_gen: 0,
                 session_idle: None,
                 retiring: None,
+                force_stopping: None,
                 memory_epoch: 0,
                 native_memory: None,
                 skip_native_memory: false,
@@ -15868,7 +15967,10 @@ impl Inner {
         let stream = session.events();
         let health = session.transport_health();
         let controls = session.controls();
-        let process = session.process_id().map(AgentProcess::live);
+        let process = session.process_id().map(|pid| AgentProcess {
+            pid,
+            identity: self.agent_killer().identify(pid),
+        });
         let session: SharedSession = Arc::new(Mutex::new(session));
         // No settings lock here: it is not what keeps a value the person picked
         // while the harness was booting. The only write below that could undo
@@ -17088,6 +17190,11 @@ impl Inner {
         // record lock: a long thread must not stall either.
         let (handoff, memory_request) = {
             let mut record = handle.lock().await;
+            if record.force_stop_holds() && record.session.is_live(&session) {
+                // A force stop is retiring this session (ADR-140); it moves
+                // the turn to a fresh session once the old one is gone.
+                return;
+            }
             if record.dispatch_for(&dispatch.turn_id).is_none() || !record.session.is_live(&session)
             {
                 drop(record);
@@ -17554,6 +17661,11 @@ impl Inner {
         self.pause_delivery().await;
         let mut record = handle.lock().await;
         if record.dispatch_for(&dispatch.turn_id).is_none() || !record.session.is_live(session) {
+            return DeliveryClaim::Lost;
+        }
+        if record.force_stop_holds() {
+            // A force stop is retiring this session (ADR-140): the prompt
+            // waits and the force stop moves it to a fresh session.
             return DeliveryClaim::Lost;
         }
         if record.pause_parks_turn(&dispatch.turn_id) {
@@ -20325,6 +20437,11 @@ impl Inner {
                 // this one (a Send's own replacement turn still starts).
                 return;
             }
+            if record.force_stop_holds() {
+                // A force stop is retiring this session (ADR-140): the turn
+                // waits, and the force stop advances it onto a fresh one.
+                return;
+            }
             if record.promotion_waits_for_death() {
                 // A death observed between turns is still waiting for its exit
                 // report: starting an agent now could run this promoted turn
@@ -20908,6 +21025,76 @@ impl Inner {
     /// Shuts an ended idle session down off the tick, then releases the
     /// startup that waits for it (ADR-123). The task is kept so the manager's
     /// shutdown can wait for it.
+    /// The machine's process killer, or the one a test installed.
+    fn agent_killer(&self) -> Arc<dyn crate::host_load::kill::AgentKiller> {
+        Arc::clone(
+            self.agent_killer
+                .get_or_init(|| Arc::new(crate::host_load::kill::SystemKiller)),
+        )
+    }
+
+    /// A force stop's grace period.
+    fn force_stop_grace(&self) -> Duration {
+        self.force_stop_grace
+            .get()
+            .copied()
+            .unwrap_or(FORCE_STOP_GRACE)
+    }
+
+    /// Retires `generation`'s session for a force stop whose turn ended (or
+    /// never ran), then moves a waiting turn to a fresh session. The fresh
+    /// startup waits for the old process to be gone.
+    fn retire_force_stopped(
+        self: &Arc<Self>,
+        handle: &ThreadHandle,
+        mut record: tokio::sync::MutexGuard<'_, ThreadRecord>,
+        generation: u64,
+    ) {
+        let retired = record.retire_idle_session(generation);
+        if record.force_stopping == Some(generation) {
+            record.force_stopping = None;
+        }
+        let waiting = record.active.is_some();
+        let thread_id = record.meta.thread_id.clone();
+        drop(record);
+        if let Some((session, done)) = retired {
+            self.retire_in_background(thread_id, session, done);
+        }
+        if waiting {
+            self.spawn_advance(handle.clone());
+        }
+    }
+
+    /// Lifts a force stop's hold on `generation` and lets a waiting turn run.
+    async fn release_force_stop(self: &Arc<Self>, handle: &ThreadHandle, generation: u64) {
+        let waiting = {
+            let mut record = handle.lock().await;
+            if record.force_stopping == Some(generation) {
+                record.force_stopping = None;
+            }
+            record.active.is_some()
+        };
+        if waiting {
+            self.spawn_advance(handle.clone());
+        }
+    }
+
+    /// Lifts the hold once `generation`'s session is out of the slot (its
+    /// exit handling detached it), or after [`FORCE_STOP_RELEASE_WAIT`] at
+    /// the latest, so a turn never waits on a session that did not go.
+    fn release_force_stop_when_gone(self: &Arc<Self>, handle: ThreadHandle, generation: u64) {
+        let this = Arc::clone(self);
+        tokio::spawn(async move {
+            let deadline = tokio::time::Instant::now() + FORCE_STOP_RELEASE_WAIT;
+            while handle.lock().await.live_generation() == Some(generation)
+                && tokio::time::Instant::now() < deadline
+            {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            this.release_force_stop(&handle, generation).await;
+        });
+    }
+
     fn retire_in_background(
         &self,
         thread_id: ThreadId,
@@ -26255,6 +26442,312 @@ mod tests {
             matches!(missing, Err(ManagerError::NotFound(_))),
             "{missing:?}"
         );
+    }
+
+    /// A process killer that records what a force stop asked of it, with an
+    /// identity per pid the test controls (ADR-140).
+    #[derive(Default)]
+    struct FakeKiller {
+        identities: std::sync::Mutex<HashMap<u32, crate::host_load::kill::ProcessIdentity>>,
+        ended: std::sync::Mutex<Vec<u32>>,
+    }
+
+    impl FakeKiller {
+        fn set(&self, pid: u32, identity: Option<u64>) {
+            let mut identities = self.identities.lock().unwrap();
+            match identity {
+                Some(value) => {
+                    identities.insert(pid, crate::host_load::kill::ProcessIdentity(value));
+                }
+                None => {
+                    identities.remove(&pid);
+                }
+            }
+        }
+
+        fn ended(&self) -> Vec<u32> {
+            self.ended.lock().unwrap().clone()
+        }
+    }
+
+    impl crate::host_load::kill::AgentKiller for FakeKiller {
+        fn identify(&self, pid: u32) -> Option<crate::host_load::kill::ProcessIdentity> {
+            self.identities.lock().unwrap().get(&pid).copied()
+        }
+
+        fn end_tree(
+            &self,
+            pid: u32,
+            expected: crate::host_load::kill::ProcessIdentity,
+        ) -> Result<crate::host_load::kill::KillOutcome, crate::host_load::kill::KillRefusal>
+        {
+            if self.identify(pid) != Some(expected) {
+                return Ok(crate::host_load::kill::KillOutcome::NotRunning);
+            }
+            self.ended.lock().unwrap().push(pid);
+            Ok(crate::host_load::kill::KillOutcome::Ended)
+        }
+    }
+
+    /// A manager whose force stops use `killer` and `grace`.
+    async fn force_stop_manager(
+        harness: FakeHarness,
+        killer: &Arc<FakeKiller>,
+        grace: Duration,
+    ) -> ThreadManager {
+        let manager = open_test_manager(harness, HostId::new("host_test")).await;
+        assert!(
+            manager
+                .inner
+                .agent_killer
+                .set(Arc::clone(killer) as Arc<dyn crate::host_load::kill::AgentKiller>)
+                .is_ok()
+        );
+        assert!(manager.inner.force_stop_grace.set(grace).is_ok());
+        manager
+    }
+
+    /// Waits until `thread`'s running turn has its prompt on the wire.
+    async fn wait_until_running(manager: &ThreadManager, thread_id: &ThreadId) {
+        let handle = manager.inner.handle(thread_id).await.expect("handle");
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let running = handle
+                .lock()
+                .await
+                .active
+                .as_ref()
+                .is_some_and(|active| active.dispatch.state() != DispatchState::Pending);
+            if running {
+                return;
+            }
+            assert!(tokio::time::Instant::now() < deadline, "the turn never ran");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    /// A message queued behind the turn a force stop ends runs exactly once,
+    /// on a fresh session: it is never delivered to the session being
+    /// retired, where it would be killed with it (ADR-140).
+    #[tokio::test]
+    async fn force_stop_runs_the_queued_message_once_on_a_fresh_session() {
+        let workspace = tempfile::tempdir().expect("tempdir");
+        // Every send after a session's first waits for the gate, so turn A
+        // keeps running until it is stopped, and B would hang on the old
+        // session; B as a fresh session's first send completes at once.
+        let (harness, gate) = FakeHarness::new().with_later_completion_gate();
+        let (harness, sessions) = harness.with_session_count();
+        let (harness, prompts) = harness.with_sent_prompts();
+        let killer = Arc::new(FakeKiller::default());
+        let manager = force_stop_manager(harness, &killer, FORCE_STOP_GRACE).await;
+        let mut events = manager.subscribe();
+        let created = manager
+            .create_thread(new_thread(
+                HostId::new("host_test"),
+                workspace.path(),
+                "first",
+            ))
+            .await
+            .expect("create");
+        let (_, status) = next_turn_completion(&mut events).await;
+        assert_eq!(status, TurnStatus::Completed);
+        let thread_id = created.thread_id.clone();
+
+        manager
+            .send_message(&thread_id, "turn-a".into(), Vec::new())
+            .await
+            .expect("send A");
+        wait_until_running(&manager, &thread_id).await;
+        manager
+            .send_message(&thread_id, "queued-b".into(), Vec::new())
+            .await
+            .expect("queue B");
+        let handle = manager.inner.handle(&thread_id).await.expect("handle");
+        assert_eq!(
+            handle.lock().await.meta.queued.len(),
+            1,
+            "B waits in the queue"
+        );
+
+        manager
+            .force_stop_agent(&thread_id)
+            .await
+            .expect("force stop");
+        let (_, a) =
+            tokio::time::timeout(Duration::from_secs(10), next_turn_completion(&mut events))
+                .await
+                .expect("A ends");
+        assert_eq!(a, TurnStatus::Interrupted);
+        let (_, b) =
+            tokio::time::timeout(Duration::from_secs(10), next_turn_completion(&mut events))
+                .await
+                .expect("B runs and ends");
+        assert_eq!(b, TurnStatus::Completed, "B ran to the end");
+        assert_eq!(sessions.get(), 2, "B ran on a fresh session");
+        let b_sends = prompts
+            .get()
+            .iter()
+            .filter(|prompt| prompt.contains("queued-b"))
+            .count();
+        assert_eq!(b_sends, 1, "B was sent exactly once");
+        assert!(killer.ended().is_empty(), "nothing needed killing");
+        assert_eq!(handle.lock().await.force_stopping, None);
+        gate.release();
+    }
+
+    /// A turn that does not end when stopped has its harness's processes
+    /// ended, and only the current session's: an earlier session of the same
+    /// thread is never signalled (ADR-140).
+    #[tokio::test]
+    async fn force_stop_ends_a_stuck_agent_of_the_current_session_only() {
+        let workspace = tempfile::tempdir().expect("tempdir");
+        let (harness, gate) = FakeHarness::new()
+            .with_ignored_interrupt()
+            .with_process_ids(4242)
+            .with_later_completion_gate();
+        let killer = Arc::new(FakeKiller::default());
+        killer.set(4242, Some(1));
+        killer.set(4243, Some(2));
+        let manager = force_stop_manager(harness, &killer, Duration::from_millis(200)).await;
+        let mut events = manager.subscribe();
+        let created = manager
+            .create_thread(new_thread(
+                HostId::new("host_test"),
+                workspace.path(),
+                "first",
+            ))
+            .await
+            .expect("create");
+        next_turn_completion(&mut events).await;
+        let thread_id = created.thread_id.clone();
+        // An idle force stop retires session 4242; the next message starts
+        // 4243 (a fresh session's first send is not held by the gate).
+        manager
+            .force_stop_agent(&thread_id)
+            .await
+            .expect("idle stop");
+        manager
+            .send_message(&thread_id, "warm".into(), Vec::new())
+            .await
+            .expect("send");
+        next_turn_completion(&mut events).await;
+        manager
+            .send_message(&thread_id, "stuck".into(), Vec::new())
+            .await
+            .expect("send");
+        wait_until_running(&manager, &thread_id).await;
+
+        let started = tokio::time::Instant::now();
+        manager
+            .force_stop_agent(&thread_id)
+            .await
+            .expect("force stop");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "one grace period, not two: {:?}",
+            started.elapsed()
+        );
+        assert_eq!(killer.ended(), [4243], "the current session's harness only");
+        gate.release();
+    }
+
+    /// A harness whose identity was never read, or whose pid now names
+    /// another process, is never signalled; the first is reported (ADR-140).
+    #[tokio::test]
+    async fn force_stop_never_signals_an_unverified_process() {
+        for (at_live, at_kill, refused) in [
+            // Never identified as it went live: refused, and said so.
+            (None, Some(7), true),
+            // The pid now names a later process: nothing of the agent's runs.
+            (Some(7), Some(8), false),
+            // Gone.
+            (Some(7), None, false),
+        ] {
+            let workspace = tempfile::tempdir().expect("tempdir");
+            let (harness, gate) = FakeHarness::new()
+                .with_ignored_interrupt()
+                .with_process_ids(5000)
+                .with_later_completion_gate();
+            let killer = Arc::new(FakeKiller::default());
+            killer.set(5000, at_live);
+            let manager = force_stop_manager(harness, &killer, Duration::from_millis(100)).await;
+            let mut events = manager.subscribe();
+            let created = manager
+                .create_thread(new_thread(
+                    HostId::new("host_test"),
+                    workspace.path(),
+                    "first",
+                ))
+                .await
+                .expect("create");
+            next_turn_completion(&mut events).await;
+            let thread_id = created.thread_id.clone();
+            manager
+                .send_message(&thread_id, "stuck".into(), Vec::new())
+                .await
+                .expect("send");
+            wait_until_running(&manager, &thread_id).await;
+            killer.set(5000, at_kill);
+            let result = manager.force_stop_agent(&thread_id).await;
+            assert_eq!(
+                result.is_err(),
+                refused,
+                "{at_live:?} → {at_kill:?}: {result:?}"
+            );
+            assert!(killer.ended().is_empty(), "{at_live:?} → {at_kill:?}");
+            if refused {
+                // Nothing was ended, so nothing is held off the session.
+                let handle = manager.inner.handle(&thread_id).await.expect("handle");
+                assert_eq!(handle.lock().await.force_stopping, None);
+            }
+            gate.release();
+        }
+    }
+
+    /// An adapter that never answers the Stop holds a force stop for one
+    /// grace period in all, not one for the Stop and another for the turn
+    /// (ADR-140). Measured on a paused clock, so load cannot skew it.
+    #[tokio::test]
+    async fn a_hung_adapter_holds_a_force_stop_for_one_grace_period() {
+        let workspace = tempfile::tempdir().expect("tempdir");
+        let (harness, gate) = FakeHarness::new()
+            .with_hung_interrupt()
+            .with_process_ids(6000)
+            .with_later_completion_gate();
+        let killer = Arc::new(FakeKiller::default());
+        killer.set(6000, Some(1));
+        let manager = force_stop_manager(harness, &killer, FORCE_STOP_GRACE).await;
+        let mut events = manager.subscribe();
+        let created = manager
+            .create_thread(new_thread(
+                HostId::new("host_test"),
+                workspace.path(),
+                "first",
+            ))
+            .await
+            .expect("create");
+        next_turn_completion(&mut events).await;
+        let thread_id = created.thread_id.clone();
+        manager
+            .send_message(&thread_id, "stuck".into(), Vec::new())
+            .await
+            .expect("send");
+        wait_until_running(&manager, &thread_id).await;
+
+        tokio::time::pause();
+        let started = tokio::time::Instant::now();
+        manager
+            .force_stop_agent(&thread_id)
+            .await
+            .expect("force stop");
+        let held = started.elapsed();
+        tokio::time::resume();
+        assert!(
+            held >= FORCE_STOP_GRACE && held < 2 * FORCE_STOP_GRACE,
+            "held for {held:?}"
+        );
+        assert_eq!(killer.ended(), [6000]);
+        gate.release();
     }
 
     /// A restart while a Send is in flight never leaves its turn Working with

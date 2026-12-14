@@ -50,6 +50,21 @@ impl LoadKind {
     pub const ALL: [Self; 3] = [Self::Memory, Self::Disk, Self::Cpu];
 }
 
+/// What the agents in a warning are ranked by, and so which of their
+/// figures a client shows.
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, TS,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum LoadMeasure {
+    /// Resident memory: while memory is the worse shortage, on a tie, and
+    /// until two samples give a CPU rate.
+    #[default]
+    Memory,
+    /// CPU in use, in cores: while CPU is the worse shortage and a rate exists.
+    Cpu,
+}
+
 /// One agent's share of the machine, while memory or CPU is short.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, TS)]
 pub struct LoadAgent {
@@ -136,6 +151,10 @@ pub struct HostLoad {
     /// the machine cannot attribute use to agents.
     #[serde(default)]
     pub agents: Vec<LoadAgent>,
+    /// What [`Self::agents`] are ranked by; a client shows that figure for
+    /// each and marks rows with it.
+    #[serde(default)]
+    pub agents_by: LoadMeasure,
 }
 
 impl HostLoad {

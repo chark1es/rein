@@ -120,7 +120,7 @@ pub use harness_setup::{
     HarnessSetupEvent, HarnessSetupInfo, HarnessSetupOutcome, HarnessSetupStep,
     HarnessSignInMethod, HarnessSignInPrompt,
 };
-pub use host_load::{HostLoad, LoadAgent, LoadEpisodes, LoadKind, LoadLevel};
+pub use host_load::{HostLoad, LoadAgent, LoadEpisodes, LoadKind, LoadLevel, LoadMeasure};
 pub use host_update::{
     HostUpdateEvent, HostUpdateFailure, HostUpdateStage, SelfUpdate, SelfUpdateBlock,
     SelfUpdateMethod,

@@ -237,11 +237,8 @@ impl Harness for CodexHarness {
             }
         }
 
-        #[cfg(unix)]
-        {
-            use std::os::unix::process::CommandExt;
-            command.process_group(0);
-        }
+        // Its own process group, and the agent OOM score (ADR-140).
+        crate::agent_process::as_agent(&mut command);
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;

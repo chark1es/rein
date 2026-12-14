@@ -278,58 +278,6 @@ pub(crate) fn process_table() -> Option<Vec<Proc>> {
     None
 }
 
-/// A process's start time as the process table records it, to tell it
-/// from a later one with the same pid; `None` where the platform does not
-/// say cheaply, or the process is gone.
-#[cfg(target_os = "linux")]
-pub(crate) fn start_time(pid: u32) -> Option<u64> {
-    let line = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-    super::agents::parse_proc_stat(line.trim_end(), 1, 1.0).map(|proc| proc.start)
-}
-
-#[cfg(not(target_os = "linux"))]
-pub(crate) fn start_time(_pid: u32) -> Option<u64> {
-    None
-}
-
-/// Ends `pid` and every process it started, at once: a harness leads its own
-/// process group (Unix) and `taskkill /T` walks its tree (Windows). Returns
-/// without waiting.
-#[cfg(unix)]
-pub(crate) fn end_process_tree(pid: u32) {
-    let Ok(pid) = libc::pid_t::try_from(pid) else {
-        return;
-    };
-    // SAFETY: plain signals to an integer group and process id.
-    unsafe {
-        if libc::killpg(pid, libc::SIGKILL) != 0 {
-            libc::kill(pid, libc::SIGKILL);
-        }
-    }
-}
-
-#[cfg(windows)]
-pub(crate) fn end_process_tree(pid: u32) {
-    // On its own thread: the caller holds a lock and must not wait for it.
-    std::thread::spawn(move || {
-        let mut command = std::process::Command::new("taskkill");
-        command.args(["/T", "/F", "/PID", &pid.to_string()]);
-        let _ = crate::process_tree::run_bounded(
-            &mut command,
-            None,
-            std::time::Duration::from_secs(10),
-            |command| {
-                use std::os::windows::process::CommandExt as _;
-                const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-                command.creation_flags(CREATE_NO_WINDOW).spawn()
-            },
-        );
-    });
-}
-
-#[cfg(not(any(unix, windows)))]
-pub(crate) fn end_process_tree(_pid: u32) {}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -362,46 +310,6 @@ mod tests {
         }
     }
 
-    #[cfg(unix)]
-    #[test]
-    fn ending_a_tree_takes_the_processes_its_leader_started() {
-        use std::os::unix::process::CommandExt as _;
-        let mut leader = std::process::Command::new("sh")
-            .args(["-c", "sleep 60 & echo $!; wait"])
-            .process_group(0)
-            .stdout(std::process::Stdio::piped())
-            .spawn()
-            .expect("sh");
-        let mut line = String::new();
-        std::io::BufRead::read_line(
-            &mut std::io::BufReader::new(leader.stdout.take().expect("stdout")),
-            &mut line,
-        )
-        .expect("child pid");
-        let child: libc::pid_t = line.trim().parse().expect("pid");
-        end_process_tree(leader.id());
-        let _ = leader.wait();
-        // The grandchild is gone too (a zombie is reaped by init shortly).
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        loop {
-            // SAFETY: signal 0 only checks that the process exists.
-            let alive = unsafe { libc::kill(child, 0) } == 0
-                && start_time(child as u32).is_some_and(|_| {
-                    std::fs::read_to_string(format!("/proc/{child}/stat"))
-                        .map(|stat| !stat.contains(") Z "))
-                        .unwrap_or(false)
-                });
-            if !alive {
-                break;
-            }
-            assert!(
-                std::time::Instant::now() < deadline,
-                "the grandchild still runs"
-            );
-            std::thread::sleep(std::time::Duration::from_millis(50));
-        }
-    }
-
     #[cfg(target_os = "linux")]
     #[test]
     fn the_process_table_holds_this_process() {
@@ -409,6 +317,9 @@ mod tests {
         let me = std::process::id();
         let own = table.iter().find(|proc| proc.pid == me).expect("this test");
         assert!(own.rss_bytes > 0);
-        assert_eq!(start_time(me), Some(own.start));
+        assert_eq!(
+            super::super::kill::identify(me),
+            Some(super::super::kill::ProcessIdentity(own.start))
+        );
     }
 }

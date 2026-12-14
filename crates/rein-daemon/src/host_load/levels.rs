@@ -128,19 +128,27 @@ pub(crate) fn memory_grade(previous: LoadLevel, sample: &Sample) -> Option<LoadL
 
 /// Disk's level: the worst of the volumes rein uses.
 pub(crate) fn disk_grade(previous: LoadLevel, sample: &Sample) -> Option<LoadLevel> {
+    worst_volume(previous, sample).map(|(level, _)| level)
+}
+
+/// The volume that earns disk its level, with that level: the worst graded,
+/// and of those the one with the least free space. Its figures are the ones
+/// shown, so a warning never quotes a healthy volume's free space.
+pub(crate) fn worst_volume(previous: LoadLevel, sample: &Sample) -> Option<(LoadLevel, Volume)> {
     sample
         .volumes
         .iter()
         .filter(|volume| volume.total > 0)
         .map(|volume| {
-            below(
+            let level = below(
                 previous,
                 volume.free,
                 share_or_cap(volume.total, DISK_ELEVATED_SHARE, DISK_ELEVATED_CAP),
                 share_or_cap(volume.total, DISK_SEVERE_SHARE, DISK_SEVERE_CAP),
-            )
+            );
+            (level, *volume)
         })
-        .max()
+        .max_by(|(left, a), (right, b)| left.cmp(right).then(b.free.cmp(&a.free)))
 }
 
 /// CPU's level: load per core, while the CPUs are nearly all busy.
@@ -162,13 +170,23 @@ pub(crate) fn cpu_grade(previous: LoadLevel, sample: &Sample) -> Option<LoadLeve
     })
 }
 
-/// One kind's reported level and the change it is waiting to confirm.
+/// The levels a change can move to, by index (`None`, `Elevated`, `Severe`).
+const LEVELS: [LoadLevel; 3] = [LoadLevel::None, LoadLevel::Elevated, LoadLevel::Severe];
+
+/// One kind's reported level and the run of samples behind it.
+///
+/// Each threshold keeps its own count, so readings that alternate between
+/// two grades still count for the threshold both of them cross: samples
+/// that go elevated, severe, elevated, severe are all "at least elevated",
+/// and raise the warning to elevated even though neither grade held twice.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct Track {
     level: LoadLevel,
     since: Option<DateTime<Utc>>,
-    /// A different level seen on the last samples, and how many in a row.
-    pending: Option<(LoadLevel, u32)>,
+    /// Samples in a row graded at least each level.
+    at_least: [u32; 3],
+    /// Samples in a row graded at most each level.
+    at_most: [u32; 3],
 }
 
 impl Track {
@@ -176,34 +194,46 @@ impl Track {
     fn step(&mut self, grade: Option<LoadLevel>, now: DateTime<Utc>) -> bool {
         let Some(grade) = grade else {
             // Unreadable this time: keep what was reported, and start the
-            // count again when it reads.
-            self.pending = None;
+            // counts again when it reads.
+            self.at_least = [0; 3];
+            self.at_most = [0; 3];
             return false;
         };
-        if grade == self.level {
-            self.pending = None;
-            return false;
+        for (index, level) in LEVELS.iter().enumerate() {
+            self.at_least[index] = if grade >= *level {
+                self.at_least[index] + 1
+            } else {
+                0
+            };
+            self.at_most[index] = if grade <= *level {
+                self.at_most[index] + 1
+            } else {
+                0
+            };
         }
-        let count = match self.pending {
-            Some((level, count)) if level == grade => count + 1,
-            _ => 1,
-        };
-        let needed = if grade > self.level {
-            RISE_SAMPLES
-        } else {
-            FALL_SAMPLES
-        };
-        if count < needed {
-            self.pending = Some((grade, count));
+        // The worst level held long enough, else the best one recovered to.
+        let rise = LEVELS
+            .iter()
+            .enumerate()
+            .rev()
+            .find(|(index, level)| **level > self.level && self.at_least[*index] >= RISE_SAMPLES)
+            .map(|(_, level)| *level);
+        let next = rise.or_else(|| {
+            LEVELS
+                .iter()
+                .enumerate()
+                .find(|(index, level)| **level < self.level && self.at_most[*index] >= FALL_SAMPLES)
+                .map(|(_, level)| *level)
+        });
+        let Some(next) = next else {
             return false;
-        }
-        self.pending = None;
+        };
         if self.level == LoadLevel::None {
             self.since = Some(now);
-        } else if grade == LoadLevel::None {
+        } else if next == LoadLevel::None {
             self.since = None;
         }
-        self.level = grade;
+        self.level = next;
         true
     }
 }
@@ -237,6 +267,11 @@ impl Grader {
             episodes.set(kind, self.track(kind).since);
         }
         episodes
+    }
+
+    /// The volume whose free space the disk warning quotes now.
+    pub(crate) fn shown_volume(&self, sample: &Sample) -> Option<Volume> {
+        worst_volume(self.disk.level, sample).map(|(_, volume)| volume)
     }
 
     /// Takes one sample; returns whether any reported level changed.
@@ -459,6 +494,84 @@ mod tests {
         assert!(grader.step(&memory(500 * MIB, total), at(15)));
         assert_eq!(grader.level(LoadKind::Memory), LoadLevel::Severe);
         assert_eq!(grader.episodes().memory, Some(at(5)));
+    }
+
+    #[test]
+    fn readings_that_alternate_between_two_grades_raise_the_lesser() {
+        // 16 GiB: 900 MiB is elevated (under 1.6 GiB, over 0.8 GiB) and
+        // 700 MiB severe. Neither grade holds twice, but every reading is at
+        // least elevated.
+        let total = 16 * GIB;
+        let mut grader = Grader::default();
+        let mut raised_at = None;
+        for step in 0..12 {
+            let available = if step % 2 == 0 { 700 * MIB } else { 900 * MIB };
+            if grader.step(&memory(available, total), at(step * 5)) && raised_at.is_none() {
+                raised_at = Some(step);
+            }
+        }
+        assert_eq!(raised_at, Some(1), "raised on the second reading");
+        assert_eq!(grader.level(LoadKind::Memory), LoadLevel::Elevated);
+        // Two severe readings in a row then take it to severe.
+        grader.step(&memory(700 * MIB, total), at(100));
+        assert!(grader.step(&memory(700 * MIB, total), at(105)));
+        assert_eq!(grader.level(LoadKind::Memory), LoadLevel::Severe);
+        // And alternating fine and elevated readings bring severe down to
+        // elevated (all at most elevated), never to calm.
+        for step in 0..6 {
+            let available = if step % 2 == 0 { 8 * GIB } else { 1500 * MIB };
+            grader.step(&memory(available, total), at(110 + step * 5));
+        }
+        assert_eq!(grader.level(LoadKind::Memory), LoadLevel::Elevated);
+    }
+
+    #[test]
+    fn the_volume_shown_is_the_one_that_earned_the_warning() {
+        // A small volume with a quarter free is fine; a 1 TiB one with 8 GiB
+        // free is short. The warning quotes the large one's 8 GiB, not the
+        // small one's 1 GiB.
+        let sample = Sample {
+            volumes: vec![
+                Volume {
+                    free: GIB,
+                    total: 4 * GIB,
+                },
+                Volume {
+                    free: 8 * GIB,
+                    total: 1024 * GIB,
+                },
+            ],
+            ..Sample::default()
+        };
+        assert_eq!(
+            worst_volume(LoadLevel::None, &sample),
+            Some((
+                LoadLevel::Elevated,
+                Volume {
+                    free: 8 * GIB,
+                    total: 1024 * GIB,
+                }
+            ))
+        );
+        // Two volumes at the same level: the one with less free space.
+        let tie = Sample {
+            volumes: vec![
+                Volume {
+                    free: 9 * GIB,
+                    total: 1024 * GIB,
+                },
+                Volume {
+                    free: 5 * GIB,
+                    total: 512 * GIB,
+                },
+            ],
+            ..Sample::default()
+        };
+        assert_eq!(
+            worst_volume(LoadLevel::None, &tie).map(|(_, volume)| volume.free),
+            Some(5 * GIB)
+        );
+        assert_eq!(worst_volume(LoadLevel::None, &Sample::default()), None);
     }
 
     #[test]
