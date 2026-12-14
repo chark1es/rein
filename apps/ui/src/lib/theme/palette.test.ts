@@ -45,6 +45,7 @@ const PAIRS: Array<[string, string, number]> = [
   ["fg-3", "sel", TEXT_FLOOR],
   ["fg-3", "bg-sunk", TEXT_FLOOR],
   ["accent-fg", "accent", TEXT_FLOOR],
+  ["accent-fg", "accent-hi", TEXT_FLOOR],
   ["accent-tx", "bg", TEXT_FLOOR],
   ["accent-tx", "sel", TEXT_FLOOR],
   ["accent-tx", "accent-soft", TEXT_FLOOR],
@@ -172,6 +173,32 @@ describe("custom themes", () => {
       const derived = deriveTheme(seeds);
       expect(failures(derived.tokens).filter((f) => f.startsWith("accent-fg/"))).toEqual([]);
       expect(derived.unreadable).not.toContain("accent-fg");
+    }
+  });
+
+  it("keeps the accent's label readable at rest, on hover and when pressed (council r2)", () => {
+    // Hover and press paint accent-hi (quiet.css): under a dark label it
+    // must step lighter, not darker, or even black falls under 4.5:1.
+    for (const mode of ["light", "dark"] as const) {
+      const seeds =
+        mode === "light"
+          ? { bg: "#ffffff", side: "#f4f4f4", fg: "#111111", accent: "#777777" }
+          : { bg: "#151515", side: "#101010", fg: "#eeeeee", accent: "#777777" };
+      const { tokens } = deriveTheme(seeds);
+      const label = parseColor(tokens["accent-fg"]);
+      const rest = parseColor(tokens.accent);
+      const hover = parseColor(tokens["accent-hi"]);
+      if (!label || !rest || !hover) throw new Error("missing token");
+      // Resting, hover and pressed fills (the last two are both accent-hi).
+      for (const [state, fill] of [
+        ["rest", rest],
+        ["hover", hover],
+        ["press", hover],
+      ] as const) {
+        expect(contrast(label, fill), `${mode} ${state}`).toBeGreaterThanOrEqual(TEXT_FLOOR);
+      }
+      // The hover fill still differs from the resting one.
+      expect(Math.abs(hover.l - rest.l), mode).toBeGreaterThan(0.03);
     }
   });
 
