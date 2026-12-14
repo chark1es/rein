@@ -1,5 +1,3 @@
-import { useThreadServers } from "@/features/servers/serversStore";
-import { frontThreadId } from "@/lib/store/machines";
 import { CheckIcon, ChevronDownIcon, CircleXIcon, FileIcon, PlusIcon } from "lucide-react";
 import { type ReactNode, useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
@@ -17,6 +15,7 @@ import { Sheet, SheetClose, SheetContent, SheetTitle } from "@/components/ui/she
 import { LoadingState, Skeleton } from "@/components/ui/skeleton";
 import { Tabs, TabsCount, TabsList, TabsTab } from "@/components/ui/tabs";
 import { PreviewPanel } from "@/features/preview/PreviewPanel";
+import { useThreadServers } from "@/features/servers/serversStore";
 import { DelegateDialog } from "@/features/subagents/DelegateDialog";
 import {
   loadSubagents,
@@ -30,6 +29,7 @@ import { harnessLabel, harnessSeed, machineSeed, subagentSeed } from "@/lib/enti
 import { absoluteTime, formatTokens } from "@/lib/format";
 import { formatNumber, i18n } from "@/lib/i18n";
 import { openThread, setPanelTab, useApp } from "@/lib/store/appStore";
+import { frontThreadId } from "@/lib/store/machines";
 import { FileDiff } from "./FileDiff";
 import { usePanelChanges } from "./usePanelChanges";
 

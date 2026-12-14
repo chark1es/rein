@@ -93,6 +93,13 @@ vi.mock("@/lib/store/appStore", () => ({
   visitThread: mock.visitThread,
   rewindRefusal: () => null,
   filesRewindAvailable: () => false,
+  // The phone sheet asks the computer for the thread's dev servers (ADR-139).
+  getClient: () => ({
+    localServers: false,
+    onReady: () => () => undefined,
+    request: () => new Promise(() => undefined),
+  }),
+  onClientChange: () => () => undefined,
   restartContinueSupported: () => false,
   continueThread: vi.fn(async () => true),
   planRewind: vi.fn(async () => ({

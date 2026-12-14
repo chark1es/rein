@@ -88,6 +88,7 @@ export async function serverPreview(
     case "demo":
       return { port: server.port, url: `http://localhost:${server.port}/`, via: "demo" };
     case "blocked":
+      // i18n-ignore-next-line: a programming error, never shown; the list disables Open first
       throw new Error(`a server cannot open here: ${plan.reason}`);
     case "tunnel": {
       let open = forwards.get(client);

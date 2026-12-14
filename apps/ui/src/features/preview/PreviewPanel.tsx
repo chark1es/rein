@@ -13,15 +13,14 @@ import { Trans, useTranslation } from "react-i18next";
 
 import { LoadingState } from "@/components/ui/skeleton";
 import { Tip } from "@/components/ui/tooltip";
+import { ServerPage } from "@/features/servers/ServerPage";
+import { ServersList } from "@/features/servers/ServersList";
+import { useThreadServers } from "@/features/servers/serversStore";
 import type { ThreadSummary } from "@/gen";
 import { formatNumber, i18n } from "@/lib/i18n";
 import { isHostedWeb } from "@/lib/platform/hosted";
 import { openExternalUrl } from "@/lib/platform/openExternal";
 import { withBase } from "@/lib/router";
-import { ServerPage } from "@/features/servers/ServerPage";
-import { ServersList } from "@/features/servers/ServersList";
-import { useThreadServers } from "@/features/servers/serversStore";
-import { frontThreadId } from "@/lib/store/machines";
 import {
   closePreview,
   collapsePreview,
@@ -29,6 +28,7 @@ import {
   type ServerPreview,
   setPanelTab,
 } from "@/lib/store/appStore";
+import { frontThreadId } from "@/lib/store/machines";
 import { cn } from "@/lib/utils";
 import { isMarkdownPath } from "./fileActions";
 import { PREVIEW_SANDBOX, previewOpenRequest } from "./htmlPreview";
@@ -415,7 +415,8 @@ export function PreviewPanel({
   const capabilities = usePreviewCapabilities(path !== null && !server, preview.revision);
   const name = server ? path : path ? fileName(path) : null;
   // The thread's dev servers, listed while nothing is open (ADR-139).
-  const serverThreadId = frontThreadId(thread.thread_id);
+  // A thread on a computer not in front names nothing on this connection.
+  const serverThreadId = thread.thread_id ? frontThreadId(thread.thread_id) : null;
   const servers = useThreadServers(!path ? serverThreadId : null);
   const loading = !server && preview.loading;
   const BarIcon = server ? GlobeIcon : EyeIcon;
@@ -530,18 +531,18 @@ export function PreviewPanel({
           <>
             {serverThreadId ? <ServersList threadId={serverThreadId} state={servers} /> : null}
             <div className="q-sub-empty q-pv-state">
-            <p className="q-pv-state-t">{t("empty.title")}</p>
-            <p>{t("empty.body")}</p>
-            {variant === "panel" ? (
-              <button
-                type="button"
-                className="q-btn secondary"
-                style={{ height: 26 }}
-                onClick={() => setPanelTab("files")}
-              >
-                {t("empty.showFiles")}
-              </button>
-            ) : null}
+              <p className="q-pv-state-t">{t("empty.title")}</p>
+              <p>{t("empty.body")}</p>
+              {variant === "panel" ? (
+                <button
+                  type="button"
+                  className="q-btn secondary"
+                  style={{ height: 26 }}
+                  onClick={() => setPanelTab("files")}
+                >
+                  {t("empty.showFiles")}
+                </button>
+              ) : null}
             </div>
           </>
         ) : markdown ? (

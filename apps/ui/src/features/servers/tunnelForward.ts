@@ -40,6 +40,7 @@ export function linkFor(client: ReinClient): TunnelLink {
         type: "local_servers",
         request: { type: "open_tunnel", thread_id: threadId, port },
       })) as ResponseBody;
+      // i18n-ignore-next-line: a protocol error, never shown; the connection is just dropped
       if (answer.type !== "tunnel_opened") throw new Error("unexpected answer to open_tunnel");
       return answer.stream_id;
     },

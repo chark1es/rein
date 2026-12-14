@@ -99,7 +99,27 @@ function startWatching(threadId: string, client: ReinClient): void {
   void watch(client, threadId);
 }
 
+/** Listens for pushes and client swaps from the first watch on, not at import. */
+let hooked = false;
+function hook(): void {
+  if (hooked) return;
+  hooked = true;
+  onLocalServersFrame((view, source) => {
+    if (!watched || watched.client !== source || watched.threadId !== view.thread_id) return;
+    applyView(watched.client, view);
+  });
+  onClientChange((client) => {
+    if (!watched || watched.client === client) return;
+    const { threadId, refs } = watched;
+    watched.offReady();
+    watched = null;
+    startWatching(threadId, client);
+    if (watched) (watched as { refs: number }).refs = refs;
+  });
+}
+
 function acquire(threadId: string): void {
+  hook();
   if (releaseTimer) {
     clearTimeout(releaseTimer);
     releaseTimer = null;
@@ -128,20 +148,6 @@ function release(threadId: string): void {
     if (watched && watched.refs <= 0) unwatch();
   }, 250);
 }
-
-onLocalServersFrame((view, source) => {
-  if (!watched || watched.client !== source || watched.threadId !== view.thread_id) return;
-  applyView(watched.client, view);
-});
-
-onClientChange((client) => {
-  if (!watched || watched.client === client) return;
-  const { threadId, refs } = watched;
-  watched.offReady();
-  watched = null;
-  startWatching(threadId, client);
-  if (watched) (watched as { refs: number }).refs = refs;
-});
 
 /**
  * The servers of `threadId` on the computer in front; `null` asks for none.

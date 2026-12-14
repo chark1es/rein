@@ -99,7 +99,9 @@ function fakeLink() {
         seq,
         payload,
       });
-      binary?.(bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength));
+      binary?.(
+        bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer,
+      );
     },
     tunnelClosed: (streamId: number) => closed?.(streamId),
     goDown: () => down?.(),
