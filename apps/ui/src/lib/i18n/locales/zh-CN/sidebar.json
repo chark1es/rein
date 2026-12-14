@@ -464,7 +464,8 @@
       "account": "账户与中继",
       "access": "共享与访问",
       "memory": "记忆",
-      "voice": "语音"
+      "voice": "语音",
+      "projects": "项目"
     },
     "addMcp": "添加 MCP 服务器",
     "mcpServers": "MCP 服务器",

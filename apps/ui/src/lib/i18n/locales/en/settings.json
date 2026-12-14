@@ -1678,5 +1678,48 @@
     "languageHint": "A two-letter code such as en or ja. Leave it empty to detect the language.",
     "offline": "Connect to the host to see and change its dictation settings.",
     "loadFailed": "Couldn't read the host's dictation settings."
+  },
+  "projectConfig": {
+    "title": "Projects",
+    "lead": "A repository can check in a rein.json with actions, worktree settings and an icon. Each setting uses the first value it finds: this project, this computer, rein.json, then rein's default.",
+    "offline": "Connect to see this computer's projects.",
+    "unsupported": "Update rein on {{computer}} to use rein.json.",
+    "computer": "On {{computer}}",
+    "computerHint": "Applies to every project on this computer unless the project sets its own.",
+    "computerInherit": "Use each project's rein.json",
+    "empty": "No projects on this computer yet.",
+    "review": "Review",
+    "status": {
+      "none": "No rein.json",
+      "unreadable": "Can't be read",
+      "trusted_one": "Approved · {{count}} action",
+      "trusted_other": "Approved · {{count}} actions",
+      "changed": "Changed since approved",
+      "untrusted": "Not approved",
+      "olderApproved": "An earlier version is still approved"
+    },
+    "baseBranch": {
+      "label": "Base branch",
+      "fromFile": "{{branch}} (from rein.json)",
+      "remoteDefault": "the remote's default branch"
+    },
+    "uses": "Uses {{value}}, from {{source}}",
+    "usesDefault": "Uses {{value}}",
+    "inherit": "Inherit: {{value}}, from {{source}}",
+    "inheritDefault": "Inherit: {{value}}",
+    "source": {
+      "project": "this project",
+      "computer": "this computer",
+      "file": "rein.json",
+      "default": "rein's default"
+    },
+    "submodules": {
+      "label": "Submodules",
+      "hint": "How new worktrees check out submodules.",
+      "recursive": "Every submodule",
+      "top_level": "Top level only",
+      "none": "None"
+    },
+    "withdraw": "Withdraw approval"
   }
 }

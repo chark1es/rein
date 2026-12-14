@@ -419,6 +419,7 @@ impl Client {
                 | ServerFrame::ScheduleEvent { .. }
                 | ServerFrame::ImportEvent { .. }
                 | ServerFrame::ProjectCloneEvent { .. }
+                | ServerFrame::ProjectActionEvent { .. }
                 | ServerFrame::LocalServersChanged { .. }
                 | ServerFrame::TunnelClosed { .. }
                 | ServerFrame::ThreadGroupsChanged { .. }
@@ -8516,4 +8517,102 @@ async fn a_resent_message_is_not_appended_again_after_a_restart() {
         "the restart did not let the resend append it again"
     );
     second.stop().await;
+}
+
+/// `rein.json` over the wire (ADR-147): a folder the daemon does not serve is
+/// refused, a registered project's file is read, approved by the content the
+/// client saw, and only then runs.
+#[tokio::test]
+async fn project_config_is_scoped_to_served_folders_and_runs_only_once_approved() {
+    let daemon = boot().await;
+    let host = host_id_for(&daemon).await;
+    let repo = git_repo();
+    std::fs::write(
+        repo.path().join("rein.json"),
+        r#"{"scripts":[{"name":"Hello","command":"true"}],"extra":1}"#,
+    )
+    .expect("rein.json");
+    let mut client = Client::connect(&daemon).await;
+    client.hello().await;
+
+    // Not a project yet: the daemon does not read files there.
+    let outside = client
+        .request(ClientRequest::GetProjectConfig {
+            host: host.clone(),
+            path: repo.path().to_string_lossy().into_owned(),
+        })
+        .await
+        .expect_err("an unregistered folder is refused");
+    assert_eq!(outside.code, ProtoErrorCode::Forbidden, "{outside:?}");
+
+    client
+        .request(ClientRequest::AddProject {
+            host: host.clone(),
+            source: rein_protocol::ProjectSource::Existing {
+                path: repo.path().to_string_lossy().into_owned(),
+            },
+            name: None,
+        })
+        .await
+        .expect("register the project");
+    let view = match client
+        .request(ClientRequest::GetProjectConfig {
+            host: host.clone(),
+            path: repo.path().to_string_lossy().into_owned(),
+        })
+        .await
+        .expect("read")
+    {
+        ResponseBody::ProjectConfig { view } => view,
+        other => panic!("unexpected {other:?}"),
+    };
+    assert!(view.present);
+    assert_eq!(
+        view.trust,
+        Some(rein_protocol::ProjectConfigTrust::Untrusted)
+    );
+    assert_eq!(view.warnings.len(), 1, "the unknown field is reported");
+    let hash = view.hash.clone().expect("hash");
+
+    let run = |hash: String| ClientRequest::RunProjectAction {
+        host: host.clone(),
+        path: view.path.clone(),
+        thread_id: None,
+        action: "Hello".into(),
+        hash,
+        cols: 80,
+        rows: 24,
+    };
+    let refused = client
+        .request(run(hash.clone()))
+        .await
+        .expect_err("not approved yet");
+    assert_eq!(refused.code, ProtoErrorCode::Forbidden);
+
+    let stale = client
+        .request(ClientRequest::SetProjectConfigTrust {
+            host: host.clone(),
+            path: view.path.clone(),
+            hash: Some("0".repeat(64)),
+        })
+        .await
+        .expect_err("an approval must name the current content");
+    assert_eq!(stale.code, ProtoErrorCode::Conflict);
+    client
+        .request(ClientRequest::SetProjectConfigTrust {
+            host: host.clone(),
+            path: view.path.clone(),
+            hash: Some(hash.clone()),
+        })
+        .await
+        .expect("approve");
+    match client.request(run(hash)).await.expect("run") {
+        ResponseBody::ProjectActionRun { run } => {
+            assert_eq!(run.action, "Hello");
+            assert!(run.terminal_id.is_some());
+        }
+        other => panic!("unexpected {other:?}"),
+    }
+
+    daemon.stop().await;
 }
