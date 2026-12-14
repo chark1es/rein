@@ -19,6 +19,7 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import { LoadingState, Skeleton, SkeletonText } from "@/components/ui/skeleton";
+import { closeReview, useProjectConfigState } from "@/features/projectConfig/store";
 import { closeSideChatAsk, useSideChatAsk } from "@/features/sideChats/sideChatStore";
 import { closeMoveThread, useMovingThread } from "@/features/threads/extras";
 import { cn } from "@/lib/utils";
@@ -37,7 +38,8 @@ import { cn } from "@/lib/utils";
  *
  * Rarely opened screens without a large library load the same way, to keep
  * the startup bundle in its budget: Settings (every page, Hosts & devices
- * included) and the Move to project and side question dialogs.
+ * included), the Move to project and side question dialogs, and the
+ * rein.json review.
  */
 
 /** A screen's code could not be fetched. */
@@ -94,6 +96,12 @@ const settings = lazyPane<{ section?: string | undefined }>(() =>
 );
 const threadExtras = lazyPane(() =>
   import("@/features/threads/ThreadExtrasDialogs").then((module) => module?.ThreadExtrasDialogs),
+);
+
+const projectConfigReview = lazyPane(() =>
+  import("@/features/projectConfig/ReviewDialog").then(
+    (module) => module?.ProjectConfigReviewDialog,
+  ),
 );
 
 /** Reloads the page; replaced in tests. */
@@ -379,6 +387,48 @@ export function ThreadExtrasDialogs() {
         </Suspense>
       )}
     </PaneLoadBoundary>
+  );
+}
+
+/**
+ * The review of a `rein.json` (ADR-147). Nothing mounts until a review is
+ * asked for; while the code arrives, or when it did not, the dialog already
+ * shows its title.
+ */
+export function ProjectConfigReviewDialog() {
+  const reviewing = useProjectConfigState((state) => state.reviewing !== null);
+  if (!reviewing) return null;
+  const frame = (body: ReactNode) => <ReviewDialogFrame>{body}</ReviewDialogFrame>;
+  return (
+    <PaneLoadBoundary
+      retry={projectConfigReview.retry}
+      failed={(retry, retrying) => frame(<LoadFailed retry={retry} retrying={retrying} />)}
+    >
+      {(attempt) => (
+        <Suspense key={attempt} fallback={frame(<DialogArriving />)}>
+          <projectConfigReview.current />
+        </Suspense>
+      )}
+    </PaneLoadBoundary>
+  );
+}
+
+function ReviewDialogFrame({ children }: { children: ReactNode }) {
+  const { t } = useTranslation("thread");
+  return (
+    <Dialog
+      open
+      onOpenChange={(next) => {
+        if (!next) closeReview();
+      }}
+    >
+      <DialogContent size="lg">
+        <DialogHeader>
+          <DialogTitle>{t("projectActions.reviewDialog.title")}</DialogTitle>
+        </DialogHeader>
+        <DialogBody className="gap-3">{children}</DialogBody>
+      </DialogContent>
+    </Dialog>
   );
 }
 

@@ -25,7 +25,15 @@ import type { ReinClient } from "@/lib/client/client";
 import { errorWords, toProtoError } from "@/lib/client/errors";
 import { onProjectActionFrame } from "@/lib/client/frames";
 import { i18n } from "@/lib/i18n";
-import { getClient, getState, openThread, useApp } from "@/lib/store/appStore";
+import {
+  closeNewThread,
+  collapsePreview,
+  getClient,
+  getState,
+  openThread,
+  setUi,
+  useApp,
+} from "@/lib/store/appStore";
 import { dismissToast, pushToast, type ToastId } from "@/lib/toast";
 import { showTerminal } from "../terminal/attachQueue";
 
@@ -316,25 +324,35 @@ export async function loadThreadRuns(host: string, threadId: string): Promise<vo
 }
 
 /**
- * Whether a terminal panel for `threadId` is on screen to take a queued
- * terminal: the thread's own view, or the IDE showing that thread. Settings
- * and other surfaces keep the last selected thread but show no panel.
+ * Puts `threadId`'s terminal panel on screen to take a queued terminal: the
+ * thread's own view, or the IDE showing that thread.
+ *
+ * - What fills the main area in their place gives way: a new-thread draft
+ *   (its text stays saved), a right panel maximised over the conversation
+ *   (back beside it), or a full-width preview (back in the panel).
+ * - From anywhere else (Settings, which keeps the last selected thread but
+ *   shows no panel, or another thread), the thread opens.
  */
-function threadPanelShown(threadId: string): boolean {
+function revealThreadPanel(threadId: string): void {
+  const { ui } = getState();
+  if (ui.newThreadOpen) closeNewThread();
+  if (ui.panelMaximized) setUi({ panelMaximized: false });
+  if (ui.previewExpanded) collapsePreview();
   const { route, selectedThreadId } = getState().ui;
-  if (route.kind === "thread") return route.threadId === threadId;
-  if (route.kind === "ide") return selectedThreadId === threadId;
-  return false;
+  const shown =
+    route.kind === "thread"
+      ? route.threadId === threadId
+      : route.kind === "ide" && selectedThreadId === threadId;
+  if (!shown) openThread(threadId);
 }
 
 /**
- * Shows a run's terminal in its thread's terminal panel. From anywhere that
- * shows no panel for that thread (Settings, another thread), the thread opens
+ * Shows a run's terminal in its thread's terminal panel, revealing the panel
  * first; the panel opens and takes the terminal when it mounts.
  */
 export function showRunOutput(run: ProjectActionRun): void {
   if (!run.terminal_id || !run.thread_id) return;
-  if (!threadPanelShown(run.thread_id)) openThread(run.thread_id);
+  revealThreadPanel(run.thread_id);
   showTerminal({ threadId: run.thread_id, terminalId: run.terminal_id, label: run.action });
 }
 
@@ -401,8 +419,13 @@ export function failureTitle(run: ProjectActionRun): string {
   });
 }
 
-/** A run failed: it could not start, was stopped, or exited non-zero. */
+/**
+ * A run failed: it could not start, ran too long, or exited non-zero. One
+ * rein stopped on purpose (its thread settled, its terminal closed) did not,
+ * whatever its exit.
+ */
 export function runFailed(run: ProjectActionRun): boolean {
+  if (run.skipped === "stopped") return false;
   return run.skipped != null || (run.exit != null && run.exit.status !== 0);
 }
 

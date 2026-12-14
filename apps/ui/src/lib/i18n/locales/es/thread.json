@@ -540,7 +540,8 @@
     "showOutput": "Mostrar salida",
     "run": {
       "finished": "Terminó",
-      "running": "En ejecución"
+      "running": "En ejecución",
+      "stopped": "Se detuvo"
     },
     "toast": {
       "settleSkipped": "{{name}} no se ejecutó al archivar: rein.json no está aprobado",

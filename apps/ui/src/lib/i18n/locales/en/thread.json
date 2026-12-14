@@ -524,7 +524,8 @@
     "showOutput": "Show output",
     "run": {
       "finished": "Finished",
-      "running": "Running"
+      "running": "Running",
+      "stopped": "Stopped"
     },
     "toast": {
       "settleSkipped": "{{name}} didn't run on settle: rein.json isn't approved",

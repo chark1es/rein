@@ -3,6 +3,7 @@ import {
   CircleAlertIcon,
   CircleCheckIcon,
   CircleDashedIcon,
+  CircleStopIcon,
   FlaskConicalIcon,
   HammerIcon,
   ListChecksIcon,
@@ -73,13 +74,15 @@ export function useThreadProjectConfig(summary: ThreadSummary): ProjectConfigVie
 
 function RunStatus({ run }: { run: ProjectActionRun }) {
   const { t } = useTranslation("thread");
-  if (run.skipped || (run.exit && run.exit.status !== 0)) return <>{failureTitle(run)}</>;
+  if (run.skipped === "stopped") return <>{t("projectActions.run.stopped")}</>;
+  if (runFailed(run)) return <>{failureTitle(run)}</>;
   if (run.exit) return <>{t("projectActions.run.finished")}</>;
   return <>{t("projectActions.run.running")}</>;
 }
 
 function runIcon(run: ProjectActionRun) {
   if (runFailed(run)) return <CircleAlertIcon className="q-danger" />;
+  if (run.skipped === "stopped") return <CircleStopIcon />;
   if (run.exit) return <CircleCheckIcon />;
   return <CircleDashedIcon />;
 }

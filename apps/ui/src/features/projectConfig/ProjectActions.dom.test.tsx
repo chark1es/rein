@@ -12,6 +12,8 @@ let view: ProjectConfigView;
 let runError: ReinRequestError | null = null;
 /** Where the app is: the thread's own view, or elsewhere (Settings). */
 let route: { kind: string; threadId?: string } = { kind: "thread", threadId: "thread_1" };
+/** What `list_project_action_runs` answers with. */
+let listed: ProjectActionRun[] = [];
 
 const client = {
   projectConfig: true,
@@ -34,7 +36,7 @@ const client = {
       case "get_project_config_defaults":
         return { type: "project_config_defaults", defaults: {} };
       case "list_project_action_runs":
-        return { type: "project_action_runs", runs: [] };
+        return { type: "project_action_runs", runs: listed };
       case "run_project_action":
         if (runError) throw runError;
         return {
@@ -156,6 +158,7 @@ beforeEach(() => {
   connection = "online";
   runError = null;
   route = { kind: "thread", threadId: "thread_1" };
+  listed = [];
   vi.mocked(openThread).mockClear();
   resetProjectConfigForTests();
   resetTerminalAttachesForTests();
@@ -240,6 +243,66 @@ describe("project actions", () => {
       });
     });
     expect(toasts[1]?.action?.label).toBe("Review");
+  });
+
+  it("says nothing when a settle stops a running dev server", () => {
+    setFrameFront(null);
+    const dev: ProjectActionRun = {
+      run_id: "run_dev",
+      host: "host_1",
+      thread_id: "thread_1",
+      action: "Dev",
+      command: "bun dev",
+      trigger: "worktree_create",
+      cwd: "/work",
+      terminal_id: "term_dev",
+      started_at: "2026-01-01T00:00:00Z",
+    };
+    act(() => {
+      emitProjectActionFrame(client, { run: dev });
+      // The settle closed its terminal: killed, marked stopped, no terminal.
+      const { terminal_id: _closed, ...stopped } = dev;
+      emitProjectActionFrame(client, {
+        run: {
+          ...stopped,
+          exit: { status: -1, signal: "SIGHUP", at: "2026-01-01T00:01:00Z" },
+          skipped: "stopped",
+        },
+      });
+    });
+    expect(toasts).toHaveLength(0);
+  });
+
+  it("stops offering a run's output once its terminal is gone", async () => {
+    setFrameFront(null);
+    view = { ...file(), trust: "trusted" };
+    const failed: ProjectActionRun = {
+      run_id: "run_7",
+      host: "host_1",
+      thread_id: "thread_1",
+      action: "Setup",
+      command: "bun install",
+      trigger: "worktree_create",
+      cwd: "/work",
+      terminal_id: "term_7",
+      started_at: "2026-01-01T00:00:00Z",
+      exit: { status: 1, signal: null, at: "2026-01-01T00:01:00Z" },
+    };
+    act(() => emitProjectActionFrame(client, { run: failed }));
+    // The terminal was reaped since: the daemon lists the run without it.
+    const { terminal_id: _reaped, ...gone } = failed;
+    listed = [gone];
+    render(<ProjectActionsMenu summary={summary} />);
+    fireEvent.click(await screen.findByRole("button", { name: "Project actions" }));
+    await waitFor(() =>
+      expect(requests.some((r) => r.type === "list_project_action_runs")).toBe(true),
+    );
+    await waitFor(() => {
+      const item = screen.getByRole("menuitem", { name: /^Setup/ });
+      expect(
+        item.getAttribute("aria-disabled") === "true" || item.hasAttribute("data-disabled"),
+      ).toBe(true);
+    });
   });
 
   it("finds a rein.json added after the thread first looked, on activation and on reconnect", async () => {

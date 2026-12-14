@@ -508,7 +508,8 @@
     "showOutput": "显示输出",
     "run": {
       "finished": "已完成",
-      "running": "运行中"
+      "running": "运行中",
+      "stopped": "已停止"
     },
     "toast": {
       "settleSkipped": "{{name}} 未在归档时运行：rein.json 未获批准",

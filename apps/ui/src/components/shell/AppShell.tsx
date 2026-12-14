@@ -15,6 +15,7 @@ import { PullRequestsPage } from "@/components/pages/PullRequestsPage";
 import { RightPanel } from "@/components/panel/RightPanel";
 import {
   IdePane,
+  ProjectConfigReviewDialog,
   SettingsPage,
   ThreadExtrasDialogs,
   UsagePage,
@@ -39,7 +40,6 @@ import { InboxStart } from "@/features/newThread/InboxStart";
 import { NewThreadView } from "@/features/newThread/NewThreadView";
 import { useUnreadTabTitle } from "@/features/notifications/tabTitle";
 import { PreviewPanel } from "@/features/preview/PreviewPanel";
-import { ProjectConfigReviewDialog } from "@/features/projectConfig/ReviewDialog";
 import { AddProjectDialog } from "@/features/projects/AddProjectDialog";
 import { ensureProjectSync } from "@/features/projects/store";
 import { AddComputerPage } from "@/features/remote/AddComputerPage";

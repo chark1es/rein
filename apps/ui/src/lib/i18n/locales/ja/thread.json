@@ -508,7 +508,8 @@
     "showOutput": "出力を表示",
     "run": {
       "finished": "完了",
-      "running": "実行中"
+      "running": "実行中",
+      "stopped": "停止済み"
     },
     "toast": {
       "settleSkipped": "{{name}} は完了時に実行されませんでした: rein.json が未承認です",
