@@ -15,6 +15,12 @@ All notable changes to rein are recorded here. The format follows
   computer's name. Leave the name empty, or run `reind name --reset`, to use the computer's host
   name again (ADR-141).
 
+### Fixed
+
+- **Two computers with the same name stay two computers.** Signing a second computer in under a
+  name another signed-in computer already uses, such as "Ubuntu" on two PCs, no longer takes over
+  the first computer's place on your account (ADR-141).
+
 ## 2.6.0 — 2026-12-12
 
 One sidebar now groups projects by repository across your computers. Skills and MCP servers

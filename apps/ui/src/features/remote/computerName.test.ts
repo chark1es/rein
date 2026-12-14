@@ -6,9 +6,9 @@ import type { ConnectClient } from "@/features/remote/connect";
 import { setConnectClient } from "@/features/remote/session";
 import type { ConnectDevice, MachineSummary } from "@/gen";
 import type { ReinClient } from "@/lib/client/client";
+import { ReinRequestError } from "@/lib/client/errors";
 import { emitRelayMachineRenamed, onRelayMachineRenamed } from "@/lib/client/relayPresence";
 import type { AppState } from "@/lib/store/appStore";
-import { ReinRequestError } from "@/lib/client/errors";
 import {
   COMPUTER_NAME_MAX,
   checkComputerName,
@@ -254,9 +254,7 @@ describe("a computer's name (ADR-141)", () => {
         user: { id: "u1", email: null, display_name: null, avatar_url: null },
         machines: [machine("m1", "atlas")],
       } as never);
-      const renameMachine = vi.fn(() =>
-        Promise.resolve({ machine_id: "m1", name: "Studio" }),
-      );
+      const renameMachine = vi.fn(() => Promise.resolve({ machine_id: "m1", name: "Studio" }));
       setConnectClient({ renameMachine } as unknown as ConnectClient);
       const request = vi.fn(() => Promise.reject(forbidden()));
       await expect(renameComputer(ref, "Studio", "atlas", daemonRoute(request))).resolves.toBe(

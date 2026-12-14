@@ -92,7 +92,9 @@ never undoes either. A computer running an older rein can still be renamed throu
 for your other devices; update it so it keeps the name and can be renamed from there too. A name
 given to a computer's row in Settings → Devices before this existed becomes the computer's name
 once rein-connect is updated. Only the computer itself, an app signed in to your account, or a
-device paired with the **admin** permission can rename a computer. Renaming a computer never moves its threads, projects or shared MCP servers: those
+device paired with the **admin** permission can rename a computer. Two computers that start with
+the same name, such as two PCs whose WSL distributions are both "Ubuntu", stay two computers on
+your account. Renaming a computer never moves its threads, projects or shared MCP servers: those
 belong to its host, which keeps its host name underneath.
 
 ## Removing a computer on this device

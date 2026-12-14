@@ -10377,20 +10377,27 @@ too, so an older app that only knows that path still renames it, and answers wit
 the same transaction renamed. Both routes go through one store function, `Store::rename_computer`,
 which checks under the machine's row lock, before it writes anything: the machine is the caller's
 account's (else 404); the caller, read in the transaction, is an app the person signed in to
-(desktop, phone, web) or the machine's own daemon, never another computer, whatever scopes it holds
+(desktop, phone, web) or the machine's current daemon (the device the machine names as its
+daemon, not one whose `machine_id` merely still points at it), never another computer, whatever
+scopes it holds
 (an unpaired daemon holds `admin` on the account's machines by default) (else
 `machine_rename_forbidden`); and the name passes `normalize_computer_name` (else
-`invalid_machine_name`). A refused rename changes neither row and broadcasts nothing. A blank name
+`invalid_machine_name`). The name rule applies once the target is known to be a computer: under
+Devices, a row that is not a live computer's daemon keeps the device rule (120 bytes). A refused
+rename changes neither row and broadcasts nothing. A blank name
 names the machine after the first host its daemon reported. rein-connect then pushes
 `RelayServerEvent::MachineRenamed` to every device of the account, so machine lists change without
 waiting for the next read. Older daemons log the unknown event and go on; older apps ignore it.
 
 **Signing in again never renames the computer.** A daemon signs in under its computer's name (or,
-with none, its own host's: its WSL distribution's inside WSL, so the first reconcile finds the two
-agree rather than taking the Windows computer's name as a name a person chose). When the sign-in
-finds the machine already there, rein-connect leaves the machine's name alone: a device may have
-renamed it while the computer was signed out, and the daemon's reconcile below decides which name
-wins once it is in. (Before, the sign-in overwrote it with the name the daemon sent, losing that
+with none, its host name, the Windows computer's inside WSL, as before: a distribution's name such
+as "Ubuntu" is the same on every PC). A sign-in finds its machine by its own daemon, or by name only
+when no live daemon holds that machine (none, revoked, or without a live session, as after a
+reinstall with a new key); otherwise it gets a machine of its own. Before, a name match moved a
+machine to the newcomer even while another daemon was signed in to it, so two PCs with the same
+name took over each other's machine. When the sign-in finds the machine already there,
+rein-connect leaves the machine's name alone: a device may have renamed it while the computer was
+signed out, and the daemon's reconcile below decides which name wins once it is in. (Before, the sign-in overwrote it with the name the daemon sent, losing that
 rename.) A daemon older than this that wanted `reind login --name` to rename a signed-in computer
 now has to use the app or update; a current one writes `--name` to its name file, which pushes.
 
@@ -10401,7 +10408,7 @@ error code of its own; the daemon says so once at info level and tries again onl
 time the relay connects or the account's machines change, and every `MachineRenamed` push), it
 reconciles (`computer_name::reconcile`). A machine list read that began before the name last
 changed on the daemon (a rename, a push rein-connect took, a name it pushed) is dropped, since it
-may carry the name from before and would look like case 4: the daemon counts each change
+may carry the name from before and would look like case 5: the daemon counts each change
 (`ComputerNames::generation`), the read notes the count before it asks, and whatever changed the
 name reconciles on its own.
 
@@ -10410,7 +10417,12 @@ name reconciles on its own.
    pushed, whatever rein-connect says meanwhile.
 3. rein-connect still has the name the two last agreed on, but the computer's name moved (its host
    was renamed): the computer's name is pushed.
-4. Otherwise rein-connect's name is newer than anything the computer knows: a device renamed the
+4. Before the two have ever agreed (`synced` is none), a rein-connect name equal to the name the
+   daemon signs in under with no name (its host name) counts as the name they last agreed on, so
+   case 3 applies: the computer's own name is pushed. Inside WSL that keeps a fresh sign-in, and
+   an unnamed computer upgraded from before computer names, from taking the Windows computer's
+   name as one a person chose.
+5. Otherwise rein-connect's name is newer than anything the computer knows: a device renamed the
    computer while it was out of reach. The daemon takes it, and a name equal to its host name means
    no name. A name the computer could not have been given (over-long, a line break, possible on an
    older rein-connect) is not taken; the computer's own is pushed instead.
